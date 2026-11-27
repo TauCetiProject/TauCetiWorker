@@ -284,6 +284,7 @@ OPENROUTER_MODELS = {
 AGENT_NAMES = {
     "codex": "Codex",
     "claude": "Claude Code",
+    "agy": "Antigravity",
     "kiro": "Kiro",
     "deepseek": "DeepSeek",
     "minimax": "MiniMax",
@@ -303,6 +304,10 @@ AUTHORING_DEFAULTS = {
     # Pin Claude authoring and reviews to an exact model, not the moving opus alias.
     # The review engine must price a new model first, so update TauCetiReview before this default.
     "claude": ("claude-opus-5-5", "high"),
+    # Pin Antigravity authoring and reviews to an exact model id on subscription quota; agy model
+    # IDs encode reasoning tiers directly and gemini-pro-orchestrator-neon rejects --effort, so
+    # default effort is None (explicit --author-effort still forwards --effort when set).
+    "agy": ("gemini-pro-orchestrator-neon", None),
     # Never use Kiro's Auto router. Operators can select another exact entitled
     # id (for example claude-opus-5) with the existing --author-model flag.
     # Kiro does not serve gpt-6-sol yet (https://kiro.dev/changelog/models/).
@@ -316,6 +321,9 @@ PI_RUN = os.environ.get("PI_RUN", os.path.expanduser("~/.claude/skills/pi/script
 # -p/--model/--permission flags are still appended. Matches PI_RUN / $TAUCETI_BUBBLE /
 # $TAUCETI_CODEX_MODEL. (Bubble rounds run claude inside the container, so this is host-mode only.)
 CLAUDE_CMD = os.environ.get("TAUCETI_CLAUDE_CMD", "claude")
+
+# $TAUCETI_AGY_CMD overrides the `agy` executable for host rounds and usage queries.
+AGY_CMD = os.environ.get("TAUCETI_AGY_CMD", "agy")
 
 
 # Task taxonomy. Every task drives a model; merge/abandon/dedup housekeeping lives in the repo's CI now.
@@ -366,4 +374,4 @@ SANDBOX_DEFAULT["progress"] = False
 SANDBOX_DEFAULT["overlap-scan"] = False  # host investigation; publication stays outside the model
 
 
-AGENTS = ["auto", "codex", "claude", "kiro", "deepseek", "minimax"]
+AGENTS = ["auto", "codex", "claude", "agy", "kiro", "deepseek", "minimax"]
