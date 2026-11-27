@@ -12,7 +12,7 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--only TASKS` | Restrict the round to a comma list of `rebase,bump,progress,fix-ci,fix,review,roadmap,lint-repair` (default: the whole cascade). |
 | `--skip TASKS` | Drop a comma list of tasks from the cascade. Combines with `--only` by subtraction. |
 | `--pr N[,N...]` | Work only on these pull requests (comma list or repeated flag; a leading `#` is accepted). A filter over what the round would already have done: it can never make a PR actionable that the survey passed over, and never bypasses branch claims, attempt budgets or a peer's in-progress review. Intersects with `--only`; `progress` and `roadmap` name no existing PR, so a targeted round drops them rather than falling through to unrelated work, and it makes no GitHub writes about PRs you did not name. When none of the named PRs are actionable the round reports why for each one and exits without progress. An empty or unreadable value (`--pr ""`, `--pr ,,`) is an error rather than silently no targeting. |
-| `--agent AGENT` | `auto` (default), `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax`. `agy` is explicit-only, host-mode, and subscription-paced; Kiro and OpenRouter providers are explicit-only and unpaced. |
+| `--agent AGENT` | `auto` (default), `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax`. `agy` is explicit-only and subscription-paced; Kiro and OpenRouter providers are explicit-only and unpaced. |
 | `--author-model MODEL` | Exact authoring model for an explicit provider (CLI > provider environment > committed default). |
 | `--author-effort EFFORT` | Authoring reasoning effort for an explicit Codex, Claude, or Kiro provider. |
 | `--account EMAIL_OR_ID` | Require the Codex credential to be this account (email, or the workspace UUID `tauceti doctor` prints) and refuse to run otherwise. Checks only; never switches. Needs an explicit `--agent codex`. |
@@ -431,6 +431,9 @@ Most variables are tuning knobs with sane defaults.
 | `LAKE_ARTIFACT_CACHE` | `1` | Keep local build outputs in Lake's artifact store so later rounds can reuse them. |
 | `LAKE_RESTORE_ARTIFACTS` | `1` | Copy artifact-store hits into the build directory for TauCeti's post-build audits. |
 | `TAUCETI_CLAUDE_CMD` | `claude` | The `claude` executable for host rounds; split as a shell word list, the usual flags appended. |
+| `TAUCETI_AGY_CMD` | `agy` | The `agy` executable for host rounds and usage queries; split as a shell word list, the usual flags appended. |
+| `TAUCETI_AGY_HOME` | login user's `$HOME` | Antigravity config/credential source home (preserves access across isolated worker homes; checked file-first for `.gemini/antigravity-cli/antigravity-oauth-token`). |
+| `TAUCETI_AGY_LINUX_BIN` | resolved `agy` binary | Override path to a Linux ELF `agy` binary mounted read-only into Bubble when the host CLI is not directly usable inside Linux containers. |
 | `TAUCETI_INHERIT_CLAUDE_CONFIG` | _(unset)_ | `1` gives an isolated worker your own `CLAUDE.md`, `settings.json`, and skills instead of its own. Off by default: a round should not depend on whose config dir it ran from, and personal instructions can contradict the task prompt. |
 | `TAUCETI_AUTHORING_CODEX_MODEL` / `TAUCETI_AUTHORING_CODEX_EFFORT` | `gpt-6.1-sol` (Luna fallback) / `high` | Codex authoring profile. An explicit model disables automatic fallback; unrelated host configuration remains available. |
 | `TAUCETI_AUTHORING_CLAUDE_MODEL` / `TAUCETI_AUTHORING_CLAUDE_EFFORT` | `claude-opus-5-5` / `high` | Claude authoring profile; the default is an exact model rather than the moving `opus` alias. |

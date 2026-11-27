@@ -475,7 +475,10 @@ def agy_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
     out = _without_usage_credentials(dict(os.environ if env is None else env))
     agy_home = (out.get("TAUCETI_AGY_HOME") or "").strip()
     cur_home = Path(out.get("HOME", os.path.expanduser("~")))
-    if agy_home and not _safe_exists(cur_home / ".gemini" / "antigravity-cli" / "jetski_state.pbtxt"):
+    agy_dir = cur_home / ".gemini" / "antigravity-cli"
+    if agy_home and not (
+        _safe_exists(agy_dir / "antigravity-oauth-token") or _safe_exists(agy_dir / "jetski_state.pbtxt")
+    ):
         out["HOME"] = agy_home
     return out
 
@@ -2240,6 +2243,21 @@ def bubble_supports_github_account() -> bool:
     return re.search(r"(?<![\w-])--github-account(?=[\s=,]|$)", _bubble_open_help()) is not None
 
 
+AGY_BUBBLE_DOMAINS = (
+    "daily-cloudcode-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "jetski-webchannel.googleapis.com",
+    "oauth2.googleapis.com",
+    "www.googleapis.com",
+)
+_AGY_STAGE_META_FILES = ("installation_id", "jetski_state.pbtxt", "jetbox_summaries_proto.pb")
+
+
+def bubble_supports_allow_domain() -> bool:
+    """Does the resolved Bubble support per-launch egress domain allowlisting?"""
+    return re.search(r"(?<![\w-])--allow-domain(?=[\s=,]|$)", _bubble_open_help()) is not None
+
+
 def bubble_supports_lake_cache_service() -> bool:
     """Does the resolved Bubble support its host-global, download-only Lake cache proxy?"""
     import re
@@ -2567,6 +2585,129 @@ def _stage_kiro_credentials(cfg: Config, rounddir: Path) -> None:
         _copy_kiro_auth_db(src, rounddir / "kiro-auth.sqlite3")
 
 
+def _uses_agy_credentials(models: str) -> bool:
+    return "agy" in {model.strip() for model in models.split(",")}
+
+
+def _agy_source_auth_dir(cfg: Config) -> Path:
+    configured = (os.environ.get("TAUCETI_AGY_HOME") or "").strip()
+    return (Path(configured) if configured else cfg.home) / ".gemini" / "antigravity-cli"
+
+
+def _parse_agy_token_json(raw: str) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    return text if isinstance(parsed, dict) and parsed else None
+
+
+def _agy_keyring_token() -> str | None:
+    """Read only Antigravity's OAuth token entry from the OS keyring when available."""
+    if sys.platform.startswith("linux"):
+        cmd = ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"]
+        env = dict(os.environ)
+        if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+            bus = Path(f"/run/user/{os.getuid()}/bus")
+            if bus.exists():
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    elif sys.platform == "darwin":
+        cmd = ["security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]
+        env = None
+    else:
+        return None
+    try:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _parse_agy_token_json(proc.stdout)
+
+
+def _read_agy_oauth_token(cfg: Config) -> str | None:
+    """Resolve Antigravity's OAuth JSON token file-first, falling back to OS keyring snapshot."""
+    token_file = _agy_source_auth_dir(cfg) / "antigravity-oauth-token"
+    try:
+        if token_file.is_file():
+            parsed = _parse_agy_token_json(token_file.read_text(encoding="utf-8", errors="replace"))
+            if parsed is not None:
+                return parsed
+    except OSError:
+        pass
+    return _agy_keyring_token()
+
+
+def _resolve_agy_bubble_binary() -> Path:
+    """Locate the Linux ELF `agy` binary to mount read-only into Bubble."""
+    override = (os.environ.get("TAUCETI_AGY_LINUX_BIN") or "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        label = f"$TAUCETI_AGY_LINUX_BIN ({override})"
+    else:
+        raw_cmd = os.environ.get("TAUCETI_AGY_CMD")
+        tok = (shlex_split(raw_cmd if raw_cmd is not None else AGY_CMD) or ["agy"])[0]
+        resolved_cmd = shutil.which(tok)
+        if not resolved_cmd:
+            raise Die(
+                f"Antigravity CLI executable {tok!r} was not found on PATH for --bubble "
+                "(install `agy` or set $TAUCETI_AGY_LINUX_BIN to a Linux ELF `agy` binary)"
+            )
+        candidate = Path(resolved_cmd)
+        label = str(candidate)
+    try:
+        resolved = candidate.resolve()
+        if not resolved.is_file():
+            raise Die(f"Antigravity binary for --bubble is not a regular file: {label}")
+        with open(resolved, "rb") as f:
+            magic = f.read(4)
+    except OSError as e:
+        raise Die(f"cannot read Antigravity binary for --bubble ({label}): {e}") from None
+    if magic != b"\x7fELF":
+        raise Die(
+            f"Antigravity binary for --bubble must be a Linux ELF executable (got non-ELF header at {resolved}; "
+            "set $TAUCETI_AGY_LINUX_BIN to a Linux x86_64/arm64 `agy` ELF binary on non-Linux hosts)"
+        )
+    return resolved
+
+
+def _stage_agy_creds_for_bubble(cfg: Config) -> Path:
+    """Stage Antigravity's OAuth token and state inside a mode-0700 host parent for unshifted Incus reads."""
+    cfg.state.mkdir(parents=True, exist_ok=True)
+    for stale in cfg.state.glob("bubble-agy-seed-*"):
+        shutil.rmtree(stale, ignore_errors=True)
+    seed_root = Path(tempfile.mkdtemp(prefix="bubble-agy-seed-", dir=cfg.state))
+    os.chmod(seed_root, 0o700)
+    token = _read_agy_oauth_token(cfg)
+    if token is None:
+        shutil.rmtree(seed_root, ignore_errors=True)
+        raise Die(
+            "Antigravity (--agent agy) with --bubble requires an OAuth credential "
+            "(sign in with `agy` on the host keyring, or provide "
+            "$TAUCETI_AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token)"
+        )
+    agy_home = seed_root / "agy-home"
+    agy_home.mkdir(mode=0o755)
+    os.chmod(agy_home, 0o755)
+    tok_path = agy_home / "antigravity-oauth-token"
+    tok_path.write_text(token, encoding="utf-8")
+    os.chmod(tok_path, 0o644)
+    src_dir = _agy_source_auth_dir(cfg)
+    for name in _AGY_STAGE_META_FILES:
+        src = src_dir / name
+        try:
+            if src.is_file():
+                dst = agy_home / name
+                shutil.copyfile(src, dst)
+                os.chmod(dst, 0o644)
+        except OSError:
+            pass
+    return seed_root
+
+
 def agent_cred_flags(work_model: str) -> list[str]:
     """Bubble flags seeding ONLY the work model's credential; all config and other models' creds stay out."""
     if work_model == "codex":
@@ -2599,7 +2740,30 @@ def agent_inner_cmd(profile: AuthoringProfile | str) -> str:
             '--sandbox danger-full-access --skip-git-repo-check "$(cat /opt/round/prompt.txt)"'
         )
     if profile.provider == "agy":
-        raise Die("Antigravity (--agent agy) is currently supported in host mode only (drop --bubble)")
+        effort = f" --effort {shlex.quote(profile.effort)}" if profile.effort else ""
+        py_emit = (
+            "import json, pathlib; "
+            'print(json.dumps({"event": "user", "message": {"role": "user", '
+            '"content": pathlib.Path("/opt/round/prompt.txt").read_text(encoding="utf-8")}}))'
+        )
+        setup = (
+            "set -eu; "
+            "export HOME=/tmp/tauceti-agy-home; "
+            'mkdir -p "$HOME/.gemini/antigravity-cli"; '
+            'chmod 700 "$HOME" "$HOME/.gemini" "$HOME/.gemini/antigravity-cli"; '
+            "test -s /opt/agy-home/antigravity-oauth-token || "
+            "{ echo 'Antigravity OAuth token missing in /opt/agy-home' >&2; exit 2; }; "
+            'cp /opt/agy-home/* "$HOME/.gemini/antigravity-cli/"; '
+            'chmod 600 "$HOME/.gemini/antigravity-cli/"*; '
+            'export PATH="/opt/agy-bin:$PATH"; '
+            f"python3 -c {shlex.quote(py_emit)} | "
+            f"exec agy --input-format stream-json --output-format stream-json --model {shlex.quote(profile.model)}"
+            f"{effort} --dangerously-skip-permissions"
+        )
+        return (
+            "env ANTHROPIC_API_KEY= OPENAI_API_KEY= OPENROUTER_API_KEY= OPENROUTER_MANAGEMENT_KEY= GEMINI_API_KEY= sh -c "
+            + shlex.quote(setup)
+        )
     if profile.provider in OPENROUTER_MODELS:
         return (
             'env ANTHROPIC_API_KEY= OPENAI_API_KEY= OPENROUTER_API_KEY="$(cat /opt/round/openrouter.key)" '
@@ -2856,6 +3020,10 @@ def run_in_bubble(
         # Prefer API-key authentication. Otherwise snapshot the browser login;
         # never expose the live SQLite store to the untrusted container.
         _stage_kiro_credentials(cfg, rounddir)
+    uses_agy = _uses_agy_credentials(cred_model)
+    echo_mode = bool(os.environ.get("TAUCETI_AGENT_ECHO"))
+    agy_seed: Path | None = None
+    domain_flags: list[str] = []
 
     _bubble_pop(cfg, env)  # clear any container a SIGKILLed prior round left behind
 
@@ -2867,6 +3035,38 @@ def run_in_bubble(
         "--mount",
         f"{local_lint_cache}:/opt/local-lint-cache:rw",
     ]
+    if uses_agy:
+        domain_flags = [flag for d in AGY_BUBBLE_DOMAINS for flag in ("--allow-domain", d)]
+        if echo_mode:
+            raw_agy_cmd = os.environ.get("TAUCETI_AGY_CMD")
+            agy_tok = (shlex_split(raw_agy_cmd if raw_agy_cmd is not None else AGY_CMD) or ["agy"])[0]
+            agy_echo_bin = (
+                (os.environ.get("TAUCETI_AGY_LINUX_BIN") or "").strip()
+                or shutil.which(agy_tok)
+                or "/usr/bin/agy"
+            )
+            mount_flags += [
+                "--mount",
+                f"{rounddir / 'agy-home'}:/opt/agy-home:ro",
+                "--mount",
+                f"{agy_echo_bin}:/opt/agy-bin/agy:ro",
+            ]
+        else:
+            if not bubble_supports_allow_domain():
+                raise Die(
+                    "this bubble install has no `--allow-domain` required for `--agent agy`; "
+                    "update Bubble or set $TAUCETI_BUBBLE to an updated executable"
+                )
+            agy_bin = _resolve_agy_bubble_binary()
+            agy_seed = _stage_agy_creds_for_bubble(cfg)
+            if getattr(w, "rc", None) is not None:
+                w.rc.add_cleanup(lambda p=agy_seed: shutil.rmtree(p, ignore_errors=True))
+            mount_flags += [
+                "--mount",
+                f"{agy_seed / 'agy-home'}:/opt/agy-home:ro",
+                "--mount",
+                f"{agy_bin}:/opt/agy-bin/agy:ro",
+            ]
     if helper_on:
         mount_flags += [
             "--mount",
@@ -3032,6 +3232,7 @@ def run_in_bubble(
         *push_flags,
         *account_flags,
         *cache_flags,
+        *domain_flags,
         *mount_flags,
         *(
             ["--no-claude-credentials", "--no-claude-config", "--no-codex-credentials", "--no-codex-config"]
@@ -3108,6 +3309,8 @@ def run_in_bubble(
         finally:
             if claude_seed is not None:
                 shutil.rmtree(claude_seed, ignore_errors=True)
+            if agy_seed is not None:
+                shutil.rmtree(agy_seed, ignore_errors=True)
             (rounddir / "anthropic.key").unlink(missing_ok=True)
     return rc
 
@@ -3389,8 +3592,6 @@ def _review_mathlib_source(cfg: Config, head: str):
 def _review_in_bubble(
     w: Worker, pr: int, head: str, reviewers: str, opts: RoundOpts, *, result_file: Path | None = None
 ) -> int:
-    if "agy" in {r.strip() for r in reviewers.split(",")}:
-        raise Die("Antigravity (--agent agy) is currently supported in host mode only (drop --bubble)")
     # The Mathlib source lease lasts as long as the container that mounts it.
     with contextlib.ExitStack() as stack:
         return _review_in_bubble_with(stack, w, pr, head, reviewers, opts, result_file=result_file)
@@ -3446,12 +3647,14 @@ def _review_in_bubble_with(
     codex_flag = f" --codex-model {shlex.quote(cm)}" if cm else ""  # operator override; else engine default
     km = _kiro_review_model(reviewers)
     kiro_flag = f" --kiro-model {shlex.quote(km)}" if km else ""
+    am = _agy_review_model(reviewers)
+    agy_flag = f" --agy-model {shlex.quote(am)}" if am else ""
     inner = (
         "env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/engine:/opt/tools python3 -m runner.cli "
         f"{pr} --repo {TAUCETI} --repo-dir /opt/engine --roadmap-dir /opt/roadmap "
         f"{mathlib_flag} --no-sync --no-coordinate --store /opt/review-store --post "
         f"--reviewer {reviewers} --expect-head {head} --submitted-by {me()}"
-        f"{claude_flag}{codex_flag}{kiro_flag}"
+        f"{claude_flag}{codex_flag}{kiro_flag}{agy_flag}"
     )
     if strict_file_flags := claude_review_file_flags(reviewers):
         inner += " " + " ".join(strict_file_flags)
@@ -3459,23 +3662,37 @@ def _review_in_bubble_with(
         inner = f"env TAUCETI_REVIEW_RESULT_FILE=/opt/review-result/{shlex.quote(result_file.name)} " + inner
     if os.environ.get("TAUCETI_CLAUDE_BILLING") == "api":
         inner += " --auth api"
-    if km:
-        # The review engine creates another clean reviewer HOME. Seed this
-        # container's provider-only credential first so that clean-room copy has
-        # a source, while keeping the operator's live database outside Bubble.
-        setup = (
-            "set -eu; export KIRO_HOME=/tmp/tauceti-kiro-home "
-            "XDG_DATA_HOME=/home/user/.local/share; "
-            'mkdir -p "$KIRO_HOME" "$XDG_DATA_HOME/kiro-cli"; '
-            "if [ -s /opt/round/kiro.key ]; then "
-            'export KIRO_API_KEY="$(cat /opt/round/kiro.key)"; '
-            "else unset KIRO_API_KEY; "
-            "test -f /opt/round/kiro-auth.sqlite3 || "
-            "{ echo 'Kiro is not logged in and KIRO_API_KEY is unset' >&2; exit 2; }; "
-            'cp /opt/round/kiro-auth.sqlite3 "$XDG_DATA_HOME/kiro-cli/data.sqlite3"; fi; '
-            f"exec {inner}"
-        )
-        inner = "sh -c " + shlex.quote(setup)
+    if km or am:
+        setup_parts = ["set -eu"]
+        if km:
+            # The review engine creates another clean reviewer HOME. Seed this
+            # container's provider-only credential first so that clean-room copy has
+            # a source, while keeping the operator's live database outside Bubble.
+            setup_parts += [
+                "export KIRO_HOME=/tmp/tauceti-kiro-home XDG_DATA_HOME=/home/user/.local/share",
+                'mkdir -p "$KIRO_HOME" "$XDG_DATA_HOME/kiro-cli"',
+                "if [ -s /opt/round/kiro.key ]; then "
+                'export KIRO_API_KEY="$(cat /opt/round/kiro.key)"; '
+                "else unset KIRO_API_KEY; "
+                "test -f /opt/round/kiro-auth.sqlite3 || "
+                "{ echo 'Kiro is not logged in and KIRO_API_KEY is unset' >&2; exit 2; }; "
+                'cp /opt/round/kiro-auth.sqlite3 "$XDG_DATA_HOME/kiro-cli/data.sqlite3"; fi',
+            ]
+        if am:
+            # Seed Antigravity's OAuth file token into the container's clean /home/user
+            # so runner/reviewers.py copies only minimal login files into its clean HOME,
+            # and opt into container mode (nested userns sandbox is blocked inside Incus).
+            setup_parts += [
+                "mkdir -p /home/user/.gemini/antigravity-cli",
+                "chmod 700 /home/user/.gemini /home/user/.gemini/antigravity-cli",
+                "test -s /opt/agy-home/antigravity-oauth-token || "
+                "{ echo 'Antigravity OAuth token missing in /opt/agy-home' >&2; exit 2; }",
+                "cp /opt/agy-home/* /home/user/.gemini/antigravity-cli/",
+                "chmod 600 /home/user/.gemini/antigravity-cli/*",
+                'export PATH="/opt/agy-bin:$PATH" TAUCETI_AGY_DISABLE_INNER_SANDBOX=1',
+            ]
+        setup_parts.append(f"exec {inner}")
+        inner = "sh -c " + shlex.quote("; ".join(setup_parts))
     # target is the PR so bubble checks it out; prompt unused by the engine.
     return run_in_bubble(w, f"{TAUCETI}/pull/{pr}", "", opts, mounts=mounts, inner_cmd=inner, cred_model=reviewers)
 

@@ -137,6 +137,17 @@ the browser-login SQLite database into the read-only round mount; Kiro receives
 a private, writable copy inside the disposable container. Other provider
 credentials do not cross the boundary.
 
+## Antigravity (`agy`)
+
+`--agent agy` runs in Bubble too, with the same exact-model access check as
+host mode. TauCeti mounts the host Linux ELF `agy` binary read-only into the
+container, allowlists Antigravity's Google API endpoints with `--allow-domain`,
+and stages only the Antigravity OAuth token (read file-first from
+`$TAUCETI_AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token`, else
+snapshotted transiently from the OS keyring into an ephemeral per-round seed
+directory removed when Bubble exits). Neither host D-Bus sockets nor personal
+conversations or other providers' credentials enter the container.
+
 ## macOS Claude credentials
 
 On macOS, Claude Code keeps its credentials in the login Keychain rather than in

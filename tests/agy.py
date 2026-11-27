@@ -6,14 +6,19 @@ Dependency-free; no network."""
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import contextlib
+import io
 import json
 import os
+import shutil
+import stat
 import sys
 import tempfile
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
@@ -221,23 +226,194 @@ with tempfile.TemporaryDirectory() as d:
         check("quota_wait.observe('agy') reads cached headroom", obs is not None and obs.cached and obs.headroom, repr(obs))
 
 
-# 6. Bubble rejection and preflight binary resolution
-try:
-    tc.agent_inner_cmd("agy")
-    check("agent_inner_cmd rejects agy", False)
-except tc.Die:
-    check("agent_inner_cmd rejects agy", True)
+# 6. Bubble authoring/review, staging, ELF checks, and preflight
+inner_default = tc.agent_inner_cmd("agy")
+check("agent_inner_cmd('agy') clears API keys and sets GEMINI_API_KEY=", "GEMINI_API_KEY=" in inner_default and "ANTHROPIC_API_KEY=" in inner_default)
+check("agent_inner_cmd('agy') runs stream-json without --print", "--input-format stream-json" in inner_default and "--output-format stream-json" in inner_default and "--print" not in inner_default and "--dangerously-skip-permissions" in inner_default)
+check("agent_inner_cmd('agy') copies /opt/agy-home with 0600 and adds /opt/agy-bin", "/opt/agy-home/antigravity-oauth-token" in inner_default and "chmod 600" in inner_default and "/opt/agy-bin:" in inner_default)
+check("agent_inner_cmd('agy') wraps prompt in stream-json event=user", '"event": "user"' in inner_default and "/opt/round/prompt.txt" in inner_default)
+inner_effort = tc.agent_inner_cmd(tc.resolve_authoring_profile("agy", cli_model="gemini-4-neon", cli_effort="high"))
+check("agent_inner_cmd('agy') forwards explicit --effort", "--effort high" in inner_effort)
+check("agent_inner_cmd('agy') default omits --effort", "--effort" not in inner_default)
 
-check("_host_agent_binary('review', 'agy') == 'agy'", work_units._host_agent_binary("review", "agy") == "agy")
-with patch.object(tc.cli, "_have", return_value=True):
-    try:
-        tc.cli.preflight(
-            tc.Config.resolve("w-bubble"),
-            tc.RoundOpts(only=["fix"], agent="agy", work_model="agy", sandbox_host=False, dry_run=False),
+with tempfile.TemporaryDirectory() as d:
+    base = Path(d)
+    token_dir = base / "agy_home" / ".gemini" / "antigravity-cli"
+    token_dir.mkdir(parents=True)
+    # _read_agy_oauth_token prefers valid file token over keyring
+    cfg_tok = replace(tc.Config.resolve("w-agy-tok"), state=base / "state", home=base / "worker_home")
+    (token_dir / "antigravity-oauth-token").write_text('{"token":{"access_token":"file-tok"}}', encoding="utf-8")
+    (token_dir / "jetski_state.pbtxt").write_text("state-meta", encoding="utf-8")
+    with (
+        patch.dict(os.environ, {"TAUCETI_AGY_HOME": str(base / "agy_home")}),
+        patch.object(agents, "_agy_keyring_token", side_effect=AssertionError("should not touch keyring")),
+    ):
+        check("_read_agy_oauth_token reads file first", agents._read_agy_oauth_token(cfg_tok) == '{"token":{"access_token":"file-tok"}}')
+
+    # agy_process_env keeps current HOME if antigravity-oauth-token is present
+    cur_h = base / "cur_home"
+    (cur_h / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (cur_h / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text('{"a":1}')
+    pe_cur = agents.agy_process_env({"HOME": str(cur_h), "TAUCETI_AGY_HOME": str(base / "agy_home")})
+    check("agy_process_env keeps cur HOME when antigravity-oauth-token exists", pe_cur["HOME"] == str(cur_h))
+
+    # Invalid file token falls back to keyring; missing/bad keyring returns None
+    (token_dir / "antigravity-oauth-token").write_text("not-json", encoding="utf-8")
+    with (
+        patch.dict(os.environ, {"TAUCETI_AGY_HOME": str(base / "agy_home")}),
+        patch.object(agents, "_agy_keyring_token", return_value='{"token":{"access_token":"kr-tok"}}'),
+    ):
+        check("_read_agy_oauth_token falls back when file invalid", agents._read_agy_oauth_token(cfg_tok) == '{"token":{"access_token":"kr-tok"}}')
+    with (
+        patch.dict(os.environ, {"TAUCETI_AGY_HOME": str(base / "empty")}),
+        patch.object(agents, "_agy_keyring_token", return_value=None),
+    ):
+        check("_read_agy_oauth_token returns None when absent", agents._read_agy_oauth_token(cfg_tok) is None)
+
+    # _stage_agy_creds_for_bubble sets 0700 parent, 0755 agy-home, 0644 files, and prunes stale dirs
+    (token_dir / "antigravity-oauth-token").write_text('{"token":{"access_token":"staged-tok"}}', encoding="utf-8")
+    stale = cfg_tok.state / "bubble-agy-seed-stale"
+    stale.mkdir(parents=True)
+    (stale / "leftover").write_text("old")
+    with patch.dict(os.environ, {"TAUCETI_AGY_HOME": str(base / "agy_home")}):
+        seed_root = agents._stage_agy_creds_for_bubble(cfg_tok)
+        try:
+            check("_stage_agy_creds_for_bubble prunes stale dirs", not stale.exists())
+            check("_stage_agy_creds_for_bubble parent mode is 0700", stat.S_IMODE(seed_root.stat().st_mode) == 0o700)
+            staged_home = seed_root / "agy-home"
+            check("_stage_agy_creds_for_bubble agy-home mode is 0755", stat.S_IMODE(staged_home.stat().st_mode) == 0o755)
+            check(
+                "_stage_agy_creds_for_bubble writes 0644 token and meta",
+                stat.S_IMODE((staged_home / "antigravity-oauth-token").stat().st_mode) == 0o644
+                and stat.S_IMODE((staged_home / "jetski_state.pbtxt").stat().st_mode) == 0o644,
+            )
+        finally:
+            shutil.rmtree(seed_root, ignore_errors=True)
+
+    # _resolve_agy_bubble_binary validates ELF header and TAUCETI_AGY_LINUX_BIN
+    elf_bin = base / "agy-elf"
+    elf_bin.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 16)
+    elf_bin.chmod(0o755)
+    non_elf = base / "agy-script"
+    non_elf.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    non_elf.chmod(0o755)
+    with patch.dict(os.environ, {"TAUCETI_AGY_LINUX_BIN": str(elf_bin)}):
+        check("_resolve_agy_bubble_binary accepts valid ELF via override", agents._resolve_agy_bubble_binary() == elf_bin.resolve())
+    with patch.dict(os.environ, {"TAUCETI_AGY_LINUX_BIN": "", "TAUCETI_AGY_CMD": str(non_elf)}):
+        try:
+            agents._resolve_agy_bubble_binary()
+            check("_resolve_agy_bubble_binary rejects non-ELF", False)
+        except tc.Die as e:
+            check("_resolve_agy_bubble_binary rejects non-ELF", "Linux ELF" in str(e), str(e))
+
+    # run_in_bubble echo mode for authoring and review (agy + kiro,agy)
+    echo_cfg = replace(tc.Config.resolve("w-agy-echo"), state=base / "echo-state", home=base / "echo-home", logdir=base / "logs")
+    w_echo = SimpleNamespace(cfg=echo_cfg, rc=SimpleNamespace(add_cleanup=lambda _fn: None, deadline=time.time() + 3600))
+    out_author = io.StringIO()
+    with (
+        patch.dict(os.environ, {"TAUCETI_AGENT_ECHO": "1", "TAUCETI_AGY_LINUX_BIN": str(elf_bin)}),
+        patch.object(agents, "ensure_bubble_home", lambda _c: dict(os.environ)),
+        patch.object(agents, "_bubble_pop", lambda _c, _e: None),
+        contextlib.redirect_stdout(out_author),
+    ):
+        rc_author = agents.run_in_bubble(w_echo, tc.TAUCETI, "PROMPT", SimpleNamespace(work_model="agy"))
+    echo_author_line = out_author.getvalue()
+    check("run_in_bubble echo succeeds for agy authoring", rc_author == 0)
+    for dom in agents.AGY_BUBBLE_DOMAINS:
+        check(f"run_in_bubble allows domain {dom}", f"--allow-domain {dom}" in echo_author_line)
+    check(
+        "run_in_bubble mounts agy-home, ELF binary, and disables claude/codex creds",
+        ":/opt/agy-home:ro" in echo_author_line
+        and f"{elf_bin.resolve()}:/opt/agy-bin/agy:ro" in echo_author_line
+        and "--no-claude-credentials" in echo_author_line
+        and "--no-codex-credentials" in echo_author_line,
+    )
+
+    # _review_in_bubble supports agy alone and kiro,agy together
+    engine_dir = base / "engine"
+    engine_dir.mkdir()
+    roadmap_dir = echo_cfg.state / "refs" / "roadmap"
+    roadmap_dir.mkdir(parents=True)
+    echo_cfg.store_dir.mkdir(parents=True, exist_ok=True)
+    w_rev = SimpleNamespace(
+        cfg=echo_cfg,
+        review_runtime=SimpleNamespace(directory=engine_dir),
+        rc=SimpleNamespace(add_cleanup=lambda _fn: None, deadline=time.time() + 3600),
+    )
+    for rev_spec in ("agy", "kiro,agy"):
+        captured = {}
+
+        def fake_rib(
+            worker, target, prompt, opts, mounts=None, *, inner_cmd=None, cred_model=None, _cap=captured, **_kw
+        ):
+            _cap["target"] = target
+            _cap["inner"] = inner_cmd
+            _cap["cred_model"] = cred_model
+            return 0
+
+        with (
+            patch.object(agents, "fetch_ref", return_value=True),
+            patch.object(agents, "_review_mathlib_source", return_value=contextlib.nullcontext(None)),
+            patch.object(agents, "me", return_value="test-bot"),
+            patch.object(agents, "run_in_bubble", fake_rib),
+        ):
+            rc_rev = agents._review_in_bubble(w_rev, 99, "deadbeef", rev_spec, SimpleNamespace(work_model=rev_spec))
+        check(
+            f"_review_in_bubble passes --agy-model and inner sandbox opt-out for {rev_spec}",
+            rc_rev == 0
+            and "--agy-model gemini-pro-orchestrator-neon" in captured["inner"]
+            and "TAUCETI_AGY_DISABLE_INNER_SANDBOX=1" in captured["inner"]
+            and "/opt/agy-home/antigravity-oauth-token" in captured["inner"]
+            and captured["cred_model"] == rev_spec,
         )
-        check("preflight rejects --agent agy --bubble", False)
-    except tc.Die as e:
-        check("preflight rejects --agent agy --bubble", "host mode" in str(e), str(e))
+
+    # preflight checks for --agent agy --bubble
+    check("_host_agent_binary('review', 'agy') == 'agy'", work_units._host_agent_binary("review", "agy") == "agy")
+    opts_bubble = tc.RoundOpts(only=["fix"], agent="agy", work_model="agy", sandbox_host=False, dry_run=False)
+    base_preflight_patches = [
+        patch.object(tc.cli, "_have", return_value=True),
+        patch.object(tc.cli, "bubble_cmd_is_disposable", return_value=False),
+        patch.object(tc.cli, "installed_bubble_version", return_value="0.7.31"),
+        patch.object(tc.cli, "bubble_supports_allow_push", return_value=True),
+        patch.object(tc.cli, "bubble_supports_lake_cache_service", return_value=True),
+        patch.object(tc.cli, "tauceti_cache_unreachable_reason", return_value=None),
+        patch.object(tc.cli, "ensure_fork_proxy_current", return_value=None),
+    ]
+    with (
+        contextlib.ExitStack() as st,
+        patch.object(tc.cli, "bubble_supports_allow_domain", return_value=True),
+        patch.dict(os.environ, {"TAUCETI_AGY_LINUX_BIN": str(elf_bin), "TAUCETI_AGY_HOME": str(base / "agy_home")}),
+    ):
+        for p_obj in base_preflight_patches:
+            st.enter_context(p_obj)
+        tc.cli.preflight(cfg_tok, opts_bubble)
+        check("preflight accepts valid --agent agy --bubble setup", True)
+
+    with (
+        contextlib.ExitStack() as st,
+        patch.object(tc.cli, "bubble_supports_allow_domain", return_value=False),
+    ):
+        for p_obj in base_preflight_patches:
+            st.enter_context(p_obj)
+        try:
+            tc.cli.preflight(cfg_tok, opts_bubble)
+            check("preflight rejects Bubble without --allow-domain for agy", False)
+        except tc.Die as e:
+            check("preflight rejects Bubble without --allow-domain for agy", "--allow-domain" in str(e), str(e))
+
+    with (
+        contextlib.ExitStack() as st,
+        patch.object(tc.cli, "bubble_supports_allow_domain", return_value=True),
+        patch.dict(os.environ, {"TAUCETI_AGY_LINUX_BIN": str(elf_bin), "TAUCETI_AGY_HOME": str(base / "empty")}),
+        patch.object(agents, "_agy_keyring_token", return_value=None),
+    ):
+        for p_obj in base_preflight_patches:
+            st.enter_context(p_obj)
+        try:
+            tc.cli.preflight(cfg_tok, opts_bubble)
+            check("preflight rejects --agent agy --bubble without OAuth token", False)
+        except tc.Die as e:
+            check("preflight rejects --agent agy --bubble without OAuth token", "OAuth" in str(e), str(e))
 
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")

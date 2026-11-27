@@ -34,7 +34,12 @@ from .agents import (
     BUBBLE_REPO,
     KIRO_BUBBLE_MIN_VERSION,
     BuildCacheWait,
+    _agy_keyring_token,
+    _agy_source_auth_dir,
+    _read_agy_oauth_token,
+    _resolve_agy_bubble_binary,
     bubble_cmd_is_disposable,
+    bubble_supports_allow_domain,
     bubble_supports_allow_push,
     bubble_supports_github_account,
     bubble_supports_lake_cache_service,
@@ -1839,9 +1844,23 @@ def cmd_host_doctor(args) -> int:
                 problem or f"{usage_creds} (usage only; {assertion}; agent phases checked by work)",
             )
         )
-    agy_home = Path(os.environ.get("TAUCETI_AGY_HOME") or str(cfg.home))
-    agy_state = agy_home / ".gemini" / "antigravity-cli" / "jetski_state.pbtxt"
-    rows.append(("agy auth", _safe_exists(agy_state), str(agy_state)))
+    agy_dir = _agy_source_auth_dir(cfg)
+    agy_token = agy_dir / "antigravity-oauth-token"
+    agy_state = agy_dir / "jetski_state.pbtxt"
+    agy_token_ok = _safe_exists(agy_token)
+    agy_state_ok = _safe_exists(agy_state)
+    agy_keyring_ok = False if agy_token_ok else (_agy_keyring_token() is not None)
+    agy_auth_ok = agy_token_ok or agy_keyring_ok or agy_state_ok
+    agy_note = (
+        str(agy_token)
+        if agy_token_ok
+        else (
+            "OS keyring (service=gemini, username=antigravity)"
+            if agy_keyring_ok
+            else str(agy_state)
+        )
+    )
+    rows.append(("agy auth", agy_auth_ok, agy_note))
     kiro_db = kiro_data_dir(cfg.home) / "data.sqlite3"
     rows.append(
         (
@@ -1898,10 +1917,17 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # The fork-PR preflight below is scoped to these so a `--only review` worker is never blocked by it.
     uses_fork = any(_bubble(s, opts) for s in WORK_TASKS if want(opts.only, s) and s not in ("review", "overlap-scan"))
     if uses_bubble and opts.work_model == "agy" and not opts.dry_run:
-        raise Die(
-            "preflight: --agent agy is currently supported in host mode only (drop --bubble); "
-            "Antigravity CLI is not bundled in the Bubble container image"
-        )
+        if not bubble_supports_allow_domain():
+            raise Die(
+                "preflight: --agent agy with --bubble requires Bubble `--allow-domain` support. "
+                f"Update Bubble with `uv tool install --force {BUBBLE_REPO}` or point $TAUCETI_BUBBLE at an updated install."
+            )
+        _resolve_agy_bubble_binary()
+        if _read_agy_oauth_token(cfg) is None:
+            raise Die(
+                "preflight: --agent agy with --bubble needs an Antigravity OAuth token "
+                "(sign in with `agy`, or set $TAUCETI_AGY_HOME with .gemini/antigravity-cli/antigravity-oauth-token)"
+            )
     if uses_bubble and not opts.dry_run and not _have("incus"):
         raise Die(
             "preflight: the bubble sandbox needs a working Incus runtime, but `incus` is not on PATH.\n"

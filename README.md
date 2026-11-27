@@ -508,7 +508,7 @@ rather than wandering onto other work.
 | `auto` (default) | Codex (`gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-5`, high) fallback | subscription, paced |
 | `codex` | `gpt-6.1-sol`, high effort; Luna fallback if Sol is unavailable | subscription, paced |
 | `claude` | `claude-opus-5-5`, high effort | subscription, paced |
-| `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; model IDs carry effort tiers; host mode, explicit-only) | subscription, paced (`agy -p /usage`) |
+| `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; model IDs carry effort tiers; explicit-only) | subscription, paced (`agy -p /usage`) |
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
 | `deepseek` | `deepseek/deepseek-v4-pro` via OpenRouter + [`pi`](https://github.com/badlogic/pi-mono) | pay-per-token (`OPENROUTER_API_KEY`) |
 | `minimax` | `minimax/minimax-m3` via OpenRouter + `pi` | pay-per-token (`OPENROUTER_API_KEY`) |
