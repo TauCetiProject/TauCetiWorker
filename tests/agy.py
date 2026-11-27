@@ -415,6 +415,62 @@ with tempfile.TemporaryDirectory() as d:
         except tc.Die as e:
             check("preflight rejects --agent agy --bubble without OAuth token", "OAuth" in str(e), str(e))
 
+    # _agy_token_remaining_seconds parses RFC3339 nanosecond timestamps and Z
+    nano_ts = datetime.fromtimestamp(time.time() + 1800, tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.123456789+00:00")
+    rem_nano = agents._agy_token_remaining_seconds(json.dumps({"token": {"expiry": nano_ts}}))
+    rem_z = agents._agy_token_remaining_seconds(json.dumps({"token": {"expiry": iso(1200)}}))
+    check(
+        "_agy_token_remaining_seconds parses RFC3339 nanoseconds and Z",
+        rem_nano is not None and 1700 < rem_nano < 1900 and rem_z is not None and 1100 < rem_z < 1300,
+        f"rem_nano={rem_nano!r} rem_z={rem_z!r}",
+    )
+
+    # _refresh_agy_oauth_token_for_bubble skips subprocess when remaining >= 2700s
+    fresh_raw = json.dumps({"token": {"access_token": "cur", "refresh_token": "ref", "expiry": iso(3500)}})
+    with patch.object(agents.subprocess, "run", side_effect=AssertionError("unexpected refresh")):
+        check(
+            "_refresh_agy_oauth_token_for_bubble skips refresh when TTL >= 2700s",
+            agents._refresh_agy_oauth_token_for_bubble(fresh_raw) == fresh_raw,
+        )
+
+    # _refresh_agy_oauth_token_for_bubble refreshes in an isolated HOME when remaining < 2700s
+    aging_raw = json.dumps({"token": {"access_token": "old", "refresh_token": "ref", "expiry": iso(600)}})
+    renewed_raw = json.dumps({"token": {"access_token": "new", "refresh_token": "ref2", "expiry": iso(3599)}})
+    seen_refresh = {}
+
+    def fake_refresh(cmd, *, env=None, **_kw):
+        seen_refresh["cmd"] = cmd
+        seen_refresh["env"] = dict(env or {})
+        tf = Path(env["HOME"]) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        seen_refresh["staged"] = json.loads(tf.read_text(encoding="utf-8"))
+        tf.write_text(renewed_raw, encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with patch.object(agents.subprocess, "run", side_effect=fake_refresh):
+        got_refreshed = agents._refresh_agy_oauth_token_for_bubble(aging_raw)
+    check(
+        "_refresh_agy_oauth_token_for_bubble refreshes aging token without host keyring",
+        got_refreshed == renewed_raw
+        and seen_refresh.get("env", {}).get("DBUS_SESSION_BUS_ADDRESS") == "unix:path=/nonexistent/dbus"
+        and seen_refresh.get("staged", {}).get("token", {}).get("expiry") == "2020-01-01T00:00:00Z"
+        and seen_refresh.get("staged", {}).get("token", {}).get("access_token") == "",
+    )
+
+    # _refresh_agy_oauth_token_for_bubble fails closed if expired and falls back if still valid
+    expired_raw = json.dumps({"token": {"access_token": "exp", "refresh_token": "ref", "expiry": iso(-60)}})
+    with patch.object(
+        agents.subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="refresh failed")
+    ):
+        try:
+            agents._refresh_agy_oauth_token_for_bubble(expired_raw)
+            check("_refresh_agy_oauth_token_for_bubble raises Die when expired and refresh fails", False)
+        except tc.Die as e:
+            check("_refresh_agy_oauth_token_for_bubble raises Die when expired and refresh fails", "expired" in str(e))
+        check(
+            "_refresh_agy_oauth_token_for_bubble keeps valid token on refresh error",
+            agents._refresh_agy_oauth_token_for_bubble(aging_raw) == aging_raw,
+        )
+
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")
 sys.exit(1 if fails else 0)

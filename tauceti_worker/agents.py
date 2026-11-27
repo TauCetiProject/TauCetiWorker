@@ -20,6 +20,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -2250,6 +2251,7 @@ AGY_BUBBLE_DOMAINS = (
     "oauth2.googleapis.com",
     "www.googleapis.com",
 )
+_AGY_BUBBLE_MIN_TOKEN_TTL_S = 2700
 _AGY_STAGE_META_FILES = ("installation_id", "jetski_state.pbtxt", "jetbox_summaries_proto.pb")
 
 
@@ -2641,6 +2643,105 @@ def _read_agy_oauth_token(cfg: Config) -> str | None:
     return _agy_keyring_token()
 
 
+def _agy_token_remaining_seconds(raw: str) -> float | None:
+    """Return seconds remaining until the snapshotted Antigravity access token expires."""
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    token = parsed.get("token") if isinstance(parsed, dict) else None
+    expiry = token.get("expiry") if isinstance(token, dict) else None
+    if not isinstance(expiry, str) or not expiry.strip():
+        return None
+    normalized = re.sub(r"(\.\d{6})\d+", r"\1", expiry.strip())
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (dt - datetime.now(timezone.utc)).total_seconds()
+
+
+def _refresh_agy_oauth_token_for_bubble(
+    raw: str, *, min_remaining_s: float = _AGY_BUBBLE_MIN_TOKEN_TTL_S
+) -> str:
+    """Refresh an aging Antigravity OAuth snapshot on the host before staging into Bubble.
+
+    Bubble resolves ``oauth2.googleapis.com`` once at container launch into static /32 iptables
+    rules, so an in-container refresh near expiry can fail once Google DNS rotates. Refreshing in a
+    DBus-isolated temp HOME before launch buys a fresh ~60m window without touching host state.
+    """
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    tok = parsed.get("token") if isinstance(parsed, dict) else None
+    refresh_tok = tok.get("refresh_token") if isinstance(tok, dict) else None
+    if not isinstance(refresh_tok, str) or not refresh_tok:
+        return raw
+
+    remaining = _agy_token_remaining_seconds(raw)
+    if remaining is not None and remaining >= min_remaining_s:
+        return raw
+
+    forced = json.loads(raw)
+    forced["token"]["access_token"] = ""
+    forced["token"]["expiry"] = "2020-01-01T00:00:00Z"
+
+    raw_cmd = os.environ.get("TAUCETI_AGY_CMD")
+    base = shlex_split(raw_cmd if raw_cmd is not None else AGY_CMD) or ["agy"]
+    reason = ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="tauceti-agy-refresh-") as td:
+            td_path = Path(td)
+            gem_dir = td_path / ".gemini"
+            auth_dir = gem_dir / "antigravity-cli"
+            gem_dir.mkdir(mode=0o700)
+            os.chmod(gem_dir, 0o700)
+            auth_dir.mkdir(mode=0o700)
+            os.chmod(auth_dir, 0o700)
+            tf = auth_dir / "antigravity-oauth-token"
+            tf.write_text(json.dumps(forced), encoding="utf-8")
+            os.chmod(tf, 0o600)
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": td,
+                "LANG": os.environ.get("LANG", "C.UTF-8"),
+                "CI": "1",
+                "XDG_RUNTIME_DIR": td,
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent/dbus",
+            }
+            proc = subprocess.run(
+                [*base, "models"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0 and tf.is_file():
+                refreshed = _parse_agy_token_json(tf.read_text(encoding="utf-8", errors="replace"))
+                if refreshed is not None:
+                    new_remaining = _agy_token_remaining_seconds(refreshed)
+                    if new_remaining is not None and (remaining is None or new_remaining > remaining):
+                        return refreshed
+                reason = "refreshed token missing or unrenewed"
+            else:
+                detail = ends(proc.stderr or proc.stdout, 200) or f"exit {proc.returncode}"
+                reason = f"`agy models` failed ({detail})"
+    except (OSError, subprocess.SubprocessError) as e:
+        reason = str(e)
+
+    if remaining is not None and remaining <= 0:
+        raise Die(
+            "Antigravity OAuth access token is expired and host refresh failed before Bubble launch; "
+            "re-authenticate with `agy` and retry"
+        )
+    log(f"agy: host OAuth pre-refresh did not complete ({reason}); staging existing token")
+    return raw
+
+
 def _resolve_agy_bubble_binary() -> Path:
     """Locate the Linux ELF `agy` binary to mount read-only into Bubble."""
     override = (os.environ.get("TAUCETI_AGY_LINUX_BIN") or "").strip()
@@ -2679,16 +2780,16 @@ def _stage_agy_creds_for_bubble(cfg: Config) -> Path:
     cfg.state.mkdir(parents=True, exist_ok=True)
     for stale in cfg.state.glob("bubble-agy-seed-*"):
         shutil.rmtree(stale, ignore_errors=True)
-    seed_root = Path(tempfile.mkdtemp(prefix="bubble-agy-seed-", dir=cfg.state))
-    os.chmod(seed_root, 0o700)
     token = _read_agy_oauth_token(cfg)
     if token is None:
-        shutil.rmtree(seed_root, ignore_errors=True)
         raise Die(
             "Antigravity (--agent agy) with --bubble requires an OAuth credential "
             "(sign in with `agy` on the host keyring, or provide "
             "$TAUCETI_AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token)"
         )
+    token = _refresh_agy_oauth_token_for_bubble(token)
+    seed_root = Path(tempfile.mkdtemp(prefix="bubble-agy-seed-", dir=cfg.state))
+    os.chmod(seed_root, 0o700)
     agy_home = seed_root / "agy-home"
     agy_home.mkdir(mode=0o755)
     os.chmod(agy_home, 0o755)
