@@ -195,6 +195,42 @@ class ObservabilityTests(unittest.TestCase):
                     rs.update_status(path, **lifecycle)
                     self.assertEqual(sync.call_count, 1)
 
+    def test_status_carries_budget_session_lists_as_counts(self):
+        sessions = [{"id": f"s{i}", "status": "provisional", "reserve": "0.01"} for i in range(3)]
+        snapshot = dict(
+            balance="5",
+            pending="0.03",
+            grant_rate="1",
+            waiting=[],
+            cooldowns={},
+            active_sessions=sessions,
+            unresolved=[],
+            provisional=[s["id"] for s in sessions],
+        )
+        compact = dict(
+            balance="5",
+            pending="0.03",
+            grant_rate="1",
+            waiting=[],
+            cooldowns={},
+            active_sessions_count=3,
+            unresolved_count=0,
+            provisional_count=3,
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "status.json"
+            with patch.dict(os.environ, {rs.STATUS_ENV: str(path)}):
+                rs.report_runtime("running", budget=snapshot)
+            self.assertEqual(rs.read_json(path)["budget"], compact)
+            self.assertEqual(len(snapshot["active_sessions"]), 3, "the caller's snapshot is not changed")
+            # A status written before the lists were dropped shrinks at its next update.
+            rs.atomic_json(path, dict(state="waiting-budget", budget=snapshot))
+            rs.update_status(path, heartbeat_at=100)
+            self.assertEqual(rs.read_json(path)["budget"], compact)
+            self.assertEqual(rs.read_json(path)["state"], "waiting-budget")
+            rs.update_status(path, heartbeat_at=200)
+            self.assertEqual(rs.read_json(path)["budget"], compact)
+
     def test_metrics_lock_cache_and_proxy_failures_do_not_block_requests(self):
         with tempfile.TemporaryDirectory() as raw, patch.dict(os.environ, {"TAUCETI_GITHUB_SHARED_DIR": raw}):
             with (Path(raw) / "accounting.lock").open("a+") as lock:
