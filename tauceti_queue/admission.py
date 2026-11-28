@@ -134,13 +134,17 @@ def relevant_comment(comment, *, native=False):
     )
 
 
+HUMAN_APPROVAL_KINDS = frozenset({"issue_comment", "pull_request_review"})  # commands.run_comment contexts
+
+
 def human_approval(row, head):
-    """Whether `row` is a person's approval of `head`: not the review App's, nor admission's own."""
+    """Whether `row` is a person's approval of `head`, made by a `bors` comment or review. The review
+    App's, eligibility's and admission's own approvals are not."""
     if not row or row.get("head_sha") != head:
         return False
     evidence = row.get("evidence")
     evidence = loads(evidence, {}) if isinstance(evidence, str) else evidence
-    return isinstance(evidence, dict) and evidence.get("kind") not in (None, "review_app", "admission_policy")
+    return isinstance(evidence, dict) and evidence.get("kind") in HUMAN_APPROVAL_KINDS
 
 
 def withdrawal_comment_body(repo, number, head, reason, comment, meta, rubrics):

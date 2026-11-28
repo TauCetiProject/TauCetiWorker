@@ -435,7 +435,12 @@ class AdmissionTests(unittest.TestCase):
         self.intake.run_once()
         self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
         self.assertEqual(self.withdrawn_comments(), [])
-        # Enabled, an approval admission itself made is still withdrawn silently.
+        # Enabled, an approval a machine made is still withdrawn silently.
+        self.controller.set_setting("withdrawal_comment_enabled", True, "test")
+        self.controller.approve(REPO, 1, head, "eligibility", evidence={"kind": "eligibility_check"})
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
+        self.assertEqual(self.withdrawn_comments(), [])
         self.controller.set_setting("withdrawal_comment_enabled", True, "test")
         self.ready()
         self.intake.invalidate(1)
