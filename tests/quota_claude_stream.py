@@ -304,6 +304,58 @@ q = quota("unwritable")
 q._raw_path("claude", "fp").mkdir(parents=True)
 check("a failed cache write is not reported stored", q.note_claude_stream_windows(windows, ID, time.time()), False)
 
+
+# A token renewed during a long run: pacing reads the CURRENT token's entry, so later readings follow
+# the renewal while the account id is unchanged, are dropped when it names another account, and keep
+# the launch fingerprint when the account is only known by its credential's location.
+def stored_fp(q, fp):
+    """The credential an entry was stored for (the file name carries it only outside the cache dir)."""
+    path = q._raw_path("claude", fp)
+    return json.loads(path.read_text()).get("fp") if path.exists() else None
+
+
+def renewed(prefix, oauth, account_key=None):
+    q = quota(prefix)
+    q._claude_creds = lambda: (oauth, False)
+    if account_key is not None:
+        q._claude_account_key = lambda _oauth=None: account_key
+    return q
+
+
+LAUNCH = ("fp-launch", "account:A")
+q = renewed("renewed", {"accessToken": "renewed-token", "accountUuid": "A"})
+check("a renewal on the same account is followed", q.note_claude_stream_windows(windows, LAUNCH, time.time()), True)
+check("stored under the renewed token", stored_fp(q, q._fingerprint("renewed-token")), q._fingerprint("renewed-token"))
+
+q = renewed("switched", {"accessToken": "other-token", "accountUuid": "B"})
+check("another account's login drops it", q.note_claude_stream_windows(windows, LAUNCH, time.time()), False)
+check("nothing stored for that login", stored_fp(q, q._fingerprint("other-token")), None)
+check("nor under the launch token", stored_fp(q, "fp-launch"), None)
+
+q = renewed("by-location", {"accessToken": "renewed-token"}, account_key="creds:/somewhere")
+by_location = ("fp-launch", "creds:/somewhere")
+check("a location key keeps the launch token", q.note_claude_stream_windows(windows, by_location, time.time()), True)
+check("stored under the launch token", stored_fp(q, "fp-launch"), "fp-launch")
+
+q = renewed("unreadable", None)
+q._claude_creds = lambda: (_ for _ in ()).throw(OSError("unreadable"))
+check(
+    "an unreadable credential keeps the launch token", q.note_claude_stream_windows(windows, LAUNCH, time.time()), True
+)
+check("stored under the launch token", stored_fp(q, "fp-launch"), "fp-launch")
+
+# The credential is looked at again only after CLAUDE_STREAM_CREDS_RECHECK_S.
+creds = {"accessToken": "renewed-token", "accountUuid": "A"}
+q = renewed("recheck", creds)
+check("first renewal followed", q._claude_stream_fp(*LAUNCH), q._fingerprint("renewed-token"))
+creds["accessToken"] = "second-token"
+check("within the recheck interval", q._claude_stream_fp(*LAUNCH), q._fingerprint("renewed-token"))
+q._claude_stream_creds = (
+    q._claude_stream_creds[0] - quota_module.CLAUDE_STREAM_CREDS_RECHECK_S,
+    *q._claude_stream_creds[1:],
+)
+check("after it", q._claude_stream_fp(*LAUNCH), q._fingerprint("second-token"))
+
 # The renderer hands each reading to its callback and renders exactly as before.
 seen = []
 renderer = AgentTranscriptRenderer("claude", on_rate_limit=seen.append)

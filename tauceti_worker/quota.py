@@ -620,6 +620,11 @@ def _claude_readings(payload: dict, now: float | None = None) -> list[Reading]:
     return [_claude_window_reading(payload, w, now) for w in ("session", "weekly")]
 
 
+# How long a Claude agent's stream reuses one look at the paced credential before checking again for a
+# renewed token. A macOS Keychain read is a subprocess, too costly for every rate_limit_event.
+CLAUDE_STREAM_CREDS_RECHECK_S = 60
+
+
 def _claude_stream_payload(windows: object, observed_at: float) -> dict | None:
     """Claude Code's `rate_limit_info.unifiedWindows`, rewritten in the usage endpoint's flat shape
     (`five_hour` / `seven_day`, each `{utilization: percent, resets_at: ISO-8601}`), or None when it
@@ -1477,8 +1482,9 @@ class Quota:
         return source, value
 
     def claude_stream_identity(self, agent_env: dict) -> tuple[str, str] | None:
-        """(credential fingerprint, account key) from ONE credential snapshot, frozen at launch so a
-        later rotation or account switch cannot receive this run's readings. None when unavailable,
+        """(credential fingerprint, account key) from ONE credential snapshot, frozen at launch so an
+        account switch cannot receive this run's readings (a renewal on the same account can; see
+        _claude_stream_fp). None when unavailable,
         or when the agent's own credential is not tied to that account: an agent authenticating with
         $CLAUDE_CODE_OAUTH_TOKEN, or a separate usage login whose account is not verified to be the
         agents'. Never raises, since stream sharing must not become a launch dependency."""
@@ -1492,6 +1498,32 @@ class Quota:
             return (fp, self._claude_account_key(oauth)) if fp else None
         except Exception:
             return None
+
+    def _claude_stream_fp(self, launch_fp: str, account: str) -> str | None:
+        """The credential fingerprint a stream reading is stored under, or None to drop it.
+
+        Pacing looks a reading up by the CURRENT token's fingerprint, so a token renewed during a long
+        run would strand every later reading under the launch fingerprint. Follow a renewal only when
+        both the launch account and the current one are provider account ids and they match; a
+        different id means the login changed, and this run's readings must not describe it. Keep the
+        launch fingerprint when the credential is unreadable or names no provider id: a key derived
+        from the credential's location cannot tell a renewal from a login to another account.
+        Rechecked at most every CLAUDE_STREAM_CREDS_RECHECK_S. Never raises."""
+        now = time.time()
+        cached = getattr(self, "_claude_stream_creds", None)
+        if cached is None or now - cached[0] >= CLAUDE_STREAM_CREDS_RECHECK_S:
+            try:
+                oauth, _ = self._claude_creds()
+                cached = (now, self._fingerprint((oauth or {}).get("accessToken")), self._claude_account_key(oauth))
+            except Exception:
+                cached = (now, None, None)
+            self._claude_stream_creds = cached
+        _, current, key = cached
+        if not current or current == launch_fp or not account.startswith("account:"):
+            return launch_fp
+        if not isinstance(key, str) or not key.startswith("account:"):
+            return launch_fp
+        return current if key == account else None
 
     @contextmanager
     def _try_usage_lock(self, account: str):
@@ -1529,7 +1561,8 @@ class Quota:
         need not ask the rate-limited usage endpoint. Returns whether it was stored.
 
         `identity` comes from claude_stream_identity() at launch; the entry is keyed by that credential,
-        exactly like an endpoint reading for the same token. The reading must describe both gating
+        or by its renewal on the same account (see _claude_stream_fp), exactly like an endpoint reading
+        for the same token. The reading must describe both gating
         windows with clocks still running, and is then judged like an endpoint reading (TTL, resets,
         pacing). It is written only under the endpoint fetcher's lock, never waiting for it, so the
         stream keeps draining and a busy lock just skips this reading. Under that lock it never replaces
@@ -1538,7 +1571,10 @@ class Quota:
         rejection. It does not end a usage-endpoint cooldown."""
         if not identity:
             return False
-        fp, account = identity
+        launch_fp, account = identity
+        fp = self._claude_stream_fp(launch_fp, account)
+        if not fp:
+            return False
         observed_at = time.time() if observed_at is None else observed_at
         payload = _claude_stream_payload(windows, observed_at)
         if payload is None:
