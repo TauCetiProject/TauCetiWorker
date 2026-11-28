@@ -1043,6 +1043,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `admission_evidence_mode` | `off` | `off`, `shadow` or `events`; see "Admission evidence shadow" below |
 | `admission_local_merge_base` | `false` | true takes a GitHub PR's merge base from the local clone when it is complete and the merge base is unique there, instead of the compare API; `status.admission.merge_base_sources` counts both |
 | `admission_insertion_check` | `false` | true re-reads a GitHub PR's admission inputs (one GraphQL call) before its approved head joins a batch, and holds the insertion unless they match what admission evaluated |
+| `withdrawal_comment_enabled` | `false` | true posts one comment per head when the review policy withdraws a person's approval, linking the scoreboard and naming its missing and non-green rows; false withdraws silently |
 | `membership_label` | `bors-staging` | text |
 | `repaired_label` | `repaired-in-queue` | text; empty disables |
 | `insertion_probe_budget_seconds` | `20` | integer, at least 0 |

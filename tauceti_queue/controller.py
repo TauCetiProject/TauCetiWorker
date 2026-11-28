@@ -192,6 +192,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # admission inputs (one GraphQL call) and hold the insertion unless they still match what
     # admission evaluated. False keeps today's local check only.
     "admission_insertion_check": False,
+    # Decision 243: when the review policy withdraws a human approval, say why on the PR, once per
+    # head (`AdmissionPoller._withdrawal_comment`). False withdraws silently, as before.
+    "withdrawal_comment_enabled": False,
     "membership_label": "bors-staging",
     # Added to a landed member whose commit the queue modified (one with an edit summary in its landing
     # comment); created in the repository on first use. Empty disables it.
