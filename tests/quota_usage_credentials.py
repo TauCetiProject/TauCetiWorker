@@ -202,8 +202,14 @@ def cases():
             prov = quota.claude(renew=True)
         check("an expired usage login is rotated once", post.call_count, 1)
         check("the rotation lands in the usage login", access(usage_file), "fresh-usage")
-        check("the same call reads usage with the fresh token", seen, ["Bearer fresh-usage"])
+        # A refresh stays on the same account, so the reading taken moments before carries over to the
+        # new token and the renewing call needs no usage request (see Quota._carry_claude_reading).
+        check("the reading carries over to the fresh token without a usage request", seen, [])
         check("the provider is usable", prov.available, True)
+        quota._raw_path("claude", tc.Quota._fingerprint("fresh-usage")).unlink()
+        with usage:
+            quota.claude()
+        check("a later read uses the fresh token", seen, ["Bearer fresh-usage"])
         check("the agents' credential files are untouched", [f.read_bytes() for f in agent_files], before)
         check("the agents' published mirror is not written", agent_mirror.exists(), False)
     finally:

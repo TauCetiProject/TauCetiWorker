@@ -657,6 +657,15 @@ def _claude_stream_payload(windows: object, observed_at: float) -> dict | None:
     return payload
 
 
+def _claude_access_token(path: object) -> str | None:
+    """The access token in a Claude credential file, or None. Never raises."""
+    try:
+        token = _as_dict(_as_dict(_read_json_file(Path(path))).get("claudeAiOauth")).get("accessToken")
+    except (TypeError, ValueError, OSError):
+        return None
+    return token if isinstance(token, str) and token else None
+
+
 def _claude_valid_until(readings: list[Reading], observed_at: float) -> float | None:
     """Share well-formed active/idle observations until TTL or an original active reset.
 
@@ -1484,10 +1493,10 @@ class Quota:
     def claude_stream_identity(self, agent_env: dict) -> tuple[str, str] | None:
         """(credential fingerprint, account key) from ONE credential snapshot, frozen at launch so an
         account switch cannot receive this run's readings (a renewal on the same account can; see
-        _claude_stream_fp). None when unavailable,
-        or when the agent's own credential is not tied to that account: an agent authenticating with
-        $CLAUDE_CODE_OAUTH_TOKEN, or a separate usage login whose account is not verified to be the
-        agents'. Never raises, since stream sharing must not become a launch dependency."""
+        _claude_stream_fp). None when unavailable, or when the agent's own credential is not tied to
+        that account: an agent authenticating with $CLAUDE_CODE_OAUTH_TOKEN, or a separate usage login
+        whose account is not verified to be the agents'. Never raises, since stream sharing must not
+        become a launch dependency."""
         try:
             if str(agent_env.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip() or (
                 claude_usage_credentials() is not None and not claude_usage_identity_verified(self.cfg)
@@ -1504,24 +1513,27 @@ class Quota:
 
         Pacing looks a reading up by the CURRENT token's fingerprint, so a token renewed during a long
         run would strand every later reading under the launch fingerprint. Follow a renewal only when
-        both the launch account and the current one are provider account ids and they match; a
-        different id means the login changed, and this run's readings must not describe it. Keep the
-        launch fingerprint when the credential is unreadable or names no provider id: a key derived
-        from the credential's location cannot tell a renewal from a login to another account.
-        Rechecked at most every CLAUDE_STREAM_CREDS_RECHECK_S. Never raises."""
+        the current credential names a provider ACCOUNT id (not an organization or email, which several
+        accounts can share) and the launch account key is that same id; any other id means the login
+        changed, or cannot be shown not to have, and this run's readings must not describe it. Keep the
+        launch fingerprint when the credential is unreadable or names no account id, or when the launch
+        account is only known by the credential's location, which cannot tell a renewal from a login to
+        another account. Rechecked at most every CLAUDE_STREAM_CREDS_RECHECK_S. Never raises."""
         now = time.time()
         cached = getattr(self, "_claude_stream_creds", None)
         if cached is None or now - cached[0] >= CLAUDE_STREAM_CREDS_RECHECK_S:
             try:
                 oauth, _ = self._claude_creds()
-                cached = (now, self._fingerprint((oauth or {}).get("accessToken")), self._claude_account_key(oauth))
+                ids = [(oauth or {}).get(k) for k in ("accountUuid", "account_uuid", "accountId")]
+                key = next((f"account:{i}" for i in ids if isinstance(i, str) and i), None)
+                cached = (now, self._fingerprint((oauth or {}).get("accessToken")), key)
             except Exception:
                 cached = (now, None, None)
             self._claude_stream_creds = cached
         _, current, key = cached
         if not current or current == launch_fp or not account.startswith("account:"):
             return launch_fp
-        if not isinstance(key, str) or not key.startswith("account:"):
+        if key is None:
             return launch_fp
         return current if key == account else None
 
@@ -2419,6 +2431,7 @@ class Quota:
             expiry = credential_refresh.expires_at(prov)
             if expiry is None or expiry > time.time() + CLAUDE_REFRESH_SKEW_S:
                 return False
+        before = _claude_access_token(prov.credentials)
         try:
             result = credential_refresh.refresh_if_due(
                 prov,
@@ -2431,8 +2444,42 @@ class Quota:
             return False
         if result == "refreshed":
             log(f"claude credential: access token renewed ({prov.credentials})")
+            self._carry_claude_reading(before, _claude_access_token(prov.credentials))
             return True
         return False
+
+    def _carry_claude_reading(self, old_token: str | None, new_token: str | None) -> bool:
+        """After this worker renewed its own token, keep the cached usage reading for the new one.
+
+        The cache is keyed by access token, so a renewal otherwise leaves the next pacing read nothing
+        but the rate-limited usage endpoint, and a 429 there would park the worker with no reading at
+        all. A refresh-token exchange returns a token for the same account, so the reading still
+        describes it and is judged exactly as before (its own fetch time, TTL and resets). Only under
+        the fetcher's lock, never waited for; never over an entry the new token already has; never
+        raises. A credential the endpoint rejected (HTTP 401) has no entry left to carry."""
+        try:
+            old, new = self._fingerprint(old_token), self._fingerprint(new_token)
+            if not old or not new or old == new:
+                return False
+            oauth, _ = self._claude_creds()
+            with self._try_usage_lock(self._claude_account_key(oauth)) as held:
+                if not held:
+                    return False
+                entry = _read_json_file(self._raw_path("claude", old))
+                if not isinstance(entry, dict) or entry.get("fp") != old or not isinstance(entry.get("payload"), dict):
+                    return False
+                if _read_json_file(self._raw_path("claude", new)) is not None:
+                    return False
+                return self._store_raw(
+                    "claude",
+                    entry["payload"],
+                    new,
+                    entry.get("valid_until"),
+                    entry.get("fetched_at"),
+                    entry.get("source"),
+                )
+        except Exception:
+            return False
 
     def claude(self, *, refresh: bool = False, renew: bool = False) -> Provider:
         result = self._claude_read(refresh=refresh, renew=renew)

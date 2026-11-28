@@ -7,6 +7,9 @@ seconds). Storing those readings where the usage-endpoint reading is cached lets
 decision skip the endpoint, which rate-limits per account. Dependency-free; no network.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import fcntl
 import json
 import os
@@ -331,6 +334,13 @@ q = renewed("switched", {"accessToken": "other-token", "accountUuid": "B"})
 check("another account's login drops it", q.note_claude_stream_windows(windows, LAUNCH, time.time()), False)
 check("nothing stored for that login", stored_fp(q, q._fingerprint("other-token")), None)
 check("nor under the launch token", stored_fp(q, "fp-launch"), None)
+
+# An organization (or email) is not an account: two logins in one organization share it, so a token
+# change under it is not followed as a renewal.
+q = renewed("by-organization", {"accessToken": "other-token", "organizationUuid": "ORG"})
+by_organization = ("fp-launch", "account:ORG")
+check("an organization id is not followed", q.note_claude_stream_windows(windows, by_organization, time.time()), True)
+check("so it stays under the launch token", stored_fp(q, "fp-launch"), "fp-launch")
 
 q = renewed("by-location", {"accessToken": "renewed-token"}, account_key="creds:/somewhere")
 by_location = ("fp-launch", "creds:/somewhere")
