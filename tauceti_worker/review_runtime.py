@@ -32,6 +32,15 @@ class ReviewRuntime:
         ]
 
 
+def engine_directory(cfg) -> Path:
+    """Where `resolve` keeps the review engine checkout; nothing is fetched or checked here."""
+    override = os.environ.get("TAUCETI_REVIEW_ENGINE_DIR")
+    if override:
+        return Path(override).resolve()
+    revision = os.environ.get("TAUCETI_REVIEW_REF")
+    return cfg.state / "refs" / ("review-engine" + ("-" + revision if revision else ""))
+
+
 def resolve(cfg):
     from .agents import fetch_ref
     from .constants import REVIEW
@@ -41,11 +50,7 @@ def resolve(cfg):
     revision = os.environ.get("TAUCETI_REVIEW_REF")
     if revision and not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise NoProgress("review engine revision must be an exact configured commit")
-    directory = (
-        Path(override).resolve()
-        if override
-        else cfg.state / "refs" / ("review-engine" + ("-" + revision if revision else ""))
-    )
+    directory = engine_directory(cfg)
     if not override:
         with shared_github_environment(required=False):
             if revision:
