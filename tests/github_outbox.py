@@ -208,6 +208,73 @@ with (
         )
         expected = "rejected" if payload.get("data") is None else "ambiguous"
         assert path.exists() and json.loads(path.read_text())["status"] == expected
+    # `--include` prints headers before the body, and every GitHub response lists Retry-After in
+    # Access-Control-Expose-Headers. A validation failure sent that way is still final, and its
+    # stated reason is kept with the archived intent.
+    thread = [
+        "gh",
+        "api",
+        "-X",
+        "POST",
+        "/repos/org/repo/pulls/40976/comments",
+        "-f",
+        "body=finding",
+        "-f",
+        "commit_id=" + "a" * 40,
+        "-f",
+        "path=Quotient.lean",
+        "-f",
+        "subject_type=file",
+        "--include",
+    ]
+    reason = {
+        "message": "Validation Failed",
+        "errors": [{"resource": "PullRequestReviewComment", "code": "custom", "message": "fixture reason"}],
+    }
+    headers = (
+        "HTTP/2.0 422 Unprocessable Entity\r\n"
+        "Access-Control-Expose-Headers: ETag, Link, Location, Retry-After, X-RateLimit-Limit\r\n"
+        "X-Ratelimit-Remaining: 4946\r\n\r\n"
+    )
+    path = outbox.prepare(thread, env, tmp)
+    outbox.finish(
+        path,
+        subprocess.CompletedProcess(thread, 1, headers + json.dumps(reason), "gh: Validation Failed (HTTP 422)"),
+        [{"status": 422, "method": "POST", "remaining": 4946}],
+    )
+    assert not path.exists(), json.loads(path.read_text())
+    archived = json.loads(path.with_suffix(".failed").read_text())
+    assert archived["http_statuses"] == [422] and archived["github_message"] == "Validation Failed"
+    assert archived["github_errors"][0]["message"] == "fixture reason"
+    path.with_suffix(".failed").unlink()
+    # A real throttle answered with --include still waits, as the transport classified it.
+    throttle = {
+        "message": "Validation Failed",
+        "errors": [{"resource": "PullRequestReviewComment", "code": "custom", "message": "was submitted too quickly"}],
+    }
+    assert tr.content_throttle(headers + json.dumps(throttle))
+    path = outbox.prepare(thread, env, tmp)
+    answer = subprocess.CompletedProcess(
+        thread, 1, headers + json.dumps(throttle), "gh: secondary rate limit; Retry-After: 60"
+    )
+    answer.github_content_throttle = answer.github_retry_safe = True
+    outbox.finish(path, answer, [{"status": 422, "method": "POST", "remaining": 4946}])
+    assert json.loads(path.read_text())["status"] == "rejected" and not path.with_suffix(".failed").exists()
+    path.unlink()
+    # A request timeout may succeed on retry, so it is kept, not archived.
+    path = outbox.prepare(thread, env, tmp)
+    outbox.finish(
+        path,
+        subprocess.CompletedProcess(thread, 1, headers.replace("422 Unprocessable Entity", "408") + "{}", ""),
+        [{"status": 408, "method": "POST", "remaining": 4946}],
+    )
+    assert path.exists() and not path.with_suffix(".failed").exists()
+    path.unlink()
+    assert (
+        outbox.response_body("HTTP/2.0 200 OK\nLink: next\n\n[1]HTTP/2.0 200 OK\nA: b\n\n[2]")
+        == "[1]HTTP/2.0 200 OK\nA: b\n\n[2]"
+    )
+    assert outbox.response_body("HTTP/2.0 422\r\nA: b\r\n\r\n{}") == "{}"
     # Previously retained permission denials must reconcile and release the worker too.
     path = outbox.prepare(resolve, env, tmp)
     outbox.finish(path, subprocess.CompletedProcess(resolve, 1, "", "lost response"), [])
