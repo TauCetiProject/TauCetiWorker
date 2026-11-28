@@ -247,7 +247,9 @@ def main():
                         answer = request(bridge, "provider-refusal", id=invocation, kind="credit")
                     except (OSError, RuntimeError, ValueError):
                         answer = {}
-                    if answer.get("stop"):
+                    # Emitted from the CLI's own evidence even if the bridge did not answer: the
+                    # engine must count this attempt as provider-down either way.
+                    if answer.get("stop") or config.get("phase") == "review":
                         # The review engine classifies this line as a local admission refusal, a
                         # provider-down kind, so it ends the round without publishing anything.
                         warning("tauceti-local-admission: provider credit balance exhausted")

@@ -940,7 +940,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     from .state_repair import retry_key
 
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
-    review_pause = None  # provider_pause.admit's answer, asked at the round's first review candidate
+    review_pause = None  # the last pause state logged this round, so it is logged once
     for stage, c in cascade(
         sv,
         stages,
@@ -1000,15 +1000,20 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             claim_collision = True
             declined.append((stage, c.pr))
             continue
+        probing = False
         if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
-            if review_pause is None:
-                # Once per round: every review this round selects needs the same provider.
-                review_pause = provider_pause.admit(w.cfg.wid)
-                if review_pause[1]:
-                    probing = "probing the provider after a credit refusal" if review_pause[0] else review_pause[1]
-                    log(f"  review: {probing}{'' if review_pause[0] else '; selecting other work'}")
-            if not review_pause[0]:
+            # Asked for every review candidate: a probe released by an earlier candidate may since
+            # have passed to a peer, and a lease may have run out.
+            allowed, why = provider_pause.admit(w.cfg.wid)
+            if not allowed:
+                if why != review_pause:
+                    log(f"  review: {why}; selecting other work")
+                review_pause = why
                 continue
+            probing = why == "probe"
+            if probing and review_pause != "probe":
+                log("  review: probing the Claude API after a credit refusal")
+                review_pause = "probe"
         if global_pick and c.pr:
             p = next((p for p in sv.open_prs if p.number == c.pr), None)
             areas = [label[8:] for label in p.labels if label.startswith("roadmap/")] if p else []
@@ -1016,7 +1021,12 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         collisions_before = getattr(getattr(w, "claims", None), "collisions", 0)
         w.review_claimed_by_peer = False
         try:
-            rc = dispatch(stage, w, sv, c, opts)
+            try:
+                rc = dispatch(stage, w, sv, c, opts)
+            finally:
+                if probing:
+                    # A probe the review settled is already gone; any other exit hands it on.
+                    provider_pause.release(w.cfg.wid)
         except ReviewSourceUnavailable as error:
             # One PR's source failing to fetch says nothing about the rest: spare peers the same
             # attempt and move on. Repeated failures in one round look like an outage; back off.
@@ -2316,17 +2326,22 @@ def _settle_review_provider_pause(w: Worker, pr: int, reviewers: str, rc: int) -
             paused = f"claude/api reviews paused host-wide for {left // 60}m {left % 60:02d}s"
         else:
             paused = "not paused host-wide (this review also uses another provider)"
+        posted = (
+            "The engine stopped without posting anything"
+            if rc == REVIEW_PROVIDER_DOWN_EXIT
+            else f"The engine exited with status {rc}"
+        )
         warn_red(
-            f"review #{pr}: the Anthropic API refused the review: {CREDIT_REFUSAL}. Nothing was posted, "
-            f"and this is NOT charged to the PR; {paused}. Reviews resume on their own once a probe "
-            f"succeeds after the account is refilled."
+            f"review #{pr}: the Anthropic API refused the review: {CREDIT_REFUSAL}. {posted}; this is "
+            f"NOT charged to the PR, and {paused}. Reviews resume on their own once a probe succeeds "
+            f"after the account is refilled."
         )
         raise NoProgress(f"review #{pr}: {CREDIT_REFUSAL} — machine-wide, not charged to the PR")
     if not pausing or provider_pause.state() is None:
         return
-    if provider_served():
-        if provider_pause.served(w.cfg.wid) is not None:
-            log(f"  review #{pr}: the Claude API served this review; claude/api reviews resume host-wide")
+    admitted_at = provider_served()
+    if admitted_at is not None and provider_pause.served(w.cfg.wid, admitted_at) is not None:
+        log(f"  review #{pr}: the Claude API served this review; claude/api reviews resume host-wide")
     else:
         provider_pause.release(w.cfg.wid)
 

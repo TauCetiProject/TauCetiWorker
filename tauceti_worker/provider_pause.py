@@ -10,7 +10,9 @@ refused provider and keep doing any other work, and one worker at a time probes 
 The interval starts at BASE_S and doubles with each refused probe, up to CAP_S. A probe the provider
 serves clears the record, so reviews resume on every worker with no manual step. A worker holds the
 probe for at most PROBE_LEASE_S; a probe that never reached the provider (a head that moved, a
-claim held by a peer) hands it back at once so another worker can probe.
+claim held by a peer) hands it back at once so another worker can probe. Only a call admitted after
+the latest refusal and served by the provider lifts the pause, so a review that was already running
+when the outage began cannot end it.
 
 The record lives in the host's API accounting directory (budget_dir), which every worker of the host
 shares. Its failures never stop work: an unreadable record reads as "not paused".
@@ -30,7 +32,7 @@ from .runtime_status import atomic_json
 
 BASE_S = 300
 CAP_S = 3600
-PROBE_LEASE_S = 900
+PROBE_LEASE_S = 1800
 
 # The provider this module pauses: the Claude CLI billed to the host's Anthropic API key.
 CLAUDE_API = "claude-api"
@@ -110,30 +112,44 @@ def refused(worker: str, provider: str = CLAUDE_API, *, now: float | None = None
     try:
         with _locked(provider) as path:
             record = _read(path)
+            holder, lease = (record or {}).get("probe_holder"), (record or {}).get("probe_until") or 0
+            other_probe = bool(holder) and holder != worker and lease > now
             if record is None:
                 record = {"provider": provider, "since": now, "interval": BASE_S, "refusals": 0}
                 record["until"] = now + BASE_S
-            elif record.get("probe_holder") == worker or now >= record["until"]:
+            elif holder == worker or (now >= record["until"] and not other_probe):
                 record["interval"] = min(CAP_S, max(BASE_S, int(record["interval"]) * 2))
                 record["until"] = now + record["interval"]
             record["refusals"] = int(record.get("refusals") or 0) + 1
             record["last_refusal"] = now
             record["last_worker"] = worker
-            record.pop("probe_holder", None)
-            record.pop("probe_until", None)
+            if not other_probe:
+                # Another worker's live probe keeps its lease; only its own outcome settles it.
+                record.pop("probe_holder", None)
+                record.pop("probe_until", None)
             atomic_json(path, record)
             return record
     except OSError:
         return None
 
 
-def served(worker: str, provider: str = CLAUDE_API) -> dict | None:
-    """The provider served a review: end the pause for every worker. Returns the cleared record."""
+def served(worker: str, admitted_at: float, provider: str = CLAUDE_API) -> dict | None:
+    """The provider served a call admitted at `admitted_at`: end the pause for every worker, unless
+    the call began before the latest refusal (it proves nothing about the account now). Returns
+    the cleared record, or None."""
     try:
         with _locked(provider) as path:
             record = _read(path)
-            if record is not None:
-                path.unlink(missing_ok=True)
+            if record is None:
+                return None
+            last = record.get("last_refusal")
+            if isinstance(last, (int, float)) and admitted_at <= last:
+                if record.get("probe_holder") == worker:
+                    record.pop("probe_holder", None)
+                    record.pop("probe_until", None)
+                    atomic_json(path, record)
+                return None
+            path.unlink(missing_ok=True)
             return record
     except OSError:
         return None

@@ -11,6 +11,7 @@ import shutil
 import stat
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -37,8 +38,13 @@ def credit_refused():
 
 
 def provider_served():
-    """Whether the current context launched a call the provider did not refuse for lack of credit."""
-    return bool(CURRENT_CONTEXT is not None and CURRENT_CONTEXT.launched and not CURRENT_CONTEXT.credit_refused)
+    """When the earliest call in the current context that exited successfully was admitted, or None.
+
+    Only a native exit 0 counts as the provider serving: a transport failure, another HTTP error or
+    a killed process proves nothing about the account's credit."""
+    if CURRENT_CONTEXT is None or CURRENT_CONTEXT.credit_refused or not CURRENT_CONTEXT.served:
+        return None
+    return min(CURRENT_CONTEXT.served)
 
 
 CREDIT_REFUSAL = "provider credit balance exhausted"
@@ -159,6 +165,8 @@ class ClaudeAPIContext:
         # Set when the provider refused a call for lack of credit. A review stops there: its later
         # calls would be refused identically (provider_pause pauses the host's reviews).
         self.credit_refused = False
+        self.admitted_at = {}  # invocation -> when it was admitted
+        self.served = []  # admission times of invocations whose native process exited 0
         self.previous_path = os.environ.get("PATH", "")
         self.previous_context = os.environ.get("TAUCETI_API_CONTEXT")
         self.previous_cmd = os.environ.get("TAUCETI_CLAUDE_CMD")
@@ -232,7 +240,14 @@ class ClaudeAPIContext:
         text = shim.read_text().replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1)
         shim.write_text(text)
         shim.chmod(0o700)
-        self.config = dict(command=real, key=str(keyfile), bridge=str(self.directory), wait=False, usage_dir=str(usage))
+        self.config = dict(
+            command=real,
+            key=str(keyfile),
+            bridge=str(self.directory),
+            wait=False,
+            usage_dir=str(usage),
+            phase=self.phase,
+        )
         if deadline := os.environ.get("TAUCETI_ROUND_DEADLINE"):
             # Sandboxed shims copy this config without the host environment; they bound capacity holds by it.
             self.config["deadline"] = float(deadline)
@@ -327,6 +342,7 @@ class ClaudeAPIContext:
                     self.errors.append("ledger write unavailable; work continued: " + answer["accounting_error"])
                 register(self.budget.directory, lifecycle)
                 self.invocations.add(invocation)
+                self.admitted_at.setdefault(invocation, time.time())
                 self.models[invocation] = request["model"]
                 self.blocked_reason = None
                 self.wait_state = None
@@ -356,6 +372,8 @@ class ClaudeAPIContext:
     def record(self, receipt):
         if receipt["id"] not in self.invocations:
             raise BudgetError("receipt has no admission in this bridge")
+        if receipt.get("outcome") == "exit:0" and receipt["id"] in self.admitted_at:
+            self.served.append(self.admitted_at[receipt["id"]])
         if receipt["outcome"] == "launch-failed":
             self.launch_failures.add(receipt["id"])
             self.wait_state = None

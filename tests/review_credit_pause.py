@@ -101,10 +101,16 @@ def fake_worker(state, wid="w1"):
 class Context:
     """Stands in for the round's ClaudeAPIContext in do_review."""
 
-    def __init__(self, *, refused=False, launched=True):
+    def __init__(self, *, refused=False, launched=True, served_at=None):
         self.credit_refused = refused
         self.launched = launched
+        # A served call is admitted now unless the test says when.
+        self.served = [time.time() if served_at is None else served_at] if launched and not refused else []
         self.blocked_reason = None
+
+    def failed(self):
+        self.served = []
+        return self
 
 
 class Base(unittest.TestCase):
@@ -196,6 +202,49 @@ class ShimDetection(Base):
             self.assertTrue(claude_api.provider_served())
             self.assertFalse(claude_api.credit_refused())
 
+    def test_the_review_marker_does_not_depend_on_the_bridge_answer(self):
+        from tauceti_worker import claude_api_client as client
+
+        events = FIXTURE.read_text()
+        root = self.root / "shim"
+        (root / "bridge" / "inbox").mkdir(parents=True)
+        (root / "config.json").write_text(
+            json.dumps(
+                {
+                    "key": "fake",
+                    "bridge": str(root / "bridge"),
+                    "command": ["fake-claude"],
+                    "usage_dir": str(root / "usage"),
+                    "phase": "review",
+                }
+            )
+        )
+
+        def request(directory, action, **fields):
+            if action == "admit":
+                return {"allowed": True, "id": fields["id"]}
+            if action == "provider-refusal":
+                raise RuntimeError("API accounting bridge unavailable")
+            return {"ok": True}
+
+        import contextlib
+        import io
+
+        native = types.SimpleNamespace(stdout=io.StringIO(events), wait=lambda: 1)
+        err = io.StringIO()
+        with (
+            patch.object(client, "__file__", str(root / "shim.py")),
+            patch.object(sys, "argv", ["claude", "-p", "hi", "--output-format", "stream-json"]),
+            patch.object(client, "api_environment", return_value={}),
+            patch.object(client, "authenticate"),
+            patch.object(client, "request", request),
+            patch.object(client.subprocess, "Popen", return_value=native),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(client.main(), 1)
+        self.assertIn("tauceti-local-admission: provider credit balance exhausted", err.getvalue())
+
     def test_credit_text_is_published_as_provider_unavailable(self):
         for line in (
             "Credit balance is too low",
@@ -233,6 +282,20 @@ class HostPause(Base):
         # A holder that vanished holds the probe for at most the lease.
         later = 1402 + provider_pause.PROBE_LEASE_S + 1
         self.assertEqual(provider_pause.admit("w3", now=later), (True, "probe"))
+
+    def test_a_late_refusal_keeps_another_workers_live_probe(self):
+        provider_pause.refused("w1", now=1000)
+        self.assertEqual(provider_pause.admit("w2", now=1400), (True, "probe"))
+        record = provider_pause.refused("w3", now=1401)  # a review that began before the pause ended
+        self.assertEqual((record["interval"], record["probe_holder"]), (300, "w2"))
+        self.assertEqual(provider_pause.refused("w2", now=1402)["interval"], 600, "the probe's own refusal")
+
+    def test_only_a_call_admitted_after_the_latest_refusal_lifts_the_pause(self):
+        provider_pause.refused("w1", now=1000)
+        self.assertIsNone(provider_pause.served("w2", 999), "a call already running at the refusal")
+        self.assertIsNotNone(provider_pause.state())
+        self.assertIsNotNone(provider_pause.served("w2", 1001))
+        self.assertIsNone(provider_pause.state())
 
     def test_only_claude_api_reviews_pause(self):
         self.assertTrue(provider_pause.applies("claude"))
@@ -272,6 +335,11 @@ class ReviewOutcomes(Base):
             self.assertIsNone(self.review(w, 7, Context(launched=False)))
         self.assertIsNotNone(provider_pause.state())
         self.assertNotIn("probe_holder", provider_pause.state())
+        self.assertEqual(provider_pause.admit("w1"), (True, "probe"))
+        # A call that failed some other way (transport, another HTTP error) is no evidence of recovery.
+        with self.assertRaises(NoProgress):
+            self.review(w, REVIEW_PROVIDER_DOWN_EXIT, Context(launched=True, served_at=None, refused=False).failed())
+        self.assertIsNotNone(provider_pause.state())
         self.assertEqual(provider_pause.admit("w1"), (True, "probe"))
         self.assertEqual(self.review(w, 0, Context()), 0)
         self.assertIsNone(provider_pause.state(), "the refill needs no manual step")
@@ -329,7 +397,7 @@ class RoundSelection(Base):
         result, calls = self.round([("review", 10)])
         self.assertIsInstance(result, NoProgress)
         self.assertEqual(calls, [], "no review starts while paused")
-        provider_pause.served("w9")
+        provider_pause.served("w9", time.time() + 1)
         result, calls = self.round([("review", 10), ("rebase", 20)])
         self.assertEqual((result, calls), (0, [("review", 10)]))
 
@@ -358,7 +426,7 @@ class Recovery(Base):
         # The account is refilled; the next probe is served, and every worker reviews again.
         clock[0] = provider_pause.state()["until"] + 1
         self.assertEqual([admit(w) for w in workers], [True, False, False])
-        self.assertEqual(self.review(workers[0], 0, Context()), 0)
+        self.assertEqual(self.review(workers[0], 0, Context(served_at=clock[0] + 1)), 0)
         self.assertIsNone(provider_pause.state())
         self.assertEqual([admit(w) for w in workers], [True, True, True])
         self.assertTrue(all(w.counters.read("review-err-42") == 0 for w in workers))
