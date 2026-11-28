@@ -222,6 +222,7 @@ class ObservabilityTests(unittest.TestCase):
             with patch.dict(os.environ, {rs.STATUS_ENV: str(path)}):
                 rs.report_runtime("running", budget=snapshot)
             self.assertEqual(rs.read_json(path)["budget"], compact)
+            self.assertEqual(len(snapshot["active_sessions"]), 3, "the caller's snapshot is not changed")
             # A status written before the lists were dropped shrinks at its next update.
             rs.atomic_json(path, dict(state="waiting-budget", budget=snapshot))
             rs.update_status(path, heartbeat_at=100)
