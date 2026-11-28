@@ -28,6 +28,7 @@ if TYPE_CHECKING:  # annotations only; importing at runtime would invert the lay
     from .work_units import RoundOpts, Worker
 
 from . import build_caches
+from .agy_oauth_proxy import AGY_OAUTH_NO_PROXY, AgyOAuthProxy, start_agy_oauth_proxy
 from .config import Config, Die, NoProgress, log, warn_red
 from .constants import (
     AGY_CMD,
@@ -2818,6 +2819,19 @@ def agent_cred_flags(work_model: str) -> list[str]:
     return ["--no-claude-credentials", "--no-claude-config", "--no-codex-credentials", "--no-codex-config"]
 
 
+def _agy_oauth_proxy_setup_shell() -> str:
+    """Shell snippet starting the in-container loopback OAuth proxy forwarder when mounted."""
+    return (
+        "if [ -S /opt/agy-oauth-proxy/p.sock ] && [ -f /opt/round/agy_oauth_proxy.py ]; then "
+        "python3 /opt/round/agy_oauth_proxy.py forward /opt/agy-oauth-proxy/p.sock /tmp/tauceti-agy-proxy.url "
+        ">/dev/null 2>&1 & "
+        "_i=0; while [ ! -s /tmp/tauceti-agy-proxy.url ] && [ \"$_i\" -lt 50 ]; do "
+        "sleep 0.05; _i=$((_i+1)); done; "
+        'if [ -s /tmp/tauceti-agy-proxy.url ]; then export TAUCETI_AGY_OAUTH_PROXY="$(cat /tmp/tauceti-agy-proxy.url)"; fi; '
+        "fi"
+    )
+
+
 def _codex_model() -> str:
     """Compatibility helper for callers that only need the resolved Codex model."""
     return resolve_authoring_profile("codex").model
@@ -2856,6 +2870,10 @@ def agent_inner_cmd(profile: AuthoringProfile | str) -> str:
             "{ echo 'Antigravity OAuth token missing in /opt/agy-home' >&2; exit 2; }; "
             'cp /opt/agy-home/* "$HOME/.gemini/antigravity-cli/"; '
             'chmod 600 "$HOME/.gemini/antigravity-cli/"*; '
+            f"{_agy_oauth_proxy_setup_shell()}; "
+            'if [ -n "${TAUCETI_AGY_OAUTH_PROXY:-}" ]; then '
+            f'export HTTPS_PROXY="$TAUCETI_AGY_OAUTH_PROXY" NO_PROXY={shlex.quote(AGY_OAUTH_NO_PROXY)}; '
+            "fi; "
             'export PATH="/opt/agy-bin:$PATH"; '
             f"python3 -c {shlex.quote(py_emit)} | "
             f"exec agy --input-format stream-json --output-format stream-json --model {shlex.quote(profile.model)}"
@@ -3124,6 +3142,7 @@ def run_in_bubble(
     uses_agy = _uses_agy_credentials(cred_model)
     echo_mode = bool(os.environ.get("TAUCETI_AGENT_ECHO"))
     agy_seed: Path | None = None
+    agy_oauth_proxy: AgyOAuthProxy | None = None
     domain_flags: list[str] = []
 
     _bubble_pop(cfg, env)  # clear any container a SIGKILLed prior round left behind
@@ -3137,6 +3156,7 @@ def run_in_bubble(
         f"{local_lint_cache}:/opt/local-lint-cache:rw",
     ]
     if uses_agy:
+        shutil.copy(Path(__file__).with_name("agy_oauth_proxy.py"), rounddir / "agy_oauth_proxy.py")
         domain_flags = [flag for d in AGY_BUBBLE_DOMAINS for flag in ("--allow-domain", d)]
         if echo_mode:
             raw_agy_cmd = os.environ.get("TAUCETI_AGY_CMD")
@@ -3162,6 +3182,11 @@ def run_in_bubble(
             agy_seed = _stage_agy_creds_for_bubble(cfg)
             if getattr(w, "rc", None) is not None:
                 w.rc.add_cleanup(lambda p=agy_seed: shutil.rmtree(p, ignore_errors=True))
+            agy_oauth_proxy = start_agy_oauth_proxy()
+            if agy_oauth_proxy is not None:
+                if getattr(w, "rc", None) is not None:
+                    w.rc.add_cleanup(agy_oauth_proxy.stop)
+                mount_flags += ["--mount", f"{agy_oauth_proxy.mount_dir}:/opt/agy-oauth-proxy:ro"]
             mount_flags += [
                 "--mount",
                 f"{agy_seed / 'agy-home'}:/opt/agy-home:ro",
@@ -3408,6 +3433,8 @@ def run_in_bubble(
         try:
             cleanup_bubble()  # confirm this bridge's container stopped even on an exception
         finally:
+            if agy_oauth_proxy is not None:
+                agy_oauth_proxy.stop()
             if claude_seed is not None:
                 shutil.rmtree(claude_seed, ignore_errors=True)
             if agy_seed is not None:
@@ -3790,6 +3817,7 @@ def _review_in_bubble_with(
                 "{ echo 'Antigravity OAuth token missing in /opt/agy-home' >&2; exit 2; }",
                 "cp /opt/agy-home/* /home/user/.gemini/antigravity-cli/",
                 "chmod 600 /home/user/.gemini/antigravity-cli/*",
+                _agy_oauth_proxy_setup_shell(),
                 'export PATH="/opt/agy-bin:$PATH" TAUCETI_AGY_DISABLE_INNER_SANDBOX=1',
             ]
         setup_parts.append(f"exec {inner}")

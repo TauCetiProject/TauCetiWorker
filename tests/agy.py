@@ -11,9 +11,13 @@ import io
 import json
 import os
 import shutil
+import socket
+import socketserver
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -24,7 +28,7 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import tauceti_worker as tc
-from tauceti_worker import agents, quota, quota_wait, work_units
+from tauceti_worker import agents, agy_oauth_proxy, quota, quota_wait, work_units
 from tauceti_worker.transcript import AgentTranscriptRenderer
 
 fails = 0
@@ -470,6 +474,120 @@ with tempfile.TemporaryDirectory() as d:
             "_refresh_agy_oauth_token_for_bubble keeps valid token on refresh error",
             agents._refresh_agy_oauth_token_for_bubble(aging_raw) == aging_raw,
         )
+
+    # 7. AgyOAuthProxy allowlist, loopback forwarder, and Bubble command wiring
+    class _EchoHandler(socketserver.BaseRequestHandler):
+        def handle(self):
+            while True:
+                data = self.request.recv(4096)
+                if not data:
+                    break
+                self.request.sendall(b"ECHO:" + data)
+
+    class _EchoServer(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    with _EchoServer(("127.0.0.1", 0), _EchoHandler) as echo_srv:
+        echo_port = echo_srv.server_address[1]
+        threading.Thread(target=echo_srv.serve_forever, daemon=True).start()
+        seen_connects = []
+
+        def fake_connector(host, port):
+            seen_connects.append((host, port))
+            return socket.create_connection(("127.0.0.1", echo_port), timeout=5)
+
+        proxy = agy_oauth_proxy.AgyOAuthProxy(connector=fake_connector)
+        outer_dir = proxy.outer_dir
+        try:
+            # Allows CONNECT oauth2.googleapis.com:443
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as uc:
+                uc.connect(str(proxy.sock_path))
+                uc.sendall(b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n")
+                resp = uc.recv(4096)
+                uc.sendall(b"ping-token")
+                uc.shutdown(socket.SHUT_WR)
+                body = b""
+                while chunk := uc.recv(4096):
+                    body += chunk
+            check(
+                "AgyOAuthProxy allows oauth2.googleapis.com:443 CONNECT and relays bytes",
+                resp.startswith(b"HTTP/1.1 200 Connection Established\r\n")
+                and body == b"ECHO:ping-token"
+                and seen_connects == [("oauth2.googleapis.com", 443)]
+                and proxy.allowed_count == 1,
+            )
+
+            # Rejects non-allowlisted hosts, non-443 ports, and non-CONNECT requests
+            rejected_statuses = []
+            for req in (
+                b"CONNECT example.com:443 HTTP/1.1\r\n\r\n",
+                b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\n\r\n",
+                b"CONNECT oauth2.googleapis.com:80 HTTP/1.1\r\n\r\n",
+                b"GET http://oauth2.googleapis.com/ HTTP/1.1\r\n\r\n",
+            ):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as uc:
+                    uc.connect(str(proxy.sock_path))
+                    uc.sendall(req)
+                    rejected_statuses.append(uc.recv(4096))
+            check(
+                "AgyOAuthProxy rejects non-allowlisted CONNECT/method with 403",
+                all(s.startswith(b"HTTP/1.1 403 Forbidden") for s in rejected_statuses) and proxy.rejected_count == 4,
+            )
+
+            # End-to-end loopback forwarder -> Unix socket proxy -> upstream mock
+            fwd_stop = threading.Event()
+            url_file = base / "agy-proxy.url"
+            fwd_thread = threading.Thread(
+                target=agy_oauth_proxy.run_loopback_forwarder,
+                args=(str(proxy.sock_path), str(url_file)),
+                kwargs={"stop_event": fwd_stop},
+                daemon=True,
+            )
+            fwd_thread.start()
+            deadline = time.time() + 5.0
+            while not url_file.is_file() and time.time() < deadline:
+                time.sleep(0.02)
+            fwd_url = url_file.read_text(encoding="utf-8").strip() if url_file.is_file() else ""
+            fwd_port = int(fwd_url.rsplit(":", 1)[1]) if fwd_url.startswith("http://127.0.0.1:") else 0
+            fwd_body = b""
+            fwd_resp = b""
+            if fwd_port:
+                with socket.create_connection(("127.0.0.1", fwd_port), timeout=5) as tc_sock:
+                    tc_sock.sendall(b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\n\r\n")
+                    fwd_resp = tc_sock.recv(4096)
+                    tc_sock.sendall(b"loopback-ok")
+                    tc_sock.shutdown(socket.SHUT_WR)
+                    while chunk := tc_sock.recv(4096):
+                        fwd_body += chunk
+            fwd_stop.set()
+            fwd_thread.join(timeout=2.0)
+            check(
+                "run_loopback_forwarder relays CONNECT through Unix socket proxy",
+                fwd_url.startswith("http://127.0.0.1:")
+                and fwd_resp.startswith(b"HTTP/1.1 200 Connection Established\r\n")
+                and fwd_body == b"ECHO:loopback-ok"
+                and proxy.allowed_count == 2,
+            )
+        finally:
+            proxy.stop()
+            echo_srv.shutdown()
+        check("AgyOAuthProxy.stop() removes temp directory", not outer_dir.exists())
+
+    # Bubble command wiring & valid POSIX /bin/sh syntax
+    shell_chk = subprocess.run(["/bin/sh", "-n", "-c", agents._agy_oauth_proxy_setup_shell()], capture_output=True)
+    check("_agy_oauth_proxy_setup_shell passes /bin/sh -n", shell_chk.returncode == 0)
+    inner_agy_proxy = tc.agent_inner_cmd("agy")
+    check(
+        "agent_inner_cmd('agy') starts OAuth loopback proxy and exports HTTPS_PROXY",
+        "/opt/agy-oauth-proxy/p.sock" in inner_agy_proxy
+        and "TAUCETI_AGY_OAUTH_PROXY" in inner_agy_proxy
+        and "HTTPS_PROXY" in inner_agy_proxy,
+    )
+    check(
+        "_review_in_bubble('agy') starts OAuth loopback proxy for TAUCETI_AGY_OAUTH_PROXY",
+        "/opt/agy-oauth-proxy/p.sock" in captured["inner"] and "TAUCETI_AGY_OAUTH_PROXY" in captured["inner"],
+    )
 
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")
