@@ -730,6 +730,15 @@ Workers continue whenever available funds cover the next admission; API
 throttling is handled separately from funding. Local accounting uses Claude's reported cost estimates
 and does not represent the actual credit balance in Anthropic Console.
 
+When Anthropic itself refuses a call because the account's credit balance is
+too low (HTTP 400, "Credit balance is too low"), the review stops without
+posting anything and is not charged to the PR. The host then pauses Claude
+API reviews for every worker (`provider-pause/claude-api.json` in the budget
+directory) and keeps doing other work. The pause lasts 5 minutes, doubling
+with each refused probe up to 1 hour. One worker at a time probes when it
+ends, and the first review the provider serves lifts it, so reviews resume
+by themselves after a refill. Deleting the file lifts the pause at once.
+
 Use `tauceti budget --json` for scripts. To recover a missing cost or correct a
 settlement, use `tauceti budget --reconcile INVOCATION --cost USD --note TEXT`;
 the correction is appended to history. A cold model runs one calibration

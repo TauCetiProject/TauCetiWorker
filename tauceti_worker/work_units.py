@@ -20,7 +20,7 @@ from pathlib import Path
 
 from tauceti_tools.forge import ForgeError
 
-from . import peer_claims
+from . import peer_claims, provider_pause
 from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
@@ -940,6 +940,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     from .state_repair import retry_key
 
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
+    review_pause = None  # provider_pause.admit's answer, asked at the round's first review candidate
     for stage, c in cascade(
         sv,
         stages,
@@ -999,6 +1000,15 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             claim_collision = True
             declined.append((stage, c.pr))
             continue
+        if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
+            if review_pause is None:
+                # Once per round: every review this round selects needs the same provider.
+                review_pause = provider_pause.admit(w.cfg.wid)
+                if review_pause[1]:
+                    probing = "probing the provider after a credit refusal" if review_pause[0] else review_pause[1]
+                    log(f"  review: {probing}{'' if review_pause[0] else '; selecting other work'}")
+            if not review_pause[0]:
+                continue
         if global_pick and c.pr:
             p = next((p for p in sv.open_prs if p.number == c.pr), None)
             areas = [label[8:] for label in p.labels if label.startswith("roadmap/")] if p else []
@@ -2146,6 +2156,7 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                     **({"env_overrides": app_env} if app_env else {}),
                 )
         log(f"  review #{pr}: engine rc={rc}")
+        _settle_review_provider_pause(w, pr, reviewers, rc)
         from .claude_api import check_result
 
         check_result(rc)
@@ -2283,6 +2294,41 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
         # the contest be retried. A crash before here leaves the 👀 to TTL out (CONTEST_CLAIM_TTL).
         if reaction_claim and not w.gh.remove_reaction(c.contest_reply_id):
             log(f"  review #{pr}: contest claim (👀) failed to release — it will TTL out in {CONTEST_CLAIM_TTL // 60}m")
+
+
+def _settle_review_provider_pause(w: Worker, pr: int, reviewers: str, rc: int) -> None:
+    """Fold this review's provider outcome into the host-wide pause (provider_pause).
+
+    A credit refusal starts or lengthens the pause and, when the engine stopped on it, ends the round
+    as machine-wide no-progress: no PR is charged and nothing was published. A call the provider
+    served ends the pause for every worker on the host. A review that never reached the provider
+    hands back the probe, if it held one."""
+    from . import provider_pause
+    from .claude_api import CREDIT_REFUSAL, credit_refused, provider_served
+
+    pausing = provider_pause.applies(reviewers)
+    if credit_refused():
+        record = provider_pause.refused(w.cfg.wid) if pausing else None
+        if rc == 0:
+            return
+        if record is not None:
+            left = max(0, int(record["until"] - time.time()))
+            paused = f"claude/api reviews paused host-wide for {left // 60}m {left % 60:02d}s"
+        else:
+            paused = "not paused host-wide (this review also uses another provider)"
+        warn_red(
+            f"review #{pr}: the Anthropic API refused the review: {CREDIT_REFUSAL}. Nothing was posted, "
+            f"and this is NOT charged to the PR; {paused}. Reviews resume on their own once a probe "
+            f"succeeds after the account is refilled."
+        )
+        raise NoProgress(f"review #{pr}: {CREDIT_REFUSAL} — machine-wide, not charged to the PR")
+    if not pausing or provider_pause.state() is None:
+        return
+    if provider_served():
+        if provider_pause.served(w.cfg.wid) is not None:
+            log(f"  review #{pr}: the Claude API served this review; claude/api reviews resume host-wide")
+    else:
+        provider_pause.release(w.cfg.wid)
 
 
 def _sync_review_outbox(w: Worker, pr: int) -> int:

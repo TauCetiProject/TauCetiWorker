@@ -67,6 +67,12 @@ _FAILURE_DETAILS = (
         ),
     ),
     (
+        "credit-exhausted",
+        "provider-unavailable",
+        "the provider's API credit balance is exhausted",
+        re.compile(r"credit balance (?:is too low|(?:is )?exhausted)", re.I),
+    ),
+    (
         "model-unavailable",
         "provider-unavailable",
         "the selected reviewer model is unavailable",

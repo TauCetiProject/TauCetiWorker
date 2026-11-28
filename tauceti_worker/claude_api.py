@@ -31,6 +31,19 @@ def blocked_failure():
     return None
 
 
+def credit_refused():
+    """Whether the provider refused a call in the current context for lack of credit."""
+    return bool(CURRENT_CONTEXT is not None and CURRENT_CONTEXT.credit_refused)
+
+
+def provider_served():
+    """Whether the current context launched a call the provider did not refuse for lack of credit."""
+    return bool(CURRENT_CONTEXT is not None and CURRENT_CONTEXT.launched and not CURRENT_CONTEXT.credit_refused)
+
+
+CREDIT_REFUSAL = "provider credit balance exhausted"
+
+
 def check_result(rc):
     """Some engines swallow child exits; an entirely refused unit still waited."""
     from .config import AdmissionUnavailable
@@ -143,6 +156,9 @@ class ClaudeAPIContext:
         self.deferred_admissions = {}
         self.blocked_reason = None
         self.wait_state = None
+        # Set when the provider refused a call for lack of credit. A review stops there: its later
+        # calls would be refused identically (provider_pause pauses the host's reviews).
+        self.credit_refused = False
         self.previous_path = os.environ.get("PATH", "")
         self.previous_context = os.environ.get("TAUCETI_API_CONTEXT")
         self.previous_cmd = os.environ.get("TAUCETI_CLAUDE_CMD")
@@ -238,8 +254,19 @@ class ClaudeAPIContext:
             self.wait_state = None
             self.blocked_reason = "Claude API authentication unavailable"
             return dict(ok=True)
+        if action == "provider-refusal":
+            if request.get("id") not in self.invocations or request.get("kind") != "credit":
+                raise BudgetError("provider refusal requires an admitted invocation and a known kind")
+            self.credit_refused = True
+            return dict(ok=True, stop=self.phase == "review")
         if action == "admit":
             from .fleet_capacity import admission_reason as fleet_admission_reason
+
+            if self.credit_refused and self.phase == "review":
+                # The provider already refused this review for lack of credit; its next call would
+                # be refused too. The shim reports this as a local admission refusal, which the
+                # review engine counts toward its provider-down abort.
+                return dict(allowed=False, reason=CREDIT_REFUSAL)
 
             # A context can launch multiple calls or resume a paid session.
             # Once admitted, finish this work unit even if CI takes capacity.
