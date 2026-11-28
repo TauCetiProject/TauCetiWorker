@@ -208,6 +208,54 @@ with (
         )
         expected = "rejected" if payload.get("data") is None else "ambiguous"
         assert path.exists() and json.loads(path.read_text())["status"] == expected
+    # `--include` prints headers before the body, and every GitHub response lists Retry-After in
+    # Access-Control-Expose-Headers. A validation failure sent that way is still final, and its
+    # stated reason is kept with the archived intent.
+    thread = [
+        "gh",
+        "api",
+        "-X",
+        "POST",
+        "/repos/org/repo/pulls/40976/comments",
+        "-f",
+        "body=finding",
+        "-f",
+        "commit_id=" + "a" * 40,
+        "-f",
+        "path=Quotient.lean",
+        "-f",
+        "subject_type=file",
+        "--include",
+    ]
+    reason = {
+        "message": "Validation Failed",
+        "errors": [{"resource": "PullRequestReviewComment", "code": "custom", "message": "fixture reason"}],
+    }
+    headers = (
+        "HTTP/2.0 422 Unprocessable Entity\r\n"
+        "Access-Control-Expose-Headers: ETag, Link, Location, Retry-After, X-RateLimit-Limit\r\n"
+        "X-Ratelimit-Remaining: 4946\r\n\r\n"
+    )
+    path = outbox.prepare(thread, env, tmp)
+    outbox.finish(
+        path,
+        subprocess.CompletedProcess(thread, 1, headers + json.dumps(reason), "gh: Validation Failed (HTTP 422)"),
+        [{"status": 422, "method": "POST", "remaining": 4946}],
+    )
+    assert not path.exists(), json.loads(path.read_text())
+    archived = json.loads(path.with_suffix(".failed").read_text())
+    assert archived["http_statuses"] == [422] and archived["github_message"] == "Validation Failed"
+    assert archived["github_errors"][0]["message"] == "fixture reason"
+    path.with_suffix(".failed").unlink()
+    # A real throttle answered with --include still waits: the transport names it in stderr.
+    path = outbox.prepare(thread, env, tmp)
+    outbox.finish(
+        path,
+        subprocess.CompletedProcess(thread, 1, headers + "{}", "gh: secondary rate limit; Retry-After: 60"),
+        [{"status": 422, "method": "POST", "remaining": 4946}],
+    )
+    assert path.exists() and not path.with_suffix(".failed").exists()
+    path.unlink()
     # Previously retained permission denials must reconcile and release the worker too.
     path = outbox.prepare(resolve, env, tmp)
     outbox.finish(path, subprocess.CompletedProcess(resolve, 1, "", "lost response"), [])
