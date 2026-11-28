@@ -146,7 +146,11 @@ and stages only the Antigravity OAuth token (read file-first from
 `$TAUCETI_AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token`, else
 snapshotted transiently from the OS keyring into an ephemeral per-round seed
 directory removed when Bubble exits). Neither host D-Bus sockets nor personal
-conversations or other providers' credentials enter the container.
+conversations or other providers' credentials enter the container. Aging OAuth
+tokens are pre-refreshed on the host before launch, and on Linux a host-side
+Unix-socket `CONNECT` proxy restricted to `oauth2.googleapis.com:443` lets
+`agy` refresh tokens mid-round even when DNS rotates off Bubble's static
+iptables rules.
 
 ## macOS Claude credentials
 

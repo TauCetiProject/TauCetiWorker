@@ -2763,7 +2763,8 @@ class Quota:
         env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("CLAUDE_CODE_OAUTH_TOKEN", "TAUCETI_CLAUDE_USAGE_CREDENTIALS", "TAUCETI_CLAUDE_USAGE_OPERATOR_HOME")
+            if k
+            not in ("CLAUDE_CODE_OAUTH_TOKEN", "TAUCETI_CLAUDE_USAGE_CREDENTIALS", "TAUCETI_CLAUDE_USAGE_OPERATOR_HOME")
         }
         agy_home = (env.get("TAUCETI_AGY_HOME") or "").strip()
         cur_home = Path(env.get("HOME", os.path.expanduser("~")))
@@ -2811,7 +2812,9 @@ class Quota:
             )
             detail = str(detail).splitlines()[-1][:240]
             low = detail.lower()
-            if any(tok in low for tok in ("not logged in", "/login", "unauthorized", "401", "authentication", "sign in")):
+            if any(
+                tok in low for tok in ("not logged in", "/login", "unauthorized", "401", "authentication", "sign in")
+            ):
                 return Provider("agy", False, None, error=f"agy authentication required ({detail})")
             code = 429 if ("429" in low or "rate limit" in low or "too many requests" in low) else 503
             self._start_cooldown("agy", fp, code, None)
@@ -2819,7 +2822,9 @@ class Quota:
             still = self._cached_agy(fp)
             if still is not None:
                 return replace(self._agy_from_payload(still[0], still[1], model=target), rate_limited=code == 429)
-            return self._telemetry_failure("agy", fp, f"agy usage unavailable ({detail})", code=code, retry_after=retry_after)
+            return self._telemetry_failure(
+                "agy", fp, f"agy usage unavailable ({detail})", code=code, retry_after=retry_after
+            )
         self._clear_cooldown("agy", fp)
         readings = _agy_readings(payload, _agy_quota_group(target), observed_at)
         valid_until = _agy_valid_until(readings, observed_at)

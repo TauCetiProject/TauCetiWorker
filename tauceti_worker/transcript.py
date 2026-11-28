@@ -124,7 +124,17 @@ def _tool_input(name: str, value: Any) -> str:
         "apply_patch",
     }:
         summary: dict[str, Any] = {}
-        for key in ("Path", "file_path", "path", "notebook_path", "cell_id", "edit_mode", "replace_all", "Overwrite", "Append"):
+        for key in (
+            "Path",
+            "file_path",
+            "path",
+            "notebook_path",
+            "cell_id",
+            "edit_mode",
+            "replace_all",
+            "Overwrite",
+            "Append",
+        ):
             if key in value:
                 summary[key] = value[key]
         for key in ("Target", "Replacement", "Content", "old_string", "new_string", "content", "new_source", "patch"):

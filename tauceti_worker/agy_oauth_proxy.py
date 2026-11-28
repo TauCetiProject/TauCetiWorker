@@ -308,6 +308,7 @@ def run_loopback_forwarder(
         port = srv.server_address[1]
         _write_url_atomic(Path(url_file), f"http://127.0.0.1:{port}")
         if stop_event is not None:
+
             def watch_stop() -> None:
                 stop_event.wait()
                 try:

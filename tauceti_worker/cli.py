@@ -1854,11 +1854,7 @@ def cmd_host_doctor(args) -> int:
     agy_note = (
         str(agy_token)
         if agy_token_ok
-        else (
-            "OS keyring (service=gemini, username=antigravity)"
-            if agy_keyring_ok
-            else str(agy_state)
-        )
+        else ("OS keyring (service=gemini, username=antigravity)" if agy_keyring_ok else str(agy_state))
     )
     rows.append(("agy auth", agy_auth_ok, agy_note))
     kiro_db = kiro_data_dir(cfg.home) / "data.sqlite3"

@@ -20,7 +20,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1565,7 +1565,11 @@ def run_agent_proc(
                             else event.get("session_id")
                             if event.get("type") == "system" and event.get("subtype") == "init"
                             else event.get("conversation_id")
-                            or ((event.get("init") or {}).get("conversation_id") if isinstance(event.get("init"), dict) else None)
+                            or (
+                                (event.get("init") or {}).get("conversation_id")
+                                if isinstance(event.get("init"), dict)
+                                else None
+                            )
                             if event.get("event") == "init"
                             else None
                         )
@@ -2660,13 +2664,11 @@ def _agy_token_remaining_seconds(raw: str) -> float | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return (dt - datetime.now(timezone.utc)).total_seconds()
+        dt = dt.replace(tzinfo=UTC)
+    return (dt - datetime.now(UTC)).total_seconds()
 
 
-def _refresh_agy_oauth_token_for_bubble(
-    raw: str, *, min_remaining_s: float = _AGY_BUBBLE_MIN_TOKEN_TTL_S
-) -> str:
+def _refresh_agy_oauth_token_for_bubble(raw: str, *, min_remaining_s: float = _AGY_BUBBLE_MIN_TOKEN_TTL_S) -> str:
     """Refresh an aging Antigravity OAuth snapshot on the host before staging into Bubble.
 
     Bubble resolves ``oauth2.googleapis.com`` once at container launch into static /32 iptables
@@ -2825,7 +2827,7 @@ def _agy_oauth_proxy_setup_shell() -> str:
         "if [ -S /opt/agy-oauth-proxy/p.sock ] && [ -f /opt/round/agy_oauth_proxy.py ]; then "
         "python3 /opt/round/agy_oauth_proxy.py forward /opt/agy-oauth-proxy/p.sock /tmp/tauceti-agy-proxy.url "
         ">/dev/null 2>&1 & "
-        "_i=0; while [ ! -s /tmp/tauceti-agy-proxy.url ] && [ \"$_i\" -lt 50 ]; do "
+        '_i=0; while [ ! -s /tmp/tauceti-agy-proxy.url ] && [ "$_i" -lt 50 ]; do '
         "sleep 0.05; _i=$((_i+1)); done; "
         'if [ -s /tmp/tauceti-agy-proxy.url ]; then export TAUCETI_AGY_OAUTH_PROXY="$(cat /tmp/tauceti-agy-proxy.url)"; fi; '
         "fi"
@@ -3162,9 +3164,7 @@ def run_in_bubble(
             raw_agy_cmd = os.environ.get("TAUCETI_AGY_CMD")
             agy_tok = (shlex_split(raw_agy_cmd if raw_agy_cmd is not None else AGY_CMD) or ["agy"])[0]
             agy_echo_bin = (
-                (os.environ.get("TAUCETI_AGY_LINUX_BIN") or "").strip()
-                or shutil.which(agy_tok)
-                or "/usr/bin/agy"
+                (os.environ.get("TAUCETI_AGY_LINUX_BIN") or "").strip() or shutil.which(agy_tok) or "/usr/bin/agy"
             )
             mount_flags += [
                 "--mount",

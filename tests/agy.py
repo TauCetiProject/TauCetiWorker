@@ -56,15 +56,35 @@ def sample_usage_payload(*, gemini_rem=(0.98, 0.98), claude_rem=(0.98, 0.98), ag
                     {
                         "name": "Gemini Models",
                         "buckets": [
-                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": gemini_rem[0], "reset_time": iso(7 * 86400 - age_weekly)},
-                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": gemini_rem[1], "reset_time": iso(5 * 3600 - age_session)},
+                            {
+                                "id": "gemini-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": gemini_rem[0],
+                                "reset_time": iso(7 * 86400 - age_weekly),
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": gemini_rem[1],
+                                "reset_time": iso(5 * 3600 - age_session),
+                            },
                         ],
                     },
                     {
                         "name": "Claude and GPT models",
                         "buckets": [
-                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": claude_rem[0], "reset_time": iso(7 * 86400 - age_weekly)},
-                            {"id": "3p-5h", "window": "5h", "remaining_fraction": claude_rem[1], "reset_time": iso(5 * 3600 - age_session)},
+                            {
+                                "id": "3p-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": claude_rem[0],
+                                "reset_time": iso(7 * 86400 - age_weekly),
+                            },
+                            {
+                                "id": "3p-5h",
+                                "window": "5h",
+                                "remaining_fraction": claude_rem[1],
+                                "reset_time": iso(5 * 3600 - age_session),
+                            },
                         ],
                     },
                 ]
@@ -97,7 +117,11 @@ gemini-4-pro-high              Gemini 4 Pro (High)
 claude-opus-5-5-thinking       Claude Opus 5.5 (Thinking)
 """
 parsed_ids = agents._agy_model_ids(sample_models)
-check("parses agy model ids", parsed_ids == {"gemini-pro-orchestrator-neon", "gemini-4-pro-high", "claude-opus-5-5-thinking"}, str(parsed_ids))
+check(
+    "parses agy model ids",
+    parsed_ids == {"gemini-pro-orchestrator-neon", "gemini-4-pro-high", "claude-opus-5-5-thinking"},
+    str(parsed_ids),
+)
 
 with tempfile.TemporaryDirectory() as d:
     cfg = replace(tc.Config.resolve("w-agy-test"), state=Path(d) / "state")
@@ -122,12 +146,14 @@ with tempfile.TemporaryDirectory() as d:
     (real_h / ".gemini" / "antigravity-cli" / "jetski_state.pbtxt").write_text("auth")
     iso_h = Path(d) / "iso"
     iso_h.mkdir()
-    pe = agents.agy_process_env({
-        "HOME": str(iso_h),
-        "TAUCETI_AGY_HOME": str(real_h),
-        "TAUCETI_CLAUDE_USAGE_CREDENTIALS": "/tmp/usage.json",
-        "TAUCETI_CLAUDE_USAGE_OPERATOR_HOME": "/tmp/usage-home",
-    })
+    pe = agents.agy_process_env(
+        {
+            "HOME": str(iso_h),
+            "TAUCETI_AGY_HOME": str(real_h),
+            "TAUCETI_CLAUDE_USAGE_CREDENTIALS": "/tmp/usage.json",
+            "TAUCETI_CLAUDE_USAGE_OPERATOR_HOME": "/tmp/usage-home",
+        }
+    )
     check("agy_process_env restores real HOME when isolated HOME lacks state", pe["HOME"] == str(real_h))
     check(
         "agy_process_env strips Claude usage credentials",
@@ -147,34 +173,129 @@ check(
 )
 long_prompt = "x" * (agents.PROMPT_ARGV_LIMIT + 10)
 argv_long, _env2, stdin_long = tc.host_agent_launch(long_prompt, p)
-check("long agy prompt uses stream-json stdin", "--input-format" in argv_long and "-p" not in argv_long and json.loads(stdin_long)["message"]["content"] == long_prompt)
+check(
+    "long agy prompt uses stream-json stdin",
+    "--input-format" in argv_long
+    and "-p" not in argv_long
+    and json.loads(stdin_long)["message"]["content"] == long_prompt,
+)
 
 
 # 4. Transcript renderer for agy
 r = AgentTranscriptRenderer("agy")
 out_lines = [
-    r.render_line(json.dumps({"event": "init", "conversation_id": "conv-9", "init": {"model": "gemini-pro-orchestrator-neon"}})),
-    r.render_line(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "user_input"}})),
-    r.render_line(json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Hello "}})),
-    r.render_line(json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": "world"}})),
-    r.render_line(json.dumps({"event": "step_update", "step_update": {"step_index": 3, "state": "ACTIVE", "step_type": "tool", "tool_name": "write_file", "tool_info": {"name": "write_file", "parameters": {"Path": "TauCeti/A.lean", "Content": "secret-big-body"}}}})),
-    r.render_line(json.dumps({"event": "step_update", "step_update": {"step_index": 3, "state": "DONE", "step_type": "tool", "tool_name": "write_file", "tool_info": {"name": "write_file", "parameters": {"Path": "TauCeti/A.lean"}}}})),
-    r.render_line(json.dumps({"event": "result", "conversation_id": "conv-9", "result": {"status": "SUCCESS", "response": "Hello world", "duration_seconds": 1.2, "num_turns": 2, "usage": {"input_tokens": 50, "cache_read_tokens": 100, "output_tokens": 20, "thinking_tokens": 5}}})),
+    r.render_line(
+        json.dumps({"event": "init", "conversation_id": "conv-9", "init": {"model": "gemini-pro-orchestrator-neon"}})
+    ),
+    r.render_line(
+        json.dumps(
+            {"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "user_input"}}
+        )
+    ),
+    r.render_line(
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 2,
+                    "state": "ACTIVE",
+                    "step_type": "agent_response",
+                    "text_delta": "Hello ",
+                },
+            }
+        )
+    ),
+    r.render_line(
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {"step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": "world"},
+            }
+        )
+    ),
+    r.render_line(
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 3,
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "write_file",
+                    "tool_info": {
+                        "name": "write_file",
+                        "parameters": {"Path": "TauCeti/A.lean", "Content": "secret-big-body"},
+                    },
+                },
+            }
+        )
+    ),
+    r.render_line(
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 3,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "write_file",
+                    "tool_info": {"name": "write_file", "parameters": {"Path": "TauCeti/A.lean"}},
+                },
+            }
+        )
+    ),
+    r.render_line(
+        json.dumps(
+            {
+                "event": "result",
+                "conversation_id": "conv-9",
+                "result": {
+                    "status": "SUCCESS",
+                    "response": "Hello world",
+                    "duration_seconds": 1.2,
+                    "num_turns": 2,
+                    "usage": {"input_tokens": 50, "cache_read_tokens": 100, "output_tokens": 20, "thinking_tokens": 5},
+                },
+            }
+        )
+    ),
 ]
 joined = "".join(out_lines)
 check("transcript marks active and saw_work", r.active and r.saw_work)
-check("transcript captures final text & usage", r.final_text == "Hello world" and r.usage == {"input_tokens": 50, "output_tokens": 20, "cache_read_input_tokens": 100, "reasoning_output_tokens": 5})
+check(
+    "transcript captures final text & usage",
+    r.final_text == "Hello world"
+    and r.usage
+    == {"input_tokens": 50, "output_tokens": 20, "cache_read_input_tokens": 100, "reasoning_output_tokens": 5},
+)
 check("transcript redacts write_file Content body", "Content_bytes" in joined and "secret-big-body" not in joined)
 
 r_err = AgentTranscriptRenderer("agy")
-r_err.render_line(json.dumps({"event": "result", "conversation_id": "c", "result": {"status": "ERROR", "error": "API Error: 503 overloaded", "usage": {}}}))
+r_err.render_line(
+    json.dumps(
+        {
+            "event": "result",
+            "conversation_id": "c",
+            "result": {"status": "ERROR", "error": "API Error: 503 overloaded", "usage": {}},
+        }
+    )
+)
 check("transcript captures error state", r_err.terminal_failure_final and "503" in (r_err.terminal_failure_text or ""))
 
 
 # 5. Quota parsing, caching, pacing, auto exclusion, and QuotaWait observe
-check("Gemini model maps to Gemini Models group", quota._agy_quota_group("gemini-pro-orchestrator-neon") == "Gemini Models")
-check("Claude model maps to Claude and GPT models group", quota._agy_quota_group("claude-opus-5-5-thinking") == "Claude and GPT models")
-check("GPT model maps to Claude and GPT models group", quota._agy_quota_group("gpt-oss-120b-medium") == "Claude and GPT models")
+check(
+    "Gemini model maps to Gemini Models group",
+    quota._agy_quota_group("gemini-pro-orchestrator-neon") == "Gemini Models",
+)
+check(
+    "Claude model maps to Claude and GPT models group",
+    quota._agy_quota_group("claude-opus-5-5-thinking") == "Claude and GPT models",
+)
+check(
+    "GPT model maps to Claude and GPT models group",
+    quota._agy_quota_group("gpt-oss-120b-medium") == "Claude and GPT models",
+)
 
 with tempfile.TemporaryDirectory() as d:
     base = Path(d)
@@ -197,7 +318,9 @@ with tempfile.TemporaryDirectory() as d:
         os.environ.pop("TAUCETI_PACE_AGY", None)
         q = quota.Quota(cfg)
         prov = q.agy(refresh=True)
-        check("Quota.agy under-pace reads available=True", prov.available and prov.model == "gemini-pro-orchestrator-neon")
+        check(
+            "Quota.agy under-pace reads available=True", prov.available and prov.model == "gemini-pro-orchestrator-neon"
+        )
 
         # Auto never picks agy; explicit forced="agy" does
         chosen_auto, snap_auto = q.choose("auto")
@@ -208,15 +331,23 @@ with tempfile.TemporaryDirectory() as d:
         check("quota_line includes agy", "agy ✓ gemini-pro-orchestrator-neon" in tc.quota_line(snap_agy, markup=False))
 
         # Tight TAUCETI_PACE_AGY blocks even when under identity curve (e.g. 50% used at ~10% elapsed -> > pace budget)
-        payload_file.write_text(json.dumps(sample_usage_payload(gemini_rem=(0.50, 0.90), age_session=1800, age_weekly=86400)))
+        payload_file.write_text(
+            json.dumps(sample_usage_payload(gemini_rem=(0.50, 0.90), age_session=1800, age_weekly=86400))
+        )
         with patch.dict(os.environ, {"TAUCETI_PACE_AGY": "0:0,50:5,100:100"}):
             over = q.agy(refresh=True)
-            check("TAUCETI_PACE_AGY blocks agy when over pace", not over.available and any(w.status == "over-pace" for w in over.windows))
+            check(
+                "TAUCETI_PACE_AGY blocks agy when over pace",
+                not over.available and any(w.status == "over-pace" for w in over.windows),
+            )
 
         # Exhausted when remaining_fraction == 0
         payload_file.write_text(json.dumps(sample_usage_payload(gemini_rem=(0.0, 0.90))))
         exh = q.agy(refresh=True)
-        check("0 remaining_fraction marks window exhausted", not exh.available and any(w.status == "exhausted" for w in exh.windows))
+        check(
+            "0 remaining_fraction marks window exhausted",
+            not exh.available and any(w.status == "exhausted" for w in exh.windows),
+        )
 
         # Malformed payload fails closed
         payload_file.write_text('{"status":"SUCCESS","command":{"data":{"groups":[]}}}')
@@ -227,15 +358,36 @@ with tempfile.TemporaryDirectory() as d:
         payload_file.write_text(json.dumps(sample_usage_payload()))
         q.agy(refresh=True)
         obs = quota_wait.observe(cfg, "agy", {}, None)
-        check("quota_wait.observe('agy') reads cached headroom", obs is not None and obs.cached and obs.headroom, repr(obs))
+        check(
+            "quota_wait.observe('agy') reads cached headroom",
+            obs is not None and obs.cached and obs.headroom,
+            repr(obs),
+        )
 
 
 # 6. Bubble authoring/review, staging, ELF checks, and preflight
 inner_default = tc.agent_inner_cmd("agy")
-check("agent_inner_cmd('agy') clears API keys and sets GEMINI_API_KEY=", "GEMINI_API_KEY=" in inner_default and "ANTHROPIC_API_KEY=" in inner_default)
-check("agent_inner_cmd('agy') runs stream-json without --print", "--input-format stream-json" in inner_default and "--output-format stream-json" in inner_default and "--print" not in inner_default and "--dangerously-skip-permissions" in inner_default)
-check("agent_inner_cmd('agy') copies /opt/agy-home with 0600 and adds /opt/agy-bin", "/opt/agy-home/antigravity-oauth-token" in inner_default and "chmod 600" in inner_default and "/opt/agy-bin:" in inner_default)
-check("agent_inner_cmd('agy') wraps prompt in stream-json event=user", '"event": "user"' in inner_default and "/opt/round/prompt.txt" in inner_default)
+check(
+    "agent_inner_cmd('agy') clears API keys and sets GEMINI_API_KEY=",
+    "GEMINI_API_KEY=" in inner_default and "ANTHROPIC_API_KEY=" in inner_default,
+)
+check(
+    "agent_inner_cmd('agy') runs stream-json without --print",
+    "--input-format stream-json" in inner_default
+    and "--output-format stream-json" in inner_default
+    and "--print" not in inner_default
+    and "--dangerously-skip-permissions" in inner_default,
+)
+check(
+    "agent_inner_cmd('agy') copies /opt/agy-home with 0600 and adds /opt/agy-bin",
+    "/opt/agy-home/antigravity-oauth-token" in inner_default
+    and "chmod 600" in inner_default
+    and "/opt/agy-bin:" in inner_default,
+)
+check(
+    "agent_inner_cmd('agy') wraps prompt in stream-json event=user",
+    '"event": "user"' in inner_default and "/opt/round/prompt.txt" in inner_default,
+)
 inner_effort = tc.agent_inner_cmd(tc.resolve_authoring_profile("agy", cli_model="gemini-4-neon", cli_effort="high"))
 check("agent_inner_cmd('agy') forwards explicit --effort", "--effort high" in inner_effort)
 check("agent_inner_cmd('agy') default omits --effort", "--effort" not in inner_default)
@@ -252,7 +404,10 @@ with tempfile.TemporaryDirectory() as d:
         patch.dict(os.environ, {"TAUCETI_AGY_HOME": str(base / "agy_home")}),
         patch.object(agents, "_agy_keyring_token", side_effect=AssertionError("should not touch keyring")),
     ):
-        check("_read_agy_oauth_token reads file first", agents._read_agy_oauth_token(cfg_tok) == '{"token":{"access_token":"file-tok"}}')
+        check(
+            "_read_agy_oauth_token reads file first",
+            agents._read_agy_oauth_token(cfg_tok) == '{"token":{"access_token":"file-tok"}}',
+        )
 
     # agy_process_env keeps current HOME if antigravity-oauth-token is present
     cur_h = base / "cur_home"
@@ -267,7 +422,10 @@ with tempfile.TemporaryDirectory() as d:
         patch.dict(os.environ, {"TAUCETI_AGY_HOME": str(base / "agy_home")}),
         patch.object(agents, "_agy_keyring_token", return_value='{"token":{"access_token":"kr-tok"}}'),
     ):
-        check("_read_agy_oauth_token falls back when file invalid", agents._read_agy_oauth_token(cfg_tok) == '{"token":{"access_token":"kr-tok"}}')
+        check(
+            "_read_agy_oauth_token falls back when file invalid",
+            agents._read_agy_oauth_token(cfg_tok) == '{"token":{"access_token":"kr-tok"}}',
+        )
     with (
         patch.dict(os.environ, {"TAUCETI_AGY_HOME": str(base / "empty")}),
         patch.object(agents, "_agy_keyring_token", return_value=None),
@@ -285,7 +443,9 @@ with tempfile.TemporaryDirectory() as d:
             check("_stage_agy_creds_for_bubble prunes stale dirs", not stale.exists())
             check("_stage_agy_creds_for_bubble parent mode is 0700", stat.S_IMODE(seed_root.stat().st_mode) == 0o700)
             staged_home = seed_root / "agy-home"
-            check("_stage_agy_creds_for_bubble agy-home mode is 0755", stat.S_IMODE(staged_home.stat().st_mode) == 0o755)
+            check(
+                "_stage_agy_creds_for_bubble agy-home mode is 0755", stat.S_IMODE(staged_home.stat().st_mode) == 0o755
+            )
             check(
                 "_stage_agy_creds_for_bubble writes 0644 token and meta",
                 stat.S_IMODE((staged_home / "antigravity-oauth-token").stat().st_mode) == 0o644
@@ -302,7 +462,10 @@ with tempfile.TemporaryDirectory() as d:
     non_elf.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
     non_elf.chmod(0o755)
     with patch.dict(os.environ, {"TAUCETI_AGY_LINUX_BIN": str(elf_bin)}):
-        check("_resolve_agy_bubble_binary accepts valid ELF via override", agents._resolve_agy_bubble_binary() == elf_bin.resolve())
+        check(
+            "_resolve_agy_bubble_binary accepts valid ELF via override",
+            agents._resolve_agy_bubble_binary() == elf_bin.resolve(),
+        )
     with patch.dict(os.environ, {"TAUCETI_AGY_LINUX_BIN": "", "TAUCETI_AGY_CMD": str(non_elf)}):
         try:
             agents._resolve_agy_bubble_binary()
@@ -311,8 +474,12 @@ with tempfile.TemporaryDirectory() as d:
             check("_resolve_agy_bubble_binary rejects non-ELF", "Linux ELF" in str(e), str(e))
 
     # run_in_bubble echo mode for authoring and review (agy + kiro,agy)
-    echo_cfg = replace(tc.Config.resolve("w-agy-echo"), state=base / "echo-state", home=base / "echo-home", logdir=base / "logs")
-    w_echo = SimpleNamespace(cfg=echo_cfg, rc=SimpleNamespace(add_cleanup=lambda _fn: None, deadline=time.time() + 3600))
+    echo_cfg = replace(
+        tc.Config.resolve("w-agy-echo"), state=base / "echo-state", home=base / "echo-home", logdir=base / "logs"
+    )
+    w_echo = SimpleNamespace(
+        cfg=echo_cfg, rc=SimpleNamespace(add_cleanup=lambda _fn: None, deadline=time.time() + 3600)
+    )
     out_author = io.StringIO()
     with (
         patch.dict(os.environ, {"TAUCETI_AGENT_ECHO": "1", "TAUCETI_AGY_LINUX_BIN": str(elf_bin)}),

@@ -237,7 +237,8 @@ configured = tc.WorkerSpec.from_dict(
 )
 check(
     "manager resolves inherited, env-table and matching flags",
-    effective_pace_specs(_pacing_environment(configured.as_dict())) == {"claude": "60:40", "codex": "0:90", "agy": "60:40"},
+    effective_pace_specs(_pacing_environment(configured.as_dict()))
+    == {"claude": "60:40", "codex": "0:90", "agy": "60:40"},
 )
 status = "\n".join(_worker_configuration_lines({"spec": configured.as_dict()}, 120))
 check(
