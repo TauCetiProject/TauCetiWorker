@@ -220,11 +220,15 @@ class ShimDetection(Base):
             )
         )
 
+        settled = []
+
         def request(directory, action, **fields):
             if action == "admit":
                 return {"allowed": True, "id": fields["id"]}
             if action == "provider-refusal":
                 raise RuntimeError("API accounting bridge unavailable")
+            if action == "settle":
+                settled.append(fields)
             return {"ok": True}
 
         import contextlib
@@ -244,6 +248,10 @@ class ShimDetection(Base):
         ):
             self.assertEqual(client.main(), 1)
         self.assertIn("tauceti-local-admission: provider credit balance exhausted", err.getvalue())
+        # The receipt records the refusal, so the supervisor can release its reservation.
+        self.assertEqual([(r["refusal"], r["provisional"]) for r in settled], [("credit", True)])
+        receipt = json.loads((root / "bridge" / "inbox" / (settled[0]["id"] + ".receipt")).read_text())
+        self.assertEqual(receipt["refusal"], "credit")
 
     def test_credit_text_is_published_as_provider_unavailable(self):
         for line in (

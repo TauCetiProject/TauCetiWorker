@@ -354,6 +354,9 @@ def main():
             lower_bound_totals=dict(totals),
             outcome=outcome,
             **({"finished": time.time()} if process_exited else {}),
+            # The provider's own refusal (see credit_refusal): it served this call nothing, so the
+            # supervisor can release the reservation (budget_recovery.release_no_inference).
+            **({"refusal": "credit"} if refused_for_credit else {}),
         )
         try:
             atomic(bridge / "inbox" / (invocation + ".receipt"), receipt)

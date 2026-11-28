@@ -765,6 +765,14 @@ retain their attributed known prefix until deduplication supplies further usage.
 The detached usage supervisor applies the audited stopped-usage policy to eligible
 stopped invocations on ordinary minute passes; late native receipts correct those
 estimates. Reporting estimates do not change admissions or settle expenditure.
+Before that policy, the same passes release exited calls that observed no usage:
+the process exited, Claude Code reported a zero total, and its usage journal holds
+no request in flight and only Claude Code's own zero-usage `<synthetic>` error
+messages. A call the provider refused for lack of API credit (the shim records the
+refusal in its receipt) settles at the native zero at once. Without that record,
+zero counters do not prove the provider billed nothing, so the reservation is kept
+for an hour after the exit and then settles at zero as `expired-no-usage`, which a
+later native receipt can still correct. Neither is charged an estimate.
 
 Managed workers accept the same flags through `workers add`, or the
 `claude_billing = "api"`, `budget = true`, and `anthropic_api_key_file` fields
