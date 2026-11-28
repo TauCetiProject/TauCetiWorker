@@ -450,7 +450,8 @@ def _finish_locked(path, value, result, records=None, *, before_request=False):
     auth_rejected = bool(rejected_records) and all(r.get("status") == 401 for r in rejected_records)
     if (
         rejected_records
-        and all(400 <= r.get("status", 0) < 500 for r in rejected_records)
+        # 408 is GitHub timing out the request, which a retry may get past.
+        and all(400 <= r.get("status", 0) < 500 and r.get("status") != 408 for r in rejected_records)
         and not quota
         and not auth_rejected
     ):
@@ -493,10 +494,11 @@ def response_body(stdout):
     Every GitHub response lists Retry-After in Access-Control-Expose-Headers, so scanning the
     headers for rate-limit words takes any rejection sent with --include for a quota wait.
     """
-    if not stdout.startswith("HTTP/"):
-        return stdout
-    blocks = re.split(r"\r?\n\r?\n", stdout, maxsplit=1)
-    return blocks[1] if len(blocks) == 2 else ""
+    body = stdout
+    while body.startswith("HTTP/"):  # an interim response (100 Continue) prints its own block
+        blocks = re.split(r"\r?\n\r?\n", body, maxsplit=1)
+        body = blocks[1] if len(blocks) == 2 else ""
+    return body
 
 
 def rejection(payload):
