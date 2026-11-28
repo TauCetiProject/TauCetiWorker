@@ -614,6 +614,97 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse(recover_stopped(self.budget, key))
         self.assertEqual(before, self.budget.ledger.read_bytes())
 
+    def refused(self, *, usage=None, model="<synthetic>", inflight=False, terminal="failed-exit", **kwargs):
+        """An exited call the provider refused (no credit): Claude Code's own zero-usage error message."""
+        key = self.session(age=1000, duration=2, **kwargs)
+        start = self.state(key)["started"]
+        j = UsageJournal(self.root / "usage", key, model=MODEL, clock=lambda: start + 1)
+        zero = dict(input_tokens=0, output_tokens=0, cache_creation_input_tokens=0, cache_read_input_tokens=0)
+        j.observe(
+            dict(
+                type="assistant",
+                session_id="provider-" + key,
+                message=dict(id="refusal", model=model, usage=zero if usage is None else usage),
+            )
+        )
+        j.value["inflight"] = inflight
+        j.flush(closed=False)
+        if terminal:
+            bridge = Path(self.state(key)["bridge"])
+            (bridge / "inbox" / (key + ".terminal")).write_text(json.dumps(dict(id=key, kind=terminal, returncode=1)))
+        return key
+
+    def test_refused_call_releases_its_reservation_at_native_zero(self):
+        from tauceti_worker.budget_recovery import recover_stopped, release_no_inference
+
+        for cost in (1, 2, 3):
+            self.session(cost=cost, age=2000, duration=100)
+        key = self.refused()
+        self.assertEqual(self.state(key)["status"], "provisional")
+        self.assertEqual(self.budget.snapshot()["pending"], "7")
+        before = self.budget.ledger.read_bytes()
+        # The estimate policy never charges a call that received no response.
+        self.assertFalse(recover_stopped(self.budget, key))
+        self.assertEqual(before, self.budget.ledger.read_bytes())
+        self.assertEqual(
+            release_no_inference(self.budget, dry_run=True), dict(sessions=1, released_reservation_usd="7")
+        )
+        self.assertEqual(before, self.budget.ledger.read_bytes())
+        spent = self.budget.snapshot()["spent"]
+        self.assertEqual(release_no_inference(self.budget), dict(sessions=1, released_reservation_usd="7"))
+        settled = self.state(key)
+        self.assertEqual(
+            (settled["status"], settled["cost"], settled["cost_provenance"], settled["outcome"]),
+            ("settled", "0", "native-reported", "exit:-15"),
+        )
+        self.assertEqual(settled["totals"], {"provider-" + key: "0"})
+        self.assertEqual(settled["finished"], settled["started"] + 2)
+        snapshot = self.budget.snapshot()
+        self.assertEqual((snapshot["pending"], snapshot["spent"], snapshot["provisional"]), ("0", spent, []))
+        before = self.budget.ledger.read_bytes()
+        self.assertEqual(release_no_inference(self.budget)["sessions"], 0)
+        self.assertEqual(before, self.budget.ledger.read_bytes())
+
+    def test_no_inference_release_requires_conclusive_evidence(self):
+        from tauceti_worker.budget_recovery import release_no_inference
+
+        paid = dict(input_tokens=10, output_tokens=0, cache_creation_input_tokens=0, cache_read_input_tokens=0)
+        kept = {
+            "real model response": self.refused(model=MODEL),
+            "synthetic message with tokens": self.refused(usage=paid),
+            "synthetic message without usage": self.refused(usage={}),
+            "request in flight": self.refused(inflight=True),
+            "no terminal evidence": self.refused(terminal=None),
+            "unknown terminal kind": self.refused(terminal="unknown"),
+            "live invocation": self.refused(owner=process_identity()),
+        }
+        no_journal = self.session(age=1000, duration=2)
+        bridge = Path(self.state(no_journal)["bridge"])
+        (bridge / "inbox" / (no_journal + ".terminal")).write_text(json.dumps(dict(id=no_journal, kind="failed-exit")))
+        kept["no usage journal"] = no_journal
+        charged = self.refused()
+        with self.budget.locked():
+            self.budget.append(
+                self.budget.replay(),
+                [dict(type="correction", id=charged, delta="-1", cost="1", cost_provenance="token-priced-prefix")],
+            )
+        kept["charged prefix"] = charged
+        with patch("tauceti_worker.budget.bridge_owner_alive", side_effect=lambda owner: owner is not None):
+            self.assertEqual(release_no_inference(self.budget)["sessions"], 0)
+        for name, key in kept.items():
+            self.assertEqual(self.state(key)["status"], "provisional", name)
+
+    def test_no_inference_release_skips_sessions_changed_since_their_evidence(self):
+        from tauceti_worker.budget_recovery import release_no_inference
+
+        key = self.refused()
+        stale = [self.state(key)]
+        self.budget.settle(key, 2, "exit:0", note="a late native receipt")
+        before = self.budget.ledger.read_bytes()
+        self.assertEqual(release_no_inference(self.budget, sessions=stale)["sessions"], 0)
+        self.assertEqual(before, self.budget.ledger.read_bytes())
+        self.assertEqual(self.state(key)["cost"], "2")
+
 
 if __name__ == "__main__":
     unittest.main()

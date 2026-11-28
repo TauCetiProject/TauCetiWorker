@@ -364,9 +364,28 @@ def tick(budget, cache=None, stop=None):
     except ValueError:
         mode = None  # Individual launch/recovery errors above retain their diagnostics.
     if now - last_recovery >= 60 and mode == "auto":
-        from .budget_recovery import live_identity, recover_stopped
+        from .budget_recovery import live_identity, recover_stopped, release_no_inference
 
         cache["stopped_recovered_at"] = now
+        try:
+            # Refused calls (no API credit) exit with no billable response. Release their
+            # reservations by evidence first, so the estimate policy below never charges them.
+            released = release_no_inference(
+                budget,
+                sessions=[s for s in cache.get("sessions", {}).values() if s["status"] == "provisional"],
+                deadline=time.monotonic() + 2,
+            )
+            if released["sessions"]:
+                print(
+                    f"released {released['sessions']} exited no-inference sessions"
+                    f" (${released['released_reservation_usd']} reserved)",
+                    flush=True,
+                )
+        except Exception as error:
+            message = f"{type(error).__name__}: {error}"
+            if errors.get("no-inference") != message:
+                print(f"no-inference release retained for retry: {message}", flush=True)
+                errors["no-inference"] = message
         rows = [s for s in cache.get("sessions", {}).values() if s["status"] != "settled"]
         # Continue the queue across minute passes; one slow group cannot starve
         # later eligible work. Each proposal runs outside the admission lock.

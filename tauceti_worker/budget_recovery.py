@@ -472,6 +472,8 @@ def recover_stopped(budget, invocation):
         # fallback is fetched below if these candidates do not form a rate.
     if live_identity(target, now, budget.directory)["live"]:
         return False
+    if no_inference_exit(budget.directory, target):
+        return False  # release_no_inference settles it at its native zero; never a historical estimate.
 
     def stamps(sessions):
         values = {}
@@ -633,3 +635,113 @@ def recover_stopped(budget, invocation):
     )
     Budget(path.parent).sync_directory()
     return True
+
+
+NO_INFERENCE_NOTE = "usage supervisor: exited without inference"
+ZERO_USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def no_inference_candidate(session):
+    """Cheap ledger-only filter: an exited provisional session with nothing charged or reported."""
+    lower = session.get("lower_bound_totals")
+    try:
+        return (
+            session["status"] == "provisional"
+            and not session.get("archive")
+            and session.get("finished") is not None
+            and money(session.get("cost", "0")) == 0
+            and money(session.get("lower_bound_cost", "0")) == 0
+            and isinstance(lower, dict)
+            and bool(lower)
+            and all(money(value) == 0 for value in lower.values())
+        )
+    except (BudgetError, TypeError, KeyError):
+        return False
+
+
+def no_inference_exit(directory, session):
+    """Whether durable evidence proves an exited invocation received no billable response.
+
+    A failed exit's native total is normally only a lower bound, so its reservation is kept.
+    A refused call (for example HTTP 400 "Credit balance is too low") is different: the
+    native process exited, Claude Code reported a zero total, and its usage journal is
+    settled with no request in flight and no response except Claude Code's own zero-usage
+    `<synthetic>` error messages. No provider response exists that could be charged later.
+    """
+    from .usage_accounting import session_usage
+    from .usage_supervisor import invocation_alive
+
+    if not no_inference_candidate(session) or not session.get("bridge"):
+        return False
+    try:
+        terminal = safe_message(Path(session["bridge"]) / "inbox" / (session["id"] + ".terminal"))
+        if not isinstance(terminal, dict) or terminal.get("id") != session["id"]:
+            return False
+        if terminal.get("kind") not in {"failed-exit", "signal", "successful-exit"}:
+            return False
+        if invocation_alive(directory, session):
+            return False
+        journal = session_usage(directory, session)
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    if not journal or journal.get("inflight") is not False:
+        return False
+    for message in journal["messages"].values():
+        usage = message.get("usage") or {}
+        if message.get("model") != "<synthetic>" or not message.get("complete"):
+            return False
+        if any(type(usage.get(key)) is not int or usage[key] != 0 for key in ZERO_USAGE_FIELDS):
+            return False
+        if any(not isinstance(value, int) or value != 0 for value in usage.values()):
+            return False
+    return True
+
+
+def release_no_inference(budget, *, sessions=None, limit=5000, chunk=500, dry_run=False, deadline=None):
+    """Settle exited no-inference provisional sessions at their native zero total.
+
+    `sessions` may be a caller's recent copy of the active sessions (the supervisor's cache);
+    otherwise they are read from the ledger. Evidence is read outside the fleet lock, and each
+    chunk is re-checked against fresh ledger state before one append, so a concurrent receipt
+    or recovery always wins. Returns the number of sessions and the reservation released (or,
+    with dry_run, that would be).
+    """
+    import time
+
+    if sessions is None:
+        with budget.locked():
+            sessions = budget.sessions(budget.current(), active=True)
+    candidates = [copy.deepcopy(s) for s in sessions if no_inference_candidate(s)]
+    proven = []
+    for session in candidates:
+        if len(proven) >= limit or (deadline is not None and time.monotonic() >= deadline):
+            break
+        if no_inference_exit(budget.directory, session):
+            proven.append(session)
+    released, reserve = 0, Decimal(0)
+    if dry_run:
+        return dict(sessions=len(proven), released_reservation_usd=str(sum((pending(s) for s in proven), Decimal(0))))
+    for start in range(0, len(proven), chunk):
+        with budget.locked():
+            fresh = budget.current()
+            events = []
+            for session in proven[start : start + chunk]:
+                if fresh["sessions"].get(session["id"]) != session:
+                    continue  # Changed since its evidence was read; the next pass re-reads it.
+                events.append(
+                    dict(
+                        type="settle",
+                        id=session["id"],
+                        cost="0",
+                        totals=dict(session["lower_bound_totals"]),
+                        outcome=session.get("outcome") or "exit",
+                        cost_provenance="native-reported",
+                        finished=session["finished"],
+                        note=NO_INFERENCE_NOTE,
+                    )
+                )
+                reserve += pending(session)
+            if events:
+                budget.append(fresh, [budget.accrue(fresh), *events])
+                released += len(events)
+    return dict(sessions=released, released_reservation_usd=str(reserve))
