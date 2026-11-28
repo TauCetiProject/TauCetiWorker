@@ -614,10 +614,21 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse(recover_stopped(self.budget, key))
         self.assertEqual(before, self.budget.ledger.read_bytes())
 
-    def refused(self, *, usage=None, model="<synthetic>", inflight=False, terminal="failed-exit", **kwargs):
-        """An exited call the provider refused (no credit): Claude Code's own zero-usage error message."""
-        key = self.session(age=1000, duration=2, **kwargs)
-        start = self.state(key)["started"]
+    def refused(
+        self,
+        *,
+        usage=None,
+        model="<synthetic>",
+        inflight=False,
+        terminal="failed-exit",
+        refusal="credit",
+        age=1000,
+        **kwargs,
+    ):
+        """An exited call that observed no usage: Claude Code's own zero-usage error message."""
+        key = self.session(age=age, duration=2, **kwargs)
+        session = self.state(key)
+        start = session["started"]
         j = UsageJournal(self.root / "usage", key, model=MODEL, clock=lambda: start + 1)
         zero = dict(input_tokens=0, output_tokens=0, cache_creation_input_tokens=0, cache_read_input_tokens=0)
         j.observe(
@@ -629,12 +640,23 @@ class RecoveryTests(unittest.TestCase):
         )
         j.value["inflight"] = inflight
         j.flush(closed=False)
+        inbox = Path(session["bridge"]) / "inbox"
+        receipt = dict(
+            id=key,
+            totals=None,
+            provisional=True,
+            lower_bound_totals=session["lower_bound_totals"],
+            outcome=session["outcome"],
+            finished=session["finished"],
+        )
+        if refusal:
+            receipt["refusal"] = refusal
+        (inbox / (key + ".receipt")).write_text(json.dumps(receipt))
         if terminal:
-            bridge = Path(self.state(key)["bridge"])
-            (bridge / "inbox" / (key + ".terminal")).write_text(json.dumps(dict(id=key, kind=terminal, returncode=1)))
+            (inbox / (key + ".terminal")).write_text(json.dumps(dict(id=key, kind=terminal, returncode=1)))
         return key
 
-    def test_refused_call_releases_its_reservation_at_native_zero(self):
+    def test_credit_refusal_releases_its_reservation_at_native_zero(self):
         from tauceti_worker.budget_recovery import recover_stopped, release_no_inference
 
         for cost in (1, 2, 3):
@@ -643,15 +665,15 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.state(key)["status"], "provisional")
         self.assertEqual(self.budget.snapshot()["pending"], "7")
         before = self.budget.ledger.read_bytes()
-        # The estimate policy never charges a call that received no response.
+        # The estimate policy never charges a call that observed no usage.
         self.assertFalse(recover_stopped(self.budget, key))
         self.assertEqual(before, self.budget.ledger.read_bytes())
-        self.assertEqual(
-            release_no_inference(self.budget, dry_run=True), dict(sessions=1, released_reservation_usd="7")
-        )
+        preview = release_no_inference(self.budget, dry_run=True)
+        self.assertEqual((preview["sessions"], preview["released_reservation_usd"]), (1, "7"))
         self.assertEqual(before, self.budget.ledger.read_bytes())
         spent = self.budget.snapshot()["spent"]
-        self.assertEqual(release_no_inference(self.budget), dict(sessions=1, released_reservation_usd="7"))
+        result = release_no_inference(self.budget)
+        self.assertEqual((result["sessions"], result["kinds"]), (1, {"credit-refused": 1}))
         settled = self.state(key)
         self.assertEqual(
             (settled["status"], settled["cost"], settled["cost_provenance"], settled["outcome"]),
@@ -665,6 +687,26 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(release_no_inference(self.budget)["sessions"], 0)
         self.assertEqual(before, self.budget.ledger.read_bytes())
 
+    def test_no_usage_without_a_refusal_expires_after_the_bound_and_stays_correctable(self):
+        from tauceti_worker.budget_recovery import NO_USAGE_EXPIRY, recover_stopped, release_no_inference
+
+        for cost in (1, 2, 3):
+            self.session(cost=cost, age=2 * NO_USAGE_EXPIRY + 100, duration=100)
+        recent = self.refused(refusal=None)
+        old = self.refused(refusal=None, age=NO_USAGE_EXPIRY + 10)
+        before = self.budget.ledger.read_bytes()
+        self.assertFalse(recover_stopped(self.budget, recent), "no estimate while the expiry is pending")
+        self.assertEqual(before, self.budget.ledger.read_bytes())
+        result = release_no_inference(self.budget)
+        self.assertEqual((result["sessions"], result["kinds"]), (1, {"expired": 1}))
+        self.assertEqual(self.state(recent)["status"], "provisional")
+        expired = self.state(old)
+        self.assertEqual((expired["cost"], expired["cost_provenance"]), ("0", "expired-no-usage"))
+        # A native receipt that turns up later still corrects it.
+        self.budget.settle_receipt(dict(id=old, totals={"provider-" + old: "2"}, outcome="exit:0"))
+        corrected = self.state(old)
+        self.assertEqual((corrected["cost"], corrected["cost_provenance"]), ("2", "native-reported"))
+
     def test_no_inference_release_requires_conclusive_evidence(self):
         from tauceti_worker.budget_recovery import release_no_inference
 
@@ -677,7 +719,12 @@ class RecoveryTests(unittest.TestCase):
             "no terminal evidence": self.refused(terminal=None),
             "unknown terminal kind": self.refused(terminal="unknown"),
             "live invocation": self.refused(owner=process_identity()),
+            "another refusal kind": self.refused(refusal="other"),
         }
+        mismatched = self.refused()
+        receipt = Path(self.state(mismatched)["bridge"]) / "inbox" / (mismatched + ".receipt")
+        receipt.write_text(json.dumps(dict(json.loads(receipt.read_text()), lower_bound_totals={"other": "0"})))
+        kept["receipt differs from the ledger"] = mismatched
         no_journal = self.session(age=1000, duration=2)
         bridge = Path(self.state(no_journal)["bridge"])
         (bridge / "inbox" / (no_journal + ".terminal")).write_text(json.dumps(dict(id=no_journal, kind="failed-exit")))
@@ -694,7 +741,8 @@ class RecoveryTests(unittest.TestCase):
         for name, key in kept.items():
             self.assertEqual(self.state(key)["status"], "provisional", name)
 
-    def test_no_inference_release_skips_sessions_changed_since_their_evidence(self):
+    def test_no_inference_release_skips_sessions_whose_ledger_or_evidence_changed(self):
+        from tauceti_worker import budget_recovery
         from tauceti_worker.budget_recovery import release_no_inference
 
         key = self.refused()
@@ -704,6 +752,25 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(release_no_inference(self.budget, sessions=stale)["sessions"], 0)
         self.assertEqual(before, self.budget.ledger.read_bytes())
         self.assertEqual(self.state(key)["cost"], "2")
+        key = self.refused()
+        stamps = iter([["read with the evidence"], ["changed before the append"]])
+        with patch.object(budget_recovery, "no_inference_stamp", side_effect=lambda *_: next(stamps)):
+            self.assertEqual(release_no_inference(self.budget)["sessions"], 0)
+        self.assertEqual(self.state(key)["status"], "provisional")
+
+    def test_no_inference_release_resumes_from_its_cursor_and_honours_its_deadline(self):
+        import time
+
+        from tauceti_worker.budget_recovery import release_no_inference
+
+        keys = [self.refused() for _ in range(3)]
+        before = self.budget.ledger.read_bytes()
+        result = release_no_inference(self.budget, cursor=5, deadline=time.monotonic() - 1)
+        self.assertEqual((result["scanned"], result["cursor"], result["sessions"]), (0, 2, 0))
+        self.assertEqual(before, self.budget.ledger.read_bytes())
+        result = release_no_inference(self.budget, cursor=result["cursor"], chunk=2)
+        self.assertEqual((result["scanned"], result["cursor"], result["sessions"]), (3, 5, 3))
+        self.assertEqual({self.state(k)["status"] for k in keys}, {"settled"})
 
 
 if __name__ == "__main__":

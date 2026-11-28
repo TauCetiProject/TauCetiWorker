@@ -373,12 +373,14 @@ def tick(budget, cache=None, stop=None):
             released = release_no_inference(
                 budget,
                 sessions=[s for s in cache.get("sessions", {}).values() if s["status"] == "provisional"],
+                cursor=cache.get("no_inference_cursor", 0),
                 deadline=time.monotonic() + 2,
             )
+            cache["no_inference_cursor"] = released["cursor"]
             if released["sessions"]:
                 print(
-                    f"released {released['sessions']} exited no-inference sessions"
-                    f" (${released['released_reservation_usd']} reserved)",
+                    f"released {released['sessions']} exited sessions that observed no usage"
+                    f" {released['kinds']} (${released['released_reservation_usd']} reserved)",
                     flush=True,
                 )
         except Exception as error:
