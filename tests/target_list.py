@@ -456,8 +456,14 @@ class Round(unittest.TestCase):
         self.path.write_text(
             "<!-- tauceti-targets:v1 -->\n## Algebra\n" + "".join(f"- [ ] `s{i}` — item\n" for i in range(12))
         )
-        self.claims.begin_target_work.side_effect = [1, 1, 2]
+        self.claims.begin_target_work.side_effect = [1, 1, 0]
         self.assertIn("Your target is assigned: `s2` in `Algebra`", self.author())
+        # A claim error defers authoring rather than starting an unclaimed agent.
+        self.claims.begin_target_work.side_effect = [1, 2]
+        prompts = len(self.prompts)
+        with self.assertRaisesRegex(tc.GitHubUnavailable, "claim namespace .* unavailable"):
+            self.author()
+        self.assertEqual(len(self.prompts), prompts)
         self.claims.begin_target_work.side_effect = None
         self.claims.begin_target_work.reset_mock(return_value=True)
         self.claims.begin_target_work.return_value = 1

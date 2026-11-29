@@ -27,7 +27,7 @@ if TYPE_CHECKING:  # annotations only; importing at runtime would invert the lay
     from .work_units import RoundOpts, Worker
 
 from . import build_caches
-from .config import Config, Die, NoProgress, log, warn_red
+from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
     AUTHORING_DEFAULTS,
     CLAUDE_CMD,
@@ -3057,19 +3057,25 @@ def review_in_bubble(
     rc = claim.acquire()
     if rc == 1:
         return EX_CLAIM_COLLISION
-    if rc == 0:
-        claim.start_heartbeat()
-    else:
-        log("Git review claim unavailable; proceeding (a concurrent duplicate review is possible)")
+    if rc != 0:
+        # A paid review never runs unclaimed: an unreadable namespace is a host or GitHub outage
+        # that every idle worker here sees at once. Pause the worker, not this PR.
+        from .constants import CLAIM_UNAVAILABLE_RETRY_S
+
+        log("Git review claim unavailable; deferring the review")
+        raise GitHubUnavailable(
+            f"review #{pr}: claim namespace {claims_repo()} unavailable",
+            retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
+        )
+    claim.start_heartbeat()
     try:
         try:
-            record_review_start(TAUCETI, pr, head, nonce, git_held=rc == 0)
+            record_review_start(TAUCETI, pr, head, nonce, git_held=True)
         except Exception:
             pass  # Reporting must not prevent useful work.
         return _review_in_bubble(w, pr, head, reviewers, opts, result_file=result_file)
     finally:
-        if rc == 0:
-            claim.release()
+        claim.release()
 
 
 _REVIEW_SOURCE_STAGING = ".tauceti-source-staging.json"
