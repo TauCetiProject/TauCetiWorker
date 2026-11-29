@@ -27,7 +27,7 @@ if TYPE_CHECKING:  # annotations only; importing at runtime would invert the lay
     from .work_units import RoundOpts, Worker
 
 from . import build_caches
-from .config import Config, Die, NoProgress, log, warn_red
+from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
     AUTHORING_DEFAULTS,
     CLAUDE_CMD,
@@ -38,7 +38,6 @@ from .constants import (
     PI_RUN,
     REVIEW,
     REVIEW_HEAD_CHANGED_EXIT,
-    REVIEW_PREPARATION_WAIT_EXIT,
     ROADMAP,
     TAUCETI,
 )
@@ -3059,10 +3058,15 @@ def review_in_bubble(
     if rc == 1:
         return EX_CLAIM_COLLISION
     if rc != 0:
-        # A paid review never runs unclaimed: the namespace being unreadable is a host or GitHub
-        # outage, which the preparation-wait path retries without charging the PR.
+        # A paid review never runs unclaimed: an unreadable namespace is a host or GitHub outage
+        # that every idle worker here sees at once. Pause the worker, not this PR.
+        from .constants import CLAIM_UNAVAILABLE_RETRY_S
+
         log("Git review claim unavailable; deferring the review")
-        return REVIEW_PREPARATION_WAIT_EXIT
+        raise GitHubUnavailable(
+            f"review #{pr}: claim namespace {claims_repo()} unavailable",
+            retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
+        )
     claim.start_heartbeat()
     try:
         try:

@@ -110,7 +110,13 @@ cmd_acquire() {
     cur=$(remote_oid "$ref") || return 2
     if [[ -n "$cur" ]]; then
         js=$(lease_json "$cur" "$ref")
-        g cat-file -e "$cur" 2>/dev/null || return 2   # lease unfetchable: unknown, not expired
+        if ! g cat-file -e "$cur" 2>/dev/null; then
+            # Unfetchable: a holder that renewed since ls-remote (the ref moved: a live peer), or
+            # an unreadable origin (unknown, never "expired").
+            local now_oid; now_oid=$(remote_oid "$ref") || return 2
+            [[ "$now_oid" != "$cur" && -n "$now_oid" ]] && return 1
+            return 2
+        fi
         owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null)
         exp=$(jq -r '.expires_at // 0' <<<"$js" 2>/dev/null)
         if [[ "$owner" != "$WID" && "$exp" =~ ^[0-9]+$ && "$exp" -gt "$n" ]]; then
