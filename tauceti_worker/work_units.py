@@ -983,6 +983,15 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             claim_collision = True
             declined.append((stage, c.pr))
             continue
+        if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
+            # Settle a host-wide pause before the claim read below: that read is a GitHub Git
+            # request, and a paused host would otherwise make one per review candidate per round.
+            why = provider_pause.blocked(w.cfg.wid)
+            if why:
+                if why != review_pause:
+                    log(f"  review: {why}; selecting other work")
+                review_pause = why
+                continue
         if stage == "review" and not opts.dry_run and _review_claimed_elsewhere(w, c):
             log(f"Global PR work: review #{c.pr} claimed by a peer — skipping before fresh PR reads")
             claim_collision = True
