@@ -41,6 +41,27 @@ class HostLockTests(unittest.TestCase):
         finally:
             os.close(held)
 
+    def test_claim_error_skips_the_round(self):
+        # An unreadable claim namespace must not let every idle worker plan at once (29 Nov: 36).
+        with (
+            patch.dict(os.environ, {"CLAIM_REPO": "fixture/claims"}),
+            patch.object(wu, "_do_progress_inner") as inner,
+            patch.object(wu.subprocess, "run", return_value=subprocess.CompletedProcess([], 2)) as run,
+        ):
+            self.assertIsNone(wu.do_progress(None, None, None, None, None))
+        inner.assert_not_called()
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ["acquire"])  # nothing to release
+
+    def test_held_claim_runs_and_releases(self):
+        with (
+            patch.dict(os.environ, {"CLAIM_REPO": "fixture/claims"}),
+            patch.object(wu, "_do_progress_inner", return_value=7) as inner,
+            patch.object(wu.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
+        ):
+            self.assertEqual(wu.do_progress(None, None, None, None, None), 7)
+        inner.assert_called_once()
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ["acquire", "release"])
+
     def test_lock_is_released_after_the_round_even_when_it_fails(self):
         with patch.object(wu, "_do_progress_claimed", side_effect=wu.Die("boom")):
             with self.assertRaises(wu.Die):

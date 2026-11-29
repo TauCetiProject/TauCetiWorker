@@ -38,6 +38,7 @@ from .constants import (
     PI_RUN,
     REVIEW,
     REVIEW_HEAD_CHANGED_EXIT,
+    REVIEW_PREPARATION_WAIT_EXIT,
     ROADMAP,
     TAUCETI,
 )
@@ -3057,19 +3058,20 @@ def review_in_bubble(
     rc = claim.acquire()
     if rc == 1:
         return EX_CLAIM_COLLISION
-    if rc == 0:
-        claim.start_heartbeat()
-    else:
-        log("Git review claim unavailable; proceeding (a concurrent duplicate review is possible)")
+    if rc != 0:
+        # A paid review never runs unclaimed: the namespace being unreadable is a host or GitHub
+        # outage, which the preparation-wait path retries without charging the PR.
+        log("Git review claim unavailable; deferring the review")
+        return REVIEW_PREPARATION_WAIT_EXIT
+    claim.start_heartbeat()
     try:
         try:
-            record_review_start(TAUCETI, pr, head, nonce, git_held=rc == 0)
+            record_review_start(TAUCETI, pr, head, nonce, git_held=True)
         except Exception:
             pass  # Reporting must not prevent useful work.
         return _review_in_bubble(w, pr, head, reviewers, opts, result_file=result_file)
     finally:
-        if rc == 0:
-            claim.release()
+        claim.release()
 
 
 _REVIEW_SOURCE_STAGING = ".tauceti-source-staging.json"

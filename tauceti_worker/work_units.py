@@ -2492,11 +2492,11 @@ def _do_fixlike(
                 w.counters.write(key, max(0, w.counters.read(key) - 1))
             log(f"  {label} #{pr}: explicit fork repair scope is no longer valid — skipping")
             return None
-    from .config import SourceUnavailable
+    from .config import GitHubUnavailable, SourceUnavailable
 
     try:
         acquired = w.claims.begin_branch_work(pr, head, p.head_ref, p.head_owner, p.head_repo)
-    except SourceUnavailable:
+    except (SourceUnavailable, GitHubUnavailable):
         for key in charged:
             w.counters.write(key, max(0, w.counters.read(key) - 1))
         raise
@@ -3030,14 +3030,15 @@ def do_progress(w, sv, c, opts, bubble) -> int | None:
     #
     # This is [COOP] dedup only, and deliberately so: the guarantees that actually hold are GitHub-side
     # — `plan` refuses an area with an open progress PR, and the branch name is a pure function of the
-    # window so `apply` reconciles with whatever already exists. The claim just stops two workers paying
-    # a model for the same report in the same minute, so a claim error proceeds rather than aborting.
-    # One progress round per HOST, whatever the claim says. A claim error proceeds unclaimed, and
-    # when the fleet-wide claim frees while a host's workers are all idle (reviews paused on a credit
-    # refusal), every one of them errors at the same instant: on 29 Nov 36 workers on one host ran
-    # `plan` together, each reading every roadmap's full closed-PR history (about 300 GraphQL pages),
-    # and spent the account's hourly GraphQL quota twice. The lock is taken before the claim so a
-    # busy host does not race the claim ref either.
+    # window so `apply` reconciles with whatever already exists. The claim stops two workers paying a
+    # model (and the account's GraphQL quota) for the same report, and a progress report is never
+    # urgent, so a claim error skips the round rather than proceeding unclaimed.
+    # One progress round per HOST, whatever the claim says. On 29 Nov chungus4 lost its route to
+    # GitHub just as the fleet-wide claim freed: all 36 idle workers (reviews paused on a credit
+    # refusal) got a claim error in the same second, proceeded unclaimed, and ran `plan` together,
+    # each reading every roadmap's full closed-PR history (about 300 GraphQL pages), spending the
+    # account's hourly GraphQL quota twice. The lock is taken before the claim so a busy host does not
+    # race the claim ref either.
     host_lock = _progress_host_lock()
     if host_lock is None:
         log("progress: another worker on this host is preparing a progress report — skipping")
@@ -3079,18 +3080,17 @@ def _do_progress_claimed(w, opts) -> int | None:
     if rc_claim == 1:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
         return None
-    claimed = rc_claim == 0
-    if not claimed:
+    if rc_claim != 0:
         log(
-            f"progress: claim acquire errored (rc={rc_claim}) against {claim_env['CLAIM_REPO']} — proceeding "
-            f"unclaimed. If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole "
-            f"fleet can push to> to pick the namespace yourself."
+            f"progress: claim acquire errored (rc={rc_claim}) against {claim_env['CLAIM_REPO']} — skipping. "
+            f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole fleet can "
+            f"push to> to pick the namespace yourself."
         )
+        return None
     try:
         return _do_progress_inner(w, opts)
     finally:
-        if claimed:
-            subprocess.run([CLAIM_SH, "release", "progress"], capture_output=True, env=claim_env)
+        subprocess.run([CLAIM_SH, "release", "progress"], capture_output=True, env=claim_env)
 
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -3818,11 +3818,19 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
             if rc == 1:
                 log(f"target {name} is claimed by another worker — trying the next")
                 continue
-            if rc != 0:
+            if rc != 0 and claims is not None:
+                # Authoring is the most expensive work a worker does; never start it unclaimed.
+                from .config import GitHubUnavailable
+                from .constants import CLAIM_UNAVAILABLE_RETRY_S
+
                 log(
-                    f"claim acquire author/{name} errored (rc={rc}) against {claims_repo()} — proceeding "
-                    f"unclaimed. If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your "
-                    f"whole fleet can push to> to pick the namespace yourself."
+                    f"claim acquire author/{name} errored (rc={rc}) against {claims_repo()} — deferring. "
+                    f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole "
+                    f"fleet can push to> to pick the namespace yourself."
+                )
+                raise GitHubUnavailable(
+                    f"roadmap: claim namespace {claims_repo()} unavailable",
+                    retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
                 )
             log(f"→ ROADMAP target: {name} ({len(offered)} eligible in {path.name})")
             return live, item
