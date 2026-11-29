@@ -2461,6 +2461,29 @@ def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
     raise NoProgress(f"{label} #{c.pr}: {reason} — not charged to the PR, will retry after back-off")
 
 
+def _agent_never_ran(label: str, rc: int | None) -> int | None:
+    """End a round with no PR as no-progress when its agent exited non-zero without running.
+
+    PR stages get this from _refund_infra_failure. A roadmap round has no attempt counter to hand
+    back, but the outcome is the same: a credit or subscription refusal, an overload or an unreachable
+    provider ends the round before the agent does any work, so the round did nothing rather than
+    failed. On 30 Nov 2026, with the Anthropic API key out of credit, every roadmap round on
+    tauchonki was recorded as `failed` on exactly this refusal, 182 in 40 minutes. The loop's
+    back-off is the same either way; the classification keeps such an outage out of the failures.
+    """
+    from .claude_api import blocked_failure
+
+    if rc in (0, None):
+        return rc
+    if failure := blocked_failure():
+        raise failure  # a local admission wait keeps its typed wait, as in _refund_infra_failure
+    reason = take_last_agent_infra_failure()
+    if not reason:
+        return rc
+    log(f"  {label}: {reason} — the agent never ran; backing off and retrying later")
+    raise NoProgress(f"{label}: {reason} — the agent never ran, will retry after back-off")
+
+
 def _do_fixlike(
     w: Worker,
     sv: Survey,
@@ -3964,7 +3987,7 @@ other contributors' claims, or the hard rules of the repo.
             mounts.append(f"{source_dir}:/opt/source:ro")
         if inventory_file is not None:
             mounts.append(f"{inventory_file}:/opt/source-targets.json:ro")
-        return run_in_bubble(
+        rc = run_in_bubble(
             w,
             TAUCETI,
             fill_prompt(
@@ -3994,6 +4017,7 @@ other contributors' claims, or the hard rules of the repo.
             mounts=mounts,
             allow_push=fork,  # bubble grants git fetch/push to the fork (kim-em/bubble#320)
         )
+        return _agent_never_ran("roadmap", rc)
     if not prepare_checkout(w.cfg, work="roadmap", roadmap=only or None):
         raise Die("checkout failed")
     prompt = fill_prompt(
@@ -4035,9 +4059,10 @@ other contributors' claims, or the hard rules of the repo.
                 namespace = fork
             claim_env["CLAIM_REPO"] = namespace
         with environment(TAUCETI_PUSH_SCOPE=push_scope, **claim_env):
-            return run_agent_host(
+            rc = run_agent_host(
                 w.cfg.checkout, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg
             )
+        return _agent_never_ran("roadmap", rc)
     finally:
         from .self_tested_label import scoped_publications
 
