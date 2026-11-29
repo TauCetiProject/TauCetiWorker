@@ -72,6 +72,34 @@ def state(provider: str = CLAUDE_API) -> dict | None:
         return None
 
 
+def blocked(worker: str, provider: str = CLAUDE_API, *, now: float | None = None) -> str:
+    """Why `admit` would refuse `worker` now, or "" when it might admit it. Read-only, and lock-free:
+    a stale answer only moves the decision to `admit`, which is still asked before any review.
+
+    It reads the record even when the lock cannot be taken, where `admit` fails open: a pause it
+    can see is still honoured, which only skips a review that the provider would refuse anyway.
+
+    Lets candidate selection skip a paused review before its claim read. Each such read is a Git
+    request to GitHub, and on 29 Nov a 60-worker host idling through paused reviews made about 14
+    of them a second, until GitHub restricted the host's address."""
+    now = time.time() if now is None else now
+    record = state(provider)
+    if record is None:
+        return ""
+    holder, lease = record.get("probe_holder"), record.get("probe_until") or 0
+    if holder == worker and lease > now:
+        return ""
+    if now < record["until"]:
+        left = int(record["until"] - now)
+        return (
+            f"{provider} reviews paused host-wide: provider credit balance exhausted; "
+            f"next probe in {left // 60}m {left % 60:02d}s"
+        )
+    if holder and lease > now:
+        return f"{provider} reviews paused host-wide: {holder} is probing the provider"
+    return ""
+
+
 def admit(worker: str, provider: str = CLAUDE_API, *, now: float | None = None) -> tuple[bool, str]:
     """May `worker` start a review on `provider` now? Returns (allowed, why).
 

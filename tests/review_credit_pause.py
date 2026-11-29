@@ -50,7 +50,7 @@ from tauceti_worker import claude_api, provider_pause  # noqa: E402
 from tauceti_worker import work_units as wu  # noqa: E402
 from tauceti_worker.claude_api import ClaudeAPIContext  # noqa: E402
 from tauceti_worker.claude_api_client import credit_refusal  # noqa: E402
-from tauceti_worker.config import NoProgress  # noqa: E402
+from tauceti_worker.config import ClaimCollision, NoProgress  # noqa: E402
 from tauceti_worker.constants import REVIEW_PROVIDER_DOWN_EXIT  # noqa: E402
 from tauceti_worker.review_diagnostics import classify_failure, read_review_failure  # noqa: E402
 
@@ -291,6 +291,18 @@ class HostPause(Base):
         later = 1402 + provider_pause.PROBE_LEASE_S + 1
         self.assertEqual(provider_pause.admit("w3", now=later), (True, "probe"))
 
+    def test_blocked_agrees_with_admit_and_changes_nothing(self):
+        self.assertEqual(provider_pause.blocked("w1", now=900), "")
+        provider_pause.refused("w1", now=1000)
+        before = provider_pause.state()
+        self.assertIn("next probe in", provider_pause.blocked("w2", now=1100))
+        self.assertEqual(provider_pause.blocked("w2", now=1400), "", "a due probe is left to admit")
+        self.assertEqual(provider_pause.state(), before, "blocked never takes the probe")
+        self.assertEqual(provider_pause.admit("w2", now=1400), (True, "probe"))
+        self.assertEqual(provider_pause.blocked("w2", now=1401), "", "the probe holder may try its candidates")
+        self.assertIn("is probing", provider_pause.blocked("w3", now=1401))
+        self.assertEqual(provider_pause.admit("w3", now=1401)[1], provider_pause.blocked("w3", now=1401))
+
     def test_a_late_refusal_keeps_another_workers_live_probe(self):
         provider_pause.refused("w1", now=1000)
         self.assertEqual(provider_pause.admit("w2", now=1400), (True, "probe"))
@@ -374,6 +386,7 @@ class RoundSelection(Base):
             only=["rebase", "review"], agent="claude", work_model="claude", sandbox_host=True, dry_run=False
         )
         calls = []
+        claim_reads = self.claim_reads = []
 
         def perform(stage, _w, _sv, candidate, _opts):
             calls.append((stage, candidate.pr))
@@ -382,7 +395,7 @@ class RoundSelection(Base):
         with (
             patch.object(wu, "dispatch", side_effect=perform),
             patch.object(wu, "_branch_claimed_elsewhere", return_value=False),
-            patch.object(wu, "_review_claimed_elsewhere", return_value=False),
+            patch.object(wu, "_review_claimed_elsewhere", side_effect=lambda *_: claim_reads.append(1) and False),
             patch.object(wu, "throttle_review"),
             patch.object(wu, "mirror_creds"),
             patch.object(wu, "roadmap_only", return_value=None),
@@ -403,8 +416,10 @@ class RoundSelection(Base):
         result, calls = self.round([("review", 10), ("rebase", 20)])
         self.assertEqual((result, calls), (0, [("rebase", 20)]))
         result, calls = self.round([("review", 10)])
-        self.assertIsInstance(result, NoProgress)
+        # Unavailable like a peer-claimed review, so the loop keeps its short collision naps.
+        self.assertIsInstance(result, ClaimCollision)
         self.assertEqual(calls, [], "no review starts while paused")
+        self.assertEqual(self.claim_reads, [], "a paused review costs no claim read (a GitHub Git request)")
         provider_pause.served("w9", time.time() + 1)
         result, calls = self.round([("review", 10), ("rebase", 20)])
         self.assertEqual((result, calls), (0, [("review", 10)]))
