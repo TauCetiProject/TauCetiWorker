@@ -222,6 +222,19 @@ for refusal in ("provider credit balance exhausted", "provider returned 529"):
     check(f"roadmap {refusal} is no-progress", bool(raised and refusal in raised), True)
     check(f"roadmap {refusal} is consumed", agents._LAST_AGENT_FAILURE, None)
 
+# A local admission wait is not reclassified: it keeps its typed wait, as check_result would raise.
+ctx = SimpleNamespace(blocked_reason="waiting for budget funding", wait_state="waiting-budget", launched=False)
+saved, tc.claude_api.CURRENT_CONTEXT = tc.claude_api.CURRENT_CONTEXT, ctx
+agents._LAST_AGENT_FAILURE = "local API admission unavailable: waiting for budget funding"
+try:
+    wu._agent_never_ran("roadmap", 75)
+    kind = None
+except Exception as e:  # noqa: BLE001 - the test inspects the type
+    kind = type(e).__name__
+finally:
+    tc.claude_api.CURRENT_CONTEXT = saved
+check("roadmap admission wait stays a typed wait", kind, "AdmissionUnavailable")
+
 agents._LAST_AGENT_FAILURE = None
 check("roadmap agent failure stays a failure", wu._agent_never_ran("roadmap", 1), 1)
 agents._LAST_AGENT_FAILURE = "provider credit balance exhausted"

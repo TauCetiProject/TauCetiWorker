@@ -2471,8 +2471,12 @@ def _agent_never_ran(label: str, rc: int | None) -> int | None:
     tauchonki was recorded as `failed` on exactly this refusal, 182 in 40 minutes. The loop's
     back-off is the same either way; the classification keeps such an outage out of the failures.
     """
+    from .claude_api import blocked_failure
+
     if rc in (0, None):
         return rc
+    if failure := blocked_failure():
+        raise failure  # a local admission wait keeps its typed wait, as in _refund_infra_failure
     reason = take_last_agent_infra_failure()
     if not reason:
         return rc
