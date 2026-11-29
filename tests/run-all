@@ -183,6 +183,7 @@ RUN_STDLIB=(
   prices.py
   progress_tool_failure_log.py
   progress_generation_retry.py
+  progress_host_lock.py
   progress_publication.py
   process_cleanup.py
   prompt_wrapper_paths.py
