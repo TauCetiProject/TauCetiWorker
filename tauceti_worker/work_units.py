@@ -3032,6 +3032,46 @@ def do_progress(w, sv, c, opts, bubble) -> int | None:
     # — `plan` refuses an area with an open progress PR, and the branch name is a pure function of the
     # window so `apply` reconciles with whatever already exists. The claim just stops two workers paying
     # a model for the same report in the same minute, so a claim error proceeds rather than aborting.
+    # One progress round per HOST, whatever the claim says. A claim error proceeds unclaimed, and
+    # when the fleet-wide claim frees while a host's workers are all idle (reviews paused on a credit
+    # refusal), every one of them errors at the same instant: on 29 Nov 36 workers on one host ran
+    # `plan` together, each reading every roadmap's full closed-PR history (about 300 GraphQL pages),
+    # and spent the account's hourly GraphQL quota twice. The lock is taken before the claim so a
+    # busy host does not race the claim ref either.
+    host_lock = _progress_host_lock()
+    if host_lock is None:
+        log("progress: another worker on this host is preparing a progress report — skipping")
+        return None
+    try:
+        return _do_progress_claimed(w, opts)
+    finally:
+        os.close(host_lock)
+
+
+def progress_host_dir() -> Path:
+    """State every worker on this host shares for progress rounds: the round lock and the label cache."""
+    from .config import worker_state_root
+
+    return Path(os.environ.get("TAUCETI_PROGRESS_HOST_DIR") or worker_state_root().parent / "progress-host")
+
+
+def _progress_host_lock() -> int | None:
+    """A held, non-inherited flock on the host's progress lock, or None while another worker holds it."""
+    import fcntl
+
+    directory = progress_host_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory / "round.lock", os.O_CREAT | os.O_WRONLY, 0o644)
+    os.set_inheritable(fd, False)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _do_progress_claimed(w, opts) -> int | None:
     claim_env = {**os.environ, "CLAIM_REPO": claims_repo()}
     rc_claim = subprocess.run(
         [CLAIM_SH, "acquire", "progress", str(CLAIM_TTL_S)], capture_output=True, env=claim_env
@@ -3246,6 +3286,11 @@ def _prepare_progress(w, run_tool, roadmap_dir, work):
                         str(w.cfg.checkout),
                         "--min-prs",
                         "25",
+                        # Shared by the host's workers (one at a time, under the host progress
+                        # lock): a later plan asks GitHub only for PRs closed since the last one,
+                        # instead of every roadmap's full labelled history (about 300 GraphQL pages).
+                        "--label-cache",
+                        str(progress_host_dir() / "label-cache.json"),
                         "--out",
                         str(plan_file),
                     ),
