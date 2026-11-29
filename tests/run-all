@@ -310,6 +310,7 @@ RUN_STDLIB=(
   worker_scopes.py
   workflow_backstop.py
   live_use.py
+  live_ci_contract.py
   round_worktrees.py
   direct_run_isolation.py
   background_relink.py
