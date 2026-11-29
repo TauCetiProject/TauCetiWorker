@@ -50,7 +50,7 @@ from tauceti_worker import claude_api, provider_pause  # noqa: E402
 from tauceti_worker import work_units as wu  # noqa: E402
 from tauceti_worker.claude_api import ClaudeAPIContext  # noqa: E402
 from tauceti_worker.claude_api_client import credit_refusal  # noqa: E402
-from tauceti_worker.config import NoProgress  # noqa: E402
+from tauceti_worker.config import ClaimCollision, NoProgress  # noqa: E402
 from tauceti_worker.constants import REVIEW_PROVIDER_DOWN_EXIT  # noqa: E402
 from tauceti_worker.review_diagnostics import classify_failure, read_review_failure  # noqa: E402
 
@@ -416,7 +416,8 @@ class RoundSelection(Base):
         result, calls = self.round([("review", 10), ("rebase", 20)])
         self.assertEqual((result, calls), (0, [("rebase", 20)]))
         result, calls = self.round([("review", 10)])
-        self.assertIsInstance(result, NoProgress)
+        # Unavailable like a peer-claimed review, so the loop keeps its short collision naps.
+        self.assertIsInstance(result, ClaimCollision)
         self.assertEqual(calls, [], "no review starts while paused")
         self.assertEqual(self.claim_reads, [], "a paused review costs no claim read (a GitHub Git request)")
         provider_pause.served("w9", time.time() + 1)

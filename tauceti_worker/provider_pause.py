@@ -76,6 +76,9 @@ def blocked(worker: str, provider: str = CLAUDE_API, *, now: float | None = None
     """Why `admit` would refuse `worker` now, or "" when it might admit it. Read-only, and lock-free:
     a stale answer only moves the decision to `admit`, which is still asked before any review.
 
+    It reads the record even when the lock cannot be taken, where `admit` fails open: a pause it
+    can see is still honoured, which only skips a review that the provider would refuse anyway.
+
     Lets candidate selection skip a paused review before its claim read. Each such read is a Git
     request to GitHub, and on 29 Nov a 60-worker host idling through paused reviews made about 14
     of them a second, until GitHub restricted the host's address."""

@@ -986,11 +986,15 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
             # Settle a host-wide pause before the claim read below: that read is a GitHub Git
             # request, and a paused host would otherwise make one per review candidate per round.
+            # The candidate counts as unavailable, as a peer-claimed one does, so an idle worker
+            # keeps reselecting within the collision naps (at most 30 s) and a due probe or new
+            # maintenance is picked up as promptly as before, now without the read.
             why = provider_pause.blocked(w.cfg.wid)
             if why:
                 if why != review_pause:
                     log(f"  review: {why}; selecting other work")
                 review_pause = why
+                claim_collision = True
                 continue
         if stage == "review" and not opts.dry_run and _review_claimed_elsewhere(w, c):
             log(f"Global PR work: review #{c.pr} claimed by a peer — skipping before fresh PR reads")
