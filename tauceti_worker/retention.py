@@ -79,7 +79,7 @@ def _open_files_psutil():
             paths = [item.path for item in process.open_files()]
         except psutil.NoSuchProcess:
             continue
-        except (psutil.Error, OSError):
+        except (psutil.Error, OSError, RuntimeError):  # macOS proc_pidinfo failures are RuntimeError
             try:
                 if process.exe().startswith(_PLATFORM_EXECUTABLES):
                     continue
@@ -88,7 +88,7 @@ def _open_files_psutil():
             except (psutil.Error, OSError):
                 pass
             return None  # Missing observations never mean that diagnostics are unused.
-        with contextlib.suppress(psutil.Error, OSError, TypeError):
+        with contextlib.suppress(psutil.Error, OSError, RuntimeError, TypeError):
             if cwd := process.cwd():
                 paths.append(cwd)
         for path in paths:
@@ -1313,7 +1313,7 @@ def _mac_process(psutil, process, uid):
             read()
         except psutil.NoSuchProcess:
             return None
-        except psutil.AccessDenied:
+        except (psutil.AccessDenied, RuntimeError):  # macOS proc_pidinfo failures are RuntimeError
             denied = True
     if denied:
         try:

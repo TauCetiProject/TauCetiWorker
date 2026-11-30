@@ -181,9 +181,10 @@ def _darwin_process_references():
                     # Like Linux procfs, another user's private references are
                     # outside this best-effort observation. Inspect all as root.
                     if visible:
-                        with contextlib.suppress(psutil.Error, OSError):
+                        # psutil reports some failed macOS proc_pidinfo reads as RuntimeError.
+                        with contextlib.suppress(psutil.Error, OSError, RuntimeError):
                             paths.append(process.cwd())
-                        with contextlib.suppress(psutil.Error, OSError):
+                        with contextlib.suppress(psutil.Error, OSError, RuntimeError):
                             files = process.open_files()
                             paths.extend(item.path for item in files)
                         # Kernel vnode paths are already canonical. Resolving them

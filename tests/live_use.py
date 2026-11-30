@@ -184,6 +184,9 @@ class LiveUse(unittest.TestCase):
             foreign.cwd.assert_not_called()
             cwd.open_files.side_effect = OSError("fixture unreadable private descriptors")
             self.assertIn("102 (process)", lu.referenced_users(tree, lu.process_references()))
+            # psutil raises RuntimeError when macOS proc_pidinfo cannot list a process's descriptors.
+            cwd.open_files.side_effect = RuntimeError("fixture proc_pidinfo(PROC_PIDLISTFDS) 2/2 syscall failed")
+            self.assertIn("102 (process)", lu.referenced_users(tree, lu.process_references()))
             member.cwd.side_effect = ProcessError("fixture unreadable private cwd")
             member.open_files.side_effect = Denied("fixture inaccessible private descriptors")
             self.assertIn("104 (owner session)", lu.referenced_users(tree, lu.process_references(), session=104))

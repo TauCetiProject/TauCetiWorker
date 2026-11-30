@@ -145,7 +145,7 @@ def held_lock_files() -> set[tuple[int, int]] | None:
             files = process.open_files()
         except psutil.NoSuchProcess:
             continue
-        except psutil.Error:
+        except (psutil.Error, RuntimeError):  # RuntimeError: failed macOS proc_pidinfo reads
             continue  # system agents; worker processes are always inspectable
         for item in files:
             try:
