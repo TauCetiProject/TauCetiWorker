@@ -168,6 +168,7 @@ RUN_STDLIB=(
   verification_audit.py
   ledger_blocking.py
   loop_sigterm.py
+  agent_invocation_telemetry.py
   graceful_restart.py
   mirror_creds.py
   mirror_creds_macos.py

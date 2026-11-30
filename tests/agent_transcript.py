@@ -112,6 +112,19 @@ omitted = len(big_result.encode()) - TOOL_RESULT_LIMIT
 check("Codex command result keeps status", "[tool result shell (completed, exit 0)]" in out)
 check("large result keeps both ends", "HEAD" in out and out.rstrip().endswith("TAIL"))
 check("large result reports exact omitted bytes", f"[... omitted {omitted} bytes ...]" in out)
+check("structured-event timestamp is captured", isinstance(codex.first_structured_event_at, float))
+check("first work timestamp is captured", isinstance(codex.first_work_event_at, float))
+tool = next((row for row in codex.tool_invocations if row.get("item_id") == "c1"), None)
+check("command telemetry is exact per item", tool is not None and tool.get("kind") == "command_execution")
+check(
+    "command telemetry has scoped resource facts",
+    tool is not None
+    and tool.get("command_kind") == "lake"
+    and tool.get("exit_code") == 0
+    and isinstance(tool.get("duration_seconds"), float)
+    and isinstance(tool.get("output_bytes"), int)
+    and "command" not in tool,
+)
 
 patch_command = """apply_patch <<'PATCH'
 *** Begin Patch

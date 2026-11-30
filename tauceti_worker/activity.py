@@ -202,6 +202,10 @@ def current_round_id():
     return _round.id if _round is not None else None
 
 
+def current_round_kind():
+    return _round.kind if _round is not None else None
+
+
 def _connect():
     root().mkdir(parents=True, exist_ok=True, mode=0o700)
     db = sqlite3.connect(root() / "activity.sqlite", timeout=1)

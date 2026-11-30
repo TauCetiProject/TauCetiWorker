@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shlex
+import time
 from typing import Any
 
 TOOL_INPUT_LIMIT = 4 * 1024
@@ -189,11 +192,88 @@ class AgentTranscriptRenderer:
         # The `status` of Claude Code's latest `rate_limit_event` (`allowed`, `allowed_warning`, or a
         # refusal such as `rejected`); None until one is seen. Codex has no equivalent event.
         self.rate_limit_status: str | None = None
+        # Prompt-free operational telemetry for exact worker/profile joins. Times are
+        # local wall-clock observations of the structured event stream, not provider clocks.
+        self.first_structured_event_at: float | None = None
+        self.first_work_event_at: float | None = None
+        self.phase_events: list[dict[str, Any]] = []
+        self.tool_invocations: list[dict[str, Any]] = []
+        self._open_tool_records: dict[str, dict[str, Any]] = {}
 
     @property
     def final_text(self) -> str | None:
         """The agent's last top-level message (or its result text), as the transcript shows it."""
         return self._last_assistant
+
+    @staticmethod
+    def _provider_event(provider: str, event: dict[str, Any]) -> bool:
+        kind = event.get("type")
+        if provider == "codex":
+            return isinstance(kind, str) and (
+                kind.startswith("thread.")
+                or kind.startswith("turn.")
+                or kind.startswith("item.")
+                or kind.startswith("context.")
+                or kind == "error"
+            )
+        return kind in {"system", "assistant", "user", "result", "rate_limit_event", "stream_event"}
+
+    def _note_phase(self, phase: str, event: str, at: float, **fields: Any) -> None:
+        row = {"phase": phase, "event": event, "at": at}
+        row.update({key: value for key, value in fields.items() if value is not None})
+        self.phase_events.append(row)
+
+    @staticmethod
+    def _command_kind(command: str) -> str | None:
+        try:
+            parts = shlex.split(command, posix=True)
+        except ValueError:
+            parts = command.split()
+        return parts[0] if parts else None
+
+    def _record_tool(self, event_kind: str, item: dict[str, Any], at: float) -> None:
+        item_kind = item.get("type")
+        if event_kind not in {"item.started", "item.completed"}:
+            return
+        if item_kind not in {"command_execution", "mcp_tool_call", "collab_tool_call", "web_search", "file_change"}:
+            return
+        item_id = str(item.get("id") or f"anonymous-{len(self.tool_invocations)}")
+        if item_kind == "mcp_tool_call":
+            name = f"mcp {item.get('server', '?')}/{item.get('tool', '?')}"
+        elif item_kind == "collab_tool_call":
+            name = f"collab {item.get('tool', '?')}"
+        elif item_kind == "command_execution":
+            name = "shell"
+        else:
+            name = str(item_kind)
+        record = self._open_tool_records.get(item_id)
+        if record is None:
+            record = {
+                "item_id": item_id,
+                "kind": item_kind,
+                "name": name,
+                "resource_scope": "wall duration, exit status and output size; provider does not expose exact per-command CPU/RSS",
+            }
+            command = item.get("command")
+            if isinstance(command, str) and command:
+                record["command_kind"] = self._command_kind(command)
+                record["command_fingerprint"] = hashlib.sha256(command.encode("utf-8", errors="replace")).hexdigest()[:16]
+            self.tool_invocations.append(record)
+        if event_kind == "item.started":
+            record["started_at"] = at
+            self._open_tool_records[item_id] = record
+        elif event_kind == "item.completed":
+            record["completed_at"] = at
+            if isinstance(record.get("started_at"), (int, float)):
+                record["duration_seconds"] = round(at - record["started_at"], 6)
+            if item.get("status") is not None:
+                record["status"] = item.get("status")
+            if isinstance(item.get("exit_code"), int):
+                record["exit_code"] = item.get("exit_code")
+            output = item.get("aggregated_output")
+            if isinstance(output, str):
+                record["output_bytes"] = len(output.encode("utf-8", errors="replace"))
+            self._open_tool_records.pop(item_id, None)
 
     def render_line(self, raw: str) -> str:
         if self.provider not in {"codex", "claude"}:
@@ -208,7 +288,15 @@ class AgentTranscriptRenderer:
         if not isinstance(event, dict):
             return raw
 
+        observed_at = time.time()
+        if self._provider_event(self.provider, event) and self.first_structured_event_at is None:
+            self.first_structured_event_at = observed_at
+
         kind, subtype = event.get("type"), event.get("subtype")
+        if self.provider == "codex" and kind in {"turn.started", "turn.completed", "turn.failed"}:
+            self._note_phase("turn", kind.removeprefix("turn."), observed_at)
+        elif self.provider == "claude" and kind == "result":
+            self._note_phase("result", str(subtype or "completed"), observed_at)
         if kind in {"context.compacted", "context_compacted", "thread.compacted"} or (
             kind == "system" and subtype == "compact_boundary"
         ):
@@ -240,6 +328,8 @@ class AgentTranscriptRenderer:
                     _utf8_prefix(_diagnostic_json(event), TOOL_INPUT_LIMIT),
                 )
             return raw
+        if self.saw_work and self.first_work_event_at is None:
+            self.first_work_event_at = observed_at
         if rendered is not None:
             return rendered
         if not self.active:
@@ -287,6 +377,7 @@ class AgentTranscriptRenderer:
     def _codex_item(self, event_kind: str, item: dict[str, Any]) -> str:
         item_kind = item.get("type")
         item_id = str(item.get("id", ""))
+        self._record_tool(event_kind, item, time.time())
         if item_kind in {
             "agent_message",
             "reasoning",

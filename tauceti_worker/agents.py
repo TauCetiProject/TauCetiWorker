@@ -1187,6 +1187,7 @@ def run_agent_host(
             session_path=session_path,
             quota_cfg=quota_cfg,
             stdin_text=stdin_text,
+            profile_metadata=asdict(profile),
             # Before launch, after preparation: the baseline is the build state the round inherits.
             storage=round_storage.start(cwd, env, quota_cfg),
         )
@@ -1352,6 +1353,7 @@ def run_agent_proc(
     quota_cfg=None,
     stdin_text: str | None = None,
     storage=None,
+    profile_metadata: dict | None = None,
 ) -> int:
     """Run an agent subprocess through its readable transcript renderer.
 
@@ -1367,6 +1369,37 @@ def run_agent_proc(
     _LAST_AGENT_FAILURE = None
     _LAST_AGENT_RUN = None
     telemetry_stamp = time.strftime("%Y%m%d-%H%M%S")
+    invocation_id = uuid.uuid4().hex
+    try:
+        from .activity import current_round_id, current_round_kind
+
+        worker_activity_round_id = current_round_id()
+        round_kind = current_round_kind()
+    except Exception:
+        worker_activity_round_id = None
+        round_kind = None
+    worker_id = env.get("TAUCETI_WORKER_ID") or os.environ.get("TAUCETI_WORKER_ID")
+    profile = dict(profile_metadata or {})
+
+    def argv_value(flag):
+        with contextlib.suppress(ValueError, IndexError):
+            return argv[argv.index(flag) + 1]
+        return None
+
+    if "model" not in profile:
+        profile["model"] = argv_value("--model")
+    if "effort" not in profile:
+        effort = argv_value("--effort")
+        if effort is None:
+            for arg in argv:
+                if arg.startswith("model_reasoning_effort="):
+                    effort = arg.split("=", 1)[1].strip('"')
+                    break
+        profile["effort"] = effort
+    component = round_kind if round_kind not in (None, "no-work") else ("authoring" if label.startswith("agent-") else label)
+    invocation_started_wall = None
+    invocation_started_monotonic = None
+    first_output_at = None
     cwds = str(cwd) if cwd is not None else None
     # A prompt arrives in argv unless it is too long for one argv string, in which case it is the whole
     # of stdin. Otherwise close stdin explicitly: Bubble reaches the agent through a non-PTY SSH
@@ -1399,6 +1432,7 @@ def run_agent_proc(
         tail.extend(rendered.splitlines())
 
     def run_rendered(destination) -> int:
+        nonlocal invocation_started_wall, invocation_started_monotonic, first_output_at
         if cancel_event is not None and cancel_event.is_set():
             raise NoProgress("shared lease lost before agent launch")
         from .fleet_capacity import check_launch_admission
@@ -1407,6 +1441,8 @@ def run_agent_proc(
         from .shared_mathlib import lease_fds
 
         stack = contextlib.ExitStack()
+        invocation_started_wall = time.time()
+        invocation_started_monotonic = time.monotonic()
         try:
             proc = stack.enter_context(
                 owned_process(
@@ -1452,6 +1488,8 @@ def run_agent_proc(
             if storage is not None:
                 storage.watch(proc, finished)
             for line in proc.stdout:
+                if first_output_at is None:
+                    first_output_at = time.time()
                 if session_path:
                     try:
                         event = json.loads(line)
@@ -1493,18 +1531,55 @@ def run_agent_proc(
                     storage.conclude(proc.returncode)
         from .overlap_support import atomic
 
+        finished_wall = time.time()
+        duration = time.monotonic() - invocation_started_monotonic if invocation_started_monotonic is not None else None
+
+        def latency(value):
+            if value is None or invocation_started_wall is None:
+                return None
+            return round(value - invocation_started_wall, 6)
+
         telemetry = {
+            "schema": "tauceti.agent-invocation/v1",
+            "invocation_id": invocation_id,
+            "worker_id": worker_id,
+            "worker_activity_round_id": worker_activity_round_id,
+            "component": component,
+            "round_kind": round_kind,
+            "label": label,
             "provider": provider,
+            "model": profile.get("model"),
+            "effort": profile.get("effort"),
+            "model_source": profile.get("model_source"),
+            "effort_source": profile.get("effort_source"),
+            "launched_at": invocation_started_wall,
+            "finished_at": finished_wall,
+            "duration_seconds": round(duration, 6) if duration is not None else None,
+            "first_output_at": first_output_at,
+            "first_output_latency_seconds": latency(first_output_at),
+            "first_structured_event_at": renderer.first_structured_event_at,
+            "first_structured_event_latency_seconds": latency(renderer.first_structured_event_at),
+            "first_work_event_at": renderer.first_work_event_at,
+            "first_work_event_latency_seconds": latency(renderer.first_work_event_at),
+            "rc": rc,
+            "phases": renderer.phase_events,
+            "tool_invocations": renderer.tool_invocations,
             "compactions": renderer.compactions,
             "usage": renderer.usage,
             "usage_note": "Provider totals; cumulative input is not peak context occupancy.",
         }
-        atomic(logdir / f"{label}-{telemetry_stamp}-telemetry.json", telemetry)
+        atomic(logdir / f"{label}-{telemetry_stamp}-{invocation_id}-telemetry.json", telemetry)
         atomic(logdir / f"{label}-telemetry.json", telemetry)
         global _LAST_AGENT_RUN
         _LAST_AGENT_RUN = {
             "provider": provider,
             "rc": rc,
+            "invocation_id": invocation_id,
+            "worker_id": worker_id,
+            "worker_activity_round_id": worker_activity_round_id,
+            "component": component,
+            "model": profile.get("model"),
+            "effort": profile.get("effort"),
             "saw_work": renderer.saw_work,
             "terminal_failure": renderer.terminal_failure_text,
             "rate_limit_status": renderer.rate_limit_status,
@@ -2992,6 +3067,7 @@ def run_in_bubble(
                 quota_cfg=cfg,
                 provider=profile.provider,
                 cancel_event=cancel_event,
+                profile_metadata=asdict(profile),
             )
         else:  # review engine / probe — leave its output inline
             from .fleet_capacity import check_launch_admission
