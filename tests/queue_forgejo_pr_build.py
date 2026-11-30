@@ -313,7 +313,7 @@ class ForgejoPRBuild(MixedFixture, unittest.TestCase):
         results = sorted(e["result"] for e in self.controller.store.rows("outbox", {"kind": "source_status"}))
         self.assertEqual(results, ["build success", "superseded"])
 
-    def test_a_head_missing_from_the_forgejo_repository_is_not_posted_again(self):
+    def test_a_head_missing_from_the_forgejo_repository_is_asked_again_rarely(self):
         head = self.native.create_pr(1, {"TauCeti/One.lean": "one\n"})
         self.native.absent = {head}
         self.cycle()
@@ -321,21 +321,38 @@ class ForgejoPRBuild(MixedFixture, unittest.TestCase):
         self.cycle()
         self.assertEqual(self.row(head)["state"], "success")
         self.assertEqual(self.builds(head), [])
+
+        def posts():
+            return [c for c in self.native.calls if c[0] == "post_source_status"]
+
+        # Not the outbox's ordinary backoff: nothing asks Forgejo again for hours.
+        asked = posts()
+        self.clock.advance(forgejo_pr_build.UNPOSTABLE_RETRY_SECONDS - 60)
+        self.cycle()
+        self.assertEqual(posts(), asked)
+        # Once Forgejo's pull ref reaches the head, the newest result is posted.
+        self.native.absent = set()
+        self.clock.advance(120)
+        self.cycle()
+        self.assertEqual([p[2] for p in self.builds(head)], ["success"])
+        results = sorted(e["result"] for e in self.controller.store.rows("outbox", {"kind": "source_status"}))
+        self.assertEqual(results, ["build success", "superseded"])
+        journal = self.controller.store.journal_entries("forgejo-pr-build-unpostable")
+        self.assertEqual({(e["detail"]["head"], e["detail"]["given_up"]) for e in journal}, {(head, False)})
+
+    def test_a_head_missing_from_the_forgejo_repository_for_a_week_is_given_up(self):
+        head = self.native.create_pr(1, {"TauCeti/One.lean": "one\n"})
+        self.native.absent = {head}
+        self.cycle()
+        self.post(head, "success")
+        self.cycle()
+        for _ in range(forgejo_pr_build.UNPOSTABLE_GIVE_UP_SECONDS // forgejo_pr_build.UNPOSTABLE_RETRY_SECONDS + 1):
+            self.clock.advance(forgejo_pr_build.UNPOSTABLE_RETRY_SECONDS + 1)
+            self.cycle(passes=1)
         entries = self.controller.store.rows("outbox", {"kind": "source_status"}, order="id")
         self.assertEqual([e["state"] for e in entries], ["done", "done"])
-        self.assertEqual(
-            [e["result"] for e in entries],
-            [f"build {state} not posted: head not in the Forgejo repository" for state in ("pending", "success")],
-        )
-        # Settled at once: no retry asks Forgejo again, however long the queue runs.
-        posts = [c for c in self.native.calls if c[0] == "post_source_status"]
-        self.clock.advance(86400)
-        self.cycle()
-        self.assertEqual([c for c in self.native.calls if c[0] == "post_source_status"], posts)
-        journal = self.controller.store.journal_entries("forgejo-pr-build-unpostable")
-        self.assertEqual(
-            [(e["detail"]["head"], e["detail"]["state"]) for e in journal], [(head, "pending"), (head, "success")]
-        )
+        self.assertEqual(entries[-1]["result"], "build success not posted: head not in the Forgejo repository")
+        self.assertEqual(self.builds(head), [])
 
     def test_inert_when_disabled_or_without_publication(self):
         self.controller.set_setting("forgejo_pr_build_enabled", False, "test")
