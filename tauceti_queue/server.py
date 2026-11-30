@@ -5,7 +5,7 @@ worker and admin endpoints.
 daemon threads) that shares the one `Controller` object with the controller loop running in the
 same process. Routes:
 
-    GET  /                                            an HTML page saying Bors is retired and where the
+    GET  /                                            an HTML page saying Bors is retired (the queue is gerat) and where the
                                                       queue's live views are (also `/repositories/<n>`)
     GET  /batches/<id>                                302 to the batch's live view (RETIRED_BATCH_URL)
     GET  /health/                                     200 once the process serves
@@ -75,7 +75,8 @@ SOURCE_BODY_DEADLINE_SECONDS = 10.0
 REPOSITORY_ROUTE = re.compile(r"^/repositories/(\d+)/(active-batches|candidates)$")
 REPOSITORY_ROOT = re.compile(r"^/repositories/\d+/?$")
 BATCH_PAGE = re.compile(r"^/batches/(\d{1,12})/?$")
-# The public live views. `bors.taucetiproject.org` still serves the Bors-compatible feeds that
+# The public live views. `bors.taucetiproject.org` (the queue's old name; `gerat.taucetiproject.org`
+# is its new one) still serves the Bors-compatible feeds that
 # TauCetiReview, the workers and scripts read, so it cannot redirect wholesale; a person (or an
 # agent) who opens the hostname itself, or a Bors-style batch link, is told where to look instead.
 LIVE_QUEUE_URL = "https://taucetiproject.org/ci/#queue"
@@ -85,17 +86,21 @@ RETIRED_PAGE = f"""<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tau Ceti merge queue (Bors is retired)</title>
-<h1>Bors is retired</h1>
-<p>Tau Ceti no longer runs bors-ng. Pull requests to
-<a href="https://github.com/TauCetiProject/TauCeti">TauCetiProject/TauCeti</a> land through the
-Tau Ceti AI merge queue, which this host now serves.</p>
+<title>gerat, the Tau Ceti merge queue (Bors is retired)</title>
+<h1>gerat, the Tau Ceti merge queue</h1>
+<p><strong>Bors is retired.</strong> Tau Ceti no longer runs bors-ng. Pull requests to
+<a href="https://github.com/TauCetiProject/TauCeti">TauCetiProject/TauCeti</a> land through
+Tau Ceti's own AI merge queue, gerat, which this host serves. <code>bors.taucetiproject.org</code>
+is its old name; <code>gerat.taucetiproject.org</code> is the new one.</p>
 <ul>
-<li>Live queue, batches and per-PR progress: <a href="{LIVE_QUEUE_URL}">{LIVE_QUEUE_URL}</a></li>
+<li>Live queue and batches: <a href="{LIVE_QUEUE_URL}">{LIVE_QUEUE_URL}</a></li>
+<li>One pull request's progress, readable without JavaScript:
+<code>https://ci-data.taucetiproject.org/queue/pr/&lt;number&gt;</code></li>
 <li>A pull request whose AI review is green on its current head is admitted without any command.</li>
-<li>The queue reads the same <code>bors</code> comments Bors did: a repository admin's
-<code>bors r+</code> approves changes to human-owned paths, and <code>bors r-</code> withdraws an
-approval that is still waiting. <code>bors try</code> and <code>bors retry</code> are not supported.</li>
+<li>Commands are comments starting with <code>gerat</code>: a repository admin's <code>gerat r+</code>
+approves changes to human-owned paths, and <code>gerat r-</code> withdraws an approval. The old
+<code>bors</code> spelling still works, but please use <code>gerat</code>. <code>try</code> and
+<code>retry</code> are not supported.</li>
 <li>A pull request in a staging batch lands as the revision that was approved. Commits pushed after
 that do not land with it.</li>
 </ul>

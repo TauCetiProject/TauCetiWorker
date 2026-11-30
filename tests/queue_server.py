@@ -254,6 +254,7 @@ class ServerTest(unittest.TestCase):
             status, headers, body = fetch("GET", path)
             self.assertEqual((status, headers["Content-Type"]), (200, "text/html; charset=utf-8"), path)
             self.assertIn(b"Bors is retired", body)
+            self.assertIn(b"<code>gerat r+</code>", body)
             self.assertIn(server.LIVE_QUEUE_URL.encode(), body)
         status, headers, body = fetch("HEAD", "/")
         self.assertEqual((status, body), (200, b""))
