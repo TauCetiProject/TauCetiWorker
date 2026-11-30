@@ -373,7 +373,10 @@ head shows its running step alone (`tauceti_queue/build_progress.py`).
 The controller, SQLite store, content clone, public tunnel, monitoring publisher,
 history timer and backup timer run as `kim` on **tauchonki2** since November 10.
 Both public hostnames, `queue.taucetiproject.org` and `bors.taucetiproject.org`,
-terminate at the existing tunnel identity on that host. Canonical `main`, publication,
+terminate at the existing tunnel identity on that host. Opening either hostname's root (or
+`/repositories/1`) shows a page saying Bors is retired, with links to the live queue at
+`https://taucetiproject.org/ci/#queue`; a Bors-style `/batches/<id>` link redirects to that batch's
+live view. The feeds keep their JSON byte for byte and add only a `Link: ...; rel="help"` header. Canonical `main`, publication,
 automatic admission and the persisted three-worker concurrency policy are unchanged.
 
 Repair workers transfer individually at fresh idle heartbeats with no live claims.

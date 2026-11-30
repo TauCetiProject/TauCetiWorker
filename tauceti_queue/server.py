@@ -5,6 +5,9 @@ worker and admin endpoints.
 daemon threads) that shares the one `Controller` object with the controller loop running in the
 same process. Routes:
 
+    GET  /                                            an HTML page saying Bors is retired and where the
+                                                      queue's live views are (also `/repositories/<n>`)
+    GET  /batches/<id>                                302 to the batch's live view (RETIRED_BATCH_URL)
     GET  /health/                                     200 once the process serves
     GET  /status                                      the controller's status JSON plus the service's
                                                       revision, start time, GitHub client counters,
@@ -70,6 +73,36 @@ log = logging.getLogger("tauceti_queue.server")
 MAX_BODY = 25 * 1024 * 1024
 SOURCE_BODY_DEADLINE_SECONDS = 10.0
 REPOSITORY_ROUTE = re.compile(r"^/repositories/(\d+)/(active-batches|candidates)$")
+REPOSITORY_ROOT = re.compile(r"^/repositories/\d+/?$")
+BATCH_PAGE = re.compile(r"^/batches/(\d{1,12})/?$")
+# The public live views. `bors.taucetiproject.org` still serves the Bors-compatible feeds that
+# TauCetiReview, the workers and scripts read, so it cannot redirect wholesale; a person (or an
+# agent) who opens the hostname itself, or a Bors-style batch link, is told where to look instead.
+LIVE_QUEUE_URL = "https://taucetiproject.org/ci/#queue"
+RETIRED_BATCH_URL = "https://taucetiproject.org/ci/#queue?batch={id}"
+FEED_HELP_LINK = f'<{LIVE_QUEUE_URL}>; rel="help"'
+RETIRED_PAGE = f"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tau Ceti merge queue (Bors is retired)</title>
+<h1>Bors is retired</h1>
+<p>Tau Ceti no longer runs bors-ng. Pull requests to
+<a href="https://github.com/TauCetiProject/TauCeti">TauCetiProject/TauCeti</a> land through the
+Tau Ceti AI merge queue, which this host now serves.</p>
+<ul>
+<li>Live queue, batches and per-PR progress: <a href="{LIVE_QUEUE_URL}">{LIVE_QUEUE_URL}</a></li>
+<li>A pull request whose AI review is green on its current head is admitted without any command.</li>
+<li>The queue reads the same <code>bors</code> comments Bors did: a repository admin's
+<code>bors r+</code> approves changes to human-owned paths, and <code>bors r-</code> withdraws an
+approval that is still waiting. <code>bors try</code> and <code>bors retry</code> are not supported.</li>
+<li>A pull request in a staging batch lands as the revision that was approved. Commits pushed after
+that do not land with it.</li>
+</ul>
+<p>The JSON feeds under <code>/repositories/1/</code> keep their Bors-compatible format for the tools
+that read them.</p>
+</html>
+""".encode()
 TASK_ROUTE = re.compile(r"^/tasks/([A-Za-z0-9_.:-]+)/(renew|result|release|checkpoint)$")
 # `ControllerError.code` (tauceti_queue/controller.py) to HTTP status.
 ERROR_STATUS = {
@@ -582,7 +615,11 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(url.query)
         path = url.path
-        if path in ("/health", "/health/"):
+        if path == "/" or REPOSITORY_ROOT.match(path):
+            self._send(200, RETIRED_PAGE, "text/html; charset=utf-8", {"Cache-Control": "public, max-age=300"})
+        elif match := BATCH_PAGE.match(path):
+            self._send(302, b"", "text/plain", {"Location": RETIRED_BATCH_URL.format(id=int(match.group(1)))})
+        elif path in ("/health", "/health/"):
             self._send(200, b"ok\n", "text/plain")
         elif path in ("/status", "/status/"):
             self._call(self._status)
@@ -818,7 +855,7 @@ class Handler(BaseHTTPRequestHandler):
         source = feeds.feed_source(self.server.controller)
         # Only the native controller guarantees retained, frozen admissions.
         # The legacy JSON schema and imported FeedSource behavior stay intact.
-        headers = {}
+        headers = {"Link": FEED_HELP_LINK}
         if which == "active-batches" and isinstance(source, feeds.ControllerFeedSource):
             headers["TauCeti-Admission"] = "frozen-accepted-head/v1"
         self._call(lambda: self._feed(which, repo, query, source=source), headers=headers)
