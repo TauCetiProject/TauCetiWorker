@@ -41,6 +41,7 @@ class StatusNative(NativeFake):
         super().__init__(*args, **kwargs)
         self.posted = []
         self.refuse = set()  # states whose posts fail
+        self.absent = set()  # heads Forgejo's repository lacks (a fork head its pull ref missed)
 
     def list_open_pull_requests(self, repo, **kwargs):
         # Like the Forgejo adapter's listing, each item's details carry the PR's labels.
@@ -55,6 +56,8 @@ class StatusNative(NativeFake):
         self._call("post_source_status", sha, state)
         if state in self.refuse:
             raise RuntimeError("Forgejo is unavailable")
+        if sha in self.absent:
+            raise forgejo_pr_build.HeadNotInRepository(sha)
         self.posted.append((sha, context, state, description, target_url))
 
 
@@ -310,6 +313,30 @@ class ForgejoPRBuild(MixedFixture, unittest.TestCase):
         results = sorted(e["result"] for e in self.controller.store.rows("outbox", {"kind": "source_status"}))
         self.assertEqual(results, ["build success", "superseded"])
 
+    def test_a_head_missing_from_the_forgejo_repository_is_not_posted_again(self):
+        head = self.native.create_pr(1, {"TauCeti/One.lean": "one\n"})
+        self.native.absent = {head}
+        self.cycle()
+        self.post(head, "success")
+        self.cycle()
+        self.assertEqual(self.row(head)["state"], "success")
+        self.assertEqual(self.builds(head), [])
+        entries = self.controller.store.rows("outbox", {"kind": "source_status"}, order="id")
+        self.assertEqual([e["state"] for e in entries], ["done", "done"])
+        self.assertEqual(
+            [e["result"] for e in entries],
+            [f"build {state} not posted: head not in the Forgejo repository" for state in ("pending", "success")],
+        )
+        # Settled at once: no retry asks Forgejo again, however long the queue runs.
+        posts = [c for c in self.native.calls if c[0] == "post_source_status"]
+        self.clock.advance(86400)
+        self.cycle()
+        self.assertEqual([c for c in self.native.calls if c[0] == "post_source_status"], posts)
+        journal = self.controller.store.journal_entries("forgejo-pr-build-unpostable")
+        self.assertEqual(
+            [(e["detail"]["head"], e["detail"]["state"]) for e in journal], [(head, "pending"), (head, "success")]
+        )
+
     def test_inert_when_disabled_or_without_publication(self):
         self.controller.set_setting("forgejo_pr_build_enabled", False, "test")
         self.native.create_pr(1, {"TauCeti/One.lean": "one\n"})
@@ -414,15 +441,25 @@ class ForgejoMembersOnMain(MixedFixture, unittest.TestCase):
 class PublisherStatus(unittest.TestCase):
     """The Forgejo write itself: only `build`, only as the publisher, only linking to GitHub."""
 
-    def source(self, actor=4):
+    def source(self, actor=4, responses=None):
         native = MixedNativeSource.__new__(MixedNativeSource)
         identity = SimpleNamespace(native_id=41)
         repository = RepositoryRef(Forge("forgejo", "https://forge.example"), "team/Math")
         calls = []
+
+        def request(method, path, body=None):
+            calls.append((method, path, body))
+            status = (responses or {}).get(method, 200)
+            if status != 200:
+                from tauceti_tools.forge import ForgeError
+
+                raise ForgeError(f"Forgejo {method} returned HTTP {status}", status=status)
+            return {}
+
         native.client = SimpleNamespace(
             current_user=lambda: {"id": actor},
             repository=lambda ref: {"id": 41, "full_name": "team/Math"},
-            request=lambda method, path, body=None: calls.append((method, path, body)) or {},
+            request=request,
         )
         native.profile = SimpleNamespace(publisher=4)
         native.mode = "admit"
@@ -443,6 +480,34 @@ class PublisherStatus(unittest.TestCase):
         method, path, body = calls[0]
         self.assertEqual((method, path), ("POST", f"repos/team/Math/statuses/{sha}"))
         self.assertEqual((body["context"], body["state"], len(body["description"])), ("build", "success", 140))
+
+    def test_a_head_the_repository_lacks_is_told_apart_from_other_404s(self):
+        from tauceti_tools.forge import ForgeError
+
+        sha = "b" * 40
+        post = dict(context="build", state="success", description="", target_url="")
+        # A fork head Forgejo's base repository lacks: the post's 404 is confirmed by a commit read.
+        native, calls = self.source(responses={"POST": 404, "GET": 404})
+        with self.assertRaises(forgejo_pr_build.HeadNotInRepository):
+            native.post_source_status("team/Math", sha, **post)
+        self.assertEqual(
+            [c[:2] for c in calls],
+            [
+                ("POST", f"repos/team/Math/statuses/{sha}"),
+                ("GET", f"repos/team/Math/git/commits/{sha}?stat=false&verification=false&files=false"),
+            ],
+        )
+        # The commit is there, or its read fails: the 404 means something else and is retried.
+        for get in (200, 500):
+            native, calls = self.source(responses={"POST": 404, "GET": get})
+            with self.subTest(get=get), self.assertRaises(ForgeError) as raised:
+                native.post_source_status("team/Math", sha, **post)
+            self.assertNotIsInstance(raised.exception, forgejo_pr_build.HeadNotInRepository)
+        # Any other refusal is not looked into.
+        native, calls = self.source(responses={"POST": 500})
+        with self.assertRaises(ForgeError):
+            native.post_source_status("team/Math", sha, **post)
+        self.assertEqual([c[0] for c in calls], ["POST"])
 
     def test_refuses_other_contexts_links_and_actors(self):
         native, calls = self.source()

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 
-from tauceti_tools.forge import Incomplete
+from tauceti_tools.forge import ForgeError, Incomplete
 
 from .admission import AdmissionPolicy, policy
 from .forgejo_source import ForgejoSourceAdapter, NativeAdmissionPolicy
@@ -137,7 +137,28 @@ class MixedNativeSource(ForgejoSourceAdapter):
         if target_url and not target_url.startswith("https://github.com/"):
             raise ValueError("a build status links only to its GitHub run")
         body = {"context": context, "state": state, "description": description[:140], "target_url": target_url}
-        return self.client.request("POST", f"repos/{self.repository.name}/statuses/{sha}", body)
+        try:
+            return self.client.request("POST", f"repos/{self.repository.name}/statuses/{sha}", body)
+        except ForgeError as error:
+            if error.status != 404 or self._has_commit(sha):
+                raise
+        from .forgejo_pr_build import HeadNotInRepository
+
+        raise HeadNotInRepository(f"{sha[:12]} is not in {self.repository.name}")
+
+    def _has_commit(self, sha):
+        """Whether the repository itself holds `sha`. A fork PR's head reaches the base repository
+        only through the PR's `refs/pull/N/head`, which Forgejo writes after each push and can leave
+        on an old commit (TauCeti decision 245); Forgejo refuses a status on a commit it lacks."""
+        try:
+            self.client.request(
+                "GET", f"repos/{self.repository.name}/git/commits/{sha}?stat=false&verification=false&files=false"
+            )
+        except ForgeError as error:
+            if error.status == 404:
+                return False
+            raise
+        return True
 
     def update_refs(self, *args, **kwargs):
         self._publisher()

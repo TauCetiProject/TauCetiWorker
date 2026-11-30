@@ -56,6 +56,12 @@ MAX_IN_FLIGHT = 50
 PASS_AT = "forgejo_pr_build_pass_at"
 
 
+class HeadNotInRepository(Exception):
+    """Forgejo refused a status because the head commit is not in the base repository: a fork PR's
+    head whose `refs/pull/N/head` Forgejo has not updated. That head never gets there (the ref moves
+    only to a later push's head), so the post is not retried."""
+
+
 def enabled(ctl) -> bool:
     mixed = getattr(ctl, "mixed", None)
     execution = ctl.execution
@@ -387,15 +393,28 @@ def perform(ctl, repo: str, payload: dict[str, Any]) -> str:
     row = ctl.store.row("pr_builds", {"id": payload["build_id"]})
     if row is None or row["posted"] != payload["intent"]:
         return "superseded"
-    ctl.source.post_source_status(
-        repo,
-        payload["number"],
-        payload["sha"],
-        context=CONTEXT,
-        state=payload["state"],
-        description=payload["description"],
-        target_url=payload["target_url"],
-    )
+    try:
+        ctl.source.post_source_status(
+            repo,
+            payload["number"],
+            payload["sha"],
+            context=CONTEXT,
+            state=payload["state"],
+            description=payload["description"],
+            target_url=payload["target_url"],
+        )
+    except HeadNotInRepository:
+        with ctl._lock:  # the outbox performs this entry without the controller lock
+            ctl._count("forgejo_pr_build_unpostable")
+            ctl.store.journal(
+                ctl.clock(),
+                "forgejo-pr-build-unpostable",
+                None,
+                number=row["number"],
+                head=row["head_sha"],
+                state=payload["state"],
+            )
+        return f"build {payload['state']} not posted: head not in the Forgejo repository"
     if payload["state"] in (SUCCESS, FAILURE, ERROR) and getattr(ctl, "admission", None) is not None:
         # A status does not move the PR's Forgejo update time: evaluate it again now, so admission
         # that waits for this build need not wait for the periodic recheck.
