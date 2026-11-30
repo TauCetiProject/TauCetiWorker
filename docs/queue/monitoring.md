@@ -5,12 +5,14 @@ projects explicit public fields and publishes framed observations to the existin
 live-CI service. It cannot claim tasks, write statuses, pause admissions or land a
 batch. Its failure does not affect controller or repair work.
 
-The receiver accepts only the public fields it lists and rejects a whole snapshot that carries
-any other, so a new published field lands in the receiver (TauCetiCI
-`services/live-ci/src/operations-model.ts`) and is deployed before the publisher sends it.
-`tests/live_ci_contract.py` runs the receiver's validator, vendored as
-`tests/fixtures/live-ci/operations-model.ts`, on snapshots the real projection builds, and the
-`live-ci-contract` CI job fails when the vendored copy differs from TauCetiCI main.
+The receiver publishes only the public fields it lists. It drops any other field (never storing
+or publishing it), commits the rest of the snapshot and records the dropped field paths in its
+private Operations health report (`dropped_fields`). A new published field is therefore not shown
+until it lands in the receiver (TauCetiCI `services/live-ci/src/operations-model.ts`) and is
+deployed. `tests/live_ci_contract.py` runs the receiver's validator, vendored as
+`tests/fixtures/live-ci/operations-model.ts`, on snapshots the real projection builds, and reports
+"the receiver will drop field X" for a field it does not list. The `live-ci-contract` CI job, an
+optional check, also fails when the vendored copy differs from TauCetiCI main.
 
 Deploy the live-CI reader, public scope and telemetry-only grant first. Keep the
 publisher token and state file private. Start a separate supervised process:
