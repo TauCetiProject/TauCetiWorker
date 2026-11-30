@@ -594,7 +594,7 @@ ci="one/project"
                 numbers=(),
                 count_all_roadmaps=True,
             )
-        proof.assert_called_once_with(source, cfg.state, 1, "a" * 40)
+        proof.assert_called_once_with(source, cfg.state, 1, "a" * 40, shared=True)
 
     def test_authoring_has_no_pull_request_for_the_native_source_to_authorize(self):
         worker = self.native_worker()

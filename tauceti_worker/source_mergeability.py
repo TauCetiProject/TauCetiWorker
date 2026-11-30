@@ -104,8 +104,32 @@ def observe(source, state, number, expected_head):
     return result
 
 
-def resolve(source, state, number, expected_head):
+# How long one host's workers share a survey's answer for a PR head.
+SHARED_SECONDS = 120
+
+
+def resolve(source, state, number, expected_head, *, shared=False):
+    """`observe`, or with `shared` (a survey's advisory read), the answer another worker on this host
+    found for this head within SHARED_SECONDS, unless a write to the PR came since.
+
+    Every surveying worker checks the same few ambiguous PRs, each with two fresh PR reads and a Git
+    fetch, so sharing removes most of those reads. A shared answer only chooses candidates: the
+    launch check (`work_units`) calls this without `shared`, so a rebase is still decided on the
+    worker's own fresh reads."""
     try:
+        if shared and getattr(source, "shared_inventory", False) is True:
+            from . import github_transport as transport
+            from .source_identity import advisory_scope
+
+            scope = advisory_scope(source, number)
+            return transport.shared_read(
+                [*scope, "mergeability", expected_head],
+                lambda: observe(source, state, number, expected_head),
+                ttl=SHARED_SECONDS,
+                identity=source.cache_namespace,
+                lock_timeout=60,
+                generation_scope=scope,
+            )
         return observe(source, state, number, expected_head)
     except (ForgeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         # Failed Git/API observation must not become rebase authority or spend a

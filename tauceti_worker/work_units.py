@@ -1526,6 +1526,7 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
             # the shared ownership, head, base and pause checks have passed.
             resolver = getattr(type(w.gh), "resolve_mergeability", None)
             if live.get("mergeable") == "UNKNOWN" and resolver is not None:
+                # Never `shared=True`: a survey's shared answer only selects; this decides.
                 live["mergeable"] = resolver(w.gh, w.cfg.state, c.pr, c.head)
             return live.get("mergeable") == "CONFLICTING" or (
                 "needs-rebase" in labels and w.gh.rebase_requested(c.pr, c.head)
