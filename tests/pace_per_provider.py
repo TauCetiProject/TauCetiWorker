@@ -25,7 +25,7 @@ from tauceti_worker.quota import effective_pace_specs
 from tauceti_worker.worker_manager import _pacing_environment, _worker_configuration_lines
 
 fails = 0
-VARS = ("TAUCETI_PACE", "TAUCETI_PACE_CLAUDE", "TAUCETI_PACE_CODEX")
+VARS = ("TAUCETI_PACE", "TAUCETI_PACE_CLAUDE", "TAUCETI_PACE_CODEX", "TAUCETI_PACE_AGY")
 
 
 def check(name, cond):
@@ -34,8 +34,8 @@ def check(name, cond):
     fails += not cond
 
 
-def env(pace=None, claude=None, codex=None):
-    for var, spec in zip(VARS, (pace, claude, codex), strict=True):
+def env(pace=None, claude=None, codex=None, agy=None):
+    for var, spec in zip(VARS, (pace, claude, codex, agy), strict=True):
         if spec is None:
             os.environ.pop(var, None)
         else:
@@ -156,8 +156,8 @@ check("codex's zero plateau does not", q._claude_from_payload(IDLE).windows[0].s
 
 # --- the CLI settles each flag against its own variable ---------------------------------------------
 def resolved(cmd, **flags):
-    """What resolve_pace leaves in the three variables, or the message it died with."""
-    args = SimpleNamespace(**{"pace": None, "pace_claude": None, "pace_codex": None, **flags})
+    """What resolve_pace leaves in the pacing variables, or the message it died with."""
+    args = SimpleNamespace(**{"pace": None, "pace_claude": None, "pace_codex": None, "pace_agy": None, **flags})
     try:
         tc.cli.resolve_pace(cmd, args)
         return tuple(os.environ.get(var) for var in VARS)
@@ -166,24 +166,26 @@ def resolved(cmd, **flags):
 
 
 env()
-check("a provider flag lands in its own variable", resolved("work", pace_codex="0:100") == (None, None, "0:100"))
+check("a provider flag lands in its own variable", resolved("work", pace_codex="0:100") == (None, None, "0:100", None))
+env()
+check("agy provider flag lands in its own variable", resolved("work", pace_agy="0:100") == (None, None, None, "0:100"))
 env(pace="50:70", claude="0:0,100:100")
 check(
     "...beside --pace, replacing only what it names",
-    resolved("_round", pace="0:10", pace_claude="0:100") == ("0:10", "0:100", None),
+    resolved("_round", pace="0:10", pace_claude="0:100") == ("0:10", "0:100", None, None),
 )
 env(codex="50:")
 check("a malformed variable is rejected, naming itself", "$TAUCETI_PACE_CODEX" in resolved("work"))
 check("...for a command that does not pace too", "$TAUCETI_PACE_CODEX" in resolved("usage"))
 check("...and --pace does not excuse it", "$TAUCETI_PACE_CODEX" in resolved("work", pace="0:100"))
-check("its own flag overrides it", resolved("work", pace_codex="0:100") == (None, None, "0:100"))
+check("its own flag overrides it", resolved("work", pace_codex="0:100") == (None, None, "0:100", None))
 env()
 check("a malformed flag is rejected, naming itself", "--pace-claude" in resolved("work", pace_claude="50:"))
 check(
     "...before any flag is installed",
     "--pace-codex" in resolved("work", pace="0:100", pace_codex="x") and "TAUCETI_PACE" not in os.environ,
 )
-check("a command that cannot override does not install", resolved("workers", pace_codex="0:100") == (None,) * 3)
+check("a command that cannot override does not install", resolved("workers", pace_codex="0:100") == (None,) * 4)
 env(pace="0:50,100:50", claude="0:100")
 check("a blank flag returns the provider to --pace", resolved("work", pace_claude="")[1] == "")
 check("...in the pacer's reading as well", tc.pace_curve("claude") == FLAT)
@@ -202,17 +204,19 @@ for command in ("work", "_round"):
 env()
 
 # --- workers.toml ------------------------------------------------------------------------------------
-for key in ("pace_claude", "pace_codex"):
+for key in ("pace_claude", "pace_codex", "pace_agy"):
     try:
         tc.WorkerSpec.from_dict({"id": "w1", key: "not-a-curve"}, 0)
         check(f"a malformed {key} is a config error", False)
     except tc.WorkersError as e:
         check(f"a malformed {key} is a config error", f"workers[0].{key}" in str(e))
-spec = tc.WorkerSpec.from_dict({"id": "w1", "pace": "50:70", "pace_claude": "0:100", "pace_codex": "0:0,100:100"}, 0)
+spec = tc.WorkerSpec.from_dict(
+    {"id": "w1", "pace": "50:70", "pace_claude": "0:100", "pace_codex": "0:0,100:100", "pace_agy": "0:80"}, 0
+)
 parsed = build_parser().parse_args(spec.work_argv()[3:])
 check(
     "the keys reach the worker as its flags",
-    (parsed.pace, parsed.pace_claude, parsed.pace_codex) == ("50:70", "0:100", "0:0,100:100"),
+    (parsed.pace, parsed.pace_claude, parsed.pace_codex, parsed.pace_agy) == ("50:70", "0:100", "0:0,100:100", "0:80"),
 )
 check("...and survive a round trip through the file's form", tc.WorkerSpec.from_dict(spec.as_dict(), 0) == spec)
 plain = tc.WorkerSpec.from_dict({"id": "w1"}, 0)
@@ -233,28 +237,33 @@ configured = tc.WorkerSpec.from_dict(
 )
 check(
     "manager resolves inherited, env-table and matching flags",
-    effective_pace_specs(_pacing_environment(configured.as_dict())) == {"claude": "60:40", "codex": "0:90"},
+    effective_pace_specs(_pacing_environment(configured.as_dict()))
+    == {"claude": "60:40", "codex": "0:90", "agy": "60:40"},
 )
 status = "\n".join(_worker_configuration_lines({"spec": configured.as_dict()}, 120))
 check(
-    "stopped manager status labels configuration-only curves", "configured curves: claude 60:40, codex 0:90" in status
+    "stopped manager status labels configuration-only curves",
+    "configured curves: claude 60:40, codex 0:90, agy 60:40" in status,
 )
 live = {
     "spec": configured.as_dict(),
     "alive": True,
     "spec_hash": "same",
     "actual_spec_hash": "same",
-    "pace_curves": {"claude": "0:70", "codex": "0:80"},
+    "pace_curves": {"claude": "0:70", "codex": "0:80", "agy": "0:90"},
 }
 status = "\n".join(_worker_configuration_lines(live, 120))
 check(
     "live status uses the runner's captured environment, not the viewing shell",
-    "effective curves: claude 0:70, codex 0:80" in status,
+    "effective curves: claude 0:70, codex 0:80, agy 0:90" in status,
 )
 status = "\n".join(_worker_configuration_lines({**live, "actual_spec_hash": "older"}, 120))
-check("pending definitions do not borrow old runtime curves", "configured curves: claude 60:40, codex 0:90" in status)
+check(
+    "pending definitions do not borrow old runtime curves",
+    "configured curves: claude 60:40, codex 0:90, agy 60:40" in status,
+)
 summary = tc.quota_line({"claude": claude(10)}, markup=False)
-check("quota status shows inherited provider curves", "pace: claude 0:100, codex 0:50,100:50" in summary)
+check("quota status shows inherited provider curves", "pace: claude 0:100, codex 0:50,100:50, agy 60:40" in summary)
 env()
 for variable in VARS:
     for inherited in (False, True):
@@ -310,7 +319,7 @@ try:
 except tc.WorkersError:
     check("an API-billed worker takes no provider curve", True)
 
-for flag in ("--pace-claude", "--pace-codex"):
+for flag in ("--pace-claude", "--pace-codex", "--pace-agy"):
     args = build_parser().parse_args(["work", "--agent", "claude", "--claude-billing", "api", flag, "0:100"])
     try:
         configure_api(args, "claude")

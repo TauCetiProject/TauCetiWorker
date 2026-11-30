@@ -5,6 +5,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
 import io
+import json
 import os
 import sys
 import tempfile
@@ -104,8 +105,33 @@ check(
 )
 a, _, stdin = tc.host_agent_launch(LONG, "codex")
 check("codex long prompt on stdin", (a[-2:], stdin == LONG), (["--skip-git-repo-check", "-"], True))
+a, _, stdin = tc.host_agent_launch(LONG, "agy")
+check(
+    "agy long prompt uses stream-json stdin",
+    (
+        "--input-format" in a and "-p" not in a,
+        json.loads(stdin)["message"]["content"] == LONG if stdin else False,
+    ),
+    (True, True),
+)
 a, _, stdin = tc.host_agent_launch(LONG, "deepseek")
 check("pi takes the prompt in argv only", (a[-1] == LONG, stdin), (True, None))
+
+a, env = tc.host_agent_argv(P, "agy")
+check(
+    "agy",
+    a,
+    [
+        "agy",
+        "-p",
+        P,
+        "--output-format",
+        "stream-json",
+        "--model",
+        "gemini-pro-orchestrator-neon",
+        "--dangerously-skip-permissions",
+    ],
+)
 
 a, env = tc.host_agent_argv(P, "kiro")
 check(

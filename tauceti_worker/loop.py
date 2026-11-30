@@ -579,7 +579,7 @@ def resolve_work_model(
         return agent
     if ignore_quota and not quota_cmd and agent == "auto":
         raise SystemExit(
-            "--ignore-quota needs an explicit paced --agent (codex/claude); 'auto' can't choose without the pacer"
+            "--ignore-quota needs an explicit paced --agent (codex/claude/agy); 'auto' can't choose without the pacer"
         )
     # The round is deciding what it will actually launch, so the token it hands the agent must be live.
     chosen, snap = choose_model(cfg, agent, quota_cmd, refresh=fresh, renew=True)
