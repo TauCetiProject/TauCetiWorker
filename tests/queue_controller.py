@@ -5207,6 +5207,19 @@ class OutboxBatching(ControllerCase):
         self.assertEqual([loads(entry["payload"], {})["sha"] for entry in self.retains("done")], [heads[102]])
         self.assertEqual(self.repo.rev_parse(self.controller.input_ref(102, heads[102])), heads[102])
 
+    def test_one_drain_pushes_at_most_one_bounded_group_of_retained_refs(self):
+        with mock.patch("tauceti_queue.controller.OUTBOX_RETAIN_BATCH", 2):
+            heads = {number: self.approve(number, {f"F{number}.lean": "x\n"})[0] for number in (101, 102, 103)}
+            self.github.calls.clear()
+            self.controller._drain_outbox(self.clock())
+            batched = [args for name, args in self.github.calls if name == "update_refs"]
+            expected = tuple((self.controller.input_ref(number, heads[number]), heads[number]) for number in (101, 102))
+            self.assertEqual(batched, [(expected,)])
+            self.assertNotIn("update_ref", [name for name, _ in self.github.calls])
+            self.assertEqual(len(self.retains("pending")), 1, "the rest waits for the next drain")
+            self.controller._drain_outbox(self.clock())
+            self.assertEqual(self.retains("pending"), [])
+
     def test_a_single_retained_ref_is_pushed_alone(self):
         self.approve(101, {"F101.lean": "x\n"})
         self.github.calls.clear()

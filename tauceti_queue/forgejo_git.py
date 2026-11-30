@@ -333,9 +333,13 @@ class ForgejoGitSource:
                     raise ForgeError("retained source ref already names another commit")
                 if current is None:
                     pending.append((ref, sha))
-            try:
-                for start in range(0, len(pending), RETAIN_PUSH_REFS):
-                    group = pending[start : start + RETAIN_PUSH_REFS]
+        try:
+            for start in range(0, len(pending), RETAIN_PUSH_REFS):
+                group = pending[start : start + RETAIN_PUSH_REFS]
+                # The source lock is held per push, not across the groups, so admission fetches and
+                # other source reads are not held up for the whole retention. The refs are unique to
+                # their request and leased as absent; the final observation settles the full set.
+                with self._lock:
                     self._git(
                         "push",
                         "--atomic",
@@ -345,21 +349,21 @@ class ForgejoGitSource:
                         *(f"{sha}:{ref}" for ref, sha in group),
                         write=True,
                     )
-            except AmbiguousWrite:
-                # A lost acknowledgement or another controller creating identical
-                # refs is settled only by observing the exact complete target set.
-                try:
-                    if self._remote_refs(repo, [ref for ref, _ in normalized]) == dict(normalized):
-                        return
-                except (ForgeError, ValueError):
-                    pass
-                raise
+        except AmbiguousWrite:
+            # A lost acknowledgement or another controller creating identical
+            # refs is settled only by observing the exact complete target set.
             try:
                 if self._remote_refs(repo, [ref for ref, _ in normalized]) == dict(normalized):
                     return
             except (ForgeError, ValueError):
                 pass
-            raise AmbiguousWrite("retained source refs could not be reconciled to their expected commits")
+            raise
+        try:
+            if self._remote_refs(repo, [ref for ref, _ in normalized]) == dict(normalized):
+                return
+        except (ForgeError, ValueError):
+            pass
+        raise AmbiguousWrite("retained source refs could not be reconciled to their expected commits")
 
     def retain_candidate(self, frozen):
         if (
@@ -378,7 +382,7 @@ class ForgejoGitSource:
                 or self._git("merge-base", "--is-ancestor", request.base, request.head, check=False).returncode
             ):
                 raise ValueError("candidate tree or base differs from frozen request")
-            self.update_refs(self.repository.name, frozen.retained_refs())
+        self.update_refs(self.repository.name, frozen.retained_refs())
 
     def fast_forward(self, repo, branch, expected_parent, tip):
         """Publish one descendant using an explicit lease, preserving server protection hooks."""

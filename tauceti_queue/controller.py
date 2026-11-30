@@ -78,6 +78,8 @@ VERDICT_CONTEXTS = (BUILD_CONTEXT, "bump-guard", "scope")
 # before its report step ran. The report step always writes its own description, so this text is
 # never a verdict on the source; a bound failed status carrying it is infrastructure.
 INCOMPLETE_BUILD_DESCRIPTION = "sandboxed merge-group build did not complete"
+# Retained refs pushed together by one outbox drain (see `_drain_outbox`).
+OUTBOX_RETAIN_BATCH = 10
 LOG_GRACE_SECONDS = 600  # publication grace for a completed run's bound verdicts and failed-build log
 # A source-candidate run's GitHub job and step phases are read at most this often while it runs, and
 # once more when it completes; observation itself stays on `polling_interval_seconds`. Only the head's
@@ -11966,11 +11968,16 @@ class Controller:
             control = {"promote", "mixed-sync", "cancel_run", "retry_status_delivery"}
             due.sort(key=lambda entry: (entry["kind"] not in control, entry["id"]))
         performed = 0
-        retains = [e for e in due if e["kind"] == "retain_ref"]
+        # One bounded group per drain: a native source pushes retained refs in groups whose time
+        # adds up (forgejo_git.RETAIN_PUSH_REFS), and the budget is checked only between entries.
+        retains = [e for e in due if e["kind"] == "retain_ref"][:OUTBOX_RETAIN_BATCH]
         if len(retains) > 1 and hasattr(self.source, "update_refs"):
             performed += 1
             if self._retain_batch(retains, now):
+                # The rest form the next drain's group.
                 due = [e for e in due if e["kind"] != "retain_ref"]
+                if len(retains) == OUTBOX_RETAIN_BATCH:
+                    self._wake.set()
         for index, entry in enumerate(due):
             if performed and time.monotonic() - started >= budget:
                 with self._lock:
