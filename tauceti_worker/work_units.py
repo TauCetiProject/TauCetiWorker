@@ -2464,12 +2464,13 @@ def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
 def _agent_never_ran(label: str, rc: int | None) -> int | None:
     """End a round with no PR as no-progress when its agent exited non-zero without running.
 
-    PR stages get this from _refund_infra_failure. A roadmap round has no attempt counter to hand
-    back, but the outcome is the same: a credit or subscription refusal, an overload or an unreachable
-    provider ends the round before the agent does any work, so the round did nothing rather than
-    failed. On 30 Nov 2026, with the Anthropic API key out of credit, every roadmap round on
+    PR stages get this from _refund_infra_failure. Roadmap and overlap-fix rounds have no attempt
+    counter to hand back, but the outcome is the same: a credit or subscription refusal, an overload
+    or an unreachable provider ends the round before the agent does any work, so the round did
+    nothing rather than failed. On 30 Nov 2026, with the Anthropic API key out of credit, every roadmap round on
     tauchonki was recorded as `failed` on exactly this refusal, 182 in 40 minutes. The loop's
     back-off is the same either way; the classification keeps such an outage out of the failures.
+    The 18 overlap-fix rounds tauchonki recorded as `failed` that morning were the same refusal.
     """
     from .claude_api import blocked_failure
 
