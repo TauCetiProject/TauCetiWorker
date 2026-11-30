@@ -234,6 +234,23 @@ class ForgejoSourceAdapter(ForgejoGitSource):
             raise Incomplete("native actor permission is unavailable")
         return permission
 
+    def repository_permission(self, login, repo=None, *, actor_id=None):
+        """The native repository permission (`none`, `read`, `write`, `admin` or `owner`) of the account
+        with this ID, read from the forge; a collaborator lookup the forge answers with 404 is `none`.
+        The login names the account in the URL only: the forge's answer must carry the same ID."""
+        if type(actor_id) is not int or actor_id < 1:
+            raise ValueError("native permission lookup requires an authenticated actor ID")
+        self._bound(repo or self.repository.name)
+        actor = SourceActor.from_native(self.repository.forge, {"id": actor_id, "login": login})
+        try:
+            permission = self._permission(actor)
+        except ForgeError as error:
+            if error.status == 404:
+                return "none"
+            raise
+        self._bound(repo or self.repository.name)
+        return permission
+
     def repository_admin(self, login, repo=None, *, actor_id=None):
         if type(actor_id) is not int or actor_id < 1:
             raise ValueError("native admin lookup requires an authenticated actor ID")

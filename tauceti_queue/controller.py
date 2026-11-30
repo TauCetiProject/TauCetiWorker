@@ -211,6 +211,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "command_replies_enabled": False,
     # The live progress link the notices and replies carry; `{number}` is the PR number and
     # `{forge}` is `github` or `forgejo` (without `{forge}`, a Forgejo link gets `?forge=forgejo`).
+    # Decision 263: read `gerat`/`bors` commands on Forgejo PRs (the comment feed) and run them as
+    # GitHub's are run, with the commenter's Forgejo repository permission. False ignores them.
+    "forgejo_commands_enabled": False,
     "status_notice_url": "https://ci-data.taucetiproject.org/queue/pr/{number}",
     "membership_label": "bors-staging",
     # Added to a landed member whose commit the queue modified (one with an edit summary in its landing
@@ -12140,6 +12143,50 @@ class Controller:
             self._ensure_labels(repo, payload.get("ensure", []))
             self.source.set_labels(repo, payload["number"], payload.get("add", []), payload.get("remove", []))
             return "labels"
+        if kind == "queue_command":
+            # A Forgejo comment's `gerat`/`bors` commands (`NativePoller._enqueue_queue_commands`),
+            # run as a GitHub comment is run, with the commenter's Forgejo permission.
+            from . import commands
+            from .mixed_sources import ForgejoCommandPort
+
+            if not isinstance(payload["number"], SourceNumber):
+                raise ControllerError("queue-command", "comment commands are read from Forgejo only")
+            if not self.setting("forgejo_commands_enabled"):
+                return "forgejo-commands-disabled"
+            port = ForgejoCommandPort(
+                self.source,
+                self.mixed.native,
+                self.mixed.profile.forgejo.repository.name,
+                payload["author_login"],
+                payload["author_id"],
+            )
+            # Once-only effects. A newer command on the same PR that has already run supersedes this
+            # one (an older entry retried after a newer one ran must not undo it). The reads are made
+            # before anything happens, so a transient failure there retries cleanly; once effects
+            # start, the entry is marked started and is never run again, even if a reply fails.
+            order = payload["order"]
+            performed = self.store.get_setting(payload["performed_key"], [0, 0])
+            if order < performed:
+                return "superseded"
+            started_key = f"state:queue_command_started:{payload['comment_id']}"
+            if self.store.get_setting(started_key, False):
+                return "already-run"
+            port.prepare(repo, int(payload["number"]))
+            with self._lock:
+                self.store.set_setting(started_key, True, "native queue policy", self.clock())
+                if order > self.store.get_setting(payload["performed_key"], [0, 0]):
+                    self.store.set_setting(payload["performed_key"], order, "native queue policy", self.clock())
+            context = commands.CommentContext(
+                repo=repo,
+                pr_number=int(payload["number"]),
+                actor_login=payload["author_login"],
+                actor_id=payload["author_id"],
+                body=payload["body"],
+                created_at=payload["created_at"],
+                comment_id=payload["comment_id"],
+                comment_url=payload["comment_url"],
+            )
+            return f"queue-command: {len(commands.run_comment(self, port, context))} replies"
         if kind == "self_tested_request":
             # A Forgejo PR author's `self-tested` or `-self-tested` comment (`NativePoller`), applied
             # as GitHub's labels-from-comments workflow applies it: only from the PR's current author,

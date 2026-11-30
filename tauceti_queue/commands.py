@@ -482,7 +482,9 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
     def progress_link() -> str:
         setting = getattr(controller, "setting", None)
         template = setting("status_notice_url") if callable(setting) else None
-        return notices.progress_url(template, number)
+        # A comment read from Forgejo names the Forgejo repository (`mixed_sources.ForgejoCommandPort`).
+        forge = "forgejo" if getattr(controller, "repository", repo) != repo else "github"
+        return notices.progress_url(template, number, forge=forge)
 
     # Decision 263: a comment written with `gerat` is answered in `gerat`; every reply to a comment
     # written with `bors` says to use `gerat` in future.
