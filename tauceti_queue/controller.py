@@ -110,12 +110,13 @@ LANE_CONTROL = "control"
 CONTROL_EVIDENCE = "control_files"
 # `inputs.last_probe` of a GitHub input the lane could not classify yet (its head is unavailable).
 CONTROL_UNCLASSIFIED = "control-lane: waits for its head to be classified"
-MERGED_TITLE_PREFIX = "[Merged by Bors] - "
-# Approvals whose status comment starts at approval (a person's `bors` command); an approval by
-# review policy gets its first status comment when it enters staging.
-HUMAN_NOTICE_KINDS = frozenset(
-    {"issue_comment", "pull_request_review"}
-)  # what bors-ng writes when it closes a squash-landed member
+MERGED_TITLE_PREFIX = "[Merged by Bors] - "  # what bors-ng writes when it closes a squash-landed member
+# Approvals whose status comment starts at approval (a person's `bors` or `gerat` command); an
+# approval by review policy gets its first status comment when it enters staging.
+HUMAN_NOTICE_KINDS = frozenset({"issue_comment", "pull_request_review"})
+# The inputs whose status comment is still followed (`_sweep_status_notices`), and how often the sweep runs.
+STATUS_OPEN = "status_notice_open"
+STATUS_SWEEP_SECONDS = 300
 COMMENT_MARKER = "tauceti-queue"
 
 # Settings an operator can change at runtime (`set_setting`), with their initial values. The type of
@@ -209,8 +210,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # (`notices.approve_refusal`, `notices.withdraw_reply`). Off until the wording is approved.
     "command_replies_enabled": False,
     # The live progress link the notices and replies carry; `{number}` is the PR number and
-    # `{forge}` is `github` or `forgejo`.
-    "status_notice_url": "https://taucetiproject.org/ci/#queue?pr={number}",
+    # `{forge}` is `github` or `forgejo` (without `{forge}`, a Forgejo link gets `?forge=forgejo`).
+    "status_notice_url": "https://ci-data.taucetiproject.org/queue/pr/{number}",
     "membership_label": "bors-staging",
     # Added to a landed member whose commit the queue modified (one with an edit summary in its landing
     # comment); created in the repository on first use. Empty disables it.
@@ -1331,6 +1332,7 @@ class Controller:
                     self.store.update(
                         "inputs", {"id": existing["id"]}, state=INPUT_CANCELLED, reason="superseded-by-new-approval"
                     )
+                    self._status_notice(existing, "withdrawn")
                 self._retain(ref, head_sha)
                 input_id = self.store.insert(
                     "inputs",
@@ -1825,10 +1827,11 @@ class Controller:
             # Scenario 21: closing, relabelling, re-reviewing a member changes nothing; the content lands.
             self.store.journal(now, "member-event-ignored", number=number, action=action, batch_id=current["batch_id"])
             moved = (pull.get("head") or {}).get("sha")
-            if action == "synchronize" and moved and moved != current["head_sha"]:
-                # The push does not land with the batch: say so on the status comment.
-                self._set_state(f"member_head_moved:{current['id']}", moved)
-                self._status_notice(current, f"moved:{moved}")
+            if action == "synchronize" and moved and self._status_notices_on():
+                # A push does not land with the batch: say so on the status comment (and stop saying
+                # so if the branch is pushed back to the accepted head).
+                self._set_state(f"member_head_moved:{current['id']}", None if moved == current["head_sha"] else moved)
+                self._status_notice(current, f"moved:{moved}:{now}")
             return
         if current["state"] == INPUT_CANCELLED and current["reason"] in ("missing-source", MISSING_SOURCE_RECHECK):
             # A refusal `_recheck_missing_sources` would re-admit no longer stands for the PR as it is.
@@ -4001,6 +4004,7 @@ class Controller:
         self._notify_stuck_heads(now)
         self._settle_repair_stalls(now)
         self._watch_head_progress(now)
+        self._sweep_status_notices(now)
         if self.mixed is not None and self.mixed.mode == "admit" and self.setting("publication_enabled"):
             sync_key = f"mixed-sync:startup:{self.mixed.generation}:{self.revision}"
             self._enqueue("mixed-sync", sync_key, {})
@@ -11827,19 +11831,62 @@ class Controller:
         entries keyed by event may run late or out of order without showing an older state. A
         person's approval starts the comment; otherwise it starts when the head enters staging, and
         a withdrawal or removal of an input that never had one posts nothing."""
-        if not (self.setting("status_notices_enabled") and self.setting("publication_enabled")):
+        if not self._status_notices_on():
             return
         input_id = row["id"]
         if event in ("withdrawn", "removed", "landed") or event.startswith("moved:"):
             if self.store.row("outbox", {"key": f"status-notice:{input_id}:started"}) is None:
                 return
         else:
+            if self.store.row("outbox", {"key": f"status-notice:{input_id}:started"}) is None:
+                self._set_state(STATUS_OPEN, sorted({*self._state(STATUS_OPEN, []), input_id}))
             self._enqueue("status_notice", f"status-notice:{input_id}:started", {"input_id": input_id})
         self._enqueue("status_notice", f"status-notice:{input_id}:{event}", {"input_id": input_id})
 
+    def _sweep_status_notices(self, now: float) -> None:
+        """Every STATUS_SWEEP_SECONDS, publish again each live status comment whose state has changed
+        by a path no hook covers (a successor becoming the head, a member returned to waiting, a
+        cancellation by conflict or a missing source). A comment whose input has reached a final state
+        is published once more and then no longer followed."""
+        if not self._status_notices_on():
+            return
+        if now - self._state("status_notice_swept_at", 0) < STATUS_SWEEP_SECONDS:
+            return
+        self._set_state("status_notice_swept_at", now)
+        signatures = self._state("status_notice_signatures", {})
+        still = []
+        for input_id in self._state(STATUS_OPEN, []):
+            row = self.store.row("inputs", {"id": input_id})
+            if row is None:
+                signatures.pop(str(input_id), None)
+                continue
+            signature = self._status_signature(row)
+            if signatures.get(str(input_id)) != signature:
+                digest = hashlib.sha256(signature.encode()).hexdigest()[:16]
+                self._enqueue("status_notice", f"status-notice:{input_id}:sweep:{digest}", {"input_id": input_id})
+                signatures[str(input_id)] = signature
+            if row["state"] in (INPUT_LANDED, INPUT_CANCELLED):
+                signatures.pop(str(input_id), None)
+            else:
+                still.append(input_id)
+        self._set_state(STATUS_OPEN, still)
+        self._set_state("status_notice_signatures", signatures)
+
+    def _status_signature(self, row: dict[str, Any]) -> str:
+        """What the status comment's text depends on, besides the input's own row."""
+        parts: list[Any] = [row["state"], row["reason"], row["batch_id"]]
+        batch = self.store.row("batches", {"id": row["batch_id"]}) if row["batch_id"] else None
+        if batch is not None and row["state"] == INPUT_INSERTED:
+            parts += [batch["state"], *self._batches_ahead(batch)[0]]
+            parts.append(self._state(f"member_head_moved:{row['id']}"))
+        return dumps(parts)
+
+    def _status_notices_on(self) -> bool:
+        return bool(self.setting("status_notices_enabled") and self.setting("publication_enabled"))
+
     def _status_notice_rendering(self, input_id: int) -> tuple[Any, str, str] | None:
         """`(number, body, marker)` for an input's status comment, or None when notices are off."""
-        if not (self.setting("status_notices_enabled") and self.setting("publication_enabled")):
+        if not self._status_notices_on():
             return None
         row = self.store.row("inputs", {"id": input_id})
         if row is None:
@@ -11860,7 +11907,11 @@ class Controller:
             },
             "final": None,
         }
-        member = self.store.row("members", {"input_id": input_id}, order="id DESC")
+        # The membership that acts for the input: an emergency return leaves a withdrawn slot behind.
+        memberships = self.store.rows("members", {"input_id": input_id}, order="id DESC")
+        member = next((m for m in memberships if not m["removed"] and not m["withdrawn"]), None) or next(
+            iter(memberships), None
+        )
         batch = self.store.row("batches", {"id": member["batch_id"]}) if member else None
         if batch is not None:
             size = len([m for m in self._members(batch["id"]) if not m["withdrawn"]])

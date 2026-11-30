@@ -19,7 +19,13 @@ from __future__ import annotations
 from typing import Any
 
 STATUS_MARKER = "status:{source_pr}:{input_id}"
-DEFAULT_PROGRESS_URL = "https://taucetiproject.org/ci/#queue?pr={number}"
+DEFAULT_PROGRESS_URL = "https://ci-data.taucetiproject.org/queue/pr/{number}"
+PREFIX = "**Merge queue (gerat):**"
+# Said in the status comment of a head approved with a `bors` command (`commands.MIGRATION_HINT`).
+MIGRATION_HINT = (
+    "We have migrated off the old Bors merge queue to a custom one, gerat. In future, please use `gerat` "
+    "instead of `bors` for merge queue commands, for example `gerat r+`."
+)
 TRIGGER = "bors"
 
 WAITING_WITHDRAWALS = {
@@ -50,9 +56,13 @@ def short(sha: str | None) -> str:
 def progress_url(template: str | None, number: Any, *, forge: str = "github") -> str:
     template = template or DEFAULT_PROGRESS_URL
     try:
-        return template.format(number=int(number), forge=forge)
+        url = template.format(number=int(number), forge=forge)
     except (KeyError, IndexError, ValueError):
-        return DEFAULT_PROGRESS_URL.format(number=int(number))
+        template, url = DEFAULT_PROGRESS_URL, DEFAULT_PROGRESS_URL.format(number=int(number))
+    if forge != "github" and "{forge}" not in template:
+        # The published PR records are keyed by number alone; the page says what it can about Forgejo.
+        url += ("&" if "?" in url else "?") + f"forge={forge}"
+    return url
 
 
 def _batch_place(view: dict[str, Any]) -> str:
@@ -72,6 +82,19 @@ def _batch_place(view: dict[str, Any]) -> str:
 
 
 def status_body(view: dict[str, Any]) -> str:
+    """`_status_text`, plus the migration hint while a head approved by a `bors` command is live."""
+    text = _status_text(view)
+    command = str(view["input"].get("command") or "")
+    if (
+        command.lower().startswith(TRIGGER + " ")
+        and view.get("final") is None
+        and view["input"]["state"] != "cancelled"
+    ):
+        text += "\n\n" + MIGRATION_HINT
+    return text
+
+
+def _status_text(view: dict[str, Any]) -> str:
     """The status comment for one input. `view` carries: `url`; `input` (`head`, `state`, `reason`,
     `actor`, `command`, `human`); `final` (None, `landed`, `removed`); `landed_sha`; `batch` (`id`,
     `lane`, `size`, `state`) when the input is or was a member; `ahead` (batch ids) and
@@ -84,16 +107,16 @@ def status_body(view: dict[str, Any]) -> str:
     if final == "landed":
         where = f" in batch {batch['id']}" if batch else ""
         landed = f" as `{short(view.get('landed_sha'))}`" if view.get("landed_sha") else ""
-        return f"**Merge queue:** landed{where}{landed}. See the landing comment below."
+        return f"{PREFIX} landed{where}{landed}. See the landing comment below."
     if final == "removed":
         where = f" batch {batch['id']}" if batch else " the merge queue"
-        return f"**Merge queue:** `{head}` left{where} without landing. See the comment below."
+        return f"{PREFIX} `{head}` left{where} without landing. See the comment below."
     if item["state"] == "inserted" and batch:
         lane = "control-file lane, " if batch.get("lane") == "control" else ""
         size = int(batch.get("size") or 0)
         noun = "pull request" if size == 1 else "pull requests"
         lines = [
-            f"**Merge queue:** `{head}` is in staging batch {batch['id']} ({lane}{size} {noun}). {_batch_place(view)}",
+            f"{PREFIX} `{head}` is in staging batch {batch['id']} ({lane}{size} {noun}). {_batch_place(view)}",
             link,
             "",
             f"Exactly `{head}` lands. Commits pushed after it do not; open a follow-up pull request for them.",
@@ -108,13 +131,13 @@ def status_body(view: dict[str, Any]) -> str:
         return "\n".join(lines)
     if item["state"] == "cancelled":
         why = WAITING_WITHDRAWALS.get(item.get("reason") or "", f"the merge queue withdrew it (`{item.get('reason')}`)")
-        return f"**Merge queue:** the approval of `{head}` was withdrawn: {why}."
+        return f"{PREFIX} the approval of `{head}` was withdrawn: {why}."
     who = item.get("actor")
     command = item.get("command")
     by = f"{who} approved `{head}`" + (f" (`{command}`)" if command else "") if who else f"`{head}` was approved"
     return "\n".join(
         [
-            f"**Merge queue:** {by}. It waits for a staging batch.",
+            f"{PREFIX} {by}. It waits for a staging batch.",
             link,
             "",
             "A push before it enters a batch withdraws this approval.",

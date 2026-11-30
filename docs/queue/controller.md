@@ -868,7 +868,7 @@ and reported in status:
 | `withdrawal_comment_enabled` | false | when the review policy withdraws a person's `bors r+`, post one comment per head saying why: the scoreboard, its missing rows and its rows that are not green (the review App's and admission's own approvals stay silent) |
 | `status_notices_enabled` | false | keep one status comment per approved head, upserted by its `status:<source PR>:<input id>` marker and rendered when the outbox publishes it (`notices.status_body`): a person's approval starts it, otherwise insertion does; a push while the PR is a member, landing, leaving a batch and withdrawal while waiting edit it. Inputs that never had one stay silent |
 | `command_replies_enabled` | false | reply to a refused `bors r+` (`notices.approve_refusal`: member, head moved, closed, draft, base branch, blocking label, head unavailable) and to every `bors r-`/`bors cancel` (`notices.withdraw_reply`) |
-| `status_notice_url` | `https://taucetiproject.org/ci/#queue?pr={number}` | the progress link those comments carry |
+| `status_notice_url` | `https://ci-data.taucetiproject.org/queue/pr/{number}` | the progress link those comments carry |
 | `membership_label` | `bors-staging` | label added to member PRs at insertion |
 | `repaired_label` | `repaired-in-queue` | label added to a landed member whose commit the queue modified (one with an edit summary), created in the repository on first use; empty disables it |
 | `insertion_probe_budget_seconds` | 20 | wall-clock budget of one tick's insertion probes; the rest wait for the next tick, which follows at once |

@@ -32,12 +32,19 @@ from . import notices
 log = logging.getLogger("tauceti_queue.commands")
 
 TRIGGER = "bors"
+# The queue's own name (decision 263): `gerat <command>` runs exactly what `bors <command>` runs, and
+# its replies say `gerat`. A reply to a `bors` command adds MIGRATION_HINT.
+GERAT = "gerat"
+MIGRATION_HINT = (
+    "We have migrated off the old Bors merge queue to a custom one, gerat. In future, please use `gerat` "
+    "instead of `bors` for merge queue commands, for example `gerat r+`."
+)
 MIN_PRIORITY = -2_147_483_648
 MAX_PRIORITY = 2_147_483_647
 SHA = re.compile(r"[0-9a-f]{40}")
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?|[A-Za-z0-9]")
-TRIGGER_LINE = re.compile(rf"^(?P<trigger>{TRIGGER}|bros):?\s(?P<command>.+)", re.IGNORECASE)
-UNSPACED_LINE = re.compile(rf"^{TRIGGER}:(?P<command>\S.*)", re.IGNORECASE)
+TRIGGER_LINE = re.compile(rf"^(?P<trigger>{TRIGGER}|{GERAT}|bros):?\s(?P<command>.+)", re.IGNORECASE)
+UNSPACED_LINE = re.compile(rf"^(?P<trigger>{TRIGGER}|{GERAT}):(?P<command>\S.*)", re.IGNORECASE)
 # A command word running on into a longer word is prose (`bors merged this`); see COMMAND_PARSING.md.
 RUN_ON = re.compile(
     r"^(?:(?:merge|link|emergency)-?[^\W_]|try(?:[^\W_]|-\S)|(?:single|ping|retry|cancel|unlink|stack)[\w-]|(?:delegate|d(?!elegate))[^\s+=-])",
@@ -61,6 +68,7 @@ class Command:
     sha: str | None = None  # exact-head binding from the review App's `sha=` form
     reply: str = ""
     level: str = "reviewer"  # none | member | reviewer
+    trigger: str = TRIGGER  # the word the line began with: `bors` or `gerat`
 
     @property
     def runs(self) -> bool:
@@ -95,16 +103,29 @@ def parse(body: str | None, *, review_app: bool = False) -> list[Command]:
     for line in body.splitlines():
         match = TRIGGER_LINE.match(line)
         if match:
-            if match.group("trigger").lower() == "bros":
+            trigger = match.group("trigger").lower()
+            if trigger == "bros":
                 if parse_cmd(match.group("command").strip(), review_app=review_app):
                     commands.append(Command("bros", typed=line.strip(), level="none"))
                 continue
-            commands.extend(_parse_trigger_line(match.group("command").strip(), review_app))
+            commands.extend(_triggered(_parse_trigger_line(match.group("command").strip(), review_app), trigger))
             continue
         unspaced = UNSPACED_LINE.match(line)
         if unspaced:
-            commands.extend(_parse_unspaced(unspaced.group("command").strip(), review_app))
+            trigger = unspaced.group("trigger").lower()
+            commands.extend(_triggered(_parse_unspaced(unspaced.group("command").strip(), review_app), trigger))
     return commands
+
+
+def in_trigger(text: str, trigger: str) -> str:
+    """A reply written for `bors`, as it reads for a `gerat` command."""
+    return re.sub(rf"\b{TRIGGER}\b", GERAT, text) if trigger == GERAT else text
+
+
+def _triggered(commands: list[Command], trigger: str) -> list[Command]:
+    if trigger != GERAT:
+        return commands
+    return [dataclasses.replace(c, trigger=GERAT, reply=in_trigger(c.reply, GERAT)) for c in commands]
 
 
 def _real(commands: list[Command]) -> bool:
@@ -450,7 +471,27 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
     repo, number = context.repo, context.pr_number
     level = required_level(commands)
 
+    def replies_enabled() -> bool:
+        """Decision 263 (a): reply to refused approvals and to `r-`/`cancel` (off by default)."""
+        setting = getattr(controller, "setting", None)
+        try:
+            return bool(callable(setting) and setting("command_replies_enabled"))
+        except Exception:  # noqa: BLE001 - a settings read never stops a command
+            return False
+
+    def progress_link() -> str:
+        setting = getattr(controller, "setting", None)
+        template = setting("status_notice_url") if callable(setting) else None
+        return notices.progress_url(template, number)
+
+    # Decision 263: a comment written with `gerat` is answered in `gerat`; every reply to a comment
+    # written with `bors` says to use `gerat` in future.
+    spoken = GERAT if commands and all(c.trigger == GERAT for c in commands) else TRIGGER
+
     def reply(text: str, key: str) -> None:
+        text = in_trigger(text, spoken)
+        if spoken == TRIGGER and not context.review_app and replies_enabled():
+            text = f"{text}\n\n{MIGRATION_HINT}"
         replies.append(text)
         adapter.post_comment(repo, number, text, f"reply {key}")
 
@@ -472,19 +513,6 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
         pr = None
 
     admin = None
-
-    def replies_enabled() -> bool:
-        """Decision 263 (a): reply to refused approvals and to `r-`/`cancel` (off by default)."""
-        setting = getattr(controller, "setting", None)
-        try:
-            return bool(callable(setting) and setting("command_replies_enabled"))
-        except Exception:  # noqa: BLE001 - a settings read never stops a command
-            return False
-
-    def progress_link() -> str:
-        setting = getattr(controller, "setting", None)
-        template = setting("status_notice_url") if callable(setting) else None
-        return notices.progress_url(template, number)
 
     def is_repository_admin() -> bool:
         nonlocal admin
@@ -521,7 +549,7 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
                 merge_base_sha=merge_base,
                 admin=admin,
                 single=command.single,
-                command=f"{TRIGGER} {command.typed}",
+                command=f"{command.trigger} {command.typed}",
             )
             reviewer = command.reviewer or context.actor_login
             result = controller.approve(repo, number, head, reviewer, command.priority or 0, evidence.as_dict())

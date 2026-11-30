@@ -1046,7 +1046,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `withdrawal_comment_enabled` | `false` | true posts one comment per head when the review policy withdraws a person's approval, linking the scoreboard and naming its missing and non-green rows; false withdraws silently |
 | `status_notices_enabled` | `false` | true keeps one status comment per approved head (decision 263): posted when a person approves it or when it enters staging, edited in place on a push while it is a member, on landing, on leaving a batch and on withdrawal while it waits; rendered from the store when published |
 | `command_replies_enabled` | `false` | true replies to a refused `bors r+` with the reason, and to every `bors r-`/`bors cancel`, withdrawn or refused |
-| `status_notice_url` | `https://taucetiproject.org/ci/#queue?pr={number}` | the live progress link in notices and replies; `{number}` and `{forge}` (`github`/`forgejo`) are filled in |
+| `status_notice_url` | `https://ci-data.taucetiproject.org/queue/pr/{number}` | the live progress link in notices and replies; `{number}` and `{forge}` (`github`/`forgejo`) are filled in; without `{forge}` a Forgejo link gets `?forge=forgejo` |
 | `membership_label` | `bors-staging` | text |
 | `repaired_label` | `repaired-in-queue` | text; empty disables |
 | `insertion_probe_budget_seconds` | `20` | integer, at least 0 |

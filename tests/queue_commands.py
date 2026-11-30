@@ -313,24 +313,40 @@ class Replies(unittest.TestCase):
 
     def test_a_refused_approval_says_why(self):
         member = {"accepted": False, "reason": "member", "input": {"batch_id": 1453, "head_sha": "1fa166d" + "0" * 33}}
-        (reply,) = self.run_with("bors r+", approve_result=member)
+        (reply,) = self.run_with("gerat r+", approve_result=member)
         self.assertIn("already in staging batch 1453 at `1fa166d`", reply)
         self.assertIn("Live progress: https://example.test/pr/42", reply)
-        (reply,) = self.run_with("bors r+", approve_result={"accepted": False, "reason": "blocked-label: stacked-pr"})
+        (reply,) = self.run_with("gerat r+", approve_result={"accepted": False, "reason": "blocked-label: stacked-pr"})
         self.assertEqual(
-            reply, ":-1: bors did not run `bors r+`: this pull request carries `stacked-pr`, which blocks merging."
+            reply, ":-1: gerat did not run `gerat r+`: this pull request carries `stacked-pr`, which blocks merging."
         )
+
+    def test_gerat_runs_the_same_commands_and_replies_in_its_own_name(self):
+        controller = ReplyingController(approve_result={"accepted": False, "reason": "draft"})
+        adapter = FakeAdapter(pr(), permissions={"alice": "write"})
+        (reply,) = c.run_comment(controller, adapter, context("gerat r+"))
+        self.assertEqual(reply, ":-1: gerat did not run `gerat r+`: this pull request is a draft.")
+        self.assertEqual(controller.calls[0][6]["command"], "gerat r+")
+        self.assertEqual([x.trigger for x in c.parse("Gerat: r-\ngerat retry")], ["gerat", "gerat"])
+        self.assertIn("gerat did not run `gerat retry`", c.parse("gerat retry")[0].reply)
+
+    def test_a_reply_to_a_bors_command_says_to_use_gerat(self):
         (reply,) = self.run_with("bors r+", approve_result={"accepted": False, "reason": "draft"})
-        self.assertEqual(reply, ":-1: bors did not run `bors r+`: this pull request is a draft.")
+        self.assertEqual(reply, ":-1: bors did not run `bors r+`: this pull request is a draft.\n\n" + c.MIGRATION_HINT)
+        controller = ReplyingController(enabled=False)
+        replies = c.run_comment(controller, FakeAdapter(pr()), context("bors ping"))
+        self.assertEqual(replies, [":pong: pong"], "no hint while replies are off")
 
     def test_withdrawals_are_answered_either_way(self):
-        (reply,) = self.run_with("bors r-", withdraw_result={"withdrawn": True, "head": "abcdef1" + "0" * 33})
+        (reply,) = self.run_with("gerat r-", withdraw_result={"withdrawn": True, "head": "abcdef1" + "0" * 33})
         self.assertEqual(
             reply, ":ok_hand: Approval of `abcdef1` withdrawn; this pull request has left the merge queue."
         )
-        (reply,) = self.run_with("bors cancel", withdraw_result={"withdrawn": False, "reason": "member", "batch_id": 9})
-        self.assertIn("did not run `bors cancel`: this pull request is in staging batch 9", reply)
-        (reply,) = self.run_with("bors r-", withdraw_result={"withdrawn": False, "reason": "not-waiting"})
+        (reply,) = self.run_with(
+            "gerat cancel", withdraw_result={"withdrawn": False, "reason": "member", "batch_id": 9}
+        )
+        self.assertIn("did not run `gerat cancel`: this pull request is in staging batch 9", reply)
+        (reply,) = self.run_with("gerat r-", withdraw_result={"withdrawn": False, "reason": "not-waiting"})
         self.assertIn("has no approval waiting in the merge queue", reply)
 
     def test_nothing_is_said_while_the_setting_is_off(self):
@@ -354,7 +370,7 @@ class StatusText(unittest.TestCase):
         lines = notices.status_body(view).splitlines()
         self.assertEqual(
             lines[0],
-            "**Merge queue:** `1fa166d` is in staging batch 1453 (control-file lane, 2 pull requests). "
+            "**Merge queue (gerat):** `1fa166d` is in staging batch 1453 (control-file lane, 2 pull requests). "
             "It is next after batch 1443, which is being tested now.",
         )
         self.assertEqual(lines[1], "Live progress: https://example.test/pr/47708")
@@ -367,10 +383,14 @@ class StatusText(unittest.TestCase):
             notices.status_body(view),
         )
 
-    def test_a_bad_url_template_falls_back_to_the_live_view(self):
+    def test_a_bad_url_template_falls_back_to_the_default_and_forgejo_says_so(self):
         from tauceti_queue import notices
 
-        self.assertEqual(notices.progress_url("https://x/{nope}", 5), "https://taucetiproject.org/ci/#queue?pr=5")
+        self.assertEqual(notices.progress_url("https://x/{nope}", 5), "https://ci-data.taucetiproject.org/queue/pr/5")
+        self.assertEqual(
+            notices.progress_url(None, 7784, forge="forgejo"),
+            "https://ci-data.taucetiproject.org/queue/pr/7784?forge=forgejo",
+        )
         self.assertEqual(
             notices.progress_url("https://x/{number}?f={forge}", 5, forge="forgejo"), "https://x/5?f=forgejo"
         )

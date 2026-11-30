@@ -4569,7 +4569,7 @@ class StatusNotices(ControllerCase):
         self.controller.tick()
         self.controller.tick()
         (notice,) = self.notices()
-        self.assertTrue(notice["body"].startswith("**Merge queue:** landed in batch 1 as `"), notice["body"])
+        self.assertTrue(notice["body"].startswith("**Merge queue (gerat):** landed in batch 1 as `"), notice["body"])
 
     def test_a_policy_approval_starts_at_insertion_and_a_withdrawal_before_then_is_silent(self):
         self.enable()
@@ -4591,9 +4591,40 @@ class StatusNotices(ControllerCase):
         (notice,) = self.notices()
         self.assertEqual(
             notice["body"].splitlines()[0],
-            f"**Merge queue:** the approval of `{head[:7]}` was withdrawn: a new commit was pushed. "
+            f"**Merge queue (gerat):** the approval of `{head[:7]}` was withdrawn: a new commit was pushed. "
             "Approve the new head once its review is green.",
         )
+
+    def test_the_sweep_catches_changes_no_hook_sees_and_stops_following_final_ones(self):
+        from tauceti_queue import controller as module
+
+        self.enable()
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "kim-em", 0, dict(self.HUMAN))
+        self.controller._drain_outbox(self.clock())
+        self.assertEqual(self.controller._state(module.STATUS_OPEN), [1])
+        # A path without a hook: the input is cancelled directly.
+        self.controller.store.update("inputs", {"id": 1}, state="cancelled", reason="closed")
+        self.clock.advance(module.STATUS_SWEEP_SECONDS + 1)
+        self.controller.tick()
+        (notice,) = self.notices()
+        self.assertIn("was withdrawn: the pull request was closed.", notice["body"])
+        self.assertEqual(self.controller._state(module.STATUS_OPEN), [])
+
+    def test_a_push_back_to_the_accepted_head_clears_the_warning(self):
+        self.enable()
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "kim-em", 0, dict(self.HUMAN))
+        self.controller.tick()
+        for sha in ("f" * 40, head):
+            self.controller.handle_event(
+                "pull_request",
+                {"action": "synchronize", "number": 101, "pull_request": {"number": 101, "head": {"sha": sha}}},
+            )
+            self.controller._drain_outbox(self.clock())
+        (notice,) = self.notices()
+        self.assertNotIn("The head is now", notice["body"])
+        self.assertIn("use `gerat` instead of `bors`", notice["body"])
 
     def test_unapprove_reports_the_member_s_batch_and_head(self):
         head, _ = self.approve(101, {"A.lean": "a\n"})
