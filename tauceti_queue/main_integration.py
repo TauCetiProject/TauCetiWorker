@@ -272,6 +272,7 @@ def replay_without(ctl, batch, member, now: float, reason: str, apply) -> str:
     finally:
         chain.delete_chain_ref(ctl.clone, chain_id)
     current = ctl.store.row("batches", {"id": batch["id"]})
+    owner = ctl.store.row("inputs", {"id": member["input_id"]})
     if (
         current is None
         or current["version"] != batch["version"]
@@ -279,6 +280,10 @@ def replay_without(ctl, batch, member, now: float, reason: str, apply) -> str:
         or current["state"] != "open"
         or ctl._active_claims(batch["id"])
         or _edited(current, ctl.store.row("members", {"id": member["id"]}) or member)
+        # An emergency request can take the input into its own batch without changing this one.
+        or owner is None
+        or owner["state"] != "inserted"
+        or owner["batch_id"] != batch["id"]
     ):
         return "moved"
     if error is not None or result is None or result.status != chain.CLEAN:
@@ -300,6 +305,14 @@ def replay_without(ctl, batch, member, now: float, reason: str, apply) -> str:
             ctl.store.update("tasks", {"id": task["id"]}, state="superseded", resolved_at=now, resolution=reason)
         ctl._set_pre_rebase(batch, "", now)
         ctl._discard_pre_rebase(reason, now, ctl.store.row("batches", {"id": batch["id"]}) or batch)
+        # A waiting input that conflicted with this batch may have conflicted with the member just
+        # taken out; the batch keeps its base, so forget those conflicts and let it probe again.
+        for state in ("waiting", "reserved"):
+            for row in ctl.store.rows("inputs", {"repository": ctl.repository, "state": state}):
+                conflicts = loads(row["probe_conflicts"], {})
+                if str(batch["id"]) in conflicts:
+                    conflicts.pop(str(batch["id"]))
+                    ctl.store.update("inputs", {"id": row["id"]}, probe_conflicts=dumps(conflicts))
         apply(version, result.tip)
     return "removed"
 

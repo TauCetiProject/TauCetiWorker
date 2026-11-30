@@ -5102,7 +5102,7 @@ class Controller:
             if self.setting("publication_enabled") and self.setting("membership_label"):
                 self._enqueue(
                     "labels",
-                    f"member-label:{batch['id']}:{row['number']}",
+                    f"member-label:{batch['id']}:{row['number']}:{row['id']}",
                     {"number": row["number"], "add": [self.setting("membership_label")], "remove": []},
                 )
             self._status_notice(row, f"inserted:{batch['id']}")

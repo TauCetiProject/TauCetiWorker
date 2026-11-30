@@ -4686,10 +4686,17 @@ class WithdrawByCommand(ControllerCase):
     def test_a_member_of_an_unsealed_batch_leaves_it_and_the_batch_is_rebuilt(self):
         self.controller.set_setting("status_notices_enabled", True, "test")
         batch, heads = self.open_batch_with(102, 103)
+        waiting_head = self.github.create_pr(104, {"F104.lean": "104\n"})
+        self.controller.approve(PROJECT, 104, waiting_head, "kim-em", 0, dict(self.HUMAN))
+        waiting = self.controller.input_for(PROJECT, 104)
+        self.controller.store.update(
+            "inputs", {"id": waiting["id"]}, probe_conflicts=json.dumps({str(batch["id"]): batch["base"]})
+        )
         result = self.controller.withdraw_by_command(PROJECT, 102, "kim-em", kind="unapprove")
         self.assertEqual(
             result, {"withdrawn": True, "reason": "unapproved", "head": heads[102], "batch_id": batch["id"]}
         )
+        self.assertEqual(json.loads(self.controller.input_for(PROJECT, 104)["probe_conflicts"]), {})
         after = self.controller.store.row("batches", {"id": batch["id"]})
         self.assertEqual(after["version"], batch["version"] + 1)
         (left,) = self.controller.members(after["id"])
