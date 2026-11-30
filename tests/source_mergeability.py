@@ -317,6 +317,22 @@ class SharedSurveyAnswers(Mergeability):
             self.survey(later, OTHER)
         self.assertEqual(later.live_pull.call_count, 2)
 
+    def test_an_unavailable_pr_read_is_not_shared(self):
+        for failing in ("first", "second"):
+            with self.subTest(failing=failing):
+                source = self.worker()
+                rows = [copy.deepcopy(self.row), copy.deepcopy(self.row)]
+                rows[0 if failing == "first" else 1] = None  # the adapter's answer to a ForgeError
+                source.live_pull = Mock(side_effect=rows)
+                self.assertEqual(self.survey(source), "UNKNOWN")
+                other = self.worker()
+                self.assertEqual(self.survey(other), "CONFLICTING")
+                self.assertEqual(other.live_pull.call_count, 2)
+                from tauceti_worker import github_transport as transport
+                from tauceti_worker.source_identity import advisory_scope
+
+                transport.invalidate_shared(advisory_scope(self.source, 7))
+
     def test_a_failed_check_is_not_shared(self):
         self.factory.side_effect = OSError("transport unavailable")
         self.assertEqual(self.survey(self.source), "UNKNOWN")

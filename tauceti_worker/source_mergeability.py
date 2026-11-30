@@ -31,7 +31,9 @@ def _has_commit(git, sha):
 def observe(source, state, number, expected_head):
     source.validate_binding()
     row = source.live_pull(number)
-    if row is None or row.get("state") != "open" or row.get("draft"):
+    if row is None:
+        return None  # unavailable, not an observation: never shared
+    if row.get("state") != "open" or row.get("draft"):
         return "UNKNOWN"
     head, base = row["head"]["sha"], row["base"]["sha"]
     if head != expected_head:
@@ -96,7 +98,9 @@ def observe(source, state, number, expected_head):
             return "UNKNOWN"
         result = git.mergeability(source.repo, head, base)
     current = source.live_pull(number)
-    if current is None or (current["head"]["sha"], current["base"]["sha"]) != key:
+    if current is None:
+        return None
+    if (current["head"]["sha"], current["base"]["sha"]) != key:
         return "UNKNOWN"
     if len(cache) >= 128:
         cache.clear()
@@ -104,8 +108,9 @@ def observe(source, state, number, expected_head):
     return result
 
 
-# How long one host's workers share a survey's answer for a PR head.
-SHARED_SECONDS = 120
+# How long one host's workers share a survey's answer for a PR head: no longer than the shared
+# listing (`source_survey.discovery_inventory`), whose `mergeable` the survey otherwise uses as is.
+SHARED_SECONDS = 60
 
 
 def resolve(source, state, number, expected_head, *, shared=False):
@@ -113,24 +118,30 @@ def resolve(source, state, number, expected_head, *, shared=False):
     found for this head within SHARED_SECONDS, unless a write to the PR came since.
 
     Every surveying worker checks the same few ambiguous PRs, each with two fresh PR reads and a Git
-    fetch, so sharing removes most of those reads. A shared answer only chooses candidates: the
-    launch check (`work_units`) calls this without `shared`, so a rebase is still decided on the
-    worker's own fresh reads."""
+    fetch, so sharing removes most of those reads. A shared answer is survey evidence, as the
+    shared listing's `mergeable` is (candidate selection and `Counters.observe_rebase_progress`).
+    The launch check (`work_units`) calls this without `shared`, so a rebase is still decided on
+    the worker's own fresh reads."""
     try:
         if shared and getattr(source, "shared_inventory", False) is True:
             from . import github_transport as transport
             from .source_identity import advisory_scope
 
             scope = advisory_scope(source, number)
-            return transport.shared_read(
+            # An unavailable check (None) is not stored, and the workers that waited for it, or
+            # gave up waiting, take it as unknown rather than each starting its own check.
+            result = transport.shared_read(
                 [*scope, "mergeability", expected_head],
                 lambda: observe(source, state, number, expected_head),
                 ttl=SHARED_SECONDS,
                 identity=source.cache_namespace,
                 lock_timeout=60,
                 generation_scope=scope,
+                coalesce_failures=True,
             )
-        return observe(source, state, number, expected_head)
+        else:
+            result = observe(source, state, number, expected_head)
+        return result or "UNKNOWN"
     except (ForgeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         # Failed Git/API observation must not become rebase authority or spend a
         # model/repair allowance. The next ordinary survey can retry it.
