@@ -2,6 +2,9 @@
 """--roadmap-targets: the list format, live statuses, selection, the claim, the prompt and the wiring,
 without GitHub or model access. The fixture is the example in docs/target-lists.md."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import importlib
 import io
@@ -453,8 +456,14 @@ class Round(unittest.TestCase):
         self.path.write_text(
             "<!-- tauceti-targets:v1 -->\n## Algebra\n" + "".join(f"- [ ] `s{i}` — item\n" for i in range(12))
         )
-        self.claims.begin_target_work.side_effect = [1, 1, 2]
+        self.claims.begin_target_work.side_effect = [1, 1, 0]
         self.assertIn("Your target is assigned: `s2` in `Algebra`", self.author())
+        # A claim error defers authoring rather than starting an unclaimed agent.
+        self.claims.begin_target_work.side_effect = [1, 2]
+        prompts = len(self.prompts)
+        with self.assertRaisesRegex(tc.GitHubUnavailable, "claim namespace .* unavailable"):
+            self.author()
+        self.assertEqual(len(self.prompts), prompts)
         self.claims.begin_target_work.side_effect = None
         self.claims.begin_target_work.reset_mock(return_value=True)
         self.claims.begin_target_work.return_value = 1
@@ -553,7 +562,7 @@ class Forgejo(unittest.TestCase):
         ]
         recent = self.source.merged_prs(f"{t.MERGED_SEARCH} sort:updated-desc", limit=1)
         self.assertEqual([(d["number"], d["url"]) for d in recent], [(4, self.repo.pull_url(4))])
-        self.assertEqual(self.api.pages.call_args.args[0], "repos/one/project/pulls?state=closed")
+        self.assertEqual(self.api.pages.call_args.args[0], "repos/one/project/pulls?state=closed&stat=false")
         self.api.max_pages = 1
         self.assertEqual(self.source.merged_prs(f"{t.MERGED_SEARCH} sort:created", limit=200), [])
         self.api.max_pages = 100

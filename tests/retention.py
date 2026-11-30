@@ -1,5 +1,8 @@
 """Local storage-reclamation fixtures; never inspect or mutate the real worker fleet."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import os
 import shutil
 import signal
@@ -234,12 +237,15 @@ class Retention(unittest.TestCase):
         cache = self.cache()
         private.parent.mkdir(parents=True, exist_ok=True)
         private.write_text("artifact")
+        # Timed from the clock: the payload just written carries the real time, which a loaded
+        # runner can carry seconds past self.clock, and the request must follow it.
+        later = max(self.clock, time.time())
         atomic_json(
             activity.root() / "cache-pressure.json",
-            dict(requested_at=self.clock + 1, until=self.clock + 200, workers=[]),
+            dict(requested_at=later + 1, until=later + 200, workers=[]),
         )
         with patch.object(retention.shutil, "disk_usage", return_value=shutil._ntuple_diskusage(1000, 900, 100)):
-            retention.recycle(self.cfg, now=self.clock + 301)
+            retention.recycle(self.cfg, now=later + 301)
         self.assertFalse(private.exists())
         self.assertFalse(cache.exists())
         # Deferral released the round lock, and does not need an activity/paid round.
@@ -787,6 +793,17 @@ class Retention(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         again.assert_not_called()
         self.assertEqual(read_json(directory / "cleanup-request.json"), dict(at=1001, started_at=1000))
+
+    def test_round_starts_request_the_service_less_often_than_disk_pressure(self):
+        directory = activity.root()
+        atomic_json(directory / "cleanup-service.json", dict(installed=True))
+        with patch.object(subprocess, "run") as run, patch.object(retention.time, "time", return_value=10000):
+            retention.request_cleanup(spacing=retention.ROUND_REQUEST_SPACING)
+        with patch.object(subprocess, "run") as round_start, patch.object(retention.time, "time", return_value=10400):
+            retention.request_cleanup(spacing=retention.ROUND_REQUEST_SPACING)
+        with patch.object(subprocess, "run") as pressure, patch.object(retention.time, "time", return_value=10400):
+            retention.request_cleanup()
+        self.assertEqual((run.call_count, round_start.call_count, pressure.call_count), (1, 0, 1))
 
     def test_daily_timer_is_persistent_and_low_priority(self):
         with (

@@ -63,6 +63,19 @@ comment from such an author begins ``Merge-queue recovery for head `...`: `` and
 round under the ordinary rebase budget, with the request as its brief, even when Forgejo reports
 no conflict. Unset, no Forgejo recovery request is trusted.
 
+The same IDs are the only accounts whose `build` commit status a worker trusts on Forgejo. The
+merge queue builds each Forgejo PR head that is not `self-tested` on the project's self-hosted
+Fleet PR runners, dispatched through GitHub Actions as a `main-integration` build
+(`tauceti_queue/forgejo_pr_build.py`), and posts the result as `build` (TauCeti decision 215).
+With the IDs set and `TAUCETI_FORGEJO_PR_CI=1` (turn it on once the queue posts `build`), a survey
+reads that status for each non-draft, non-self-tested head (`tauceti_worker/forgejo_builds.py`;
+a final verdict is read once per head and kept in `forgejo-builds.json` in the worker's state
+directory). Review then waits for a green `build` or `self-tested`, as on GitHub, and a red
+`build` on one of the worker's own PRs gets a `fix-ci` round. A contributor's red PR is left to
+the contributor's own fleet. A `build` from any other account, a contributor fleet's included,
+counts for nothing. A host's workers share each head's read for three minutes. Without the switch
+or the IDs, the worker reviews Forgejo PRs without CI and runs no Forgejo `fix-ci`, as before.
+
 The canonical instance defaults to those values. Other instances require
 explicit bindings. Token files must be private. A missing canonical credential
 allows public Forgejo discovery. Authenticated native work becomes available
@@ -86,16 +99,34 @@ Nobody edits that team by hand. On the queue host, `tauceti-queue-forgejo-team-s
 `python -m tauceti_queue.forgejo_team_sync` every ten minutes, which makes the team's members
 exactly the Forgejo accounts whose GitHub sign-in belongs to a direct collaborator of
 `TauCetiProject/tauceti-claims`: the people TauCeti's `claims-access` workflow admitted to
-shared claims on GitHub (anyone with a landed PR), minus anyone a maintainer removed there. It
-matches on the GitHub user ID that Forgejo records for accounts created by signing in with
-GitHub; any other Forgejo account is skipped and listed in the log. Run it with `--dry-run` to
-see what it would change.
+shared claims on GitHub (anyone with a PR landed on either forge), minus anyone a maintainer
+removed there. It matches on the GitHub user ID that Forgejo records for accounts created by
+signing in with GitHub; any other Forgejo account is skipped and listed in the log. Run it with
+`--dry-run` to see what it would change.
 
-`services/queue/install-monitoring.sh` installs the timer. It reads GitHub with
-`gh auth token --user tauceti-ai-for-science`, and Forgejo with
+The workflow reads only GitHub, so `tauceti-queue-claims-access.timer` feeds it from the queue
+host every ten minutes (`python -m tauceti_queue.claims_access`). For each Forgejo PR the
+queue's ledger records as landed (up to three per ledger author), it reads the PR's poster's
+numeric Forgejo user ID, once per PR (a
+login can be renamed and reused; the ID cannot), and that account's GitHub user ID from the
+site-admin record of a GitHub sign-in, the same field the team sync matches. It writes the
+result to `~/TauCetiQueue-data/claims-forgejo-landers.json`, which the queue server publishes at
+`GET /claims/forgejo-landers` and the workflow reads, inviting each listed GitHub account like
+any other landed author. It also dispatches the workflow as the queue's App when the ledger
+shows a landed author it has not dispatched for, and otherwise hourly: GitHub starts the
+workflow's own hourly schedule only every few hours, and that schedule remains the fallback. So
+a contributor's first landing, on either forge, is followed by an invitation usually within an
+hour (a workflow run takes up to about twenty minutes), and once their worker accepts it, by the
+Forgejo team within ten minutes more.
+
+`services/queue/install-monitoring.sh` installs both timers; the endpoint is part of the queue
+server, which `services/queue/install.sh` updates. They read Forgejo with
 `~/.config/tauceti-queue/forgejo-team-sync-token`, a token of the dedicated site-admin account
-`tauceti-team-sync` limited to the `read:admin` and `write:organization` scopes. See its log with
-`journalctl --user -u tauceti-queue-forgejo-team-sync`.
+`tauceti-team-sync` limited to the `read:admin` and `write:organization` scopes (pull requests
+are read anonymously). The team sync reads GitHub with `gh auth token --user
+tauceti-ai-for-science`; the dispatch uses the queue App's credentials with a token limited to
+`actions: write`. See their logs with `journalctl --user -u tauceti-queue-forgejo-team-sync`
+and `journalctl --user -u tauceti-queue-claims-access`.
 
 ## Scheduling and recovery
 

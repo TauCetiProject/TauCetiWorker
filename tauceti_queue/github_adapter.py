@@ -51,6 +51,7 @@ import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
+from typing import Any
 
 from . import chain, declaration_names, diagnostics, diff_guard, github_app, ports
 from .ports import CandidatePhase, CandidateRun, FastForwardResult, Status, recovery_body
@@ -61,6 +62,12 @@ API_VERSION = "2022-11-28"
 DEFAULT_BACKGROUND_FLOOR = 1000
 USER_AGENT = "tauceti-queue (https://github.com/TauCetiProject/TauCetiWorker)"
 STAGING_EVENT = "tauceti-bors-staging"
+# Decision 200: a staging run of a candidate the queue's trusted worker verified, which pr-build lands
+# without rebuilding once the queue's observation attests it (TauCetiTools `bors_attested.py`).
+ATTESTED_EVENT = "tauceti-bors-attested"
+# The queue's idle-capacity test of an accepted head on current main (decision 175 B).
+MAIN_INTEGRATION_EVENT = "tauceti-main-integration"
+MAIN_INTEGRATION_CONTEXT = "main-integration"
 STAGING_WORKFLOW = "pr-build.yml"
 BUILD_JOB = "sandboxed-build"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -935,14 +942,16 @@ class GitHubAdapter:
         batch_id,
         members: Sequence,
         repair_outputs_revs: Sequence[str] = (),
+        attested: bool = False,
     ) -> str:
         """`repository_dispatch` of pr-build.yml as Bors sends it; returns the run title.
 
         The payload adds `repair_outputs_revs`, the revisions whose published build outputs CI may
-        restore when none are published for `head_sha` (empty when the caller names none).
+        restore when none are published for `head_sha` (empty when the caller names none). `attested`
+        sends it as an attested landing (`ATTESTED_EVENT`); the run title is the same.
         """
         payload = {
-            "event_type": STAGING_EVENT,
+            "event_type": ATTESTED_EVENT if attested else STAGING_EVENT,
             "client_payload": {
                 "head_sha": head_sha,
                 "base_sha": base_sha,
@@ -963,6 +972,73 @@ class GitHubAdapter:
                 ) from error
             raise
         return dispatch_title(base_ref, _batch_id(batch_id), head_sha, base_sha)
+
+    def dispatch_main_integration(
+        self, repo: str, *, pr: int, head_sha: str, main_sha: str, source: str = "github", priority: str = "idle"
+    ) -> None:
+        """`repository_dispatch` of TauCeti's main-integration.yml: build `head_sha` merged onto
+        exactly `main_sha` on idle Fleet PR capacity, reported as the `main-integration` status on
+        the head (TauCetiTools docs/main-integration.md). One call; never retried here.
+
+        `source` `forgejo` says `pr` is a Forgejo PR's number, which the build must not look up on
+        GitHub; `priority` `pr` queues it on the Fleet PR class like any PR build instead of only
+        on idle capacity (`forgejo_pr_build.py`). The defaults send neither field."""
+        for sha in (head_sha, main_sha):
+            if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+                raise ValueError("main-integration needs two commit SHAs")
+        if source not in ("github", "forgejo") or priority not in ("idle", "pr"):
+            raise ValueError("main-integration source or priority is unknown")
+        client_payload: dict[str, Any] = {"pr": int(pr), "head_sha": head_sha, "main_sha": main_sha}
+        if source != "github":
+            client_payload["source"] = source
+        if priority != "idle":
+            client_payload["priority"] = priority
+        payload = {"event_type": MAIN_INTEGRATION_EVENT, "client_payload": client_payload}
+        try:
+            self.client.request("POST", f"repos/{repo}/dispatches", json_body=payload, ok=(204,), single_attempt=True)
+        except GitHubError as error:
+            if isinstance(error, RequestDeferred) or error.status in {400, 401, 403, 404, 405, 410, 415, 422, 429}:
+                raise ports.DispatchNotAccepted(
+                    str(error),
+                    retry_at=getattr(error, "retry_at", None),
+                    retryable=isinstance(error, RequestDeferred),
+                ) from error
+            raise
+
+    def main_integration_statuses(self, repo: str, heads: Sequence[str]) -> dict[str, ports.Status | None]:
+        """The latest `main-integration` status of each head, by GraphQL, 50 heads a query.
+
+        A head the repository does not have, or without the context, maps to None."""
+        owner, name = repo.split("/", 1)
+        result: dict[str, ports.Status | None] = {}
+        unique = [head for head in dict.fromkeys(heads) if re.fullmatch(r"[0-9a-f]{40}", head or "")]
+        for start in range(0, len(unique), 50):
+            chunk = unique[start : start + 50]
+            fields = " ".join(
+                f'h{index}: object(oid: "{head}") {{ ... on Commit {{ status {{ '
+                f'context(name: "{MAIN_INTEGRATION_CONTEXT}") {{ state description targetUrl createdAt creator {{ login }} }} }} }} }}'
+                for index, head in enumerate(chunk)
+            )
+            data = self.client.graphql(
+                f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields} }} }}",
+                {"owner": owner, "name": name},
+            )
+            repository = (data or {}).get("repository") or {}
+            for index, head in enumerate(chunk):
+                node = repository.get(f"h{index}") or {}
+                context = ((node.get("status") or {}).get("context")) if isinstance(node, dict) else None
+                if not isinstance(context, dict):
+                    result[head] = None
+                    continue
+                result[head] = ports.Status(
+                    state=str(context.get("state") or "").lower(),
+                    description=str(context.get("description") or ""),
+                    target_url=str(context.get("targetUrl") or ""),
+                    updated_at=_timestamp(context.get("createdAt")),
+                    run_id=run_id_from_url(context.get("targetUrl")),
+                    creator=str((context.get("creator") or {}).get("login") or ""),
+                )
+        return result
 
     def find_candidate_run(
         self,

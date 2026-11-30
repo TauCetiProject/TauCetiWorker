@@ -305,8 +305,7 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "Filters what the round would already have done — it can never make a PR actionable that "
         "the survey passed over, and never bypasses claims, attempt budgets, or the review caps. "
         "Combines with --only by intersection; drops the two work units that name no existing PR "
-        "(progress, roadmap), so a targeted round never falls through to unrelated work — including "
-        "the tracking issues it would otherwise file for unrelated stuck PRs. When none of the named "
+        "(progress, roadmap), so a targeted round never falls through to unrelated work. When none of the named "
         "PRs are actionable the round says why, per PR, and stops. An empty or unreadable value is "
         "an error, never 'no targeting' (or $TAUCETI_PR)",
     )
@@ -976,6 +975,8 @@ def build_parser() -> argparse.ArgumentParser:
     ep = sub.add_parser("_egress-probe", add_help=False)
     ep.add_argument("--worker-id", dest="worker_id", default=None)
     add_github_account_flag(ep)
+    rb = sub.add_parser("_relink-between-rounds", add_help=False)
+    rb.add_argument("--state-dir", required=True)
     mr = sub.add_parser("_managed-run", add_help=False)
     mr.add_argument("--spec", required=True)
     mr.add_argument("--state-dir", required=True)
@@ -1026,6 +1027,10 @@ def main(argv: list[str] | None = None) -> int:
     selected_conf, remaining = conf_argument(list(sys.argv[1:] if argv is None else argv))
     args = parser.parse_args(remaining)
     cmd = args.cmd
+    if cmd == "_relink-between-rounds":
+        from .background_relink import main as relink_between_rounds
+
+        return relink_between_rounds(args.state_dir)
     if cmd == "_targets-inspect":
         from .targets import describe_targets, load_targets
 
@@ -1400,9 +1405,12 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
             raise Die(problem)
         require_admin()  # Before quota/model selection, including on the loop-driver path.
     if one_round and not getattr(args, "dry_run", False):
+        from . import review_app
         from .github_outbox import drain
 
         pending = drain()
+        # The review App's retained writes live in its own outbox and replay under its own token.
+        pending += review_app.drain()
         if pending:
             log(f"GitHub publications awaiting retry or reconciliation: {len(pending)}; retaining completed work")
             reason = f"{len(pending)} retained GitHub publications awaiting retry or reconciliation"

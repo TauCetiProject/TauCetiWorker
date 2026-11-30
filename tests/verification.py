@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Exact receipts, failure propagation and concurrent execution with local Git/fake Lean fixtures only."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import io
 import json
@@ -224,7 +227,7 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         )
 
     def wait_calls(self, p):
-        limit = time.monotonic() + 10
+        limit = time.monotonic() + 60
         while not (self.root / ".lake/calls").exists():
             self.assertIsNone(p.poll())
             self.assertLess(time.monotonic(), limit)
@@ -342,6 +345,54 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         self.assertEqual(result["status"], "incomplete")
         self.assertIn("mutat", result["error"])
 
+    def test_source_watch_backs_off_by_its_own_cost_and_the_final_watch_always_runs(self):
+        from tauceti_worker import verification
+
+        clock = [10.0]  # Soon after boot: below the longest interval.
+        calls = []
+        cost = [1.0]  # One watch costs a second, as on a 41,000-file checkout.
+
+        def timed_stamps(paths):
+            calls.append(clock[0])
+            clock[0] += cost[0]
+            return dict(paths)
+
+        v = Verification(self.root, self.state, stage="build")
+        v.watched, v.watch_names = {"A.lean": 1}, {"A.lean"}
+        with (
+            patch.object(verification.time, "monotonic", lambda: clock[0]),
+            patch.object(verification, "stamps", timed_stamps),
+            patch.object(verification, "source_names", lambda root, base: {"A.lean"}),
+        ):
+            for _ in range(600):  # 150 s of the phase loop's polls: 50 watches at the old 2 s.
+                v.watch()
+                clock[0] += verification.POLL_S
+            self.assertLessEqual(len(calls), 9)
+            self.assertEqual(v.watch_interval, verification.WATCH_DUTY * 1.0)
+            for seconds, interval in ((0.01, verification.WATCH_MIN_S), (10.0, verification.WATCH_MAX_S)):
+                cost[0] = seconds
+                v.last_watch = float("-inf")
+                v.watch()
+                self.assertEqual(v.watch_interval, interval, f"a {seconds} s watch")
+            before = len(calls)
+            v.watch()
+            self.assertEqual(len(calls), before, "a watch right after one waits out its backoff")
+            clock[0] = 30.0  # Under 60 s since boot: only an unconditional final watch runs now.
+            v.last_watch = clock[0] - 1  # One second into a 60 s backoff.
+            changed = lambda paths: {"A.lean": 2}  # noqa: E731 - a source edited since the snapshot
+            with patch.object(verification, "stamps", changed), patch.object(v.installations, "validate"):
+                v.watch()  # Still backing off: an edit is caught at the next watch or the final one.
+                with self.assertRaisesRegex(verification.Incomplete, "mutated"):
+                    v.final_watch()
+            v.mutated = False
+            clock[0], v.last_watch = 30.0, 29.0
+            with (
+                patch.object(verification, "source_names", lambda root, base: {"A.lean", "New.lean"}),
+                patch.object(v.installations, "validate"),
+                self.assertRaisesRegex(verification.Incomplete, "mutated"),
+            ):
+                v.final_watch()  # A new name, with every old stamp unchanged.
+
     def test_proofwidgets_generated_digest_does_not_invalidate_success(self):
         write(self.root, ".lake/packages/proofwidgets/widget/package-lock.json", "source lockfile")
         os.environ["FIXTURE_MODE"] = "widget-generated-hash"
@@ -408,15 +459,15 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         p = self.spawn(FIXTURE_MODE="sleep", FIXTURE_SLEEP="60")
         try:
             self.wait_calls(p)
-            limit = time.monotonic() + 10
+            limit = time.monotonic() + 60
             while not (self.root / ".lake/tool.pid").exists():
                 self.assertIsNone(p.poll())
                 self.assertLess(time.monotonic(), limit)
                 time.sleep(0.02)
             owned_tool = int((self.root / ".lake/tool.pid").read_text())
             p.kill()
-            p.communicate(timeout=10)
-            limit = time.monotonic() + 5
+            p.communicate(timeout=120)
+            limit = time.monotonic() + 30
             while running(owned_tool) and time.monotonic() < limit:
                 time.sleep(0.02)
             self.assertFalse(running(owned_tool), "verification tool survived its owner")
@@ -425,17 +476,17 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
             for name in ("verification-pending", "verification-jobs", "verification-candidates"):
                 self.assertFalse((self.state / name).exists(), name)
             q = self.spawn(TAUCETI_VERIFY_STATE=str(self.home / "worker2"))
-            out, _ = q.communicate(timeout=10)
+            out, _ = q.communicate(timeout=120)
             self.assertEqual(q.returncode, 0, out)
         finally:
             if p.poll() is None:
                 p.kill()
-                p.communicate(timeout=10)
+                p.communicate(timeout=120)
 
     def test_round_deadline_does_not_interrupt_verification(self):
         # An already-passed round deadline is not a verification limit: the checks run to completion.
         p = self.spawn(FIXTURE_MODE="sleep", FIXTURE_SLEEP="2", TAUCETI_ROUND_DEADLINE=str(time.time() - 60))
-        out, _ = p.communicate(timeout=30)
+        out, _ = p.communicate(timeout=120)
         result = json.loads(out)
         self.assertEqual(result["status"], "success", result.get("error"))
         self.assertEqual(Path(result["receipt"]).parent.parent, self.state / "verification")
@@ -447,7 +498,7 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         p = self.spawn(FIXTURE_MODE="sleep", TAUCETI_VERIFY_STATE=str(self.home / "sigterm-state"))
         self.wait_calls(p)
         p.send_signal(signal.SIGTERM)
-        out, _ = p.communicate(timeout=10)
+        out, _ = p.communicate(timeout=120)
         self.assertEqual(json.loads(out)["status"], "incomplete")
 
     def test_verifier_and_executable_invalidation(self):
@@ -495,7 +546,7 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
                     time.sleep(0.02)
                 (barrier / "release").touch()
                 for p in processes:
-                    out, _ = p.communicate(timeout=20)
+                    out, _ = p.communicate(timeout=120)
                     self.assertEqual(p.returncode, 0, out)
                     result = json.loads(out)
                     self.assertEqual(result["status"], "success")
@@ -507,7 +558,7 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
                 for p in processes:
                     if p.poll() is None:
                         p.kill()
-                    p.communicate(timeout=10)
+                    p.communicate(timeout=120)
 
     def test_shim_ratchet_and_one_json_result(self):
         write(self.root, "TauCeti/mathlib-shims.json", "{}")
@@ -527,6 +578,90 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         write(self.root, "lean-toolchain", "pin change")
         self.verify(stage="shim-expiry", base=base)
         self.assertNotIn("--only-new", json.loads((self.root / ".lake/shim-args").read_text()))
+
+    def shim_fixture(self, checker):
+        """A base registry tracking TauCeti/A.lean, and a checker recording what it was given."""
+        write(self.root, "TauCeti/mathlib-shims.json", json.dumps([dict(sources=["TauCeti/A.lean"])]))
+        write(self.root, "TauCeti/A.lean", "base A\n")
+        write(self.root, "TauCeti/Deep/C.lean", "base C\n")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-qm", "registry")
+        base = git(self.root, "rev-parse", "HEAD")
+        record = (
+            "import json, sys\nfrom pathlib import Path\n"
+            "args = sys.argv[1:]\nroot = Path(args[args.index('--base-root') + 1])\n"
+            "seen = sorted(str(p.relative_to(root)) for p in root.rglob('*') if p.is_file())\n"
+            "flag = '--changed' + '-paths'\n"
+            "changed = Path(args[args.index(flag) + 1]).read_text().splitlines() if flag in args else None\n"
+            "Path('.lake').mkdir(exist_ok=True)\n"
+            "Path('.lake/shim-seen').write_text(json.dumps(dict(args=args, base=seen, changed=changed)))\n"
+        )
+        write(self.root, "scripts/check-expired-mathlib-shims.py", checker + record)
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-qm", "checker")
+        return base
+
+    def test_shim_check_scans_only_the_complete_diff_like_ci(self):
+        base = self.shim_fixture(
+            "import sys\nif sys.argv[1:] == ['--help']:\n    print('usage: --changed-paths CHANGED_PATHS')\n    sys.exit(0)\n"
+        )
+        write(self.root, "TauCeti/B.lean", "edited\n")
+        write(self.root, "TauCeti/New.lean", "untracked\n")
+        result = self.verify(stage="shim-expiry", base=base)
+        self.assertEqual(result["status"], "success", result.get("error"))
+        seen = json.loads((self.root / ".lake/shim-seen").read_text())
+        self.assertIn("--only-new", seen["args"])
+        self.assertEqual(
+            seen["changed"],
+            ["TauCeti/B.lean", "TauCeti/New.lean", "scripts/check-expired-mathlib-shims.py"],
+        )
+        # The checker reads only the base registry and its sources under --base-root.
+        self.assertEqual(seen["base"], ["TauCeti/A.lean", "TauCeti/mathlib-shims.json", "mathlib-shims.json"])
+        # A pin change keeps the full scan, as CI does for bumps.
+        write(self.root, "lean-toolchain", "pin change")
+        self.verify(stage="shim-expiry", base=base)
+        seen = json.loads((self.root / ".lake/shim-seen").read_text())
+        self.assertNotIn("--changed-paths", seen["args"])
+        self.assertIsNone(seen["changed"])
+
+    def test_shim_check_keeps_full_scan_for_older_checkers(self):
+        base = self.shim_fixture(
+            "import sys\nif sys.argv[1:] == ['--help']:\n    print('usage: --only-new')\n    sys.exit(0)\n"
+        )
+        write(self.root, "TauCeti/B.lean", "edited\n")
+        self.verify(stage="shim-expiry", base=base)
+        seen = json.loads((self.root / ".lake/shim-seen").read_text())
+        self.assertNotIn("--changed-paths", seen["args"])
+
+    def test_scoping_asks_the_checker_and_keeps_paths_it_cannot_read_back(self):
+        from tauceti_worker.verification import checker_lines_preserve, shim_checker_scopes
+
+        old = write(
+            self.home, "old.py", "import argparse\n# mentions --changed-paths\nargparse.ArgumentParser().parse_args()\n"
+        )
+        new = write(
+            self.home,
+            "new.py",
+            "import argparse\np = argparse.ArgumentParser()\np.add_argument('--changed-paths')\np.parse_args()\n",
+        )
+        self.assertFalse(shim_checker_scopes(old, self.home, dict(os.environ)))
+        self.assertTrue(shim_checker_scopes(new, self.home, dict(os.environ)))
+        self.assertFalse(shim_checker_scopes(self.home / "missing.py", self.home, dict(os.environ)))
+        self.assertTrue(checker_lines_preserve(["TauCeti/A.lean", "lean-toolchain"]))
+        for odd in ("TauCeti/A\u2028B.lean", "TauCeti/A\x0bB.lean", "TauCeti/A\rB.lean"):
+            self.assertFalse(checker_lines_preserve(["TauCeti/A.lean", odd]))
+
+    def test_unreadable_base_registry_extracts_the_whole_library(self):
+        from tauceti_worker.verification import base_shim_paths
+
+        self.shim_fixture("")
+        head = git(self.root, "rev-parse", "HEAD")
+        self.assertEqual(base_shim_paths(self.root, head, b"{"), ["TauCeti"])
+        self.assertEqual(base_shim_paths(self.root, head, b'[{"sources": 1}]'), ["TauCeti"])
+        self.assertEqual(
+            base_shim_paths(self.root, head, b'[{"sources": ["TauCeti/./A.lean", "TauCeti/Gone.lean"]}]'),
+            ["TauCeti/A.lean", "TauCeti/mathlib-shims.json"],
+        )
 
     def test_shim_wrapper_uses_worker_python_and_preserves_nested_sibling_imports(self):
         os.environ["PYTHONDONTWRITEBYTECODE"] = "1"

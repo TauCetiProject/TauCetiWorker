@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Shared-state races, coverage validation, retry publication and phase integration."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import signal
@@ -618,6 +621,47 @@ class DispatchTests(unittest.TestCase):
         ):
             self.assertEqual(overlaps.do_fix(worker, None, Candidate(0, "123"), None, False), 0)
 
+    def test_repair_refused_by_provider_is_no_progress(self):
+        # 30 Nov 2026: with the API key out of credit, tauchonki recorded 18 overlap-fix rounds as
+        # `failed` although no agent ran. A refusal ends the round as no-progress; a real agent
+        # failure still returns its exit status.
+        from contextlib import nullcontext
+
+        from tauceti_worker import agents
+
+        row = {"number": 123, "body": overlaps.marker("f" * 64), "state": "open", "labels": []}
+        worker = SimpleNamespace(
+            cfg=SimpleNamespace(wid="test", checkout=Path("/tmp/co"), logdir=Path("/tmp/log")), gh=None
+        )
+        lease = SimpleNamespace(require=lambda: None, owner="alice/test/run", key="overlap-fix/123")
+        for failure in ("provider credit balance exhausted", None):
+
+            def agent(*_args, failure=failure, **_kw):
+                agents._LAST_AGENT_FAILURE = failure
+                return 1
+
+            with (
+                patch.object(overlaps, "require_shared"),
+                patch.object(overlaps, "me", return_value="alice"),
+                patch.object(overlaps, "state_for", return_value=None),
+                patch.object(overlaps, "Lease", return_value=nullcontext(lease)),
+                patch.object(overlaps, "issues", return_value=[row]),
+                patch.object(overlaps, "ensure_fork", return_value="alice/TauCeti"),
+                patch.object(overlaps, "overlap_prs", return_value=[]),
+                patch.object(agents, "prepare_checkout", return_value=True),
+                patch.object(agents, "run_agent_host", side_effect=agent),
+                patch.object(work_units, "_effective_authoring_profile", return_value="codex"),
+            ):
+                try:
+                    if failure:
+                        with self.assertRaisesRegex(NoProgress, "credit balance exhausted"):
+                            overlaps.do_fix(worker, None, Candidate(0, "123"), None, False)
+                        self.assertIsNone(agents._LAST_AGENT_FAILURE)
+                    else:
+                        self.assertEqual(overlaps.do_fix(worker, None, Candidate(0, "123"), None, False), 1)
+                finally:
+                    agents._LAST_AGENT_FAILURE = None
+
     def test_completed_local_result_retries_publication_without_another_agent(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "overlap-runs" / "old"
@@ -742,11 +786,27 @@ class InterfaceTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             event = threading.Event()
-            timer = threading.Timer(0.15, event.set)
+            ready = Path(tmp) / "agent-ready"
+
+            def lose_lease_once_running() -> None:
+                # Lose the lease only after the agent is running: a fixed delay can expire before
+                # the launch on a loaded CI runner, which tests the pre-launch check instead.
+                deadline = time.monotonic() + 60
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                event.set()
+
+            timer = threading.Thread(target=lose_lease_once_running, daemon=True)
             timer.start()
             try:
                 rc = agents.run_agent_proc(
-                    [sys.executable, "-u", "-c", "import time; print('ready', flush=True); time.sleep(30)"],
+                    [
+                        sys.executable,
+                        "-u",
+                        "-c",
+                        "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); print('ready', flush=True); time.sleep(30)",
+                        str(ready),
+                    ],
                     env=dict(os.environ),
                     logdir=Path(tmp),
                     label="cancel",
@@ -754,7 +814,8 @@ class InterfaceTests(unittest.TestCase):
                     cancel_event=event,
                 )
             finally:
-                timer.cancel()
+                event.set()
+                timer.join()
             self.assertLess(rc, 0)
             telemetry = json.loads((Path(tmp) / "cancel-telemetry.json").read_text())
             self.assertEqual(telemetry["compactions"], 0)

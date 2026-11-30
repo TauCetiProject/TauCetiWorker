@@ -1,5 +1,8 @@
 """Canonical build outputs: one inode per host, sha256-checked convergence, and safe eviction."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import errno
 import hashlib
 import json
@@ -1025,6 +1028,171 @@ class Canonical(unittest.TestCase):
         report = canonical.relink(checkout, store, self.pool, sweep_private=True)
         self.assertEqual(report["stale_store_files"], 1)
         self.assertFalse((store / "artifacts" / name).exists())
+
+    def test_prepare_only_probes_and_between_rounds_relinks_the_parked_tree(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        env = dict(os.environ, LAKE_CACHE_DIR=str(self.root / "w-store"))
+        objects = canonical.store(self.pool) / "objects"
+        self.assertEqual(canonical.boundary(checkout, env, phase="prepare"), {})
+        self.assertFalse(objects.is_dir() and any(objects.iterdir()))  # The agent does not wait for it.
+        # Release parks `.lake` beside the worktree and removes the worktree itself.
+        parked = checkout.with_name(checkout.name + ".lake-between-rounds")
+        os.rename(checkout / ".lake", parked)
+        shutil.rmtree(checkout)
+        report = canonical.between_rounds(checkout, parked, env)
+        self.assertEqual(report["published_local"], 5)
+        self.assertEqual(report["setup_removed"], 1)  # The tree is idle: a boundary.
+        modules, _ = canonical.outputs(parked / "build")
+        for path, name in (pair for pairs in modules.values() for pair in pairs):
+            self.assertEqual(path.stat().st_ino, (objects / name).stat().st_ino)
+        # The next round unparks it: everything is already shared there.
+        checkout.mkdir()
+        os.rename(parked, checkout / ".lake")
+        report = canonical.boundary(checkout, env, phase="round-end")
+        self.assertEqual(report["in_place"], 5)
+
+    def test_a_stopped_pass_keeps_its_cursor_and_the_next_one_finishes(self):
+        checkout = self.checkout("w", "TauCeti.A", "TauCeti.B")
+        report = self.relink(checkout, stop=lambda: True)
+        self.assertTrue(report["stopped"] and report["incomplete"])
+        self.assertNotIn("published_local", report)
+        decided = []
+        real = canonical.Pass.decide
+
+        def decide(work, *args):
+            real(work, *args)
+            decided.append(args)
+
+        with patch.object(canonical.Pass, "decide", decide):
+            report = self.relink(checkout, stop=lambda: bool(decided))
+        self.assertTrue(report["stopped"] and report["incomplete"])
+        self.assertEqual((len(decided), report["published_local"]), (1, 1))  # It stops at the next file.
+        report = self.relink(checkout)
+        self.assertFalse(report.get("incomplete"))
+        self.assertEqual(report["published_local"], 9)
+
+    def test_private_only_names_are_not_work_items_unless_their_name_turns_suspect(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        store = self.root / "w-store"
+        self.relink(checkout)
+        (store / "artifacts").mkdir(parents=True)
+        others = [store / "artifacts" / (f"{i:016x}" + ".olean") for i in range(50)]
+        for path in others:
+            path.write_bytes(b"lake metadata")
+        report = canonical.relink(checkout, store, self.pool, sweep_private=True, limit=1)
+        self.assertFalse(report.get("incomplete"), report)  # Nothing to do, so the pass completes.
+        self.assertTrue(all(path.stat().st_nlink == 1 for path in others))
+        # Stale bytes beside B's trace, and a private copy of them Lake could restore.
+        module(checkout, "TauCeti.B", "same")
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "B.olean")
+        olean.write_bytes(b"interrupted rebuild")
+        os.utime(olean, (time.time() - 60,) * 2)
+        copy = store / "artifacts" / name
+        shutil.copyfile(olean, copy)
+        os.utime(copy, (time.time() - 60,) * 2)
+        report = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertFalse(olean.exists())
+        self.assertFalse(copy.exists())
+        self.assertEqual(report["stale_store_files"], 1)
+
+    def test_an_interrupted_round_gets_the_full_pass_before_the_next_agent(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        env = dict(os.environ, LAKE_CACHE_DIR=str(self.root / "w-store"))
+        marker = checkout / ".lake" / canonical.IN_PROGRESS
+        self.assertEqual(canonical.boundary(checkout, env, phase="prepare"), {})
+        self.assertTrue(marker.exists() and canonical.interrupted(checkout / ".lake"))
+        # The round is killed: no round-end. The next round checks the tree before its agent.
+        report = canonical.boundary(checkout, env, phase="prepare")
+        self.assertEqual(report["published_local"], 5)
+        self.assertTrue(marker.exists())
+        canonical.boundary(checkout, env, phase="round-end")
+        self.assertFalse(marker.exists())
+        self.assertEqual(canonical.boundary(checkout, env, phase="prepare"), {})
+        # A round end that found the tree busy is not quiescent: the marker stays.
+        with patch.object(canonical, "writers", lambda path: [1]):
+            canonical.boundary(checkout, env, phase="round-end")
+        self.assertTrue(marker.exists())
+
+    def test_a_suspect_private_copy_is_rechecked_even_after_an_interrupted_pass(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        store = self.root / "w-store"
+        self.relink(checkout)
+        module(checkout, "TauCeti.B", "same")
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "B.olean")
+        olean.write_bytes(b"interrupted rebuild")
+        os.utime(olean, (time.time() - 60,) * 2)
+        (store / "artifacts").mkdir(parents=True)
+        copy = store / "artifacts" / name
+        shutil.copyfile(olean, copy)
+        os.utime(copy, (time.time() - 60,) * 2)
+        report = {}
+        canonical.relink(
+            checkout,
+            store,
+            self.pool,
+            sweep_private=True,
+            report=report,
+            stop=lambda: report.get("invalidated_outputs", 0) > 0,
+        )
+        self.assertFalse(olean.exists())
+        self.assertTrue(copy.exists() and report["incomplete"])
+        # The checkout output is gone, so only the saved cursor can make the name suspect again.
+        report = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertFalse(copy.exists())
+        self.assertEqual(report["stale_store_files"], 1)
+        self.assertFalse(report.get("incomplete"))
+
+    def test_a_private_copy_of_an_output_published_in_the_same_pass_converges(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        store = self.root / "w-store"
+        (store / "artifacts").mkdir(parents=True)
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "A.olean")
+        shutil.copyfile(olean, store / "artifacts" / name)  # Lake's private copy, a separate inode.
+        os.utime(store / "artifacts" / name, (time.time() - 60,) * 2)
+        report = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        objects = canonical.store(self.pool) / "objects"
+        self.assertEqual((store / "artifacts" / name).stat().st_ino, (objects / name).stat().st_ino)
+        self.assertEqual(report["relinked_private"], 1)
+
+    def test_round_end_only_marks_the_tree_when_a_between_rounds_pass_follows(self):
+        from tauceti_worker import background_relink
+
+        checkout = self.checkout("w", "TauCeti.A")
+        state = self.root / "state" / "w"
+        state.mkdir(parents=True)
+        (state / "round.lock").touch()
+        env = dict(os.environ, LAKE_CACHE_DIR=str(self.root / "w-store"))
+        canonical.boundary(checkout, env, phase="prepare")
+        marker = checkout / ".lake" / canonical.IN_PROGRESS
+        requests = state / background_relink.REQUESTS
+        held = patch.dict(background_relink._HELD, {str(state): -1}, clear=True)
+        held.start()
+        self.addCleanup(held.stop)
+        passes = []
+        no_pass = patch.object(canonical, "relink", lambda *a, **k: passes.append(1) or {})
+        with patch.dict(os.environ, {background_relink.LOOP_ROUND: "1"}):
+            with no_pass, patch.object(canonical, "writers", lambda path: [1]):
+                self.assertEqual(canonical.boundary(checkout, env, phase="round-end"), {"skipped": "busy"})
+            self.assertTrue(marker.exists())  # Not quiescent: the next round checks the tree.
+            self.assertEqual(passes, [])
+            with no_pass, patch.object(background_relink, "request", lambda *a, **k: False):
+                canonical.boundary(checkout, env, phase="round-end")  # No request on disk: relink now.
+            self.assertEqual(passes, [1])
+            marker.touch()
+            passes.clear()
+            for count in range(1, background_relink.MAX_DEFERRED + 1):
+                with no_pass:
+                    self.assertEqual(canonical.boundary(checkout, env, phase="round-end"), {"deferred": True})
+                self.assertFalse(marker.exists())
+                self.assertEqual(json.loads(requests.read_text())[str(checkout.absolute())]["deferred"], count)
+                marker.touch()
+            self.assertEqual(passes, [])
+            # Deferred too often without a pass completing it: this round end relinks itself.
+            report = canonical.boundary(checkout, env, phase="round-end")
+            self.assertEqual(report["published_local"], 5)
+            self.assertFalse(marker.exists())
+        # A one-off round (not the loop's) has no pass to follow it.
+        self.assertFalse(background_relink.will_follow(env, checkout))
 
     def test_link_failure_is_fatal(self):
         first = self.checkout("first", "TauCeti.A")

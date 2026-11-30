@@ -160,7 +160,7 @@ A round does exactly one unit of work: the first of these that applies.
 | **Progress** | When the global eight-hour cadence is due and a roadmap has at least 25 new PRs, update its generated `STATUS.md` and `PROGRESS.md` through TauCetiProgress. |
 | **Fix CI** | Repair one of our PRs whose `build` check is red. It cannot be reviewed until it builds, so this comes before Fix. |
 | **Fix** | Address current-head review findings on one of our PRs: fix the code, or contest a wrong finding on its thread. Existing findings can be repaired while CI is pending or unavailable; a green build is not required. |
-| **Review** | Review an open PR whose head is green but not yet reviewed, with the `tauceti-review` engine. Maintenance on our own PRs takes priority so author-action work (`ci-failed` or `awaiting-author`) cannot be starved by unrelated reviews. |
+| **Review** | Review an open PR whose head is green but not yet reviewed, with the `tauceti-review` engine. A head whose scoreboard lacks a rubric the review engine phases in for that PR (such as `quality-pass`) counts as not yet reviewed, because the merge queue requires that row. Maintenance on our own PRs takes priority so author-action work (`ci-failed` or `awaiting-author`) cannot be starved by unrelated reviews. |
 | **Overlap fix** | Refactor a labelled Mathlib overlap issue into a normal upstream PR, preserving additional Tau Ceti functionality. |
 | **Overlap scan** | Examine up to 160 consecutive Mathlib commits after the shared cursor, publish actionable overlaps as issues, then advance the cursor through the completed batch. |
 | **Roadmap** | Otherwise, open a new PR advancing a [roadmap](https://github.com/TauCetiProject/TauCetiRoadmap) target. |
@@ -216,9 +216,12 @@ history, inspecting only `TauCeti/` and `TauCeti.lean` for IO and executable met
 Human-reviewed scripts, workflows, configuration and dependency pins are excluded.
 Each inspection covers complete per-commit diffs and before/after file contents,
 up to 20 commits with a 1 MiB batch target (about 600k tokens of Lean source). A single
-larger commit is inspected alone. Each source blob remains limited to 4 MiB.
+larger commit is inspected alone, and is sent without its before contents: its complete
+after contents and diffs still show every line it adds or removes, and the cursor passes it
+only from its parent, after that passed inspection or was attested. Provenance is still computed from the complete input, and the retained
+`input.json` and digest stay complete. Each source blob remains limited to 4 MiB.
 
-Judgment protocol 7: every inspection is Anthropic Messages API requests that this process
+Judgment protocol 8: every inspection is Anthropic Messages API requests that this process
 makes itself, with the whole bundle inline, no tools and a JSON schema for the answer.
 `claude-haiku-5-5` (`TRIAGE_MODEL`) judges first, and its pass passes. A Haiku finding, or an
 answer that cannot be read, does not bind by itself: the same request goes once to
@@ -232,7 +235,8 @@ Each request is retained with its digest in `execution.json`, so the evidence is
 bytes the reviewer received: the API reads the whole request or rejects it, and nothing between the
 Worker and the model can truncate or drop input. There is no reviewer client to
 fingerprint and no delivery check. A request too large for the model's context is not a
-judgment: a range of several commits is split, and a single commit holds for a human. The
+judgment: a range of several commits is split, and a single commit (already without its
+before contents) holds for a human. The
 request does not stream: the whole response arrives or none does, so an interrupted request
 leaves no partial answer to interpret, and is simply not a judgment.
 
@@ -311,7 +315,7 @@ only when the request ended normally (`end_turn`) with exactly one valid pass of
 batch and no content but reasoning. Everything else (malformed output, a refusal, an API
 failure, a request too large) is **not a judgment** and never binds.
 
-A verdict or hold recorded under an earlier judgment protocol does not bind a protocol-7
+A verdict or hold recorded under an earlier judgment protocol does not bind a protocol-8
 range: when the protocol changes, its blocked ranges are inspected afresh, once, under the
 new protocol, whose own concerns then bind. Changing the protocol is a reviewed change to
 this repository, the same authority that could change the audit code itself; it is not a
@@ -326,6 +330,18 @@ and never recorded in retained evidence.
 The active GitHub credential must have repository-admin permission, checked before
 spending and again before updating the cursor. New toolchain tags must be at or
 behind the cursor; see [the policy](https://github.com/TauCetiProject/TauCeti/blob/main/docs/security-audit.md).
+
+The pool also pushes TauCeti's dated `main-YYYY-MM-DD` tags (`tauceti_worker/snapshot_tags.py`;
+TauCeti `docs/toolchain-tags.md`, "Which commits to pin"). A candidate is a nightly run of
+`nightly-verify-schedule.yml` on main that succeeded with its `snapshot-candidate` job green;
+its date is the run's UTC creation date. Once the candidate's commit is on main's first-parent
+history at or behind the cursor, the pool creates an annotated tag naming the nightly run and the
+cursor commit, re-reading the cursor, main and the existing tags just before the push. It checks
+after every cursor move and every 15 minutes, so a lagging audit tags late with the nightly's
+date, for nightlies up to 30 days old; an older one is never tagged. A date already tagged is final, a commit already tagged or behind an earlier tag gets no new
+tag, and no tag is ever moved or deleted. Only the security-audit GitHub App pushes these; without
+it nothing is tagged. A tagging failure is logged and retried an hour later, on its own backoff, and
+never holds the audit.
 
 To catch up a large backlog, an admin can run several isolated reviewers at once
 on the same audit state:
@@ -480,9 +496,7 @@ and the branch claims all still hold: "work on these PRs"
 means "of the work you were already willing to do, only this". Progress and
 roadmap rounds name no existing PR, so a targeted round drops them rather than
 quietly authoring something unrelated when the named PRs turn out to have
-nothing to do, and it makes no GitHub writes at all about PRs you did not name —
-not even the tracking issue an untargeted round files for a PR whose review
-keeps erroring.
+nothing to do, and it makes no GitHub writes at all about PRs you did not name.
 
 An empty or unreadable value is an error, not "no targeting": `--pr ""` and
 `--pr 4 12` both stop the round rather than quietly turning it back into a
@@ -733,6 +747,15 @@ Workers continue whenever available funds cover the next admission; API
 throttling is handled separately from funding. Local accounting uses Claude's reported cost estimates
 and does not represent the actual credit balance in Anthropic Console.
 
+When Anthropic itself refuses a call because the account's credit balance is
+too low (HTTP 400, "Credit balance is too low"), the review stops without
+posting anything and is not charged to the PR. The host then pauses Claude
+API reviews for every worker (`provider-pause/claude-api.json` in the budget
+directory) and keeps doing other work. The pause lasts 5 minutes, doubling
+with each refused probe up to 1 hour. One worker at a time probes when it
+ends, and the first review the provider serves lifts it, so reviews resume
+by themselves after a refill. Deleting the file lifts the pause at once.
+
 Use `tauceti budget --json` for scripts. To recover a missing cost or correct a
 settlement, use `tauceti budget --reconcile INVOCATION --cost USD --note TEXT`;
 the correction is appended to history. A cold model runs one calibration
@@ -759,6 +782,14 @@ retain their attributed known prefix until deduplication supplies further usage.
 The detached usage supervisor applies the audited stopped-usage policy to eligible
 stopped invocations on ordinary minute passes; late native receipts correct those
 estimates. Reporting estimates do not change admissions or settle expenditure.
+Before that policy, the same passes release exited calls that observed no usage:
+the process exited, Claude Code reported a zero total, and its usage journal holds
+no request in flight and only Claude Code's own zero-usage `<synthetic>` error
+messages. A call the provider refused for lack of API credit (the shim records the
+refusal in its receipt) settles at the native zero at once. Without that record,
+zero counters do not prove the provider billed nothing, so the reservation is kept
+for an hour after the exit and then settles at zero as `expired-no-usage`, which a
+later native receipt can still correct. Neither is charged an estimate.
 
 Managed workers accept the same flags through `workers add`, or the
 `claude_billing = "api"`, `budget = true`, and `anthropic_api_key_file` fields
@@ -785,7 +816,7 @@ adopt overlapping upstream APIs. See [Mathlib overlap maintenance](docs/mathlib-
 for initialization, coordination, and the live calibration results.
 
 Run Python host helpers from this checkout with `uv run python PATH_TO_HELPER` so they
-use the pinned shared Tools dependency. Update any local timer commands to use the same
+use the checkout's shared Tools dependency. Update any local timer commands to use the same
 invocation before upgrading this checkout.
 
 GitHub transport state (shared cache, cooldowns and pending publications) lives in
@@ -804,5 +835,7 @@ scans from open inventories. Progress batches complete labelled histories with
 independent cursors rather than caching a potentially incomplete reporting window.
 
 Use `tauceti work --self-tested` (or `self_tested = true` in a worker definition) to instruct source-changing agents to apply the `self-tested` label to eligible mathematics PRs after successful local verification. The existing shared checks cover `lake build --iofail && lake test && lake lint`; no additional verification pass is needed. Use `--no-self-tested` to disable the prompting. If direct labelling lacks permission, agents can request the label with a new standalone `self-tested` PR comment; only the PR author can use that command, and it declares that the author runs local verification. The label persists through fix/rebase pushes; remove it if verification fails or is incomplete. Members of `TauCetiProject/self-tested` have triage access after accepting their organisation invitation. Reviews and staging tests remain required.
+
+An agent whose workspace `gh` refuses `gh pr edit --body` but allows `gh pr comment` (some contributor sandboxes do) is told to replace the PR description by comment instead: a PR-author comment whose first line is exactly `<!--tauceti-description:v1-->` and whose remainder is the whole new description. TauCeti's `description-from-comment` workflow applies it on GitHub; Forgejo rounds get no such instruction.
 
 Agents run three of the PR template's quality-pass checks by default, Q1, Q2 and Q5, and begin each other line `declined — not run`. Use `tauceti work --full-quality` (or `full_quality = true` in a worker definition) to have them run all five.

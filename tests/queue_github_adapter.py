@@ -11,6 +11,9 @@ parent, retained-ref updates, idempotent marked comments, labels, permission che
 identity, the rate limit, the token-free `git fetch` argv, and the polling fallback's bounds.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import subprocess
@@ -530,6 +533,60 @@ class Adapter(unittest.TestCase):
         self.assertEqual(a.cancel_run(TAUCETI, "2"), "already-completed")
         with self.assertRaises(ga.GitHubError):
             a.cancel_run(TAUCETI, "3")
+
+    def test_main_integration_dispatch_and_graphql_status_read(self):
+        transport = FakeTransport()
+        transport.add("POST", f"https://api.github.com/repos/{TAUCETI}/dispatches", 204)
+        a = adapter(transport)
+        a.dispatch_main_integration(TAUCETI, pr=7, head_sha=HEAD, main_sha=BASE)
+        self.assertEqual(
+            json.loads(transport.calls[0][3]),
+            {"event_type": "tauceti-main-integration", "client_payload": {"pr": 7, "head_sha": HEAD, "main_sha": BASE}},
+        )
+        with self.assertRaises(ValueError):
+            a.dispatch_main_integration(TAUCETI, pr=7, head_sha="main", main_sha=BASE)
+        # A Forgejo PR's build names its forge and asks for PR priority; nothing else is sent.
+        transport.add("POST", f"https://api.github.com/repos/{TAUCETI}/dispatches", 204)
+        a.dispatch_main_integration(TAUCETI, pr=550, head_sha=HEAD, main_sha=BASE, source="forgejo", priority="pr")
+        self.assertEqual(
+            json.loads(transport.calls[1][3])["client_payload"],
+            {"pr": 550, "head_sha": HEAD, "main_sha": BASE, "source": "forgejo", "priority": "pr"},
+        )
+        for options in (dict(source="gitlab"), dict(priority="urgent")):
+            with self.subTest(**options), self.assertRaises(ValueError):
+                a.dispatch_main_integration(TAUCETI, pr=7, head_sha=HEAD, main_sha=BASE, **options)
+        url = f"https://github.com/{TAUCETI}/actions/runs/99"
+        transport.add(
+            "POST",
+            "https://api.github.com/graphql",
+            200,
+            {
+                "data": {
+                    "repository": {
+                        "h0": {
+                            "status": {
+                                "context": {
+                                    "state": "FAILURE",
+                                    "description": "B=abc failed",
+                                    "targetUrl": url,
+                                    "createdAt": "2026-11-24T04:00:00Z",
+                                    "creator": {"login": "tauceti-live-ci"},
+                                }
+                            }
+                        },
+                        "h1": None,
+                    }
+                }
+            },
+        )
+        statuses = a.main_integration_statuses(TAUCETI, [HEAD, TIP, HEAD])
+        query = json.loads(transport.calls[-1][3])["query"]
+        self.assertIn('context(name: "main-integration")', query)
+        self.assertEqual(query.count("object(oid:"), 2)
+        self.assertEqual((statuses[HEAD].state, statuses[HEAD].run_id), ("failure", "99"))
+        self.assertIn("creator { login }", query)
+        self.assertEqual(statuses[HEAD].creator, "tauceti-live-ci")
+        self.assertIsNone(statuses[TIP])
 
     def test_dispatch_candidate_sends_the_bors_payload(self):
         transport = FakeTransport()
