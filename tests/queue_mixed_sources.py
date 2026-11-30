@@ -717,6 +717,83 @@ class Mixed(MixedFixture, unittest.TestCase):
         }
         self.assertEqual((results[66], results[67]), ("superseded", "already-unlabelled"))
 
+    def test_forgejo_queue_commands_run_once_with_the_commenter_s_forgejo_permission(self):
+        registry, poller, recent_calls = self.recent_fixture()
+        for key, value in (
+            ("publication_enabled", True),
+            ("forgejo_commands_enabled", True),
+            ("command_replies_enabled", True),
+            ("forgejo_admission_enabled", True),
+        ):
+            self.controller.set_setting(key, value, "fixture")
+        feed = []
+        self.native.list_recent_comments = lambda repo, *, since, **kw: (list(feed), 0.0, True)
+        permissions = {7: "read", 8: "write", 9: "admin"}
+        lookups = []
+
+        def repository_permission(login, repo=None, *, actor_id=None):
+            lookups.append((login, actor_id))
+            return permissions.get(actor_id, "none")
+
+        self.native.repository_permission = repository_permission
+
+        class Unreviewed(Decision):  # the review policy alone does not admit it
+            def evaluate(self, snapshot):
+                result, *rest = super().evaluate(snapshot)
+                return ({**result, "merge": False, "review_safe": False}, *rest)
+
+        self.native.admission_policy = Unreviewed()
+        head = self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+
+        def comment(id, user, body, created="2026-11-19T04:30:00Z", updated=None):
+            row = {"id": id, "user": {"id": user, "login": f"u{user}"}, "body": body}
+            return 1, {**row, "created_at": created, "updated_at": updated or created}
+
+        feed[:] = [
+            comment(70, 7, "gerat r+"),  # read access only: refused
+            comment(71, 8, "Looks good.\ngerat r+"),  # write access: approves
+            comment(72, 4, "gerat r+"),  # the queue's own account: ignored
+            comment(73, 8, "gerat r-", created="2026-11-19T04:31:00Z", updated="2026-11-19T04:32:00Z"),  # edited
+            comment(74, 8, "<!--tauceti-scoreboard-->\ngerat r+"),  # a scoreboard is never a command
+            comment(75, 8, "bors is slow today"),  # prose
+        ]
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["comment_feed"]["queue_commands"], 2)
+        self.controller.tick()
+        replies = {c["marker"]: c["body"] for c in self.native.comments if c["marker"].startswith("reply ")}
+        self.assertEqual(list(replies), ["reply issue_comment:70"])
+        self.assertIn("Permission denied", replies["reply issue_comment:70"])
+        row = self.controller.input_for(self.native_id.repository.key, 1)
+        self.assertEqual((row["head_sha"], row["reviewer"]), (head, "u8"))
+        evidence = loads(row["evidence"])
+        self.assertEqual(
+            (evidence["kind"], evidence["actor_id"], evidence["command"]), ("issue_comment", 8, "gerat r+")
+        )
+        self.assertEqual(sorted({actor for _, actor in lookups}), [7, 8], "permission is read by account ID")
+        # Read again (the feed's margin, or after a restart): nothing runs twice.
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["comment_feed"]["queue_commands"], 0)
+        # A `bors` command still works, and its reply says to use `gerat`.
+        self.assertEqual(self.controller.input_for(self.native_id.repository.key, 1)["state"], "inserted")
+        feed[:] = [comment(76, 8, "bors r-", created="2026-11-19T05:00:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()
+        reply = next(c["body"] for c in self.native.comments if c["marker"].startswith("reply issue_comment:76"))
+        # The approval entered staging on the tick that ran it, so the withdrawal is refused.
+        self.assertTrue(
+            reply.startswith(":-1: bors did not run `bors r-`: this pull request is in staging batch"), reply
+        )
+        self.assertIn("https://ci-data.taucetiproject.org/queue/pr/1?forge=forgejo", reply)
+        self.assertIn("use `gerat` instead of `bors`", reply)
+        # With the setting off, comments are not read as commands at all.
+        self.controller.set_setting("forgejo_commands_enabled", False, "fixture")
+        feed[:] = [comment(77, 9, "gerat r+", created="2026-11-19T05:10:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        self.assertNotIn("queue_commands", poller.run_once()["comment_feed"])
+
     def test_native_insertion_rejudges_a_review_no_listing_or_feed_reported(self):
         poller, head = self.native_approved()
         original = self.native.admission_policy.evaluate
