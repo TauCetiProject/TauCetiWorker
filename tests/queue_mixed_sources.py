@@ -162,6 +162,17 @@ class Mixed(MixedFixture, unittest.TestCase):
         ref = "refs/tauceti-queue/pulls/" + number.ref_key
         self.assertEqual(calls, [["+refs/pull/7/head:" + ref], ("branch", "team/Math", 7, head, ref)])
 
+    def test_a_head_branch_without_the_wanted_commit_is_not_success(self):
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls = []
+        self.native.fetch_refs = lambda repo, specs: calls.append(list(specs))
+        self.native.fetch_pull_head = Mock(return_value=True)  # fetched, but the branch moved on
+        with patch("tauceti_queue.mixed_sources.chain.object_exists", return_value=False):
+            self.assertFalse(registry.fetch_head(number, head))
+        self.native.fetch_pull_head.assert_called_once()
+        self.assertEqual(calls[-1], [head])
+
     def test_failed_head_branch_fetch_still_tries_the_exact_commit(self):
         registry = self.registry()
         number, head = registry.number(7), "d" * 40

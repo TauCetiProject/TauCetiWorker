@@ -86,8 +86,9 @@ class ForgejoGitSource:
             GIT_CONFIG_KEY_0="http.extraHeader",
             GIT_CONFIG_VALUE_0="",
         )
-        # The bearer is sent only to exact repository URLs on its own forge.
-        urls = (self.repository.clone_url, *urls)
+        # The bearer is sent only to these repository URLs on its own forge, once per URL: Git sends
+        # every matching extraHeader, and a duplicate Authorization header can be refused.
+        urls = tuple(dict.fromkeys((self.repository.clone_url, *urls)))
         for index, url in enumerate(urls, 1):
             env[f"GIT_CONFIG_KEY_{index}"] = f"http.{url}.extraHeader"
             env[f"GIT_CONFIG_VALUE_{index}"] = f"Authorization: Basic {auth}"

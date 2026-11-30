@@ -98,6 +98,10 @@ class SourceGit(unittest.TestCase):
         self.assertEqual(env["GIT_CONFIG_COUNT"], "3")
         self.assertEqual(env["GIT_CONFIG_KEY_2"], "http.https://source.example/writer/Math.git.extraHeader")
         self.assertEqual(env["GIT_CONFIG_VALUE_2"], env["GIT_CONFIG_VALUE_1"])
+        # A same-repository PR's head branch is in the base repository: one header, not two.
+        env = self.source._environment((self.repository.clone_url,))
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "2")
+        self.assertNotIn("GIT_CONFIG_KEY_2", env)
         for head_repository, branch, target in (
             (RepositoryRef(Forge("forgejo", "https://other.example"), "writer/Math"), "feature", destination),
             ("writer/Math", "feature", destination),
