@@ -118,6 +118,13 @@ def _relay(a: socket.socket, b: socket.socket, *, idle_timeout: float = _RELAY_I
         pass
 
 
+def _same_secret(given: object, expected: str) -> bool:
+    """Constant-time comparison that is False, not a TypeError, for non-ASCII or non-string input."""
+    if not isinstance(given, str):
+        return False
+    return hmac.compare_digest(given.encode("utf-8", "surrogatepass"), expected.encode("utf-8"))
+
+
 def _parse_expiry_ts(raw: object) -> float | None:
     """Parse an RFC3339 timestamp (with optional sub-microsecond digits) into a UTC POSIX timestamp."""
     if not isinstance(raw, str) or not raw.strip():
@@ -526,7 +533,7 @@ class _AgyOAuthBase:
             or not isinstance(rt_vals, list)
             or len(rt_vals) != 1
             or not isinstance(rt_vals[0], str)
-            or not hmac.compare_digest(rt_vals[0], self.placeholder_refresh_token)
+            or not _same_secret(rt_vals[0], self.placeholder_refresh_token)
         ):
             return 400, "Bad Request", {"error": "invalid_grant"}
 
@@ -638,7 +645,7 @@ class _AgyOAuthBase:
         with self._refresh_lock:
             expected_at = self._cached_access_token
         expected = f"Bearer {expected_at}" if expected_at else ""
-        if not expected or not hmac.compare_digest(auth_hdr, expected):
+        if not expected or not _same_secret(auth_hdr, expected):
             return 401, "Unauthorized", {"error": "invalid_token"}
         try:
             status, raw_resp = self._userinfo_fetcher({"Authorization": auth_hdr})
@@ -833,6 +840,27 @@ class AgyOAuthMailboxProxy(_AgyOAuthBase):
             f"{self.outbox_dir}:/opt/agy-oauth-proxy/outbox:ro",
         ]
 
+    def _answer_mailbox_request(self, req: dict) -> tuple[int, str, dict[str, object]]:
+        # Any exception here would end the only polling thread and strand the round without OAuth,
+        # so a request the handlers cannot cope with is answered as malformed instead.
+        try:
+            action = req.get("action")
+            if action == "token":
+                with self._lock:
+                    self.allowed_count += 1
+                return self._validate_and_exchange_token(req.get("params"), req.get("headers"))
+            if action == "userinfo":
+                with self._lock:
+                    self.allowed_count += 1
+                return self._fetch_userinfo(req.get("headers"))
+        except Exception:
+            with self._lock:
+                self.rejected_count += 1
+            return 400, "Bad Request", {"error": "malformed_request"}
+        with self._lock:
+            self.rejected_count += 1
+        return 403, "Forbidden", {"error": "forbidden"}
+
     def _serve_mailbox(self) -> None:
         reply_times: dict[str, float] = {}
         seen_stems: set[str] = set()
@@ -895,21 +923,7 @@ class AgyOAuthMailboxProxy(_AgyOAuthBase):
                             self.rejected_count += 1
                         status, reason, payload = 400, "Bad Request", {"error": "malformed_request"}
                     else:
-                        action = req.get("action")
-                        if action == "token":
-                            with self._lock:
-                                self.allowed_count += 1
-                            status, reason, payload = self._validate_and_exchange_token(
-                                req.get("params"), req.get("headers")
-                            )
-                        elif action == "userinfo":
-                            with self._lock:
-                                self.allowed_count += 1
-                            status, reason, payload = self._fetch_userinfo(req.get("headers"))
-                        else:
-                            with self._lock:
-                                self.rejected_count += 1
-                            status, reason, payload = 403, "Forbidden", {"error": "forbidden"}
+                        status, reason, payload = self._answer_mailbox_request(req)
                     try:
                         _write_bytes_atomic(
                             reply_path,

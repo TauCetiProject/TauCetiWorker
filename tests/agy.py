@@ -192,6 +192,19 @@ with tempfile.TemporaryDirectory() as d:
         and stat.S_IMODE(kr_tok_file.stat().st_mode) == 0o600,
     )
 
+    # On macOS isolate_home leaves HOME alone and points only TAUCETI_AGY_HOME at the isolated home.
+    # An operator login in HOME must not take over the worker's own credentials.
+    op_home = Path(d) / "mac_operator"
+    (op_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (op_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
+        '{"token":{"access_token":"operator"}}'
+    )
+    pe_mac = agents.agy_process_env({"HOME": str(op_home), "TAUCETI_AGY_HOME": str(iso_worker)})
+    check(
+        "agy_process_env prefers the isolated TAUCETI_AGY_HOME over an operator login",
+        pe_mac["HOME"] == str(iso_worker),
+    )
+
     # isolate_home seeds iso_agy file-first without touching OS keyring and points TAUCETI_AGY_HOME at iso_home.
     iso_target = Path(d) / "isolated_home"
     src_home = Path(d) / "op_real"
@@ -1353,6 +1366,22 @@ with tempfile.TemporaryDirectory() as d:
                     and mp_cached.get("access_token") == "cached-fresh-at"
                     and "refresh_token" not in mp_cached
                     and len(mb_exchanged) == 0,
+                )
+
+                # A non-ASCII refresh token must be refused, not kill the only mailbox thread.
+                mb_body_bad = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": "\u00e9"}).encode(
+                    "utf-8"
+                )
+                mc_bad, _ = mb_tls_request(
+                    b"POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n"
+                    b"Content-Type: application/x-www-form-urlencoded\r\n"
+                    + f"Content-Length: {len(mb_body_bad)}\r\n\r\n".encode("ascii")
+                    + mb_body_bad
+                )
+                mc_after, mp_after = mb_tls_request(mb_req_cached)
+                check(
+                    "Mailbox proxy refuses a non-ASCII refresh token and keeps serving",
+                    mc_bad == 400 and mc_after == 200 and mp_after.get("access_token") == "cached-fresh-at",
                 )
 
                 mb_proxy._cached_expiry_ts = time.time() + 120

@@ -548,11 +548,15 @@ def agy_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
     out = _without_usage_credentials(dict(os.environ if env is None else env))
     agy_home = (out.get("TAUCETI_AGY_HOME") or "").strip()
     cur_home = Path(out.get("HOME", os.path.expanduser("~")))
-    _ensure_isolated_agy_auth(cur_home)
     cur_agy = _agy_auth_dir(cur_home)
-    # Isolated worker HOMEs carry .tauceti-creds-source; never repoint HOME back to real HOME.
-    if _safe_exists(cur_agy / ".tauceti-creds-source"):
-        return out
+    # An isolated worker home (isolate_home marks it with .tauceti-creds-source) always wins. On
+    # Linux it is $HOME; on macOS $HOME stays the operator's and only TAUCETI_AGY_HOME points at it,
+    # so an operator login in $HOME must not take over the worker's own credentials and config.
+    for home in (cur_home, *((Path(agy_home),) if agy_home else ())):
+        if _safe_exists(_agy_auth_dir(home) / ".tauceti-creds-source"):
+            _ensure_isolated_agy_auth(home)
+            out["HOME"] = str(home)
+            return out
     if agy_home and not _agy_has_auth_files(cur_agy) and _agy_has_auth_files(_agy_auth_dir(Path(agy_home))):
         out["HOME"] = agy_home
     return out
