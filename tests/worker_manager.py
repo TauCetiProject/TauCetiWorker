@@ -544,7 +544,12 @@ worker3 — backing off
     pids = {row["id"]: row["wrapper_pid"] for row in first}
 
     # A hard-killed wrapper cannot strand its child: pipe EOF stops it and the manager repairs the slot.
-    worker3 = wm.runner_status("worker3")
+    # The wrapper publishes its pid before it starts its child: wait for both, from one read.
+    worker3 = wait_for(
+        lambda: (
+            (row := wm.runner_status("worker3")).get("wrapper_pid") == pids["worker3"] and row.get("child_pid") and row
+        )
+    )
     old_worker3_child = worker3["child_pid"]
     os.kill(worker3["wrapper_pid"], 9)
     wait_for(lambda: wm.runner_status("worker3").get("wrapper_pid") not in (None, pids["worker3"]))
@@ -584,10 +589,11 @@ worker3 — backing off
     malformed = config.with_name(config.name + ".tmp")
     malformed.write_text("version = 1\n[[workers]]\nid = 42\n")
     os.replace(malformed, config)
+    # The manager reports the error once a poll has read the file; the sleep then gives the
+    # following polls the chance to (wrongly) stop worker1.
+    wait_for(lambda: (reply := wm.manager_request("ping")) and reply.get("error"))
     time.sleep(0.3)
     assert keeps_wrapper("worker1", worker1_pid)
-    response = wm.manager_request("ping")
-    assert response and response.get("error")
 
     # Even after a manager restart, an initially malformed file must not stop surviving workers.
     survivors = {"worker1": worker1_pid, "worker2": worker2_pid}
