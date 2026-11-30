@@ -1531,14 +1531,74 @@ class Controller:
         )
 
     def unapprove(self, repo: str, pr: int, actor: str = "", *, head_sha: str = "") -> dict[str, Any]:
-        """`bors r-`: a waiting input is withdrawn; a batch member is not (membership is fixed)."""
+        """Withdraw a waiting input; a batch member is not withdrawn here. A person's `bors r-` comes
+        through `withdraw_by_command`, which can also take a member out of an unsealed batch."""
         return self._withdraw(repo, pr, "unapproved", actor, head_sha=head_sha)
 
     def cancel(self, repo: str, pr: int, actor: str = "", *, head_sha: str = "") -> dict[str, Any]:
         """`bors cancel`: the same as `unapprove`; the head is never cancelled."""
         return self._withdraw(repo, pr, "cancelled", actor, head_sha=head_sha)
 
-    def _withdraw(self, repo: str, pr: int, reason: str, actor: str, *, head_sha: str = "") -> dict[str, Any]:
+    def withdraw_by_command(
+        self, repo: str, pr: int, actor: str = "", *, kind: str = "unapprove", head_sha: str = ""
+    ) -> dict[str, Any]:
+        """A person's `r-` or `cancel` (`commands.run_comment`; decision 263 Q3): as `unapprove` or
+        `cancel`, and a member of an open, unsealed, unclaimed batch also leaves that batch, rebuilt
+        without it as the main-integration take-out rebuilds one (`main_integration.replay_without`).
+        A member of the head, a sealed or emergency batch, or one being prepared stays (`member`, with
+        `why`: `sealed`, `claimed`, `edited`, `emergency`, `moved` or `conflict: ...`)."""
+        reason = "cancelled" if kind == "cancel" else "unapproved"
+        return self._withdraw(repo, pr, reason, actor, head_sha=head_sha, remove_member=True)
+
+    def _remove_member_by_command(self, current: dict[str, Any], reason: str, actor: str, now: float) -> str:
+        """Take an inserted input out of its batch for `withdraw_by_command`; `removed` or why not."""
+        from .main_integration import _edited, replay_without
+
+        batch = self.store.row("batches", {"id": current["batch_id"]})
+        member = next(
+            (m for m in self._members(current["batch_id"]) if m["input_id"] == current["id"] and not m["withdrawn"]),
+            None,
+        )
+        if batch is None or member is None:
+            return "moved"
+        if batch["state"] != BATCH_OPEN or batch["sealed"]:
+            return "sealed"
+        if batch["urgent"] == URGENT_EMERGENCY or self._displaced(batch, member):
+            return "emergency"
+        if self._active_claims(batch["id"]):
+            return "claimed"
+        if _edited(batch, member):
+            return "edited"
+
+        def apply(version, tip):
+            self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
+            if self.admission is not None:
+                self.admission.withdraw(current["number"], current["head_sha"])
+            self.store.journal(
+                now,
+                "withdrawn",
+                batch["id"],
+                number=current["number"],
+                reason=reason,
+                actor=actor,
+                member_id=member["id"],
+                version=version,
+                tip=tip,
+            )
+            label = self.setting("membership_label")
+            if label and self.setting("publication_enabled"):
+                self._enqueue(
+                    "labels",
+                    f"withdrawn-labels:{current['id']}",
+                    {"number": current["number"], "add": [], "remove": [label], "input_id": current["id"]},
+                )
+            self._status_notice(current, "withdrawn")
+
+        return replay_without(self, batch, member, now, reason, apply)
+
+    def _withdraw(
+        self, repo: str, pr: int, reason: str, actor: str, *, head_sha: str = "", remove_member: bool = False
+    ) -> dict[str, Any]:
         with self._lock:
             self._check_repo(repo)
             pr = self._source_number(repo, pr)
@@ -1562,12 +1622,29 @@ class Controller:
                 self._drop_missing_source(current, reason, now)
                 return {"withdrawn": False, "reason": "not-waiting"}
             if current["state"] == INPUT_INSERTED:
-                self.store.journal(now, "withdrawal-refused", number=pr, reason=reason, actor=actor)
+                why = self._remove_member_by_command(current, reason, actor, now) if remove_member else "sealed"
+                if why == "removed":
+                    self._refresh_snapshot()
+                    return {
+                        "withdrawn": True,
+                        "reason": reason,
+                        "head": current["head_sha"],
+                        "batch_id": current["batch_id"],
+                    }
+                self.store.journal(
+                    now,
+                    "withdrawal-refused",
+                    number=pr,
+                    reason=reason,
+                    actor=actor,
+                    **({"why": why[:200]} if remove_member else {}),
+                )
                 return {
                     "withdrawn": False,
                     "reason": "member",
                     "batch_id": current["batch_id"],
                     "head": current["head_sha"],
+                    "why": why,
                 }
             with self.store.transaction():
                 self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
@@ -5028,7 +5105,7 @@ class Controller:
             if self.setting("publication_enabled") and self.setting("membership_label"):
                 self._enqueue(
                     "labels",
-                    f"member-label:{batch['id']}:{row['number']}",
+                    f"member-label:{batch['id']}:{row['number']}:{row['id']}",
                     {"number": row["number"], "add": [self.setting("membership_label")], "remove": []},
                 )
             self._status_notice(row, f"inserted:{batch['id']}")
@@ -11922,6 +11999,15 @@ class Controller:
         if row["state"] == INPUT_LANDED:
             view["final"] = "landed"
             view["landed_sha"] = row["landed_sha"] or (member or {}).get("commit_sha")
+        elif (
+            row["state"] == INPUT_CANCELLED
+            and member is not None
+            and member["removed"]
+            and member["removed_reason"] == row["reason"]
+            and row["reason"] in ("unapproved", "cancelled")
+        ):
+            # Taken out of an unsealed batch by `r-` or `cancel` (`withdraw_by_command`).
+            view["left_batch"] = member["batch_id"]
         elif row["state"] == INPUT_CANCELLED and member is not None:
             view["final"] = "removed"
         elif row["state"] == INPUT_INSERTED and batch is not None:

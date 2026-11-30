@@ -63,10 +63,20 @@ removed). A failing head goes to repair however often it fails; the queue never 
 evicts a member on its own (see [`escalation.md`](escalation.md)). An ordinary member an adopted repair reduces to an empty commit
 is withdrawn at adoption with reason `empty-commit` (`_withdraw_member`; see
 [`reject-empty-commits.md`](reject-empty-commits.md)).
-A member is never withdrawn by its author or reviewers: `unapprove`, `cancel`, a closing or
-relabelling event on a member PR are journaled (`member-event-ignored`, `withdrawal-refused`) and
-change nothing, except that a `labeled`/`unlabeled` event for one of the `no_repair_labels` updates
-the member's `no_repair` flag (journal `no-repair`).
+A member of a sealed batch, the head or an emergency batch is never withdrawn by its author or
+reviewers: `unapprove`, `cancel`, a closing or relabelling event on a member PR are journaled
+(`member-event-ignored`, `withdrawal-refused`) and change nothing, except that a `labeled`/`unlabeled`
+event for one of the `no_repair_labels` updates the member's `no_repair` flag (journal `no-repair`).
+The exception (decision 263): a person's `r-` or `cancel` comment goes through `withdraw_by_command`,
+which takes a member out of an open, unsealed batch that no task has claimed and whose member is
+unedited. The batch is rebuilt without it as one new version, exactly as the main-integration take-out
+rebuilds one (`main_integration.replay_without`); the member is marked `removed` with the input's
+reason (`unapproved` or `cancelled`), the input is cancelled, the approval withdrawn, the membership
+label removed and `withdrawn` journaled with the batch, version and tip. When it cannot (sealed, head,
+emergency, claimed, edited, the batch moved during the replay, or the rest of the batch no longer
+replays cleanly) it is refused with `member` and the reason (`why`, also in the `withdrawal-refused`
+journal entry). Machine callers of `unapprove`/`cancel` (eligibility, mixed sources, the review App's
+`r- sha=`) never take a member out.
 
 The one withdrawal of a member is the opt-out's: when an adopted chain has reduced a `no_repair`
 member to an empty commit (and the PR is not simply already on `main`), the member is marked

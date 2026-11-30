@@ -4665,6 +4665,70 @@ class Comments(ControllerCase):
         self.assertEqual(MERGED_TITLE_PREFIX, "[Merged by Bors] - ")
 
 
+class WithdrawByCommand(ControllerCase):
+    """Decision 263 Q3: a person's `r-`/`cancel` takes a PR out of an unsealed batch."""
+
+    HUMAN = {"kind": "issue_comment", "actor_login": "kim-em", "command": "gerat r+"}
+
+    def open_batch_with(self, *numbers):
+        self.approve(101, {"A.lean": "a\n"})
+        self.controller.tick()  # 101 is the head
+        heads = {}
+        for number in numbers:
+            heads[number] = self.github.create_pr(number, {f"F{number}.lean": f"{number}\n"})
+            self.controller.approve(PROJECT, number, heads[number], "kim-em", 0, dict(self.HUMAN))
+        self.controller.tick()
+        batch = self.controller.store.row("batches", {"state": "open"})
+        self.assertFalse(batch["sealed"])
+        self.assertEqual([m["number"] for m in self.controller.members(batch["id"])], list(numbers))
+        return batch, heads
+
+    def test_a_member_of_an_unsealed_batch_leaves_it_and_the_batch_is_rebuilt(self):
+        self.controller.set_setting("status_notices_enabled", True, "test")
+        batch, heads = self.open_batch_with(102, 103)
+        waiting_head = self.github.create_pr(104, {"F104.lean": "104\n"})
+        self.controller.approve(PROJECT, 104, waiting_head, "kim-em", 0, dict(self.HUMAN))
+        waiting = self.controller.input_for(PROJECT, 104)
+        self.controller.store.update(
+            "inputs", {"id": waiting["id"]}, probe_conflicts=json.dumps({str(batch["id"]): batch["base"]})
+        )
+        result = self.controller.withdraw_by_command(PROJECT, 102, "kim-em", kind="unapprove")
+        self.assertEqual(
+            result, {"withdrawn": True, "reason": "unapproved", "head": heads[102], "batch_id": batch["id"]}
+        )
+        self.assertEqual(json.loads(self.controller.input_for(PROJECT, 104)["probe_conflicts"]), {})
+        after = self.controller.store.row("batches", {"id": batch["id"]})
+        self.assertEqual(after["version"], batch["version"] + 1)
+        (left,) = self.controller.members(after["id"])
+        self.assertEqual((left["number"], left["position"]), (103, 0))
+        tree = run_git(self.controller.clone, "ls-tree", "--name-only", after["tip"]).split()
+        self.assertIn("F103.lean", tree)
+        self.assertNotIn("F102.lean", tree)
+        row = self.controller.input_for(PROJECT, 102)
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "unapproved"))
+        removed = self.controller.store.row("members", {"input_id": row["id"]})
+        self.assertEqual((removed["removed"], removed["removed_reason"]), (1, "unapproved"))
+        self.controller._drain_outbox(self.clock())
+        (notice,) = [c for c in self.github.comments if c["number"] == 102 and c["marker"].startswith("status:")]
+        self.assertEqual(
+            notice["body"],
+            f"**Merge queue (gerat):** the approval of `{heads[102][:7]}` was withdrawn: it was unapproved "
+            f"(`bors r-`), and it left staging batch {batch['id']}.",
+        )
+        self.assertNotIn("bors-staging", self.github.labels.get(102, set()))
+        self.assertIn("bors-staging", self.github.labels.get(103, set()))
+
+    def test_head_and_sealed_members_and_machine_withdrawals_stay(self):
+        batch, _ = self.open_batch_with(102)
+        refused = self.controller.withdraw_by_command(PROJECT, 101, "kim-em", kind="cancel")
+        self.assertEqual((refused["withdrawn"], refused["reason"], refused["why"]), (False, "member", "sealed"))
+        self.assertEqual(self.controller.unapprove(PROJECT, 102, "eligibility")["reason"], "member")
+        self.assertEqual(len(self.controller.members(batch["id"])), 1, "plain unapprove never removes a member")
+        self.controller.store.update("batches", {"id": batch["id"]}, sealed=1)
+        refused = self.controller.withdraw_by_command(PROJECT, 102, "kim-em")
+        self.assertEqual(refused["why"], "sealed")
+
+
 class NoRepair(ControllerCase):
     """The `dont-repair-in-queue` opt-out: read at approval, refreshed by label events, sent with tasks."""
 

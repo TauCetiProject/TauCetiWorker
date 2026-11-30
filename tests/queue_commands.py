@@ -349,6 +349,37 @@ class Replies(unittest.TestCase):
         (reply,) = self.run_with("gerat r-", withdraw_result={"withdrawn": False, "reason": "not-waiting"})
         self.assertIn("has no approval waiting in the merge queue", reply)
 
+    def test_a_command_withdrawal_goes_through_withdraw_by_command_and_names_the_batch_it_left(self):
+        calls = []
+
+        class Commanded(ReplyingController):
+            def withdraw_by_command(self, repo, pr, actor="", *, kind, head_sha=""):
+                calls.append((pr, kind))
+                return {"withdrawn": True, "head": "abcdef1" + "0" * 33, "batch_id": 1453}
+
+        controller = Commanded()
+        adapter = FakeAdapter(pr(), permissions={"alice": "write"})
+        (reply,) = c.run_comment(controller, adapter, context("gerat r-"))
+        self.assertEqual(calls, [(42, "unapprove")])
+        self.assertEqual(
+            reply,
+            ":ok_hand: Approval of `abcdef1` withdrawn; this pull request has left staging batch 1453 and the merge queue.",
+        )
+        c.run_comment(controller, adapter, context("gerat cancel"))
+        self.assertEqual(calls[-1], (42, "cancel"))
+
+    def test_member_refusals_say_whether_to_wait_or_ask_an_admin(self):
+        member = {"withdrawn": False, "reason": "member", "batch_id": 9, "head": "1fa166d" + "0" * 33}
+        (reply,) = self.run_with("gerat r-", withdraw_result={**member, "why": "sealed"})
+        self.assertEqual(
+            reply.splitlines()[0],
+            ":-1: gerat did not run `gerat r-`: this pull request is in staging batch 9, which is sealed (or being "
+            "tested), so its membership is fixed, and it will land as `1fa166d` if the batch passes. To keep it out, "
+            "ask a repository admin.",
+        )
+        (reply,) = self.run_with("gerat r-", withdraw_result={**member, "why": "claimed"})
+        self.assertIn("which the merge queue is working on right now, so it could not be taken out", reply)
+
     def test_nothing_is_said_while_the_setting_is_off(self):
         refused = {"accepted": False, "reason": "draft"}
         self.assertEqual(self.run_with("bors r+", approve_result=refused, enabled=False), [])
