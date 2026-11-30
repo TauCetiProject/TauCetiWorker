@@ -16,11 +16,12 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tauceti_tools.forge import ForgeError
+from tauceti_tools.forge import Forge, ForgeError, RepositoryRef
 
 from tauceti_worker import source_mergeability as probe
 
 HEAD, BASE, OTHER = "a" * 40, "b" * 40, "c" * 40
+FORGE = Forge("forgejo", "https://forge.example")
 
 
 class Mergeability(unittest.TestCase):
@@ -35,7 +36,7 @@ class Mergeability(unittest.TestCase):
             "state": "open",
             "draft": False,
             "mergeable": False,
-            "head": {"sha": HEAD},
+            "head": {"sha": HEAD, "ref": "feature", "repo": {"full_name": "owner/project"}},
             "base": {"sha": BASE, "ref": "main"},
         }
         self.source = SimpleNamespace(
@@ -44,6 +45,7 @@ class Mergeability(unittest.TestCase):
             identity=object(),
             api=SimpleNamespace(_token="fixture-token"),
             repo="owner/project",
+            repository=SimpleNamespace(forge=FORGE),
             _mergeability_cache={},
         )
         self.refs = {"refs/mergeability/head": HEAD, "refs/mergeability/base": BASE}
@@ -57,11 +59,12 @@ class Mergeability(unittest.TestCase):
     def resolve(self):
         return probe.resolve(self.source, self.state, 7, HEAD)
 
-    def test_exact_proof_uses_retained_pull_refs_and_caches_the_pair(self):
+    def test_exact_proof_uses_the_head_branch_and_caches_the_pair(self):
         self.assertEqual(self.resolve(), "CONFLICTING")
         self.git.fetch_refs.assert_called_once_with(
-            "owner/project", ["+refs/pull/7/head:refs/mergeability/head", "+refs/heads/main:refs/mergeability/base"]
+            "owner/project", ["+refs/heads/feature:refs/mergeability/head", "+refs/heads/main:refs/mergeability/base"]
         )
+        self.git.fetch_branch.assert_not_called()
         self.assertEqual(self.resolve(), "CONFLICTING")
         self.git.fetch_refs.assert_called_once()
         self.row["base"]["sha"] = OTHER
@@ -70,17 +73,45 @@ class Mergeability(unittest.TestCase):
         self.assertEqual(self.resolve(), "MERGEABLE")
         self.assertEqual(self.git.fetch_refs.call_count, 2)
 
-    def test_missing_pull_ref_falls_back_to_the_exact_head_commit(self):
-        missing = ForgeError("source Git operation failed")
-        self.git.fetch_refs.side_effect = [missing, None]
+    def test_pull_ref_is_never_fetched(self):
+        # Forgejo's refs/pull/N/head can stay on an old commit (TauCeti decision 245).
         self.assertEqual(self.resolve(), "CONFLICTING")
-        self.assertEqual(
-            self.git.fetch_refs.call_args_list[1].args,
-            ("owner/project", [HEAD, "+refs/heads/main:refs/mergeability/base"]),
+        for call in self.git.method_calls:
+            self.assertNotIn("refs/pull/", repr(call))
+
+    def test_fork_head_is_fetched_from_its_own_repository(self):
+        self.row["head"]["repo"] = {"full_name": "writer/project"}
+        self.assertEqual(self.resolve(), "CONFLICTING")
+        self.git.fetch_refs.assert_called_once_with("owner/project", ["+refs/heads/main:refs/mergeability/base"])
+        self.git.fetch_branch.assert_called_once_with(
+            "owner/project", RepositoryRef(FORGE, "writer/project"), "feature", "refs/mergeability/head"
         )
         self.git.mergeability.assert_called_once_with("owner/project", HEAD, BASE)
 
-    def test_unavailable_head_commit_after_missing_pull_ref_leaves_no_authority(self):
+    def test_moved_or_missing_head_branch_falls_back_to_the_exact_head_commit(self):
+        missing = ForgeError("source Git operation failed")
+        for case in ("moved", "missing", "deleted-fork"):
+            with self.subTest(case=case):
+                self.source._mergeability_cache.clear()
+                self.git.reset_mock()
+                self.row["head"]["repo"] = {"full_name": "owner/project"}
+                self.refs["refs/mergeability/head"] = HEAD
+                if case == "moved":
+                    self.refs["refs/mergeability/head"] = OTHER
+                    self.git.fetch_refs.side_effect = None
+                elif case == "missing":
+                    self.git.fetch_refs.side_effect = [missing, None]
+                else:
+                    self.row["head"]["repo"] = None
+                    self.git.fetch_refs.side_effect = None
+                self.assertEqual(self.resolve(), "CONFLICTING")
+                self.assertEqual(
+                    self.git.fetch_refs.call_args_list[-1].args,
+                    ("owner/project", [HEAD, "+refs/heads/main:refs/mergeability/base"]),
+                )
+                self.git.mergeability.assert_called_once_with("owner/project", HEAD, BASE)
+
+    def test_unavailable_head_commit_after_missing_head_branch_leaves_no_authority(self):
         missing = ForgeError("source Git operation failed")
         self.git.fetch_refs.side_effect = [missing, missing]
         self.assertEqual(self.resolve(), "UNKNOWN")
@@ -111,8 +142,8 @@ class Mergeability(unittest.TestCase):
                 self.assertEqual(self.resolve(), "UNKNOWN")
                 self.assertEqual(self.source._mergeability_cache, {})
 
-    def test_fetched_ref_mismatch_never_runs_merge_tree(self):
-        self.refs["refs/mergeability/head"] = OTHER
+    def test_fetched_base_mismatch_never_runs_merge_tree(self):
+        self.refs["refs/mergeability/base"] = OTHER
         self.assertEqual(self.resolve(), "UNKNOWN")
         self.git.mergeability.assert_not_called()
         self.assertEqual(self.source._mergeability_cache, {})

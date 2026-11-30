@@ -109,6 +109,7 @@ class SourceGit(unittest.TestCase):
             (fork, "--upload-pack=evil", destination),
             (fork, "a..b", destination),
             (fork, "feature", "refs/heads/main"),
+            (fork, "feature", "refs/pull/7/head"),
         ):
             with (
                 self.subTest(head_repository=head_repository, branch=branch, target=target),
