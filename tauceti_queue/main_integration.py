@@ -243,8 +243,18 @@ def _edited(batch: dict[str, Any], member: dict[str, Any]) -> bool:
     return member["provenance"] != "clean" or (isinstance(edits, dict) and member["source_pr"] in edits)
 
 
-def _remove(ctl, batch, member, row, record, now: float) -> None:
-    """Replay the batch without `member`'s commit and send the PR back to its worker or author."""
+def replay_without(ctl, batch, member, now: float, reason: str, apply) -> str:
+    """Rebuild an unsealed batch without `member`'s commit, as one new version.
+
+    The replay runs with the controller lock let go (the caller holds it); afterwards the batch is read
+    again, and nothing changes unless it is still the same open, unsealed, unclaimed version with the
+    member unedited. Then, in one transaction, the member is marked removed with `reason`, the other
+    members get dense positions and their replayed commits, the batch gets the new version and tip
+    (recorded and retained), its open tasks are superseded, its pre-rebase is discarded, and
+    `apply(version, tip)` makes the caller's own changes. Returns `removed`, `moved` (the batch
+    changed, sealed or was claimed meanwhile: nothing changed) or `conflict: <why>` (the rest of the
+    batch does not replay cleanly without the member: nothing changed). Shared by the main-integration
+    take-out and `Controller.withdraw_by_command`."""
     chain_id = f"main-integration-{batch['id']}-{secrets.token_hex(4)}"
     result = None
     error = None
@@ -270,18 +280,13 @@ def _remove(ctl, batch, member, row, record, now: float) -> None:
         or ctl._active_claims(batch["id"])
         or _edited(current, ctl.store.row("members", {"id": member["id"]}) or member)
     ):
-        return  # the batch moved, sealed or was claimed meanwhile: the next pass decides again
+        return "moved"
     if error is not None or result is None or result.status != chain.CLEAN:
-        why = error or f"replay conflicts at {getattr(result.conflict, 'source_pr', '?')}"
-        record["acted"] = "conflict"
-        with ctl.store.transaction():
-            _save(ctl, row, record)
-            ctl.store.journal(now, "main-integration-kept", batch["id"], number=row["number"], why=why[:300])
-        return
+        return "conflict: " + (error or f"replay conflicts at {getattr(result.conflict, 'source_pr', '?')}")
     shas = {record_.source_pr: record_.sha for record_ in result.commits}
     version = batch["version"] + 1
     with ctl.store.transaction():
-        ctl.store.update("members", {"id": member["id"]}, removed=1, removed_reason=REASON)
+        ctl.store.update("members", {"id": member["id"]}, removed=1, removed_reason=reason)
         # Positions stay dense, so the next insertion's `len(members)` position follows the chain.
         for position, other in enumerate(ctl._members(batch["id"])):
             changes = {"position": position}
@@ -292,9 +297,17 @@ def _remove(ctl, batch, member, row, record, now: float) -> None:
         ctl._record_tip(batch["id"], version, result.tip, now)
         ctl._retain(ctl.batch_ref(batch["id"], version), result.tip)
         for task in ctl.store.rows("tasks", {"batch_id": batch["id"], "state": "open"}):
-            ctl.store.update("tasks", {"id": task["id"]}, state="superseded", resolved_at=now, resolution=REASON)
+            ctl.store.update("tasks", {"id": task["id"]}, state="superseded", resolved_at=now, resolution=reason)
         ctl._set_pre_rebase(batch, "", now)
-        ctl._discard_pre_rebase(REASON, now, ctl.store.row("batches", {"id": batch["id"]}) or batch)
+        ctl._discard_pre_rebase(reason, now, ctl.store.row("batches", {"id": batch["id"]}) or batch)
+        apply(version, result.tip)
+    return "removed"
+
+
+def _remove(ctl, batch, member, row, record, now: float) -> None:
+    """Replay the batch without `member`'s commit and send the PR back to its worker or author."""
+
+    def apply(version, tip):
         record["acted"] = "removed"
         _save(ctl, row, record)
         ctl.store.update("inputs", {"id": row["id"]}, state="cancelled", reason=REASON)
@@ -310,10 +323,22 @@ def _remove(ctl, batch, member, row, record, now: float) -> None:
             main=record.get("main"),
             url=record.get("url"),
             version=version,
-            tip=result.tip,
+            tip=tip,
         )
         if ctl.setting("publication_enabled"):
             _hand_back(ctl, member, row, record)
+
+    outcome = replay_without(ctl, batch, member, now, REASON, apply)
+    if outcome == "moved":
+        return  # the batch moved, sealed or was claimed meanwhile: the next pass decides again
+    if outcome.startswith("conflict: "):
+        record["acted"] = "conflict"
+        with ctl.store.transaction():
+            _save(ctl, row, record)
+            ctl.store.journal(
+                now, "main-integration-kept", batch["id"], number=row["number"], why=outcome[len("conflict: ") :][:300]
+            )
+        return
     ctl._refresh_snapshot()
 
 
