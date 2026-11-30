@@ -29,6 +29,7 @@ from .agents import (
     _codex_review_model_override,
     _kiro_review_model,
     claude_review_file_flags,
+    description_command,
     fetch_git_source,
     fetch_ref,
     fill_prompt,
@@ -2671,6 +2672,7 @@ def _do_fixlike(
         HERE / "prompts" / "pr-outcome.md",
         PR=pr,
         HEAD=head,
+        DESCRIPTION_COMMAND=description_command(pr),
         CLOSE_AUTHORITY=(
             "You may close this PR only while its live author is the authenticated account on this source forge"
             + _adopted_authors_note(sv)
