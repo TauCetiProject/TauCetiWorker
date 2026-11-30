@@ -382,7 +382,8 @@ def worker_survey(
         ambiguous = [pr for pr in (_tended(result) if resolve else ()) if pr.mergeable == "UNKNOWN"]
         random.shuffle(ambiguous)
         for pr in ambiguous if numbers else ambiguous[:MERGEABILITY_CHECKS]:
-            resolved[pr.number] = resolver(source, cfg.state, pr.number, pr.head_oid)
+            # Advisory: the workers on this host share one answer per head (`source_mergeability`).
+            resolved[pr.number] = resolver(source, cfg.state, pr.number, pr.head_oid, shared=True)
             if resolved[pr.number] == "CONFLICTING" and not numbers:
                 break
         result.open_prs = [

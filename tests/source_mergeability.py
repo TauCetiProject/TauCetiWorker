@@ -247,5 +247,101 @@ class Mergeability(unittest.TestCase):
         self.assertTrue((self.state / "mergeability/objects.git/HEAD").is_file())
 
 
+class SharedSurveyAnswers(Mergeability):
+    """A survey's check is shared by one host's workers; the launch check never is."""
+
+    def setUp(self):
+        super().setUp()
+        shared = tempfile.TemporaryDirectory()
+        self.addCleanup(shared.cleanup)
+        environment = patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared.name)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.source.shared_inventory = True
+        self.source.cache_namespace = "fixture-namespace"
+        self.source.repository.key = "forgejo:https://forge.example/owner/project"
+        self.source.identity = SimpleNamespace(native_id=41)
+
+    def worker(self):
+        """Another worker process on the host: its own reads and probe cache, the same shared store."""
+        other = SimpleNamespace(**vars(self.source))
+        other.live_pull = Mock(side_effect=lambda _: copy.deepcopy(self.row))
+        other.validate_binding = Mock()
+        other._mergeability_cache = {}
+        return other
+
+    def survey(self, source, head=HEAD):
+        return probe.resolve(source, self.state, 7, head, shared=True)
+
+    def test_one_workers_survey_answer_serves_the_hosts_other_surveys(self):
+        self.assertEqual(self.survey(self.source), "CONFLICTING")
+        self.assertEqual(self.source.live_pull.call_count, 2)
+        others = [self.worker() for _ in range(3)]
+        for other in others:
+            self.assertEqual(self.survey(other), "CONFLICTING")
+            other.live_pull.assert_not_called()
+        self.git.fetch_refs.assert_called_once()
+        self.git.mergeability.assert_called_once()
+
+    def test_the_launch_check_always_reads_the_pr_itself(self):
+        # Freshness of the decision to rebase: a survey's shared answer never stands in for it.
+        self.assertEqual(self.survey(self.source), "CONFLICTING")
+        other = self.worker()
+        self.git.mergeability.return_value = "MERGEABLE"
+        self.assertEqual(probe.resolve(other, self.state, 7, HEAD), "MERGEABLE")
+        self.assertEqual(other.live_pull.call_count, 2)
+        self.assertEqual(self.git.mergeability.call_count, 2)
+        # Nor does a survey run inside a fresh read context share.
+        from tauceti_worker.github_transport import read_context
+
+        fresh = self.worker()
+        with read_context(fresh=True):
+            self.assertEqual(self.survey(fresh), "MERGEABLE")
+        self.assertEqual(fresh.live_pull.call_count, 2)
+
+    def test_a_write_a_new_head_or_time_ends_the_shared_answer(self):
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker.source_identity import advisory_scope
+
+        self.assertEqual(self.survey(self.source), "CONFLICTING")
+        transport.invalidate_shared(advisory_scope(self.source, 7))
+        after_write = self.worker()
+        self.survey(after_write)
+        self.assertEqual(after_write.live_pull.call_count, 2)
+        self.row["head"]["sha"] = self.remote["refs/heads/feature"] = OTHER
+        moved = self.worker()
+        self.survey(moved, OTHER)
+        self.assertEqual(moved.live_pull.call_count, 2)
+        later = self.worker()
+        with patch("time.time", return_value=__import__("time").time() + probe.SHARED_SECONDS + 1):
+            self.survey(later, OTHER)
+        self.assertEqual(later.live_pull.call_count, 2)
+
+    def test_an_unavailable_pr_read_is_not_shared(self):
+        for failing in ("first", "second"):
+            with self.subTest(failing=failing):
+                source = self.worker()
+                rows = [copy.deepcopy(self.row), copy.deepcopy(self.row)]
+                rows[0 if failing == "first" else 1] = None  # the adapter's answer to a ForgeError
+                source.live_pull = Mock(side_effect=rows)
+                self.assertEqual(self.survey(source), "UNKNOWN")
+                other = self.worker()
+                self.assertEqual(self.survey(other), "CONFLICTING")
+                self.assertEqual(other.live_pull.call_count, 2)
+                from tauceti_worker import github_transport as transport
+                from tauceti_worker.source_identity import advisory_scope
+
+                transport.invalidate_shared(advisory_scope(self.source, 7))
+
+    def test_a_failed_check_is_not_shared(self):
+        self.factory.side_effect = OSError("transport unavailable")
+        self.assertEqual(self.survey(self.source), "UNKNOWN")
+        self.factory.side_effect = None
+        self.factory.return_value = self.git
+        other = self.worker()
+        self.assertEqual(self.survey(other), "CONFLICTING")
+        self.assertEqual(other.live_pull.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
