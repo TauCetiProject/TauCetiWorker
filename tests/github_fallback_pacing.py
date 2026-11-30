@@ -142,6 +142,16 @@ class FallbackPacing(unittest.TestCase):
             self.assertAlmostEqual(delay, i / rate, places=3)
         self.assertEqual(len(self.sent()), tr.FALLBACK_BURST + 10)
 
+    def test_credential_store_read_uses_shared_fallback_bucket(self):
+        os.environ.pop("GH_TOKEN", None)
+        os.environ.pop("GITHUB_TOKEN", None)
+        clock = Clock()
+        with patch.object(tr.time, "time", clock.time):
+            tr.note_fallback()
+            self.assertEqual(tr.fallback_slot(None, "core", 60), (0.0, True))
+        self.assertEqual(self.run_gh(clock, "api", "user").returncode, 0)
+        self.assertEqual(len(self.sent()), 1)
+
     def test_fast_failing_reader_is_refused_past_its_wait(self):
         clock = Clock(advance=False)
         with patch.object(tr.time, "time", clock.time):

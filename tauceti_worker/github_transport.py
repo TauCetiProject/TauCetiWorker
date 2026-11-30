@@ -806,8 +806,10 @@ def opaque_buckets(args) -> tuple[str, ...]:
 
 
 def _fallback_path(env, resource):
-    identity = quota_scope(scope(env))
-    return root() / "fallback-pacing" / identity / (resource + ".json") if identity else None
+    # gh can authenticate from its credential store without an environment token.
+    # Share one conservative pacing bucket among these unidentified callers.
+    identity = quota_scope(scope(env)) or "unscoped"
+    return root() / "fallback-pacing" / identity / (resource + ".json")
 
 
 def fallback_slot(env, resource, max_delay):
@@ -820,8 +822,6 @@ def fallback_slot(env, resource, max_delay):
     `max_delay` reserves nothing either.
     """
     path = _fallback_path(env, resource)
-    if path is None:
-        return 0.0, False
     share = _float_env("TAUCETI_GH_FALLBACK_SHARE", 0.5, 0.01, 1.0)
     try:
         with locked(path.with_suffix(".lock"), timeout=5):
