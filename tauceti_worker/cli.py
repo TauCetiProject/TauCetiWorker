@@ -91,7 +91,16 @@ from .constants import (
 from .cost_model import analyze as analyze_costs
 from .cost_model import analyze_review_archive, infrastructure_model, loc_cost_model, measured_ai_model
 from .cost_model import format_report as format_cost_report
-from .github import GitHub, pin_github_account, shared_claims_granted
+from .github import (
+    GH_INSTALL_URL,
+    GH_MIN_VERSION,
+    GitHub,
+    format_version,
+    gh_too_old,
+    gh_version,
+    pin_github_account,
+    shared_claims_granted,
+)
 from .loop import cmd_loop, resolve_work_model
 from .paths import HERE, ensure_ssl_cert_file, legacy_data_root
 from .quota import (
@@ -1738,9 +1747,34 @@ def cmd_doctor(args) -> int:
         for field in args.field:
             flags.extend(["--field", field])
         status = project_doctor(flags)
-        return status or (1 if problem else 0)
+        # The project doctor checks project setup, not this host's gh; report the one host check
+        # that silently wastes whole rounds here too, as the data root check above does.
+        if old_gh := gh_too_old():
+            print(
+                f"tauceti doctor: gh {format_version(old_gh)} is too old for `gh pr edit`; install "
+                f"{format_version(GH_MIN_VERSION)} or newer from {GH_INSTALL_URL}",
+                file=sys.stderr,
+            )
+        return status or (1 if problem or old_gh else 0)
     print("For project setup, run tauceti-tools doctor from the content checkout.")
     return cmd_host_doctor(args)
+
+
+def _gh_version_row() -> tuple[str, bool, str]:
+    """Doctor row for the gh release; an unreadable version (a dev build) is not a failure."""
+    minimum = format_version(GH_MIN_VERSION)
+    version = gh_version()
+    if version is None:
+        return ("gh version", True, f"unknown; {minimum} or newer is required for `gh pr edit`")
+    if version < GH_MIN_VERSION:
+        return (
+            "gh version",
+            False,
+            f"{format_version(version)} is too old: `gh pr edit` fails on GitHub's retired Projects (classic) "
+            f"API, so rounds cannot update their PRs. Install {minimum} or newer from GitHub's own packages: "
+            f"{GH_INSTALL_URL} (distribution packages are often too old)",
+        )
+    return ("gh version", True, f"{format_version(version)} (needs {minimum} or newer)")
 
 
 def _virtualenv_data_problem() -> str | None:
@@ -1759,6 +1793,8 @@ def cmd_host_doctor(args) -> int:
     cfg = Config.resolve(getattr(args, "worker_id", None))
     rows: list[tuple[str, bool, str]] = []
     rows.append(("gh", _have("gh"), "required"))
+    if _have("gh"):
+        rows.append(_gh_version_row())
     rows.append(("git", _have("git"), "required"))
     rows.append(("uv/uvx", _have("uvx"), "required (runs tauceti and fetches the review engine)"))
     rows.append(("jq", _have("jq"), "claim.sh needs it"))
@@ -1846,7 +1882,7 @@ def cmd_host_doctor(args) -> int:
     print(f"tauceti doctor — worker '{cfg.wid}'")
     for name, ok, note in rows:
         mark = "ok " if ok else "MISSING"
-        if not ok and name in ("gh", "git", "uv/uvx", "gh auth", "data root"):
+        if not ok and name in ("gh", "gh version", "git", "uv/uvx", "gh auth", "data root"):
             bad += 1
         print(f"  [{mark:7}] {name:14} {note}")
     return 1 if bad else 0
@@ -1959,6 +1995,17 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # Account-selected reviews also require the account-aware daemon.
     if (uses_fork or (uses_bubble and os.environ.get("TAUCETI_GITHUB_ACCOUNT"))) and not opts.dry_run:
         ensure_fork_proxy_current()
+    # Stages that may update a PR (all but review and overlap-scan) run `gh pr edit` for descriptions
+    # and labels, which an old gh fails only after the round has spent its inference. This reads the
+    # host's gh; a --bubble round's agent uses the container's own gh. An unknown version does not block.
+    edits_prs = any(want(opts.only, s) for s in WORK_TASKS if s not in ("review", "overlap-scan", "security-audit"))
+    if edits_prs and not opts.dry_run and (old := gh_too_old()):
+        raise Die(
+            f"preflight: gh {format_version(old)} is too old; `gh pr edit` fails on GitHub's retired Projects "
+            f"(classic) API, so this round could not update its PR. Install gh {format_version(GH_MIN_VERSION)} "
+            f"or newer from GitHub's own packages ({GH_INSTALL_URL}; distribution packages are often too old), "
+            "then re-run, or restrict this worker to review with --only review."
+        )
 
 
 def cli_main() -> int:
