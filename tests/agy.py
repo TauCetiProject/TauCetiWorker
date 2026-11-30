@@ -365,6 +365,18 @@ r_err.render_line(
 )
 check("transcript captures error state", r_err.terminal_failure_final and "503" in (r_err.terminal_failure_text or ""))
 
+# Antigravity quota refusals (decision 248, finding 9) are infrastructure, not the PR's fault.
+for sample in (
+    "429 RESOURCE_EXHAUSTED: Resource has been exhausted (e.g. check quota).",
+    "rpc error: code = ResourceExhausted desc = Quota exceeded for quota metric 'Generate requests'",
+    '{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota exceeded"}}',
+):
+    check(
+        f"agy quota refusal is a subscription limit: {sample[:40]}",
+        agents.classify_agent_failure(sample) == "provider subscription limit reached",
+    )
+check("a full disk is not an agy quota refusal", agents.classify_agent_failure("error: disk quota exceeded") is None)
+
 
 # 5. Quota parsing, caching, pacing, auto exclusion, and QuotaWait observe
 check(
@@ -436,6 +448,48 @@ with tempfile.TemporaryDirectory() as d:
         payload_file.write_text('{"status":"SUCCESS","command":{"data":{"groups":[]}}}')
         malf = q.agy(refresh=True)
         check("missing group fails closed", not malf.available and malf.error)
+
+        # The pacer reads the quota group of the model the worker will actually use (decision 248,
+        # finding 7): an authoring model from --author-model or the review model, not only the default.
+        payload_file.write_text(json.dumps(sample_usage_payload(gemini_rem=(0.98, 0.98), claude_rem=(0.0, 0.90))))
+        with patch.dict(os.environ, {"TAUCETI_AUTHORING_AGY_MODEL": "claude-opus-5-5-thinking"}):
+            os.environ.pop("TAUCETI_REVIEW_AGY_MODEL", None)
+            pinned = q.agy(refresh=True)
+            check(
+                "a Claude authoring model through agy is paced against the Claude and GPT group",
+                not pinned.available and any(w.status == "exhausted" for w in pinned.windows),
+            )
+            cached_choice, _ = q.choose("agy")
+            check("choose('agy') reads the same group from the cache", cached_choice is None)
+        with patch.dict(os.environ, {"TAUCETI_REVIEW_AGY_MODEL": "claude-opus-5-5-thinking"}):
+            os.environ.pop("TAUCETI_AUTHORING_AGY_MODEL", None)
+            review_pinned = q.agy(refresh=True)
+            check(
+                "a Claude review model blocks an agy worker whose review group is exhausted",
+                not review_pinned.available and any(w.status == "exhausted" for w in review_pinned.windows),
+            )
+        payload_file.write_text(json.dumps(sample_usage_payload(gemini_rem=(0.0, 0.90), claude_rem=(0.98, 0.98))))
+        with patch.dict(os.environ, {"TAUCETI_AUTHORING_AGY_MODEL": "claude-opus-5-5-thinking"}):
+            os.environ.pop("TAUCETI_REVIEW_AGY_MODEL", None)
+            both = q.agy(refresh=True)
+            check(
+                "a Claude authoring model still needs the Gemini group for default-model reviews",
+                not both.available,
+            )
+        with patch.dict(
+            os.environ,
+            {
+                "TAUCETI_AUTHORING_AGY_MODEL": "claude-opus-5-5-thinking",
+                "TAUCETI_REVIEW_AGY_MODEL": "claude-opus-5-5-thinking",
+            },
+        ):
+            claude_only = q.agy(refresh=True)
+            check(
+                "a worker on Claude models only ignores an exhausted Gemini group",
+                claude_only.available and claude_only.model == "claude-opus-5-5-thinking",
+            )
+        payload_file.write_text(json.dumps(sample_usage_payload()))
+        q.agy(refresh=True)
 
         # QuotaWait observe works cleanly for agy
         payload_file.write_text(json.dumps(sample_usage_payload()))
@@ -818,38 +872,17 @@ with tempfile.TemporaryDirectory() as d:
         allow_reuse_address = True
 
     with _EchoServer(("127.0.0.1", 0), _EchoHandler) as echo_srv:
-        echo_port = echo_srv.server_address[1]
         threading.Thread(target=echo_srv.serve_forever, daemon=True).start()
-        seen_connects = []
 
-        def fake_connector(host, port):
-            seen_connects.append((host, port))
-            return socket.create_connection(("127.0.0.1", echo_port), timeout=5)
-
-        proxy = agy_oauth_proxy.AgyOAuthProxy(connector=fake_connector)
+        # Without the host's token the proxy has nothing to serve, and it never tunnels to Google.
+        proxy = agy_oauth_proxy.AgyOAuthProxy()
         outer_dir = proxy.outer_dir
         try:
-            # Allows CONNECT oauth2.googleapis.com:443
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as uc:
-                uc.connect(str(proxy.sock_path))
-                uc.sendall(b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n")
-                resp = uc.recv(4096)
-                uc.sendall(b"ping-token")
-                uc.shutdown(socket.SHUT_WR)
-                body = b""
-                while chunk := uc.recv(4096):
-                    body += chunk
-            check(
-                "AgyOAuthProxy allows oauth2.googleapis.com:443 CONNECT and relays bytes",
-                resp.startswith(b"HTTP/1.1 200 Connection Established\r\n")
-                and body == b"ECHO:ping-token"
-                and seen_connects == [("oauth2.googleapis.com", 443)]
-                and proxy.allowed_count == 1,
-            )
-
-            # Rejects non-allowlisted hosts, non-443 ports, non-single-space CONNECT, and non-CONNECT requests
+            # Rejects every CONNECT, including the OAuth host, plus malformed and non-CONNECT requests
             rejected_statuses = []
             for req in (
+                b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n",
+                b"CONNECT www.googleapis.com:443 HTTP/1.1\r\n\r\n",
                 b"CONNECT example.com:443 HTTP/1.1\r\n\r\n",
                 b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\n\r\n",
                 b"CONNECT oauth2.googleapis.com:80 HTTP/1.1\r\n\r\n",
@@ -861,11 +894,13 @@ with tempfile.TemporaryDirectory() as d:
                     uc.sendall(req)
                     rejected_statuses.append(uc.recv(4096))
             check(
-                "AgyOAuthProxy rejects non-allowlisted CONNECT/method with 403",
-                all(s.startswith(b"HTTP/1.1 403 Forbidden") for s in rejected_statuses) and proxy.rejected_count == 5,
+                "token-less AgyOAuthProxy rejects every CONNECT with 403 and opens no tunnel",
+                all(s.startswith(b"HTTP/1.1 403 Forbidden") for s in rejected_statuses)
+                and proxy.rejected_count == 7
+                and proxy.allowed_count == 0,
             )
 
-            # End-to-end loopback forwarder -> Unix socket proxy -> upstream mock
+            # The in-container loopback forwarder carries bytes to the host socket and back.
             fwd_stop = threading.Event()
             url_file = base / "agy-proxy.url"
             fwd_thread = threading.Thread(
@@ -880,24 +915,18 @@ with tempfile.TemporaryDirectory() as d:
                 time.sleep(0.02)
             fwd_url = url_file.read_text(encoding="utf-8").strip() if url_file.is_file() else ""
             fwd_port = int(fwd_url.rsplit(":", 1)[1]) if fwd_url.startswith("http://127.0.0.1:") else 0
-            fwd_body = b""
             fwd_resp = b""
             if fwd_port:
                 with socket.create_connection(("127.0.0.1", fwd_port), timeout=5) as tc_sock:
                     tc_sock.sendall(b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\n\r\n")
                     fwd_resp = tc_sock.recv(4096)
-                    tc_sock.sendall(b"loopback-ok")
-                    tc_sock.shutdown(socket.SHUT_WR)
-                    while chunk := tc_sock.recv(4096):
-                        fwd_body += chunk
             fwd_stop.set()
             fwd_thread.join(timeout=2.0)
             check(
-                "run_loopback_forwarder relays CONNECT through Unix socket proxy",
+                "run_loopback_forwarder relays CONNECT through the Unix socket proxy",
                 fwd_url.startswith("http://127.0.0.1:")
-                and fwd_resp.startswith(b"HTTP/1.1 200 Connection Established\r\n")
-                and fwd_body == b"ECHO:loopback-ok"
-                and proxy.allowed_count == 2,
+                and fwd_resp.startswith(b"HTTP/1.1 403 Forbidden")
+                and proxy.rejected_count == 8,
             )
         finally:
             proxy.stop()

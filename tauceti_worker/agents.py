@@ -1413,6 +1413,20 @@ _TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
 # "API Error529" or an agent quoting a status number.
 _API_ERROR_RE = re.compile(r"API Error:\s*(\d{3})\b", re.I)
 
+# Antigravity (agy) runs on Google's Cloud Code backend, whose quota refusals use Google's API error
+# model: gRPC status RESOURCE_EXHAUSTED (HTTP 429), written `RESOURCE_EXHAUSTED` in JSON errors and
+# `code = ResourceExhausted` by Go gRPC clients, with messages such as "Resource has been exhausted
+# (e.g. check quota)." and "Quota exceeded for quota metric ...". Matched only in a short transcript
+# (see _INFRA_MAX_LINES), and never as "disk quota exceeded", which is the machine's own fault. No
+# refusal from agy itself has been captured yet; a real sample should replace this guess.
+_AGY_QUOTA_RE = re.compile(
+    r"\bRESOURCE_EXHAUSTED\b"
+    r"|\bcode\s*=\s*ResourceExhausted\b"
+    r"|\bresource has been exhausted\b"
+    r"|(?<!disk )\bquota exceeded\b",
+    re.I,
+)
+
 # A refund asserts "the agent never ran", so only a log with nothing in it BUT the failure qualifies.
 # The log is a combined stdout+stderr transcript: agent prose, tool output, test output, and under
 # bubble the pre-agent build. Scanning that for a status number refunds a genuine task failure whose
@@ -1473,6 +1487,8 @@ def classify_agent_failure(text: str) -> str | None:
         )
         for line in lines
     ):
+        return "provider subscription limit reached"
+    if _AGY_QUOTA_RE.search(hay):
         return "provider subscription limit reached"
     return None
 

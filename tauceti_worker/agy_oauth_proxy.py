@@ -35,7 +35,6 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-ALLOWED_CONNECT_TARGETS = frozenset({("oauth2.googleapis.com", 443)})
 _TLS_OAUTH_TARGETS = frozenset({("oauth2.googleapis.com", 443), ("www.googleapis.com", 443)})
 _ALLOWED_TOKEN_PARAMS = frozenset({"grant_type", "refresh_token", "client_id", "client_secret"})
 AGY_OAUTH_NO_PROXY = (
@@ -117,10 +116,6 @@ def _relay(a: socket.socket, b: socket.socket, *, idle_timeout: float = _RELAY_I
                         return
     except (OSError, ValueError):
         pass
-
-
-def _default_connector(host: str, port: int) -> socket.socket:
-    return socket.create_connection((host, port), timeout=_CONNECT_TIMEOUT_S)
 
 
 def _parse_expiry_ts(raw: object) -> float | None:
@@ -671,8 +666,6 @@ class AgyOAuthProxy(_AgyOAuthBase):
     def __init__(
         self,
         *,
-        allowed_targets: frozenset[tuple[str, int]] = ALLOWED_CONNECT_TARGETS,
-        connector: Callable[[str, int], socket.socket] | None = None,
         oauth_token_json: str | None = None,
         token_exchanger: Callable[[bytes, dict[str, str]], tuple[int, bytes]] | None = None,
         userinfo_fetcher: Callable[[dict[str, str]], tuple[int, bytes]] | None = None,
@@ -683,8 +676,6 @@ class AgyOAuthProxy(_AgyOAuthBase):
             token_exchanger=token_exchanger,
             userinfo_fetcher=userinfo_fetcher,
         )
-        self.allowed_targets = allowed_targets
-        self._connector = connector or _default_connector
         self._conn_sem = threading.BoundedSemaphore(max_conns)
 
         self.ca_cert_path: Path | None = None
@@ -764,8 +755,9 @@ class AgyOAuthProxy(_AgyOAuthBase):
 
         header_bytes, trailing = parsed
         target = _parse_connect_target(header_bytes)
-        allowed = self.allowed_targets | (self._tls_targets if self._tls_ctx is not None else frozenset())
-        if target is None or target not in allowed:
+        # The proxy never tunnels to Google: it terminates TLS itself and answers only the token
+        # refresh and userinfo requests, so without the host's token there is nothing to serve.
+        if target is None or self._tls_ctx is None or target not in self._tls_targets:
             with self._lock:
                 self.rejected_count += 1
             try:
@@ -773,35 +765,7 @@ class AgyOAuthProxy(_AgyOAuthBase):
             except OSError:
                 pass
             return
-
-        if self._tls_ctx is not None:
-            self._handle_oauth_tls_client(client, target, trailing)
-            return
-
-        host, port = target
-        try:
-            upstream = self._connector(host, port)
-        except OSError:
-            try:
-                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            except OSError:
-                pass
-            return
-
-        try:
-            with self._lock:
-                self.allowed_count += 1
-            client.settimeout(None)
-            upstream.settimeout(None)
-            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            if trailing:
-                upstream.sendall(trailing)
-            _relay(client, upstream)
-        finally:
-            try:
-                upstream.close()
-            except OSError:
-                pass
+        self._handle_oauth_tls_client(client, target, trailing)
 
     def stop(self) -> None:
         """Stop the proxy thread, close its listener socket, and remove its temp directory."""

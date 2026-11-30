@@ -2718,6 +2718,20 @@ class Quota:
     def _agy_target_model(model: str | None = None) -> str:
         return (model or os.environ.get("TAUCETI_AUTHORING_AGY_MODEL") or "").strip() or AUTHORING_DEFAULTS["agy"][0]
 
+    @classmethod
+    def _agy_target_models(cls, model: str | None = None) -> list[str]:
+        """The models whose quota groups an agy worker spends, authoring model first.
+
+        An agy worker authors with its authoring model (`--author-model`, which the CLI exports as
+        TAUCETI_AUTHORING_AGY_MODEL, or the default) and reviews with TAUCETI_REVIEW_AGY_MODEL (or the
+        default). When the two sit in different groups ("Gemini Models" and "Claude and GPT models")
+        both must have room, because the pacer runs before the round knows which it will do."""
+        if model:
+            return [model.strip()]
+        authoring = cls._agy_target_model()
+        review = (os.environ.get("TAUCETI_REVIEW_AGY_MODEL") or "").strip() or AUTHORING_DEFAULTS["agy"][0]
+        return [authoring] if _agy_quota_group(review) == _agy_quota_group(authoring) else [authoring, review]
+
     @staticmethod
     def _agy_source_home() -> Path:
         configured = (os.environ.get("TAUCETI_AGY_HOME") or "").strip()
@@ -2752,8 +2766,10 @@ class Quota:
         at = None if entry is None else entry.get("fetched_at")
         if not isinstance(payload, dict) or not _finite_num(at):
             return None
-        group = _agy_quota_group(self._agy_target_model())
-        valid_until = _agy_valid_until(_agy_readings(payload, group, float(at)), float(at))
+        readings = [
+            r for t in self._agy_target_models() for r in _agy_readings(payload, _agy_quota_group(t), float(at))
+        ]
+        valid_until = _agy_valid_until(readings, float(at))
         if valid_until is None or time.time() >= valid_until:
             return None
         return payload, float(at)
@@ -2768,16 +2784,25 @@ class Quota:
 
     def _agy_from_payload(self, payload: dict, now: float | None = None, *, model: str | None = None) -> Provider:
         now = time.time() if now is None else now
-        target = self._agy_target_model(model)
-        readings = _agy_readings(payload, _agy_quota_group(target), now)
-        return self._agy_provider(readings, target, now=now)
+        verdicts = [
+            self._agy_provider(_agy_readings(payload, _agy_quota_group(t), now), t, now=now)
+            for t in self._agy_target_models(model)
+        ]
+        blocked = [p for p in verdicts if not p.available]
+        if not blocked:
+            return verdicts[0]
+        if len(blocked) == 1:
+            return blocked[0]
+        # Both groups are blocked: work resumes only once both have room.
+        frees = [p.next_eligible for p in blocked]
+        return replace(blocked[0], next_eligible=max(frees) if all(frees) else None)
 
     def agy(self, *, refresh: bool = False, model: str | None = None) -> Provider:
         result = self._agy_pass(refresh=refresh, model=model)
         return self._with_model_refusal("agy", result)
 
     def _agy_pass(self, *, refresh: bool = False, model: str | None = None) -> Provider:
-        target = self._agy_target_model(model)
+        target = model
         fp = self._agy_fp()
         self._wait_identities = getattr(self, "_wait_identities", {}) | {"agy": fp}
         self._usage_token_fps = getattr(self, "_usage_token_fps", {})
@@ -2850,11 +2875,13 @@ class Quota:
                 "agy", fp, f"agy usage unavailable ({detail})", code=code, retry_after=retry_after
             )
         self._clear_cooldown("agy", fp)
-        readings = _agy_readings(payload, _agy_quota_group(target), observed_at)
+        readings = [
+            r for t in self._agy_target_models(target) for r in _agy_readings(payload, _agy_quota_group(t), observed_at)
+        ]
         valid_until = _agy_valid_until(readings, observed_at)
         if valid_until is not None:
             self._store_raw("agy", payload, fp, valid_until, observed_at)
-        return self._agy_provider(readings, target, now=observed_at)
+        return self._agy_from_payload(payload, observed_at, model=target)
 
     # --- selection ---------------------------------------------------------
     def choose(

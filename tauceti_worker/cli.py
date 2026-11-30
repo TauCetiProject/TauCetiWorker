@@ -1451,6 +1451,9 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     resolved_author_fallback_model = getattr(args, "resolved_author_fallback_model", None)
     if (author_model or author_effort) and agent == "auto":
         raise Die("--author-model/--author-effort require an explicit --agent; auto may choose another provider")
+    if author_model and agent == "agy":
+        # The pacer picks the agy quota group from this; loop children inherit it.
+        os.environ["TAUCETI_AUTHORING_AGY_MODEL"] = author_model.strip()
     if author_effort and agent in OPENROUTER_MODELS:
         raise Die(f"--author-effort is not supported for the OpenRouter provider {agent!r}")
     # --roadmap-only overrides the env for this run (and is inherited by loop children, which read it
