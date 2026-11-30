@@ -65,6 +65,55 @@ class SourceGit(unittest.TestCase):
         self.assertIn("http.followRedirects=false", self.source.command)
         self.assertIn("http.sslVerify=true", self.source.command)
 
+    def test_a_head_branch_is_fetched_from_its_own_repository_on_the_same_forge(self):
+        fork = RepositoryRef(self.repository.forge, "writer/Math")
+        destination = "refs/tauceti-queue/pulls/7"
+        real = self.source._git
+        fetches = []
+
+        def git(*args, **kwargs):
+            if args[0] == "check-ref-format":
+                return real(*args, **kwargs)
+            fetches.append((args, kwargs))
+            return subprocess.CompletedProcess([], 0, b"", b"")
+
+        with patch.object(self.source, "_git", side_effect=git):
+            self.source.fetch_branch("team/Math", fork, "feature/x", destination)
+        self.assertEqual(
+            fetches,
+            [
+                (
+                    (
+                        "fetch",
+                        "--no-tags",
+                        "--no-recurse-submodules",
+                        "https://source.example/writer/Math.git",
+                        "+refs/heads/feature/x:" + destination,
+                    ),
+                    {"urls": ("https://source.example/writer/Math.git",)},
+                )
+            ],
+        )
+        env = self.source._environment(("https://source.example/writer/Math.git",))
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "3")
+        self.assertEqual(env["GIT_CONFIG_KEY_2"], "http.https://source.example/writer/Math.git.extraHeader")
+        self.assertEqual(env["GIT_CONFIG_VALUE_2"], env["GIT_CONFIG_VALUE_1"])
+        for head_repository, branch, target in (
+            (RepositoryRef(Forge("forgejo", "https://other.example"), "writer/Math"), "feature", destination),
+            ("writer/Math", "feature", destination),
+            (fork, "", destination),
+            (fork, "--upload-pack=evil", destination),
+            (fork, "a..b", destination),
+            (fork, "feature", "refs/heads/main"),
+        ):
+            with (
+                self.subTest(head_repository=head_repository, branch=branch, target=target),
+                patch.object(self.source, "_bound") as bound,
+                self.assertRaises(ValueError),
+            ):
+                self.source.fetch_branch("team/Math", head_repository, branch, target)
+            bound.assert_not_called()
+
     def test_cross_origin_client_or_unqualified_source_is_refused(self):
         for identity, api in (
             (self.repository, self.api),

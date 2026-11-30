@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from tauceti_tools.ci_candidate import RepositoryIdentity
-from tauceti_tools.forge import AmbiguousWrite, ForgeError, Incomplete
+from tauceti_tools.forge import AmbiguousWrite, ForgeError, Incomplete, RepositoryRef
 
 from .ci_requests import FrozenRequest
 from .ports import FastForwardResult
@@ -70,7 +70,7 @@ class ForgejoGitSource:
             f"protocol.{self.repository.forge.url.split(':', 1)[0]}.allow=always",
         ]
 
-    def _environment(self):
+    def _environment(self, urls=()):
         env = {
             key: value
             for key, value in os.environ.items()
@@ -83,15 +83,18 @@ class ForgejoGitSource:
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL="/dev/null",
             GIT_NO_LAZY_FETCH="1",
-            GIT_CONFIG_COUNT="2",
             GIT_CONFIG_KEY_0="http.extraHeader",
             GIT_CONFIG_VALUE_0="",
-            GIT_CONFIG_KEY_1=f"http.{self.repository.clone_url}.extraHeader",
-            GIT_CONFIG_VALUE_1=f"Authorization: Basic {auth}",
         )
+        # The bearer is sent only to exact repository URLs on its own forge.
+        urls = (self.repository.clone_url, *urls)
+        for index, url in enumerate(urls, 1):
+            env[f"GIT_CONFIG_KEY_{index}"] = f"http.{url}.extraHeader"
+            env[f"GIT_CONFIG_VALUE_{index}"] = f"Authorization: Basic {auth}"
+        env["GIT_CONFIG_COUNT"] = str(len(urls) + 1)
         return env
 
-    def _git(self, *args, write=False, check=True):
+    def _git(self, *args, write=False, check=True, urls=()):
         process = None
 
         def stop():
@@ -112,7 +115,7 @@ class ForgejoGitSource:
         try:
             process = subprocess.Popen(
                 [*self.command, *args],
-                env=self._environment(),
+                env=self._environment(urls),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
@@ -258,6 +261,21 @@ class ForgejoGitSource:
         with self._lock:
             self._bound(repo)
             self._git("fetch", "--no-tags", "--no-recurse-submodules", self.repository.clone_url, *remote_specs)
+            self._bound(repo)
+
+    def fetch_branch(self, repo, head_repository, branch, destination):
+        """Fetch one branch of another repository on this forge (a fork PR's head repository)."""
+        if not isinstance(head_repository, RepositoryRef) or head_repository.forge != self.repository.forge:
+            raise ValueError("a head repository must belong to the source forge")
+        if not isinstance(branch, str) or not branch or branch.startswith("-"):
+            raise ValueError("invalid head branch")
+        source, destination = self._ref("refs/heads/" + branch), self._ref(destination)
+        if not destination.startswith("refs/tauceti-queue/"):
+            raise ValueError("a head branch is fetched only into the queue's own refs")
+        url = head_repository.clone_url
+        with self._lock:
+            self._bound(repo)
+            self._git("fetch", "--no-tags", "--no-recurse-submodules", url, f"+{source}:{destination}", urls=(url,))
             self._bound(repo)
 
     def update_ref(self, repo, ref, sha):
