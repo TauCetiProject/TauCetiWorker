@@ -107,6 +107,7 @@ class Pool:
         # The cursor and time of the last `main-*` snapshot tag check (`snapshots`).
         self.snapshot_cursor: str | None = None
         self.snapshot_at = 0.0
+        self.snapshot_wait_until = 0.0
 
     # Persistence -----------------------------------------------------------
     def persist(self) -> None:
@@ -539,17 +540,22 @@ class Pool:
 
         Checked when the cursor has moved and at least SNAPSHOT_MIN_SECONDS have passed, or every
         `snapshot_tags.INTERVAL`, which catches a nightly finishing behind a cursor already past it.
-        Best effort: a failure is logged and retried on a later pass, and never holds the audit."""
+        Best effort: a failure is logged and retried an hour later, and never holds the audit."""
         now = time.time()
         if now - self.snapshot_at < (
             SNAPSHOT_MIN_SECONDS if cursor != self.snapshot_cursor else snapshot_tags.INTERVAL
         ):
             return
+        if now < self.snapshot_wait_until:
+            return
         self.snapshot_cursor, self.snapshot_at = cursor, now
+        # Not `self.github`: its rate-limit backoff is the audit's, and tagging must never defer
+        # admin checks or cursor updates. A failure waits on its own clock instead.
         try:
-            self.github(lambda: snapshot_tags.run(self.work, self.repo))
+            snapshot_tags.run(self.work, self.repo)
         except Exception as exc:  # noqa: BLE001 - tagging must never stop the audit.
-            log(f"security-audit pool: snapshot tags not checked: {exc}")
+            self.snapshot_wait_until = now + snapshot_tags.BACKOFF
+            log(f"security-audit pool: snapshot tags not checked, retrying in an hour: {exc}")
 
     # Loop ------------------------------------------------------------------
     def step(self, executor) -> bool:

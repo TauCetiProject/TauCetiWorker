@@ -30,9 +30,12 @@ from .constants import TAUCETI
 WORKFLOW = "nightly-verify-schedule.yml"
 WORKFLOW_PATH = f".github/workflows/{WORKFLOW}"
 CANDIDATE_JOB = "snapshot-candidate"
-# Nightlies older than this are not tagged however far the audit later reaches.
+# Nightlies older than this are not tagged however far the audit later reaches (README.md).
 WINDOW_DAYS = 30
 INTERVAL = 900
+MAX_PAGES = 20
+# A rate-limited or failing check waits this long, on its own clock: it never defers the audit.
+BACKOFF = 3600
 TAG = re.compile(r"main-(\d{4}-\d{2}-\d{2})")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
@@ -64,16 +67,28 @@ def remote_tags() -> dict[str, str]:
     return {name: peeled.get(name, sha) for name, sha in direct.items()}
 
 
+def listed_runs(oldest: str) -> list[dict]:
+    """Every successful run on main created since `oldest`, all pages (toolchain-tag runs included)."""
+    runs: list[dict] = []
+    for page in range(1, MAX_PAGES + 1):
+        listing = sa.api(
+            f"repos/{TAUCETI}/actions/workflows/{WORKFLOW}/runs"
+            f"?branch=main&status=success&created=%3E%3D{oldest}&per_page=100&page={page}",
+            as_app=True,
+        )
+        batch = listing.get("workflow_runs", []) if isinstance(listing, dict) else []
+        runs.extend(batch)
+        if len(batch) < 100:
+            return runs
+    raise NoProgress(f"snapshot tags: more than {MAX_PAGES} pages of nightly runs since {oldest}")
+
+
 def candidates(now: datetime | None = None) -> list[dict]:
     """Nightly runs of main whose clean build passed and published, newest first."""
     now = now or datetime.now(UTC)
     oldest = (now - timedelta(days=WINDOW_DAYS)).date().isoformat()
-    runs = sa.api(
-        f"repos/{TAUCETI}/actions/workflows/{WORKFLOW}/runs?branch=main&status=success&per_page=100",
-        as_app=True,
-    )
     found = []
-    for run in runs.get("workflow_runs", []) if isinstance(runs, dict) else []:
+    for run in listed_runs(oldest):
         created = str(run.get("created_at", ""))[:10]
         sha = str(run.get("head_sha", ""))
         if (

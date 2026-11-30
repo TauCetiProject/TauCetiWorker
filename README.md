@@ -338,9 +338,10 @@ its date is the run's UTC creation date. Once the candidate's commit is on main'
 history at or behind the cursor, the pool creates an annotated tag naming the nightly run and the
 cursor commit, re-reading the cursor, main and the existing tags just before the push. It checks
 after every cursor move and every 15 minutes, so a lagging audit tags late with the nightly's
-date. A date already tagged is final, a commit already tagged or behind an earlier tag gets no new
+date, for nightlies up to 30 days old; an older one is never tagged. A date already tagged is final, a commit already tagged or behind an earlier tag gets no new
 tag, and no tag is ever moved or deleted. Only the security-audit GitHub App pushes these; without
-it nothing is tagged. A tagging failure is logged and retried and never holds the audit.
+it nothing is tagged. A tagging failure is logged and retried an hour later, on its own backoff, and
+never holds the audit.
 
 To catch up a large backlog, an admin can run several isolated reviewers at once
 on the same audit state:
