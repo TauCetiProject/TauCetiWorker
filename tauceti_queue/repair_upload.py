@@ -21,6 +21,7 @@ decides what bytes are published, and a record that cannot be opened only costs 
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import sqlite3
@@ -95,16 +96,25 @@ class UploadRecord:
         self.limit = limit
         self.error: str | None = None
         self._db: sqlite3.Connection | None = None
+        db = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            db = sqlite3.connect(path, timeout=BUSY_TIMEOUT, isolation_level=None)
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("PRAGMA synchronous=NORMAL")
-            db.execute("CREATE TABLE IF NOT EXISTS uploaded (url TEXT PRIMARY KEY, at REAL NOT NULL) WITHOUT ROWID")
-            db.execute("CREATE INDEX IF NOT EXISTS uploaded_at ON uploaded (at)")
+            # Switching a new file to WAL takes an exclusive lock without waiting on the busy timeout,
+            # so a publisher opening the record while another one sets it up failed at once with
+            # "database is locked". The setup is serialized on a sidecar lock: never a lock on the
+            # database file itself, whose close would drop SQLite's own POSIX locks in this process.
+            with open(path.with_name(path.name + ".lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                db = sqlite3.connect(path, timeout=BUSY_TIMEOUT, isolation_level=None)
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=NORMAL")
+                db.execute("CREATE TABLE IF NOT EXISTS uploaded (url TEXT PRIMARY KEY, at REAL NOT NULL) WITHOUT ROWID")
+                db.execute("CREATE INDEX IF NOT EXISTS uploaded_at ON uploaded (at)")
             self._db = db
         except (sqlite3.Error, OSError) as error:
             self.error = f"{type(error).__name__}: {error}"
+            if db is not None:
+                db.close()
 
     def known(self, urls: list[str], now: float | None = None) -> set[str]:
         if self._db is None or not urls:
