@@ -60,6 +60,10 @@ queue commands: a comment created since the feed's last position, never edited, 
 scoreboard and not from the queue's own account (`publisher_id`), with a `gerat ...` or
 `bors ...` line as `commands.parse` reads it on GitHub. Each becomes one `queue_command`
 outbox entry keyed by the comment, so a comment read again or edited later never runs twice.
+The entry reads the live PR and the commenter's permission before any effect, so a failed read
+retries cleanly; once effects start it is marked started and never runs again, even if its reply
+fails. An entry older than a command on the same PR that has already run reports `superseded`
+and does nothing, so a retry can never undo a newer command.
 Performing it runs the comment through `commands.run_comment` exactly as a GitHub comment is
 run, with the same replies. The permission is the commenter's Forgejo repository permission,
 read by the account ID the comment carries (`ForgejoSourceAdapter.repository_permission`), never

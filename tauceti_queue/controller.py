@@ -12160,6 +12160,22 @@ class Controller:
                 payload["author_login"],
                 payload["author_id"],
             )
+            # Once-only effects. A newer command on the same PR that has already run supersedes this
+            # one (an older entry retried after a newer one ran must not undo it). The reads are made
+            # before anything happens, so a transient failure there retries cleanly; once effects
+            # start, the entry is marked started and is never run again, even if a reply fails.
+            order = payload["order"]
+            performed = self.store.get_setting(payload["performed_key"], [0, 0])
+            if order < performed:
+                return "superseded"
+            started_key = f"state:queue_command_started:{payload['comment_id']}"
+            if self.store.get_setting(started_key, False):
+                return "already-run"
+            port.prepare(repo, int(payload["number"]))
+            with self._lock:
+                self.store.set_setting(started_key, True, "native queue policy", self.clock())
+                if order > self.store.get_setting(payload["performed_key"], [0, 0]):
+                    self.store.set_setting(payload["performed_key"], order, "native queue policy", self.clock())
             context = commands.CommentContext(
                 repo=repo,
                 pr_number=int(payload["number"]),

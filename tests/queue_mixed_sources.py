@@ -794,6 +794,60 @@ class Mixed(MixedFixture, unittest.TestCase):
         self.clock.advance(registry.poll_seconds)
         self.assertNotIn("queue_commands", poller.run_once()["comment_feed"])
 
+    def test_a_retried_forgejo_command_neither_undoes_a_newer_one_nor_runs_twice(self):
+        registry, poller, recent_calls = self.recent_fixture()
+        for key in ("publication_enabled", "forgejo_commands_enabled", "forgejo_admission_enabled"):
+            self.controller.set_setting(key, True, "fixture")
+        feed = []
+        self.native.list_recent_comments = lambda repo, *, since, **kw: (list(feed), 0.0, True)
+        failures = {"permission": 1, "reply": 0}
+
+        def repository_permission(login, repo=None, *, actor_id=None):
+            if failures["permission"]:
+                failures["permission"] -= 1
+                raise RuntimeError("transient permission failure")
+            return "write"
+
+        self.native.repository_permission = repository_permission
+        self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+
+        def comment(id, body, created):
+            row = {"id": id, "user": {"id": 8, "login": "u8"}, "body": body}
+            return 1, {**row, "created_at": created, "updated_at": created}
+
+        feed[:] = [comment(80, "gerat p=5", "2026-11-19T04:30:00Z"), comment(81, "gerat p=1", "2026-11-19T04:31:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()  # 80 fails its permission read; 81 runs
+        self.clock.advance(3600)
+        self.controller.tick()  # 80 retries: 81 is newer and has run
+        results = {
+            loads(e["payload"])["comment_id"]: e["result"]
+            for e in self.controller.store.rows("outbox", {"kind": "queue_command"})
+        }
+        self.assertEqual(results[80], "superseded")
+        # Effects started, then the reply failed: the retry does not run the command again.
+        plain = self.native.post_comment
+
+        def flaky(*args, **kwargs):
+            if failures["reply"]:
+                failures["reply"] -= 1
+                raise RuntimeError("transient reply failure")
+            return plain(*args, **kwargs)
+
+        self.native.post_comment = flaky
+        failures["reply"] = 1
+        feed[:] = [comment(82, "gerat ping", "2026-11-19T05:00:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()
+        self.clock.advance(3600)
+        self.controller.tick()
+        entry = self.controller.store.row("outbox", {"key": f"queue-command:{self.native_id.repository.key}:82"})
+        self.assertEqual((entry["state"], entry["result"]), ("done", "already-run"))
+
     def test_native_insertion_rejudges_a_review_no_listing_or_feed_reported(self):
         poller, head = self.native_approved()
         original = self.native.admission_policy.evaluate

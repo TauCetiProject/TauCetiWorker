@@ -155,6 +155,7 @@ class ForgejoCommandPort:
         self.source, self.native, self.repository = source, native, repository
         self.login, self.actor_id = login, actor_id
         self._permission = None
+        self._pulls = {}
 
     def permission(self, login):
         if login != self.login:
@@ -170,7 +171,17 @@ class ForgejoCommandPort:
         return self.permission(login) in {"admin", "owner"}
 
     def fetch_pr(self, repo, number):
-        return self.source.fetch_pr(repo, number)
+        """Read once per comment: `prepare` reads it before any effect, and the command uses that read."""
+        key = (repo, int(number))
+        if key not in self._pulls:
+            self._pulls[key] = self.source.fetch_pr(repo, number)
+        return self._pulls[key]
+
+    def prepare(self, repo, number):
+        """Every read a command can need before its first effect, so a failed read is retried before
+        anything has happened: the live PR and the commenter's permission."""
+        self.fetch_pr(repo, number)
+        self.permission(self.login)
 
     def pr_merge_base(self, repo, number, head):
         return self.source.pr_merge_base(repo, number, head)
@@ -340,7 +351,7 @@ class NativePoller:
         publisher = registry.profile.publisher
         queued = 0
         with controller._lock, controller.store.transaction():
-            for _created, comment_id, number, row in sorted(found, key=lambda r: (r[0], r[1])):
+            for created, comment_id, number, row in sorted(found, key=lambda r: (r[0], r[1])):
                 user = row.get("user") or {}
                 author, login = user.get("id"), user.get("login")
                 if type(author) is not int or author < 1 or not isinstance(login, str) or not login:
@@ -361,6 +372,10 @@ class NativePoller:
                         "body": row.get("body") or "",
                         "created_at": row.get("created_at") or "",
                         "comment_url": row.get("html_url") or "",
+                        "order": [created, comment_id],
+                        "performed_key": (
+                            f"state:queue_command_performed:{registry.profile.forgejo.repository.key}:{number}"
+                        ),
                     },
                 )
                 queued += 1
