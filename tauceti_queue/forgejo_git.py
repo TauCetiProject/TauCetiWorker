@@ -27,6 +27,10 @@ from .ports import FastForwardResult
 from .task_identity import native_retained_ref
 
 SHA = re.compile(r"[0-9a-f]{40}")
+# Refs per retention push. Forgejo runs its hooks for each new ref inside the request, at about
+# 2 to 4 s per ref when slow, so one push of a 100-member candidate's refs outlived the front
+# proxy (HTTP 504) and was never applied. Each group is atomic; a retry pushes only what is absent.
+RETAIN_PUSH_REFS = 10
 
 
 class ForgejoGitSource:
@@ -305,7 +309,9 @@ class ForgejoGitSource:
         return self._sha(self._git("rev-parse", "--verify", ref + "^{commit}").stdout.decode("ascii").strip())
 
     def update_refs(self, repo, updates):
-        """Create immutable retained refs atomically; an existing different tip is refused."""
+        """Create immutable retained refs in atomic groups of `RETAIN_PUSH_REFS`; an existing
+        different tip is refused. A failed group leaves earlier groups in place, and a retry
+        pushes only the refs still absent."""
         updates = tuple(updates)
         if not updates or len(updates) > 4096:
             raise ValueError("source retention needs bounded updates")
@@ -328,14 +334,15 @@ class ForgejoGitSource:
                 if current is None:
                     pending.append((ref, sha))
             try:
-                if pending:
+                for start in range(0, len(pending), RETAIN_PUSH_REFS):
+                    group = pending[start : start + RETAIN_PUSH_REFS]
                     self._git(
                         "push",
                         "--atomic",
                         "--porcelain",
-                        *(f"--force-with-lease={ref}:" for ref, _ in pending),
+                        *(f"--force-with-lease={ref}:" for ref, _ in group),
                         self.repository.clone_url,
-                        *(f"{sha}:{ref}" for ref, sha in pending),
+                        *(f"{sha}:{ref}" for ref, sha in group),
                         write=True,
                     )
             except AmbiguousWrite:
