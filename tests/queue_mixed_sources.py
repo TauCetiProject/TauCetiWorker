@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -140,6 +140,54 @@ class Mixed(MixedFixture, unittest.TestCase):
         with patch("tauceti_queue.mixed_sources.chain.object_exists", side_effect=[False, False, True]):
             self.assertTrue(registry.fetch_head(number, head))
         self.assertEqual(calls, [["+refs/pull/7/head:refs/tauceti-queue/pulls/" + number.ref_key], [head]])
+
+    def test_stale_pull_ref_falls_back_to_the_head_branch_before_the_commit_id(self):
+        # Forgejo's refs/pull/N/head can lag the PR (decision 245); a fork PR's head is then only on
+        # the fork's branch, so a fetch by commit ID from the base repository would fail.
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls, present = [], {"present": False}
+
+        def fetch(repo, specs):
+            calls.append(list(specs))  # the stale pull ref arrives, but not at `head`
+
+        def fetch_pull_head(repo, n, sha, ref):
+            calls.append(("branch", repo, n, sha, ref))
+            present["present"] = True
+            return True
+
+        self.native.fetch_refs, self.native.fetch_pull_head = fetch, fetch_pull_head
+        with patch("tauceti_queue.mixed_sources.chain.object_exists", side_effect=lambda *_: present["present"]):
+            self.assertTrue(registry.fetch_head(number, head))
+        ref = "refs/tauceti-queue/pulls/" + number.ref_key
+        self.assertEqual(calls, [["+refs/pull/7/head:" + ref], ("branch", "team/Math", 7, head, ref)])
+
+    def test_a_head_branch_without_the_wanted_commit_is_not_success(self):
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls = []
+        self.native.fetch_refs = lambda repo, specs: calls.append(list(specs))
+        self.native.fetch_pull_head = Mock(return_value=True)  # fetched, but the branch moved on
+        with patch("tauceti_queue.mixed_sources.chain.object_exists", return_value=False):
+            self.assertFalse(registry.fetch_head(number, head))
+        self.native.fetch_pull_head.assert_called_once()
+        self.assertEqual(calls[-1], [head])
+
+    def test_failed_head_branch_fetch_still_tries_the_exact_commit(self):
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls = []
+        self.native.fetch_refs = lambda repo, specs: calls.append(list(specs))
+        for failure in (ForgeError("source Git operation failed"), ValueError("invalid head branch")):
+            calls.clear()
+            self.native.fetch_pull_head = Mock(side_effect=failure)
+            with (
+                self.subTest(failure=failure),
+                patch("tauceti_queue.mixed_sources.chain.object_exists", side_effect=[False, False, False, True]),
+                self.assertLogs("tauceti_queue.mixed_sources", "WARNING"),
+            ):
+                self.assertTrue(registry.fetch_head(number, head))
+            self.assertEqual(calls[-1], [head])
 
     def test_number_identity_survives_database_json_copy_and_recreation(self):
         number = SourceNumber(1, self.native_id)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import threading
 import time
@@ -14,6 +15,8 @@ from .admission_state import AdmissionState
 from .controller import ControllerError
 from .mixed_identity import SourceNumber, source_record
 from .store import dumps, loads
+
+log = logging.getLogger(__name__)
 
 
 class SourcePorts:
@@ -747,15 +750,27 @@ class MixedSources:
             raise ControllerError("unknown-source", str(number))
 
     def fetch_head(self, number, head):
+        """Bring a Forgejo PR head into the clone: by its pull ref, then from the head repository's
+        branch while the API reports `head` as the PR's head, then by commit ID.
+
+        Forgejo's pull refs can be missing or stale (TauCeti decision 245), and a fork PR's head is
+        then only on the fork's branch. Whichever way it arrives, only the exact commit counts."""
         self.check_native(number)
+        repository = self.profile.forgejo.repository.name
+        ref = "refs/tauceti-queue/pulls/" + number.ref_key
         if not chain.object_exists(self.clone, head):
-            ref = "refs/tauceti-queue/pulls/" + number.ref_key
             try:
-                self.native.fetch_refs(self.profile.forgejo.repository.name, [f"+refs/pull/{int(number)}/head:{ref}"])
+                self.native.fetch_refs(repository, [f"+refs/pull/{int(number)}/head:{ref}"])
             except ForgeError:
-                pass  # a fork PR can lack its pull ref; the exact head commit is still fetched below
+                pass  # a fork PR can lack its pull ref; its head branch and commit are tried below
+        fetch_pull_head = getattr(self.native, "fetch_pull_head", None)
+        if callable(fetch_pull_head) and not chain.object_exists(self.clone, head):
+            try:
+                fetch_pull_head(repository, int(number), head, ref)
+            except (ForgeError, ValueError) as error:
+                log.warning("fetch of Forgejo PR %s head %s from its branch failed: %s", int(number), head, error)
         if not chain.object_exists(self.clone, head):
-            self.native.fetch_refs(self.profile.forgejo.repository.name, [head])
+            self.native.fetch_refs(repository, [head])
         return chain.object_exists(self.clone, head)
 
     def check_github(self):

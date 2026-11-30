@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from urllib.parse import quote
 
 from tauceti_tools.ci_candidate import RepositoryIdentity
-from tauceti_tools.forge import ForgeError, Incomplete, PrincipalRef, Unsupported
+from tauceti_tools.forge import ForgeError, Incomplete, PrincipalRef, RepositoryRef, Unsupported
 
 from tauceti_worker.source_identity import SourceActor
 
@@ -202,6 +202,26 @@ class ForgejoSourceAdapter(ForgejoGitSource):
             return self.fetch_pr(repo, number)
         except NativePullNotFound:
             return None
+
+    def fetch_pull_head(self, repo, number, sha, destination):
+        """Fetch a PR head from its head repository and branch, as the API reports them now.
+
+        Forgejo's `refs/pull/N/head` can be stale (its post-receive processing has failed; TauCeti
+        decision 245) and a fork PR's commits are then only in the fork. The head is fetched only
+        when the API names exactly `sha` as the PR's head; the caller checks the commit arrived.
+        Returns False when the PR no longer has that head or its head repository is gone."""
+        self._sha(sha)
+        self.repository.pull_url(number)
+        self._bound(repo)
+        row = self.client.pull(self.repository, number)
+        head = row.get("head") if isinstance(row, dict) else None
+        if not isinstance(head, dict) or head.get("sha") != sha:
+            return False
+        repository, branch = head.get("repo"), head.get("ref")
+        if not isinstance(repository, dict) or not isinstance(repository.get("full_name"), str):
+            return False  # the head repository was deleted
+        self.fetch_branch(repo, RepositoryRef(self.repository.forge, repository["full_name"]), branch, destination)
+        return True
 
     def _permission(self, actor):
         row = self.client.request(
