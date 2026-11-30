@@ -4,10 +4,14 @@
 `branch/<pr>` is keyed on the canonical PR number, so every worker contending for that PR must write
 to the SAME place for the claim to mean anything; a claim in the head repository is one only its owner
 can push. The push arbiter is unaffected and still targets the head repo (that CAS, not the claim, is
-the hard guard). The claim remains cooperative and fail-open. These tests stub only process execution
+the hard guard). The claim remains cooperative, but a claim error defers the work rather than
+running a paid agent unclaimed. These tests stub only process execution
 and the namespace resolver, so they can pin repository selection without touching GitHub.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import os
 import subprocess
 import sys
@@ -163,18 +167,51 @@ def skipped_candidate_does_not_leak():
         assert h.released_from == [CLAIMS]
 
 
-def acquire_error_fails_open():
+def acquire_error_defers_before_any_agent():
     with Harness([2]) as h:
-        assert h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        try:
+            h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        except round_mod.GitHubUnavailable as error:
+            assert error.retry_at and error.retry_at > time.time()
+        else:
+            raise AssertionError("a claim error must defer the PR, not run its agent unclaimed")
         assert h.acquired_from == [CLAIMS]
         assert h.heartbeats == []
         assert h.claims.held is None
-        # No claim key means git-safe-push has no lease to fail closed on: an unreachable claim
-        # namespace must not be able to block a finished round from pushing.
-        assert "TAUCETI_CLAIM_KEY" not in os.environ
-        assert "TAUCETI_CLAIM_REPO" not in os.environ
-        assert "CLAIM_REPO" not in os.environ
-        assert os.environ["TAUCETI_PUSH_EXPECT"] == "abc"
+        # Nothing is armed for a push that will not happen.
+        for key in ("TAUCETI_CLAIM_KEY", "TAUCETI_CLAIM_REPO", "TAUCETI_PUSH_EXPECT", "TAUCETI_PUSH_REF"):
+            assert key not in os.environ, key
+
+
+def unreadable_namespace_is_an_error_not_an_absent_claim():
+    """An origin that cannot be listed (GitHub unreachable or refusing) is exit 2 for acquire and
+    renew. Read as "no ref", acquire would push a create the outage then rejects, and renew would
+    report a live lease lost and cancel its agent."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": f"url.{root / 'missing.git'}.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/fixture/claims",
+            "GIT_CONFIG_KEY_1": "protocol.file.allow",
+            "GIT_CONFIG_VALUE_1": "always",
+            "CLAIM_REPO": "fixture/claims",
+            "TAUCETI_WORKER_ID": "only",
+            "CLAIM_GITDIR": str(root / "scratch.git"),
+        }
+        for verb in ("acquire", "renew"):
+            result = subprocess.run(
+                [REPO / "scripts/claim.sh", verb, "branch/123", "1500"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert result.returncode == 2, (verb, result.returncode, result.stderr)
+            assert "unexpected push error" not in result.stderr, (verb, result.stderr)
 
 
 def simultaneous_claim_creates_select_one_worker():
@@ -222,8 +259,8 @@ def simultaneous_claim_creates_select_one_worker():
         assert sorted(result.returncode for result in results) == [0, 1], [
             (result.returncode, result.stderr) for result in results
         ]
-        # A rejected write without a live peer is still an infrastructure error;
-        # the existing worker path remains free to proceed unclaimed.
+        # A rejected write without a live peer is still an infrastructure error,
+        # which the worker defers on rather than treating as contention.
         hook.write_text("#!/bin/sh\nexit 1\n")
         rejected = acquire("third", "branch/456")
         assert rejected.returncode == 2, rejected.stderr
@@ -439,7 +476,11 @@ fails = sum(
         ("the PR head repository never becomes the claim repository", head_repository_is_never_the_claim_repository),
         ("explicit CLAIM_REPO remains authoritative", explicit_override),
         ("a skipped candidate cannot leak into the next candidate", skipped_candidate_does_not_leak),
-        ("claim errors still proceed unclaimed under branch CAS", acquire_error_fails_open),
+        ("a claim error defers the PR before any agent runs", acquire_error_defers_before_any_agent),
+        (
+            "an unreadable claim namespace is an error, not an absent claim",
+            unreadable_namespace_is_an_error_not_an_absent_claim,
+        ),
         ("simultaneous claim creation has one winner and one collision", simultaneous_claim_creates_select_one_worker),
         ("heartbeat child inherits the selected repository", heartbeat_child_uses_selected_repo),
         ("git-safe-push scopes its lease check to the selected repository", safe_push_scopes_claim_repo),

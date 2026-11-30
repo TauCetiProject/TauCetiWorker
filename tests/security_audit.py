@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Cursor invariants, complete history coverage, authorization, and reviewer isolation."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, patch
@@ -108,6 +114,56 @@ class History(unittest.TestCase):
         self.assertGreater(len(sa.serialize(batch).encode()), sa.MAX_BYTES)
         self.assertEqual([c["sha"] for c in batch["commits"]], [head])
         self.assertEqual(batch["commits"][0]["files"][0]["after"], content)
+
+    def test_oversized_commit_keeps_deleted_and_renamed_source_visible_in_its_diffs(self):
+        content = "theorem a : True := trivial\n" * (sa.MAX_BYTES // 40)
+        self.commit("large baseline", "TauCeti/A.lean", content)
+        self.commit("executable", "TauCeti/B.lean", '#eval IO.println "removed"\n')
+        baseline = self.commit("to rename", "TauCeti/C.lean", "run_cmd pure ()\n")
+        (self.root / "TauCeti/A.lean").write_text(content + "theorem b : True := trivial\n")
+        self.command("rm", "-q", "TauCeti/B.lean")
+        self.command("mv", "TauCeti/C.lean", "TauCeti/D.lean")
+        self.command("add", "-A")
+        self.command("commit", "-qm", "large edit, deletion and rename")
+        head = self.command("rev-parse", "HEAD")
+        batch = sa.plan_batch(self.repo, baseline, head)
+        self.assertEqual([c["sha"] for c in batch["commits"]], [head])
+        bundle, note = sa.reviewed_bundle(batch)
+        self.assertEqual(note, sa.AFTER_ONLY)
+        files = {f["path"]: f for f in bundle["commits"][0]["files"]}
+        self.assertEqual(set(files), {"TauCeti/A.lean", "TauCeti/B.lean", "TauCeti/C.lean", "TauCeti/D.lean"})
+        self.assertTrue(all("before" not in f for f in files.values()))
+        self.assertEqual(files["TauCeti/A.lean"]["after"], content + "theorem b : True := trivial\n")
+        self.assertIsNone(files["TauCeti/B.lean"]["after"])
+        self.assertIn('-#eval IO.println "removed"', files["TauCeti/B.lean"]["diff"])
+        self.assertIn("-run_cmd pure ()", files["TauCeti/C.lean"]["diff"])
+        self.assertEqual(files["TauCeti/D.lean"]["after"], "run_cmd pure ()\n")
+        self.assertIn("+run_cmd pure ()", files["TauCeti/D.lean"]["diff"])
+
+    def test_gitattributes_in_audited_commits_cannot_hide_lean_diffs(self):
+        # Production's bare store reads attributes from a tree; make the fixture do so too.
+        self.command("config", "attr.tree", "HEAD")
+        baseline = self.commit("attributes", ".gitattributes", "*.lean binary -diff\n")
+        self.assertIn("diff: unset", self.command("check-attr", "diff", "--", "TauCeti/A.lean"))
+        head = self.commit("hidden", "TauCeti/A.lean", '#eval IO.println "hidden"\n')
+        batch = sa.plan_batch(self.repo, baseline, head)
+        bundle, _ = sa.reviewed_bundle(sa.build_batch(self.repo, baseline, head, [head]))
+        for data in (batch, bundle):
+            (f,) = data["commits"][0]["files"]
+            self.assertIn('+#eval IO.println "hidden"', f["diff"])
+            self.assertIn("-theorem a : True := trivial", f["diff"])
+            self.assertNotIn("Binary files", f["diff"])
+
+    def test_binary_markers_inside_source_lines_are_ordinary_text(self):
+        content = "/-\rBinary files a and b differ\rGIT binary patch\r-/\ntheorem b : True := trivial\n"
+        p = self.root / "TauCeti/A.lean"
+        p.write_bytes(content.encode())
+        self.command("add", "--", "TauCeti/A.lean")
+        self.command("commit", "-qm", "carriage returns")
+        head = self.command("rev-parse", "HEAD")
+        (f,) = sa.plan_batch(self.repo, self.base, head)["commits"][0]["files"]
+        self.assertEqual(f["after"], content)
+        self.assertIn("\rBinary files a and b differ\r", f["diff"])
 
     def test_normal_multifile_edit_fits_with_complete_images(self):
         content = "-- A reasonably sized mathematical file with explanation\n" * 800
@@ -309,6 +365,22 @@ class PrivateAlerts(unittest.TestCase):
         self.assertIn("Inspection incomplete", message)
         self.assertIn("Human review required", message)
         self.assertNotIn("operational stall", message)
+
+    def test_posted_messages_open_with_the_claude_says_prefix_once(self):
+        self.request.stop()
+        self.addCleanup(self.request.start)
+        posted = []
+
+        class Opener:
+            def open(self, req, timeout):
+                posted.append(urllib.parse.parse_qs(req.data.decode())["content"][0])
+                return io.BytesIO(b'{"result": "success", "id": 1}')
+
+        config = json.loads(self.config.read_text())
+        with patch.object(alerts.urllib.request, "build_opener", lambda *_: Opener()):
+            alerts.request(config, "POST", {"type": "direct", "content": "hold"})
+            alerts.request(config, "POST", {"type": "direct", "content": alerts.PREFIX + "hold"})
+        self.assertEqual(posted, [":robot: Claude says: hold"] * 2)
 
     def test_request_trusts_the_host_ca_bundle_without_ssl_cert_file(self):
         self.request.stop()
@@ -924,6 +996,42 @@ class Authority(unittest.TestCase):
                         if n == 2:
                             self.assertTrue(audit_evidence.engaged(attempt))
 
+    def test_a_single_commit_beyond_the_target_is_reviewed_from_its_after_images_and_diffs(self):
+        def batch(before, after, n=1):
+            files = [{"path": "TauCeti/A.lean", "before": before, "after": after, "diff": "+new line\n"}]
+            value = {
+                "from_sha": "a" * 40,
+                "main_sha": "b" * 40,
+                "commits": [{"sha": str(i) * 40, "parent": "a" * 40, "files": files} for i in range(n)],
+            }
+            value["input_digest"] = hashlib.sha256(sa.serialize(value).encode()).hexdigest()
+            return value
+
+        small = batch("theorem a : True := trivial\n", "theorem a : True := trivial\n-- x\n")
+        self.assertEqual(sa.reviewed_bundle(small), (small, ""))
+        content = "theorem a : True := trivial\n" * (sa.MAX_BYTES // 40)
+        added = "@[simp] theorem b : True := trivial\n"
+        large = batch(content, content + added)
+        self.assertGreater(len(sa.serialize(large).encode()), sa.MAX_BYTES)
+        # Several commits beyond the target are split, never trimmed.
+        several = batch(content, content + added, n=2)
+        self.assertEqual(sa.reviewed_bundle(several), (several, ""))
+        bundle, note = sa.reviewed_bundle(large)
+        self.assertEqual(note, sa.AFTER_ONLY)
+        self.assertLessEqual(len(sa.serialize(bundle).encode()), sa.MAX_BYTES)
+        (reviewed,) = bundle["commits"][0]["files"]
+        self.assertEqual(reviewed, {"path": "TauCeti/A.lean", "after": content + added, "diff": "+new line\n"})
+        self.assertEqual(bundle["input_digest"], large["input_digest"])
+        self.assertIn("before", large["commits"][0]["files"][0])  # The retained input stays complete.
+        user = sa.judgment_request(large, sa.TRIAGE_MODEL)["messages"][0]["content"]
+        self.assertIn(sa.AFTER_ONLY + "Bundle:\n" + sa.serialize(bundle), user)
+        self.assertIn("(determined by the trusted Worker): simp.", user)
+        # Provenance reads the before images too: a registration there still withholds it.
+        registering = batch('syntax (name := s) "s" : attr\n' + content, content + added)
+        user = sa.judgment_request(registering, sa.TRIAGE_MODEL)["messages"][0]["content"]
+        self.assertIn("(determined by the trusted Worker): none.", user)
+        self.assertNotIn("syntax (name := s)", user)
+
     def test_a_transport_failure_is_not_a_judgment_and_never_holds(self):
         import httpx2
 
@@ -975,6 +1083,383 @@ class Authority(unittest.TestCase):
             patch.object(sa, "api", side_effect=response),
         ):
             sa.setup(Path(tmp))
+
+
+class Parts(unittest.TestCase):
+    """A single commit over the token budget is reviewed in parts that share commit-wide context."""
+
+    command = History.command
+    commit = History.commit
+    BUDGET = 60_000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / ".git"
+        self.command("init", "-q", "-b", "main")
+        self.body = "".join(f"theorem t{i} : {i} = {i} := rfl\n" for i in range(600))  # About 17 KB.
+        for name in "ABCDEF":
+            (self.root / f"TauCeti/{name}.lean").parent.mkdir(parents=True, exist_ok=True)
+            (self.root / f"TauCeti/{name}.lean").write_text(self.body)
+        self.command("add", ".")
+        self.command("commit", "-qm", "base")
+        self.base = self.command("rev-parse", "HEAD")
+        self.key = self.root / "key"
+        self.key.write_text("k")
+        self.key.chmod(0o600)
+        for name, value in (("BUDGET_TOKENS", self.BUDGET), ("CONTEXT_BYTES", 20_000)):
+            patcher = patch.object(sa, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def wide(self, edits: dict[str, str]) -> dict:
+        """One commit appending each edit to its file (every file gets an ordinary theorem)."""
+        for name in "ABCDEF":
+            extra = edits.get(name, f"theorem {name.lower()}New : True := trivial\n")
+            (self.root / f"TauCeti/{name}.lean").write_text(self.body + extra)
+        self.command("add", ".")
+        self.command("commit", "-qm", "wide")
+        head = self.command("rev-parse", "HEAD")
+        return sa.build_batch(self.repo, self.base, head, [head])
+
+    MACRO = 'macro "trust_me" : tactic => `(tactic| trivial)\n'
+    EVAL = '#eval IO.println "hello"\n'
+
+    def inspect(self, batch, answer, *, escalate=False):
+        """Run inspect; `answer(model, user_content)` returns each judgment. Returns (result, calls, attempt)."""
+        calls = []
+
+        def reviewer(request, key):
+            user = request["messages"][0]["content"]
+            calls.append((request["model"], user))
+            text = json.dumps(answer(request["model"], user))
+            return {"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}
+
+        attempt = self.root / "state" / f"attempt-{time.time_ns()}"
+        attempt.mkdir(parents=True)
+        with (
+            patch.dict(os.environ, {sa.API_KEY_FILE_ENV: str(self.key)}),
+            patch.object(sa, "count_tokens", side_effect=lambda request, key: sa.request_size(request)),
+            patch.object(sa, "call_reviewer", side_effect=reviewer),
+        ):
+            try:
+                result = sa.inspect(batch, attempt, escalate=escalate)
+            except Exception as exc:  # noqa: BLE001
+                result = exc
+        return result, calls, attempt
+
+    @staticmethod
+    def bundle_paths(user: str) -> set[str]:
+        bundle = json.loads(user.split("\nBundle:\n", 1)[1])
+        return {f["path"] for f in bundle["commits"][0]["files"]}
+
+    def test_an_over_budget_commit_is_split_into_parts_of_whole_files_with_the_same_context(self):
+        batch = self.wide({"B": self.MACRO, "E": "example : True := by trust_me\n", "F": self.EVAL})
+        self.assertGreater(sa.request_size(sa.judgment_request(batch, sa.TRIAGE_MODEL)), self.BUDGET)
+        parts = sa.plan_parts(batch)
+        self.assertGreater(len(parts), 2)
+        placed = [u["path"] for p in parts for u in p["units"]]
+        self.assertEqual(placed, [f["path"] for f in batch["commits"][0]["files"]])  # Each exactly once, in order.
+        for p in parts:
+            self.assertLessEqual(sa.request_size(sa.part_request(batch, p, sa.TRIAGE_MODEL)), self.BUDGET)
+            self.assertTrue(all(set(u) == {"path", "after", "diff"} for u in p["units"]))
+            self.assertEqual(p["context"], parts[0]["context"])
+        # The context shows the macro and the #eval to every part, wherever they are defined or used.
+        context = sa.serialize(parts[0]["context"])
+        self.assertIn("trust_me", context)
+        self.assertIn("#eval IO.println", context)
+        self.assertNotIn("theorem t300", context)
+        changed = parts[0]["context"]["changed_files"]
+        self.assertEqual([c["path"] for c in changed], [f"TauCeti/{n}.lean" for n in "ABCDEF"])
+        self.assertEqual({(c["added"], c["removed"]) for c in changed}, {(1, 0)})
+
+        result, calls, attempt = self.inspect(batch, lambda model, user: {"verdict": "pass", "findings": []})
+        self.assertEqual(result["verdict"], "pass")
+        self.assertEqual(result["input_digest"], batch["input_digest"])
+        self.assertEqual([m for m, _ in calls], [sa.TRIAGE_MODEL] * len(parts))
+        holding_e = next(user for _, user in calls if "TauCeti/E.lean" in self.bundle_paths(user))
+        self.assertNotIn("TauCeti/B.lean", self.bundle_paths(holding_e))
+        self.assertIn(self.MACRO.strip().replace('"', '\\"'), holding_e)  # The definition from another part.
+        self.assertIn(f"this is part {parts[0]['index']}", calls[0][1])
+        plan = json.loads((attempt / sa.PLANS).read_text())
+        self.assertEqual(len(plan["parts"]), len(parts))
+        self.assertEqual(audit_evidence.classify(attempt.parent, attempt, batch).kind, audit_evidence.PASS)
+        stages = json.loads((attempt / "execution.json").read_text())["stages"]
+        self.assertEqual([s["part"] for s in stages], [p["dir"] for p in plan["parts"]])
+
+    def test_a_finding_in_one_part_fails_the_commit(self):
+        batch = self.wide({"B": self.MACRO, "F": self.EVAL})
+
+        def answer(model, user):
+            if "TauCeti/F.lean" in self.bundle_paths(user):
+                return {"verdict": "finding", "findings": ["TauCeti/F.lean: #eval runs IO"]}
+            return {"verdict": "pass", "findings": []}
+
+        result, calls, attempt = self.inspect(batch, answer)
+        self.assertEqual(result["verdict"], "finding")
+        self.assertEqual(result["findings"], ["TauCeti/F.lean: #eval runs IO"])
+        self.assertEqual(result["commits"], [batch["commits"][0]["sha"]])
+        # Only the part holding F escalated, and its finding ended the inspection.
+        self.assertEqual([m for m, _ in calls].count(sa.ESCALATION_MODEL), 1)
+        self.assertEqual(calls[-1][0], sa.ESCALATION_MODEL)
+        self.assertIn("TauCeti/F.lean", self.bundle_paths(calls[-1][1]))
+        self.assertTrue(audit_evidence.escalated(attempt))
+        self.assertEqual(audit_evidence.classify(attempt.parent, attempt, batch).kind, audit_evidence.FINDING)
+        record = sa.review_record("admin", batch, attempt, result)
+        self.assertEqual(record["model"], sa.ESCALATION_MODEL)
+        self.assertTrue(record["triage"]["judgments"])
+
+    def test_a_triage_concern_in_one_part_escalates_only_that_part(self):
+        batch = self.wide({"C": "set_option maxHeartbeats 400000 in\ntheorem c : True := trivial\n"})
+
+        def answer(model, user):
+            if model == sa.TRIAGE_MODEL and "TauCeti/C.lean" in self.bundle_paths(user):
+                return {"verdict": "finding", "findings": ["set_option"]}
+            return {"verdict": "pass", "findings": []}
+
+        result, calls, attempt = self.inspect(batch, answer)
+        self.assertEqual(result["verdict"], "pass")
+        models = [m for m, _ in calls]
+        self.assertEqual(models.count(sa.ESCALATION_MODEL), 1)
+        self.assertEqual(models.count(sa.TRIAGE_MODEL), len(json.loads((attempt / sa.PLANS).read_text())["parts"]))
+        # A retry after a triage concern never asks the triage reviewer again, for any part.
+        _, calls, _ = self.inspect(batch, answer, escalate=True)
+        self.assertEqual({m for m, _ in calls}, {sa.ESCALATION_MODEL})
+
+    def test_a_pass_needs_every_planned_part(self):
+        batch = self.wide({})
+        result, _, attempt = self.inspect(batch, lambda model, user: {"verdict": "pass", "findings": []})
+        self.assertEqual(result["verdict"], "pass")
+        plan = json.loads((attempt / sa.PLANS).read_text())
+        last = attempt / plan["parts"][-1]["dir"] / "response.json"
+        answer = last.read_text()
+        last.unlink()
+        self.assertEqual(audit_evidence.classify(attempt.parent, attempt, batch).kind, audit_evidence.NOT_JUDGED)
+        last.write_text(answer)
+        (attempt / "part-9999").mkdir()  # Evidence the plan does not account for.
+        self.assertEqual(audit_evidence.classify(attempt.parent, attempt, batch).kind, audit_evidence.UNREADABLE)
+        (attempt / "part-9999").rmdir()
+        (attempt / sa.PLANS).write_text("{")
+        self.assertEqual(audit_evidence.classify(attempt.parent, attempt, batch).kind, audit_evidence.UNREADABLE)
+
+    def test_a_commit_that_fits_once_counted_is_one_request(self):
+        batch = self.wide({})
+        with patch.object(sa, "BUDGET_TOKENS", sa.request_size(sa.judgment_request(batch, sa.TRIAGE_MODEL)) - 1):
+            with (
+                patch.dict(os.environ, {sa.API_KEY_FILE_ENV: str(self.key)}),
+                patch.object(sa, "count_tokens", return_value=1000) as count,
+            ):
+                self.assertIsNone(sa.parts_needed(batch, sa.TRIAGE_MODEL, "k"))
+            count.assert_called_once()
+        with patch.object(sa, "count_tokens") as count:
+            small = sa.build_batch(self.repo, self.base, batch["commits"][0]["sha"], [batch["commits"][0]["sha"]])
+            with patch.object(sa, "BUDGET_TOKENS", 10**7):
+                self.assertIsNone(sa.parts_needed(small, sa.TRIAGE_MODEL, "k"))
+            count.assert_not_called()  # Within the budget by bytes: no count.
+        with patch.object(sa, "count_tokens", side_effect=RuntimeError("overloaded")):
+            with self.assertRaises(sa.NotJudged):
+                sa.parts_needed(batch, sa.TRIAGE_MODEL, "k")
+
+    def test_a_file_too_large_alone_is_split_by_hunks_and_a_hunk_too_large_holds(self):
+        lines = [f"theorem t{i} : {i} = {i} := rfl" for i in range(6000)]  # About 190 KB.
+        (self.root / "TauCeti/Big.lean").write_text("import TauCeti.A\n" + "\n".join(lines) + "\n")
+        self.command("add", ".")
+        self.command("commit", "-qm", "big")
+        base = self.command("rev-parse", "HEAD")
+        for i in range(100, 6000, 400):
+            lines[i] = f"theorem t{i} : {i} = {i} := by rfl"
+        (self.root / "TauCeti/Big.lean").write_text("import TauCeti.A\n" + "\n".join(lines) + "\n")
+        self.command("add", ".")
+        self.command("commit", "-qm", "many hunks")
+        head = self.command("rev-parse", "HEAD")
+        batch = sa.build_batch(self.repo, base, head, [head])
+        parts = sa.plan_parts(batch)
+        units = [u for p in parts for u in p["units"]]
+        self.assertGreater(len(units), 1)
+        self.assertTrue(all(u["path"] == "TauCeti/Big.lean" and "hunks" in u for u in units))
+        for u in units:
+            self.assertTrue(u["diff"].startswith("diff --git a/TauCeti/Big.lean b/TauCeti/Big.lean\n"))
+            self.assertEqual(u["after_excerpts"][0]["from_line"], 1)  # The file's first lines.
+            self.assertIn("import TauCeti.A", u["after_excerpts"][0]["text"])
+        diff = batch["commits"][0]["files"][0]["diff"]
+        self.assertEqual(sum(u["diff"].count("\n@@ ") for u in units), diff.count("\n@@ "))
+        sa.covered(batch["commits"][0], parts)
+        dropped = [dict(p, units=p["units"][1:] if i == 0 else p["units"]) for i, p in enumerate(parts)]
+        with self.assertRaises(Die):
+            sa.covered(batch["commits"][0], dropped)  # A missing hunk is never sent as a pass.
+        # One added block too large for any part holds the commit for a human.
+        (self.root / "TauCeti/Huge.lean").write_text("theorem huge : True := trivial\n" * 3000)
+        self.command("add", ".")
+        self.command("commit", "-qm", "huge")
+        huge = self.command("rev-parse", "HEAD")
+        with self.assertRaises(sa.Unreadable):
+            sa.plan_parts(sa.build_batch(self.repo, head, huge, [huge]))
+
+    def test_context_shows_definitions_registrations_and_execution_but_not_mathematics(self):
+        text = "\n".join(
+            [
+                "/-! ## Notation",
+                "The macro below is notation for a partial derivative. -/",
+                "@[simp] theorem ordinary : True := trivial",
+                'local notation "‖" x "‖" => norm x',
+                'syntax (name := mine) "mine" : attr',
+                "@[mine] theorem uses_local_attribute : True := trivial",
+                "@[implemented_by fast] def slow := 1",
+                "initialize registerTraceClass `x",
+                "set_option maxHeartbeats 0 in",
+                "run_cmd pure ()",
+                'elab "go" : tactic => pure ()',
+                "attribute [local instance] foo",
+                "def p : IO Unit := pure ()",
+                "theorem q : True := by native_decide",
+                "#check ordinary",
+                "#exit",
+                "public meta def m := 1",
+                "partial def loop : Nat → Nat := loop",
+                "@[norm_num _ + _] def evalAdd := 1",
+                'open Lean in macro "probe" : term => `(1)',
+            ]
+        )
+        commit = {"files": [{"path": "TauCeti/X.lean", "after": text, "diff": ""}]}
+        shown = [x["text"] for x in sa.commit_context(commit)]
+        rows = text.split("\n")
+        self.assertEqual(shown, ["\n".join(rows[3:20])])
+        deleted = {"files": [{"path": "TauCeti/Y.lean", "after": None, "diff": "-run_cmd pure ()\n"}]}
+        self.assertEqual(sa.commit_context(deleted), [])
+        self.assertEqual(
+            sa.defined_names(commit), ['"go"', '"‖"', "evalAdd", "loop", "m", "mine", "p", "registerTraceClass", "slow"]
+        )
+
+    def test_context_carries_whole_declarations_and_the_code_they_call_across_files(self):
+        padding = "\n".join(f"  have h{i} : True := trivial" for i in range(60))
+        helper = "def helper : Lean.MacroM Lean.Syntax :=\n" + padding + "\n  `(trivial)"
+        inert = "def latent :=\n  helper"
+        a = "\n".join(["theorem unrelated : True := trivial", helper, inert, "theorem other : True := trivial"])
+        b = "attribute [macro Lean.Parser.Term.trueVal] latent"
+        commit = {
+            "files": [
+                {"path": "TauCeti/A.lean", "after": a, "diff": ""},
+                {"path": "TauCeti/B.lean", "after": b, "diff": ""},
+            ]
+        }
+        shown = sa.serialize(sa.commit_context(commit))
+        # The registration in B pulls in latent from A, and latent pulls in helper, body and all.
+        self.assertIn("attribute [macro", shown)
+        self.assertIn("def latent", shown)
+        self.assertIn("have h59", shown)
+        self.assertNotIn("unrelated", shown)
+        self.assertNotIn("theorem other", shown)
+
+    def test_blocks_follow_lean_commands_not_comments_strings_or_columns(self):
+        # A column-0 comment or string inside a definition never ends it; an indented one is a declaration.
+        latent = "\n".join(
+            [
+                "def latent : Lean.Macro := fun _ =>",
+                "/- def decoy := 1",
+                "end Decoy -/",
+                '  let s := "',
+                'def alsoDecoy := 2"',
+                "  pure <| mkEval s",
+                "  where mkEval s := s",
+            ]
+        )
+        a = "\n".join(["namespace X", "  def helper := 1", latent, "theorem t : True := trivial"])
+        b = "attribute [macro probeSyntax] latent"
+        commit = {
+            "files": [
+                {"path": "TauCeti/A.lean", "after": a, "diff": ""},
+                {"path": "TauCeti/B.lean", "after": b, "diff": ""},
+            ]
+        }
+        blocks = sa.declarations(a.split("\n"))
+        self.assertEqual(
+            [(lo, hi, kind, name) for lo, hi, kind, name in blocks][1:],
+            [
+                (2, 2, "def", "helper"),
+                (3, 9, "def", "latent"),
+                (10, 10, "theorem", "t"),
+            ],
+        )
+        self.assertEqual(sa.defined_names(commit), ["helper", "latent"])
+        shown = sa.serialize(sa.commit_context(commit))
+        self.assertIn("pure <| mkEval s", shown)
+        self.assertIn("where mkEval", shown)
+        self.assertNotIn("def helper", shown)  # Nothing names it.
+
+    def test_keywords_inside_syntax_quotations_never_end_a_definition(self):
+        text = "\n".join(
+            [
+                "def gen : Lean.MacroM Lean.Syntax := do",
+                "  let a ← `(command|",
+                "def first := 1)",
+                "  let b ← `(command|",
+                'def second := ")"  -- )',
+                "  /- nested /- ) -/ ) -/ ')'",
+                "mutual def third := 3 end",
+                '  let c := s!"pre {"',
+                "def fourth := 4",
+                '" ++ "x"} post"',
+                '  let d := s! /- c -/ "{"',
+                "def sixth := 6",
+                '"}"',
+                '  dbg_trace "{"',
+                "def seventh := 7",
+                '"}"; let «odd',
+                "def eighth» := 8",
+                "  )",
+                "  pure (tail a b)",
+                "theorem t : True := trivial",
+            ]
+        )
+        blocks = sa.declarations(text.split("\n"))
+        self.assertEqual([(lo, hi, name) for lo, hi, _, name in blocks], [(1, 19, "gen"), (20, 20, "t")])
+        self.assertEqual(sa.code_mask(["x `(unterminated -- comment"]), ["x" + " " * 26])
+        # A plain "{" before a quotation: read as interpolated it would swallow the quotation opener.
+        plain = ["def gen : Lean.MacroM Lean.Syntax := do", '  let _ := "{"', "  `(command| mutual"]
+        plain += ['def first := "}"', "def second := 2", "end)", "theorem t : True := trivial"]
+        self.assertEqual([(lo, hi) for lo, hi, _, _ in sa.declarations(plain)], [(1, 6), (7, 7)])
+        quoted = sa.declarations(["def «my def» := 1", "def plain := 2"])
+        self.assertEqual([name for _, _, _, name in quoted], ["«my def»", "plain"])
+
+    def test_a_pass_needs_the_plan_to_hold_every_hunk(self):
+        batch = self.wide({})
+        result, _, attempt = self.inspect(batch, lambda model, user: {"verdict": "pass", "findings": []})
+        self.assertEqual(result["verdict"], "pass")
+        plan = json.loads((attempt / sa.PLANS).read_text())
+        commit = batch["commits"][0]
+        self.assertTrue(audit_evidence.plan_covers(plan, commit))
+        diff = commit["files"][0]["diff"] + "@@ -9,1 +9,1 @@\n-x\n+y\n"  # Two hunks now.
+        split = {**commit, "files": [{**commit["files"][0], "diff": diff}, *commit["files"][1:]]}
+        first = {"path": commit["files"][0]["path"], "hunks": "1-1 of 2"}
+        rest = [{"units": [u for p in plan["parts"] for u in p["units"] if u["path"] != first["path"]]}]
+        self.assertTrue(
+            audit_evidence.plan_covers({"parts": [{"units": [first, {**first, "hunks": "2-2 of 2"}]}, *rest]}, split)
+        )
+        self.assertFalse(audit_evidence.plan_covers({"parts": [{"units": [first]}, *rest]}, split))  # A hunk dropped.
+        self.assertFalse(audit_evidence.plan_covers({"parts": [{"units": [first, first]}, *rest]}, split))
+        self.assertFalse(audit_evidence.plan_covers({"parts": rest}, split))  # A file dropped.
+
+    def test_a_hunk_registering_existing_code_is_shown_that_code(self):
+        filler = [f"theorem filler{i} : True := trivial" for i in range(3000)]
+        lines = ["import Lean", *filler[:1500], "def latent : Lean.Macro := fun _ => Lean.Macro.throwUnsupported"]
+        lines += filler[1500:]
+        (self.root / "TauCeti/Big.lean").write_text("\n".join(lines) + "\n")
+        self.command("add", ".")
+        self.command("commit", "-qm", "inert")
+        base = self.command("rev-parse", "HEAD")
+        lines[200] = "theorem filler199 : True := by trivial"
+        lines.append("attribute [macro Lean.Parser.Command.check] latent")
+        (self.root / "TauCeti/Big.lean").write_text("\n".join(lines) + "\n")
+        self.command("add", ".")
+        self.command("commit", "-qm", "activate")
+        head = self.command("rev-parse", "HEAD")
+        f = sa.build_batch(self.repo, base, head, [head])["commits"][0]["files"][0]
+        units = sa.hunk_units(f, 30_000)
+        registering = next(u for u in units if "attribute [macro" in u["diff"])
+        # The definition is about 1300 lines from either hunk, beyond their surrounding lines.
+        self.assertIn("throwUnsupported", sa.serialize(registering["after_excerpts"]))
+        self.assertNotIn("filler1000 ", sa.serialize(registering["after_excerpts"]))
 
 
 class Run(unittest.TestCase):

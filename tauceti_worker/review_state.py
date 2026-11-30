@@ -75,6 +75,56 @@ def shared_index_root() -> Path:
     return root() / "review-index"
 
 
+_POLICIES: dict[tuple[str, int], object] = {}
+
+
+def _review_policy(cfg):
+    """The review engine's `runner/admission_policy.py`: from the checkout reviews run (so a row is
+    required only when our own review would add it), else the pinned installed engine, else None.
+    The checkout is only read here, never fetched; its module is reloaded when the file changes."""
+    import importlib.util
+
+    try:
+        from .review_runtime import engine_directory
+
+        path = engine_directory(cfg) / "runner" / "admission_policy.py"
+        key = (str(path), path.stat().st_mtime_ns)
+    except (AttributeError, TypeError, OSError):
+        key = None
+    if key is not None:
+        if key not in _POLICIES:
+            try:
+                spec = importlib.util.spec_from_file_location("_tauceti_review_admission_policy", key[0])
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+            except Exception:  # an unreadable checkout is a missing one; reviews report it themselves
+                module = None
+            _POLICIES.clear()
+            _POLICIES[key] = module
+        if _POLICIES[key] is not None:
+            return _POLICIES[key]
+    try:
+        from runner import admission_policy
+    except ImportError:
+        return None
+    return admission_policy
+
+
+def phased_rubrics(cfg, source, pr: int) -> list[str]:
+    """The rubrics the review policy phases in for PR `pr` of `source`'s repository (`PHASED_RUBRICS`
+    in TauCetiReview's admission_policy.py), named as the merge queue names it: the qualified key of
+    a direct source, else the `owner/name` of a GitHub one. Empty when the policy predates the table
+    or the repository is unknown."""
+    phased = getattr(_review_policy(cfg), "with_phased_rubrics", None)
+    repository = getattr(getattr(source, "repository", None), "key", None) or getattr(source, "repo", None)
+    if phased is None or not isinstance(repository, str) or not repository:
+        return []
+    try:
+        return list(phased([], repository, pr))
+    except Exception:
+        return []
+
+
 class ReviewState:
     def __init__(self, cfg: Config, gh: GitHub):
         self.cfg = cfg
@@ -477,6 +527,11 @@ class ReviewState:
             return ""
         states = meta.get("states") or {}
         if states:
+            # The merge queue requires a rubric the review policy is phasing in for this PR, so a
+            # scoreboard without its row (from an engine that predates it) leaves the head unreviewed:
+            # our engine adds the row, keeping the other reviewer's approvals at this head.
+            phased = phased_rubrics(getattr(self, "cfg", None), getattr(self, "gh", None), pr)
+            states = {**dict.fromkeys(phased, "absent"), **states}
             # Carried verdicts can complete a head without generating any new runs.
             completed = {"green", "blocking_request", "blocking_block"}
             # Adverse findings defer stale approvals; a block also defers absent rubrics.
@@ -488,6 +543,9 @@ class ReviewState:
             return str(meta.get("head_sha") or "") if all(v in allowed for v in states.values()) else ""
         runs = meta.get("runs") or []
         if runs and all(r.get("verdict") != "error" for r in runs):
+            phased = phased_rubrics(getattr(self, "cfg", None), getattr(self, "gh", None), pr)
+            if set(phased) - {r.get("rubric") for r in runs}:
+                return ""
             return str(meta.get("head_sha") or "")
         return ""
 

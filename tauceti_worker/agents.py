@@ -27,7 +27,7 @@ if TYPE_CHECKING:  # annotations only; importing at runtime would invert the lay
     from .work_units import RoundOpts, Worker
 
 from . import build_caches
-from .config import Config, Die, NoProgress, log, warn_red
+from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
     AUTHORING_DEFAULTS,
     CLAUDE_CMD,
@@ -559,30 +559,38 @@ def scope_policy(labels=(), head_ref: str = "", *, bump: bool = False) -> str:
 
 
 def self_tested_guidance(policy: str) -> str:
-    from .self_tested_label import enabled
+    from .self_tested_label import enabled, forgejo
     from .worker_sources import current
 
     if policy != "ordinary" or enabled():
         return ""
     comment_requests = getattr(current(), "supports_label_requests", True)
-    # Most authors lack triage permission on TauCeti; send them straight to the comment request
-    # rather than through a label edit GitHub will deny.
-    permission = (
-        "First check whether you can edit labels: `gh api repos/TauCetiProject/TauCeti --jq .permissions.triage`. "
-        if comment_requests
-        else ""
+    request = (
+        "confirm you are the PR author and its head still matches the verified commit, then post a new "
+        "standalone `self-tested` comment with "
+        "`gh pr comment <number> --repo TauCetiProject/TauCeti --body self-tested`. "
+        "The comment handler is asynchronous; do not post duplicate requests while it runs. "
     )
-    fallback = (
-        (
-            " If that check did not print `true`, you lack label permissions: do not run `gh pr edit` with "
-            "`--add-label` or `--remove-label`. Instead confirm you are the PR author and its head still "
-            "matches the verified commit, then post a new standalone `self-tested` comment with "
-            "`gh pr comment <number> --repo TauCetiProject/TauCeti --body self-tested`. "
-            "The comment handler is asynchronous; do not post duplicate requests while it runs. "
+    if forgejo(current()):
+        # Forgejo reports no triage permission to check, and a contributor fleet's account has no
+        # write on the pull-requests unit: try the edit, and on refusal ask the queue in a comment.
+        permission = ""
+        fallback = (
+            " If Forgejo refuses the label edit (HTTP 403), you lack label permissions: do not retry it. Instead "
+            + request
         )
-        if comment_requests
-        else " "
-    )
+    elif comment_requests:
+        # Most authors lack triage permission on TauCeti; send them straight to the comment request
+        # rather than through a label edit GitHub will deny.
+        permission = (
+            "First check whether you can edit labels: `gh api repos/TauCetiProject/TauCeti --jq .permissions.triage`. "
+        )
+        fallback = (
+            " If that check did not print `true`, you lack label permissions: do not run `gh pr edit` with "
+            "`--add-label` or `--remove-label`. Instead " + request
+        )
+    else:
+        permission, fallback = "", " "
     remove_fallback = (
         " (or post `-self-tested` as the PR author if you lack label permissions)" if comment_requests else ""
     )
@@ -608,6 +616,34 @@ def self_tested_guidance(policy: str) -> str:
         "Do not apply it for infrastructure or pin changes, or full-lint/lint-repair requests. "
         "After the round, the worker also applies the label to pushed heads with a successful complete "
         "matching verification receipt. Admission checks trusted-author and source-scope eligibility directly; reviews and all staging tests still run.\n\n"
+    )
+
+
+def description_command(pr) -> str:
+    """How an author whose `gh` cannot edit the PR description replaces it by comment.
+
+    Some contributor fleets run agents in sandboxes whose `gh` allows `gh pr comment` but refuses
+    `gh pr edit --body`. TauCeti's `description-from-comment` workflow replaces the description from
+    the PR author's comment whose first line is the marker below. Only GitHub has that workflow, so
+    a Forgejo round gets nothing here."""
+    from .self_tested_label import forgejo
+    from .worker_sources import current
+
+    if forgejo(current()):
+        return ""
+    return (
+        " If `gh pr edit` refuses to change the description because your workspace cannot edit it, "
+        "do not ask a maintainer to paste it in: post the complete new description once, as a PR comment "
+        "whose first line is exactly `<!--tauceti-description:v1-->`. Write that line and then the whole "
+        "description, not only the changed lines, to a file outside the checkout and run "
+        f"`gh pr comment {pr} --repo TauCetiProject/TauCeti --body-file <file>`. TauCeti's automation "
+        "replaces the description with everything after the first line (for the PR author only; the "
+        "newest such comment wins) and then reacts to the comment with a thumbs-up. Posting the comment "
+        "is not the description changing: if you can read the PR, wait up to five minutes for that "
+        "thumbs-up or for the description to show your text before replying on the finding's thread. "
+        "If you cannot confirm it (your workspace may only stage the comment, or nothing appears in five "
+        "minutes), still reply on the thread, saying you posted a description command rather than that "
+        "the description changed, and do not post the command again in this round."
     )
 
 
@@ -802,17 +838,18 @@ def repair_origin(co: Path) -> bool:
     return subprocess.run(["git", "-C", str(co), "remote", "add", "origin", checkout_url()]).returncode == 0
 
 
-def discard_checkout(path: Path, why: str) -> bool:
+def discard_checkout(path: Path, why: str, *, walkers: bool = True) -> bool:
     """Delete a checkout that cannot be reset in place; anything unpushed in it is abandoned.
 
     Deletion goes through ``retention.remove``: never through a symlink, never a mount point, and
-    never a tree a live process still uses (that is reported and retried next round)."""
+    never a tree a live process still uses (that is reported and retried next round).
+    ``walkers=False``: a read-only directory descriptor alone is not a use (``live_use``)."""
     from . import retention
 
     report = retention.fresh_report()
     try:
         # Anchored one level up, so a symlinked parent directory is refused like any other link.
-        retention.remove(path, path.parent.parent, report, check_users=True)
+        retention.remove(path, path.parent.parent, report, check_users=True, walkers=walkers)
     except OSError as error:
         retention.note(report, "errors", f"{path}: {error}")
     for error in report["errors"]:
@@ -833,6 +870,12 @@ def prepare_checkout(
     left unpushed in the checkout is discarded here. A checkout that cannot be reset in place (no
     git metadata, a failed forced checkout) is deleted and cloned afresh.
     `work`/`pr`/`roadmap` name the round that takes the checkout (unused; kept for callers)."""
+    from . import background_relink
+
+    # From here until this round exits, no between-rounds relink may walk this worker's trees.
+    if not background_relink.stop(cfg.state):
+        log("checkout preparation refused: this worker's between-rounds relink would not stop")
+        return False
     sync_mathlib_pool(cfg)
     co = cfg.checkout
     from . import round_worktrees
@@ -991,7 +1034,10 @@ def host_agent_argv(
     the caller writes it to the process's stdin; see ``host_agent_launch``."""
     from .build_resources import defaults
 
-    env = defaults({**os.environ, "PATH": f"{HERE / 'scripts'}:{os.environ.get('PATH', '')}"})
+    path = f"{HERE / 'scripts'}:{os.environ.get('PATH', '')}"
+    if tools := os.environ.get("TAUCETI_AGENT_TOOLS"):
+        path = f"{tools}:{path}"  # the queue repair agent's sandboxed toolchain shims come first
+    env = defaults({**os.environ, "PATH": path})
     env = _without_usage_credentials(env)
     env["TAUCETI_VERIFY_PYTHON"] = sys.executable
     env.update(_foreground_shell_env(float(env.get("TAUCETI_ROUND_DEADLINE") or time.time() + 7200)))
@@ -1084,14 +1130,18 @@ def run_agent_host(
             "shared sources cannot be changed from this round. If merging/rebasing changes the Mathlib "
             "pin in `lake-manifest.json`, `lake` refuses to build until it matches the shared build "
             "again; stop and report instead of working around it. The public `tauceti-public` Lake "
-            "service remains configured during this run. After merging/rebasing, fetch TauCeti's cache "
-            "before building:\n"
+            "service remains configured during this run. When TAUCETI_PR_CACHE_INSTALLED=1, TauCeti's "
+            "published outputs for this checkout and for current main are already installed from "
+            "this host's shared cache: after merging/rebasing onto main, build directly, without "
+            "`lake cache get` (this round's `lake` answers it as done, because a fetch of its own "
+            "would replace the shared outputs with private archive copies). Otherwise the worker "
+            "could not fetch for this workspace; once it loads, fetch TauCeti's cache before building:\n"
             f"lake cache get --service {TAUCETI_CACHE_SERVICE} --repo {TAUCETI} "
             f"--max-revs={lake_cache_max_revs(os.environ)}\n"
             "A transport or incomplete-artifact download failure is infrastructure trouble: report "
             "it instead of falling back to a full source compilation."
             " If TAUCETI_PR_CACHE_MISS=1, your PR history is uncached: merge/rebase onto current main "
-            "and fetch again before building; if that cannot be done, report the cache miss and stop."
+            "before building; if that cannot be done, report the cache miss and stop."
         )
     argv, env, stdin_text = host_agent_launch(prompt, profile)
     if resume:
@@ -1149,6 +1199,7 @@ def run_agent_host(
         from .build_resources import defaults
 
         defaults(env)
+        env.pop(PR_CACHE_INSTALLED, None)  # nothing was installed for this round's agent
         caches = contextlib.nullcontext(None)
     with caches as prefix:
         if not cache_note:
@@ -1176,7 +1227,14 @@ def run_agent_host(
         if host_caches and rc == 70:
             log("canonical store (round-end): agent cleanup incomplete; relinking left for the next round")
         elif host_caches:
-            relink_build_outputs(cwd, env, phase="round-end")
+            report = relink_build_outputs(cwd, env, phase="round-end")
+            if not (report or {}).get("deferred"):
+                from . import background_relink
+
+                # A pass that ran resets the deferral count; one that failed or found the tree busy
+                # counts as deferred, so the next round end relinks itself sooner.
+                ran = report is not None and not report.get("skipped")
+                background_relink.request(cwd, env, deferred=not ran)
     if rc == 75:
         from .claude_api import blocked_reason
 
@@ -1529,7 +1587,7 @@ def run_agent_proc(
     return rc
 
 
-def run_to_logfile(argv: list[str], logf: Path, label: str) -> int:
+def run_to_logfile(argv: list[str], logf: Path, label: str, *, env_overrides: dict | None = None) -> int:
     """Run a subprocess with stdout+stderr redirected to logf, keeping the worker's MAIN log clean. Used
     for the review engine, which prints a lot (git clones, the full scoreboard dump, per-rubric lines) —
     detail that belongs in a subsidiary per-review log, not the orchestration stream. TAUCETI_STREAM=1
@@ -1556,7 +1614,14 @@ def run_to_logfile(argv: list[str], logf: Path, label: str) -> int:
 
             if current() is None:
                 api_env.update(CLAIM_REPO=claims_repo(), TAUCETI_CLAIM_SH=CLAIM_SH)
-    env_kwargs = {"env": _without_usage_credentials(dict(os.environ) if api_env is None else api_env)}
+    environment = dict(os.environ) if api_env is None else dict(api_env)
+    # A value of None removes the variable (for example GITHUB_TOKEN beside an App's GH_TOKEN).
+    for name, value in (env_overrides or {}).items():
+        if value is None:
+            environment.pop(name, None)
+        else:
+            environment[name] = value
+    env_kwargs = {"env": _without_usage_credentials(environment)}
     if os.environ.get("TAUCETI_STREAM"):
         return run_process(argv, **env_kwargs).returncode
     logf.parent.mkdir(parents=True, exist_ok=True)
@@ -1642,6 +1707,11 @@ class BuildCacheWait(BuildCacheUnavailable):
 _LAKE_FALSE = {"0", "false", "no", "off", "n", "f"}
 
 
+# Set (to "1") for an agent once the worker has fetched and installed TauCeti's outputs for this
+# round; scripts/lake-guard.py reads it. `finish` in expanded_cache copies TAUCETI_PR_CACHE_* back.
+PR_CACHE_INSTALLED = "TAUCETI_PR_CACHE_INSTALLED"
+
+
 def lake_cache_max_revs(env: dict) -> str:
     value = env.get("LAKE_CACHE_MAX_REVS", "100")
     if not re.fullmatch(r"[0-9]+", value):
@@ -1658,6 +1728,7 @@ def host_build_cache_context(cwd: Path, env: dict, logdir: Path, *, cache_wait: 
     from .build_resources import defaults
 
     defaults(env)
+    env.pop(PR_CACHE_INSTALLED, None)  # set again only by this round's own successful fetch
     if not any((cwd / name).is_file() for name in ("lakefile.toml", "lakefile.lean")):
         yield
         return
@@ -1815,9 +1886,13 @@ def _cache_fetch(command: list[str], cwd: Path, env: dict, output, timeout: floa
 
     The pipe guardian retains the snapshot lease and kills its process group if
     the worker disappears. Ordinary timeout/interruption also tears down the group.
+
+    The worker's own fetches always run: with `scripts` on PATH, the installed marker would make
+    the agent's `lake` wrapper answer them (a corrupt-archive refetch, say) without fetching.
     """
     from .shared_mathlib import lease_fds
 
+    env = {key: value for key, value in env.items() if key != PR_CACHE_INSTALLED}
     reader, writer = os.pipe()
     try:
         proc = subprocess.Popen(
@@ -2052,6 +2127,10 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
     if result == "miss":
         env["TAUCETI_PR_CACHE_MISS"] = "1"
         log("warning: PR history is uncached; current main artifacts are ready for the rebase")
+    # The agent's `lake` (scripts/lake-guard.py) answers its own `lake cache get` as done from here
+    # on. Run with this round's private LAKE_CACHE_DIR, that fetch would rewrite every mapping the
+    # preparation expanded back to an archive, and Lake would unpack a private copy of each module.
+    env[PR_CACHE_INSTALLED] = "1"
 
 
 def bubble_cmd() -> list[str]:
@@ -2968,6 +3047,17 @@ def _claude_review_model(reviewers: str) -> str | None:
     return model
 
 
+def review_roadmap(cfg) -> list[str]:
+    """`--roadmap-dir` naming the host's shared roadmap snapshot, refreshed at most every 5 minutes.
+
+    The engine otherwise clones the roadmap afresh for every review; without a snapshot it still does.
+    """
+    from .shared_repositories import attach
+
+    staged = cfg.state / "refs" / "review-roadmap"
+    return ["--roadmap-dir", str(staged)] if attach(ROADMAP, staged, ttl=300) else []
+
+
 def _codex_review_model_override(reviewers: str) -> str | None:
     """Independent review-model override, or None for the engine's own policy."""
     m = os.environ.get("TAUCETI_REVIEW_CODEX_MODEL")
@@ -2996,19 +3086,25 @@ def review_in_bubble(
     rc = claim.acquire()
     if rc == 1:
         return EX_CLAIM_COLLISION
-    if rc == 0:
-        claim.start_heartbeat()
-    else:
-        log("Git review claim unavailable; proceeding (a concurrent duplicate review is possible)")
+    if rc != 0:
+        # A paid review never runs unclaimed: an unreadable namespace is a host or GitHub outage
+        # that every idle worker here sees at once. Pause the worker, not this PR.
+        from .constants import CLAIM_UNAVAILABLE_RETRY_S
+
+        log("Git review claim unavailable; deferring the review")
+        raise GitHubUnavailable(
+            f"review #{pr}: claim namespace {claims_repo()} unavailable",
+            retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
+        )
+    claim.start_heartbeat()
     try:
         try:
-            record_review_start(TAUCETI, pr, head, nonce, git_held=rc == 0)
+            record_review_start(TAUCETI, pr, head, nonce, git_held=True)
         except Exception:
             pass  # Reporting must not prevent useful work.
         return _review_in_bubble(w, pr, head, reviewers, opts, result_file=result_file)
     finally:
-        if rc == 0:
-            claim.release()
+        claim.release()
 
 
 _REVIEW_SOURCE_STAGING = ".tauceti-source-staging.json"

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Measured cost shares, unchanged spending, bounded local records and cheap readers."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import io
 import json
@@ -146,6 +149,32 @@ class AttributionTests(unittest.TestCase):
             self.assertEqual(row["attribution_missing_prs"], 0)
             self.assertAlmostEqual(Decimal(activity_summary.attributed_rate(row)), 37 / expected)
             self.assertEqual(row["landed_loc_added"], 15000)
+
+    def test_host_and_machine_totals_name_landed_prs_for_fleet_deduplication(self):
+        self.example()
+        self.pr(3, 15000)
+        self.cost("author-3", 3, "roadmap", 10)
+        self.reviews(3, 0, 3, rid="unused", archived=False)
+        # Worked on here but with no linked cost: no attribution record.
+        self.pr(5, 100, owned=False)
+        # Landed two days ago: in the 7d and total windows only.
+        self.pr(6, 100, owned=False, age=2 * 86400)
+        self.prepare()
+        # An authored landed PR that has no attribution record yet is still named.
+        self.db.execute(
+            "INSERT INTO prs (repo,number,head,state,landed,worker,scope,created) VALUES (?,?,?,?,?,?,?,?)",
+            ("other/repo", 9, "head", "MERGED", self.now - 50, "worker", "machine", self.now - 1000),
+        )
+        for summary in (a._summary(self.db, self.now), a._summary(self.db, self.now, "scope", "machine")):
+            for window, row in summary["costs"]["windows"].items():
+                missing = [3, 5] + ([] if window == "24h" else [6])
+                self.assertEqual(
+                    row["attribution_prs"], dict(known={REPO: [1, 2]}, missing={REPO: missing, "other/repo": [9]})
+                )
+                self.assertEqual(row["attribution_known_prs"], 2)
+                self.assertEqual(row["attribution_missing_prs"], len(missing) + 1)
+        worker = a._summary(self.db, self.now, "worker", "worker")
+        self.assertNotIn("attribution_prs", worker["costs"]["windows"]["total"])
 
     def test_fixes_add_credit_and_overhead_and_failed_work_remain_charged(self):
         self.example()
@@ -555,6 +584,50 @@ class AttributionTests(unittest.TestCase):
         row = a._summary(self.db, self.now)["costs"]["windows"]["total"]
         self.assertGreater(Decimal(row["attributed_loc"]), before)
         self.assertTrue(row["attribution_preparing"])
+
+    def test_waited_round_requeues_only_sessions_before_the_next_round(self):
+        # A session starting with the next round belongs to that round.
+        for index, at in enumerate((10, 20, 25, 30, 40)):
+            self.db.execute(
+                "INSERT INTO cost_sessions(id,worker,scope,started,ordinal,data) VALUES (?,?,?,?,?,'{}')",
+                (f"s{index}", "worker", "machine", self.now - 100 + at, index),
+            )
+        self.db.executemany(
+            "INSERT INTO rounds(id,worker,scope,kind,started,finished,outcome) VALUES (?,?,?,?,?,?,?)",
+            [
+                ("waited", "worker", "machine", "unknown", self.now - 95, None, "waiting"),
+                ("later", "worker", "machine", "fix", self.now - 75, None, None),
+            ],
+        )
+        self.db.execute("DELETE FROM attribution_dirty")
+        adapter.round_sessions(self.db, "waited", self.now)
+        queued = {json.loads(r[0])[0] for r in self.db.execute("SELECT key FROM attribution_dirty")}
+        self.assertEqual(queued, {"s0", "s1"})
+        self.db.execute("DELETE FROM attribution_dirty")
+        adapter.round_sessions(self.db, "later", self.now)
+        queued = {json.loads(r[0])[0] for r in self.db.execute("SELECT key FROM attribution_dirty")}
+        self.assertEqual(queued, {"s2", "s3", "s4"})
+
+    def test_earlier_backlog_does_not_starve_pr_facts(self):
+        self.example()
+        self.prepare()
+        self.db.execute("DELETE FROM attribution_prs")
+        adapter.queue(self.db, "pr", [REPO, 1])
+        for i in range(100):
+            adapter.queue(self.db, "round", [f"missing-{i}"])
+        clock = [0.0]
+
+        def slow_round(*_):
+            clock[0] += 0.1  # The round backlog alone would exceed the budget.
+
+        with (
+            patch.object(adapter.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(adapter, "round_sessions", side_effect=slow_round),
+            patch.object(attr, "prepare_reviews"),
+        ):
+            adapter.prepare(self.db, self.now)
+        self.assertIsNotNone(self.db.execute("SELECT 1 FROM attribution_prs WHERE number=1").fetchone())
+        self.assertIsNotNone(self.db.execute("SELECT 1 FROM attribution_dirty WHERE source='round'").fetchone())
 
     def test_cached_shared_counters_work_without_any_local_archive(self):
         self.example()

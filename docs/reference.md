@@ -93,11 +93,15 @@ already selected authoring fork. With a target list, the worker takes its claim
 before launching the agent instead. Native sources retain their own claim
 wrapper and source identity.
 
-Claims are cooperative and fail-open. Honouring one only avoids duplicate work;
-the guarantee that two workers cannot clobber each other's branch is the
-`--force-with-lease` CAS in `git-safe-push`, which does not depend on claims at
-all. So a claim that cannot be acquired (a namespace this account cannot push to,
-a GitHub outage) is logged and the round proceeds unclaimed.
+Claims are cooperative. Honouring one only avoids duplicate work; the guarantee
+that two workers cannot clobber each other's branch is the `--force-with-lease`
+CAS in `git-safe-push`, which does not depend on claims at all. But the work a
+claim guards (an agent repairing or authoring a PR, a review, a progress report)
+is paid for, so a claim that cannot be acquired (a namespace this account cannot
+push to, GitHub unreachable or refusing this host) defers that work rather than
+running it unclaimed: branch, authoring and review claims wait about a minute
+and select again, and a progress round is skipped. `claim.sh` reports a claim
+namespace it cannot read as an error (exit 2), never as an absent claim.
 
 ## Claims on the intentions board
 
@@ -122,7 +126,9 @@ An assigned intention with the maintainer-applied `administrative-hold` label is
 worker avoids its scope, even when authenticated as the assignee and even with `--ignore-claims`.
 Reading these holds is fail-closed, so a GitHub error stops roadmap authoring. The hold remains tied
 to the normal intentions lifecycle: when its dated claim expires, the bot clears the assignee and
-the hold becomes inactive.
+the hold becomes inactive. Workers read the board from GitHub and share each read on their host
+for 10 minutes, so a new hold or claim reaches a host's rounds within 10 minutes; a round that
+already started keeps the list it began with.
 
 ## Codex model selection
 
@@ -315,6 +321,25 @@ through an inherited `gh` wrapper. Commands bypassing that PATH, direct HTTP cli
 separate proxy are outside this accounting. The current science fleet runs on the host.
 The log rotates at 64 MiB and retains one previous file.
 
+When the state service fails (any reason except a coverage gap), the host records a two-minute
+fallback window in `state/github-shared/fallback.json`. A read-only direct `gh` command started in
+that window, including any quota waits it then makes, draws from a host-wide token bucket per
+account and quota bucket under `state/github-shared/fallback-pacing/`. It allows a burst of 20
+requests, then refills at `TAUCETI_GH_FALLBACK_SHARE` of the account's remaining quota, less 200
+kept for writes, spread over the time left before the reset. Concurrent readers reserve successive
+refills instead of racing for one token; requests and GraphQL points beyond one per command,
+such as pagination, are debited after the command. While the remaining quota is within the 200
+kept back, readers wait for the reset without reserving. A caller that would fail fast on quota
+waits at most 60 seconds (never past `TAUCETI_GH_PROXY_WAIT`), optional reads not at all, then
+records a quota pause. Quota and cooldowns are checked again after each pacing wait. Writes,
+quota probes and reads served by the service are not paced.
+
+A command is not sent while a quota bucket it spends is known to be exhausted. Commands other than
+`gh api` are classified in advance: `gh pr`, `gh issue` and `gh repo` spend GraphQL, `gh pr diff`
+also REST core, and `gh repo sync`, `gh repo fork` and the rest REST core only. Waits for an
+hourly reset, in the `gh` wrapper, the loop and stage pauses, add a random delay of up to
+`TAUCETI_GH_RESET_JITTER` seconds so the fleet does not wake together.
+
 Complete open-PR inventories share a 15-second cache; comment histories and permission reads
 share a 30-second cache. Keys include credential fingerprints and PR revision hints. Per-key
 file locks coalesce concurrent misses. Failed or incomplete histories never enter the cache.
@@ -431,13 +456,15 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_REVIEW_ENGINE_DIR` | — | Use a local `tauceti-review` checkout instead of fetching the engine. |
 | `TAUCETI_POLL` | `300` | Seconds between quota checks while the loop waits. |
 | `TAUCETI_ROUND_TIMEOUT` | `21600` | Hard safety cap per round (seconds), against a hung agent or tool: the loop kills the round's process group and abandons the round. Work, including verification, finishes inside the round; nothing is checkpointed or continued. |
-| `TAUCETI_INTERROUND` | `20` | Minimum gap after a productive round (seconds). |
+| `TAUCETI_INTERROUND` | `2` | Minimum gap after a productive round (seconds). |
 | `TAUCETI_ROUND_LOCK_WAIT` | `120` | How long a loop's round waits for its worker's `round.lock` (seconds), held briefly by another worker removing this worker's leftover worktree or by a round still finishing after a loop restart. A round that still finds it held exits as a claim collision, without failure backoff. |
 | `TAUCETI_BACKOFF_BASE` / `TAUCETI_BACKOFF_MAX` | `30` / `900` | The escalating no-progress back-off (seconds). |
 | `TAUCETI_PROGRESS_GAP` | `28800` | Minimum gap between progress prose attempts (seconds; eight hours by default). Mechanical documentation retries do not spend this window. |
 | `TAUCETI_GH_MIN_BUDGET` | `200` | GitHub requests (REST core and GraphQL) the loop requires before launching a round; below it on either bucket, the loop waits for the hourly reset. A loop dedicated to `overlap-scan` requires only REST core. |
 | `TAUCETI_OVERLAP_BATCH_COMMITS` | `160` | First-parent Mathlib commits examined per overlap-scan conversation; `--overlap-batch-commits` overrides it. Calibrated with Codex `gpt-6.1-sol` at high effort. |
 | `TAUCETI_GH_PROXY_WAIT` | `900` | Maximum host child `gh` quota wait, capped at 900 seconds to preserve the round deadline. |
+| `TAUCETI_GH_FALLBACK_SHARE` | `0.5` | Fraction of the account's remaining GitHub quota per hour one host may spend on direct reads while the state service is unavailable. |
+| `TAUCETI_GH_RESET_JITTER` | `120` | Maximum random delay (seconds) added to a wait for a GitHub quota reset. |
 | `TAUCETI_GITHUB_SHARED_DIR` | `state/github-shared` | Stable cross-worker cache, quota state, host gh wrapper and HTTP accounting directory. |
 | `TAUCETI_GITHUB_CACHE_BYPASS` | _(unset)_ | Set to `1` to bypass shared cached reads for diagnosis. |
 | `TAUCETI_META_TTL` | `120` | How long a cached scoreboard stays fresh (seconds). |

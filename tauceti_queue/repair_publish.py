@@ -1,10 +1,11 @@
 """Publish native Lake outputs without another whole-library graph scan.
 
 The final build writes .lake/outputs.jsonl. Native `lake cache stage` freezes
-its complete artifacts outside the disposable worktree; stock `put-staged`
-uploads them with explicit repository, revision and toolchain and never loads
-workspace configuration. The write key reaches only the native upload process.
-Lake uploads artifacts before the revision map. Failures remain visible in
+its complete artifacts outside the disposable worktree; `repair_upload` uploads
+them as stock `lake cache put-staged` would, with explicit repository, revision
+and toolchain and without loading workspace configuration, but skips artifacts
+the bucket already holds. The write key reaches only the upload's curl process.
+Artifacts are uploaded before the revision map. Failures remain visible in
 existing publication records and never change the compilation/audit verdict.
 
 Early publication can overlap checks. An independent transient unit owns its
@@ -14,6 +15,7 @@ uses the same native path and removes its source worktree when finished.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -27,7 +29,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from tauceti_queue import repair
+from tauceti_queue import repair, repair_upload
 
 SERVICE = "tauceti-repair"
 UPLOAD_SERVICE = "tauceti-repair-upload"
@@ -48,7 +50,7 @@ SPEC = "publish-spec.json"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # The environment a publisher in a transient systemd unit gets (the user manager's own is not the
 # worker's); everything else, the worker's credentials included, stays behind.
-UNIT_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "ELAN_HOME", "PYTHONPATH")
+UNIT_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "ELAN_HOME", "PYTHONPATH", "XDG_CACHE_HOME")
 
 
 def log(message: str) -> None:
@@ -70,6 +72,9 @@ class Settings:
     service: str = SERVICE
     upload_service: str = UPLOAD_SERVICE
     when: str = "after"  # TAUCETI_REPAIR_PUBLISH: after | before | off
+    # The host's record of artifacts already in the bucket (repair_upload.UploadRecord); None: the
+    # default under ~/.cache; "off": no record, every artifact is HEAD-checked.
+    upload_record: str | None = None
 
     @classmethod
     def from_env(cls, environ: dict | None = None) -> Settings:
@@ -78,6 +83,7 @@ class Settings:
         key_file = (env.get("TAUCETI_REPAIR_CACHE_KEY_FILE") or "").strip()
         timeout = (env.get("TAUCETI_REPAIR_CACHE_PUBLISH_TIMEOUT") or "").strip()
         when = (env.get("TAUCETI_REPAIR_PUBLISH") or "").strip().lower()
+        upload_record = (env.get("TAUCETI_REPAIR_UPLOAD_RECORD") or "").strip()
         if when and when not in WHEN:
             log(f"TAUCETI_REPAIR_PUBLISH={when!r} is not one of {', '.join(WHEN)}; publishing after submission")
         return cls(
@@ -87,6 +93,7 @@ class Settings:
             publish=True if flag in TRUE else False if flag in FALSE else None,
             timeout=float(timeout) if timeout else PUBLISH_TIMEOUT,
             when=when if when in WHEN else "after",
+            upload_record=upload_record or None,
         )
 
     def to_json(self) -> dict:
@@ -105,6 +112,11 @@ class Settings:
     @property
     def upload_base(self) -> str | None:
         return self.upload_url or self.url
+
+    def record_path(self) -> Path | None:
+        if (self.upload_record or "").lower() in FALSE:
+            return None
+        return Path(self.upload_record) if self.upload_record else repair_upload.default_record_path()
 
     def key(self) -> str | None:
         if self.key_file is None:
@@ -182,8 +194,11 @@ def validate_native_stage(stage: Path) -> None:
     """Keep only the native flat file boundary before credentials are available.
 
     The build and native staging processes have exited under the build lock;
-    Lake owns artifact validity. Do not follow any supplied path or special file.
+    Lake owns artifact validity. Do not follow any supplied path or special file,
+    the stage itself included: candidate code can leave a link in its place.
     """
+    if stage.is_symlink() or not stat.S_ISDIR(stage.lstat().st_mode):
+        raise ValueError("native staging accepts only an ordinary directory")
     fd = os.open(stage / "outputs.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
@@ -215,6 +230,17 @@ def validate_native_stage(stage: Path) -> None:
     for name in names:
         if not stat.S_ISREG((stage / name).lstat().st_mode):
             raise ValueError("native staging accepts only ordinary files")
+
+
+def detach(stage: Path) -> None:
+    """Give every staged file a single name (decision 202). Native staging may hard-link archives from the
+    batch pool, which later sandboxed builds can write; the upload must read bytes nothing else can reach."""
+    for path in stage.iterdir():
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            copy = path.with_name("." + path.name + ".detached")
+            shutil.copyfile(path, copy, follow_symlinks=False)
+            os.replace(copy, path)
 
 
 def niced(argv: list[str], nice: int, env: dict) -> list[str]:
@@ -321,7 +347,25 @@ def freeze_outputs(worktree: Path, revision: str, env: dict, logdir: Path, lake:
         return None
     if repair.git(worktree, "status", "--porcelain", "--untracked-files=no").strip():
         return None
+    # Lake trusts an output whose trace matches without reading it, so a truncated or empty output
+    # left by an interrupted write would be packed and published (batch 506, 24 Nov 2026). Publish
+    # nothing unless every output is the bytes its trace names.
+    from tauceti_queue import repair_outputs
+
+    try:
+        damaged = repair_outputs.damaged(worktree, env)
+    except (repair_outputs.Unavailable, OSError) as error:
+        log(f"not publishing {revision[:12]}: its outputs could not be checked ({error})")
+        return None
+    if damaged:
+        log(
+            f"not publishing {revision[:12]}: {len(damaged)} output(s) differ from their traces, "
+            + ", ".join(f"{d['module']} {Path(d['path']).name} ({d['size']} bytes)" for d in damaged[:5])
+        )
+        return None
     stage = worktree / ".lake/publication-stage"
+    if stage.is_symlink():  # candidate code's link into a directory it can still write: never followed
+        stage.unlink()
     shutil.rmtree(stage, ignore_errors=True)
     argv = [*lake, "cache", "stage", ".lake/outputs.jsonl", ".lake/publication-stage"]
     wrapped = repair_sandbox.sandboxed_lake(argv, worktree, env)
@@ -347,7 +391,15 @@ def freeze_outputs(worktree: Path, revision: str, env: dict, logdir: Path, lake:
         validate_native_stage(stage)
         stage.rename(destination)
     except BaseException:
+        if stage.is_symlink():
+            stage.unlink()
         shutil.rmtree(stage, ignore_errors=True)
+        raise
+    try:
+        validate_native_stage(destination)
+        detach(destination)
+    except BaseException:
+        shutil.rmtree(destination, ignore_errors=True)
         raise
     artifacts = list(destination.glob("*.ltar"))
     return {
@@ -405,6 +457,42 @@ def start_early(worktree: Path, env: dict) -> dict | None:
             shutil.rmtree(frozen["path"], ignore_errors=True)
 
 
+LOCAL_SNAPSHOT = "repair-outputs.jsonl"  # beside the record: the published map, for pool retention
+
+
+def keep_local_snapshot(stage: Path, logdir: Path) -> bool:
+    """Save the published map beside the publication's record, where pool retention
+    (``repair_cache._collect``) finds it, so the batch pool keeps these outputs as one of its
+    recent snapshots. Without it a collection between tasks keeps only fetched maps and drops
+    the build's own outputs, and the batch's next task on this host compiles them again even
+    when the task that built them ended without submitting (batch 1361, 27 Nov 2026). The
+    stage is validated and outside candidate-writable paths; a map that is not a valid
+    snapshot is not saved, since retention refuses to collect around one. Never raises."""
+    from tauceti_queue import repair_cache
+
+    target = logdir / LOCAL_SNAPSHOT
+    temporary = logdir / (LOCAL_SNAPSHOT + ".tmp")
+    try:
+        fd = os.open(stage / "outputs.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return False
+            raw = handle.read(16 * 1024**2 + 1)
+        if len(raw) > 16 * 1024**2:
+            return False
+        if temporary.is_symlink() or target.is_symlink():
+            return False
+        temporary.write_bytes(raw)
+        repair_cache._mapping(temporary)
+        temporary.replace(target)
+        return True
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        log(f"the published map was not kept as a local snapshot ({type(error).__name__}: {error})")
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        return False
+
+
 def publish_frozen(spec: dict) -> dict:
     settings = Settings.from_json(spec["settings"])
     frozen = spec["frozen"]
@@ -422,31 +510,27 @@ def publish_frozen(spec: dict) -> dict:
         if reason:
             record["skipped"] = reason
             return record
-        env = dict(os.environ, LAKE_CACHE_KEY=settings.key() or "", ELAN_TOOLCHAIN=frozen["toolchain"])
-        argv = [
-            *spec["lake"],
-            "cache",
-            "put-staged",
-            str(stage),
-            f"--rev={spec['revision']}",
-            "--service",
-            settings.upload_service,
-            "--repo",
-            spec["repository"],
-            f"--toolchain={frozen['toolchain']}",
-        ]
-        put = repair.run_logged(
-            niced(argv, int(spec.get("nice", NICE)), env),
+        env = dict(os.environ)
+        put = repair_upload.upload(
             stage,
-            Path(spec["logdir"]) / "cache-put.log",
+            base=str(settings.upload_base),
+            repository=spec["repository"],
+            toolchain=frozen["toolchain"],
+            revision=spec["revision"],
+            key=settings.key() or "",
             env=env,
+            log_path=Path(spec["logdir"]) / "cache-put.log",
             timeout=settings.timeout,
+            record_path=settings.record_path(),
+            prefix=tuple(niced([], int(spec.get("nice", NICE)), env)),
         )
         record["put"] = {k: put[k] for k in ("rc", "seconds", "timed_out", "log")}
+        record["upload"] = {k: put[k] for k in ("recorded", "present", "uploaded") if k in put}
         if put["rc"]:
-            record["error"] = f"lake cache put-staged exited {put['rc']}"
+            record["error"] = f"cache upload exited {put['rc']}"
         else:
             record["published"] = True
+            record["local_snapshot"] = keep_local_snapshot(stage, Path(spec["logdir"]))
     except Exception as error:
         record["error"] = f"{type(error).__name__}: {error}"
     finally:

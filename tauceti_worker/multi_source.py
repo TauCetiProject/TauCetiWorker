@@ -10,7 +10,7 @@ from tauceti_tools.forge import ForgeError
 from .config import Die, NoProgress, log, roadmap_only
 from .constants import AUTO_STAGES
 from .review_state import ReviewState
-from .survey import Counters, Survey, survey
+from .survey import Counters, Survey, priority_note, survey
 from .worker_sources import activate, native_source, source_config
 
 
@@ -160,12 +160,44 @@ def deduplicate(observations):
             kind.actionable = [candidate for candidate in kind.actionable if candidate.pr not in duplicates]
 
 
-def run_round(w, opts, *, use_fleet_focus=True):
+def _focus_slot(w, opts) -> bool:
+    """Whether this round may be a fleet roadmap focus round (work_units.round_scope's conditions).
+    The fractional slot counts whatever its draw: one extra survey costs less than a missed review."""
+    from .config import roadmap_targets
+    from .fleet_capacity import roadmap_focus
+
+    wid = getattr(getattr(w, "cfg", None), "wid", None)
+    return bool(
+        wid
+        and not getattr(opts, "prs", ())
+        and roadmap_only() in (None, "auto")
+        and roadmap_targets() is None
+        and roadmap_focus(wid, draw=False)  # round_scope makes the fractional slot's draw
+    )
+
+
+def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
+    """One round across both sources. `priority_only` offers only the landing tier that leads
+    everywhere (automatic bump work and priority-labelled reviews) and never authors."""
     import os
 
+    from .config import ClaimCollision
+    from .survey import priority_labels
     from .work_units import NoEligibleWork, want
     from .work_units import run_round as ordinary_round
 
+    if use_fleet_focus and isinstance(getattr(opts, "unavailable_sources", None), list):
+        # One outage cutoff across every source and landing tier; the unfocused fallback keeps it.
+        opts.unavailable_sources.clear()
+    if use_fleet_focus and priority_labels() and want(opts.only, "review") and _focus_slot(w, opts):
+        # A focus slot's survey covers its area only, so a priority-labelled PR elsewhere would wait
+        # for the other slots. Offer the leading tier across every area first, then the focus.
+        try:
+            return run_round(w, opts, use_fleet_focus=False, priority_only=True)
+        except (ClaimCollision, NoEligibleWork) as error:
+            # Nothing claimable there. Outages and pauses (an unavailable source after the round's
+            # cutoff, an admission wait) propagate as they would from any round.
+            log(f"Fleet roadmap focus: no claimable priority work outside the focus ({type(error).__name__})")
     observations = collect(w, opts, use_fleet_focus=use_fleet_focus)
     deduplicate(observations)
     for name, _, result in observations:
@@ -173,6 +205,8 @@ def run_round(w, opts, *, use_fleet_focus=True):
             log(f"{name}: unavailable; " + "; ".join(result.errors))
         else:
             log(f"{name}: {result.n_open_nondraft} open PRs; {result.status_label_line()}")
+            if note := priority_note(result):
+                log(f"{name}: {note}")
             if result.detail_reads or result.detail_deferred:
                 log(
                     f"{name}: review index refreshed with {result.detail_reads} read(s); "
@@ -204,9 +238,12 @@ def run_round(w, opts, *, use_fleet_focus=True):
 
     # Every healthy survey judges authoring against the account's open PRs on all project forges;
     # a forge this worker does not survey is read, and a failed survey's forge counts as unknown.
+    # A priority-only pass never authors, so it neither counts nor reports.
     unknown_forges = {name for name, _, value in observations if value.github_failed or value.dependency_wait}
-    account = count_account(w, {name: result for name, _, result in healthy}, unknown=unknown_forges)
-    report(account, healthy[0][2])
+    account = {}
+    if not priority_only:
+        account = count_account(w, {name: result for name, _, result in healthy}, unknown=unknown_forges)
+        report(account, healthy[0][2])
     executable = [(name, worker, result) for name, worker, result in healthy if name == "github" or opts.sandbox_host]
     if len(executable) != len(healthy):
         log("Forgejo agent rounds currently require host mode")
@@ -219,39 +256,80 @@ def run_round(w, opts, *, use_fleet_focus=True):
     # before any other PR work, and falls back to the landing order below when no review is
     # claimable. Automatic bumps still come first and overlap work last.
     review_first = os.environ.get("TAUCETI_REVIEW_FIRST") == "1"
-    # While GitHub rejects this account's content writes, a new GitHub review would do its model
-    # work and then sleep in the publication pacer, holding this slot for up to an hour. Offer it
-    # after every other choice instead, so the slot repairs PRs or reviews on Forgejo meanwhile.
-    # Automatic bumps keep their lead; with nothing else claimable the review still runs.
-    backoff = 0.0
+    # While GitHub rejects an identity's content writes, a new GitHub review it would publish would
+    # do its model work and then sleep in the publication pacer, holding this slot for up to an hour.
+    # Offer those reviews after every other choice instead, so the slot repairs PRs or reviews on
+    # Forgejo meanwhile. Each PR publishes as the account or the review App (review_app.routes), and
+    # each has its own rejection window, so only the backed-off identity's reviews wait. Automatic
+    # bumps keep their lead; with nothing else claimable the review still runs.
+    held = None
     if any(name == "github" for name, _, _ in executable) and want(opts.only, "review"):
+        from . import review_app
         from .github_transport import publication_backoff
 
-        backoff = publication_backoff()
-        if backoff:
-            log(f"github: publication backoff for {int(backoff)}s; offering GitHub reviews after other work")
+        backoff = {False: publication_backoff(), True: review_app.publication_backoff()}
+        for app, seconds in backoff.items():
+            if seconds:
+                who = review_app.app_login() if app else "the account"
+                log(f"github: publication backoff for {who}, {int(seconds)}s; offering its reviews after other work")
+        if any(backoff.values()):
+
+            def held(worker, pr):
+                repository = getattr(worker.gh, "review_repository", worker.gh.repo)
+                return backoff[review_app.routes(repository, pr)] > 0
+
     # One choice per (landing tier, source), walked tier by tier across sources: a re-review on
     # either forge is offered before any fix, a fix before any first review (survey.LANDING_TIERS).
     choices = []
     for name, worker, result in executable:
         bumps = bump_prs(result)
+        waiting = set()
+        if held and name == "github":
+            # A priority-labelled PR's review shares the bumps' tier but still waits: it could not
+            # publish any sooner, and leads the waiting reviews once nothing else is claimable.
+            waiting = {c.pr for c in result.reviewable.actionable if c.pr not in bumps and held(worker, c.pr)}
+        publishable, unpublishable = result, None
+        if waiting:
+            # The review throttles judge the whole queue, so apply them before splitting it, as
+            # ordinary_round would have once, and recompute what is left to wait.
+            if not getattr(result, "_review_throttle_applied", False):
+                from .work_units import throttle_review
+
+                throttle_review(result, opts)
+                result._review_throttle_applied = True
+            waiting = {c.pr for c in result.reviewable.actionable} & waiting
+        if waiting:
+            publishable, unpublishable = (
+                _with_reviews(result, [c for c in result.reviewable.actionable if c.pr not in keep])
+                for keep in (waiting, {c.pr for c in result.reviewable.actionable} - waiting)
+            )
         tiers = {}
         for stage in stages:
             for candidate in result.kind(stage).actionable:
                 tiers.setdefault(landing_tier(stage, candidate, bumps), []).append(stage)
         for tier, tier_stages in tiers.items():
             tier_stages = list(dict.fromkeys(tier_stages))
-            if backoff and name == "github" and tier > 0 and "review" in tier_stages:
-                choices.append((tier, name, worker, result, ["review"], False, True))
-                tier_stages = [stage for stage in tier_stages if stage != "review"]
-                if not tier_stages:
-                    continue
+            if waiting and "review" in tier_stages:
+                reviews = [c.pr for c in result.reviewable.actionable if landing_tier("review", c, bumps) == tier]
+                if any(pr in waiting for pr in reviews):
+                    choices.append((tier, name, worker, unpublishable, ["review"], False, True))
+                    if all(pr in waiting for pr in reviews):
+                        tier_stages = [stage for stage in tier_stages if stage != "review"]
+                        if not tier_stages:
+                            continue
+            if tier == 0 and "review" in tier_stages and len(tier_stages) > 1:
+                # Bump repairs lead on every forge; tier-0 reviews (bumps' and priority-labelled
+                # PRs') follow them, so one forge's priority review never overtakes another's bump.
+                choices.append(
+                    (tier, name, worker, publishable, [s for s in tier_stages if s != "review"], False, False)
+                )
+                tier_stages = ["review"]
             if review_first and tier > 0 and "review" in tier_stages and not review_first_rank("review", tier):
-                choices.append((tier, name, worker, result, ["review"], True, False))
+                choices.append((tier, name, worker, publishable, ["review"], True, False))
                 tier_stages = [stage for stage in tier_stages if stage != "review"]
                 if not tier_stages:
                     continue
-            choices.append((tier, name, worker, result, tier_stages, False, False))
+            choices.append((tier, name, worker, publishable, tier_stages, False, False))
     complete = all(
         not value.github_failed and not value.dependency_wait and getattr(value, "target_inventory_available", True)
         for _, _, value in observations
@@ -271,14 +349,15 @@ def run_round(w, opts, *, use_fleet_focus=True):
         return (
             unpublishable,
             band,
+            band == 0 and item[4] == ["review"],
             not reviewing,
             tier if reviewing else 0,
             band == 1 and bool(preferred) and name != preferred,
             tier,
         )
 
-    for tier, name, worker, result, tier_stages, *_ in sorted(choices, key=order):
-        if name in execution_failed:
+    for tier, name, worker, result, tier_stages, _, unpublishable in sorted(choices, key=order):
+        if name in execution_failed or (priority_only and (tier != 0 or unpublishable)):
             continue
         selected = dataclasses.replace(opts, only=tier_stages, landing_tier=tier)
         try:
@@ -294,6 +373,9 @@ def run_round(w, opts, *, use_fleet_focus=True):
                 execution_failed.add(name)
             log(f"{name}: selected work deferred ({type(error).__name__}); checking the other source")
             continue
+    if priority_only:
+        # A source that is waiting is the focused round's to report; this pass only found nothing.
+        raise (ClaimCollision if collisions else NoEligibleWork)("no claimable priority work")
     destination = os.environ.get("TAUCETI_NEW_PR_FORGE", "github")
     # Partial discovery cannot prove that a roadmap target is unclaimed on the
     # other source. Existing PR review/repair above remains available.
@@ -410,3 +492,12 @@ def publish_native_reviews(cfg, prs=()):
         return False
     with activate(source, cfg):
         return pending(source, cfg, numbers=prs)
+
+
+def _with_reviews(survey, reviews):
+    """A shallow copy of `survey` whose review queue is `reviews`; other work kinds are shared."""
+    import copy
+
+    selected = copy.copy(survey)
+    selected.reviewable = dataclasses.replace(survey.reviewable, actionable=list(reviews))
+    return selected

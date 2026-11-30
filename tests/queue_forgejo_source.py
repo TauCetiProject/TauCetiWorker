@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Native source admission at parity with GitHub, recovery holds and qualified task metadata."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import copy
 import json
 import subprocess
@@ -131,6 +134,36 @@ class NativeSource(unittest.TestCase):
             {"id": i, "context": context, "status": state, "creator": {"id": creator[0], "login": creator[1]}}
             for i, context in enumerate(("build", "scope", "bump-guard"), 1)
         ]
+
+    def test_pull_head_is_fetched_from_the_branch_the_api_reports_only_at_that_head(self):
+        head, ref = "c" * 40, "refs/tauceti-queue/pulls/7"
+
+        fork = {"full_name": "writer/Math"}
+
+        def pull(head_sha="c" * 40, repo=fork):
+            return {"number": 7, "head": {"sha": head_sha, "ref": "feature", "repo": repo}}
+
+        for row, fetched in (
+            (pull(), True),
+            (pull(head_sha="d" * 40), False),  # the PR has moved on: its branch no longer holds `head`
+            (pull(repo=None), False),  # the head repository was deleted
+            ({"number": 7}, False),
+        ):
+            self.api.pull = Mock(return_value=row)
+            with self.subTest(row=row), patch.object(self.source, "fetch_branch") as branch:
+                self.assertEqual(self.source.fetch_pull_head("team/Math", 7, head, ref), fetched)
+            if fetched:
+                branch.assert_called_once_with(
+                    "team/Math", RepositoryRef(self.repository.forge, "writer/Math"), "feature", ref
+                )
+            else:
+                branch.assert_not_called()
+        self.api.pull = Mock(return_value=pull(repo={"full_name": "../escape"}))
+        with patch.object(self.source, "_git") as git, self.assertRaises(ValueError):
+            self.source.fetch_pull_head("team/Math", 7, head, ref)
+        git.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.source.fetch_pull_head("team/Math", 7, "not-a-sha", ref)
 
     def test_native_policy_requires_qualified_source_local_publishers(self):
         with self.assertRaises(ValueError):
@@ -393,6 +426,7 @@ class NativeSource(unittest.TestCase):
         def request(method, path, data=None, **kwargs):
             paths.append(path)
             self.assertIn("sort=recentupdate", path)
+            self.assertIn("stat=false", path)
             return copy.deepcopy(pages.get(int(path.rsplit("page=", 1)[1]), []))
 
         self.api.request = Mock(side_effect=request)

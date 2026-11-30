@@ -32,7 +32,6 @@ from .constants import (
     OPEN_PR_PAGE,
     TAUCETI,
 )
-from .review_diagnostics import public_diagnostic_quality
 
 
 def validate_github_account(value: str) -> str:
@@ -341,9 +340,9 @@ def _resolve_claims_repo() -> str:
     contributor's own fork.
 
     Canonical is deliberately not a candidate. Nobody outside the org can push there, and a claim repo
-    you cannot push to is worse than no claim at all: every `acquire` errors, every worker proceeds
-    unclaimed, and a fleet of four spends four subscriptions on one report. The fork always works, so
-    a brand-new operator de-duplicates within their own fleet on day one; CLAIMS then widens that to
+    you cannot push to is worse than no claim at all: every `acquire` errors, and every claimed task
+    (repairs, reviews, authoring, progress) defers until the namespace becomes writable. The fork
+    always works, so a brand-new operator de-duplicates within their own fleet on day one; CLAIMS then widens that to
     every operator, and is granted automatically on their first merged PR.
 
     `can_push` returning None (network, rate limit, or a private CLAIMS we cannot see) picks the fork:
@@ -355,9 +354,9 @@ def _resolve_claims_repo() -> str:
     try:
         fork = ensure_fork()
     except Die as e:
-        # Claims are [COOP]: never fail a round over one. Naming a repo we cannot push to leaves
-        # `acquire` erroring and every task proceeding unclaimed, which is exactly the old behaviour.
-        log(f"claims: no writable claim namespace ({e}) — rounds will proceed unclaimed")
+        # Never fail a round over the lookup itself. Naming a repo we cannot push to leaves `acquire`
+        # erroring, which defers each claimed task until the namespace becomes writable.
+        log(f"claims: no writable claim namespace ({e}) — claimed work will defer until one is")
         return CLAIMS
     log(
         f"claims: {fork} (your fork — de-duplicating within your own fleet; the shared namespace "
@@ -940,11 +939,19 @@ class GitHub:
         return transport.shared_read(["target_queue_landed", self.repo, number, branch], fetch, ttl=120)
 
     def issue_list(
-        self, repo: str, *, labels: list[str] | None = None, fields: list[str], state: str = "open", limit: int = 200
+        self,
+        repo: str,
+        *,
+        labels: list[str] | None = None,
+        fields: list[str],
+        state: str = "open",
+        limit: int = 200,
+        ttl: float = 120,
     ) -> list[dict]:
         """List issues in `repo` (explicit, since the client is bound to its own repo), filtered by
         ALL of `labels` (repeated --label = AND; gh handles slashes in label names). Each dict has
-        the requested `fields`. Raises GitHubError on failure."""
+        the requested `fields`; a direct read is shared on the host for `ttl` seconds. Raises
+        GitHubError on failure."""
         from .github_state import read
 
         if state == "open":
@@ -965,7 +972,7 @@ class GitHub:
                 raise GitHubError(f"gh issue list failed: {p.stderr.strip()}")
             return json.loads(p.stdout or "[]")
 
-        return transport.shared_read(["issue_list", repo, fields, labels, state, limit], fetch, ttl=120)
+        return transport.shared_read(["issue_list", repo, fields, labels, state, limit], fetch, ttl=ttl)
 
     def pr_view(self, pr: int, fields: list[str]) -> dict | None:
         from .github_state import read
@@ -1082,77 +1089,6 @@ class GitHub:
         ) as error:
             log(f"bump #{pr}: integration handoff unavailable; leaving it for a later round ({type(error).__name__})")
             return None
-
-    @staticmethod
-    def _stuck_issue_body(pr: int, reason: str, diagnostic: str = "") -> str:
-        detail = (
-            f"\n\nLatest allow-listed worker diagnostics:\n\n{diagnostic}"
-            if diagnostic
-            else "\n\nNo public worker diagnostic was retained."
-        )
-        return (
-            f"The autonomous worker cannot make progress on #{pr}: {reason}\n"
-            f"{detail}\n\n"
-            f"It can be neither merged (not all-green) nor auto-retired (its review rounds "
-            f"are not advancing). This issue calls for an infrastructure repair, not a one-off "
-            f"manual review. The worker re-checks each round and will close this issue's PR-side "
-            f"concern once #{pr} merges or is closed.\n\n"
-            f"<!--tauceti-review-stuck:{pr}-->"
-        )
-
-    def ensure_stuck_issue(self, pr: int, reason: str, diagnostic: str = "") -> None:
-        """Ensure a tracking issue exists for a PR the automation can't make progress on (a permanent
-        record so a human notices). An existing issue is updated when a later worker has a better
-        diagnostic. Deduped by an exact title: one open issue per stuck PR across the whole fleet.
-        Best-effort — a GitHub failure is non-fatal (the per-round warning still fires); never raises."""
-        title = f"Review stuck: PR #{pr}"
-        try:
-            p = self._gh(
-                [
-                    "issue",
-                    "list",
-                    "--repo",
-                    self.repo,
-                    "--state",
-                    "open",
-                    "--search",
-                    f'in:title "{title}"',
-                    "--json",
-                    "number,title,body",
-                ]
-            )
-            body = self._stuck_issue_body(pr, reason, diagnostic)
-            matches = []
-            if p.returncode == 0:
-                matches = [
-                    issue
-                    for issue in json.loads(p.stdout or "[]")
-                    if isinstance(issue, dict) and issue.get("title") == title
-                ]
-            if matches:
-                issue = matches[0]
-                existing_body = issue.get("body") if isinstance(issue.get("body"), str) else ""
-                # Keep equally useful peer reports stable, but let an actual diagnosis
-                # replace "review command failed". The comparison uses fixed public
-                # categories only; raw subprocess output never crosses this boundary.
-                has_public_diagnostic = "Latest allow-listed worker diagnostics:" in existing_body
-                better = public_diagnostic_quality(body) > public_diagnostic_quality(existing_body)
-                if existing_body != body and (not has_public_diagnostic or better):
-                    self._gh(
-                        [
-                            "issue",
-                            "edit",
-                            str(issue["number"]),
-                            "--repo",
-                            self.repo,
-                            "--body",
-                            body,
-                        ]
-                    )
-                return
-            self._gh(["issue", "create", "--repo", self.repo, "--title", title, "--body", body])
-        except Exception:
-            pass
 
     def rebase_requested(self, pr: int, head: str) -> bool:
         """A trusted sweep handoff for this exact head; stale requests spend no attempts."""
