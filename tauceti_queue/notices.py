@@ -30,8 +30,8 @@ TRIGGER = "bors"
 
 WAITING_WITHDRAWALS = {
     "head-changed": "a new commit was pushed. Approve the new head once its review is green",
-    "unapproved": "it was unapproved (`bors r-`)",
-    "cancelled": "it was cancelled (`bors cancel`)",
+    "unapproved": "it was unapproved (`gerat r-`)",
+    "cancelled": "it was cancelled (`gerat cancel`)",
     "review-unsafe": "the newest AI scoreboard for this head is not all-green",
     "closed": "the pull request was closed",
     "draft": "the pull request was converted to a draft",
@@ -131,7 +131,8 @@ def _status_text(view: dict[str, Any]) -> str:
         return "\n".join(lines)
     if item["state"] == "cancelled":
         why = WAITING_WITHDRAWALS.get(item.get("reason") or "", f"the merge queue withdrew it (`{item.get('reason')}`)")
-        return f"{PREFIX} the approval of `{head}` was withdrawn: {why}."
+        left = f", and it left staging batch {view['left_batch']}" if view.get("left_batch") else ""
+        return f"{PREFIX} the approval of `{head}` was withdrawn: {why}{left}."
     who = item.get("actor")
     command = item.get("command")
     by = f"{who} approved `{head}`" + (f" (`{command}`)" if command else "") if who else f"`{head}` was approved"
@@ -177,16 +178,23 @@ def withdraw_reply(typed: str, result: dict[str, Any] | None, url: str) -> str |
     if result.get("withdrawn"):
         head = short(result.get("head"))
         what = f"Approval of `{head}`" if head else "Approval"
-        return f":ok_hand: {what} withdrawn; this pull request has left the merge queue."
+        left = f"staging batch {result['batch_id']} and " if result.get("batch_id") else ""
+        return f":ok_hand: {what} withdrawn; this pull request has left {left}the merge queue."
     if result.get("reason") == "member":
         batch = result.get("batch_id")
         head = short(result.get("head"))
         where = f"staging batch {batch}" if batch else "a staging batch"
         lands = f" as `{head}`" if head else ""
+        why = str(result.get("why") or "sealed")
+        if why in ("sealed", "emergency"):
+            return (
+                f":-1: {TRIGGER} did not run `{TRIGGER} {typed}`: this pull request is in {where}, which is sealed "
+                f"(or being tested), so its membership is fixed, and it will land{lands} if the batch passes. "
+                f"To keep it out, ask a repository admin.\nLive progress: {url}"
+            )
         return (
-            f":-1: {TRIGGER} did not run `{TRIGGER} {typed}`: this pull request is in {where}, and a batch's "
-            f"membership is fixed, so it will land{lands} if the batch passes. To keep it out, ask a repository admin.\n"
-            f"Live progress: {url}"
+            f":-1: {TRIGGER} did not run `{TRIGGER} {typed}`: this pull request is in {where}, which the merge queue "
+            f"is working on right now, so it could not be taken out. Try again in a few minutes.\nLive progress: {url}"
         )
     return (
         f":-1: {TRIGGER} did not run `{TRIGGER} {typed}`: this pull request has no approval waiting in the merge queue."

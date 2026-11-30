@@ -482,7 +482,9 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
     def progress_link() -> str:
         setting = getattr(controller, "setting", None)
         template = setting("status_notice_url") if callable(setting) else None
-        return notices.progress_url(template, number)
+        # A comment read from Forgejo names the Forgejo repository (`mixed_sources.ForgejoCommandPort`).
+        forge = "forgejo" if getattr(controller, "repository", repo) != repo else "github"
+        return notices.progress_url(template, number, forge=forge)
 
     # Decision 263: a comment written with `gerat` is answered in `gerat`; every reply to a comment
     # written with `bors` says to use `gerat` in future.
@@ -558,13 +560,14 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
                 if text:
                     reply(text, key)
         elif command.kind in ("unapprove", "cancel"):
-            withdraw = controller.unapprove if command.kind == "unapprove" else controller.cancel
-            result = withdraw(
-                repo,
-                number,
-                context.actor_login,
-                **({"head_sha": pr.head_sha} if getattr(controller, "admission", None) is not None else {}),
-            )
+            head_kwargs = {"head_sha": pr.head_sha} if getattr(controller, "admission", None) is not None else {}
+            by_command = getattr(controller, "withdraw_by_command", None)
+            if callable(by_command) and not context.review_app:
+                # A person's `r-`/`cancel` may also take the PR out of an unsealed batch (decision 263).
+                result = by_command(repo, number, context.actor_login, kind=command.kind, **head_kwargs)
+            else:
+                withdraw = controller.unapprove if command.kind == "unapprove" else controller.cancel
+                result = withdraw(repo, number, context.actor_login, **head_kwargs)
             if replies_enabled():
                 text = notices.withdraw_reply(command.typed, result, progress_link())
                 if text:
