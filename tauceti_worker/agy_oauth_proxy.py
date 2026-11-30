@@ -440,7 +440,7 @@ def _safe_read_mailbox_json(path: Path) -> tuple[bool, dict[str, object] | None]
         return True, None
     try:
         obj = json.loads(raw.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return True, None
     return True, obj if isinstance(obj, dict) else None
 
@@ -914,7 +914,12 @@ class AgyOAuthMailboxProxy(_AgyOAuthBase):
                     if _path_exists_nofollow(reply_path):
                         seen_stems.add(stem)
                         continue
-                    safe, req = _safe_read_mailbox_json(Path(entry.path))
+                    try:
+                        safe, req = _safe_read_mailbox_json(Path(entry.path))
+                    except Exception:
+                        # For example RecursionError on deeply nested JSON: answer it as malformed
+                        # rather than let it end the only polling thread.
+                        safe, req = True, None
                     if not safe:
                         continue
                     seen_stems.add(stem)

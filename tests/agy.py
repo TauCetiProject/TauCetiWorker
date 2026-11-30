@@ -1384,6 +1384,14 @@ with tempfile.TemporaryDirectory() as d:
                     mc_bad == 400 and mc_after == 200 and mp_after.get("access_token") == "cached-fresh-at",
                 )
 
+                # Deeply nested JSON in the mailbox (RecursionError on parse) is answered, not fatal.
+                (mb_proxy.inbox_dir / ("deadbeef" * 4 + ".request")).write_bytes(b"[" * 8000 + b"]" * 8000)
+                dl_nest = time.time() + 5.0
+                while not (mb_proxy.outbox_dir / ("deadbeef" * 4 + ".reply")).exists() and time.time() < dl_nest:
+                    time.sleep(0.05)
+                mc_nest, _ = mb_tls_request(mb_req_cached)
+                check("Mailbox proxy survives deeply nested JSON", mc_nest == 200)
+
                 mb_proxy._cached_expiry_ts = time.time() + 120
                 mb_body_extra = urllib.parse.urlencode(
                     {
