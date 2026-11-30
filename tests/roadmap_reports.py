@@ -457,6 +457,7 @@ class Wiring(unittest.TestCase):
                 HEAD="b" * 40,
                 ROADMAP_CHECKOUT=tc.work_units.repair_roadmap_text(roadmap, bubble),
                 CLOSE_AUTHORITY="",
+                DESCRIPTION_COMMAND="",
             )
             self.assertIn("### Roadmap report", outcome)
             self.assertIn(words, outcome)
