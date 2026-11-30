@@ -77,23 +77,26 @@ class SourceGit(unittest.TestCase):
             fetches.append((args, kwargs))
             return subprocess.CompletedProcess([], 0, b"", b"")
 
-        with patch.object(self.source, "_git", side_effect=git):
-            self.source.fetch_branch("team/Math", fork, "feature/x", destination)
-        self.assertEqual(
-            fetches,
-            [
-                (
+        # The queue's staging refs, and the worker mergeability probe's private ones.
+        for target in (destination, "refs/mergeability/head"):
+            fetches.clear()
+            with patch.object(self.source, "_git", side_effect=git):
+                self.source.fetch_branch("team/Math", fork, "feature/x", target)
+            self.assertEqual(
+                fetches,
+                [
                     (
-                        "fetch",
-                        "--no-tags",
-                        "--no-recurse-submodules",
-                        "https://source.example/writer/Math.git",
-                        "+refs/heads/feature/x:" + destination,
-                    ),
-                    {"urls": ("https://source.example/writer/Math.git",)},
-                )
-            ],
-        )
+                        (
+                            "fetch",
+                            "--no-tags",
+                            "--no-recurse-submodules",
+                            "https://source.example/writer/Math.git",
+                            "+refs/heads/feature/x:" + target,
+                        ),
+                        {"urls": ("https://source.example/writer/Math.git",)},
+                    )
+                ],
+            )
         env = self.source._environment(("https://source.example/writer/Math.git",))
         self.assertEqual(env["GIT_CONFIG_COUNT"], "3")
         self.assertEqual(env["GIT_CONFIG_KEY_2"], "http.https://source.example/writer/Math.git.extraHeader")
@@ -109,6 +112,7 @@ class SourceGit(unittest.TestCase):
             (fork, "--upload-pack=evil", destination),
             (fork, "a..b", destination),
             (fork, "feature", "refs/heads/main"),
+            (fork, "feature", "refs/pull/7/head"),
         ):
             with (
                 self.subTest(head_repository=head_repository, branch=branch, target=target),

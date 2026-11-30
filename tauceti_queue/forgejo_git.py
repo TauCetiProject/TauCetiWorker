@@ -271,8 +271,8 @@ class ForgejoGitSource:
         if not isinstance(branch, str) or not branch or branch.startswith("-"):
             raise ValueError("invalid head branch")
         source, destination = self._ref("refs/heads/" + branch), self._ref(destination)
-        if not destination.startswith("refs/tauceti-queue/"):
-            raise ValueError("a head branch is fetched only into the queue's own refs")
+        if not destination.startswith(("refs/tauceti-queue/", "refs/mergeability/")):
+            raise ValueError("a head branch is fetched only into the queue's or mergeability probe's own refs")
         url = head_repository.clone_url
         with self._lock:
             self._bound(repo)

@@ -7,9 +7,25 @@ import os
 import subprocess
 from pathlib import Path
 
-from tauceti_tools.forge import ForgeError
+from tauceti_tools.forge import ForgeError, RepositoryRef
 
 from tauceti_queue.forgejo_git import ForgejoGitSource
+
+
+def _local_ref(git, ref):
+    """The commit `ref` names in the private store, or None when it is absent."""
+    try:
+        return git.local_ref_sha(ref)
+    except (ForgeError, ValueError):
+        return None
+
+
+def _has_commit(git, sha):
+    try:
+        git._commit(sha)
+        return True
+    except (ForgeError, ValueError):
+        return False
 
 
 def observe(source, state, number, expected_head):
@@ -45,17 +61,36 @@ def observe(source, state, number, expected_head):
                 timeout=30,
             )
         git = ForgejoGitSource(source.identity, source.api, clone, token=source.api._token)
-        # Retained local tips provide negotiation haves on the next fetch. The
-        # base repository's pull ref also covers heads authored in forks.
+        # Retained local tips provide negotiation haves on the next fetch. The head comes from the
+        # PR's head branch, which Forgejo's API reads too, never from `refs/pull/N/head`: Forgejo
+        # rewrites that ref in post-receive processing, which can fail and leave it on an old
+        # commit (TauCeti decision 245), so the fetched head would never match the API's.
         head_ref, base_ref = "refs/mergeability/head", "refs/mergeability/base"
         base_spec = f"+refs/heads/{row['base']['ref']}:{base_ref}"
+        # The retained base is reused while it is still the API's base: most probes share one.
+        base_specs = [] if _local_ref(git, base_ref) == base else [base_spec]
+        fetched_head = None
+        repository, branch = (row["head"].get("repo") or {}).get("full_name"), row["head"].get("ref")
         try:
-            git.fetch_refs(source.repo, [f"+refs/pull/{number}/head:{head_ref}", base_spec])
+            if not isinstance(repository, str) or not isinstance(branch, str):
+                raise ForgeError("the PR's head repository or branch is unavailable")
+            if repository.casefold() == source.repo.casefold():
+                git.fetch_refs(source.repo, [f"+refs/heads/{branch}:{head_ref}", *base_specs])
+            else:
+                if base_specs:
+                    git.fetch_refs(source.repo, base_specs)
+                head_repository = RepositoryRef(source.repository.forge, repository)
+                git.fetch_branch(source.repo, head_repository, branch, head_ref)
             fetched_head = git.local_ref_sha(head_ref)
         except ForgeError:
-            # A fork PR can lack its pull ref (a restore drops them until the fork branch is
-            # pushed again) while the base repository still serves its exact head commit.
-            git.fetch_refs(source.repo, [head, base_spec])
+            pass  # a deleted head branch or fork; the exact head commit is fetched below
+        if fetched_head != head:
+            # The branch moved on since the API read, or is gone, while the base repository can
+            # still serve the exact head commit (unless a branch fetch already brought it).
+            base_specs = [] if _local_ref(git, base_ref) == base else [base_spec]
+            missing = [] if _has_commit(git, head) else [head]
+            if missing or base_specs:
+                git.fetch_refs(source.repo, [*missing, *base_specs])
             fetched_head = head
         if (fetched_head, git.local_ref_sha(base_ref)) != key:
             return "UNKNOWN"
