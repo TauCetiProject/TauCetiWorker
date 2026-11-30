@@ -2767,8 +2767,16 @@ def _do_fixlike(
             if merge.returncode:
                 subprocess.run(["git", "-C", str(co), "merge", "--abort"], capture_output=True, timeout=60)
                 log(f"  {label} #{pr}: merge-validation merge conflicted; validating bare head instead")
+            elif label in {"rebase", "bump"}:
+                # These rounds integrate main by rule; their pushes already carry main.
+                log(f"  {label} #{pr}: merge-validation active; round type integrates main, push rules unchanged")
             else:
-                log(f"  {label} #{pr}: merge-validation enabled; validating head merged onto origin/main")
+                merge_oid = subprocess.run(
+                    ["git", "-C", str(co), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30
+                ).stdout.strip()
+                os.environ["TAUCETI_MV_BASE"] = checked
+                os.environ["TAUCETI_MV_MERGE"] = merge_oid
+                log(f"  {label} #{pr}: merge-validation active; git-safe-push will transplant agent commits onto the bare head")
         # A newer CI-retry commit has no failure to repair yet. Re-survey it
         # instead of launching a paid repair selected for the previous head.
         if (

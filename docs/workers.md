@@ -138,9 +138,10 @@ Set `TAUCETI_MERGE_VALIDATION=1` in a worker's environment to validate each PR h
 GitHub's `pull_request` CI builds. After the round checks out the PR head, the worker fetches
 `origin/main` and creates a local merge commit before the agent starts; if the merge conflicts,
 the merge is aborted and the round validates the bare head instead (logged either way). The
-merge is local-only round work: rounds that integrate main already do so as part of their normal
-rebase/repair work, and no push behavior changes — a round pushes only what its existing rules
-would push anyway. Default off. The operator benefit is cache efficiency: the merged tree shares
+local merge commit itself is never pushed: `git-safe-push` transplants the agent's own commits
+onto the pre-merge bare head (in-core cherry-pick, no worktree access) and refuses the push when
+they do not apply cleanly, so the round falls back to a bare-head repair. Round types whose rules
+already integrate main (`rebase`, `bump`) push exactly as before. Default off. The operator benefit is cache efficiency: the merged tree shares
 almost all modules with the warm canonical main build, so the per-round private build diff shrinks
 to the PR's own modules.
 

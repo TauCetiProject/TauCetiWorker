@@ -62,6 +62,45 @@ fi
 # 2) Branch-level CAS push. expected="" ⇒ create-only; else must still equal the observed oid.
 # Resolve HEAD once: the oid pushed is the oid later recorded as published, even if HEAD moves.
 OID="$(git rev-parse --verify "${TAUCETI_PUSH_OID:-HEAD}^{commit}")" || infra_die "publication does not name a commit"
+
+# Merge-validation transplant: when the worker merged the PR head onto origin/main for
+# validation (TAUCETI_MV_BASE = pre-merge bare head, TAUCETI_MV_MERGE = local merge commit),
+# publish only the agent's own commits, transplanted onto the bare head — the local merge
+# commit itself must never be pushed. Each commit is cherry-picked in-core with
+# `git merge-tree --write-tree` (no worktree access); any conflict refuses the push, and the
+# round falls back to a bare-head repair. Round types whose rules already integrate main
+# (rebase/bump) never have these variables set and push exactly as before.
+if [[ -n "${TAUCETI_MV_BASE:-}" && -n "${TAUCETI_MV_MERGE:-}" ]]; then
+    if [[ "$OID" == "$TAUCETI_MV_MERGE" ]]; then
+        die "merge-validation: nothing to publish beyond the local validation merge; the merge itself is never pushed"
+    fi
+    if git merge-base --is-ancestor "$TAUCETI_MV_MERGE" "$OID" 2>/dev/null; then
+        CUR="$TAUCETI_MV_BASE"
+        TRANSPLANTED=()
+        while IFS= read -r C; do
+            CPARENT="$(git rev-parse --verify "$C^1" 2>/dev/null)" || infra_die "transplant cannot read $C"
+            # merge-tree cherry-pick: apply (C - C^) onto CUR entirely in-core
+            unset GIT_CHERRY_PICK_HEAD 2>/dev/null || true
+            MT_OUT="$(git merge-tree --write-tree --merge-base="$CPARENT" "$CUR" "$C" 2>/dev/null)"
+            if [[ $? -ne 0 || -z "$MT_OUT" ]]; then
+                git update-ref -d "refs/tauceti/mv-transplant-tmp" 2>/dev/null || true
+                die "merge-validation: agent commit ${C:0:12} does not transplant onto the bare head; refusing push — round falls back to a bare-head repair"
+            fi
+            MT_TREE="$(printf '%s\n' "$MT_OUT" | head -1)"
+            MSG="$(git log -1 --format=%B "$C")"
+            GIT_AUTHOR_NAME="$(git log -1 --format=%an "$C")"             GIT_AUTHOR_EMAIL="$(git log -1 --format=%ae "$C")"             GIT_AUTHOR_DATE="$(git log -1 --format=%aI "$C")"             GIT_COMMITTER_NAME="$(git log -1 --format=%cn "$C")"             GIT_COMMITTER_EMAIL="$(git log -1 --format=%ce "$C")"             GIT_COMMITTER_DATE="$(git log -1 --format=%cI "$C")"                 NEWCOMMIT="$(git commit-tree "$MT_TREE" -p "$CUR" -m "$MSG")" || infra_die "transplant commit-tree failed"
+            CUR="$NEWCOMMIT"
+            TRANSPLANTED+=("$C")
+        done < <(git rev-list --reverse --no-merges "$TAUCETI_MV_MERGE".."$OID")
+        if [[ ${#TRANSPLANTED[@]} -eq 0 ]]; then
+            die "merge-validation: no non-merge agent commits to publish; refusing to push the validation merge"
+        fi
+        echo "git-safe-push: merge-validation transplant: publishing ${#TRANSPLANTED[@]} agent commit(s) onto bare head ${TAUCETI_MV_BASE:0:12} (validation merge ${TAUCETI_MV_MERGE:0:12} excluded)" >&2
+        OID="$CUR"
+    else
+        echo "git-safe-push: merge-validation: HEAD is not descended from the validation merge; pushing as-is" >&2
+    fi
+fi
 DEST="$REF"
 [[ "$DEST" == refs/* ]] || DEST="refs/heads/$REF"
 echo "git-safe-push: $REMOTE ${OID:0:12}:$REF (--force-with-lease=$REF:${EXPECT:-<create-only>})" >&2
