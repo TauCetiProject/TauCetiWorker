@@ -4713,7 +4713,7 @@ class WithdrawByCommand(ControllerCase):
         self.assertEqual(
             notice["body"],
             f"**Merge queue (gerat):** the approval of `{heads[102][:7]}` was withdrawn: it was unapproved "
-            f"(`bors r-`), and it left staging batch {batch['id']}.",
+            f"(`gerat r-`), and it left staging batch {batch['id']}.",
         )
         self.assertNotIn("bors-staging", self.github.labels.get(102, set()))
         self.assertIn("bors-staging", self.github.labels.get(103, set()))
