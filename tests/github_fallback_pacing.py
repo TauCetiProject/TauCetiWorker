@@ -142,6 +142,40 @@ class FallbackPacing(unittest.TestCase):
             self.assertAlmostEqual(delay, i / rate, places=3)
         self.assertEqual(len(self.sent()), tr.FALLBACK_BURST + 10)
 
+    def test_credential_store_reads_are_paced_on_a_shared_bucket(self):
+        # gh logged in through its credential store: no token in the environment, no quota scope.
+        os.environ.pop("GH_TOKEN", None)
+        os.environ.pop("GITHUB_TOKEN", None)
+        self.assertIsNone(tr.scope())
+        clock = Clock()
+        with patch.object(tr.time, "time", clock.time):
+            tr.note_fallback()
+        results = [self.run_gh(clock, "api", "user", wait=True) for _ in range(tr.FALLBACK_BURST + 2)]
+        self.assertTrue(all(p.returncode == 0 for p in results))
+        self.assertEqual(len(self.sent()), tr.FALLBACK_BURST + 2)
+        # Past the burst the reads are paced, on the bucket every such caller shares.
+        self.assertEqual(len(clock.sleeps), 2)
+        self.assertTrue((tr.root() / "fallback-pacing" / tr.FALLBACK_UNSCOPED / "core.json").exists())
+
+    def test_an_ungranted_slot_with_no_wait_cannot_spin(self):
+        clock = Clock()
+        with patch.object(tr.time, "time", clock.time):
+            tr.note_fallback()
+        os.environ["TAUCETI_GH_PROXY_WAIT"] = "5"
+        # The wait ceiling reads the monotonic clock: let the paced sleeps advance it too.
+        with (
+            patch.object(tr, "fallback_slot", return_value=(0.0, False)) as slot,
+            patch.object(tr.time, "monotonic", clock.time),
+        ):
+            p = self.run_gh(clock, "api", "user")
+        self.assertEqual(p.returncode, 1)
+        self.assertTrue(p.github_before_request)
+        self.assertIn("fallback read pacing", p.stderr)
+        self.assertEqual(self.sent(), [])
+        # One second a turn until the five-second ceiling, then a visible refusal.
+        self.assertLessEqual(slot.call_count, 6)
+        self.assertEqual(set(clock.sleeps), {1.0})
+
     def test_fast_failing_reader_is_refused_past_its_wait(self):
         clock = Clock(advance=False)
         with patch.object(tr.time, "time", clock.time):

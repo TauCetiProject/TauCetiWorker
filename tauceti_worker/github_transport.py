@@ -750,6 +750,7 @@ FALLBACK_WINDOW = 120  # Seconds a service fallback keeps direct reads paced.
 FALLBACK_BURST = 20  # Requests a host may send at once before pacing.
 FALLBACK_RESERVE = 200  # Requests per bucket kept for writes and service-independent reads.
 FALLBACK_NOWAIT = 60  # Longest pacing sleep for a caller that otherwise fails fast on quota.
+FALLBACK_UNSCOPED = "unscoped"  # Bucket for callers whose credential gives no quota scope.
 DEFAULT_LIMIT = 5000  # GitHub's hourly user quota, assumed before a response reports one.
 
 
@@ -806,8 +807,10 @@ def opaque_buckets(args) -> tuple[str, ...]:
 
 
 def _fallback_path(env, resource):
-    identity = quota_scope(scope(env))
-    return root() / "fallback-pacing" / identity / (resource + ".json") if identity else None
+    # gh can authenticate from its credential store, with no token in the environment and so no
+    # quota scope. Those callers still spend quota: pace them together on one host bucket.
+    identity = quota_scope(scope(env)) or FALLBACK_UNSCOPED
+    return root() / "fallback-pacing" / identity / (resource + ".json")
 
 
 def fallback_slot(env, resource, max_delay):
@@ -820,8 +823,6 @@ def fallback_slot(env, resource, max_delay):
     `max_delay` reserves nothing either.
     """
     path = _fallback_path(env, resource)
-    if path is None:
-        return 0.0, False
     share = _float_env("TAUCETI_GH_FALLBACK_SHARE", 0.5, 0.01, 1.0)
     try:
         with locked(path.with_suffix(".lock"), timeout=5):
@@ -868,9 +869,9 @@ def fallback_charge(env, records, resource, reserved):
     if reserved:
         spent[resource] = spent.get(resource, 0) - 1
     for bucket, extra in spent.items():
-        path = _fallback_path(env, bucket) if extra > 0 and re.fullmatch(r"[a-z_-]+", bucket) else None
-        if path is None:
+        if extra <= 0 or not re.fullmatch(r"[a-z_-]+", bucket):
             continue
+        path = _fallback_path(env, bucket)
         try:
             with locked(path.with_suffix(".lock"), timeout=5):
                 try:
@@ -1207,6 +1208,10 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
             limit = ceiling - (time.monotonic() - started)
             budget = max(0, limit if wait else min(FALLBACK_NOWAIT, limit)) if retry_reads() else 0
             delay, granted = fallback_slot(effective, resource, budget)
+            if not granted and delay <= 0:
+                # Nothing reserved and nothing to wait for would ask again at once, forever, without
+                # sending the request. Wait a moment, so the ceiling below still ends the loop.
+                delay = 1.0
             if delay > budget:
                 retry = time.time() + max(1, min(delay, 3600))
                 record_block(resource, int(retry) + 1, scope(effective))
