@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """The queue publisher's snapshots must pass the live-CI receiver's own frame validation.
 
-The receiver (TauCetiCI `services/live-ci/src/operations-model.ts`) accepts only the public fields
-it lists, and rejects a whole snapshot that carries any other. From 27 to 29 Nov 2026 the publisher
-sent three settings the receiver did not list, and every snapshot was rejected for 42 hours
-(https://github.com/TauCetiProject/TauCetiCI/pull/105). This module builds snapshots with the real
-projection and framing code from a fixture queue and runs the receiver's validator on every frame.
+The receiver (TauCetiCI `services/live-ci/src/operations-model.ts`) publishes only the public fields
+it lists. Until 30 Nov 2026 it rejected a whole snapshot that carried any other: from 27 to 29 Nov the
+publisher sent three settings the receiver did not list, and every snapshot was rejected for 42 hours
+(https://github.com/TauCetiProject/TauCetiCI/pull/105). The receiver now drops an unlisted field
+(never storing or publishing it) and commits the rest, so a failure here about a dropped field is an
+early warning that a new field is not shown yet, not a frozen queue view. This module builds
+snapshots with the real projection and framing code from a fixture queue and runs the receiver's
+validator on every frame.
 
 `tests/fixtures/live-ci/operations-model.ts` is a vendored copy of the receiver's model, not a
 second schema: the `live-ci-contract` CI job compares it with TauCetiCI main. A field the
@@ -48,7 +51,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "live-ci"
 MODEL = FIXTURES / "operations-model.ts"
 VALIDATE = FIXTURES / "validate.mjs"
 PROJECT = "TauCetiProject/TauCeti"
-MODEL_REVISION = "50303d07"  # TauCetiCI commit the vendored model was copied from
+MODEL_REVISION = "e8ec6a50"  # TauCetiCI commit the vendored model was copied from
 SOURCE = {"id": "00000000-0000-4000-8000-000000000001", "epoch": 1_764_000_000_000}
 
 
@@ -194,12 +197,18 @@ staging_order = ["chris", "namespace", "github"]
         self.assertIn(("events", gone, None), [(c["collection"], c["id"], c["value"]) for c in changes])
         self.assertEqual(verdicts(delta), [None] * len(delta))
 
-    def test_the_receiver_rejects_a_field_it_does_not_list(self):
-        # The harness itself: a setting the receiver lacks fails the last frame, as on 27 Nov.
+    def test_the_receiver_drops_a_field_it_does_not_list(self):
+        # The harness itself: a setting the receiver lacks is named on the last frame.
         observation = self.observation()
         observation["settings"]["not_a_receiver_setting"] = True
         frames = self.frames(observation)
-        self.assertEqual(verdicts(frames)[-1], "Unknown public field")
+        self.assertEqual(verdicts(frames)[-1], "the receiver will drop field metadata.settings.not_a_receiver_setting")
+
+    def test_the_receiver_still_rejects_an_invalid_listed_field(self):
+        observation = self.observation()
+        observation["settings"]["parallel_check_enabled"] = "yes"
+        frames = self.frames(observation)
+        self.assertEqual(verdicts(frames)[-1], "Invalid staging flag")
 
 
 if __name__ == "__main__":
