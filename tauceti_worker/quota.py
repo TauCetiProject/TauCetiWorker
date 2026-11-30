@@ -1272,6 +1272,21 @@ def mirror_creds(cfg: Config) -> None:
             rt_key="refresh_token",
             rt_placeholder=CODEX_RT_PLACEHOLDER,
         )
+    iso_agy = cfg.home / ".gemini" / "antigravity-cli"
+    src_agy = _read_marker(iso_agy / ".tauceti-creds-source")
+    if src_agy:
+        sd = _read_json_file(Path(src_agy) / "antigravity-oauth-token")
+        stok = _as_dict(_as_dict(sd).get("token")).get("access_token")
+        if isinstance(stok, str) and stok:
+            dst = iso_agy / "antigravity-oauth-token"
+            dd = _read_json_file(dst) or {}
+            dtok = _as_dict(dd.get("token")).get("access_token")
+            if dtok != stok or dd.get("id_token_email") != sd.get("id_token_email"):
+                dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                try:
+                    _write_json_atomic(dst, sd)
+                except OSError:
+                    pass
 
 
 def _jwt_claims(token: str | None) -> dict:
@@ -1523,6 +1538,7 @@ class Quota:
             value = {"source": str(source)}
             inst = source / "installation_id"
             state = source / "jetski_state.pbtxt"
+            tok = source / "antigravity-oauth-token"
             if _safe_exists(inst):
                 try:
                     value["installation_id"] = inst.read_text(encoding="utf-8", errors="replace").strip()
@@ -1530,6 +1546,12 @@ class Quota:
                     pass
             if _safe_exists(state):
                 value["has_state"] = True
+            if _safe_exists(tok):
+                value["has_oauth_token"] = True
+                tok_data = _as_dict(reader(tok))
+                email = tok_data.get("id_token_email")
+                if isinstance(email, str) and email:
+                    value["id_token_email"] = email
         else:
             source = self._codex_creds_source()
             value = reader(source / "auth.json")
@@ -2713,7 +2735,16 @@ class Quota:
                 part = inst.read_text(encoding="utf-8", errors="replace").strip() or None
             except OSError:
                 part = None
-        return self._fingerprint(part, str(src))
+        tok_part = None
+        tok_data = _as_dict(_read_json_file(src / "antigravity-oauth-token"))
+        email = tok_data.get("id_token_email")
+        if isinstance(email, str) and email:
+            tok_part = email
+        else:
+            access_tok = _as_dict(tok_data.get("token")).get("access_token")
+            if isinstance(access_tok, str) and access_tok:
+                tok_part = self._fingerprint(access_tok)
+        return self._fingerprint(part, tok_part, str(src))
 
     def _cached_agy(self, fp: str | None) -> tuple[dict, float] | None:
         entry = self._cached_entry("agy", fp)
@@ -2760,16 +2791,9 @@ class Quota:
         if getattr(self, "_cache_only", False):
             raise LocalUsageUnavailable
         self._usage_attempted = getattr(self, "_usage_attempted", set()) | {"agy"}
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k
-            not in ("CLAUDE_CODE_OAUTH_TOKEN", "TAUCETI_CLAUDE_USAGE_CREDENTIALS", "TAUCETI_CLAUDE_USAGE_OPERATOR_HOME")
-        }
-        agy_home = (env.get("TAUCETI_AGY_HOME") or "").strip()
-        cur_home = Path(env.get("HOME", os.path.expanduser("~")))
-        if agy_home and not _safe_exists(cur_home / ".gemini" / "antigravity-cli" / "jetski_state.pbtxt"):
-            env["HOME"] = agy_home
+        from .agents import agy_process_env
+
+        env = agy_process_env(dict(os.environ))
         raw_cmd = os.environ.get("TAUCETI_AGY_CMD")
         base = shlex.split(raw_cmd if raw_cmd is not None else AGY_CMD) or ["agy"]
         observed_at = time.time()

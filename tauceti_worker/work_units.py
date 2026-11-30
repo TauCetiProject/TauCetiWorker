@@ -2118,6 +2118,10 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             claude_model = _claude_review_model(reviewers)
             km = _kiro_review_model(reviewers)
             am = _agy_review_model(reviewers)
+            if am:
+                from . import agents as _agents
+
+                _agents._ensure_isolated_agy_auth(w.cfg.home)
             from .retention import review_workspace
 
             # A share of GitHub reviews publishes as the review App, a second GitHub identity with

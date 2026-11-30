@@ -28,7 +28,7 @@ if TYPE_CHECKING:  # annotations only; importing at runtime would invert the lay
     from .work_units import RoundOpts, Worker
 
 from . import build_caches
-from .agy_oauth_proxy import AGY_OAUTH_NO_PROXY, AgyOAuthProxy, start_agy_oauth_proxy
+from .agy_oauth_proxy import AGY_OAUTH_NO_PROXY, AgyOAuthMailboxProxy, AgyOAuthProxy, start_agy_oauth_proxy
 from .config import Config, Die, NoProgress, log, warn_red
 from .constants import (
     AGY_CMD,
@@ -472,21 +472,98 @@ def validate_kiro_model_access(cfg: Config, profile: AuthoringProfile) -> Author
     return profile
 
 
+def _agy_auth_dir(home: Path) -> Path:
+    return home / ".gemini" / "antigravity-cli"
+
+
+def _agy_has_auth_files(agy_dir: Path) -> bool:
+    return _safe_exists(agy_dir / "antigravity-oauth-token") or _safe_exists(agy_dir / "jetski_state.pbtxt")
+
+
+def _write_agy_token_atomic(dst: Path, raw: str) -> None:
+    gem_dir = dst.parent.parent
+    gem_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(gem_dir, 0o700)
+    dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(dst.parent, 0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=dst.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(raw)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _ensure_isolated_agy_auth(home: Path) -> None:
+    """Lazy-seed Antigravity credentials into an isolated worker HOME without exposing real HOME."""
+    iso_agy = _agy_auth_dir(home)
+    marker = iso_agy / ".tauceti-creds-source"
+    if not _safe_exists(marker):
+        return
+    try:
+        marker_text = marker.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        marker_text = ""
+    src_dir = Path(marker_text) if marker_text else None
+    tok_dst = iso_agy / "antigravity-oauth-token"
+    if not _safe_exists(tok_dst):
+        copied = False
+        if src_dir is not None:
+            tok_src = src_dir / "antigravity-oauth-token"
+            try:
+                if _safe_exists(tok_src):
+                    raw = _parse_agy_token_json(tok_src.read_text(encoding="utf-8", errors="replace"))
+                    if raw is not None:
+                        _write_agy_token_atomic(tok_dst, raw)
+                        copied = True
+            except OSError:
+                pass
+        if not copied:
+            kr_tok = _agy_keyring_token()
+            if kr_tok is not None:
+                try:
+                    _write_agy_token_atomic(tok_dst, kr_tok)
+                except OSError:
+                    pass
+    if src_dir is not None:
+        for name in _AGY_STAGE_META_FILES:
+            dst = iso_agy / name
+            src = src_dir / name
+            if not _safe_exists(dst) and _safe_exists(src):
+                try:
+                    shutil.copyfile(src, dst)
+                    os.chmod(dst, 0o600)
+                except OSError:
+                    pass
+
+
 def agy_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Environment for `agy` subprocesses, preserving real HOME via TAUCETI_AGY_HOME."""
+    """Environment for `agy` subprocesses, keeping isolated worker HOMEs clean."""
     out = _without_usage_credentials(dict(os.environ if env is None else env))
     agy_home = (out.get("TAUCETI_AGY_HOME") or "").strip()
     cur_home = Path(out.get("HOME", os.path.expanduser("~")))
-    agy_dir = cur_home / ".gemini" / "antigravity-cli"
-    if agy_home and not (
-        _safe_exists(agy_dir / "antigravity-oauth-token") or _safe_exists(agy_dir / "jetski_state.pbtxt")
-    ):
+    _ensure_isolated_agy_auth(cur_home)
+    cur_agy = _agy_auth_dir(cur_home)
+    # Isolated worker HOMEs carry .tauceti-creds-source; never repoint HOME back to real HOME.
+    if _safe_exists(cur_agy / ".tauceti-creds-source"):
+        return out
+    if agy_home and not _agy_has_auth_files(cur_agy) and _agy_has_auth_files(_agy_auth_dir(Path(agy_home))):
         out["HOME"] = agy_home
     return out
 
 
 def _agy_model_ids(stdout: str) -> set[str]:
-    """Extract exact model ids from `agy models` text output."""
+    """Extract exact model ids from `agy models` text output.
+
+    `agy models` accepts only `-h`/`--help` (no `--output-format json`), and
+    `agy -p /model --output-format json` reports only the single default model.
+    """
     ignored = {"id", "model", "models", "name", "available", "description", "alias", "default"}
     found: set[str] = set()
     for line in (stdout or "").splitlines():
@@ -2253,8 +2330,6 @@ AGY_BUBBLE_DOMAINS = (
     "daily-cloudcode-pa.googleapis.com",
     "cloudcode-pa.googleapis.com",
     "jetski-webchannel.googleapis.com",
-    "oauth2.googleapis.com",
-    "www.googleapis.com",
 )
 _AGY_BUBBLE_MIN_TOKEN_TTL_S = 2700
 _AGY_STAGE_META_FILES = ("installation_id", "jetski_state.pbtxt", "jetbox_summaries_proto.pb")
@@ -2778,26 +2853,26 @@ def _resolve_agy_bubble_binary() -> Path:
     return resolved
 
 
-def _stage_agy_creds_for_bubble(cfg: Config) -> Path:
-    """Stage Antigravity's OAuth token and state inside a mode-0700 host parent for unshifted Incus reads."""
-    cfg.state.mkdir(parents=True, exist_ok=True)
-    for stale in cfg.state.glob("bubble-agy-seed-*"):
-        shutil.rmtree(stale, ignore_errors=True)
-    token = _read_agy_oauth_token(cfg)
-    if token is None:
-        raise Die(
-            "Antigravity (--agent agy) with --bubble requires an OAuth credential "
-            "(sign in with `agy` on the host keyring, or provide "
-            "$TAUCETI_AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token)"
-        )
-    token = _refresh_agy_oauth_token_for_bubble(token)
-    seed_root = Path(tempfile.mkdtemp(prefix="bubble-agy-seed-", dir=cfg.state))
-    os.chmod(seed_root, 0o700)
-    agy_home = seed_root / "agy-home"
-    agy_home.mkdir(mode=0o755)
+def _strip_agy_refresh_token(raw: str) -> str:
+    """Remove any long-lived refresh_token from an Antigravity OAuth JSON payload."""
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    if isinstance(parsed, dict) and isinstance(parsed.get("token"), dict):
+        tok = dict(parsed["token"])
+        tok.pop("refresh_token", None)
+        parsed = {**parsed, "token": tok}
+        return json.dumps(parsed)
+    return raw
+
+
+def _write_staged_agy_home(cfg: Config, agy_home: Path, token_json: str) -> None:
+    """Write staged Antigravity OAuth JSON and non-secret metadata files into `agy_home`."""
+    agy_home.mkdir(mode=0o755, parents=True, exist_ok=True)
     os.chmod(agy_home, 0o755)
     tok_path = agy_home / "antigravity-oauth-token"
-    tok_path.write_text(token, encoding="utf-8")
+    tok_path.write_text(token_json, encoding="utf-8")
     os.chmod(tok_path, 0o644)
     src_dir = _agy_source_auth_dir(cfg)
     for name in _AGY_STAGE_META_FILES:
@@ -2809,6 +2884,29 @@ def _stage_agy_creds_for_bubble(cfg: Config) -> Path:
                 os.chmod(dst, 0o644)
         except OSError:
             pass
+
+
+def _stage_agy_creds_for_bubble(cfg: Config, *, strip_refresh: bool = True, raw_token: str | None = None) -> Path:
+    """Stage Antigravity's OAuth token (without refresh_token) and state in a mode-0700 host parent."""
+    cfg.state.mkdir(parents=True, exist_ok=True)
+    for stale in cfg.state.glob("bubble-agy-seed-*"):
+        shutil.rmtree(stale, ignore_errors=True)
+    if raw_token is None:
+        token = _read_agy_oauth_token(cfg)
+        if token is None:
+            raise Die(
+                "Antigravity (--agent agy) with --bubble requires an OAuth credential "
+                "(sign in with `agy` on the host keyring, or provide "
+                "$TAUCETI_AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token)"
+            )
+        token = _refresh_agy_oauth_token_for_bubble(token)
+    else:
+        token = raw_token
+    if strip_refresh:
+        token = _strip_agy_refresh_token(token)
+    seed_root = Path(tempfile.mkdtemp(prefix="bubble-agy-seed-", dir=cfg.state))
+    os.chmod(seed_root, 0o700)
+    _write_staged_agy_home(cfg, seed_root / "agy-home", token)
     return seed_root
 
 
@@ -2822,14 +2920,36 @@ def agent_cred_flags(work_model: str) -> list[str]:
 
 
 def _agy_oauth_proxy_setup_shell() -> str:
-    """Shell snippet starting the in-container loopback OAuth proxy forwarder when mounted."""
+    """Shell snippet starting the in-container OAuth proxy/mailbox bridge and CA bundle."""
     return (
+        '_agy_ca_src=""; _agy_pf=""; _agy_leaf_ca=""; '
         "if [ -S /opt/agy-oauth-proxy/p.sock ] && [ -f /opt/round/agy_oauth_proxy.py ]; then "
-        "python3 /opt/round/agy_oauth_proxy.py forward /opt/agy-oauth-proxy/p.sock /tmp/tauceti-agy-proxy.url "
+        '_agy_pf="$(mktemp /tmp/tauceti-agy-proxy.XXXXXX)"; '
+        'python3 /opt/round/agy_oauth_proxy.py forward /opt/agy-oauth-proxy/p.sock "$_agy_pf" '
         ">/dev/null 2>&1 & "
-        '_i=0; while [ ! -s /tmp/tauceti-agy-proxy.url ] && [ "$_i" -lt 50 ]; do '
+        '_agy_ca_src="/opt/agy-oauth-proxy/ca.pem"; '
+        "elif [ -d /opt/agy-oauth-proxy/inbox ] && [ -d /opt/agy-oauth-proxy/outbox ] "
+        "&& [ -f /opt/round/agy_oauth_proxy.py ]; then "
+        '_agy_pf="$(mktemp /tmp/tauceti-agy-proxy.XXXXXX)"; '
+        '_agy_leaf_ca="$(mktemp /tmp/tauceti-agy-leaf-ca.XXXXXX)"; '
+        "python3 /opt/round/agy_oauth_proxy.py mailbox-bridge "
+        '/opt/agy-oauth-proxy/inbox /opt/agy-oauth-proxy/outbox "$_agy_pf" "$_agy_leaf_ca" '
+        ">/dev/null 2>&1 & "
+        '_agy_ca_src="$_agy_leaf_ca"; '
+        "fi; "
+        'if [ -n "$_agy_pf" ]; then '
+        '_i=0; while [ ! -s "$_agy_pf" ] && [ "$_i" -lt 100 ]; do '
         "sleep 0.05; _i=$((_i+1)); done; "
-        'if [ -s /tmp/tauceti-agy-proxy.url ]; then export TAUCETI_AGY_OAUTH_PROXY="$(cat /tmp/tauceti-agy-proxy.url)"; fi; '
+        'if [ -s "$_agy_pf" ]; then export TAUCETI_AGY_OAUTH_PROXY="$(cat "$_agy_pf")"; fi; '
+        'rm -f "$_agy_pf"; '
+        'if [ -n "$_agy_ca_src" ] && [ -s "$_agy_ca_src" ]; then '
+        '_agy_ca="$(mktemp /tmp/tauceti-agy-ca.XXXXXX)"; '
+        '{ if [ -r /etc/ssl/certs/ca-certificates.crt ]; then cat /etc/ssl/certs/ca-certificates.crt; printf "\\n"; fi; '
+        'cat "$_agy_ca_src"; } > "$_agy_ca"; '
+        'chmod 600 "$_agy_ca"; '
+        'export TAUCETI_AGY_OAUTH_CA_FILE="$_agy_ca"; '
+        "fi; "
+        'if [ -n "$_agy_leaf_ca" ]; then rm -f "$_agy_leaf_ca"; fi; '
         "fi"
     )
 
@@ -2863,11 +2983,29 @@ def agent_inner_cmd(profile: AuthoringProfile | str) -> str:
             'print(json.dumps({"event": "user", "message": {"role": "user", '
             '"content": pathlib.Path("/opt/round/prompt.txt").read_text(encoding="utf-8")}}))'
         )
+        scrub_hooks = json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "run_command",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "python3 /opt/round/agy_oauth_proxy.py scrub-hook",
+                                    "timeout": 10,
+                                }
+                            ],
+                        }
+                    ]
+                }
+            }
+        )
         setup = (
             "set -eu; "
             "export HOME=/tmp/tauceti-agy-home; "
-            'mkdir -p "$HOME/.gemini/antigravity-cli"; '
-            'chmod 700 "$HOME" "$HOME/.gemini" "$HOME/.gemini/antigravity-cli"; '
+            'mkdir -p "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/config"; '
+            'chmod 700 "$HOME" "$HOME/.gemini" "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/config"; '
             "test -s /opt/agy-home/antigravity-oauth-token || "
             "{ echo 'Antigravity OAuth token missing in /opt/agy-home' >&2; exit 2; }; "
             'cp /opt/agy-home/* "$HOME/.gemini/antigravity-cli/"; '
@@ -2875,6 +3013,9 @@ def agent_inner_cmd(profile: AuthoringProfile | str) -> str:
             f"{_agy_oauth_proxy_setup_shell()}; "
             'if [ -n "${TAUCETI_AGY_OAUTH_PROXY:-}" ]; then '
             f'export HTTPS_PROXY="$TAUCETI_AGY_OAUTH_PROXY" NO_PROXY={shlex.quote(AGY_OAUTH_NO_PROXY)}; '
+            'if [ -n "${TAUCETI_AGY_OAUTH_CA_FILE:-}" ]; then export SSL_CERT_FILE="$TAUCETI_AGY_OAUTH_CA_FILE"; fi; '
+            f"printf '%s\\n' {shlex.quote(scrub_hooks)} > \"$HOME/.gemini/config/hooks.json\"; "
+            'chmod 600 "$HOME/.gemini/config/hooks.json"; '
             "fi; "
             'export PATH="/opt/agy-bin:$PATH"; '
             f"python3 -c {shlex.quote(py_emit)} | "
@@ -3144,7 +3285,7 @@ def run_in_bubble(
     uses_agy = _uses_agy_credentials(cred_model)
     echo_mode = bool(os.environ.get("TAUCETI_AGENT_ECHO"))
     agy_seed: Path | None = None
-    agy_oauth_proxy: AgyOAuthProxy | None = None
+    agy_oauth_proxy: AgyOAuthProxy | AgyOAuthMailboxProxy | None = None
     domain_flags: list[str] = []
 
     _bubble_pop(cfg, env)  # clear any container a SIGKILLed prior round left behind
@@ -3179,17 +3320,57 @@ def run_in_bubble(
                     "update Bubble or set $TAUCETI_BUBBLE to an updated executable"
                 )
             agy_bin = _resolve_agy_bubble_binary()
-            agy_seed = _stage_agy_creds_for_bubble(cfg)
-            if getattr(w, "rc", None) is not None:
-                w.rc.add_cleanup(lambda p=agy_seed: shutil.rmtree(p, ignore_errors=True))
-            agy_oauth_proxy = start_agy_oauth_proxy()
+            mirror_creds(cfg)
+            cfg.state.mkdir(parents=True, exist_ok=True)
+            for pattern in ("bubble-agy-seed-*", "agy-oauth-mb-*"):
+                for stale in cfg.state.glob(pattern):
+                    shutil.rmtree(stale, ignore_errors=True)
+            token = _read_agy_oauth_token(cfg)
+            if token is None:
+                raise Die(
+                    "Antigravity (--agent agy) with --bubble requires an OAuth credential "
+                    "(sign in with `agy` on the host keyring, or provide "
+                    "$TAUCETI_AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token)"
+                )
+            tok_meta = (json.loads(token).get("token") if isinstance(json.loads(token), dict) else {}) or {}
+            has_rt = (
+                isinstance(tok_meta, dict)
+                and isinstance(tok_meta.get("refresh_token"), str)
+                and bool(tok_meta["refresh_token"])
+            )
+            has_at = (
+                isinstance(tok_meta, dict)
+                and isinstance(tok_meta.get("access_token"), str)
+                and bool(tok_meta["access_token"])
+            )
+            rem = _agy_token_remaining_seconds(token)
+            if not has_rt and (not has_at or rem is None or rem <= 0):
+                raise Die(
+                    "Antigravity OAuth token is expired or lacks a refresh_token; re-authenticate with `agy` and retry"
+                )
+            agy_oauth_proxy = start_agy_oauth_proxy(oauth_token_json=token, base_dir=cfg.state)
             if agy_oauth_proxy is not None:
                 if getattr(w, "rc", None) is not None:
                     w.rc.add_cleanup(agy_oauth_proxy.stop)
-                mount_flags += ["--mount", f"{agy_oauth_proxy.mount_dir}:/opt/agy-oauth-proxy:ro"]
+                # Hold real refresh_token + cached access_token solely in host RAM; stage only the
+                # non-secret placeholder stub into rounddir / agy-home (zero secrets on disk).
+                _write_staged_agy_home(cfg, rounddir / "agy-home", agy_oauth_proxy.stub_token_json)
+                mount_flags += [flag for spec in agy_oauth_proxy.mount_specs() for flag in ("--mount", spec)]
+                mount_flags += [
+                    "--mount",
+                    f"{rounddir / 'agy-home'}:/opt/agy-home:ro",
+                ]
+            else:
+                agy_seed = _stage_agy_creds_for_bubble(
+                    cfg, strip_refresh=True, raw_token=_refresh_agy_oauth_token_for_bubble(token)
+                )
+                if getattr(w, "rc", None) is not None:
+                    w.rc.add_cleanup(lambda p=agy_seed: shutil.rmtree(p, ignore_errors=True))
+                mount_flags += [
+                    "--mount",
+                    f"{agy_seed / 'agy-home'}:/opt/agy-home:ro",
+                ]
             mount_flags += [
-                "--mount",
-                f"{agy_seed / 'agy-home'}:/opt/agy-home:ro",
                 "--mount",
                 f"{agy_bin}:/opt/agy-bin/agy:ro",
             ]
@@ -4109,6 +4290,7 @@ def isolate_home(wid: str) -> Path:
     home = _worker_iso_home(wid)
     iso_claude, iso_codex = home / ".claude", home / ".codex"
     iso_kiro_home, iso_kiro_data = home / ".kiro", kiro_data_dir(home, {})
+    iso_agy = _agy_auth_dir(home)
     # Idempotence: a loop child inherits its parent's isolation and must not re-copy or re-warn. The
     # signal is one sentinel naming the isolation root, not any individual redirect: keying on
     # $CLAUDE_CONFIG_DIR alone would return early for an operator who happens to export that path,
@@ -4129,6 +4311,7 @@ def isolate_home(wid: str) -> Path:
         )  # $CLAUDE_CONFIG_DIR already repoints here; the marker knows the source
         os.environ["CLAUDE_CONFIG_DIR"] = str(iso_claude)
         os.environ["CODEX_HOME"] = str(iso_codex)
+        os.environ["TAUCETI_AGY_HOME"] = str(home)
         os.environ["TAUCETI_KIRO_HOME"] = str(iso_kiro_home)
         os.environ["TAUCETI_KIRO_DATA_DIR"] = str(iso_kiro_data)
         if sys.platform == "darwin":
@@ -4137,14 +4320,46 @@ def isolate_home(wid: str) -> Path:
             os.environ["TAUCETI_KIRO_XDG_DATA_HOME"] = str(iso_kiro_data.parent)
         return home
     real = Path(os.environ.get("HOME", os.path.expanduser("~")))
-    os.environ.setdefault("TAUCETI_AGY_HOME", str(real))
+    configured_agy = (os.environ.get("TAUCETI_AGY_HOME") or "").strip()
+    real_agy = _agy_auth_dir(Path(configured_agy) if configured_agy else real)
     real_claude = claude_dir(real)  # honors the operator's $CLAUDE_CONFIG_DIR before we repoint it
     real_kiro_data = kiro_data_dir(real)
     iso_claude.mkdir(parents=True, exist_ok=True)
     iso_codex.mkdir(parents=True, exist_ok=True)
+    (home / ".gemini").mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(home / ".gemini", 0o700)
+    iso_agy.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(iso_agy, 0o700)
     iso_kiro_home.mkdir(parents=True, exist_ok=True)
     iso_kiro_data.mkdir(parents=True, exist_ok=True)
     seed_worker_claude_config(real_claude, iso_claude)
+    # Seed file-only Antigravity auth here without invoking OS keyring so non-agy workers never prompt.
+    agy_tok_src, agy_tok_dst = real_agy / "antigravity-oauth-token", iso_agy / "antigravity-oauth-token"
+    if _safe_exists(agy_tok_src) and not agy_tok_dst.exists():
+        try:
+            shutil.copyfile(agy_tok_src, agy_tok_dst)
+            os.chmod(agy_tok_dst, 0o600)
+        except OSError:
+            pass
+    for name in _AGY_STAGE_META_FILES:
+        src_meta, dst_meta = real_agy / name, iso_agy / name
+        if _safe_exists(src_meta) and not dst_meta.exists():
+            try:
+                shutil.copyfile(src_meta, dst_meta)
+                os.chmod(dst_meta, 0o600)
+            except OSError:
+                pass
+    agy_marker = iso_agy / ".tauceti-creds-source"
+    if agy_marker.exists():
+        if agy_marker.read_text().strip() != str(real_agy):
+            log(
+                f"WARNING: worker '{wid}' keeps Antigravity creds first copied from "
+                f"{agy_marker.read_text().strip()} (not {real_agy}); use a fresh "
+                "--worker-id to switch accounts."
+            )
+    else:
+        agy_marker.write_text(str(real_agy))
+    os.environ["TAUCETI_AGY_HOME"] = str(home)
     for f in (".credentials.json", ".gist-id", ".gist-encryption-key"):
         src, dst = real_claude / f, iso_claude / f
         if _safe_exists(src) and not dst.exists():

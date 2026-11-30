@@ -141,16 +141,32 @@ credentials do not cross the boundary.
 
 `--agent agy` runs in Bubble too, with the same exact-model access check as
 host mode. TauCeti mounts the host Linux ELF `agy` binary read-only into the
-container, allowlists Antigravity's Google API endpoints with `--allow-domain`,
-and stages only the Antigravity OAuth token (read file-first from
-`$TAUCETI_AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token`, else
-snapshotted transiently from the OS keyring into an ephemeral per-round seed
-directory removed when Bubble exits). Neither host D-Bus sockets nor personal
-conversations or other providers' credentials enter the container. Aging OAuth
-tokens are pre-refreshed on the host before launch, and on Linux a host-side
-Unix-socket `CONNECT` proxy restricted to `oauth2.googleapis.com:443` lets
-`agy` refresh tokens mid-round even when DNS rotates off Bubble's static
-iptables rules.
+container and allowlists only Antigravity's three Cloud Code / Jetski
+inference endpoints (`daily-cloudcode-pa.googleapis.com`,
+`cloudcode-pa.googleapis.com`, `jetski-webchannel.googleapis.com`) with
+`--allow-domain`. Neither `oauth2.googleapis.com` nor `www.googleapis.com`,
+nor host D-Bus sockets, personal conversations, or other providers' credentials
+enter the container.
+
+On Linux, the operator's real OAuth token stays strictly in host memory: a
+host-side Unix-socket proxy terminates TLS for `CONNECT oauth2.googleapis.com:443`
+using an ephemeral per-round CA (private keys deleted from disk immediately
+after loading), validates a per-round placeholder `refresh_token`, substitutes
+the real `refresh_token` on the host, and returns only short-lived access
+tokens. It also handles strictly read-only `GET /oauth2/v2/userinfo` calls on
+`www.googleapis.com:443` for `agy`'s eligibility check while rejecting all other
+`www.googleapis.com` endpoints (including Drive uploads). On macOS and other
+non-Linux hosts (where virtio-fs cannot pass Unix sockets into the VM), the
+host keeps the same `refresh_token` and `/token` + `userinfo` policy in memory
+and serves it over a per-round file-mailbox RPC (`inbox:rw` and `outbox:ro`)
+paired with an in-container ephemeral-CA TLS bridge, deleting transient
+access-token replies immediately after delivery. Neither `refresh_token` nor
+allowlist entries for `oauth2.googleapis.com` or `www.googleapis.com` enter the
+container on any platform.
+For authoring sessions, a `PreToolUse` hook (`agy_oauth_proxy.py scrub-hook`)
+strips proxy and CA environment variables from child commands (`lake`, `curl`,
+etc.), while Bubble reviews rely on `TauCetiReview`'s kernel Landlock +
+seccomp-BPF `PreToolUse` sandbox when `TAUCETI_AGY_DISABLE_INNER_SANDBOX=1`.
 
 ## macOS Claude credentials
 

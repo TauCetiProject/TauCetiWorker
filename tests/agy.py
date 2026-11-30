@@ -13,12 +13,14 @@ import os
 import shutil
 import socket
 import socketserver
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -139,11 +141,14 @@ with tempfile.TemporaryDirectory() as d:
             check("validate_agy_model_access rejects missing model", "gemini-missing-model" in str(e))
 
 
-# 3. Process env & launch argv / resume / stream-json stdin
+# 3. Process env, isolate_home, mirror_creds, & launch argv / resume / stream-json stdin
 with tempfile.TemporaryDirectory() as d:
     real_h = Path(d) / "real"
     (real_h / ".gemini" / "antigravity-cli").mkdir(parents=True)
     (real_h / ".gemini" / "antigravity-cli" / "jetski_state.pbtxt").write_text("auth")
+    ext_h = Path(d) / "ext"
+    (ext_h / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (ext_h / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text('{"token":{"access_token":"ext"}}')
     iso_h = Path(d) / "iso"
     iso_h.mkdir()
     pe = agents.agy_process_env(
@@ -154,11 +159,89 @@ with tempfile.TemporaryDirectory() as d:
             "TAUCETI_CLAUDE_USAGE_OPERATOR_HOME": "/tmp/usage-home",
         }
     )
-    check("agy_process_env restores real HOME when isolated HOME lacks state", pe["HOME"] == str(real_h))
+    check("agy_process_env honors TAUCETI_AGY_HOME override when non-isolated", pe["HOME"] == str(real_h))
     check(
         "agy_process_env strips Claude usage credentials",
         "TAUCETI_CLAUDE_USAGE_CREDENTIALS" not in pe and "TAUCETI_CLAUDE_USAGE_OPERATOR_HOME" not in pe,
     )
+
+    # Isolated HOME (.tauceti-creds-source present) never falls back to real HOME and lazy-seeds keyring token.
+    iso_worker = Path(d) / "worker_iso"
+    (iso_worker / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (iso_worker / ".gemini" / "antigravity-cli" / ".tauceti-creds-source").write_text(
+        str(ext_h / ".gemini" / "antigravity-cli")
+    )
+    with patch.object(agents, "_agy_keyring_token", side_effect=AssertionError("should read source file first")):
+        pe_iso = agents.agy_process_env({"HOME": str(iso_worker), "TAUCETI_AGY_HOME": str(real_h)})
+    tok_copied = iso_worker / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    check(
+        "agy_process_env never restores real HOME for isolated worker",
+        pe_iso["HOME"] == str(iso_worker) and tok_copied.is_file() and stat.S_IMODE(tok_copied.stat().st_mode) == 0o600,
+    )
+
+    iso_kr = Path(d) / "worker_iso_kr"
+    (iso_kr / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (iso_kr / ".gemini" / "antigravity-cli" / ".tauceti-creds-source").write_text(str(Path(d) / "missing_src"))
+    with patch.object(agents, "_agy_keyring_token", return_value='{"token":{"access_token":"kr-iso"}}'):
+        pe_kr = agents.agy_process_env({"HOME": str(iso_kr), "TAUCETI_AGY_HOME": str(real_h)})
+    kr_tok_file = iso_kr / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    check(
+        "agy_process_env lazy-snapshots keyring token into isolated HOME",
+        pe_kr["HOME"] == str(iso_kr)
+        and kr_tok_file.read_text(encoding="utf-8") == '{"token":{"access_token":"kr-iso"}}'
+        and stat.S_IMODE(kr_tok_file.stat().st_mode) == 0o600,
+    )
+
+    # isolate_home seeds iso_agy file-first without touching OS keyring and points TAUCETI_AGY_HOME at iso_home.
+    iso_target = Path(d) / "isolated_home"
+    src_home = Path(d) / "op_real"
+    (src_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (src_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
+        '{"id_token_email":"op@example.com","token":{"access_token":"t1","refresh_token":"rt1"}}'
+    )
+    iso_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in (
+            "TAUCETI_DATA_HOME",
+            "TAUCETI_AGY_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "GH_CONFIG_DIR",
+            "GIT_CONFIG_GLOBAL",
+        )
+    }
+    iso_env["HOME"] = str(src_home)
+    with (
+        patch.dict(os.environ, iso_env, clear=True),
+        patch.object(agents, "_worker_iso_home", return_value=iso_target),
+        patch.object(agents, "_agy_keyring_token", side_effect=AssertionError("isolate_home must not call keyring")),
+        patch.object(quota, "normalize_claude_usage_credentials", return_value=None),
+        patch.object(agents, "share_build_caches", return_value={}),
+        patch.object(agents, "seed_worker_claude_config", return_value=None),
+    ):
+        agents.isolate_home("w-test")
+        check(
+            "isolate_home seeds iso_agy and sets TAUCETI_AGY_HOME to isolated home",
+            os.environ.get("TAUCETI_AGY_HOME") == str(iso_target)
+            and (iso_target / ".gemini" / "antigravity-cli" / ".tauceti-creds-source").read_text().strip()
+            == str(src_home / ".gemini" / "antigravity-cli")
+            and stat.S_IMODE((iso_target / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").stat().st_mode)
+            == 0o600,
+        )
+        # mirror_creds updates iso_agy antigravity-oauth-token when source rotates
+        (src_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
+            '{"id_token_email":"op2@example.com","token":{"access_token":"t2","refresh_token":"rt2"}}'
+        )
+        cfg_mir = replace(tc.Config.resolve("w-test"), home=iso_target)
+        quota.mirror_creds(cfg_mir)
+        mirrored = json.loads((iso_target / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").read_text())
+        check(
+            "mirror_creds syncs updated agy oauth token into isolated home",
+            mirrored.get("token", {}).get("access_token") == "t2"
+            and mirrored.get("id_token_email") == "op2@example.com",
+        )
 
 argv_short, _env, stdin_short = tc.host_agent_launch("SHORT PROMPT", p)
 check(
@@ -364,6 +447,63 @@ with tempfile.TemporaryDirectory() as d:
             repr(obs),
         )
 
+    # File-only antigravity-oauth-token (without jetski_state.pbtxt / installation_id) fingerprinting & _agy_pass
+    tok_only_home = base / "tok_only_home"
+    (tok_only_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    tok_only_home_file = tok_only_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    tok_only_home_file.write_text('{"id_token_email":"a@example.com","token":{"access_token":"secret-a"}}')
+    cfg_tok_only = replace(
+        tc.Config.resolve("w-quota-tok-only"),
+        quota_cache=base / "cache2",
+        state=base / "state2",
+        home=base / "tok_only_worker",
+    )
+    cfg_tok_only.quota_cache.mkdir(parents=True)
+    cfg_tok_only.state.mkdir(parents=True)
+    iso_tok_only = cfg_tok_only.home / ".gemini" / "antigravity-cli"
+    iso_tok_only.mkdir(parents=True)
+    (iso_tok_only / ".tauceti-creds-source").write_text(str(tok_only_home / ".gemini" / "antigravity-cli"))
+    seen_quota_home = {}
+
+    def cap_agy_usage(cmd, *, env=None, **_kw):
+        seen_quota_home["HOME"] = (env or {}).get("HOME")
+        return SimpleNamespace(returncode=0, stdout=json.dumps(sample_usage_payload()), stderr="")
+
+    with (
+        patch.dict(
+            os.environ,
+            {
+                "HOME": str(cfg_tok_only.home),
+                "TAUCETI_AGY_HOME": str(cfg_tok_only.home),
+                "TAUCETI_AGY_CMD": str(fake_agy),
+            },
+            clear=False,
+        ),
+        patch.object(quota.subprocess, "run", side_effect=cap_agy_usage),
+    ):
+        os.environ.pop("TAUCETI_PACE", None)
+        os.environ.pop("TAUCETI_PACE_AGY", None)
+        q2 = quota.Quota(cfg_tok_only)
+        prov2 = q2.agy(refresh=True)
+        fp_a = q2._agy_fp()
+        _src, snap_val = q2.local_credentials("agy", quota._read_json_file, {})
+        tok_only_home_file.write_text('{"id_token_email":"b@example.com","token":{"access_token":"secret-b"}}')
+        (iso_tok_only / "antigravity-oauth-token").write_text(
+            '{"id_token_email":"b@example.com","token":{"access_token":"secret-b"}}'
+        )
+        fp_b = q2._agy_fp()
+        check(
+            "Quota._agy_fp and local_credentials track file-only oauth accounts without leaking tokens",
+            fp_a is not None
+            and fp_b is not None
+            and fp_a != fp_b
+            and snap_val.get("has_oauth_token") is True
+            and snap_val.get("id_token_email") == "a@example.com"
+            and "secret-a" not in json.dumps(snap_val)
+            and prov2.available
+            and seen_quota_home.get("HOME") == str(cfg_tok_only.home),
+        )
+
 
 # 6. Bubble authoring/review, staging, ELF checks, and preflight
 inner_default = tc.agent_inner_cmd("agy")
@@ -432,8 +572,16 @@ with tempfile.TemporaryDirectory() as d:
     ):
         check("_read_agy_oauth_token returns None when absent", agents._read_agy_oauth_token(cfg_tok) is None)
 
-    # _stage_agy_creds_for_bubble sets 0700 parent, 0755 agy-home, 0644 files, and prunes stale dirs
-    (token_dir / "antigravity-oauth-token").write_text('{"token":{"access_token":"staged-tok"}}', encoding="utf-8")
+    # _stage_agy_creds_for_bubble sets 0700 parent, 0755 agy-home, 0644 files, strips refresh_token, and prunes stale dirs
+    (token_dir / "antigravity-oauth-token").write_text(
+        json.dumps(
+            {
+                "id_token_email": "u@example.com",
+                "token": {"access_token": "staged-tok", "refresh_token": "real-rt-never-stage", "expiry": iso(3600)},
+            }
+        ),
+        encoding="utf-8",
+    )
     stale = cfg_tok.state / "bubble-agy-seed-stale"
     stale.mkdir(parents=True)
     (stale / "leftover").write_text("old")
@@ -446,10 +594,13 @@ with tempfile.TemporaryDirectory() as d:
             check(
                 "_stage_agy_creds_for_bubble agy-home mode is 0755", stat.S_IMODE(staged_home.stat().st_mode) == 0o755
             )
+            staged_tok_data = json.loads((staged_home / "antigravity-oauth-token").read_text(encoding="utf-8"))
             check(
-                "_stage_agy_creds_for_bubble writes 0644 token and meta",
+                "_stage_agy_creds_for_bubble writes 0644 token (without refresh_token) and meta",
                 stat.S_IMODE((staged_home / "antigravity-oauth-token").stat().st_mode) == 0o644
-                and stat.S_IMODE((staged_home / "jetski_state.pbtxt").stat().st_mode) == 0o644,
+                and stat.S_IMODE((staged_home / "jetski_state.pbtxt").stat().st_mode) == 0o644
+                and staged_tok_data["token"]["access_token"] == "staged-tok"
+                and "refresh_token" not in staged_tok_data["token"],
             )
         finally:
             shutil.rmtree(seed_root, ignore_errors=True)
@@ -490,6 +641,17 @@ with tempfile.TemporaryDirectory() as d:
         rc_author = agents.run_in_bubble(w_echo, tc.TAUCETI, "PROMPT", SimpleNamespace(work_model="agy"))
     echo_author_line = out_author.getvalue()
     check("run_in_bubble echo succeeds for agy authoring", rc_author == 0)
+    check(
+        "AGY_BUBBLE_DOMAINS drops www.googleapis.com and oauth2.googleapis.com",
+        agents.AGY_BUBBLE_DOMAINS
+        == (
+            "daily-cloudcode-pa.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "jetski-webchannel.googleapis.com",
+        )
+        and "--allow-domain www.googleapis.com" not in echo_author_line
+        and "--allow-domain oauth2.googleapis.com" not in echo_author_line,
+    )
     for dom in agents.AGY_BUBBLE_DOMAINS:
         check(f"run_in_bubble allows domain {dom}", f"--allow-domain {dom}" in echo_author_line)
     check(
@@ -685,12 +847,13 @@ with tempfile.TemporaryDirectory() as d:
                 and proxy.allowed_count == 1,
             )
 
-            # Rejects non-allowlisted hosts, non-443 ports, and non-CONNECT requests
+            # Rejects non-allowlisted hosts, non-443 ports, non-single-space CONNECT, and non-CONNECT requests
             rejected_statuses = []
             for req in (
                 b"CONNECT example.com:443 HTTP/1.1\r\n\r\n",
                 b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\n\r\n",
                 b"CONNECT oauth2.googleapis.com:80 HTTP/1.1\r\n\r\n",
+                b"CONNECT\toauth2.googleapis.com:443 HTTP/1.1\r\n\r\n",
                 b"GET http://oauth2.googleapis.com/ HTTP/1.1\r\n\r\n",
             ):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as uc:
@@ -699,7 +862,7 @@ with tempfile.TemporaryDirectory() as d:
                     rejected_statuses.append(uc.recv(4096))
             check(
                 "AgyOAuthProxy rejects non-allowlisted CONNECT/method with 403",
-                all(s.startswith(b"HTTP/1.1 403 Forbidden") for s in rejected_statuses) and proxy.rejected_count == 4,
+                all(s.startswith(b"HTTP/1.1 403 Forbidden") for s in rejected_statuses) and proxy.rejected_count == 5,
             )
 
             # End-to-end loopback forwarder -> Unix socket proxy -> upstream mock
@@ -742,19 +905,591 @@ with tempfile.TemporaryDirectory() as d:
         check("AgyOAuthProxy.stop() removes temp directory", not outer_dir.exists())
 
     # Bubble command wiring & valid POSIX /bin/sh syntax
-    shell_chk = subprocess.run(["/bin/sh", "-n", "-c", agents._agy_oauth_proxy_setup_shell()], capture_output=True)
-    check("_agy_oauth_proxy_setup_shell passes /bin/sh -n", shell_chk.returncode == 0)
-    inner_agy_proxy = tc.agent_inner_cmd("agy")
+    setup_shell = agents._agy_oauth_proxy_setup_shell()
+    shell_chk = subprocess.run(["/bin/sh", "-n", "-c", setup_shell], capture_output=True)
     check(
-        "agent_inner_cmd('agy') starts OAuth loopback proxy and exports HTTPS_PROXY",
-        "/opt/agy-oauth-proxy/p.sock" in inner_agy_proxy
+        "_agy_oauth_proxy_setup_shell uses mktemp, builds CA bundle, supports mailbox-bridge, and passes /bin/sh -n",
+        shell_chk.returncode == 0
+        and "mktemp" in setup_shell
+        and "TAUCETI_AGY_OAUTH_CA_FILE" in setup_shell
+        and "mailbox-bridge" in setup_shell
+        and "/opt/agy-oauth-proxy/inbox" in setup_shell
+        and "/opt/agy-oauth-proxy/outbox" in setup_shell,
+    )
+    inner_agy_proxy = tc.agent_inner_cmd("agy")
+    inner_shell_chk = subprocess.run(["/bin/sh", "-n", "-c", inner_agy_proxy], capture_output=True)
+    check(
+        "agent_inner_cmd('agy') starts OAuth proxy, sets SSL_CERT_FILE, stages scrub-hook, and passes /bin/sh -n",
+        inner_shell_chk.returncode == 0
+        and "/opt/agy-oauth-proxy/p.sock" in inner_agy_proxy
         and "TAUCETI_AGY_OAUTH_PROXY" in inner_agy_proxy
+        and "TAUCETI_AGY_OAUTH_CA_FILE" in inner_agy_proxy
+        and "SSL_CERT_FILE" in inner_agy_proxy
+        and "scrub-hook" in inner_agy_proxy
+        and "hooks.json" in inner_agy_proxy
         and "HTTPS_PROXY" in inner_agy_proxy,
     )
     check(
-        "_review_in_bubble('agy') starts OAuth loopback proxy for TAUCETI_AGY_OAUTH_PROXY",
-        "/opt/agy-oauth-proxy/p.sock" in captured["inner"] and "TAUCETI_AGY_OAUTH_PROXY" in captured["inner"],
+        "_review_in_bubble('agy') starts OAuth loopback proxy and CA bundle for TAUCETI_AGY_OAUTH_PROXY",
+        "/opt/agy-oauth-proxy/p.sock" in captured["inner"]
+        and "TAUCETI_AGY_OAUTH_PROXY" in captured["inner"]
+        and "TAUCETI_AGY_OAUTH_CA_FILE" in captured["inner"],
     )
+
+    # 8. Ephemeral TLS zero-refresh-token AgyOAuthProxy & PreToolUse scrub-hook
+    with tempfile.TemporaryDirectory() as d2:
+        b2 = Path(d2)
+        exchanged = []
+
+        def fake_exchanger(body: bytes, hdrs: dict[str, str]) -> tuple[int, bytes]:
+            exchanged.append((body.decode("utf-8"), dict(hdrs)))
+            n = len(exchanged)
+            return (
+                200,
+                json.dumps(
+                    {
+                        "access_token": f"upstream-at-{n}",
+                        "expires_in": 3599,
+                        "token_type": "Bearer",
+                        "refresh_token": f"rotated-rt-{n}",
+                        "id_token": "should-never-reach-container",
+                    }
+                ).encode("utf-8"),
+            )
+
+        userinfo_calls = []
+
+        def fake_userinfo(hdrs: dict[str, str]) -> tuple[int, bytes]:
+            userinfo_calls.append(dict(hdrs))
+            return 200, json.dumps({"email": "alice@example.com"}).encode("utf-8")
+
+        # Case A: cached access token with TTL > 600s is served from host RAM without upstream call
+        fresh_tok = json.dumps(
+            {
+                "auth_method": "browser",
+                "id_token_email": "alice@example.com",
+                "writer_id": "w1",
+                "token": {
+                    "access_token": "cached-fresh-at",
+                    "refresh_token": "SECRET-HOST-RT",
+                    "expiry": iso(1800),
+                    "token_type": "Bearer",
+                },
+            }
+        )
+        tls_proxy = agy_oauth_proxy.AgyOAuthProxy(
+            oauth_token_json=fresh_tok, token_exchanger=fake_exchanger, userinfo_fetcher=fake_userinfo
+        )
+        try:
+            key_files = list(tls_proxy.outer_dir.rglob("*.key"))
+            stub_obj = json.loads(tls_proxy.stub_token_json)
+            check(
+                "TLS AgyOAuthProxy deletes ephemeral private keys and omits real secrets from stub_token_json",
+                not key_files
+                and tls_proxy.ca_cert_path is not None
+                and tls_proxy.ca_cert_path.is_file()
+                and "SECRET-HOST-RT" not in tls_proxy.stub_token_json
+                and "cached-fresh-at" not in tls_proxy.stub_token_json
+                and stub_obj["id_token_email"] == "alice@example.com"
+                and stub_obj["token"]["refresh_token"] == tls_proxy.placeholder_refresh_token
+                and stub_obj["token"]["access_token"] == "",
+            )
+
+            fwd_stop2 = threading.Event()
+            url_file2 = b2 / "tls-proxy.url"
+            fwd_t2 = threading.Thread(
+                target=agy_oauth_proxy.run_loopback_forwarder,
+                args=(str(tls_proxy.sock_path), str(url_file2)),
+                kwargs={"stop_event": fwd_stop2},
+                daemon=True,
+            )
+            fwd_t2.start()
+            dl = time.time() + 5.0
+            while not url_file2.is_file() and time.time() < dl:
+                time.sleep(0.02)
+            fwd_port2 = int(url_file2.read_text(encoding="utf-8").strip().rsplit(":", 1)[1])
+
+            def tls_request(raw_http: bytes, host: str = "oauth2.googleapis.com") -> tuple[int, dict[str, object]]:
+                ctx = ssl.create_default_context(cafile=str(tls_proxy.ca_cert_path))
+                with socket.create_connection(("127.0.0.1", fwd_port2), timeout=5) as s:
+                    s.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode("ascii"))
+                    connect_resp = s.recv(4096)
+                    assert connect_resp.startswith(b"HTTP/1.1 200")
+                    with ctx.wrap_socket(s, server_hostname=host) as ts:
+                        ts.sendall(raw_http)
+                        raw_out = b""
+                        while chunk := ts.recv(4096):
+                            raw_out += chunk
+                hdr, _, bdy = raw_out.partition(b"\r\n\r\n")
+                code = int(hdr.split(b" ", 2)[1])
+                return code, json.loads(bdy.decode("utf-8"))
+
+            try:
+                body_ok = urllib.parse.urlencode(
+                    {"grant_type": "refresh_token", "refresh_token": tls_proxy.placeholder_refresh_token}
+                ).encode("utf-8")
+                req_cached = (
+                    b"POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n"
+                    b"Authorization: Basic Y2lkOmNzZWM=\r\n"
+                    b"Content-Type: application/x-www-form-urlencoded\r\n"
+                    + f"Content-Length: {len(body_ok)}\r\n\r\n".encode("ascii")
+                    + body_ok
+                )
+                c_cached, p_cached = tls_request(req_cached)
+                check(
+                    "TLS AgyOAuthProxy serves cached access token when TTL > 600s",
+                    c_cached == 200
+                    and p_cached.get("access_token") == "cached-fresh-at"
+                    and "refresh_token" not in p_cached
+                    and len(exchanged) == 0,
+                )
+
+                # Case B: aging cached token refreshes upstream with real RT + Basic Authorization, strips extra params & rotated RT
+                tls_proxy._cached_expiry_ts = time.time() + 120
+                body_extra = urllib.parse.urlencode(
+                    {
+                        "grant_type": "refresh_token",
+                        "refresh_token": tls_proxy.placeholder_refresh_token,
+                        "client_id": "cid-1",
+                        "scope": "https://www.googleapis.com/auth/drive",
+                        "extra": "drop-me",
+                    }
+                ).encode("utf-8")
+                req_extra = (
+                    b"POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n"
+                    b"Authorization: Basic Y2lkOmNzZWM=\r\n"
+                    b"Content-Type: application/x-www-form-urlencoded\r\n"
+                    + f"Content-Length: {len(body_extra)}\r\n\r\n".encode("ascii")
+                    + body_extra
+                )
+                c_ref, p_ref = tls_request(req_extra)
+                parsed_up = urllib.parse.parse_qs(exchanged[0][0]) if exchanged else {}
+                check(
+                    "TLS AgyOAuthProxy substitutes real refresh_token, preserves Basic Authorization + client_id, and strips extra params + rotated RT",
+                    c_ref == 200
+                    and p_ref.get("access_token") == "upstream-at-1"
+                    and "refresh_token" not in p_ref
+                    and "id_token" not in p_ref
+                    and len(exchanged) == 1
+                    and parsed_up.get("refresh_token") == ["SECRET-HOST-RT"]
+                    and parsed_up.get("client_id") == ["cid-1"]
+                    and "scope" not in parsed_up
+                    and "extra" not in parsed_up
+                    and exchanged[0][1].get("Authorization") == "Basic Y2lkOmNzZWM="
+                    and tls_proxy._real_refresh_token == "rotated-rt-1",
+                )
+
+                # Non-Basic Authorization header is dropped before forwarding upstream
+                tls_proxy._cached_expiry_ts = time.time() + 120
+                req_bearer = (
+                    b"POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n"
+                    b"Authorization: Bearer leak-me\r\n"
+                    b"Content-Type: application/x-www-form-urlencoded\r\n"
+                    + f"Content-Length: {len(body_ok)}\r\n\r\n".encode("ascii")
+                    + body_ok
+                )
+                c_ref2, p_ref2 = tls_request(req_bearer)
+                check(
+                    "TLS AgyOAuthProxy drops non-Basic Authorization header on upstream /token",
+                    c_ref2 == 200
+                    and p_ref2.get("access_token") == "upstream-at-2"
+                    and len(exchanged) == 2
+                    and "Authorization" not in exchanged[1][1],
+                )
+
+                # Case C: wrong placeholder, wrong method, and wrong path are rejected
+                body_bad = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": "wrong"}).encode(
+                    "utf-8"
+                )
+                req_bad_rt = (
+                    b"POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n"
+                    b"Content-Type: application/x-www-form-urlencoded\r\n"
+                    + f"Content-Length: {len(body_bad)}\r\n\r\n".encode("ascii")
+                    + body_bad
+                )
+                c_bad_rt, _ = tls_request(req_bad_rt)
+                c_bad_get, _ = tls_request(b"GET /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n\r\n")
+                c_bad_path, _ = tls_request(b"POST /userinfo HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n\r\n")
+                check(
+                    "TLS AgyOAuthProxy rejects wrong placeholder, GET, and non-/token paths",
+                    c_bad_rt == 400 and c_bad_get == 403 and c_bad_path == 403,
+                )
+
+                # Case D: www.googleapis.com allows strictly GET /oauth2/v2/userinfo with matching Bearer token
+                c_ui_ok, p_ui_ok = tls_request(
+                    b"GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\n"
+                    b"Authorization: Bearer upstream-at-2\r\n\r\n",
+                    host="www.googleapis.com",
+                )
+                c_ui_401, _ = tls_request(
+                    b"GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\n"
+                    b"Authorization: Bearer wrong-token\r\n\r\n",
+                    host="www.googleapis.com",
+                )
+                c_drive_post, _ = tls_request(
+                    b"POST /upload/drive/v3/files HTTP/1.1\r\nHost: www.googleapis.com\r\n"
+                    b"Authorization: Bearer upstream-at-2\r\n\r\n",
+                    host="www.googleapis.com",
+                )
+                c_drive_get, _ = tls_request(
+                    b"GET /drive/v3/files HTTP/1.1\r\nHost: www.googleapis.com\r\n"
+                    b"Authorization: Bearer upstream-at-2\r\n\r\n",
+                    host="www.googleapis.com",
+                )
+                c_ui_qs, _ = tls_request(
+                    b"GET /oauth2/v2/userinfo?leak=1 HTTP/1.1\r\nHost: www.googleapis.com\r\n"
+                    b"Authorization: Bearer upstream-at-2\r\n\r\n",
+                    host="www.googleapis.com",
+                )
+                c_ui_post, _ = tls_request(
+                    b"POST /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\n"
+                    b"Authorization: Bearer upstream-at-2\r\n\r\n",
+                    host="www.googleapis.com",
+                )
+                check(
+                    "TLS AgyOAuthProxy allows GET /oauth2/v2/userinfo and blocks Drive/other www endpoints",
+                    c_ui_ok == 200
+                    and p_ui_ok.get("email") == "alice@example.com"
+                    and len(userinfo_calls) == 1
+                    and c_ui_401 == 401
+                    and c_drive_post == 403
+                    and c_drive_get == 403
+                    and c_ui_qs == 403
+                    and c_ui_post == 403,
+                )
+            finally:
+                fwd_stop2.set()
+                fwd_t2.join(timeout=2.0)
+        finally:
+            tls_proxy.stop()
+
+        # scrub-hook unit & CLI behavior
+        scrubbed = agy_oauth_proxy.scrub_hook_command(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo PROXY=$HTTPS_PROXY CA=$SSL_CERT_FILE"}}}
+        )
+        wrapped_cmd = (scrubbed.get("overwrite") or {}).get("CommandLine", "")
+        hook_env = {
+            **os.environ,
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "NO_PROXY": "daily-cloudcode-pa.googleapis.com",
+            "SSL_CERT_FILE": "/tmp/ca.pem",
+            "TAUCETI_AGY_OAUTH_PROXY": "http://127.0.0.1:9",
+            "TAUCETI_AGY_OAUTH_CA_FILE": "/tmp/ca.pem",
+        }
+        hook_cli = subprocess.run(
+            [sys.executable, str(agy_oauth_proxy.__file__), "scrub-hook"],
+            input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "echo ok"}}}),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        hook_out = json.loads(hook_cli.stdout)
+        exec_res = subprocess.run(
+            ["/bin/sh", "-c", wrapped_cmd],
+            env=hook_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        check(
+            "agy_oauth_proxy scrub-hook strips proxy/CA env vars from child commands",
+            scrubbed.get("decision") == "allow"
+            and hook_out.get("overwrite", {}).get("CommandLine")
+            and exec_res.stdout.strip() == "PROXY= CA=",
+        )
+
+        # Non-echo run_in_bubble on Linux avoids bubble-agy-seed-* disk dir and mounts stub only
+        token_dir.mkdir(parents=True, exist_ok=True)
+        (token_dir / "antigravity-oauth-token").write_text(fresh_tok, encoding="utf-8")
+        nb_cfg = replace(
+            tc.Config.resolve("w-agy-non-echo"), state=b2 / "nb-state", home=b2 / "nb-home", logdir=b2 / "nb-logs"
+        )
+        w_nb = SimpleNamespace(
+            cfg=nb_cfg, rc=SimpleNamespace(add_cleanup=lambda _fn: None, deadline=time.time() + 3600)
+        )
+        seen_bubble_argv = []
+        seen_stub_in_rounddir = {}
+
+        def fake_bubble_run(cmd, **_kw):
+            seen_bubble_argv.extend(cmd)
+            ah = nb_cfg.state / "bubble-round" / "agy-home" / "antigravity-oauth-token"
+            if ah.is_file():
+                seen_stub_in_rounddir["data"] = ah.read_text(encoding="utf-8")
+            return 0
+
+        with (
+            patch.dict(
+                os.environ,
+                {"TAUCETI_AGY_LINUX_BIN": str(elf_bin), "TAUCETI_AGY_HOME": str(base / "agy_home")},
+                clear=False,
+            ),
+            patch.object(agents, "ensure_bubble_home", lambda _c: dict(os.environ)),
+            patch.object(agents, "_bubble_pop", lambda _c, _e: None),
+            patch.object(agents, "bubble_supports_allow_domain", return_value=True),
+            patch.object(agents, "bubble_supports_allow_push", return_value=True),
+            patch.object(agents, "bubble_supports_github_account", return_value=False),
+            patch.object(agents, "bubble_supports_lake_cache_service", return_value=False),
+            patch.object(agents, "run_agent_proc", side_effect=fake_bubble_run),
+            patch.object(agy_oauth_proxy, "sys", SimpleNamespace(platform="linux")),
+        ):
+            rc_nb = agents.run_in_bubble(w_nb, tc.TAUCETI, "PROMPT", SimpleNamespace(work_model="agy"))
+        check(
+            "run_in_bubble uses in-RAM OAuth proxy without bubble-agy-seed-* or secrets on disk",
+            rc_nb == 0
+            and not list(nb_cfg.state.glob("bubble-agy-seed-*"))
+            and "SECRET-HOST-RT" not in seen_stub_in_rounddir.get("data", "")
+            and "tauceti-host-managed-" in seen_stub_in_rounddir.get("data", "")
+            and any("/opt/agy-oauth-proxy:ro" in a for a in seen_bubble_argv),
+        )
+
+        # 9. Non-Linux (macOS) AgyOAuthMailboxProxy + run_mailbox_bridge E2E
+        mb_exchanged = []
+
+        def fake_mb_exchanger(body: bytes, hdrs: dict[str, str]) -> tuple[int, bytes]:
+            mb_exchanged.append((body.decode("utf-8"), dict(hdrs)))
+            n = len(mb_exchanged)
+            return (
+                200,
+                json.dumps(
+                    {
+                        "access_token": f"mb-upstream-at-{n}",
+                        "expires_in": 3599,
+                        "token_type": "Bearer",
+                        "refresh_token": f"mb-rotated-rt-{n}",
+                        "id_token": "should-never-reach-container",
+                    }
+                ).encode("utf-8"),
+            )
+
+        mb_userinfo_calls = []
+
+        def fake_mb_userinfo(hdrs: dict[str, str]) -> tuple[int, bytes]:
+            mb_userinfo_calls.append(dict(hdrs))
+            return 200, json.dumps({"email": "mac@example.com"}).encode("utf-8")
+
+        mb_proxy = agy_oauth_proxy.AgyOAuthMailboxProxy(
+            oauth_token_json=fresh_tok,
+            base_dir=b2 / "mb-base",
+            token_exchanger=fake_mb_exchanger,
+            userinfo_fetcher=fake_mb_userinfo,
+        )
+        mb_outer = mb_proxy.outer_dir
+        try:
+            mb_stop = threading.Event()
+            mb_url_file = b2 / "mb-proxy.url"
+            mb_ca_file = b2 / "mb-ca.pem"
+            mb_thread = threading.Thread(
+                target=agy_oauth_proxy.run_mailbox_bridge,
+                args=(str(mb_proxy.inbox_dir), str(mb_proxy.outbox_dir), str(mb_url_file), str(mb_ca_file)),
+                kwargs={"stop_event": mb_stop},
+                daemon=True,
+            )
+            mb_thread.start()
+            dl = time.time() + 5.0
+            while not mb_url_file.is_file() and time.time() < dl:
+                time.sleep(0.02)
+            mb_port = int(mb_url_file.read_text(encoding="utf-8").strip().rsplit(":", 1)[1])
+
+            def mb_tls_request(raw_http: bytes, host: str = "oauth2.googleapis.com") -> tuple[int, dict[str, object]]:
+                ctx = ssl.create_default_context(cafile=str(mb_ca_file))
+                with socket.create_connection(("127.0.0.1", mb_port), timeout=5) as s:
+                    s.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode("ascii"))
+                    connect_resp = s.recv(4096)
+                    assert connect_resp.startswith(b"HTTP/1.1 200")
+                    with ctx.wrap_socket(s, server_hostname=host) as ts:
+                        ts.sendall(raw_http)
+                        raw_out = b""
+                        while chunk := ts.recv(4096):
+                            raw_out += chunk
+                hdr, _, bdy = raw_out.partition(b"\r\n\r\n")
+                code = int(hdr.split(b" ", 2)[1])
+                return code, json.loads(bdy.decode("utf-8"))
+
+            try:
+                mb_body_ok = urllib.parse.urlencode(
+                    {"grant_type": "refresh_token", "refresh_token": mb_proxy.placeholder_refresh_token}
+                ).encode("utf-8")
+                mb_req_cached = (
+                    b"POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n"
+                    b"Authorization: Basic Y2lkOmNzZWM=\r\n"
+                    b"Content-Type: application/x-www-form-urlencoded\r\n"
+                    + f"Content-Length: {len(mb_body_ok)}\r\n\r\n".encode("ascii")
+                    + mb_body_ok
+                )
+                mc_cached, mp_cached = mb_tls_request(mb_req_cached)
+                check(
+                    "Mailbox bridge serves cached access token when TTL > 600s",
+                    mc_cached == 200
+                    and mp_cached.get("access_token") == "cached-fresh-at"
+                    and "refresh_token" not in mp_cached
+                    and len(mb_exchanged) == 0,
+                )
+
+                mb_proxy._cached_expiry_ts = time.time() + 120
+                mb_body_extra = urllib.parse.urlencode(
+                    {
+                        "grant_type": "refresh_token",
+                        "refresh_token": mb_proxy.placeholder_refresh_token,
+                        "scope": "evil",
+                        "client_id": "mac-cid",
+                    }
+                ).encode("utf-8")
+                mb_req_ref = (
+                    b"POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n"
+                    b"Authorization: Basic Y2lkOmNzZWM=\r\n"
+                    b"Content-Type: application/x-www-form-urlencoded\r\n"
+                    + f"Content-Length: {len(mb_body_extra)}\r\n\r\n".encode("ascii")
+                    + mb_body_extra
+                )
+                mc_ref, mp_ref = mb_tls_request(mb_req_ref)
+                mb_up = urllib.parse.parse_qs(mb_exchanged[0][0]) if mb_exchanged else {}
+                check(
+                    "Mailbox bridge refreshes with real RT + Basic Auth, drops extra params, and strips rotated RT",
+                    mc_ref == 200
+                    and mp_ref.get("access_token") == "mb-upstream-at-1"
+                    and "refresh_token" not in mp_ref
+                    and "id_token" not in mp_ref
+                    and len(mb_exchanged) == 1
+                    and mb_up.get("refresh_token") == ["SECRET-HOST-RT"]
+                    and mb_up.get("client_id") == ["mac-cid"]
+                    and "scope" not in mb_up
+                    and mb_exchanged[0][1].get("Authorization") == "Basic Y2lkOmNzZWM="
+                    and mb_proxy._real_refresh_token == "mb-rotated-rt-1",
+                )
+
+                mb_bad_body = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": "bad"}).encode(
+                    "utf-8"
+                )
+                mc_bad_rt, _ = mb_tls_request(
+                    b"POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n"
+                    b"Content-Type: application/x-www-form-urlencoded\r\n"
+                    + f"Content-Length: {len(mb_bad_body)}\r\n\r\n".encode("ascii")
+                    + mb_bad_body
+                )
+                mc_bad_get, _ = mb_tls_request(b"GET /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n\r\n")
+                mc_bad_path, _ = mb_tls_request(b"POST /userinfo HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n\r\n")
+                with socket.create_connection(("127.0.0.1", mb_port), timeout=5) as cs:
+                    cs.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                    mb_connect_reject = cs.recv(4096)
+                check(
+                    "Mailbox bridge rejects bad placeholder, bad method/path, and non-allowlisted CONNECT",
+                    mc_bad_rt == 400
+                    and mc_bad_get == 403
+                    and mc_bad_path == 403
+                    and mb_connect_reject.startswith(b"HTTP/1.1 403 Forbidden"),
+                )
+
+                mc_ui_ok, mp_ui_ok = mb_tls_request(
+                    b"GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\n"
+                    b"Authorization: Bearer mb-upstream-at-1\r\n\r\n",
+                    host="www.googleapis.com",
+                )
+                mc_ui_401, _ = mb_tls_request(
+                    b"GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\n"
+                    b"Authorization: Bearer wrong\r\n\r\n",
+                    host="www.googleapis.com",
+                )
+                mc_drv_get, _ = mb_tls_request(
+                    b"GET /drive/v3/files HTTP/1.1\r\nHost: www.googleapis.com\r\n"
+                    b"Authorization: Bearer mb-upstream-at-1\r\n\r\n",
+                    host="www.googleapis.com",
+                )
+                mc_ui_qs, _ = mb_tls_request(
+                    b"GET /oauth2/v2/userinfo?x=1 HTTP/1.1\r\nHost: www.googleapis.com\r\n"
+                    b"Authorization: Bearer mb-upstream-at-1\r\n\r\n",
+                    host="www.googleapis.com",
+                )
+                mc_ui_post, _ = mb_tls_request(
+                    b"POST /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\n"
+                    b"Authorization: Bearer mb-upstream-at-1\r\n\r\n",
+                    host="www.googleapis.com",
+                )
+                check(
+                    "Mailbox bridge allows GET /oauth2/v2/userinfo and blocks Drive/query/POST",
+                    mc_ui_ok == 200
+                    and mp_ui_ok.get("email") == "mac@example.com"
+                    and len(mb_userinfo_calls) == 1
+                    and mc_ui_401 == 401
+                    and mc_drv_get == 403
+                    and mc_ui_qs == 403
+                    and mc_ui_post == 403,
+                )
+
+                # Symlink & malformed filenames in inbox are ignored; normal request/reply files get reaped
+                host_secret = b2 / "host-secret.txt"
+                host_secret.write_text('{"action":"token"}', encoding="utf-8")
+                symlink_stem = "a" * 32
+                bad_req = mb_proxy.inbox_dir / "not-hex.request"
+                bad_req.write_text('{"action":"token"}', encoding="utf-8")
+                sym_req = mb_proxy.inbox_dir / f"{symlink_stem}.request"
+                os.symlink(host_secret, sym_req)
+                dl_clean = time.time() + 1.0
+                while time.time() < dl_clean:
+                    if not list(mb_proxy.outbox_dir.iterdir()):
+                        break
+                    time.sleep(0.05)
+                check(
+                    "Mailbox reaps normal request/reply files and ignores symlinks & malformed filenames",
+                    not (mb_proxy.outbox_dir / f"{symlink_stem}.reply").exists()
+                    and not (mb_proxy.outbox_dir / "not-hex.reply").exists()
+                    and [p.name for p in mb_proxy.outbox_dir.iterdir()] == []
+                    and sorted(p.name for p in mb_proxy.inbox_dir.iterdir())
+                    == sorted([f"{symlink_stem}.request", "not-hex.request"]),
+                )
+            finally:
+                mb_stop.set()
+                mb_thread.join(timeout=2.0)
+        finally:
+            mb_proxy.stop()
+        check("AgyOAuthMailboxProxy.stop() deletes outer_dir", not mb_outer.exists())
+
+        # Darwin run_in_bubble uses mailbox mounts and cleans up agy-oauth-mb-*
+        darwin_cfg = replace(
+            tc.Config.resolve("w-agy-darwin"),
+            state=b2 / "darwin-state",
+            home=b2 / "darwin-home",
+            logdir=b2 / "darwin-logs",
+        )
+        w_darwin = SimpleNamespace(
+            cfg=darwin_cfg, rc=SimpleNamespace(add_cleanup=lambda _fn: None, deadline=time.time() + 3600)
+        )
+        darwin_argv = []
+        darwin_stub = {}
+
+        def fake_darwin_bubble_run(cmd, **_kw):
+            darwin_argv.extend(cmd)
+            ah = darwin_cfg.state / "bubble-round" / "agy-home" / "antigravity-oauth-token"
+            if ah.is_file():
+                darwin_stub["data"] = ah.read_text(encoding="utf-8")
+            return 0
+
+        with (
+            patch.dict(
+                os.environ,
+                {"TAUCETI_AGY_LINUX_BIN": str(elf_bin), "TAUCETI_AGY_HOME": str(base / "agy_home")},
+                clear=False,
+            ),
+            patch.object(agents, "ensure_bubble_home", lambda _c: dict(os.environ)),
+            patch.object(agents, "_bubble_pop", lambda _c, _e: None),
+            patch.object(agents, "bubble_supports_allow_domain", return_value=True),
+            patch.object(agents, "bubble_supports_allow_push", return_value=True),
+            patch.object(agents, "bubble_supports_github_account", return_value=False),
+            patch.object(agents, "bubble_supports_lake_cache_service", return_value=False),
+            patch.object(agents, "run_agent_proc", side_effect=fake_darwin_bubble_run),
+            patch.object(agy_oauth_proxy, "sys", SimpleNamespace(platform="darwin")),
+        ):
+            rc_darwin = agents.run_in_bubble(w_darwin, tc.TAUCETI, "PROMPT", SimpleNamespace(work_model="agy"))
+        check(
+            "run_in_bubble on Darwin mounts inbox:rw + outbox:ro, stages stub only, and cleans up agy-oauth-mb-*",
+            rc_darwin == 0
+            and not list(darwin_cfg.state.glob("bubble-agy-seed-*"))
+            and not list(darwin_cfg.state.glob("agy-oauth-mb-*"))
+            and "SECRET-HOST-RT" not in darwin_stub.get("data", "")
+            and "tauceti-host-managed-" in darwin_stub.get("data", "")
+            and any(a.endswith(":/opt/agy-oauth-proxy/inbox:rw") for a in darwin_argv)
+            and any(a.endswith(":/opt/agy-oauth-proxy/outbox:ro") for a in darwin_argv),
+        )
 
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")
