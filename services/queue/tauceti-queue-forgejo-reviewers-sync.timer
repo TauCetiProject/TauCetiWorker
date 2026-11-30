@@ -1,0 +1,13 @@
+# Every ten minutes, run tauceti-queue-forgejo-reviewers-sync.service (docs/forgejo-worker.md).
+
+[Unit]
+Description=Mirror the Tau Ceti reviewers team to Forgejo every ten minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+RandomizedDelaySec=30
+Unit=tauceti-queue-forgejo-reviewers-sync.service
+
+[Install]
+WantedBy=timers.target

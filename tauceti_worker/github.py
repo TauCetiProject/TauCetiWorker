@@ -324,6 +324,79 @@ def can_push(repo: str) -> bool | None:
     return transport.shared_read(["permissions", repo], fetch, ttl=300)
 
 
+SIGNERS_DEFAULT = "@TauCetiProject/reviewers"
+
+
+def signer_spec() -> str | None:
+    """Whose scoreboards the merge queue counts: `@org/team`, a comma-separated login list, or None
+    when every account's do.
+
+    `TAUCETI_SCOREBOARD_SIGNERS` is the setting the queue and TauCetiReview read too; set it empty to
+    restrict nobody. Unset, Tau Ceti uses `@TauCetiProject/reviewers` and any other configured project
+    restricts nobody."""
+    spec = os.environ.get("TAUCETI_SCOREBOARD_SIGNERS")
+    if spec is not None:
+        return spec.strip() or None
+    from tauceti_tools.project import active
+
+    project = active()
+    content = project.repository_ref("content").name if project is not None else TAUCETI
+    return SIGNERS_DEFAULT if content.lower() == "taucetiproject/tauceti" else None
+
+
+def signs_scoreboards() -> bool:
+    """Does this worker's GitHub account sign scoreboards? Only signers' reviews count toward merging,
+    so every other worker leaves the Review phase out. An unreadable membership reads as no: the
+    cost is a skipped review, never one the queue ignores."""
+    spec = signer_spec()
+    if spec is None:
+        return True
+    try:
+        login = _github_me()
+    except Die as error:
+        log(f"review: skipped; no GitHub account to check against {spec} ({one_line(str(error))})")
+        return False
+    if not spec.startswith("@"):
+        return login.lower() in {s.strip().lower() for s in spec.split(",")}
+    org, _, team = spec[1:].partition("/")
+
+    def fetch():
+        r = gh_run(["gh", "api", f"orgs/{org}/teams/{team}/memberships/{login}", "--jq", ".state"])
+        member = r.returncode == 0 and (r.stdout or "").strip() == "active"
+        if not member:
+            log(f"review: skipped; {login} is not a member of {spec}, whose reviews are the only ones that count")
+        return member
+
+    return transport.shared_read(["scoreboard-signers", spec, login], fetch, ttl=900)
+
+
+# The review Apps sign wherever a team does: an App cannot join a team.
+APP_SIGNERS = frozenset({"tauceti-review-bot[bot]", "tauceti-review-poster[bot]"})
+
+
+def signer_logins() -> frozenset[str] | None:
+    """The lowercased logins whose scoreboards count, or None when everyone's do or this account
+    cannot list the team (only its members can see it)."""
+    spec = signer_spec()
+    if spec is None:
+        return None
+    if not spec.startswith("@"):
+        return frozenset(s.strip().lower() for s in spec.split(",") if s.strip()) | APP_SIGNERS
+    org, _, team = spec[1:].partition("/")
+
+    def fetch():
+        r = gh_run(["gh", "api", "--paginate", f"orgs/{org}/teams/{team}/members?per_page=100", "--jq", ".[].login"])
+        logins = sorted({line.strip().lower() for line in (r.stdout or "").splitlines() if line.strip()})
+        if r.returncode != 0 or not logins:
+            raise RuntimeError(f"cannot list {spec}")
+        return logins
+
+    try:
+        return frozenset(transport.shared_read(["scoreboard-signer-list", spec], fetch, ttl=900)) | APP_SIGNERS
+    except Exception:  # noqa: BLE001 - an unlistable team leaves every board readable, as before
+        return None
+
+
 def claims_repo() -> str:
     """Where this worker publishes its cooperative claim leases (`refs/tauceti-claims/<key>`).
 

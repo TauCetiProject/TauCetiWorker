@@ -15,6 +15,10 @@ Credentials: a GitHub token that can list the claim repository's collaborators (
 `gh auth token --user LOGIN`), and a Forgejo token of a site administrator with the `read:admin` and
 `write:organization` scopes (admin user listing exposes the GitHub ID; team membership needs
 organization ownership or site administration).
+
+`--github-team ORG/SLUG` mirrors a GitHub team's members instead of the claim repository's
+collaborators. The queue host runs it to keep the Forgejo `reviewers` team, whose scoreboards
+count toward admission there (tauceti_queue.signers), equal to `@TauCetiProject/reviewers`.
 """
 
 from __future__ import annotations
@@ -58,6 +62,19 @@ def github_collaborator_ids(repository, token, get=request):
     return ids
 
 
+def github_team_member_ids(team, token, get=request):
+    """Numeric IDs of the GitHub team's members (all pages); `team` is `org/slug`."""
+    org, slug = team.split("/")
+    ids = set()
+    url = f"{GITHUB_API}/orgs/{quote(org)}/teams/{quote(slug)}/members?per_page=100"
+    while url:
+        rows, link = get("GET", url, token, "Bearer")
+        ids.update(row["id"] for row in rows)
+        match = re.search(r'<([^>]+)>;\s*rel="next"', link)
+        url = match.group(1) if match else None
+    return ids
+
+
 def forgejo_pages(base, path, token, get=request):
     rows, page = [], 1
     separator = "&" if "?" in path else "?"
@@ -86,9 +103,15 @@ def plan(users, members, github_ids, source_id):
 
 
 def sync(args, get=request):
-    github_ids = github_collaborator_ids(args.github_repository, args.github_token, get)
+    if getattr(args, "github_team", None):
+        github_ids, origin = github_team_member_ids(args.github_team, args.github_token, get), args.github_team
+    else:
+        github_ids, origin = (
+            github_collaborator_ids(args.github_repository, args.github_token, get),
+            args.github_repository,
+        )
     if not github_ids:
-        raise SystemExit(f"{args.github_repository} reported no collaborators; changing nothing")
+        raise SystemExit(f"{origin} reported no members; changing nothing")
     base = args.forgejo_url.rstrip("/")
     teams = forgejo_pages(base, f"orgs/{quote(args.org)}/teams", args.forgejo_token, get)
     [team] = [team for team in teams if team["name"] == args.team]
@@ -109,7 +132,9 @@ def sync(args, get=request):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--github-repository", default="TauCetiProject/tauceti-claims")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--github-repository", default="TauCetiProject/tauceti-claims")
+    source.add_argument("--github-team", help="mirror this GitHub team (org/slug) instead")
     parser.add_argument("--github-user", required=True, help="gh account whose token lists collaborators")
     parser.add_argument("--forgejo-url", default="https://git.taucetiproject.org")
     parser.add_argument("--forgejo-token-file", type=Path, required=True)

@@ -18,6 +18,7 @@ from tauceti_queue.controller import ControllerError
 from tauceti_queue.fakes import make_controller
 from tauceti_queue.github_adapter import PullRequest
 from tauceti_queue.ports import Status
+from tauceti_queue.signers import Signers
 
 REPO = "TauCetiProject/TauCeti"
 
@@ -32,7 +33,9 @@ class EvidenceTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.controller, self.github, self.repo, self.clock = make_controller(self.tmp.name)
         self.addCleanup(lambda: self.controller.store.close())
-        self.config = AdmissionPolicy(rubrics=["correctness", "reuse"], prefix="TauCeti/", allow_files=[])
+        self.config = AdmissionPolicy(
+            rubrics=["correctness", "reuse"], prefix="TauCeti/", allow_files=[], signers=Signers.unchecked()
+        )
         self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
         self.updated = {}
         plain = self.github.admission_snapshot

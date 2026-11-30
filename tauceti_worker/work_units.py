@@ -175,6 +175,10 @@ def want(only: list[str], task: str) -> bool:
             return False
     if task == "security-audit":
         return task in only
+    if task == "review" and ((not only) or task in only):
+        from .github import signs_scoreboards
+
+        return signs_scoreboards()
     return (not only) or (task in only)
 
 

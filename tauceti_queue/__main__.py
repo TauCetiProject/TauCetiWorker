@@ -233,6 +233,7 @@ class Service:
         if poll_module is not None and hasattr(self.github, "list_open_pull_requests"):
             if self.config.admission_source == "policy":
                 from .admission import AdmissionPolicy, AdmissionPoller, policy
+                from .signers import github_signers
 
                 root = self.config.admission_lean_root
                 self.poller = AdmissionPoller(
@@ -245,6 +246,9 @@ class Service:
                         prefix=root.replace(".", "/") + "/",
                         allow_files=policy.default_allow_files(root)
                         + [s for s in self.config.admission_extra_files.split(",") if s],
+                        signers=github_signers(
+                            self.config.admission_signers, getattr(self.github, "client", self.github)
+                        ),
                     ),
                 )
             else:

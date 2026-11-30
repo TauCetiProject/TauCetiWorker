@@ -109,6 +109,9 @@ class Config:
     )
     admission_lean_root: str = "TauCeti"
     admission_extra_files: str = ""
+    # Whose scoreboards count (tauceti_queue.signers): a team on each forge, or a login list.
+    admission_signers: str = "@TauCetiProject/reviewers"
+    forgejo_admission_signers: str = "@TauCetiProject/reviewers"
     settings: Settings = field(default_factory=Settings)
     # Bookkeeping, not configuration: where the file came from and the source of every value.
     path: Path | None = None
@@ -294,6 +297,13 @@ def validate(config: Config, *, check_credentials: bool = True) -> list[str]:
         problems.append("admission_lean_root must be a Lean module name")
     if any(s.startswith(("/", "-")) or ".." in Path(s).parts for s in config.admission_extra_files.split(",") if s):
         problems.append("admission_extra_files must contain relative repository paths")
+    from .signers import parse_spec
+
+    for name in ("admission_signers", "forgejo_admission_signers"):
+        try:
+            parse_spec(getattr(config, name))
+        except ValueError as error:
+            problems.append(f"{name}: {error}")
     for name in SETTING_FIELDS:
         if getattr(config.settings, name) < 1:
             problems.append(f"{name} must be at least 1")

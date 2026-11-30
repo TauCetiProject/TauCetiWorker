@@ -25,6 +25,24 @@ from .github import GitHub
 from .github_transport import CacheOnlyMiss, cache_hit, invalidate, read_context
 from .survey_facts import newest_contest, scoreboard
 
+
+def signed_boards(comments):
+    """`comments` without the scoreboards a non-signer posted, when this account can list the
+    signers. A reviewer's worker thereby treats a head whose only board is an outsider's as
+    unreviewed, as the merge queue does; a contributor's worker cannot list the team and reads all."""
+    from .github import signer_logins
+
+    signers = signer_logins()
+    if signers is None:
+        return comments
+    return [
+        c
+        for c in comments
+        if "<!--tauceti-scoreboard-->" not in (c.get("body") or "")
+        or ((c.get("user") or {}).get("login") or c.get("author") or "").lower() in signers
+    ]
+
+
 # ============================================================================
 # ReviewState — the PR scoreboard comment is the multi-agent source of truth; a
 # short-TTL local cache fronts it. Ports gh_meta/bust_meta/ledger_*/review_* with
@@ -394,11 +412,11 @@ class ReviewState:
         a reviewer who is a PRIVATE org member reads as MEMBER to themselves but as CONTRIBUTOR/NONE to an
         outside contributor, so an association filter silently discarded legitimate scoreboards for every
         unprivileged contributor (Bryan's PR #470: a real kim-em scoreboard, four blocking rubrics, that
-        his worker treated as "no scoreboard at this head" — so `fix` never ran). This mirrors the live
-        merge gate's deliberate no-access-bar policy: the newest marked scoreboard supplies the review
-        verdict, while trusted CI still supplies the build, scope, and bump-guard boundaries. A forged
-        all-green scoreboard can therefore satisfy the review part of that policy; reviewer trust is
-        social rather than enforced by author association. A FETCH FAILURE with a prior cache value →
+        his worker treated as "no scoreboard at this head" — so `fix` never ran). Unlike the merge
+        queue, which counts only boards by `@TauCetiProject/reviewers` members and the review Apps
+        (tauceti_queue/signers.py), a contributor's worker reads every marked board: its account cannot
+        list that team. A reviewer's worker drops non-members' boards first (`signed_boards`), so an
+        outsider's green board cannot hide a head from review. A FETCH FAILURE with a prior cache value →
         serve the stale value (stale-but-real beats a phantom '{}'); a SUCCESSFUL fetch that finds no scoreboard
         returns '{}' even with a cache, so a scoreboard that was deleted/edited away (or a forged one a
         worker briefly cached) can't be served as fresh past the TTL.
@@ -437,6 +455,8 @@ class ReviewState:
         except _Deferred:
             return self._meta({}, "deferred")
         fetch_failed = comments is None
+        if comments is not None and not self._direct_source:
+            comments = signed_boards(comments)
         # Source timestamps are normalized to fixed-width UTC by the adapter.
         # Stable timestamp sorting in the reducer then breaks ties by native ID.
         if self._direct_source and comments is not None:

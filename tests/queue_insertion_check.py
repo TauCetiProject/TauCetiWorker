@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tauceti_queue.admission import AdmissionPolicy, AdmissionPoller
 from tauceti_queue.fakes import make_controller
 from tauceti_queue.ports import Status
+from tauceti_queue.signers import Signers
 
 REPO = "TauCetiProject/TauCeti"
 
@@ -24,7 +25,9 @@ class InsertionCheckTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.controller, self.github, self.repo, self.clock = make_controller(self.tmp.name)
         self.addCleanup(lambda: self.controller.store.close())
-        self.config = AdmissionPolicy(rubrics=["correctness", "reuse"], prefix="TauCeti/", allow_files=[])
+        self.config = AdmissionPolicy(
+            rubrics=["correctness", "reuse"], prefix="TauCeti/", allow_files=[], signers=Signers.unchecked()
+        )
         self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
 
     def board(self, number=1, state="green"):

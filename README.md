@@ -24,11 +24,12 @@ prepared files only, and background reporting adds no GitHub API requests.
 
 `tauceti` keeps the [TauCeti](https://github.com/TauCetiProject/TauCeti) Lean
 library moving, using a "bring your own agent" approach. Run it with no command
-and you get a dashboard of the work the queue needs right now: PRs to review,
-fixes a review asked for, a Mathlib bump that needs adapting, roadmap targets.
-From there you launch whatever you want. Pin a worker to one kind of work with
-`--only` (a reviewer, a fixer, an author), or hand the whole thing to `--loop`
-and let it pick the most useful job each round until you stop it.
+and you get a dashboard of the work the queue needs right now: fixes a review
+asked for, a Mathlib bump that needs adapting, roadmap targets, and PRs to review
+if your account is a reviewer (see [Who reviews](#who-reviews)). From there you
+launch whatever you want. Pin a worker to one kind of work with `--only` (a fixer,
+an author), or hand the whole thing to `--loop` and let it pick the most useful
+job each round until you stop it.
 
 It runs as your authenticated `gh` account: you set up `gh auth`, the worker acts
 as that account, and it treats that account's own PRs as the ones it tends. The
@@ -73,8 +74,8 @@ tauceti status                     # the same survey, non-interactive (--json fo
 tauceti verify --json              # synchronous local verification receipts, from a TauCeti checkout
 tauceti usage --json               # prompt-free Kiro/OpenRouter credit telemetry
 tauceti cost-model                 # agent, CI, cache, and marginal/cumulative LOC-cost estimates
-tauceti work --only review         # one round of a specific kind of work, then exit
-tauceti work --loop --only review  # a focused worker: keep reviewing (or fix / roadmap / ...)
+tauceti work --only roadmap        # one round of a specific kind of work, then exit
+tauceti work --loop --only fix     # a focused worker: keep fixing (or fix-ci / roadmap / ...)
 tauceti work --loop                # fully automatic: keep picking the most useful job
 ```
 
@@ -90,11 +91,11 @@ Linux workers also [wait for spare RAM and CPU before launching Lean](docs/lean-
 Log each account into `gh`, then select a login for each worker:
 
 ```bash
-tauceti work --worker-id alice-review --github-account alice --only review --loop
+tauceti work --worker-id alice-fix --github-account alice --only fix,fix-ci --loop
 tauceti work --worker-id bob-author --github-account bob --only roadmap --loop
 tauceti --github-account alice                 # dashboard and its launches
 tauceti doctor --github-account bob            # verify a selected account
-tauceti workers add alice-review --github-account alice --only review
+tauceti workers add alice-fix --github-account alice --only fix,fix-ci
 ```
 
 `--github-account` (or `TAUCETI_GITHUB_ACCOUNT`) selects the named stored `gh`
@@ -160,26 +161,48 @@ A round does exactly one unit of work: the first of these that applies.
 | **Progress** | When the global eight-hour cadence is due and a roadmap has at least 25 new PRs, update its generated `STATUS.md` and `PROGRESS.md` through TauCetiProgress. |
 | **Fix CI** | Repair one of our PRs whose `build` check is red. It cannot be reviewed until it builds, so this comes before Fix. |
 | **Fix** | Address current-head review findings on one of our PRs: fix the code, or contest a wrong finding on its thread. Existing findings can be repaired while CI is pending or unavailable; a green build is not required. |
-| **Review** | Review an open PR whose head is green but not yet reviewed, with the `tauceti-review` engine. A head whose scoreboard lacks a rubric the review engine phases in for that PR (such as `quality-pass`) counts as not yet reviewed, because the merge queue requires that row. Maintenance on our own PRs takes priority so author-action work (`ci-failed` or `awaiting-author`) cannot be starved by unrelated reviews. |
+| **Review** | Reviewers only (see [Who reviews](#who-reviews)). Review an open PR whose head is green but not yet reviewed, with the `tauceti-review` engine. A head whose scoreboard lacks a rubric the review engine phases in for that PR (such as `quality-pass`) counts as not yet reviewed, because the merge queue requires that row. Maintenance on our own PRs takes priority so author-action work (`ci-failed` or `awaiting-author`) cannot be starved by unrelated reviews. |
 | **Overlap fix** | Refactor a labelled Mathlib overlap issue into a normal upstream PR, preserving additional Tau Ceti functionality. |
 | **Overlap scan** | Examine up to 160 consecutive Mathlib commits after the shared cursor, publish actionable overlaps as issues, then advance the cursor through the completed batch. |
 | **Roadmap** | Otherwise, open a new PR advancing a [roadmap](https://github.com/TauCetiProject/TauCetiRoadmap) target. |
 
-Review selection is cooperative across community workers. The worker named by
+Review selection is cooperative across reviewers' workers. The worker named by
 the latest scoreboard gets a 20-minute first-refusal window on that PR's next
-green head or contest reply. After that window, every worker may take it;
-eligible reviews are chosen by an age-weighted lottery, with waiting-time weight
-capped after 24 hours so older work is favored without imposing a rigid queue.
+green head or contest reply. After that window, every reviewer's worker may take
+it; eligible reviews are chosen by an age-weighted lottery, with waiting-time
+weight capped after 24 hours so older work is favored without imposing a rigid
+queue.
 
 Merging green PRs, closing stuck ones, and de-duplicating are the repo's CI, not
 the worker. A GitHub API failure aborts the round rather than reading as "nothing
 to do", so a transient outage never falls through to authoring.
 
 A review has two outputs with different roles. The head-pinned scoreboard posted
-on the PR is the live verdict that auto-merge reads. Detailed run records are also
+on the PR is the live verdict the merge queue reads. Detailed run records are also
 kept in a local outbox for the public TauCetiData analytics/provenance archive;
 failure or lack of permission to publish that archive does not stop the posted
 review from counting.
+
+## Who reviews
+
+The merge queue counts only scoreboards posted by members of the
+[`@TauCetiProject/reviewers`](https://github.com/orgs/TauCetiProject/teams/reviewers)
+team (and by the project's review Apps, which post on reviewers' behalf). A board
+anyone else posts is ignored: it can neither approve a PR nor override a reviewer's
+verdict. Reviewers join by invitation from the project's maintainers; there is no
+application process.
+
+So a new contributor does not start by reviewing. Your worker authors roadmap PRs,
+repairs its own PRs when a review or CI asks, and rebases them; reviewers' workers
+review them. A worker whose account is not on the team leaves the Review phase out
+of its cascade, and `--only review` refuses to start, so no subscription or API
+budget is spent on reviews that would not count. The check is cached for fifteen
+minutes, so an invitation takes effect on its own.
+
+`TAUCETI_SCOREBOARD_SIGNERS` overrides the team: `@org/team`, a comma-separated
+login list, or empty to let every account review. The merge queue and
+TauCetiReview read the same setting. A configured project other than Tau Ceti
+restricts nobody unless it sets it.
 
 ## Configure a round
 
@@ -426,8 +449,8 @@ applies. Any job on an automatic Mathlib bump PR comes first, whatever its kind.
 drops kinds from the cascade (the two combine by subtraction):
 
 ```bash
-tauceti work --loop --only review     # only review open PRs
 tauceti work --loop --only fix,fix-ci # only tend to our own PRs
+tauceti work --loop --only review     # only review open PRs (reviewers only)
 tauceti work --loop --skip roadmap    # everything except authoring new PRs
 ```
 
@@ -618,9 +641,9 @@ exist first:
 
 ```bash
 tauceti workers add                        # an enabled worker1, the whole cascade
-tauceti workers add reviewer --only review # a focused, named worker
+tauceti workers add author --only roadmap  # a focused, named worker
 tauceti workers                            # desired and actual state
-tauceti workers logs --follow reviewer     # its durable console log
+tauceti workers logs --follow author       # its durable console log
 ```
 
 `add` writes the definition to `workers.toml`, under

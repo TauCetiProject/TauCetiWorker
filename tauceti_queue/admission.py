@@ -22,6 +22,7 @@ from .admission_state import AdmissionState
 from .controller import COMMENT_MARKER
 from .eligibility import KEEP
 from .github_adapter import RequestDeferred
+from .signers import comment_author, signed_comments
 from .store import dumps, loads
 
 log = logging.getLogger(__name__)
@@ -177,8 +178,15 @@ def withdrawal_comment_body(repo, number, head, reason, comment, meta, rubrics):
     return "\n".join(lines)
 
 
+# A pinned policy older than signers reads every board; the queue then filters them itself.
+POLICY_TAKES_SIGNERS = "signers" in inspect.signature(policy.decide_from_comments).parameters
+
+
 class AdmissionPolicy:
-    def __init__(self, *, rubrics, prefix: str, allow_files, repository: str = ""):
+    def __init__(self, *, rubrics, prefix: str, allow_files, signers, repository: str = ""):
+        """`signers` (tauceti_queue.signers) names whose scoreboards count; boards by anyone else
+        are dropped before the shared policy reads them."""
+        self.signers = signers
         self.rubrics = tuple(rubrics)
         self.repository = repository
         self.prefix = prefix
@@ -195,7 +203,7 @@ class AdmissionPolicy:
                 self.source_revision = commit
         except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
             pass  # unpackaged source still records its exact source digest
-        self.revision = digest(
+        self._revision = digest(
             {
                 "code": source,
                 "rubrics": self.rubrics,
@@ -205,6 +213,10 @@ class AdmissionPolicy:
                 "large_refactor_approval": LARGE_REFACTOR_APPROVAL_VERSION,
             }
         )
+
+    @property
+    def revision(self):
+        return digest({"policy": self._revision, "signers": self.signers.digest()})
 
     def rubrics_for(self, number):
         """The rubrics PR `number` must have green: the configured ones, then any the pinned review
@@ -224,8 +236,12 @@ class AdmissionPolicy:
 
     def evaluate(self, snapshot):
         rubrics = self.rubrics_for(snapshot.pull.number)
+        signers = self.signers.current()
+        comments = signed_comments(snapshot.comments, signers)
+        if signers is None:  # unchecked: every author present signs
+            signers = frozenset(filter(None, map(comment_author, comments)))
         result = policy.decide_from_comments(
-            snapshot.comments,
+            comments,
             snapshot.pull.head_sha,
             set(rubrics),
             snapshot.paths,
@@ -241,6 +257,7 @@ class AdmissionPolicy:
             scope=snapshot.statuses.get("scope", ""),
             merge_base_sha=snapshot.merge_base_sha,
             self_tested=snapshot.self_tested,
+            **({"signers": signers} if POLICY_TAKES_SIGNERS else {}),
         )
         if snapshot.diff_guard:
             # The PR-level diff guards PR CI would have run. A violating head is never admitted;
@@ -255,7 +272,9 @@ class AdmissionPolicy:
         result["recovery_heads"] = sorted(recovery_heads(snapshot.comments))
         if result["review_safe"] and snapshot.pull.head_sha in result["recovery_heads"]:
             result.update(merge=False, reason="waiting on a trusted recovery request for this head")
-        board = policy.latest_current_scoreboard(snapshot.comments, snapshot.pull.head_sha)
+        board = policy.latest_current_scoreboard(
+            comments, snapshot.pull.head_sha, *((signers,) if POLICY_TAKES_SIGNERS else ())
+        )
         comment, meta = board if board else ({}, {})
         states = meta.get("states")
         if not isinstance(states, dict) or not states:

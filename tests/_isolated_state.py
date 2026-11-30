@@ -49,6 +49,8 @@ def settings(root):
         "TAUCETI_QUEUE_HEAVY_CHECK_LOCK": str(activity / "heavy-checks.lock"),
         # Progress rounds' host-wide lock and label cache.
         "TAUCETI_PROGRESS_HOST_DIR": str(activity / "progress-host"),
+        # Every fixture account reviews; tests/review_signers.py sets a team itself.
+        "TAUCETI_SCOREBOARD_SIGNERS": "",
     }
 
 

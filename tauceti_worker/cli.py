@@ -1879,6 +1879,14 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
             "preflight: host authoring (the default) needs an elan/lake toolchain on PATH "
             "(bubble work rounds are refused: they would build a private Mathlib in the container)"
         )
+    if opts.only == ["review"] and not want(opts.only, "review"):
+        from .github import _github_me, signer_spec
+
+        raise Die(
+            f"review: {_github_me()} is not a member of {signer_spec()}. The merge queue counts only "
+            "scoreboards its members post, so a review from this account would be ignored. Reviewers "
+            "join by invitation; author, fix and rebase work needs no membership."
+        )
     # bubble (the --bubble sandbox) runs each model on untrusted PR content inside an Incus container.
     # Without Incus, bubble fails deep in the round with a terse "Incus is required but not installed";
     # catch it here with a pointer to the two ways out.

@@ -155,6 +155,8 @@ its source (`default`, `file`, `env:VARIABLE`, `hostname`) and the problems that
 | `admission_lean_root` | `TauCeti` | trusted project root, converted to the allowed Lean path prefix |
 | `admission_rubrics` | the ten standard rubrics | required review rubrics, comma separated; trusted service configuration. A rubric the pinned review policy is phasing in (`PHASED_RUBRICS`) is also required, of PRs above its cutoff for their source repository: GitHub and Forgejo number their PRs separately, so each has its own |
 | `admission_extra_files` | empty | extra allowed repository paths, comma separated, beyond the configured root file, Lake pins and bibliography |
+| `admission_signers` | `@TauCetiProject/reviewers` | whose GitHub scoreboards count: an `@org/team` (the queue App needs organization Members: read) or a comma-separated login list. The review Apps always sign. A failed listing leaves PRs pending |
+| `forgejo_admission_signers` | `@TauCetiProject/reviewers` | the same for Forgejo scoreboards, as a Forgejo team; `forgejo_team_sync --github-team` keeps it equal to the GitHub team |
 | `[settings] insertion_age_window` | `16` | initial runtime control (plan, "Runtime controls") |
 | `[settings] repair_concurrency` | `1` | initial runtime control |
 | `[settings] stall_interval_seconds` | `900` | initial runtime control |
