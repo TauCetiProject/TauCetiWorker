@@ -27,6 +27,8 @@ import logging
 import re
 from collections.abc import Sequence
 
+from . import notices
+
 log = logging.getLogger("tauceti_queue.commands")
 
 TRIGGER = "bors"
@@ -471,6 +473,19 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
 
     admin = None
 
+    def replies_enabled() -> bool:
+        """Decision 263 (a): reply to refused approvals and to `r-`/`cancel` (off by default)."""
+        setting = getattr(controller, "setting", None)
+        try:
+            return bool(callable(setting) and setting("command_replies_enabled"))
+        except Exception:  # noqa: BLE001 - a settings read never stops a command
+            return False
+
+    def progress_link() -> str:
+        setting = getattr(controller, "setting", None)
+        template = setting("status_notice_url") if callable(setting) else None
+        return notices.progress_url(template, number)
+
     def is_repository_admin() -> bool:
         nonlocal admin
         if admin is None:
@@ -509,21 +524,23 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
                 command=f"{TRIGGER} {command.typed}",
             )
             reviewer = command.reviewer or context.actor_login
-            controller.approve(repo, number, head, reviewer, command.priority or 0, evidence.as_dict())
-        elif command.kind == "unapprove":
-            controller.unapprove(
+            result = controller.approve(repo, number, head, reviewer, command.priority or 0, evidence.as_dict())
+            if replies_enabled() and isinstance(result, dict):
+                text = notices.approve_refusal(result, progress_link())
+                if text:
+                    reply(text, key)
+        elif command.kind in ("unapprove", "cancel"):
+            withdraw = controller.unapprove if command.kind == "unapprove" else controller.cancel
+            result = withdraw(
                 repo,
                 number,
                 context.actor_login,
                 **({"head_sha": pr.head_sha} if getattr(controller, "admission", None) is not None else {}),
             )
-        elif command.kind == "cancel":
-            controller.cancel(
-                repo,
-                number,
-                context.actor_login,
-                **({"head_sha": pr.head_sha} if getattr(controller, "admission", None) is not None else {}),
-            )
+            if replies_enabled():
+                text = notices.withdraw_reply(command.typed, result, progress_link())
+                if text:
+                    reply(text, key)
         elif command.kind in ("emergency", "emergency_cancel"):
             if not is_repository_admin():
                 reply(EMERGENCY_DENIED, key)

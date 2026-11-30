@@ -4527,6 +4527,81 @@ class Holds(ControllerCase):
         self.assertIsNone(self.controller.inference_hold())
 
 
+class StatusNotices(ControllerCase):
+    """Decision 263 (b): one status comment per approved head, edited in place as it moves."""
+
+    HUMAN = {"kind": "issue_comment", "actor_login": "kim-em", "command": "bors r+"}
+
+    def notices(self, number=101):
+        return [c for c in self.github.comments if c["number"] == number and c["marker"].startswith("status:")]
+
+    def enable(self):
+        self.controller.set_setting("status_notices_enabled", True, "test")
+
+    def test_off_by_default(self):
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "kim-em", 0, dict(self.HUMAN))
+        self.controller.tick()
+        self.assertEqual(self.notices(), [])
+
+    def test_a_person_s_approval_is_acknowledged_then_followed_to_landing(self):
+        self.enable()
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "kim-em", 0, dict(self.HUMAN))
+        self.controller._drain_outbox(self.clock())
+        (notice,) = self.notices()
+        self.assertEqual(notice["marker"], f"status:{PROJECT}#101:1")
+        self.assertIn(f"kim-em approved `{head[:7]}` (`bors r+`). It waits for a staging batch.", notice["body"])
+        self.assertNotIn("@", notice["body"])
+        self.controller.tick()
+        (notice,) = self.notices()
+        self.assertIn(f"`{head[:7]}` is in staging batch 1 (1 pull request). It is being tested now.", notice["body"])
+        moved = "f" * 40
+        self.controller.handle_event(
+            "pull_request",
+            {"action": "synchronize", "number": 101, "pull_request": {"number": 101, "head": {"sha": moved}}},
+        )
+        self.controller._drain_outbox(self.clock())
+        (notice,) = self.notices()
+        self.assertIn(f"**The head is now `fffffff`, but batch 1 holds `{head[:7]}`.**", notice["body"])
+        self.github.complete_runs()
+        self.controller.handle_event("status", {"sha": self.github.runs[0].head_sha, "context": "build"})
+        self.controller.tick()
+        self.controller.tick()
+        (notice,) = self.notices()
+        self.assertTrue(notice["body"].startswith("**Merge queue:** landed in batch 1 as `"), notice["body"])
+
+    def test_a_policy_approval_starts_at_insertion_and_a_withdrawal_before_then_is_silent(self):
+        self.enable()
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "policy", 0, {"kind": "admission_policy"})
+        self.controller.unapprove(PROJECT, 101, "tauceti-queue policy")
+        self.controller._drain_outbox(self.clock())
+        self.assertEqual(self.notices(), [])
+
+    def test_a_person_s_approval_withdrawn_by_a_push_says_so(self):
+        self.enable()
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "kim-em", 0, dict(self.HUMAN))
+        self.controller.handle_event(
+            "pull_request",
+            {"action": "synchronize", "number": 101, "pull_request": {"number": 101, "head": {"sha": "e" * 40}}},
+        )
+        self.controller._drain_outbox(self.clock())
+        (notice,) = self.notices()
+        self.assertEqual(
+            notice["body"].splitlines()[0],
+            f"**Merge queue:** the approval of `{head[:7]}` was withdrawn: a new commit was pushed. "
+            "Approve the new head once its review is green.",
+        )
+
+    def test_unapprove_reports_the_member_s_batch_and_head(self):
+        head, _ = self.approve(101, {"A.lean": "a\n"})
+        self.controller.tick()
+        result = self.controller.unapprove(PROJECT, 101, "kim-em")
+        self.assertEqual((result["reason"], result["batch_id"], result["head"]), ("member", 1, head))
+
+
 class Comments(ControllerCase):
     def test_member_comment_text(self):
         batch = {"id": 7, "version": 3}
