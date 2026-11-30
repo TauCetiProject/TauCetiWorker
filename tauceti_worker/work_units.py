@@ -2750,6 +2750,25 @@ def _do_fixlike(
             return 1
         rev = subprocess.run(["git", "-C", str(co), "rev-parse", "HEAD"], capture_output=True, text=True)
         checked = rev.stdout.strip() or head
+        if os.environ.get("TAUCETI_MERGE_VALIDATION") == "1":
+            # Validate the PR head merged onto the cached main snapshot — the same tree
+            # GitHub's pull_request CI builds. Local-only: the merge is never pushed beyond
+            # what the round's own rules would push anyway (rebase/repair rounds integrate
+            # main as part of their normal work). Conflicts fall back to the bare head.
+            subprocess.run(
+                ["git", "-C", str(co), "fetch", "--quiet", "origin", "main"],
+                capture_output=True, timeout=120, stdin=subprocess.DEVNULL,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+            merge = subprocess.run(
+                ["git", "-C", str(co), "merge", "--no-edit", "origin/main"],
+                capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
+            )
+            if merge.returncode:
+                subprocess.run(["git", "-C", str(co), "merge", "--abort"], capture_output=True, timeout=60)
+                log(f"  {label} #{pr}: merge-validation merge conflicted; validating bare head instead")
+            else:
+                log(f"  {label} #{pr}: merge-validation enabled; validating head merged onto origin/main")
         # A newer CI-retry commit has no failure to repair yet. Re-survey it
         # instead of launching a paid repair selected for the previous head.
         if (

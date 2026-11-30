@@ -130,6 +130,20 @@ inside each step, and the worker falls back to the normal landing order (rebases
 rest) when no review is claimable. A few review-first workers keep approvals flowing into
 the queue while the rest of the pool works through long conflict rebases.
 
+
+## Merge-onto-main validation (opt-in)
+
+Set `TAUCETI_MERGE_VALIDATION=1` in a worker's environment to validate each PR head
+*merged onto the current `origin/main` snapshot* instead of the bare head — the same tree
+GitHub's `pull_request` CI builds. After the round checks out the PR head, the worker fetches
+`origin/main` and creates a local merge commit before the agent starts; if the merge conflicts,
+the merge is aborted and the round validates the bare head instead (logged either way). The
+merge is local-only round work: rounds that integrate main already do so as part of their normal
+rebase/repair work, and no push behavior changes — a round pushes only what its existing rules
+would push anyway. Default off. The operator benefit is cache efficiency: the merged tree shares
+almost all modules with the warm canonical main build, so the per-round private build diff shrinks
+to the PR's own modules.
+
 Set `TAUCETI_PRIORITY_LABELS` in a worker's environment to a comma-separated list of labels
 (case-insensitive, for example `grh`) to have every worker review PRs carrying one of them before
 any other PR work, on either forge. On a fleet host, `tauceti-fleet workers HOST --env
