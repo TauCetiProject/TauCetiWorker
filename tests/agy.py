@@ -1389,6 +1389,7 @@ with tempfile.TemporaryDirectory() as d:
                 dl_nest = time.time() + 5.0
                 while not (mb_proxy.outbox_dir / ("deadbeef" * 4 + ".reply")).exists() and time.time() < dl_nest:
                     time.sleep(0.05)
+                (mb_proxy.inbox_dir / ("deadbeef" * 4 + ".request")).unlink()
                 mc_nest, _ = mb_tls_request(mb_req_cached)
                 check("Mailbox proxy survives deeply nested JSON", mc_nest == 200)
 
