@@ -372,8 +372,15 @@ head shows its running step alone (`tauceti_queue/build_progress.py`).
 
 The controller, SQLite store, content clone, public tunnel, monitoring publisher,
 history timer and backup timer run as `kim` on **tauchonki2** since November 10.
-Both public hostnames, `queue.taucetiproject.org` and `bors.taucetiproject.org`,
-terminate at the existing tunnel identity on that host. Canonical `main`, publication,
+The public hostnames `queue.taucetiproject.org`, `bors.taucetiproject.org` (the queue's old name,
+kept for the tools that read its feeds) and `gerat.taucetiproject.org` (its new name, added 30 Nov:
+a `cloudflared tunnel route dns` CNAME and an ingress entry in `~/.config/tauceti-queue/tunnel/config.yml`,
+whose previous version is `config.yml.before-gerat-20261130`) all terminate at the existing tunnel
+identity on that host and serve the same routes. Opening either hostname's root (or
+`/repositories/1`) shows a page saying Bors is retired and the queue is now called gerat, with links
+to the live queue at `https://taucetiproject.org/ci/#queue` and the per-PR page
+`https://ci-data.taucetiproject.org/queue/pr/<number>`; a Bors-style `/batches/<id>` link redirects to that batch's
+live view. The feeds keep their JSON byte for byte and add only a `Link: ...; rel="help"` header. Canonical `main`, publication,
 automatic admission and the persisted three-worker concurrency policy are unchanged.
 
 Repair workers transfer individually at fresh idle heartbeats with no live claims.

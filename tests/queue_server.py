@@ -241,6 +241,33 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/nope")[0], 404)
         self.assertEqual(self.request("POST", "/nope", {})[0], 404)
 
+    def test_the_bors_hostname_says_bors_is_retired_and_points_to_the_live_views(self):
+        def fetch(method, path):
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            connection.request(method, path)
+            response = connection.getresponse()
+            result = (response.status, dict(response.getheaders()), response.read())
+            connection.close()
+            return result
+
+        for path in ("/", "/repositories/1", "/repositories/1/"):
+            status, headers, body = fetch("GET", path)
+            self.assertEqual((status, headers["Content-Type"]), (200, "text/html; charset=utf-8"), path)
+            self.assertIn(b"Bors is retired", body)
+            self.assertIn(b"<code>gerat r+</code>", body)
+            self.assertIn(server.LIVE_QUEUE_URL.encode(), body)
+        status, headers, body = fetch("HEAD", "/")
+        self.assertEqual((status, body), (200, b""))
+        status, headers, _ = fetch("GET", "/batches/1453")
+        self.assertEqual((status, headers["Location"]), (302, "https://taucetiproject.org/ci/#queue?batch=1453"))
+        self.assertEqual(fetch("GET", "/batches/x")[0], 404)
+        self.assertEqual(fetch("GET", "/repositories/1/other")[0], 404)
+        # The feeds keep their JSON and gain only a help link.
+        for path in ("/repositories/1/active-batches?base=main", "/repositories/1/candidates?base=main"):
+            status, headers, body = fetch("GET", path)
+            self.assertEqual((status, headers["Link"]), (200, server.FEED_HELP_LINK), path)
+            self.assertIsInstance(json.loads(body), dict)
+
     def test_status(self):
         status, body = self.request("GET", "/status")
         self.assertEqual(status, 200)
