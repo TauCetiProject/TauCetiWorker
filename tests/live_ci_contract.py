@@ -194,12 +194,13 @@ staging_order = ["chris", "namespace", "github"]
         self.assertIn(("events", gone, None), [(c["collection"], c["id"], c["value"]) for c in changes])
         self.assertEqual(verdicts(delta), [None] * len(delta))
 
-    def test_the_receiver_rejects_a_field_it_does_not_list(self):
-        # The harness itself: a setting the receiver lacks fails the last frame, as on 27 Nov.
+    def test_the_receiver_drops_a_field_it_does_not_list(self):
+        # The harness itself. Since TauCetiCI 97ac6f19 (30 Nov) the receiver drops a field missing from
+        # its allowlist (and reports the path privately) instead of failing the frame, as it did on 27 Nov.
         observation = self.observation()
         observation["settings"]["not_a_receiver_setting"] = True
         frames = self.frames(observation)
-        self.assertEqual(verdicts(frames)[-1], "Unknown public field")
+        self.assertEqual(verdicts(frames), [None] * len(frames))
 
 
 if __name__ == "__main__":
