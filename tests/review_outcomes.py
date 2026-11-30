@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -99,13 +100,20 @@ for code in (0, 1, 2):
         patch.object(agents, "_review_in_bubble", return_value=0) as engine,
     ):
         w = SimpleNamespace(cfg=SimpleNamespace(wid="worker"))
-        rc = agents.review_in_bubble(w, 42, HEAD, "claude", SimpleNamespace())
+        try:
+            rc = agents.review_in_bubble(w, 42, HEAD, "claude", SimpleNamespace())
+        except agents.GitHubUnavailable as error:
+            rc = error
         assert claim.call_args.args[1] == f"review/{agents.TAUCETI.lower()}/42/{HEAD}"
         if code == 1:
             assert rc == agents.EX_CLAIM_COLLISION
+            engine.assert_not_called()
+        elif code == 2:
+            # An unreachable claim namespace waits rather than risk every idle worker reviewing one head.
+            assert isinstance(rc, agents.GitHubUnavailable) and rc.retry_at > time.time()
             engine.assert_not_called()
         else:
             assert rc == 0
             engine.assert_called_once()
         assert lease.start_heartbeat.call_count == lease.release.call_count == (1 if code == 0 else 0)
-print("PASS: bubble claims run on host; collisions avoid container launch; outage and reporting failures progress")
+print("PASS: bubble claims run on host; collisions avoid container launch; outages wait; reporting failures progress")

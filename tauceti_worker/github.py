@@ -340,9 +340,9 @@ def _resolve_claims_repo() -> str:
     contributor's own fork.
 
     Canonical is deliberately not a candidate. Nobody outside the org can push there, and a claim repo
-    you cannot push to is worse than no claim at all: every `acquire` errors, every worker proceeds
-    unclaimed, and a fleet of four spends four subscriptions on one report. The fork always works, so
-    a brand-new operator de-duplicates within their own fleet on day one; CLAIMS then widens that to
+    you cannot push to is worse than no claim at all: every `acquire` errors, and every claimed task
+    (repairs, reviews, authoring, progress) defers until the namespace becomes writable. The fork
+    always works, so a brand-new operator de-duplicates within their own fleet on day one; CLAIMS then widens that to
     every operator, and is granted automatically on their first merged PR.
 
     `can_push` returning None (network, rate limit, or a private CLAIMS we cannot see) picks the fork:
@@ -354,9 +354,9 @@ def _resolve_claims_repo() -> str:
     try:
         fork = ensure_fork()
     except Die as e:
-        # Claims are [COOP]: never fail a round over one. Naming a repo we cannot push to leaves
-        # `acquire` erroring and every task proceeding unclaimed, which is exactly the old behaviour.
-        log(f"claims: no writable claim namespace ({e}) — rounds will proceed unclaimed")
+        # Never fail a round over the lookup itself. Naming a repo we cannot push to leaves `acquire`
+        # erroring, which defers each claimed task until the namespace becomes writable.
+        log(f"claims: no writable claim namespace ({e}) — claimed work will defer until one is")
         return CLAIMS
     log(
         f"claims: {fork} (your fork — de-duplicating within your own fleet; the shared namespace "

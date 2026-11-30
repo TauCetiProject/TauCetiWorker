@@ -12,8 +12,8 @@ import sys
 import threading
 import time
 
-from .config import ClaimCollision, Config, Die, log
-from .constants import CLAIM_HEARTBEAT_S, CLAIM_TTL_S, ROUND_LOCK_WAIT, ROUND_TIMEOUT
+from .config import ClaimCollision, Config, Die, GitHubUnavailable, log
+from .constants import CLAIM_HEARTBEAT_S, CLAIM_TTL_S, CLAIM_UNAVAILABLE_RETRY_S, ROUND_LOCK_WAIT, ROUND_TIMEOUT
 from .github import claims_repo
 from .paths import CLAIM_SH, self_argv, self_env
 
@@ -290,7 +290,9 @@ class Claims:
 
     def begin_branch_work(self, pr: int, head: str, refname: str, owner: str, repo: str) -> bool:
         """Take the branch claim and set the push-arbiter env. Returns False if claimed elsewhere
-        (caller skips this PR — dedup). A claim error is non-fatal: proceed unclaimed (CAS still protects).
+        (caller skips this PR — dedup). A claim error raises GitHubUnavailable before any agent starts:
+        the branch CAS would still stop a clobber, but not two paid agent runs on one PR, and an
+        unreadable claim namespace is almost always GitHub itself being unreachable from this host.
 
         The claim goes to the worker's claim namespace, NOT to the PR's head repository: `branch/<pr>`
         is keyed on the canonical PR number, so two workers contend for it wherever they are, whereas a
@@ -305,25 +307,24 @@ class Claims:
             self.collisions += 1
             log(f"branch #{pr} claimed by another worker — skipping (COOP dedup)")
             return False
+        if rc != 0:
+            log(f"claim acquire #{pr} errored (rc={rc}) against {claim_repo} — deferring (no agent runs unclaimed)")
+            os.environ.pop("TAUCETI_CLAIM_KEY", None)
+            os.environ.pop("TAUCETI_CLAIM_REPO", None)
+            raise GitHubUnavailable(
+                f"branch #{pr}: claim namespace {claim_repo} unavailable",
+                retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
+            )
         os.environ["TAUCETI_PUSH_REF"] = refname
         os.environ["TAUCETI_PUSH_EXPECT"] = head
         os.environ["TAUCETI_PUSH_REMOTE"] = f"https://github.com/{owner}/{repo}"
         os.environ["TAUCETI_CLAIM_SH"] = CLAIM_SH
-        if rc == 0:
-            self.held = (key, claim_repo)
-            # The push arbiter keeps this branch lease namespace independently of an agent's target claim.
-            os.environ["TAUCETI_CLAIM_REPO"] = claim_repo
-            os.environ["TAUCETI_CLAIM_KEY"] = key
-            self.ctx.add_cleanup(self.release)
-            self.start_heartbeat(key, claim_repo)
-        else:
-            log(
-                f"claim acquire #{pr} errored (rc={rc}) against {claim_repo} — proceeding unclaimed "
-                f"(branch CAS still protects). If this repeats, this account cannot push there; set "
-                f"CLAIM_REPO=<a repo your whole fleet can push to> to pick the namespace yourself."
-            )
-            os.environ.pop("TAUCETI_CLAIM_KEY", None)
-            os.environ.pop("TAUCETI_CLAIM_REPO", None)
+        self.held = (key, claim_repo)
+        # The push arbiter keeps this branch lease namespace independently of an agent's target claim.
+        os.environ["TAUCETI_CLAIM_REPO"] = claim_repo
+        os.environ["TAUCETI_CLAIM_KEY"] = key
+        self.ctx.add_cleanup(self.release)
+        self.start_heartbeat(key, claim_repo)
         return True
 
     def begin_target_work(self, area: str, slug: str) -> int:

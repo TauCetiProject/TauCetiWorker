@@ -95,6 +95,32 @@ jobs:
       # Test against the TauCetiTools commit pinned in pyproject.toml, not Tools main.
       - name: Use the pinned TauCetiTools
         run: .github/scripts/tools-pin.sh apply
+      # queue_repair_cache.py copies fetch views back through the real bwrap sandbox. The infra
+      # runners have bubblewrap; GitHub's ubuntu-24.04 image, where fork pull requests always run,
+      # does not. Install it there rather than skip the sandboxed path, and fail here, with the
+      # reason, if it still cannot build a sandbox.
+      - name: Install bubblewrap on a GitHub-hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends bubblewrap
+          fi
+          bwrap="$(readlink -f -- "$(command -v bwrap)")"
+          # Ubuntu 24.04 denies unprivileged user namespaces through AppArmor. Grant them to this
+          # one binary, not to the whole runner through kernel.apparmor_restrict_unprivileged_userns.
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+              "profile bwrap \"$bwrap\" flags=(unconfined) {" '  userns,' '}' \
+              | sudo tee /etc/apparmor.d/bwrap >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          fi
+          "$bwrap" --version
+          if ! "$bwrap" --ro-bind / / --unshare-user --unshare-net --unshare-pid true; then
+            echo "::error::bwrap is installed but cannot create a sandbox on this runner, so the native tests of the sandboxed fetch would fail"
+            exit 1
+          fi
       - name: Run the native-filesystem test modules
         run: ./tests/run-all -j "$(nproc)" --group native
 
@@ -131,6 +157,41 @@ jobs:
             echo "::error file=tauceti_worker/prices.json::Vendored price table has drifted from TauCetiProject/TauCetiReview runner/prices.json. Change rates there, then re-vendor: cp .review-engine/runner/prices.json tauceti_worker/prices.json"
             exit 1
           fi
+
+  live-ci-contract:
+    runs-on: ${{ vars.FLEET_INFRA_CI == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('{"group":"TauCetiInfra","labels":["self-hosted","linux","x64","tauceti-fleet-infra"]}') || 'ubuntu-24.04' }}
+    env:
+      UV_PYTHON: "3.14"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the live-CI receiver's queue model
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TauCetiProject/TauCetiCI
+          path: .live-ci
+          sparse-checkout: services/live-ci/src/operations-model.ts
+          sparse-checkout-cone-mode: false
+      # tests/fixtures/live-ci/operations-model.ts is a vendored copy, not a second schema: the
+      # receiver owns the public field lists. A snapshot field the receiver does not list makes it
+      # reject every snapshot (27-29 Nov 2026), so the publisher is tested against this copy and the
+      # copy is kept identical to the receiver on TauCetiCI main.
+      - name: Compare the vendored receiver model with its source
+        run: |
+          if ! diff -u .live-ci/services/live-ci/src/operations-model.ts tests/fixtures/live-ci/operations-model.ts; then
+            echo "::error file=tests/fixtures/live-ci/operations-model.ts::Vendored live-CI receiver model has drifted from TauCetiProject/TauCetiCI services/live-ci/src/operations-model.ts. Re-vendor: cp .live-ci/services/live-ci/src/operations-model.ts tests/fixtures/live-ci/operations-model.ts, then fix anything tests/live_ci_contract.py reports"
+            exit 1
+          fi
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+          cache-suffix: test
+      - name: Use the pinned TauCetiTools
+        run: .github/scripts/tools-pin.sh apply
+      - name: Validate published snapshots with the receiver's model
+        run: TAUCETI_REQUIRE_NODE=1 uv run python tests/live_ci_contract.py
 
   lint:
     runs-on: ${{ vars.FLEET_INFRA_CI == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('{"group":"TauCetiInfra","labels":["self-hosted","linux","x64","tauceti-fleet-infra"]}') || 'ubuntu-24.04' }}

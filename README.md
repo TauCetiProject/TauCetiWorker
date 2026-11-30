@@ -160,7 +160,7 @@ A round does exactly one unit of work: the first of these that applies.
 | **Progress** | When the global eight-hour cadence is due and a roadmap has at least 25 new PRs, update its generated `STATUS.md` and `PROGRESS.md` through TauCetiProgress. |
 | **Fix CI** | Repair one of our PRs whose `build` check is red. It cannot be reviewed until it builds, so this comes before Fix. |
 | **Fix** | Address current-head review findings on one of our PRs: fix the code, or contest a wrong finding on its thread. Existing findings can be repaired while CI is pending or unavailable; a green build is not required. |
-| **Review** | Review an open PR whose head is green but not yet reviewed, with the `tauceti-review` engine. Maintenance on our own PRs takes priority so author-action work (`ci-failed` or `awaiting-author`) cannot be starved by unrelated reviews. |
+| **Review** | Review an open PR whose head is green but not yet reviewed, with the `tauceti-review` engine. A head whose scoreboard lacks a rubric the review engine phases in for that PR (such as `quality-pass`) counts as not yet reviewed, because the merge queue requires that row. Maintenance on our own PRs takes priority so author-action work (`ci-failed` or `awaiting-author`) cannot be starved by unrelated reviews. |
 | **Overlap fix** | Refactor a labelled Mathlib overlap issue into a normal upstream PR, preserving additional Tau Ceti functionality. |
 | **Overlap scan** | Examine up to 160 consecutive Mathlib commits after the shared cursor, publish actionable overlaps as issues, then advance the cursor through the completed batch. |
 | **Roadmap** | Otherwise, open a new PR advancing a [roadmap](https://github.com/TauCetiProject/TauCetiRoadmap) target. |
@@ -330,6 +330,18 @@ and never recorded in retained evidence.
 The active GitHub credential must have repository-admin permission, checked before
 spending and again before updating the cursor. New toolchain tags must be at or
 behind the cursor; see [the policy](https://github.com/TauCetiProject/TauCeti/blob/main/docs/security-audit.md).
+
+The pool also pushes TauCeti's dated `main-YYYY-MM-DD` tags (`tauceti_worker/snapshot_tags.py`;
+TauCeti `docs/toolchain-tags.md`, "Which commits to pin"). A candidate is a nightly run of
+`nightly-verify-schedule.yml` on main that succeeded with its `snapshot-candidate` job green;
+its date is the run's UTC creation date. Once the candidate's commit is on main's first-parent
+history at or behind the cursor, the pool creates an annotated tag naming the nightly run and the
+cursor commit, re-reading the cursor, main and the existing tags just before the push. It checks
+after every cursor move and every 15 minutes, so a lagging audit tags late with the nightly's
+date, for nightlies up to 30 days old; an older one is never tagged. A date already tagged is final, a commit already tagged or behind an earlier tag gets no new
+tag, and no tag is ever moved or deleted. Only the security-audit GitHub App pushes these; without
+it nothing is tagged. A tagging failure is logged and retried an hour later, on its own backoff, and
+never holds the audit.
 
 To catch up a large backlog, an admin can run several isolated reviewers at once
 on the same audit state:
@@ -731,6 +743,15 @@ Workers continue whenever available funds cover the next admission; API
 throttling is handled separately from funding. Local accounting uses Claude's reported cost estimates
 and does not represent the actual credit balance in Anthropic Console.
 
+When Anthropic itself refuses a call because the account's credit balance is
+too low (HTTP 400, "Credit balance is too low"), the review stops without
+posting anything and is not charged to the PR. The host then pauses Claude
+API reviews for every worker (`provider-pause/claude-api.json` in the budget
+directory) and keeps doing other work. The pause lasts 5 minutes, doubling
+with each refused probe up to 1 hour. One worker at a time probes when it
+ends, and the first review the provider serves lifts it, so reviews resume
+by themselves after a refill. Deleting the file lifts the pause at once.
+
 Use `tauceti budget --json` for scripts. To recover a missing cost or correct a
 settlement, use `tauceti budget --reconcile INVOCATION --cost USD --note TEXT`;
 the correction is appended to history. A cold model runs one calibration
@@ -757,6 +778,14 @@ retain their attributed known prefix until deduplication supplies further usage.
 The detached usage supervisor applies the audited stopped-usage policy to eligible
 stopped invocations on ordinary minute passes; late native receipts correct those
 estimates. Reporting estimates do not change admissions or settle expenditure.
+Before that policy, the same passes release exited calls that observed no usage:
+the process exited, Claude Code reported a zero total, and its usage journal holds
+no request in flight and only Claude Code's own zero-usage `<synthetic>` error
+messages. A call the provider refused for lack of API credit (the shim records the
+refusal in its receipt) settles at the native zero at once. Without that record,
+zero counters do not prove the provider billed nothing, so the reservation is kept
+for an hour after the exit and then settles at zero as `expired-no-usage`, which a
+later native receipt can still correct. Neither is charged an estimate.
 
 Managed workers accept the same flags through `workers add`, or the
 `claude_billing = "api"`, `budget = true`, and `anthropic_api_key_file` fields

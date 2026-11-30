@@ -571,7 +571,7 @@ def do_fix(w, sv, c, opts, bubble):
         run_in_bubble,
         wrapper_bin,
     )
-    from .work_units import _effective_authoring_profile
+    from .work_units import _agent_never_ran, _effective_authoring_profile
 
     require_shared()
     number = int(c.head)
@@ -628,7 +628,7 @@ def do_fix(w, sv, c, opts, bubble):
                     cancel_event=getattr(lease, "lost", None),
                     quota_cfg=w.cfg,
                 )
-        if rc:
+        if rc := _agent_never_ran("overlap-fix", rc):
             return rc
         lease.require()
         with read_context(fresh=True):

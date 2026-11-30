@@ -93,11 +93,15 @@ already selected authoring fork. With a target list, the worker takes its claim
 before launching the agent instead. Native sources retain their own claim
 wrapper and source identity.
 
-Claims are cooperative and fail-open. Honouring one only avoids duplicate work;
-the guarantee that two workers cannot clobber each other's branch is the
-`--force-with-lease` CAS in `git-safe-push`, which does not depend on claims at
-all. So a claim that cannot be acquired (a namespace this account cannot push to,
-a GitHub outage) is logged and the round proceeds unclaimed.
+Claims are cooperative. Honouring one only avoids duplicate work; the guarantee
+that two workers cannot clobber each other's branch is the `--force-with-lease`
+CAS in `git-safe-push`, which does not depend on claims at all. But the work a
+claim guards (an agent repairing or authoring a PR, a review, a progress report)
+is paid for, so a claim that cannot be acquired (a namespace this account cannot
+push to, GitHub unreachable or refusing this host) defers that work rather than
+running it unclaimed: branch, authoring and review claims wait about a minute
+and select again, and a progress round is skipped. `claim.sh` reports a claim
+namespace it cannot read as an error (exit 2), never as an absent claim.
 
 ## Claims on the intentions board
 

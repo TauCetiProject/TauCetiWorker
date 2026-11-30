@@ -134,6 +134,49 @@ def relevant_comment(comment, *, native=False):
     )
 
 
+HUMAN_APPROVAL_KINDS = frozenset({"issue_comment", "pull_request_review"})  # commands.run_comment contexts
+
+
+def human_approval(row, head):
+    """Whether `row` is a person's approval of `head`, made by a `bors` comment or review. The review
+    App's, eligibility's and admission's own approvals are not."""
+    if not row or row.get("head_sha") != head:
+        return False
+    evidence = row.get("evidence")
+    evidence = loads(evidence, {}) if isinstance(evidence, str) else evidence
+    return isinstance(evidence, dict) and evidence.get("kind") in HUMAN_APPROVAL_KINDS
+
+
+def withdrawal_comment_body(repo, number, head, reason, comment, meta, rubrics):
+    """The comment `_withdrawal_comment` posts: the scoreboard, its missing and non-green rows, and
+    what to do. A refusal that is not about the scoreboard's rows quotes the policy's reason."""
+    lines = [f"The merge queue withdrew the approval of `{head[:7]}`."]
+    states = (meta or {}).get("states")
+    if not isinstance(states, dict) or not states:
+        states = policy.states_from_table((comment or {}).get("body"), rubrics) if comment else {}
+    if comment and comment.get("id") and "not all-green" in reason:
+        link = comment.get("html_url") or f"https://github.com/{repo}/pull/{number}#issuecomment-{comment['id']}"
+        missing = [r for r in rubrics if r not in states]
+        adverse = [f"`{r}` ({states[r]})" for r in rubrics if r in states and states[r] != "green"]
+        lines[0] += f" Its newest AI scoreboard ([comment]({link})) is not all-green."
+        lines.append("")
+        if missing:
+            lines.append(
+                "- Missing: "
+                + ", ".join(f"`{r}`" for r in missing)
+                + ". The review that wrote this scoreboard did not run "
+                + ("it" if len(missing) == 1 else "them")
+                + "; a review with the current TauCetiReview engine adds "
+                + ("it." if len(missing) == 1 else "them.")
+            )
+        if adverse:
+            lines.append("- Not green: " + ", ".join(adverse) + ". Address or contest these findings on their threads.")
+        lines += ["", "Approve again once the scoreboard for this head is green on every rubric."]
+    else:
+        lines += ["", f"Reason: {reason}", "", "Approve again once that is resolved."]
+    return "\n".join(lines)
+
+
 class AdmissionPolicy:
     def __init__(self, *, rubrics, prefix: str, allow_files, repository: str = ""):
         self.rubrics = tuple(rubrics)
@@ -877,6 +920,8 @@ class AdmissionPoller:
             elif not result["review_safe"]:
                 withdrawn = self.controller._withdraw(self.repo, pull.number, "review-unsafe", "tauceti-queue policy")
                 summary["revoked"] += int(withdrawn["withdrawn"])
+                if withdrawn["withdrawn"] and human_approval(current, pull.head_sha):
+                    self._withdrawal_comment(pull, result, comment, meta)
                 disposition = "review-unsafe"
             elif result["merge"] and pull.base_ref == self.controller.canonical_branch:
                 if (
@@ -937,6 +982,25 @@ class AdmissionPoller:
                 self.controller._count("admission_approvals")
             summary["evaluated"] += 1
         self.controller._wake.set()
+
+    def _withdrawal_comment(self, pull, result, comment, meta):
+        """Tell the approver once per head why the review policy withdrew their approval."""
+        if not (
+            self.controller.setting("publication_enabled") and self.controller.setting("withdrawal_comment_enabled")
+        ):
+            return
+        body = withdrawal_comment_body(
+            self.repo, pull.number, pull.head_sha, result["reason"], comment, meta, self.policy.rubrics_for(pull.number)
+        )
+        self.controller._enqueue(
+            "comment",
+            f"withdrawal:{pull.number}:{pull.head_sha}",
+            {
+                "number": pull.number,
+                "body": body,
+                "marker": f"<!-- {COMMENT_MARKER} withdrawal:{pull.head_sha} -->",
+            },
+        )
 
     def _diff_guard_comment(self, pull, violations):
         """Tell the author once per head why admission refused it, through the existing outbox."""
