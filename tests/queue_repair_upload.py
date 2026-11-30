@@ -4,8 +4,10 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import fcntl
 import json
 import os
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -277,6 +279,24 @@ class Upload(unittest.TestCase):
             for t in threads:
                 t.join()
             self.assertEqual(errors, [], f"round {round_}")
+            db = sqlite3.connect(path)
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+            db.close()
+
+    def test_a_held_setup_lock_costs_the_record_not_the_publication(self):
+        path = self.root / "cache" / "held.sqlite3"
+        path.parent.mkdir(parents=True)
+        with open(path.with_name(path.name + ".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            saved, repair_upload.BUSY_TIMEOUT = repair_upload.BUSY_TIMEOUT, 0.2
+            try:
+                record = repair_upload.UploadRecord(path)
+            finally:
+                repair_upload.BUSY_TIMEOUT = saved
+        self.assertIn("TimeoutError", record.error)
+        self.assertEqual(record.known(["a"]), set())
+        record.add(["a"])
+        record.close()
 
     def test_a_control_character_never_reaches_the_curl_config(self):
         with self.assertRaises(ValueError):

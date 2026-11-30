@@ -81,6 +81,19 @@ def staged_artifacts(stage: Path) -> list[str]:
     return list(hashes)
 
 
+def _lock_within(handle, seconds: float) -> None:
+    """Take an exclusive ``flock`` on ``handle``, or raise ``TimeoutError`` after ``seconds``."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("another publisher held the upload record's setup lock") from None
+            time.sleep(0.01)
+
+
 class UploadRecord:
     """Artifact URLs this host has seen in the bucket, with when.
 
@@ -99,12 +112,13 @@ class UploadRecord:
         db = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            # Switching a new file to WAL takes an exclusive lock without waiting on the busy timeout,
-            # so a publisher opening the record while another one sets it up failed at once with
-            # "database is locked". The setup is serialized on a sidecar lock: never a lock on the
-            # database file itself, whose close would drop SQLite's own POSIX locks in this process.
+            # Concurrent switches of a new file to WAL can bypass the busy timeout (SQLite does so to
+            # avoid deadlock), so a publisher opening the record while another one set it up failed
+            # at once with "database is locked". The setup is serialized on a sidecar lock: never a
+            # lock on the database file itself, whose close would drop SQLite's own POSIX locks in
+            # this process. The wait is bounded like SQLite's own; past it the record goes unused.
             with open(path.with_name(path.name + ".lock"), "a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                _lock_within(lock, BUSY_TIMEOUT)
                 db = sqlite3.connect(path, timeout=BUSY_TIMEOUT, isolation_level=None)
                 db.execute("PRAGMA journal_mode=WAL")
                 db.execute("PRAGMA synchronous=NORMAL")
