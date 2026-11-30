@@ -64,8 +64,8 @@ class Receipts(unittest.TestCase):
         ):
             write(self.root, name, "fixture\n")
         # TauCeti ignores __pycache__/ too. Without it, a checker that imports a sibling module writes
-        # scripts/__pycache__/ into the candidate, and a watch that happens to run while the checker
-        # is alive (only when it runs for longer than the watch interval) reports a mutated input.
+        # scripts/__pycache__/ into the candidate, and a watch that falls due after the bytecode is
+        # written but before the checker's exit is observed reports a mutated input.
         write(self.root, ".gitignore", ".lake/\nTauCeti/Ignored.lean\n__pycache__/\n")
         write(self.root, "scripts/lint-env.sh", 'echo "LINT-ENV: PASS"\n')
         write(self.root, "scripts/lint-style.sh", 'echo "LINT-STYLE: PASS"\n')
