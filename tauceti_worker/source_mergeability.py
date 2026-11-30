@@ -108,9 +108,11 @@ def observe(source, state, number, expected_head):
     return result
 
 
-# How long one host's workers share a survey's answer for a PR head: no longer than the shared
-# listing (`source_survey.discovery_inventory`), whose `mergeable` the survey otherwise uses as is.
-SHARED_SECONDS = 60
+# How long one host's workers share a survey's answer for a PR head. A host's surveys come back to
+# each ambiguous PR every two minutes or so, so a shorter window shares almost nothing. A stale
+# answer costs at most this much delay: a stale conflict is refused by the launch check's own reads,
+# and a PR that has newly come to conflict is offered for rebase this much later.
+SHARED_SECONDS = 600
 
 
 def resolve(source, state, number, expected_head, *, shared=False):
@@ -118,8 +120,9 @@ def resolve(source, state, number, expected_head, *, shared=False):
     found for this head within SHARED_SECONDS, unless a write to the PR came since.
 
     Every surveying worker checks the same few ambiguous PRs, each with two fresh PR reads and a Git
-    fetch, so sharing removes most of those reads. A shared answer is survey evidence, as the
-    shared listing's `mergeable` is (candidate selection and `Counters.observe_rebase_progress`).
+    fetch, so sharing removes most of those reads. A shared answer is survey evidence (candidate
+    selection, and `Counters.observe_rebase_progress`, for which a head that was mergeable within
+    SHARED_SECONDS has made progress).
     The launch check (`work_units`) calls this without `shared`, so a rebase is still decided on
     the worker's own fresh reads."""
     try:
