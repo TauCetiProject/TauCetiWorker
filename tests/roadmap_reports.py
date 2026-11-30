@@ -2,6 +2,9 @@
 """Roadmap reports (docs/roadmap-reports.md): the marker reader and its checks, the checker script and
 gh-safe-pr-create's use of it, and the prompts, without GitHub or model access."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import io
 import json
