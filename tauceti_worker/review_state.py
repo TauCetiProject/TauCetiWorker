@@ -21,10 +21,19 @@ if TYPE_CHECKING:  # annotation only; survey is a higher layer
     from .survey import Counters
 
 from .config import Config
-from .constants import COMMENTS_MEMO_S, SBCACHE_BACKSTOP_S, SBCACHE_TTL, SOURCE_FACTS_TTL
+from .constants import (
+    COMMENTS_MEMO_S,
+    SBCACHE_BACKSTOP_S,
+    SBCACHE_TTL,
+    SIGNED_BOARD_KEPT_S,
+    SIGNED_BOARD_READS_PER_PASS,
+    SIGNED_BOARD_RECHECK_S,
+    SOURCE_FACTS_TTL,
+)
 from .github import GitHub
-from .github_transport import CacheOnlyMiss, cache_hit, invalidate, read_context
-from .survey_facts import newest_contest, scoreboard
+from .github_transport import CacheOnlyMiss, cache_hit, invalidate, read_context, shared_read
+from .github_transport import scope as cache_identity
+from .survey_facts import compact_meta, newest_contest, scoreboard
 
 
 def signed_boards(comments, source=None):
@@ -77,6 +86,10 @@ class Meta:
 
 class _Deferred(Exception):
     """A cache-only pass may not read this PR remotely."""
+
+
+class _Unread(Exception):
+    """The PR's comments could not be read."""
 
 
 class CacheOnly:
@@ -169,6 +182,7 @@ class ReviewState:
         self._observed: dict[int, str] = {}
         self._survey_facts: dict[int, dict] = {}
         self._signer_memo: tuple = (float("-inf"), None)
+        self._signed_reads = 0
         self._budget: CacheOnly | None = None
         # PRs whose newest thread read failed; refresh_index counts these, not the absence of an
         # indexed thread (a read the shared read cache answered is not re-indexed, by design).
@@ -220,6 +234,7 @@ class ReviewState:
 
     def seed_survey(self, rows=()):
         """Facts last only for this pass. Force reads and post-write busts bypass them."""
+        self._signed_reads = 0
         if self._direct_source:
             # Existing survey facts are GitHub-service records with no qualified
             # source/credential provenance. They cannot entitle this reader.
@@ -410,6 +425,63 @@ class ReviewState:
             return Meta({}, "fetch_failed")
         return Meta(data, provenance)
 
+    def _signed_from_facts(self, pr: int, facts: dict, signers) -> Meta:
+        """The newest signers' scoreboard of a PR whose survey facts report a board.
+
+        The facts reduce every account's boards. Where they name the board's author and that
+        account signs, the board is the answer. Otherwise the PR's comments say whether the newest
+        signed board reads the same as that one, differently, or does not exist, and the host
+        keeps the answer so that each is read once. "The same" holds for as long as the facts
+        report this board and the signers are these. The other two also end when the PR changes:
+        a signer's new board may read exactly like the outsider's the facts already showed. They
+        are asked again after SIGNED_BOARD_RECHECK_S regardless, since deleting the older signed
+        board moves no clock.
+        """
+        meta = facts["meta"]
+        author = facts.get("meta_author")
+        if isinstance(author, str) and author.lower() in signers:
+            return self._meta(meta, "fresh")
+        board = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()[:16]
+        same = ["signed-board", getattr(self.gh, "repo", ""), pr, board, self._signed_by(signers)]
+        clock = self._observed.get(pr, "")
+        # Spread the rechecks: the answers of a host's first passes were all kept within minutes.
+        recheck = SIGNED_BOARD_RECHECK_S * (1 + pr % 97 / 97) if clock else SBCACHE_TTL
+
+        def settle():
+            comments, _ = self._issue_comments(pr)
+            if comments is None:
+                raise _Unread
+            found = scoreboard(_signed(comments, signers))
+            if found is not None and compact_meta(found) == meta:
+                shared_read(same, lambda: True, ttl=SIGNED_BOARD_KEPT_S, immutable=True)
+                return {"same": True}
+            return {"meta": found}
+
+        try:
+            with read_context(cache_only=True):
+                shared_read(same, settle, ttl=SIGNED_BOARD_KEPT_S, immutable=True)
+            return self._meta(meta, "fresh")
+        except CacheOnlyMiss:
+            pass
+        try:
+            with read_context(cache_only=True):
+                answer = shared_read([*same, clock], settle, ttl=recheck, immutable=True)
+        except CacheOnlyMiss:
+            if self._budget is not None:
+                self._budget.deferred.add(pr)
+                raise _Deferred from None
+            # A worker with no cache identity keeps nothing, so a cap would never let it catch up.
+            if cache_identity() is not None:
+                if self._signed_reads >= SIGNED_BOARD_READS_PER_PASS:
+                    raise _Deferred from None
+                self._signed_reads += 1
+            answer = shared_read([*same, clock], settle, ttl=recheck, immutable=True)
+        if answer.get("same"):
+            return self._meta(meta, "fresh")
+        if answer["meta"] is None:
+            return self._meta({}, "missing")
+        return self._meta(answer["meta"], "assumed")
+
     def gh_meta(self, pr: int, *, force: bool = False) -> Meta:
         budget = self._budget
         if budget is None:
@@ -457,9 +529,12 @@ class ReviewState:
                 return self._meta({}, "missing")
             if signers is None:
                 return self._meta(meta, "fresh")
-            # The shared facts reduce every account's boards and name no author, while this worker
-            # counts signers' only: a board found there is read again from the PR's own comments,
-            # within the pass's read budget, before it can mark the head reviewed.
+            try:
+                return self._signed_from_facts(pr, facts, signers)
+            except _Deferred:
+                return self._meta({}, "deferred")
+            except _Unread:
+                return self._meta({}, "fetch_failed")
         cache = self._cache_path(pr)
         sc = None if force else self._sidecar(self._key_path(pr), pr)
         if sc is not None and sc.get("signers") != self._signed_by(signers):

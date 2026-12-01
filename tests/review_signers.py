@@ -3,6 +3,7 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import json
 import os
 import subprocess
 import sys
@@ -242,6 +243,116 @@ class NativeSigners(unittest.TestCase):
             for forges, expected in (("github", [False]), ("forgejo", [True]), ("both", [False, True])):
                 with self.subTest(forges=forges), mock.patch.dict(os.environ, {"TAUCETI_WORKER_FORGES": forges}):
                     self.assertEqual(cli._review_memberships(None), expected)
+
+
+class SurveyBoards(unittest.TestCase):
+    """A worker that counts signers only settles each board the shared survey reports once per host."""
+
+    HEAD = "a" * 40
+
+    def setUp(self):
+        import tempfile
+
+        from tauceti_worker import review_state
+
+        self.review_state = review_state
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.comments, self.reads, self.changed = {}, [], {}
+        environment = {
+            "TAUCETI_SCOREBOARD_SIGNERS": "reviewer",
+            "TAUCETI_GITHUB_SHARED_DIR": str(self.root / "shared"),
+            "GH_TOKEN": "fixture",
+        }
+        patch = mock.patch.dict(os.environ, environment)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def board(self, cid, author, state="green"):
+        meta = {"head_sha": self.HEAD, "states": {"reuse": state}, "runs": []}
+        body = "<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 " + json.dumps(meta) + "-->"
+        return {"id": cid, "updated_at": f"2026-12-01T00:00:{cid:02d}Z", "body": body, "user": {"login": author}}
+
+    def worker(self, name="one"):
+        def issue_comments(pr):
+            self.reads.append(pr)
+            return self.comments[pr]
+
+        cfg = SimpleNamespace(wid=name, sbcache=self.root / name / "sb", store_dir=self.root / name, state=self.root)
+        return self.review_state.ReviewState(cfg, SimpleNamespace(repo="org/repo", issue_comments=issue_comments))
+
+    def survey(self, state, named=False):
+        """Seed `state` as the shared survey would: every account's newest board, author unnamed."""
+        from tauceti_worker.survey_facts import scoreboard, scoreboard_order, summarize
+
+        rows = []
+        for pr, comments in self.comments.items():
+            facts = {**summarize(comments, []), "issue_complete": True, "review_complete": True}
+            facts.pop("meta_author", None)
+            if named and scoreboard(comments) is not None:
+                facts["meta_author"] = max(comments, key=scoreboard_order)["user"]["login"]
+            rows.append({"pr": {"number": pr}, "review": facts})
+        state.observe([SimpleNamespace(number=pr, updated_at=self.changed.get(pr, "t0")) for pr in self.comments])
+        state.seed_survey(rows)
+
+    def test_a_board_whose_named_author_signs_needs_no_read(self):
+        self.comments = {1: [self.board(1, "Reviewer")], 2: [self.board(1, "outsider")]}
+        state = self.worker()
+        self.survey(state, named=True)
+        self.assertEqual(state.ledger_clean_head(1), self.HEAD)
+        self.assertEqual(self.reads, [])
+        self.assertEqual(state.gh_meta(2).provenance, "missing")
+        self.assertEqual(self.reads, [2])
+
+    def test_an_unnamed_board_is_settled_once_for_every_worker_on_the_host(self):
+        self.comments = {
+            1: [self.board(1, "reviewer")],
+            2: [self.board(1, "outsider")],
+            3: [self.board(1, "reviewer", "blocking_request"), self.board(2, "outsider")],
+        }
+        for name in ("one", "two"):
+            state = self.worker(name)
+            for _ in range(2):
+                self.survey(state)
+                self.assertEqual(state.ledger_clean_head(1), self.HEAD)
+                self.assertEqual(state.gh_meta(2).provenance, "missing")
+                self.assertEqual(state.gh_meta(3).data["states"], {"reuse": "blocking_request"})
+        self.assertEqual(sorted(self.reads), [1, 2, 3])
+        # A signer's board that reads exactly like the outsider's leaves the facts as they were;
+        # the PR's clock is what says to look again. A new signer set is a new question too.
+        self.comments[2].append(self.board(2, "reviewer"))
+        self.survey(state)
+        self.assertEqual(state.gh_meta(2).provenance, "missing")
+        self.changed[2] = "t1"
+        self.survey(state)
+        self.assertEqual(state.ledger_clean_head(2), self.HEAD)
+        self.assertEqual(self.reads.count(2), 2)
+        with mock.patch.dict(os.environ, {"TAUCETI_SCOREBOARD_SIGNERS": "outsider"}):
+            state = self.worker("three")
+            self.survey(state)
+            self.assertEqual(state.gh_meta(1).provenance, "missing")
+        self.assertEqual(self.reads.count(1), 2)
+
+    def test_a_pass_reads_a_bounded_number_and_later_passes_catch_up(self):
+        self.comments = {pr: [self.board(1, "reviewer")] for pr in range(1, 6)}
+        state = self.worker()
+        with mock.patch.object(self.review_state, "SIGNED_BOARD_READS_PER_PASS", 2):
+            for settled in (2, 4, 5, 5):
+                self.survey(state)
+                answers = [state.gh_meta(pr).provenance for pr in self.comments]
+                self.assertEqual(answers.count("fresh"), settled)
+                self.assertEqual(answers.count("deferred"), 5 - settled)
+        self.assertEqual(sorted(self.reads), [1, 2, 3, 4, 5])
+
+    def test_an_unreadable_pr_is_a_failed_read_and_is_asked_again(self):
+        self.comments = {1: None}
+        rows = [{"pr": {"number": 1}, "review": {"meta": {"head_sha": self.HEAD}, "issue_complete": True}}]
+        for name in ("one", "two"):
+            state = self.worker(name)
+            state.seed_survey(rows)
+            self.assertEqual(state.gh_meta(1).provenance, "fetch_failed")
+        self.assertEqual(self.reads, [1, 1])
 
 
 if __name__ == "__main__":

@@ -258,6 +258,14 @@ SBCACHE_BACKSTOP_S = int(os.environ.get("TAUCETI_META_BACKSTOP", "1800"))
 
 COMMENTS_MEMO_S = 5  # in-memory window over which one survey pass coalesces its issue-comment fetches
 
+# A worker that counts signers' scoreboards only must learn, for each board the shared survey
+# reports without a signing author, whether a signer posted it (ReviewState._signed_from_facts). The
+# host keeps each answer, so this bounds only how fast a new host or a new signer set catches up:
+# a read took 0.7-3 s in December 2026 and a survey reported about 1,700 boards.
+SIGNED_BOARD_READS_PER_PASS = 100
+SIGNED_BOARD_KEPT_S = 30 * 86400  # "a signer posted the reported board" cannot change under its key
+SIGNED_BOARD_RECHECK_S = 6 * 3600  # any other answer on an unchanged PR; see _signed_from_facts
+
 # Native source surveys list every open PR once and classify every one of them from the host-shared
 # review-state index (review_state.shared_index_root), reading only the PRs whose (updatedAt, head)
 # the index does not yet describe. One worker refreshes at a time; a peer waits at most this long for
