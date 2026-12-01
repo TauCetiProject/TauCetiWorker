@@ -3928,6 +3928,9 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     fork_owner = fork.split("/", 1)[0]
     os.environ["TAUCETI_PUSH_REMOTE"] = source_repository_url(fork)
     os.environ.pop("TAUCETI_PUSH_EXPECT", None)  # a fresh branch ⇒ create-only CAS on the fork
+    from .bump_push import clear as clear_bump_push
+
+    clear_bump_push()  # authoring pushes to the fork directly, never through the bump push service
     source = getattr(opts, "source", None)
     source_dir = None
     if source is not None:

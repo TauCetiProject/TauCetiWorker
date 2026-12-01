@@ -202,6 +202,8 @@ RUN_STDLIB=(
   queue_feeds.py
   queue_landing_receipts.py
   queue_server.py
+  queue_bump_push.py
+  bump_push_routing.py
   queue_eligibility.py
   queue_diagnostics.py
   queue_controller.py
