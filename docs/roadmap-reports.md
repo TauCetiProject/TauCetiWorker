@@ -42,8 +42,8 @@ trimmed or case-folded before it is checked, and JSON that fails to decode for a
 nesting too deep included, is an invalid marker, never an error. A body
 carries at most five markers: a sixth and later marker, or one that fails to parse or
 validate, is invalid and the others still count. Two reports are the same report when
-they agree on roadmap, file and anchor, the anchor compared case-folded with whitespace
-normalised. Generated files (`STATUS.md`, `PROGRESS.md`) are out of scope.
+they agree on roadmap, file and anchor, the anchor compared with whitespace normalised and
+its case kept. Generated files (`STATUS.md`, `PROGRESS.md`) are out of scope.
 
 `tauceti_worker/roadmap_reports.py` implements this reader. Agents check a body with
 `roadmap-report-check [--roadmaps DIR] [FILE]`, staged beside the other wrappers; with
