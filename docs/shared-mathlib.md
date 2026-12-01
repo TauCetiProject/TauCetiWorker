@@ -67,7 +67,9 @@ from reader leases. `ready.json` records each regular file's inode, mode, link c
 mtime and ctime; every reuse checks that inventory. Links, special files and hardlink aliases
 are rejected. A damaged published lower is preserved for evidence and writes
 `safety-stop.json`, which blocks every later round until an operator investigates, removes
-the stop file and restores the policy.
+the stop file and restores the policy. An entry that eviction renames into trash while a
+reader is checking its inventory is not damage: that round stops as unavailable and no
+safety stop is written.
 
 ## Views
 
