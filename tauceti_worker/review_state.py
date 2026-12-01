@@ -28,8 +28,10 @@ from .survey_facts import newest_contest, scoreboard
 
 def signed_boards(comments):
     """`comments` without the scoreboards a non-signer posted, when this account can list the
-    signers. A reviewer's worker thereby treats a head whose only board is an outsider's as
-    unreviewed, as the merge queue does; a contributor's worker cannot list the team and reads all."""
+    signers. A reviewer's worker thereby selects a head whose only board is an outsider's, as the
+    merge queue would have it; a contributor's worker cannot list the team and reads all. Selecting
+    the head publishes a review only with a `tauceti-review` that applies the same filter to its
+    prior board; an older pin reports such a head unchanged."""
     from .github import signer_logins
 
     signers = signer_logins()
@@ -416,7 +418,7 @@ class ReviewState:
         queue, which counts only boards by `@TauCetiProject/reviewers` members and the review Apps
         (tauceti_queue/signers.py), a contributor's worker reads every marked board: its account cannot
         list that team. A reviewer's worker drops non-members' boards first (`signed_boards`), so an
-        outsider's green board cannot hide a head from review. A FETCH FAILURE with a prior cache value →
+        outsider's green board does not mark a head reviewed here. A FETCH FAILURE with a prior cache value →
         serve the stale value (stale-but-real beats a phantom '{}'); a SUCCESSFUL fetch that finds no scoreboard
         returns '{}' even with a cache, so a scoreboard that was deleted/edited away (or a forged one a
         worker briefly cached) can't be served as fresh past the TTL.

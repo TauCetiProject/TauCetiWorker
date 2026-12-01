@@ -7,7 +7,7 @@ accounts through their GitHub sign-in. On GitHub the review Apps sign too: an Ap
 A spec is `@org/team` or a comma-separated login list (`admission_signers` in the configuration).
 A listing that fails, or names nobody, raises `RequestDeferred`, which leaves the PR pending: reading
 it as "no signed scoreboard" would withdraw every queued approval. A failed refresh keeps the last
-good set for `max_stale_seconds`.
+good set for `max_stale_seconds`. The team is asked at most once a minute, whatever the answer.
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ class Signers:
         self._fetch, self.label, self._extra = fetch, label, frozenset(s.lower() for s in extra)
         self._clock, self._refresh, self._max_stale = clock, refresh_seconds, max_stale_seconds
         self._lock = threading.Lock()
-        self._value = None
+        self._value = self._error = None
         self._fetched_at = self._attempted_at = float("-inf")
 
     @classmethod
@@ -85,16 +85,25 @@ class Signers:
             return None
         with self._lock:
             now = self._clock()
-            if now - self._fetched_at < self._refresh or now - self._attempted_at < 60:
-                if self._value is not None and now - self._fetched_at < self._max_stale:
+            usable = self._value is not None and now - self._fetched_at < self._max_stale
+            if usable and now - self._fetched_at < self._refresh:
+                return self._value
+            if now - self._attempted_at < 60:
+                if usable:
                     return self._value
+                raise RequestDeferred(
+                    f"scoreboard signers {self.label} unavailable: {self._error}",
+                    retry_at=self._attempted_at + 60,
+                    resource="signers",
+                )
             self._attempted_at = now
             try:
                 logins = frozenset(s.lower() for s in self._fetch())
                 if not logins:
                     raise ValueError("the listing names nobody")
             except Exception as error:  # noqa: BLE001 - any failure defers; the cause is in the message
-                if self._value is not None and now - self._fetched_at < self._max_stale:
+                self._error = error
+                if usable:
                     log.warning("signers %s: refresh failed, keeping the last listing: %s", self.label, error)
                     return self._value
                 raise RequestDeferred(
@@ -106,10 +115,16 @@ class Signers:
             return self._value
 
     def digest(self):
-        """Names the last listing without fetching, so a membership change re-evaluates every PR."""
+        """Names the current listing, refreshing it when due: a membership change re-evaluates every
+        PR whether or not one is being evaluated, and a restart under unchanged membership none. An
+        unlistable team keeps the name of its last listing."""
         if self._unchecked:
             return "unchecked"
-        return dumps({"label": self.label, "logins": sorted(self._value or ())})
+        try:
+            logins = self.current()
+        except RequestDeferred:
+            logins = self._value
+        return dumps({"label": self.label, "logins": sorted(logins or ())})
 
 
 def github_signers(spec, client, **kwargs):

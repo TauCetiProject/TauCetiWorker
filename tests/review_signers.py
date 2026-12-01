@@ -32,7 +32,9 @@ class ReviewSigners(unittest.TestCase):
     def gh_run(self, argv, **_):
         self.calls.append(argv)
         if self.state is None:
-            return subprocess.CompletedProcess(argv, 1, "", "HTTP 404")
+            return subprocess.CompletedProcess(argv, 1, "", "gh: Not Found (HTTP 404)")
+        if self.state == "rate-limited":
+            return subprocess.CompletedProcess(argv, 1, "", "gh: API rate limit exceeded (HTTP 403)")
         return subprocess.CompletedProcess(argv, 0, self.state + "\n", "")
 
     def spec(self, value):
@@ -46,11 +48,44 @@ class ReviewSigners(unittest.TestCase):
             with mock.patch("tauceti_tools.project.active", lambda: None):
                 self.assertEqual(github.signer_spec(), "@TauCetiProject/reviewers")
 
-    def test_an_empty_setting_restricts_nobody(self):
-        self.spec("")
+    def test_the_wildcard_restricts_nobody(self):
+        self.spec("*")
         self.assertIsNone(github.signer_spec())
         self.assertTrue(want([], "review"))
         self.assertEqual(self.calls, [])
+
+    def test_an_empty_setting_is_the_project_default(self):
+        self.spec("")
+        with mock.patch("tauceti_tools.project.active", lambda: None):
+            self.assertEqual(github.signer_spec(), "@TauCetiProject/reviewers")
+
+    def test_a_failed_membership_read_is_no_answer_and_is_not_kept(self):
+        self.spec("@TauCetiProject/reviewers")
+        kept = {}
+
+        def shared_read(key, fetch, **_):
+            if tuple(key) not in kept:
+                kept[tuple(key)] = fetch()
+            return kept[tuple(key)]
+
+        logged = []
+        with (
+            mock.patch.object(github.transport, "shared_read", shared_read),
+            mock.patch.object(github, "log", logged.append),
+            mock.patch.dict(github._MEMBERSHIP_RETRY_AT, clear=True),
+            mock.patch.object(github.time, "time", lambda: self.now),
+        ):
+            self.now, self.state = 1000.0, "rate-limited"
+            self.assertIsNone(github.scoreboard_membership())
+            self.assertFalse(want([], "review"))
+            self.assertEqual(len(self.calls), 1)  # not asked again within the minute
+            self.assertIn("rate limit", logged[0])
+            self.assertNotIn("not a member", " ".join(logged))
+            self.assertEqual(kept, {})
+            self.now, self.state = 1061.0, "active"
+            self.assertTrue(want([], "review"))
+            self.state = None  # the kept answer stands until its fifteen minutes pass
+            self.assertTrue(want([], "review"))
 
     def test_a_team_member_reviews_and_others_skip_review(self):
         self.spec("@TauCetiProject/reviewers")
@@ -112,7 +147,7 @@ class SignedBoards(unittest.TestCase):
             mock.patch.object(github.transport, "shared_read", lambda key, fetch, **_: fetch()),
         ):
             self.assertEqual(len(signed_boards(self.comments())), 4)
-        with mock.patch.dict(os.environ, {"TAUCETI_SCOREBOARD_SIGNERS": ""}):
+        with mock.patch.dict(os.environ, {"TAUCETI_SCOREBOARD_SIGNERS": "*"}):
             self.assertEqual(len(signed_boards(self.comments())), 4)
 
 

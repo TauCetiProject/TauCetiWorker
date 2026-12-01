@@ -61,9 +61,11 @@ class SignerTests(unittest.TestCase):
             return answer[0]
 
         signers = Signers(fetch, label="t", clock=clock, refresh_seconds=600, max_stale_seconds=3600)
-        before = signers.digest()
+        first = signers.digest()  # lists the team, so the policy revision names it from the start
         self.assertEqual(signers.current(), {"alice"})
-        self.assertNotEqual(signers.digest(), before)
+        self.assertEqual(signers.digest(), first)
+        # A restart builds a new listing; the same members must give the same name.
+        self.assertEqual(Signers(lambda: ["ALICE"], label="t", clock=clock).digest(), first)
         clock.now += 300
         signers.current()
         self.assertEqual(len(calls), 1)
@@ -77,11 +79,33 @@ class SignerTests(unittest.TestCase):
         with self.assertRaises(RequestDeferred) as raised:
             signers.current()
         self.assertEqual(raised.exception.resource, "signers")
+        self.assertEqual(signers.digest(), first)  # unlistable: still named by its last listing
+        self.assertEqual(len(calls), 3)
         answer[0] = ["alice", "Carol"]
         clock.now += 61
-        digest = signers.digest()
+        self.assertNotEqual(signers.digest(), first)  # refreshed without any evaluation asking
         self.assertEqual(signers.current(), {"alice", "carol"})
-        self.assertNotEqual(signers.digest(), digest)
+        self.assertEqual(len(calls), 4)
+
+    def test_an_unlistable_team_is_asked_once_a_minute(self):
+        clock, calls = Clock(), []
+
+        def down():
+            calls.append(clock.now)
+            raise RuntimeError("403")
+
+        signers = Signers(down, label="t", clock=clock)
+        for _ in range(5):
+            with self.assertRaises(RequestDeferred) as raised:
+                signers.current()
+            clock.now += 1
+        self.assertEqual(len(calls), 1)
+        self.assertIn("403", str(raised.exception))
+        self.assertEqual(raised.exception.retry_at, 1060.0)
+        clock.now += 60
+        with self.assertRaises(RequestDeferred):
+            signers.current()
+        self.assertEqual(len(calls), 2)
 
     def test_a_first_failure_or_an_empty_team_defers(self):
         for fetch in (lambda: [], lambda: (_ for _ in ()).throw(RuntimeError("404"))):
@@ -152,6 +176,8 @@ class TeamMirrorTests(unittest.TestCase):
         forgejo_team_sync.sync(args, get=get)
         writes = [(m, u.rsplit("/", 1)[-1]) for m, u in calls if m != "GET"]
         self.assertEqual(writes, [("PUT", "alice"), ("DELETE", "bob")])
+        # The configuration writes the team as `@org/slug`; the flag takes either form.
+        self.assertEqual(forgejo_team_sync.github_team_member_ids("@TauCetiProject/reviewers", "g", get), {11, 12})
 
 
 if __name__ == "__main__":

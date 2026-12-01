@@ -1880,8 +1880,14 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
             "(bubble work rounds are refused: they would build a private Mathlib in the container)"
         )
     if opts.only == ["review"] and not want(opts.only, "review"):
-        from .github import _github_me, signer_spec
+        from .github import _github_me, scoreboard_membership, signer_spec
 
+        if scoreboard_membership() is None:
+            raise Die(
+                f"review: cannot read whether this account is a member of {signer_spec()} (see the log "
+                "line above). The merge queue counts only scoreboards its members post; try again once "
+                "GitHub answers."
+            )
         raise Die(
             f"review: {_github_me()} is not a member of {signer_spec()}. The merge queue counts only "
             "scoreboards its members post, so a review from this account would be ignored. Reviewers "

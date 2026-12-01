@@ -137,7 +137,9 @@ on Forgejo rather than reusing `@TauCetiProject/reviewers`. Nobody edits it by h
 TauCetiProject/reviewers --team reviewers` every ten minutes, matching accounts by the GitHub user
 ID their GitHub sign-in recorded, exactly as the claim-access sync does. A reviewer who has never
 signed in to Forgejo with GitHub is skipped and listed in its log. Create the team once, with no
-repository permissions; membership alone is what admission reads.
+repository permissions; membership alone is what admission reads. The sync removes every member
+it cannot match to a GitHub team member, and no App signs on Forgejo, so an account created on
+Forgejo itself can never sign: reviews there must be posted from accounts that sign in with GitHub.
 
 ## Scheduling and recovery
 

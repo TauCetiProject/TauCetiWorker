@@ -166,6 +166,18 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.intake.run_once()["approved"], 0)
         self.assertIn("not all-green", json.loads(self.intake.state.get(1)["decision"])["reason"])
 
+    def test_only_a_membership_change_re_evaluates_after_a_restart(self):
+        self.signed("reviewer")
+        self.ready()
+        self.post_as(1, "reviewer")
+        self.assertEqual(self.intake.run_once()["approved"], 1)
+        self.clock.advance(1000)
+        self.signed("Reviewer")  # a restart: a new listing of the same team
+        self.assertEqual(self.intake.run_once()["evaluated"], 0)
+        self.clock.advance(1000)
+        self.signed("reviewer", "newcomer")
+        self.assertEqual(self.intake.run_once()["evaluated"], 1)
+
     def test_an_unavailable_signer_listing_leaves_the_pr_pending(self):
         def down():
             raise RuntimeError("404")

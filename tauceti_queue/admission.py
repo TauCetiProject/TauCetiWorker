@@ -238,8 +238,9 @@ class AdmissionPolicy:
         rubrics = self.rubrics_for(snapshot.pull.number)
         signers = self.signers.current()
         comments = signed_comments(snapshot.comments, signers)
-        if signers is None:  # unchecked: every author present signs
-            signers = frozenset(filter(None, map(comment_author, comments)))
+        if signers is None:  # unchecked: every board counts, by the policy's wildcard once it has one
+            anyone = getattr(policy, "ANYONE", None)
+            signers = frozenset({anyone} if anyone else filter(None, map(comment_author, comments)))
         result = policy.decide_from_comments(
             comments,
             snapshot.pull.head_sha,

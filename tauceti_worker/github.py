@@ -331,12 +331,13 @@ def signer_spec() -> str | None:
     """Whose scoreboards the merge queue counts: `@org/team`, a comma-separated login list, or None
     when every account's do.
 
-    `TAUCETI_SCOREBOARD_SIGNERS` is the setting the queue and TauCetiReview read too; set it empty to
-    restrict nobody. Unset, Tau Ceti uses `@TauCetiProject/reviewers` and any other configured project
-    restricts nobody."""
-    spec = os.environ.get("TAUCETI_SCOREBOARD_SIGNERS")
-    if spec is not None:
-        return spec.strip() or None
+    `TAUCETI_SCOREBOARD_SIGNERS` means here what it means to TauCetiReview's gate: `*` restricts
+    nobody, and unset or empty Tau Ceti uses `@TauCetiProject/reviewers` while any other configured
+    project restricts nobody. The queue service reads its own `admission_signers` setting instead, so
+    a host that overrides one must keep the other equal."""
+    spec = os.environ.get("TAUCETI_SCOREBOARD_SIGNERS", "").strip()
+    if spec:
+        return None if spec == "*" else spec
     from tauceti_tools.project import active
 
     project = active()
@@ -344,10 +345,13 @@ def signer_spec() -> str | None:
     return SIGNERS_DEFAULT if content.lower() == "taucetiproject/tauceti" else None
 
 
-def signs_scoreboards() -> bool:
-    """Does this worker's GitHub account sign scoreboards? Only signers' reviews count toward merging,
-    so every other worker leaves the Review phase out. An unreadable membership reads as no: the
-    cost is a skipped review, never one the queue ignores."""
+_MEMBERSHIP_RETRY_AT: dict = {}
+
+
+def scoreboard_membership() -> bool | None:
+    """Does this worker's GitHub account sign scoreboards? None when GitHub did not say: only an
+    answer (a member, or a 404) is kept for fifteen minutes, and a failed read is asked again after
+    a minute."""
     spec = signer_spec()
     if spec is None:
         return True
@@ -355,19 +359,36 @@ def signs_scoreboards() -> bool:
         login = _github_me()
     except Die as error:
         log(f"review: skipped; no GitHub account to check against {spec} ({one_line(str(error))})")
-        return False
+        return None
     if not spec.startswith("@"):
         return login.lower() in {s.strip().lower() for s in spec.split(",")}
     org, _, team = spec[1:].partition("/")
 
     def fetch():
         r = gh_run(["gh", "api", f"orgs/{org}/teams/{team}/memberships/{login}", "--jq", ".state"])
+        if r.returncode and "HTTP 404" not in (r.stderr or ""):
+            raise RuntimeError(one_line(r.stderr or "") or "the membership read failed")
         member = r.returncode == 0 and (r.stdout or "").strip() == "active"
         if not member:
             log(f"review: skipped; {login} is not a member of {spec}, whose reviews are the only ones that count")
         return member
 
-    return transport.shared_read(["scoreboard-signers", spec, login], fetch, ttl=900)
+    key = (spec, login)
+    if time.time() < _MEMBERSHIP_RETRY_AT.get(key, 0):
+        return None
+    try:
+        return transport.shared_read(["scoreboard-signers", spec, login], fetch, ttl=900)
+    except Exception as error:  # noqa: BLE001 - a rate limit or an outage is not an answer
+        _MEMBERSHIP_RETRY_AT[key] = time.time() + 60
+        log(f"review: skipped for now; cannot read {login}'s membership of {spec} ({one_line(str(error))})")
+        return None
+
+
+def signs_scoreboards() -> bool:
+    """Only signers' reviews count toward merging, so every other worker leaves the Review phase
+    out. An unreadable membership also reads as no: the cost is a review skipped until GitHub
+    answers, never one the queue ignores."""
+    return scoreboard_membership() is True
 
 
 # The review Apps sign wherever a team does: an App cannot join a team.

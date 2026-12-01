@@ -63,8 +63,8 @@ def github_collaborator_ids(repository, token, get=request):
 
 
 def github_team_member_ids(team, token, get=request):
-    """Numeric IDs of the GitHub team's members (all pages); `team` is `org/slug`."""
-    org, slug = team.split("/")
+    """Numeric IDs of the GitHub team's members (all pages); `team` is `org/slug` or `@org/slug`."""
+    org, slug = team.removeprefix("@").split("/")
     ids = set()
     url = f"{GITHUB_API}/orgs/{quote(org)}/teams/{quote(slug)}/members?per_page=100"
     while url:
