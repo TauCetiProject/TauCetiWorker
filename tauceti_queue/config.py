@@ -109,6 +109,9 @@ class Config:
     )
     admission_lean_root: str = "TauCeti"
     admission_extra_files: str = ""
+    # GitHub logins whose Mathlib bump repairs the server pushes with the App (`POST /bump-push`,
+    # docs/queue/bump-push.md), comma separated. Empty turns the route off.
+    bump_push_logins: str = ""
     settings: Settings = field(default_factory=Settings)
     # Bookkeeping, not configuration: where the file came from and the source of every value.
     path: Path | None = None
@@ -294,6 +297,12 @@ def validate(config: Config, *, check_credentials: bool = True) -> list[str]:
         problems.append("admission_lean_root must be a Lean module name")
     if any(s.startswith(("/", "-")) or ".." in Path(s).parts for s in config.admission_extra_files.split(",") if s):
         problems.append("admission_extra_files must contain relative repository paths")
+    if any(
+        not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", s.strip())
+        for s in config.bump_push_logins.split(",")
+        if s.strip()
+    ):
+        problems.append("bump_push_logins must be a comma-separated list of GitHub logins")
     for name in SETTING_FIELDS:
         if getattr(config.settings, name) < 1:
             problems.append(f"{name} must be at least 1")
