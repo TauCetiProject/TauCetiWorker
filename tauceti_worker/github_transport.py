@@ -550,9 +550,9 @@ def remember_quota(record, identity):
 
 
 def record_block(resource, reset, identity=None):
-    identity = quota_scope(identity or scope())
-    if not identity:
-        return
+    # A caller with no quota scope (gh's credential store) is refused like any other: record it
+    # under the identity its fallback reads are paced on, or the stage charges the PR for the wait.
+    identity = quota_scope(identity or scope()) or FALLBACK_UNSCOPED
     worker = hashlib.sha256(os.environ.get("TAUCETI_WORKER_ID", "unknown").encode()).hexdigest()
     try:
         atomic(
@@ -564,9 +564,7 @@ def record_block(resource, reset, identity=None):
 
 
 def blocking_event_since(start):
-    identity = quota_scope(scope())
-    if not identity:
-        return None
+    identity = quota_scope(scope()) or FALLBACK_UNSCOPED
     worker = hashlib.sha256(os.environ.get("TAUCETI_WORKER_ID", "unknown").encode()).hexdigest()
     try:
         r = json.loads((root() / "blocked" / identity / (worker + ".json")).read_text())

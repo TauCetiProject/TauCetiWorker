@@ -157,6 +157,41 @@ class FallbackPacing(unittest.TestCase):
         self.assertEqual(len(clock.sleeps), 2)
         self.assertTrue((tr.root() / "fallback-pacing" / tr.FALLBACK_UNSCOPED / "core.json").exists())
 
+    def test_unscoped_pacing_refusal_pauses_the_stage_without_charging_the_pr(self):
+        from types import SimpleNamespace
+
+        from tauceti_worker import work_units
+        from tauceti_worker.config import NoProgress
+        from tauceti_worker.github import gh_run
+
+        os.environ.pop("GH_TOKEN", None)
+        os.environ.pop("GITHUB_TOKEN", None)
+        clock = Clock(advance=False)
+        with patch.object(tr.time, "time", clock.time):
+            tr.note_fallback()
+            # Concurrent readers run the shared bucket into debt: the next read waits past
+            # FALLBACK_NOWAIT, so a fast-failing caller is refused before sending.
+            for _ in range(60):
+                tr.fallback_slot(None, "core", 3600)
+        values = {"fix-7-abc": 3}
+        worker = SimpleNamespace(
+            counters=SimpleNamespace(read=lambda key: values.get(key, 0), write=values.__setitem__)
+        )
+        candidate = SimpleNamespace(
+            pr=7, head="abc", contest=None, contest_reply_id=None, rebase_budget_key="rebase-pr-7"
+        )
+
+        def fix(*args):
+            values["fix-7-abc"] += 1
+            return gh_run(["gh", "api", "repos/o/r"]).returncode
+
+        with patch.object(tr.time, "time", clock.time), patch.object(tr.time, "sleep", clock.sleep):
+            with self.assertRaises(NoProgress):
+                work_units._run_github_stage("fix", fix, worker, None, candidate, None, False)
+            self.assertEqual(tr.blocking_event_since(clock.now - 1)["resource"], "core")
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(values["fix-7-abc"], 3)
+
     def test_an_ungranted_slot_with_no_wait_cannot_spin(self):
         clock = Clock()
         with patch.object(tr.time, "time", clock.time):
