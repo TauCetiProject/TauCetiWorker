@@ -229,6 +229,25 @@ class BumpPushTest(unittest.TestCase):
             self.service.submit("tauceti-ai-for-science", self.body(tip))
         self.assertEqual(raised.exception.code, "stale-head")
 
+    def test_a_pull_request_held_while_the_repair_is_checked_is_not_pushed(self):
+        tip = commit(self.work, {"TauCeti/A.lean": "b\n"}, "repair")
+        check = self.service._check_tree
+
+        def hold_during_check(*args):
+            check(*args)
+            self.adapter.pull["labels"] = [{"name": "hold"}]
+
+        self.service._check_tree = hold_during_check
+        self.assert_code("push-refused", tip)
+        self.assertEqual(self.adapter.pushes, [])
+
+    def test_the_callers_objects_reach_the_content_clone_only_after_the_checks(self):
+        bad = commit(self.work, {".github/workflows/ci.yml": "evil\n"}, "workflow")
+        self.assert_code("push-refused", bad)
+        present = subprocess.run(["git", "-C", self.adapter.clone_dir, "cat-file", "-e", bad], capture_output=True)
+        self.assertNotEqual(present.returncode, 0, "refused objects stay out of the content clone")
+        self.assertEqual([p for p in self.tmp.iterdir() if p.name.startswith("bump-push-")], [], "scratch removed")
+
     def test_callers_branches_and_sources_are_checked_before_any_read(self):
         tip = commit(self.work, {"TauCeti/A.lean": "b\n"}, "repair")
         self.adapter.pull = {}

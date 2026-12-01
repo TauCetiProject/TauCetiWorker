@@ -11,11 +11,12 @@ access reaches only this one narrow update (docs/queue/bump-push.md):
 * the pull request, read fresh with the App, is open, not a draft, authored by the bump bot, has its
   head on a `bump-mathlib/` branch of the served repository at exactly `expected`, targets the
   canonical branch, and carries no pause label and no `bors-staging`;
-* the commit fetched from the caller's fork is exactly `tip`, `expected` is its ancestor (a
+* the commit fetched from the caller's fork, into a disposable repository and in at most
+  `MAX_FETCH_BYTES`, is exactly `tip`, `expected` is its ancestor (a
   fast-forward, never a rewrite), and it adds at most `MAX_NEW_COMMITS` commits;
 * the new tree changes only `TauCeti/` (no symlinks or submodules there), keeps the pins of
   `expected`, and leaves every other path, `.github/` included, as on `expected` or current main;
-* the push itself is `fast_forward_leased`: descent and the live ref are checked again and the push
+* the PR is read again right before the push, and the push itself is `fast_forward_leased`: descent and the live ref are checked again and the push
   carries the expected old value, so it can only advance the exact head the worker started from.
 
 Errors carry a `code` the server maps to an HTTP status: `stale-head` (409) when the branch or PR
@@ -28,7 +29,10 @@ from __future__ import annotations
 import logging
 import os
 import re
+import resource
+import shutil
 import subprocess
+import tempfile
 import threading
 from collections.abc import Callable
 
@@ -43,6 +47,8 @@ PAUSE_LABELS = frozenset({"keep", "hold", "wip", "human", "on-hold", "do-not-clo
 PINNED = frozenset({"lake-manifest.json", "lean-toolchain", "lakefile.toml", "lakefile.lean"})
 REPAIRABLE = "TauCeti/"
 MAX_NEW_COMMITS = 200
+MAX_FETCH_BYTES = 256 << 20  # the largest pack accepted from a caller's fork
+MAX_CONCURRENT = 2  # bump pushes checked at once, across all PRs
 FETCH_TIMEOUT = 600
 SHA = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
@@ -104,6 +110,7 @@ class BumpPushService:
         self.source_url = source_url
         self.authors = authors
         self._locks: dict[int, threading.Lock] = {}
+        self._busy = threading.BoundedSemaphore(MAX_CONCURRENT)
         self._locks_guard = threading.Lock()
 
     @property
@@ -155,21 +162,47 @@ class BumpPushService:
             if self.adapter.ref_sha(self.repository, f"heads/{ref}") == tip:
                 return {"pushed": True, "already": True, "pr": pr, "ref": ref, "expected": expected, "tip": tip}
             raise stale(f"#{pr}'s head is {tip[:12]} but {ref} is not")
+        if not self._busy.acquire(blocking=False):
+            raise stale("the bump push service is busy; try again shortly")
         namespace = f"{REF_NAMESPACE}/{pr}"
+        scratch = None
         try:
-            self._fetch(namespace, ref, base_branch, source_repository, source_ref)
-            fetched = chain.resolve_commit(self.clone, f"{namespace}/source")
-            if fetched != tip:
-                raise stale(f"{source_repository} {source_ref} is {fetched[:12]}, not {tip[:12]}")
+            self.adapter.fetch_refs(
+                self.repository,
+                [f"+refs/heads/{ref}:{namespace}/branch", f"+refs/heads/{base_branch}:{namespace}/main"],
+            )
             branch = chain.resolve_commit(self.clone, f"{namespace}/branch")
             if branch != expected:
                 raise stale(f"{ref} is {branch[:12]}, not {expected[:12]}")
             main = chain.resolve_commit(self.clone, f"{namespace}/main")
-            self._check_history(expected, tip, main)
-            self._check_tree(expected, tip, main)
+            # The caller's objects land in a disposable repository first, bounded in size, and reach
+            # the content clone only once every check has passed.
+            scratch = self._scratch(expected, main)
+            self._fetch_untrusted(scratch, source_repository, source_ref)
+            fetched = chain.resolve_commit(scratch, "refs/source")
+            if fetched != tip:
+                raise stale(f"{source_repository} {source_ref} is {fetched[:12]}, not {tip[:12]}")
+            self._check_history(scratch, expected, tip, main)
+            self._check_tree(scratch, expected, tip, main)
+            chain.git(
+                self.clone,
+                "fetch",
+                "--no-tags",
+                "--quiet",
+                "--no-write-fetch-head",
+                scratch,
+                f"+refs/source:{namespace}/source",
+            )
+            # Labels, state and the base can change while the objects were fetched; the lease below
+            # only protects the branch, so the PR is read once more right before the push.
+            if self._check_pull(pr, ref, expected, tip, base_branch) != expected:
+                raise stale(f"#{pr} moved while the repair was checked")
             result = self.adapter.fast_forward_leased(self.repository, ref, expected, tip)
         finally:
             self._drop(namespace)
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
+            self._busy.release()
         if not result.ok:
             if result.actual_parent and result.actual_parent != expected:
                 raise stale(f"{ref} moved to {result.actual_parent[:12]}")
@@ -199,19 +232,32 @@ class BumpPushService:
             raise stale(f"#{pr}'s head is {str(head.get('sha'))[:12]}, not {expected[:12]}")
         return head["sha"]
 
-    def _fetch(self, namespace, ref, base_branch, source_repository, source_ref) -> None:
-        self.adapter.fetch_refs(
-            self.repository,
-            [f"+refs/heads/{ref}:{namespace}/branch", f"+refs/heads/{base_branch}:{namespace}/main"],
-        )
-        # The caller's fork is public and untrusted: no credentials, and every object is checked.
+    def _scratch(self, expected: str, main: str) -> str:
+        """A bare repository borrowing the content clone's objects, with `expected` and main as haves."""
+        common = chain.git(self.clone, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+        scratch = tempfile.mkdtemp(prefix="bump-push-", dir=os.path.dirname(os.path.abspath(self.clone)))
+        chain.git(scratch, "init", "--quiet", "--bare")
+        with open(os.path.join(scratch, "objects", "info", "alternates"), "w") as alternates:
+            alternates.write(os.path.join(common, "objects") + "\n")
+        chain.git(scratch, "update-ref", "refs/have/branch", expected)
+        chain.git(scratch, "update-ref", "refs/have/main", main)
+        return scratch
+
+    def _fetch_untrusted(self, scratch: str, source_repository: str, source_ref: str) -> None:
+        """Fetch the caller's public fork anonymously, checking every object, in one bounded pack."""
+
+        def limit() -> None:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FETCH_BYTES, MAX_FETCH_BYTES))
+
         result = subprocess.run(
             [
                 "git",
                 "-C",
-                self.clone,
+                scratch,
                 "-c",
                 "fetch.fsckObjects=true",
+                "-c",
+                "fetch.unpackLimit=1",
                 "-c",
                 "credential.helper=",
                 "fetch",
@@ -219,11 +265,12 @@ class BumpPushService:
                 "--quiet",
                 "--no-write-fetch-head",
                 self.source_url(source_repository),
-                f"+refs/heads/{source_ref}:{namespace}/source",
+                f"+refs/heads/{source_ref}:refs/source",
             ],
             capture_output=True,
             text=True,
             timeout=FETCH_TIMEOUT,
+            preexec_fn=limit,
             env={
                 **{k: v for k, v in os.environ.items() if k in ("PATH", "SSL_CERT_FILE", "LANG")},
                 "HOME": "/nonexistent",
@@ -232,18 +279,21 @@ class BumpPushService:
             },
         )
         if result.returncode != 0:
-            raise stale(f"cannot fetch {source_ref} from {source_repository}: {result.stderr.strip()[:300]}")
+            raise refused(
+                f"cannot fetch {source_ref} from {source_repository} within {MAX_FETCH_BYTES >> 20} MiB: "
+                + result.stderr.strip()[:300]
+            )
 
-    def _check_history(self, expected: str, tip: str, main: str) -> None:
-        if not chain.is_ancestor(self.clone, expected, tip):
+    def _check_history(self, repo: str, expected: str, tip: str, main: str) -> None:
+        if not chain.is_ancestor(repo, expected, tip):
             raise refused("the tip does not descend from the branch head (history may not be rewritten)")
-        count = int(chain.git(self.clone, "rev-list", "--count", tip, f"^{expected}", f"^{main}").strip() or 0)
+        count = int(chain.git(repo, "rev-list", "--count", tip, f"^{expected}", f"^{main}").strip() or 0)
         if count > MAX_NEW_COMMITS:
             raise refused(f"{count} new commits; at most {MAX_NEW_COMMITS} are accepted")
 
-    def _entries(self, commit: str) -> dict[str, tuple[str, str]]:
+    def _entries(self, repo: str, commit: str) -> dict[str, tuple[str, str]]:
         """path -> (mode, object) for every file of the commit's tree."""
-        out = chain.git(self.clone, "ls-tree", "-r", "-z", "--full-tree", commit)
+        out = chain.git(repo, "ls-tree", "-r", "-z", "--full-tree", commit)
         entries = {}
         for record in out.split("\0"):
             if not record:
@@ -253,8 +303,8 @@ class BumpPushService:
             entries[path] = (mode, oid)
         return entries
 
-    def _check_tree(self, expected: str, tip: str, main: str) -> None:
-        before, after, upstream = self._entries(expected), self._entries(tip), self._entries(main)
+    def _check_tree(self, repo: str, expected: str, tip: str, main: str) -> None:
+        before, after, upstream = self._entries(repo, expected), self._entries(repo, tip), self._entries(repo, main)
         problems = []
         for path in sorted(set(before) | set(after)):
             new = after.get(path)

@@ -104,6 +104,7 @@ with patch.dict(os.environ, {bp.ENV: SERVICE + "/"}):
     with (
         patch.object(gh, "can_push", return_value=False),
         patch.object(gh, "ensure_fork", return_value="fleet/TauCeti"),
+        patch.object(gh, "me", return_value="Fleet"),
     ):
         routed = bp.environment(9, branch, "TauCetiProject", "TauCeti")
         assert routed == {
@@ -115,6 +116,17 @@ with patch.dict(os.environ, {bp.ENV: SERVICE + "/"}):
         }, routed
         assert bp.environment(9, "lint-repair/x", "TauCetiProject", "TauCeti") == {}
         assert bp.environment(9, branch, "fleet", "TauCeti") == {}
+    # The service fetches only from the caller's own repository, so an organisation's fork declines.
+    with (
+        patch.object(gh, "can_push", return_value=False),
+        patch.object(gh, "ensure_fork", return_value="some-org/TauCeti"),
+        patch.object(gh, "me", return_value="fleet"),
+    ):
+        try:
+            bp.environment(9, branch, "TauCetiProject", "TauCeti")
+            raise AssertionError("a fork owned by someone else must decline the branch")
+        except bp.Unavailable:
+            pass
     with patch.object(gh, "can_push", return_value=True):
         assert bp.environment(9, branch, "TauCetiProject", "TauCeti") == {}
     with (

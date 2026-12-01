@@ -13,7 +13,9 @@ repair of a bump PR. No fleet account gains write access.
    access.
 2. Its branch claim (`round.Claims.begin_branch_work`) exports the routing variables of
    `tauceti_worker/bump_push.py`: the service, the worker's own fork, the PR and the repository. A
-   worker whose fork cannot be resolved declines the PR before any agent runs.
+   worker whose fork cannot be resolved, or is not owned by the worker's own login (an
+   organisation's `TAUCETI_FORK`), declines the PR before any agent runs. The round's prompt then
+   tells the agent to merge main rather than rebase and to leave every file outside `TauCeti/` alone.
 3. The agent pushes with `git-safe-push` as always. With the routing variables set, the wrapper
    pushes the commit to `tauceti-bump-push/<pr>` on the worker's fork and sends `POST /bump-push`
    with the worker's GitHub token as the bearer (through curl's configuration on stdin):
@@ -30,13 +32,17 @@ repair of a bump PR. No fleet account gains write access.
   authored by `tauceti-review-bot[bot]`, has its head on that branch of TauCeti at `expected`, targets
   the canonical branch, and has none of the labels `keep`, `hold`, `wip`, `human`, `on-hold`,
   `do-not-close` or `bors-staging`.
-- The commit fetched from the caller's fork (anonymously, with `fetch.fsckObjects`) is `tip`;
-  `expected` is its ancestor; at most 200 commits are new relative to `expected` and main.
+- The commit fetched from the caller's fork is `tip`; `expected` is its ancestor; at most 200
+  commits are new relative to `expected` and main. The fetch is anonymous, checks every object
+  (`fetch.fsckObjects`) and goes into a disposable repository that borrows the content clone's
+  objects, as one pack of at most 256 MiB; the caller's objects reach the content clone only after
+  every check has passed. At most two bump pushes are checked at once.
 - Tree, by mode and object ID: under `TauCeti/` only regular files may change; the pins
   (`lake-manifest.json`, `lean-toolchain`, `lakefile.toml`, `lakefile.lean`) must stay as on
   `expected`; every other path, `.github/` included, must equal `expected` or current main. A worker
   can therefore merge main, but cannot introduce content of its own outside `TauCeti/`.
-- The push is `GitHubAdapter.fast_forward_leased`: descent and the live branch are checked again and
+- The PR is read again right before the push, so a hold or close during the checks stops it. The
+  push is `GitHubAdapter.fast_forward_leased`: descent and the live branch are checked again and
   the push carries the expected old value, so only the exact head the worker started from advances.
   One push per PR runs at a time. A replay of a push that already landed is answered 200 with
   `already: true`.
