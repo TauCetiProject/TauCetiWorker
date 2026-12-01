@@ -3924,21 +3924,20 @@ def roadmap_snapshot(w) -> tuple[Path, str] | None:
 
 
 def repair_roadmap_text(roadmap: tuple[Path, str] | None, bubble: bool) -> str:
-    """How a repair round's roadmap report finds `roadmap`, `roadmap_sha` and its anchor (pr-outcome.md)."""
+    """The pr-outcome.md sentence that points a roadmap report at the staged roadmap checkout."""
     if roadmap is None:
-        return (
-            "No roadmap checkout is available this round, so a marker cannot be anchored: make the repair, "
-            "add the `### Roadmap report` section without a marker, and say in your final answer that the "
-            "marker is still missing; a later round, which has the checkout, adds it."
-        )
+        return "No roadmap checkout is staged this round: leave the marker out and say so in your final answer."
     active = (
         ("/opt/roadmap" if bubble else str(roadmap[0])) + "/" + os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
     )
+    marker = (
+        '<!--tauceti-roadmap-report:v1 {"roadmap":"<folder>","file":"README.md","roadmap_sha":"'
+        + roadmap[1]
+        + '","anchor":"<quote>","kind":"false-statement","effect":"worked-around"}-->'
+    )
     return (
-        f"The roadmaps are checked out read-only at `{active}`, at commit `{roadmap[1]}`: `roadmap` is a "
-        f"folder under `{active}/`, `roadmap_sha` is `{roadmap[1]}`, and the anchor is copied from that "
-        f'file. Check the edited description with `"{wrapper_bin(bubble)}/roadmap-report-check" --roadmaps '
-        f"{active} <file>`."
+        f"The roadmaps are checked out read-only at `{active}`; the line is `{marker}`. Run "
+        f'`"{wrapper_bin(bubble)}/roadmap-report-check" --roadmaps {active} <file>`: it says what each field must be.'
     )
 
 

@@ -65,6 +65,23 @@ class Report:
     replaces: tuple = ()
 
 
+_ANCHOR_RULE = (
+    f"It locates the error, at most {MAX_ANCHOR} characters: for `Suggested.lean` the declaration's name, "
+    "for `README.md` a verbatim quote of the statement or its distinctive part (only whitespace may differ)"
+)
+_NAMES = {
+    "refutes": "the declarations that refute the roadmap's statement",
+    "replaces": "the declarations that state the corrected one",
+}
+
+
+def _placeholder(value) -> str:
+    """A hint when `value` still holds a `<…>` placeholder from the prompt's template."""
+    if isinstance(value, str) and re.search(r"<[^<>]*>", value):
+        return f"; replace the placeholder in `{value[:80]}` with a real value"
+    return ""
+
+
 def problems(value) -> list[str]:
     """Why a decoded marker is not a valid version 1 report; empty when it is. Unknown fields are allowed."""
     if not isinstance(value, dict):
@@ -72,26 +89,37 @@ def problems(value) -> list[str]:
     found = []
     roadmap = value.get("roadmap")
     if not isinstance(roadmap, str) or not all(_SEGMENT.fullmatch(part) for part in roadmap.split("/")):
-        found.append("`roadmap` must be the roadmap's folder, `/`-separated segments matching [A-Za-z][A-Za-z0-9]*")
+        found.append(
+            "`roadmap` must be the roadmap's folder under the roadmap repository's active directory, written "
+            "exactly (`QuadraticFormInvariants`; `Parent/Child` when nested): `/`-separated segments matching "
+            "[A-Za-z][A-Za-z0-9]*" + _placeholder(roadmap)
+        )
     if value.get("file") not in FILES:
-        found.append("`file` must be `README.md` or `Suggested.lean`")
+        found.append("`file` must be `README.md` or `Suggested.lean`, the file of that folder that holds the error")
     if not isinstance(value.get("roadmap_sha"), str) or not _SHA.fullmatch(value["roadmap_sha"]):
-        found.append("`roadmap_sha` must be the 40-hex roadmap commit you read")
+        found.append("`roadmap_sha` must be the roadmap commit you read: exactly 40 lowercase hex digits")
     anchor = value.get("anchor")
     if not isinstance(anchor, str) or not normalise(anchor):
-        found.append("`anchor` must be a non-empty string")
+        found.append("`anchor` must be a non-empty string. " + _ANCHOR_RULE)
     elif len(anchor) > MAX_ANCHOR:
-        found.append(f"`anchor` is longer than {MAX_ANCHOR} characters")
+        found.append(f"`anchor` is longer than {MAX_ANCHOR} characters. " + _ANCHOR_RULE)
     if value.get("kind") not in KINDS:
         found.append("`kind` must be one of " + ", ".join(KINDS))
     if value.get("effect") not in EFFECTS:
-        found.append("`effect` must be `blocked` or `worked-around`")
+        found.append(
+            "`effect` must be `worked-around` (the PR proves a corrected statement in its place) or `blocked` "
+            "(it lands only a partial piece and the error still blocks the target)"
+        )
     for key in ("refutes", "replaces"):
         names = value.get(key, [])
         if not isinstance(names, list) or len(names) > MAX_NAMES:
-            found.append(f"`{key}` must be a list of at most {MAX_NAMES} declaration names")
+            found.append(f"`{key}` (optional) must be a list of at most {MAX_NAMES} declaration names, " + _NAMES[key])
         elif not all(declaration_name(name) for name in names):
-            found.append(f"`{key}` must hold fully qualified declaration names")
+            found.append(
+                f"`{key}` must hold fully qualified declaration names, {_NAMES[key]}: at most {MAX_NAME} "
+                "characters of non-empty parts joined by single dots, no whitespace, backtick, `<`, `>` or `@`"
+                + "".join(_placeholder(name) for name in names if isinstance(name, str))[:1000]
+            )
     return found
 
 
@@ -146,7 +174,10 @@ def anchor_problem(report: Report, roadmaps: Path) -> str | None:
     except (OSError, UnicodeDecodeError):
         return f"`{report.roadmap}/{report.file}` is not in the roadmap checkout"
     if normalise(report.anchor) not in normalise(text):
-        return f"the anchor does not occur in `{report.roadmap}/{report.file}`"
+        return (
+            f"the anchor does not occur in `{report.roadmap}/{report.file}` at the checkout's commit: copy it "
+            "verbatim from that file (only whitespace may differ)"
+        )
     return None
 
 
@@ -155,7 +186,10 @@ def check(body: str, roadmaps: Path | None = None) -> list[str]:
     With `roadmaps` (the active directory of the checkout at the reports' commit) anchors are checked too."""
     reports, errors = read(body)
     if (reports or errors) and not any(line.strip() == HEADING for line in (body or "").splitlines()):
-        errors.append(f"a body with a report marker needs a `{HEADING}` section saying what is wrong")
+        errors.append(
+            f"a body with a report marker needs a `{HEADING}` section saying what is wrong, why, and the corrected "
+            "statement"
+        )
     if roadmaps is not None:
         for report in reports:
             if problem := anchor_problem(report, roadmaps):

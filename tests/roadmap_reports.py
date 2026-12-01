@@ -165,6 +165,23 @@ class Checks(unittest.TestCase):
         self.assertIn("### Roadmap report", rr.check("Text.\n" + marker())[0])
         self.assertEqual(rr.check("A PR with no report."), [])
 
+    def test_the_messages_say_what_each_field_must_be(self):
+        """The prompts leave the field rules to the checker, so its messages must suffice on their own."""
+        template = marker(roadmap="<folder>", anchor="<quote>", refutes=["TauCeti.<counterexample>"], replaces=None)
+        errors = " ".join(rr.check(body(template), self.roadmaps))
+        self.assertIn("replace the placeholder in `<folder>`", errors)
+        self.assertIn("replace the placeholder in `TauCeti.<counterexample>`", errors)
+        self.assertIn("no whitespace, backtick, `<`, `>` or `@`", errors)
+        errors = " ".join(rr.read(marker(roadmap_sha="HEAD", anchor="x" * 301, kind="wrong", effect="?"))[1])
+        for words in (
+            "exactly 40 lowercase hex digits",
+            "at most 300 characters: for `Suggested.lean` the declaration's name, for `README.md` a verbatim quote",
+            "false-statement, missing-hypothesis, unprovable-pin, wrong-definition, circular-dependency, stale-name",
+            "`worked-around` (the PR proves a corrected statement in its place) or `blocked`",
+        ):
+            self.assertIn(words, errors)
+        self.assertIn("copy it verbatim", rr.check(body(marker(anchor="<quote>")), self.roadmaps)[0])
+
     def test_the_checker_script(self):
         script = REPO / "scripts" / "roadmap-report-check"
         path = self.roadmaps / "body.md"
@@ -255,7 +272,8 @@ class Round(unittest.TestCase):
         self.assertEqual(tc.work_units.do_roadmap(self.w, None, c, opts, bubble=False), 0)
         sha = tc.work_units.roadmap_head(self.tmp / "refs" / "roadmap")
         self.assertRegex(sha, "^[0-9a-f]{40}$")
-        self.assertIn("## If the roadmap is wrong", self.prompt)
+        self.assertIn("under a `### Roadmap report` heading", self.prompt)
+        self.assertNotIn("## If the roadmap is wrong", self.prompt)
         self.assertIn(f'"roadmap_sha":"{sha}"', self.prompt)
         self.assertIn(
             f'roadmap-report-check" --roadmaps {self.tmp / "refs" / "roadmap" / "TauCetiRoadmap"}', self.prompt
@@ -270,12 +288,18 @@ class Wiring(unittest.TestCase):
                 with self.subTest(path=path):
                     text = path.read_text()
                     self.assertIn("Never write to the roadmaps.", text)
-                    self.assertTrue("roadmap report (below)" in text or "reported in this PR's description" in text)
+                    self.assertEqual(name == "roadmap.md", "roadmap-report-check" in text)  # brief, authoring only
+                    if name == "roadmap.md":
+                        self.assertIn("Never downgrade to a lookalike: a weakened statement", text)
         staged = (Path("/srv/state/refs/roadmap"), "c" * 40)
         for roadmap, bubble, words in (
             (staged, True, '"/opt/round/roadmap-report-check" --roadmaps /opt/roadmap/TauCetiRoadmap <file>'),
-            (staged, False, f"read-only at `/srv/state/refs/roadmap/TauCetiRoadmap`, at commit `{'c' * 40}`"),
-            (None, True, "add the `### Roadmap report` section without a marker"),
+            (
+                staged,
+                False,
+                f'`/srv/state/refs/roadmap/TauCetiRoadmap`; the line is `<!--tauceti-roadmap-report:v1 {{"roadmap":"<folder>","file":"README.md","roadmap_sha":"{"c" * 40}"',
+            ),
+            (None, True, "No roadmap checkout is staged this round: leave the marker out"),
         ):
             outcome = tc.agents.fill_prompt(
                 prompts / "pr-outcome.md",
@@ -286,6 +310,7 @@ class Wiring(unittest.TestCase):
                 DESCRIPTION_COMMAND="",
             )
             self.assertIn("### Roadmap report", outcome)
+            self.assertIn("do not weaken the PR's statement to fit", outcome)
             self.assertIn(words, outcome)
             self.assertNotIn("gh api repos/TauCetiProject/TauCetiRoadmap", outcome)
 

@@ -179,14 +179,15 @@ with patch.object(w, "run_in_bubble", return_value=0) as launch, patch.object(w,
     sha = w.roadmap_head(roadmap_state / "refs" / "roadmap")
     assert launch.call_args.kwargs["mounts"] == [f"{roadmap_state / 'refs' / 'roadmap'}:/opt/roadmap:ro"]
     prompt = launch.call_args.args[2]
-    assert f"checked out read-only at `/opt/roadmap/TauCetiRoadmap`, at commit `{sha}`" in prompt
+    assert "checked out read-only at `/opt/roadmap/TauCetiRoadmap`" in prompt
+    assert f'"roadmap_sha":"{sha}"' in prompt
     assert '"/opt/round/roadmap-report-check" --roadmaps /opt/roadmap/TauCetiRoadmap <file>' in prompt
     assert "gh api repos/TauCetiProject/TauCetiRoadmap" not in prompt
 for fetch in (unreachable, lambda repo, dest: False):
     with patch.object(w, "run_in_bubble", return_value=0) as launch, patch.object(w, "fetch_ref", fetch):
         assert w._do_fixlike(*repair, prompt_file="fix.md", label="fix") == 0
         assert launch.call_args.kwargs["mounts"] == []
-        assert "No roadmap checkout is available this round" in launch.call_args.args[2]
+        assert "No roadmap checkout is staged this round" in launch.call_args.args[2]
 
 # Comment-only activity cannot classify an automatic repair as productive.
 worker.gh.pr_progress_state = lambda _: {"head": HEAD, "ncomments": 2}

@@ -14,7 +14,9 @@ checks and turns into a `REPORT` job for the roadmap's maintainers.
 ## What the agent does
 
 The authoring prompt, and the PR outcome instructions every repair round receives, tell
-the agent: do not quietly prove a weaker statement under the roadmap's name. Prove the
+the agent in a few sentences, as an edge case after the rules that apply to every PR
+(about one PR in two thousand meets a wrong roadmap): do not prove a weaker statement
+under the roadmap's name. Prove the
 corrected statement and, where feasible, the counterexample or obstruction as a theorem,
 then add to the PR description a `### Roadmap report` section (the one heading an
 authored PR description may have) saying what is wrong, why, and the corrected statement,
@@ -46,8 +48,10 @@ normalised. Generated files (`STATUS.md`, `PROGRESS.md`) are out of scope.
 `tauceti_worker/roadmap_reports.py` implements this reader. Agents check a body with
 `roadmap-report-check [--roadmaps DIR] [FILE]`, staged beside the other wrappers; with
 `--roadmaps`, the roadmap repository's active directory at the reported commit, it also
-checks anchors. `gh-safe-pr-create` runs the same check on any body that carries a
-report marker. A malformed report never stops the pull request: the wrapper prints what
+checks anchors. The prompts give only the marker template; the field rules above reach
+the agent through the checker's messages, which say what each field must be.
+`gh-safe-pr-create` runs the same check on any body that carries a report marker. A
+malformed report never stops the pull request: the wrapper prints what
 is wrong and opens it anyway, so the agent can correct the description with
 `gh pr edit`. That is deliberately weaker than the target marker, whose absence the
 wrapper refuses: a report is a side channel, and a bad one must not cost a good pull
@@ -58,10 +62,9 @@ Authoring and repair rounds read the roadmaps from the worker's read-only roadma
 checkout (`<state>/refs/roadmap`, mounted at `/opt/roadmap` under `--bubble`, whose
 GitHub scope covers only the pull request's repositories). It is the shared snapshot
 the roadmap and review phases already use: one shallow fetch per host and hour. The
-prompt names its directory and commit, which is the report's `roadmap_sha`. If a repair
-round cannot have the checkout, the repair goes ahead, and the prompt tells the agent to
-write the `### Roadmap report` section without a marker and say so; a later round adds
-the marker. An authoring round without the checkout does not start, as before.
+prompt names its directory and gives the marker template with its commit as
+`roadmap_sha`. If a repair round cannot have the checkout, the repair goes ahead, and the
+prompt tells the agent to leave the marker out and say so; a later round adds it. An authoring round without the checkout does not start, as before.
 
 A round that opens no pull request leaves no report: reports travel only in pull request
 descriptions, where the work behind them is checked and reviewed.
