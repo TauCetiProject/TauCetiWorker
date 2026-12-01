@@ -1458,13 +1458,34 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                 if ready:
                     _serve_one(server, handle)
             if stop_workers:
-                live_ids = [item["id"] for item in worker_snapshots(last_good or []) if item.get("alive")]
-                for wid in live_ids:
-                    _stop_runner(wid, runtime_dir)
+                # A wrapper this manager launched may not have taken its lock yet, so it does not
+                # count as alive; it is waited for until its process exits.
+                launched = {wid: process for wid, process in children.items() if process.poll() is None}
+                live_ids = sorted(
+                    {item["id"] for item in worker_snapshots(last_good or []) if item.get("alive")} | set(launched)
+                )
+
+                def running(wid: str) -> bool:
+                    process = launched.get(wid)
+                    if process is not None and process.poll() is None:
+                        return True
+                    return bool(runner_status(wid, state_dir, runtime_dir).get("alive"))
+
+                # A wrapper counts as alive once it holds its lock, but it binds its control socket
+                # only afterwards: a stop sent in between finds no socket and is lost. Repeat the
+                # stop until each wrapper acknowledges it (a repeat is harmless) or has exited.
+                unacknowledged = set(live_ids)
                 deadline = time.monotonic() + 25
-                while time.monotonic() < deadline and any(
-                    runner_status(wid, state_dir, runtime_dir).get("alive") for wid in live_ids
-                ):
+                while True:
+                    still_running = {wid for wid in live_ids if running(wid)}
+                    unacknowledged &= still_running
+                    unacknowledged = {
+                        wid
+                        for wid in unacknowledged
+                        if time.monotonic() >= deadline or not _stop_runner(wid, runtime_dir)
+                    }
+                    if not still_running or time.monotonic() >= deadline:
+                        break
                     time.sleep(0.1)
                 for wid in live_ids:
                     scopes.cleanup(wid, force=True)

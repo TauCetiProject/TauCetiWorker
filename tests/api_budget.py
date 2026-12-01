@@ -24,6 +24,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from fixtures.usage_supervisor_retire import retire_usage_supervisor
+
 from tauceti_worker import agents, loop, work_units
 from tauceti_worker.budget import Budget, BudgetError, admission_pause, process_identity
 from tauceti_worker.claude_api import ClaudeAPIContext, configure_api
@@ -31,7 +33,7 @@ from tauceti_worker.cli import build_parser
 from tauceti_worker.config import AdmissionUnavailable
 from tauceti_worker.constants import PROGRESS_ERROR_KEY
 from tauceti_worker.survey import Counters
-from tauceti_worker.usage_lifecycle import alive, durable, identity
+from tauceti_worker.usage_lifecycle import alive, identity
 from tauceti_worker.usage_supervisor import read_lifecycle
 from tauceti_worker.worker_manager import WorkersError, WorkerSpec
 
@@ -494,14 +496,7 @@ time.sleep(float(os.environ.get('FAKE_POST_RESULT_DELAY', '0')))
     def tearDown(self):
         # This fixture starts a detached singleton. Retire it before deleting
         # its files, otherwise its heartbeat can race TemporaryDirectory cleanup.
-        ready = self.root / "budget/usage-supervisor.json"
-        if ready.exists():
-            owner = json.loads(ready.read_text())["owner"]
-            durable(ready.with_name("usage-supervisor-retire.json"), dict(owner=owner, at=time.time()))
-            deadline = time.monotonic() + 5
-            while alive(owner) and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertFalse(alive(owner), "test usage supervisor did not retire")
+        self.assertTrue(retire_usage_supervisor(self.root / "budget"), "test usage supervisor did not retire")
         self.env.stop()
         self.tmp.cleanup()
 
@@ -745,7 +740,6 @@ time.sleep(float(os.environ.get('FAKE_POST_RESULT_DELAY', '0')))
     @unittest.skipUnless(sys.platform == "linux", "Linux process group crash fixture")
     def test_supervisor_survives_bridge_and_shim_sigkill_without_finally(self):
         from tauceti_worker.usage_accounting import read_usage
-        from tauceti_worker.usage_lifecycle import alive
 
         os.environ["FAKE_EVENTS"] = json.dumps(
             [
@@ -842,7 +836,6 @@ with ClaudeAPIContext("crash-fixture", "fix"):
         self.assertEqual(Decimal(self.budget.snapshot()["spent"]), 0)
 
     def test_admission_restarts_a_supervisor_lost_mid_context(self):
-        from tauceti_worker.usage_lifecycle import alive
 
         with ClaudeAPIContext("worker1", "fix") as context:
             owner = json.loads((self.root / "budget/usage-supervisor.json").read_text())["owner"]

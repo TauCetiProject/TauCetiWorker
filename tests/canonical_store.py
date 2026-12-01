@@ -386,13 +386,25 @@ class Canonical(unittest.TestCase):
             time.sleep(0.01 * len(paths))  # Hashing dominates, as on a cold host.
             return fake_hashes(program, paths, directory)
 
+        # The pass's `/proc` scans cost time in proportion to the host's processes (seconds on a
+        # busy many-core host), and the open-for-writing one is inside the budget: left real, it
+        # spends every pass's 0.2s, so each pass converges only its guaranteed first file. No
+        # output here is open, so an empty scan is the truth, and only the hashing is slow.
         remaining = [unshared()]
-        for _ in range(60):
-            with patch.object(cache, "hashes", slow):
+        # Every pass gets a grace period for its first file, so one pass per file suffices unless a
+        # single file stalls for the whole grace.
+        for _ in range(remaining[0]):
+            with (
+                patch.object(cache, "hashes", slow),
+                patch.object(canonical, "open_for_writing", set),
+                patch.object(canonical, "writers", lambda checkout: []),
+            ):
                 report = self.relink(checkout, budget=0.2)
             remaining.append(unshared())
             if not report.get("incomplete"):
                 break
+        # The budget binds: a pass converges at most one batch, since its reserve outlasts 0.2s.
+        self.assertGreaterEqual(remaining[1], remaining[0] - canonical.BATCH, remaining)
         self.assertEqual(remaining[-1], 0)
         self.assertTrue(all(a > b for a, b in zip(remaining, remaining[1:], strict=False)), remaining)
 

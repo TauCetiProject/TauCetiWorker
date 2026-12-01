@@ -75,6 +75,14 @@ def keeps_wrapper(worker_id, pid):
     return True
 
 
+def replacement_wrapper(worker_id, old_pid):
+    """Wait for a wrapper other than ``old_pid`` to run ``worker_id``, and return its pid.
+
+    The pid must come from the read that saw the change: a later read can fall back to a status
+    file that still names the old wrapper (see keeps_wrapper)."""
+    return wait_for(lambda: (pid := wm.runner_status(worker_id).get("wrapper_pid")) not in (None, old_pid) and pid)
+
+
 def start_manager(config):
     return subprocess.Popen(
         [
@@ -536,7 +544,12 @@ worker3 — backing off
     pids = {row["id"]: row["wrapper_pid"] for row in first}
 
     # A hard-killed wrapper cannot strand its child: pipe EOF stops it and the manager repairs the slot.
-    worker3 = wm.runner_status("worker3")
+    # The wrapper publishes its pid before it starts its child: wait for both, from one read.
+    worker3 = wait_for(
+        lambda: (
+            (row := wm.runner_status("worker3")).get("wrapper_pid") == pids["worker3"] and row.get("child_pid") and row
+        )
+    )
     old_worker3_child = worker3["child_pid"]
     os.kill(worker3["wrapper_pid"], 9)
     wait_for(lambda: wm.runner_status("worker3").get("wrapper_pid") not in (None, pids["worker3"]))
@@ -552,7 +565,7 @@ worker3 — backing off
 
     # An explicit restart replaces exactly one managed wrapper.
     assert wm.manager_request("restart", id="worker2")
-    wait_for(lambda: wm.runner_status("worker2").get("wrapper_pid") not in (None, pids["worker2"]))
+    worker2_pid = replacement_wrapper("worker2", pids["worker2"])
     assert keeps_wrapper("worker1", pids["worker1"])
 
     # Disabling is persistent desired state and stops that worker without disturbing peers.
@@ -568,22 +581,22 @@ worker3 — backing off
         [dataclasses.replace(spec, agent="claude") if spec.id == "worker1" else spec for spec in current],
     )
     assert wm.manager_request("apply")
-    wait_for(lambda: wm.runner_status("worker1").get("wrapper_pid") not in (None, pids["worker1"]))
+    worker1_pid = replacement_wrapper("worker1", pids["worker1"])
 
     # A malformed generation is rejected wholesale; the last good fleet remains alive.
-    worker1_pid = wm.runner_status("worker1").get("wrapper_pid")
     # Replace the file atomically, as real writers do: a truncate-then-write lets a manager poll
     # read the valid prefix "version = 1", an empty fleet, and stop every worker.
     malformed = config.with_name(config.name + ".tmp")
     malformed.write_text("version = 1\n[[workers]]\nid = 42\n")
     os.replace(malformed, config)
+    # The manager reports the error once a poll has read the file; the sleep then gives the
+    # following polls the chance to (wrongly) stop worker1.
+    wait_for(lambda: (reply := wm.manager_request("ping")) and reply.get("error"))
     time.sleep(0.3)
     assert keeps_wrapper("worker1", worker1_pid)
-    response = wm.manager_request("ping")
-    assert response and response.get("error")
 
     # Even after a manager restart, an initially malformed file must not stop surviving workers.
-    survivors = {wid: wm.runner_status(wid).get("wrapper_pid") for wid in ("worker1", "worker2")}
+    survivors = {"worker1": worker1_pid, "worker2": worker2_pid}
     assert wm.manager_request("shutdown", stop_workers=False)
     manager.wait(10)
     manager = start_manager(config)

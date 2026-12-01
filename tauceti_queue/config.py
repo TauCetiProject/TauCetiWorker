@@ -112,6 +112,9 @@ class Config:
     # Whose scoreboards count (tauceti_queue.signers): a team on each forge, or a login list.
     admission_signers: str = "@TauCetiProject/reviewers"
     forgejo_admission_signers: str = "@TauCetiProject/reviewers"
+    # GitHub logins whose Mathlib bump repairs the server pushes with the App (`POST /bump-push`,
+    # docs/queue/bump-push.md), comma separated. Empty turns the route off.
+    bump_push_logins: str = ""
     settings: Settings = field(default_factory=Settings)
     # Bookkeeping, not configuration: where the file came from and the source of every value.
     path: Path | None = None
@@ -304,6 +307,12 @@ def validate(config: Config, *, check_credentials: bool = True) -> list[str]:
             parse_spec(getattr(config, name))
         except ValueError as error:
             problems.append(f"{name}: {error}")
+    if any(
+        not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", s.strip())
+        for s in config.bump_push_logins.split(",")
+        if s.strip()
+    ):
+        problems.append("bump_push_logins must be a comma-separated list of GitHub logins")
     for name in SETTING_FIELDS:
         if getattr(config.settings, name) < 1:
             problems.append(f"{name} must be at least 1")
