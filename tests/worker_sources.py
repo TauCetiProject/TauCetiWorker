@@ -892,6 +892,30 @@ ci="one/project"
         self.assertIs(execute.call_args.args[0], observations[1][1])
         self.assertEqual((selected.only, selected.landing_tier), (["review"], 1))
 
+    def test_review_is_offered_only_on_a_forge_where_this_workers_account_signs(self):
+        import contextlib
+
+        from tauceti_worker import github
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts
+
+        observations = self.observations([], [])
+        github_worker, native_worker = observations[0][1], observations[1][1]
+        for _, worker, survey in observations:
+            worker.cfg = self.cfg
+            survey.reviewable.actionable.append(Candidate(2, "b" * 40))
+        options = RoundOpts(only=["review"], agent="auto", work_model="auto", sandbox_host=True, dry_run=True)
+        for signing, expected in ((native_worker, native_worker), (github_worker, github_worker)):
+            with (
+                self.subTest(signs=expected is native_worker and "forgejo" or "github"),
+                patch.object(github, "signs_scoreboards", lambda source=None, signing=signing: source is signing.gh),
+                patch("tauceti_worker.multi_source.collect", return_value=observations),
+                patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+                patch("tauceti_worker.work_units.run_round", return_value=0) as execute,
+            ):
+                self.assertEqual(run_round(None, options), 0)
+            self.assertEqual([call.args[0] for call in execute.call_args_list], [expected])
+
     def test_a_forge_preference_walks_that_forges_landing_tiers_first(self):
         import contextlib
 

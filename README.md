@@ -197,15 +197,25 @@ repairs its own PRs when a review or CI asks, and rebases them; reviewers' worke
 review them. A worker whose account is not on the team leaves the Review phase out
 of its cascade, and `--only review` refuses to start, so no subscription or API
 budget is spent on reviews that would not count. The check is cached for fifteen
-minutes, so an invitation takes effect on its own.
+minutes, so an invitation takes effect on its own. Each forge is asked about the
+account the worker publishes as there: the Forgejo account against Forgejo's team
+of that name, whatever GitHub account the host has, and the other way round.
 
 `TAUCETI_SCOREBOARD_SIGNERS` overrides the team for a worker: `@org/team`, a
 comma-separated login list, or `*` to let every account review. Unset or empty,
 Tau Ceti uses the team and any other configured project restricts nobody.
-TauCetiReview's gate reads the variable the same way. The merge queue service
-reads its own `admission_signers` setting, so an override has to be made in both.
+TauCetiReview's gate reads the variable the same way. A project that sets `signers`
+under `[review]` in its `tauceti.toml` sets the variable for every worker started
+with that configuration, replacing the host's value; a project that leaves it out
+leaves the host's value standing. The merge queue service reads its own
+`admission_signers` setting, so an override has to be made in both.
 A read of the membership that fails (a rate limit, an outage) skips Review until
-GitHub answers and is not remembered as "not a member".
+the forge answers and is not remembered as "not a member".
+
+A reviewer's worker counts signers' scoreboards only, so an outsider's board does
+not mark a head reviewed. The shared survey names no author for the board it
+reports, so such a worker reads a PR's own comments once per change whenever the
+survey reports a board for it.
 
 ## Configure a round
 

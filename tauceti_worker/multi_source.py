@@ -22,7 +22,6 @@ def collect(w, opts, *, use_fleet_focus=True, display=False):
     from .source_claims import SourceClaims
     from .work_units import Worker, round_scope, want
 
-    stages = [stage for stage in AUTO_STAGES if want(opts.only, stage)]
     scope, global_pick, focused_round = round_scope(w, opts, use_fleet_focus, display=display)
     scope = "auto" if scope is None else scope
     umbrella = getattr(w, "umbrella", None)
@@ -36,7 +35,7 @@ def collect(w, opts, *, use_fleet_focus=True, display=False):
                     w.rs,
                     w.counters,
                     deep=True,
-                    stages=stages,
+                    stages=[stage for stage in AUTO_STAGES if want(opts.only, stage)],
                     selected_roadmap=scope,
                     numbers=opts.prs,
                     count_all_roadmaps=global_pick or focused_round,
@@ -64,7 +63,7 @@ def collect(w, opts, *, use_fleet_focus=True, display=False):
             worker.rs,
             worker.counters,
             deep=True,
-            stages=stages,
+            stages=[stage for stage in AUTO_STAGES if want(opts.only, stage, source)],
             selected_roadmap=scope,
             numbers=opts.prs,
             count_all_roadmaps=global_pick or focused_round,
@@ -80,6 +79,23 @@ def collect(w, opts, *, use_fleet_focus=True, display=False):
             enrich_targets(worker, observation)
         observation._round_scope = (global_pick, focused_round)
     return result
+
+
+def _reviews_somewhere(w, opts):
+    """Whether Review is enabled on a forge this worker works on, each asked about its own account."""
+    import os
+
+    from .work_units import want
+
+    forges = os.environ.get("TAUCETI_WORKER_FORGES", "github")
+    if forges != "forgejo" and want(opts.only, "review"):
+        return True
+    if forges == "github":
+        return False
+    try:
+        return want(opts.only, "review", native_source(w.cfg))
+    except (Die, ForgeError, OSError, ValueError):
+        return False
 
 
 def enrich_targets(worker, observation):
@@ -189,7 +205,7 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
     if use_fleet_focus and isinstance(getattr(opts, "unavailable_sources", None), list):
         # One outage cutoff across every source and landing tier; the unfocused fallback keeps it.
         opts.unavailable_sources.clear()
-    if use_fleet_focus and priority_labels() and want(opts.only, "review") and _focus_slot(w, opts):
+    if use_fleet_focus and priority_labels() and _reviews_somewhere(w, opts) and _focus_slot(w, opts):
         # A focus slot's survey covers its area only, so a priority-labelled PR elsewhere would wait
         # for the other slots. Offer the leading tier across every area first, then the focus.
         try:
@@ -251,7 +267,6 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
     from .config import ClaimCollision, GitHubUnavailable, SourceUnavailable
     from .survey import LANDING_TIERS, bump_prs, landing_tier, review_first_rank
 
-    stages = [stage for stage in AUTO_STAGES if want(opts.only, stage)]
     # A review-first worker (--review-first) offers re-reviews, then first reviews, on either forge
     # before any other PR work, and falls back to the landing order below when no review is
     # claimable. Automatic bumps still come first and overlap work last.
@@ -304,7 +319,8 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
                 for keep in (waiting, {c.pr for c in result.reviewable.actionable} - waiting)
             )
         tiers = {}
-        for stage in stages:
+        # Review is offered per forge: the account this worker publishes as there must sign.
+        for stage in (stage for stage in AUTO_STAGES if want(opts.only, stage, getattr(worker, "gh", None))):
             for candidate in result.kind(stage).actionable:
                 tiers.setdefault(landing_tier(stage, candidate, bumps), []).append(stage)
         for tier, tier_stages in tiers.items():

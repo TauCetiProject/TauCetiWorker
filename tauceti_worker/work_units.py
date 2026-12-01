@@ -161,8 +161,11 @@ from .worker_sources import repository_url as source_repository_url
 # ============================================================================
 
 
-def want(only: list[str], task: str) -> bool:
-    """Is this work-unit stage enabled? Empty `only` ⇒ everything (do-whatever-is-helpful)."""
+def want(only: list[str], task: str, source=None) -> bool:
+    """Is this work-unit stage enabled? Empty `only` ⇒ everything (do-whatever-is-helpful).
+
+    Review is enabled per forge, for the account this worker publishes as there: `source` is that
+    forge's client, by default the one the round is bound to."""
     from tauceti_tools.project import active
 
     project = active()
@@ -178,7 +181,7 @@ def want(only: list[str], task: str) -> bool:
     if task == "review" and ((not only) or task in only):
         from .github import signs_scoreboards
 
-        return signs_scoreboards()
+        return signs_scoreboards(source)
     return (not only) or (task in only)
 
 

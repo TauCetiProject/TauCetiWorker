@@ -346,15 +346,93 @@ def signer_spec() -> str | None:
 
 
 _MEMBERSHIP_RETRY_AT: dict = {}
+_NATIVE_SIGNERS: dict = {}
 
 
-def scoreboard_membership() -> bool | None:
-    """Does this worker's GitHub account sign scoreboards? None when GitHub did not say: only an
-    answer (a member, or a 404) is kept for fifteen minutes, and a failed read is asked again after
-    a minute."""
+def _native(source):
+    """The Forgejo source a review would be published on, or None for GitHub. Without `source` it
+    is the one the round is bound to (worker_sources.activate)."""
+    if source is None:
+        from .worker_sources import current
+
+        source = current()
+    return source if getattr(source, "direct_source", False) is True else None
+
+
+def _native_signers(source, spec) -> frozenset[str]:
+    """The lowercased signer logins on a Forgejo source: the listed logins, or the members of its
+    own team of that name. A login means something only on the forge that issued it, and no App
+    signs there. The forge refuses the listing (403 or 404) to an account outside the team's
+    organization, and to a token that may not read organizations; either way the account cannot
+    be shown to sign. That answer and a listing are kept for fifteen minutes, any other failure
+    for one."""
+    from urllib.parse import quote, urlencode
+
+    from tauceti_tools.forge import ForgeError
+
+    if not spec.startswith("@"):
+        return frozenset(s.strip().lower() for s in spec.split(",") if s.strip())
+    org, _, team = spec[1:].partition("/")
+    key = (source.cache_namespace, spec)
+    until, logins, problem, status = _NATIVE_SIGNERS.get(key, (0, None, "", 0))
+    if time.time() >= until:
+        try:
+            found = source.api.request("GET", f"orgs/{quote(org)}/teams/search?" + urlencode({"q": team}))
+            rows = found.get("data") if isinstance(found, dict) else None
+            ids = [row.get("id") for row in rows or () if isinstance(row, dict) and row.get("name") == team]
+            if len(ids) != 1:
+                raise ForgeError(f"no single Forgejo team {org}/{team}")
+            logins = frozenset(row["login"].lower() for row in source.api.collection(f"teams/{ids[0]}/members"))
+            if not logins:
+                raise ForgeError(f"the listing of {org}/{team} names nobody")
+            until, problem, status = time.time() + 900, "", 0
+        except (ForgeError, KeyError, TypeError, AttributeError) as error:
+            logins, problem, status = None, str(error) or type(error).__name__, getattr(error, "status", 0)
+            until = time.time() + (900 if status in (403, 404) else 60)
+        _NATIVE_SIGNERS[key] = (until, logins, problem, status)
+    if logins is None:
+        raise ForgeError(problem, status=status)
+    return logins
+
+
+def _native_membership(source, spec) -> bool | None:
+    from tauceti_tools.forge import ForgeError
+
+    where = source.repository.forge.url
+    actor = source.authenticated_actor()
+    if actor is None:
+        log(f"review: skipped on {where}; its worker identity is unavailable")
+        return None
+    try:
+        member = actor.login.lower() in _native_signers(source, spec)
+    except ForgeError as error:
+        if error.status not in (403, 404):
+            log(f"review: skipped on {where} for now; cannot list {spec} there ({one_line(str(error))})")
+            return None
+        log(
+            f"review: skipped on {where}; {actor.login} may not list {spec} there (HTTP {error.status}), so "
+            "is not a member, or its token cannot read organizations"
+        )
+        return False
+    if not member:
+        log(
+            f"review: skipped on {where}; {actor.login} is not a member of {spec} there, whose reviews "
+            "are the only ones that count"
+        )
+    return member
+
+
+def scoreboard_membership(source=None) -> bool | None:
+    """Does the account this worker publishes as sign scoreboards on `source` (a Forgejo source, or
+    GitHub; by default the forge the round is bound to)? Each forge is asked about its own account
+    and its own team. None when the forge did not say: only an answer (a member, or a refusal) is
+    kept for fifteen minutes, and a failed read is asked again after a minute."""
     spec = signer_spec()
     if spec is None:
         return True
+    native = _native(source)
+    if native is not None:
+        return _native_membership(native, spec)
     try:
         login = _github_me()
     except Die as error:
@@ -384,23 +462,29 @@ def scoreboard_membership() -> bool | None:
         return None
 
 
-def signs_scoreboards() -> bool:
+def signs_scoreboards(source=None) -> bool:
     """Only signers' reviews count toward merging, so every other worker leaves the Review phase
-    out. An unreadable membership also reads as no: the cost is a review skipped until GitHub
-    answers, never one the queue ignores."""
-    return scoreboard_membership() is True
+    out on that forge. An unreadable membership also reads as no: the cost is a review skipped
+    until the forge answers, never one the queue ignores."""
+    return scoreboard_membership(source) is True
 
 
 # The review Apps sign wherever a team does: an App cannot join a team.
 APP_SIGNERS = frozenset({"tauceti-review-bot[bot]", "tauceti-review-poster[bot]"})
 
 
-def signer_logins() -> frozenset[str] | None:
-    """The lowercased logins whose scoreboards count, or None when everyone's do or this account
-    cannot list the team (only its members can see it)."""
+def signer_logins(source=None) -> frozenset[str] | None:
+    """The lowercased logins whose scoreboards count on `source` (as for scoreboard_membership), or
+    None when everyone's do or this account cannot list the team (only its members can see it)."""
     spec = signer_spec()
     if spec is None:
         return None
+    native = _native(source)
+    if native is not None:
+        try:
+            return _native_signers(native, spec)
+        except Exception:  # noqa: BLE001 - as below: an unlistable team leaves every board readable
+            return None
     if not spec.startswith("@"):
         return frozenset(s.strip().lower() for s in spec.split(",") if s.strip()) | APP_SIGNERS
     org, _, team = spec[1:].partition("/")

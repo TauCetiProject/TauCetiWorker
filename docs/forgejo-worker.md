@@ -141,6 +141,11 @@ repository permissions; membership alone is what admission reads. The sync remov
 it cannot match to a GitHub team member, and no App signs on Forgejo, so an account created on
 Forgejo itself can never sign: reviews there must be posted from accounts that sign in with GitHub.
 
+A worker decides whether to review on Forgejo from the same team: it lists it with its Forgejo
+credential and looks for its Forgejo login. `--no-github --forgejo --only review` therefore needs
+no GitHub account, and a GitHub account on the host that is on the GitHub team does not stand in
+for a Forgejo account that is not on the Forgejo one.
+
 ## Scheduling and recovery
 
 Each source has separate PR identity, counters, checkout, review store, and
