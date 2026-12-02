@@ -534,6 +534,32 @@ with tempfile.TemporaryDirectory() as d:
                     and _ignore_quota_verdict(None, mixed) == "wait",
                     str([(w.name, w.status) for w in mixed.windows]),
                 )
+        # A credential rejection persists: success, then a 401, then a cached read and a telemetry
+        # outage must all stay unavailable until a successful probe clears the rejection.
+        with patch.dict(os.environ, {}):
+            os.environ.pop("TAUCETI_AUTHORING_AGY_MODEL", None)
+            os.environ.pop("TAUCETI_REVIEW_AGY_MODEL", None)
+            payload_file.write_text(json.dumps(sample_usage_payload()))
+            seq = [("success", q.agy(refresh=True))]
+            payload_file.write_text(json.dumps({"status": "ERROR", "error": "401 Unauthorized; please /login"}))
+            seq.append(("401", q.agy(refresh=True)))
+            seq.append(("cached read", q.agy()))
+            payload_file.write_text(json.dumps({"status": "ERROR", "error": "service unavailable"}))
+            seq.append(("outage", q.agy(refresh=True)))
+            seq.append(("read during cooldown", q.agy(refresh=True)))
+            check(
+                "agy credential rejection survives cached reads and telemetry outages",
+                [p.available for _, p in seq] == [True, False, False, False, False],
+                str([(n, p.available, p.error) for n, p in seq]),
+            )
+            q._clear_cooldown("agy", q._agy_fp())
+            payload_file.write_text(json.dumps(sample_usage_payload()))
+            recovered = q.agy(refresh=True)
+            check(
+                "a successful agy probe clears the credential rejection",
+                recovered.available and q.agy().available,
+            )
+
         payload_file.write_text(json.dumps(sample_usage_payload()))
         q.agy(refresh=True)
 
@@ -654,8 +680,10 @@ with tempfile.TemporaryDirectory() as d:
     cur_h = base / "cur_home"
     (cur_h / ".gemini" / "antigravity-cli").mkdir(parents=True)
     (cur_h / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text('{"a":1}')
-    pe_cur = agents.agy_process_env({"HOME": str(cur_h), "TAUCETI_AGY_HOME": str(base / "empty")})
-    check("agy_process_env keeps cur HOME when TAUCETI_AGY_HOME has no login", pe_cur["HOME"] == str(cur_h))
+    pe_cur = agents.agy_process_env({"HOME": str(cur_h)})
+    check("agy_process_env keeps cur HOME without TAUCETI_AGY_HOME", pe_cur["HOME"] == str(cur_h))
+    pe_empty = agents.agy_process_env({"HOME": str(cur_h), "TAUCETI_AGY_HOME": str(base / "empty")})
+    check("agy_process_env honors a TAUCETI_AGY_HOME without a login", pe_empty["HOME"] == str(base / "empty"))
     # With logins in both, agy must spend the TAUCETI_AGY_HOME account that the pacer and Bubble seed read.
     pe_both = agents.agy_process_env({"HOME": str(cur_h), "TAUCETI_AGY_HOME": str(base / "agy_home")})
     check(

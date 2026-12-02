@@ -2813,6 +2813,16 @@ class Quota:
         self._wait_identities = getattr(self, "_wait_identities", {}) | {"agy": fp}
         self._usage_token_fps = getattr(self, "_usage_token_fps", {})
         self._usage_token_fps["agy"] = fp
+        # A credential rejection stands until a successful probe or a different credential (new fp)
+        # clears it: neither a cached reading nor a later telemetry outage may revive old headroom.
+        refusal = self._auth_refusal_path("agy", fp)
+        rejected = _read_json_file(refusal)
+        if isinstance(rejected, dict) and rejected.get("code") == 401:
+            refused = Provider(
+                "agy", False, None, error="agy authentication required (credential rejected; sign in with `agy`)"
+            )
+            if not refresh or self._cooldown("agy", fp)[0] or getattr(self, "_cache_only", False):
+                return refused
         cached = self._cached_agy(fp)
         left, cooled_by = self._cooldown("agy", fp)
         if cached is not None and (left or not refresh):
@@ -2870,6 +2880,12 @@ class Quota:
             if any(
                 tok in low for tok in ("not logged in", "/login", "unauthorized", "401", "authentication", "sign in")
             ):
+                try:
+                    refusal.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    _write_json_atomic(refusal, {"code": 401})
+                    self._raw_path("agy", fp).unlink(missing_ok=True)
+                except OSError:
+                    pass
                 return Provider("agy", False, None, error=f"agy authentication required ({detail})")
             code = 429 if ("429" in low or "rate limit" in low or "too many requests" in low) else 503
             self._start_cooldown("agy", fp, code, None)
@@ -2881,6 +2897,10 @@ class Quota:
                 "agy", fp, f"agy usage unavailable ({detail})", code=code, retry_after=retry_after
             )
         self._clear_cooldown("agy", fp)
+        try:
+            refusal.unlink(missing_ok=True)
+        except OSError:
+            pass
         readings = [
             r for t in self._agy_target_models(target) for r in _agy_readings(payload, _agy_quota_group(t), observed_at)
         ]

@@ -556,9 +556,10 @@ def agy_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
             _ensure_isolated_agy_auth(home)
             out["HOME"] = str(home)
             return out
-    # An explicit TAUCETI_AGY_HOME with a login wins over a login in $HOME, because the quota pacer,
-    # the Bubble seed and the reviewer all read TAUCETI_AGY_HOME; agy must spend that same account.
-    if agy_home and _agy_has_auth_files(_agy_auth_dir(Path(agy_home))):
+    # Otherwise an explicit TAUCETI_AGY_HOME always wins, as it does for the quota fingerprint, the
+    # Bubble seed and the reviewer, so every agy call uses one account. An override without a login
+    # fails closed instead of falling back to whatever account $HOME holds.
+    if agy_home:
         out["HOME"] = agy_home
     return out
 
