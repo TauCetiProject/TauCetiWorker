@@ -47,8 +47,13 @@ merged. See [the claim namespace](docs/reference.md#the-claim-namespace).
 
 ## Quickstart
 
-You need `gh`, `git`, `uv`, and `jq`. Log `gh` in as the account the worker should
-act as, with the `workflow` scope, and log in to each subscription agent you want to use:
+You need `gh` 2.82.1 or newer, `git`, `uv`, and `jq`. Install `gh` from
+[GitHub's own packages](https://github.com/cli/cli#installation): Ubuntu's and
+Debian's are older, and on those `gh pr edit` fails on GitHub's retired Projects
+(classic) API, so rounds cannot update their PRs. `tauceti doctor` reports the
+version, and rounds that edit PRs refuse to start on an older one. Log `gh` in as
+the account the worker should act as, with the `workflow` scope, and log in to each
+subscription agent you want to use:
 
 ```bash
 gh auth login --scopes workflow
