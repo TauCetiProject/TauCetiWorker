@@ -315,7 +315,7 @@ class Claims:
         claim_env = {**os.environ, "CLAIM_REPO": claim_repo}
         self.lease_started = time.time()  # claim.sh dates the lease's expiry from no earlier than this
         rc = subprocess.run([CLAIM_SH, "acquire", key, str(CLAIM_TTL_S)], capture_output=True, env=claim_env).returncode
-        if rc in (0, 1):
+        if rc == 0:
             claim_outage.reached(self.cfg.state)
         if rc == 1:
             self.collisions += 1
@@ -359,9 +359,8 @@ class Claims:
         claim_env = {**os.environ, "CLAIM_REPO": claim_repo}
         self.lease_started = time.time()  # claim.sh dates the lease's expiry from no earlier than this
         rc = subprocess.run([CLAIM_SH, "acquire", key, str(CLAIM_TTL_S)], capture_output=True, env=claim_env).returncode
-        if rc in (0, 1):
-            claim_outage.reached(self.cfg.state)
         if rc == 0:
+            claim_outage.reached(self.cfg.state)
             self.held = (key, claim_repo)
             self.ctx.add_cleanup(self.release)
             self.start_heartbeat(key, claim_repo)

@@ -7,11 +7,12 @@ work proceeds unclaimed, with a warning in the log and an activity receipt. Dupl
 the lesser risk; a long outage or a revoked permission must not stop the fleet (decision 254).
 
 The first failure is recorded in the worker's state directory, so the bound survives the round's
-exit and every retry that follows. Entries are keyed by work item, but the outage belongs to the
-namespace: the earliest live failure dates it, so a worker that moves on to other candidates during
-an outage is not given a fresh wait for each. Any acquire that reaches the namespace (held or held
-elsewhere) ends the outage and clears the record. A record whose last failure is older than
-`FORGET_S` describes an earlier outage and is ignored, so a later blip waits again.
+exit and every retry that follows. The outage belongs to the namespace, not to one work item: its
+first failure dates it, whichever item failed, so a worker that moves on to other candidates
+during an outage is not given a fresh wait for each (the record lists the failed keys only for
+diagnosis). Only a successful acquire ends the outage and clears the record; a collision proves
+the namespace readable, not writable. A record with no failure for `FORGET_S` describes an earlier
+outage and is ignored, so a later blip waits again.
 """
 
 from __future__ import annotations
@@ -40,21 +41,17 @@ def wait_bound() -> float:
     return value if value >= 0 else DEFAULT_WAIT_S
 
 
-def _read(path: Path, now: float) -> dict[str, dict[str, float]]:
+def _read(path: Path, now: float) -> dict | None:
+    """The current outage, or None when there is none (no record, or no failure for FORGET_S)."""
     try:
         value = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return {}
-    entries = value.get("keys") if isinstance(value, dict) else None
-    live = {}
-    for key, entry in (entries or {}).items():
-        try:
-            first, last = float(entry["first"]), float(entry["last"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if first <= last <= now + 60 and now - last < FORGET_S:
-            live[key] = {"first": first, "last": last}
-    return live
+        first, last = float(value["first"]), float(value["last"])
+        keys = [str(key) for key in value.get("keys", [])]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    if not first <= last <= now + 60 or now - last >= FORGET_S:
+        return None
+    return {"first": first, "last": last, "keys": keys}
 
 
 def failed(state: Path, key: str, *, now: float | None = None) -> tuple[bool, float, float]:
@@ -64,22 +61,25 @@ def failed(state: Path, key: str, *, now: float | None = None) -> tuple[bool, fl
 
     now = time.time() if now is None else now
     path = Path(state) / STATE_FILE
-    entries = _read(path, now)
-    entry = entries.setdefault(key, {"first": now, "last": now})
-    entry["last"] = now
+    outage = _read(path, now) or {"first": now, "last": now, "keys": []}
+    outage["last"] = now
+    if key not in outage["keys"]:
+        outage["keys"] = (outage["keys"] + [key])[-50:]  # for diagnosis only; the outage is the namespace's
     try:
-        atomic_json(path, {"keys": entries})
+        atomic_json(path, outage)
     except OSError as error:
         # Without a durable record the wait could never end: run the work unclaimed instead.
         log(f"claims: cannot record the claim outage ({error}); not waiting for the claim namespace")
         return True, 0.0, 0.0
-    outage = now - min(e["first"] for e in entries.values())
-    remaining = wait_bound() - outage
-    return remaining <= 0, outage, max(remaining, 0.0)
+    age = now - outage["first"]
+    remaining = wait_bound() - age
+    return remaining <= 0, age, max(remaining, 0.0)
 
 
 def reached(state: Path) -> None:
-    """The claim namespace answered: any recorded outage is over."""
+    """A claim was taken: the namespace is writable again, so any recorded outage is over. Only a
+    successful acquire may call this. A collision proves the namespace readable, not writable, and
+    a revoked push permission would otherwise restart the wait at every peer-held candidate."""
     try:
         (Path(state) / STATE_FILE).unlink(missing_ok=True)
     except OSError:

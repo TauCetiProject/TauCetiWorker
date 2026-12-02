@@ -109,9 +109,9 @@ that stops: once a worker's claim namespace has been unreachable for
 authoring and review work proceeds unclaimed with a red warning in the log and a
 `claim_unclaimed` activity receipt. The outage is dated from its first failed
 acquire, recorded in the worker's `claim-outage.json` state file so that round
-exits and retries do not restart the wait; any acquire that reaches the
-namespace ends it, and a record with no failure in the last 30 minutes is
-forgotten. Progress rounds keep skipping, which stops no other work.
+exits, retries and other candidates do not restart the wait; only a successful
+acquire ends it (a collision shows the namespace readable, not writable), and a
+record with no failure in the last 30 minutes is forgotten. Progress rounds keep skipping, which stops no other work.
 
 ## Claims on the intentions board
 

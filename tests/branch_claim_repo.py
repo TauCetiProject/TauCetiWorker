@@ -573,6 +573,33 @@ def wait_bound_is_configurable():
     os.environ.pop("TAUCETI_CLAIM_UNREACHABLE_WAIT_S")
 
 
+def collisions_do_not_reset_the_bound():
+    # A revoked push permission: the namespace is readable (peer-held candidates collide) but no
+    # claim can be written. Collisions between the failures must not restart the wait.
+    with Harness([1, 2] * 10 + [2]) as h, FakeClock() as clock:
+        start = clock.now
+        while clock.now - start < claim_outage.DEFAULT_WAIT_S:
+            assert not h.claims.begin_branch_work(1, "a", "one", "alice", "TauCeti")
+            defers(h.claims, pr=2)
+            clock.now += 60
+        assert h.claims.begin_branch_work(2, "b", "two", "bob", "TauCeti")
+        assert h.claims.held is None
+
+
+def rotating_keys_keep_the_outage_dated_from_its_first_failure():
+    # A different candidate fails every minute for longer than the forgetting interval: the outage
+    # still dates from its first failure, so a longer configured bound is reached too.
+    with Harness([2] * 200) as h, FakeClock() as clock:
+        os.environ["TAUCETI_CLAIM_UNREACHABLE_WAIT_S"] = str(claim_outage.FORGET_S + 600)
+        start, pr = clock.now, 1000
+        while clock.now - start < claim_outage.FORGET_S + 600:
+            defers(h.claims, pr=pr)
+            pr += 1
+            clock.now += 60
+        assert h.claims.begin_branch_work(pr, "abc", "feature", "alice", "TauCeti")
+        assert len(clock.warnings) == 1
+
+
 fails = sum(
     check(name, case)
     for name, case in (
@@ -588,6 +615,11 @@ fails = sum(
             outage_longer_than_the_bound_proceeds_unclaimed,
         ),
         ("retries and new rounds do not reset the bound", retries_do_not_reset_the_bound),
+        ("collisions do not reset the bound", collisions_do_not_reset_the_bound),
+        (
+            "rotating candidates keep the outage dated from its first failure",
+            rotating_keys_keep_the_outage_dated_from_its_first_failure,
+        ),
         ("an outage record with no recent failure is forgotten", a_stale_outage_record_is_forgotten),
         ("an outage that cannot be recorded proceeds unclaimed", unrecordable_outage_proceeds_unclaimed),
         ("the bound is configurable", wait_bound_is_configurable),

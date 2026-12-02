@@ -3084,7 +3084,7 @@ def review_in_bubble(
     key = f"review/{TAUCETI.lower()}/{pr}/{head}"
     claim = GitClaim(claims_repo(), key, f"{w.cfg.wid}-{nonce}")
     rc = claim.acquire()
-    if rc in (0, 1):
+    if rc == 0:
         claim_outage.reached(w.cfg.state)
     if rc == 1:
         return EX_CLAIM_COLLISION
