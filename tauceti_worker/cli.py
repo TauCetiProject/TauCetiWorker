@@ -392,7 +392,8 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "expanding the roadmap row, or browse github.com/TauCetiProject/TauCetiRoadmap. "
         "Or an umbrella, a named set of areas defined by umbrellas/NAME.toml in that repo "
         "(docs/umbrellas.md): each round then authors in one member area drawn by weight and "
-        "maintains PRs in all of them; an area of the same name wins. "
+        "maintains PRs in all of them; an area of the same name wins. A name that is neither "
+        "stops the worker at startup. "
         "Empty string = all areas; omit entirely (and leave $TAUCETI_ROADMAP_ONLY "
         "unset) to pick a fresh random area each round. Overrides "
         "$TAUCETI_ROADMAP_ONLY for this run",
@@ -1414,6 +1415,22 @@ def cmd_status(args) -> int:
     return 1 if sv.github_failed else 0
 
 
+def check_roadmap_scope(gh=None) -> None:
+    """Die when the roadmap scope names no roadmap area or umbrella; warn about --roadmap-skip
+    entries that name no area. Only a concrete name costs a read of the roadmap repository."""
+    from .config import roadmap_skip
+    from .umbrellas import unknown_roadmap, unknown_skips
+
+    name, skip = roadmap_only(), roadmap_skip()
+    if (name is None or name in ("", "any", "auto")) and not skip:
+        return
+    gh = gh or GitHub()
+    if problem := unknown_roadmap(gh, name):
+        raise Die(problem)
+    if warning := unknown_skips(gh, skip):
+        warn_red(warning)
+
+
 def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[int, ...] = ()) -> int:
     if "security-audit" in only:
         from .security_audit import require_admin
@@ -1479,6 +1496,12 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     # roadmap_skip()).
     if getattr(args, "roadmap_skip", None) is not None:
         os.environ["TAUCETI_ROADMAP_SKIP"] = args.roadmap_skip
+    # Refuse a --roadmap-only (or $TAUCETI_ROADMAP_ONLY) that names no roadmap area or umbrella before
+    # anything starts: a misspelling let authoring run past --max-open-prs (issue 1164). The driver
+    # checks; its rounds check again in round_scope, since the dashboard can change the value live.
+    # Explicit --pr targets replace the roadmap scope (round_scope), so they skip the check.
+    if not one_round and not prs:
+        check_roadmap_scope()
     # --roadmap-targets likewise. The path is made absolute for loop children, and the driver parses
     # the file once so that a missing or unmarked list stops the worker at startup.
     if getattr(args, "roadmap_targets", None) is not None:
