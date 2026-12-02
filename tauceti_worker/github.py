@@ -351,7 +351,10 @@ def token_scopes() -> frozenset[str] | None:
 
     if current() is not None:
         return None
-    r = gh_run(["gh", "api", "--include", "user"])
+    try:
+        r = gh_run(["gh", "api", "--include", "user"])
+    except (OSError, subprocess.SubprocessError):
+        return None  # gh missing or not executable: unknown, as documented
     if r.returncode != 0:
         return None
     return parse_oauth_scopes(r.stdout or "")

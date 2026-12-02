@@ -1995,9 +1995,11 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
         ensure_fork_proxy_current()
     # Any stage that may push (all but review and overlap-scan, host or bubble) can carry main's
     # workflow-file edits into a PR branch, and GitHub refuses those pushes without the `workflow`
-    # scope only after the round has spent its inference and build. Unknown scopes do not block.
+    # scope only after the round has spent its inference and build. Unknown scopes do not block, and
+    # a Forgejo-only worker never pushes with its GitHub credential.
     pushes = any(want(opts.only, s) for s in WORK_TASKS if s not in ("review", "overlap-scan", "security-audit"))
-    if pushes and not opts.dry_run and workflow_scope_missing():
+    github_work = os.environ.get("TAUCETI_WORKER_FORGES") != "forgejo"
+    if pushes and github_work and not opts.dry_run and workflow_scope_missing():
         raise Die(
             "preflight: your GitHub token lacks the `workflow` scope, so GitHub will reject any push that "
             "changes .github/workflows/ (merging main into a PR branch often does). Add it with\n"

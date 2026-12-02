@@ -46,6 +46,7 @@ check(
     is None,
 )
 
+REAL_TOKEN_SCOPES = github.token_scopes
 scopes = {"value": None}
 github.token_scopes = lambda: scopes["value"]
 tc.cli.token_scopes = github.token_scopes
@@ -81,6 +82,25 @@ blocked, _ = refused(["fix"], False)
 check("host fix round with the scope (or unknown scopes) is not refused", not blocked)
 blocked, calls = refused(["review"], True)
 check("review-only round is never refused and never asks GitHub", not blocked and not calls)
+os.environ["TAUCETI_WORKER_FORGES"] = "forgejo"
+blocked, calls = refused(["fix"], True)
+check("Forgejo-only fix round is never refused and never asks GitHub", not blocked and not calls)
+os.environ["TAUCETI_WORKER_FORGES"] = "both"
+blocked, _ = refused(["fix"], True)
+check("a worker that also works on GitHub IS refused", blocked)
+os.environ.pop("TAUCETI_WORKER_FORGES", None)
+
+# --- an unexecutable gh is unknown, not a crash ----------------------------------------------------
+saved_gh_run = github.gh_run
+
+
+def missing_gh(argv, **kwargs):
+    raise FileNotFoundError("gh")
+
+
+github.gh_run = missing_gh
+check("a missing gh reports unknown scopes", REAL_TOKEN_SCOPES() is None)
+github.gh_run = saved_gh_run
 
 # --- doctor row -----------------------------------------------------------------------------------
 scopes["value"] = frozenset({"repo"})
