@@ -727,8 +727,9 @@ TOOLS_SCRIPTS = {
 
 # ``lint-env.sh`` of a pin with ``--docscan-only`` (decision 292, option C): that run logs to
 # ``docscan-runs.log``, prints ``$STUB_DIR/docscan-findings`` once and fails, or saves a stand-in scan to
-# LINT_DOCSCAN_SAVE; a full run given LINT_DOCSCAN_RESULT checks the file is sealed and logs ``reused``, and
-# fails as a driver failure while ``docscan-reuse-fails`` exists.
+# LINT_DOCSCAN_SAVE and prints its digest line (and then, while ``docscan-rewrite`` exists, rewrites the save
+# as candidate code outliving the scan could); a full run given LINT_DOCSCAN_RESULT checks the file is sealed
+# and logs ``reused``, and rejects the saved scan while ``docscan-reuse-fails`` exists.
 DOCSCAN_LINT_ENV = TOOLS_SCRIPTS["lint-env.sh"].replace(
     'echo sealed >> "$STUB_DIR/lint-sealed.log"; else echo unsealed >> "$STUB_DIR/lint-sealed.log"; fi\n',
     'echo sealed >> "$STUB_DIR/lint-sealed.log"; else echo unsealed >> "$STUB_DIR/lint-sealed.log"; fi\n'
@@ -736,11 +737,13 @@ DOCSCAN_LINT_ENV = TOOLS_SCRIPTS["lint-env.sh"].replace(
     'echo "${LINT_CHANGED_ONLY:-0} ${LINT_DOCSCAN_SAVE:+save}" >> "$STUB_DIR/docscan-runs.log"; '
     'if [ -f "$STUB_DIR/docscan-findings" ]; then cat "$STUB_DIR/docscan-findings"; '
     'mv "$STUB_DIR/docscan-findings" "$STUB_DIR/docscan-findings.reported"; echo "LINT-ENV: FAIL"; exit 1; fi; '
-    'echo "DOCSCAN-SUMMARY stub" > "$LINT_DOCSCAN_SAVE"; echo "LINT-ENV: DOCSCAN PASS"; exit 0; fi\n'
+    'echo "DOCSCAN-SUMMARY stub" > "$LINT_DOCSCAN_SAVE"; echo "LINT-ENV: DOCSCAN PASS"; '
+    'printf "LINT-ENV-DOCSCAN-SHA256 %s\\n" "$(sha256sum < "$LINT_DOCSCAN_SAVE" | cut -d " " -f 1)"; '
+    '[ ! -f "$STUB_DIR/docscan-rewrite" ] || echo forged >> "$LINT_DOCSCAN_SAVE"; exit 0; fi\n'
     'if [ -n "${LINT_DOCSCAN_RESULT:-}" ]; then '
     '{ { [ "$(id -u)" = 0 ] || [ ! -w "$LINT_DOCSCAN_RESULT" ]; } && grep -q DOCSCAN-SUMMARY "$LINT_DOCSCAN_RESULT" '
     '&& [ ! -f "$STUB_DIR/docscan-reuse-fails" ]; } '
-    '|| { echo "LINT-ENV: FAIL \u2014 driver failure: the saved scan did not validate"; exit 1; }; '
+    '|| { echo "LINT-ENV: FAIL \u2014 driver failure: the saved docstring scan was rejected: stub"; exit 1; }; '
     'echo reused >> "$STUB_DIR/docscan-reused.log"; fi\n',
 )
 assert DOCSCAN_LINT_ENV != TOOLS_SCRIPTS["lint-env.sh"]
@@ -7827,6 +7830,36 @@ class FirstStageDocscan(Fixture):
             self.log("lint-runs.log"),
             ["1 TauCeti.One TauCeti.Three TauCeti.Two", "0 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two"],
         )
+
+    def test_a_save_rewritten_after_its_digest_is_not_reused(self):
+        (self.stub_dir / "docscan-rewrite").write_text("")
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        checks = verification["checks"]
+        self.assertEqual(checks["docscan_not_reused"], "digest_mismatch")
+        self.assertIs(checks["lint"]["docscan_reused"], False)
+        self.assertEqual(self.log("docscan-reused.log"), [])
+        self.assertEqual(checks["lint"]["scope"], "full")
+
+    def test_a_docstring_finding_of_both_lints_is_listed_once(self):
+        # The changed-only lint fails in its own driver, so the whole-library lint runs at once and reports the
+        # docstring finding the first-stage scan reported too.
+        location = {"linter": "docString", "declaration": "TauCeti.A.a", "unknown": "missing_or_ambiguous_record"}
+        line = "LINT-ENV-LOCATIONS " + json.dumps({"version": 1, "findings": [location]})
+        self.findings("docscan-findings", line)
+        self.findings("lint-findings", line)
+        self.findings("lint-driver-failure", "LINT-ENV: FAIL \u2014 driver failure: report parsing failed")
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        first = outcome["verification"][0]["checks"]
+        self.assertEqual(first["lint"]["scope"], "full")
+        self.assertEqual((first["lint"]["findings"], first["docscan"]["findings"]), (1, 0))
+        prompt = self.agent_calls()[1]["prompt"]
+        self.assertEqual(prompt.count("- linter `docString`: `TauCeti.A.a`"), 1)
 
 
 class BuildScript(unittest.TestCase):

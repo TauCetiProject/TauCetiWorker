@@ -650,10 +650,14 @@ has a time budget holds because the service re-exposes the task.
    (`lint-env.sh --docscan-only` with the whole library's sealed inputs, `checks.docscan`, its log
    `lint-env-docscan.log`; decision 292, option C), so a new docstring violation comes with the other
    first-round findings. When it passes it saves its output (`LINT_DOCSCAN_SAVE`) in a directory only its
-   own sandboxed job can write; the worker then makes that read-only and the whole-library lint reads it
-   (`LINT_DOCSCAN_RESULT`, validated again against the sealed nonce) instead of scanning again
-   (`lint.docscan_reused`). When the saved scan does not validate, that lint runs again with its own scan
-   (`checks.docscan_reuse_failed`). The scan adds under 1 GB of anonymous memory to the first round: its
+   own sandboxed job can write and prints the output's SHA-256 on a `LINT-ENV-DOCSCAN-SHA256` line. The
+   worker reads that job's output through a pipe, which code in the sandbox can add to but not rewrite, and
+   takes the saved file only when exactly one digest line came and the file matches it: validation alone
+   cannot tell a scan from a copy that candidate code outliving the scan rewrote keeping every tally.
+   It copies the file to a directory made after the job ended, read-only, and the whole-library lint reads
+   that (`LINT_DOCSCAN_RESULT`, validated again against the sealed nonce) instead of scanning again
+   (`lint.docscan_reused`; `checks.docscan_not_reused` says why not). When the lint rejects the saved
+   scan, it runs again with its own scan (`checks.docscan_reuse_failed`). The scan adds under 1 GB of anonymous memory to the first round: its
    29.5 GB peak RSS is mostly the mapped build outputs. A pin whose `lint-env.sh` lacks `--docscan-only`
    scans in the whole-library lint as before. The sources are the TauCetiTools pin
    that `tauceti.toml` names (`[tools.tools] repo`, `ref`), and its `scripts/` the policy directory,

@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -77,9 +78,16 @@ LINT_PREPARE_OPTION = "--prepare"
 # reads it instead of scanning. The first stage runs it when its own lint is the changed-only one, so a
 # docstring finding comes with the other first-stage findings and the second stage does not spend the
 # scan's minutes (78 s on tauchonki2). A pin without the option runs the scan in the second stage.
+# Validation cannot authenticate the saved file (candidate code the scan started can outlive it and
+# rewrite the file keeping every tally), so the worker reads the scan's stdout through a pipe, takes the
+# file only when its SHA-256 equals the one digest line there, and copies it to a directory the scan's
+# job never saw. A lint that rejects the copy (``DOCSCAN_REJECTED``) runs again with its own scan.
 DOCSCAN_OPTION = "--docscan-only"
 DOCSCAN_DIR = "docscan"  # under the check's verifier directory, writable only by the scan's own job
+DOCSCAN_SEALED_DIR = "docscan-sealed"  # made after that job ended, for the copy the lint reads
 DOCSCAN_FILE = "docscan.txt"
+DOCSCAN_DIGEST = re.compile(r"^LINT-ENV-DOCSCAN-SHA256 ([0-9a-f]{64})$", re.M)
+DOCSCAN_REJECTED = "driver failure: the saved docstring scan was rejected"
 MODULE_PATH = re.compile(r"^TauCeti(/[A-Za-z_][A-Za-z0-9_']*)+\.lean$")
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -305,13 +313,16 @@ def _sandboxed(
     ro_binds: tuple[Path, ...] = (),
     rw_binds: tuple[Path, ...] = (),
     cap_jobs: bool = True,
+    pipe_output: bool = False,
 ) -> dict:
     """``argv`` in the build sandbox with ``extra`` set inside it; output to ``log``. ``ro_binds`` and
     ``rw_binds`` are host directories outside the worktree made visible inside it, read-only or writable,
     at the same paths (the verifier's own directories). Builds keep the repair Lean job cap; the audit
     and lint drivers pass ``cap_jobs=False`` (decision 219, option B): ``lint-env.sh`` picks its shards'
     threads itself (16 unless ``LEAN_NUM_THREADS`` says otherwise), and the heavy-check lock, not the
-    cap, bounds those checks' memory."""
+    cap, bounds those checks' memory. With ``pipe_output`` the output reaches the log through a pipe and
+    ``output`` is what came through it: code in the sandbox can add to a pipe, never rewrite it, while the
+    log file's descriptor would let it truncate the log."""
     extra = {k: str(v) for k, v in (extra or {}).items()}
     run_env = {**env, **extra}
     wrapped = repair_sandbox.sandboxed_lake(
@@ -339,10 +350,26 @@ def _sandboxed(
         handle.write(f"$ {' '.join(str(a) for a in argv)}\n".encode())
         handle.flush()
         start = handle.tell()
+        captured = bytearray()
         try:
             with subprocess.Popen(
-                wrapped, cwd=worktree, env=run_env, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True
+                wrapped,
+                cwd=worktree,
+                env=run_env,
+                stdout=subprocess.PIPE if pipe_output else handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
             ) as proc:
+                pump = None
+                if pipe_output:
+
+                    def copy() -> None:
+                        for chunk in iter(lambda: proc.stdout.read1(1 << 16), b""):
+                            captured.extend(chunk)
+                            handle.write(chunk)
+
+                    pump = threading.Thread(target=copy, name="sandboxed-output", daemon=True)
+                    pump.start()
                 try:
                     while True:
                         peak = max(peak, process_tree_rss(proc.pid))
@@ -358,14 +385,19 @@ def _sandboxed(
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
+                    if pump is not None:
+                        pump.join(30)  # the sandbox's end closes the pipe; unsandboxed, a stray child may not
         except subprocess.TimeoutExpired:
             rc = 124
         except OSError as error:
             handle.write(f"{error}\n".encode())
             rc = 127
-    with log.open("rb") as handle:
-        handle.seek(start)
-        output = handle.read().decode("utf-8", errors="replace")
+    if pipe_output:
+        output = bytes(captured).decode("utf-8", errors="replace")
+    else:
+        with log.open("rb") as handle:
+            handle.seek(start)
+            output = handle.read().decode("utf-8", errors="replace")
     return {
         "rc": rc,
         "sampled_peak_rss_bytes": peak,
@@ -973,6 +1005,7 @@ def _check(
                         ro_binds=(verifier, drivers),
                         rw_binds=(docscan_dir,),
                         cap_jobs=False,
+                        pipe_output=True,
                     )
                 runs = {job[0]: future.result() for job, future in zip(jobs, futures, strict=True)}
                 if docscan_future is not None:
@@ -984,13 +1017,7 @@ def _check(
                 shutil.copyfile(phase_record, logdir / "audit-phases.tsv")
             found = {name: findings_of(kind, log.removesuffix(".log"), runs[name]) for name, kind, _, _, log, _ in jobs}
             if "docscan" in runs:
-                # A changed module's docstring finding is in both lints' reports: keep the changed lint's.
-                known = {(f.get("linter"), f.get("declaration")) for f in found["lint"] if f.get("declaration")}
-                found["docscan"] = [
-                    f
-                    for f in findings_of("lint", "lint-env", runs["docscan"])
-                    if not f.get("declaration") or (f.get("linter"), f["declaration"]) not in known
-                ]
+                found["docscan"] = findings_of("lint", "lint-env", runs["docscan"])
             scope = "full"
             if modules is not None:
                 scope = "changed"
@@ -1003,7 +1030,9 @@ def _check(
                     }
                     if driver_failed:
                         record["changed_lint"]["skipped"] = "driver_failure"
-                    reuse = sealed_docscan(docscan_dir, runs.get("docscan"))
+                    reuse, refused = sealed_docscan(verifier, runs.get("docscan"))
+                    if refused:
+                        record["docscan_not_reused"] = refused
                     runs["lint"] = _sandboxed(
                         ["bash", scripts / "lint-env.sh"],
                         worktree,
@@ -1017,7 +1046,7 @@ def _check(
                     )
                     found["lint"] = findings_of("lint", "lint-env", runs["lint"])
                     docscan_reused = bool(reuse)
-                    if reuse and driver_failure(runs["lint"], found["lint"]):
+                    if reuse and docscan_rejected(runs["lint"], found["lint"]):
                         # The saved scan did not validate: scan again rather than report a check of our own.
                         record["docscan_reuse_failed"] = {k: v for k, v in runs["lint"].items() if k != "output"}
                         runs["lint"] = _sandboxed(
@@ -1039,6 +1068,12 @@ def _check(
             status="unavailable", reason=str(error), cancelled=True, seconds=round(time.monotonic() - started, 1)
         )
         return record
+    if "docscan" in runs:
+        # A docstring finding in a changed module is in both lints' reports: keep the environment lint's.
+        known = {(f.get("linter"), f.get("declaration")) for f in found["lint"] if f.get("declaration")}
+        found["docscan"] = [
+            f for f in found["docscan"] if not f.get("declaration") or (f.get("linter"), f["declaration"]) not in known
+        ]
     for name in [job[0] for job in jobs] + (["docscan"] if "docscan" in runs else []):
         record[name] = {k: v for k, v in runs[name].items() if k != "output"} | {"findings": len(found[name])}
         record["diagnostics"] += found[name]
@@ -1063,21 +1098,40 @@ def _check(
     return record
 
 
-def sealed_docscan(directory: Path | None, run: dict | None) -> dict:
-    """``{"LINT_DOCSCAN_RESULT": file}`` for the whole-library lint when the first stage's docstring scan
-    passed and saved its output in ``directory``, now made read-only; else empty. The scan's job, the only
-    one that could write there, has ended; the lint validates the output again."""
-    if directory is None or run is None or run["rc"] != 0:
-        return {}
-    saved = directory / DOCSCAN_FILE
-    if saved.is_symlink() or not saved.is_file():
-        return {}
+def sealed_docscan(verifier: Path, run: dict | None) -> tuple[dict, str | None]:
+    """``({"LINT_DOCSCAN_RESULT": file}, None)`` for the whole-library lint when the first stage's docstring
+    scan passed and its saved output matches the one digest line its piped output printed: ``file`` is a
+    read-only copy in a directory made now, after the scan's job (the only one that could write the save)
+    ended. Else ``({}, reason)``, and ``reason`` None when there was no scan to reuse."""
+    if run is None:
+        return {}, None
+    if run["rc"] != 0:
+        return {}, "scan_failed"
+    digests = DOCSCAN_DIGEST.findall(run.get("output") or "")
+    if len(digests) != 1:
+        return {}, f"digest_lines:{len(digests)}"
     try:
-        os.chmod(saved, 0o444)
-        os.chmod(directory, 0o555)
+        fd = os.open(verifier / DOCSCAN_DIR / DOCSCAN_FILE, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read()
     except OSError:
-        return {}
-    return {"LINT_DOCSCAN_RESULT": saved}
+        return {}, "unreadable"
+    if hashlib.sha256(data).hexdigest() != digests[0]:
+        return {}, "digest_mismatch"
+    sealed = verifier / DOCSCAN_SEALED_DIR
+    try:
+        sealed.mkdir()
+        (sealed / DOCSCAN_FILE).write_bytes(data)
+        os.chmod(sealed / DOCSCAN_FILE, 0o444)
+        os.chmod(sealed, 0o555)
+    except OSError:
+        return {}, "unwritable"
+    return {"LINT_DOCSCAN_RESULT": sealed / DOCSCAN_FILE}, None
+
+
+def docscan_rejected(run: dict, findings: list[dict]) -> bool:
+    """Whether a whole-library lint given a saved docstring scan failed on that scan, not on the library."""
+    return run["rc"] != 0 and any(DOCSCAN_REJECTED in line for line in run["output"].splitlines())
 
 
 def audit_phases(path: Path, run: dict) -> list[dict]:
