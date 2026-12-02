@@ -1260,6 +1260,18 @@ class Parts(unittest.TestCase):
         with patch.object(sa, "count_tokens", side_effect=RuntimeError("overloaded")):
             with self.assertRaises(sa.NotJudged):
                 sa.parts_needed(batch, sa.TRIAGE_MODEL, "k")
+        # Over the API's text limit: the count would be refused every time, so it is not asked for
+        # and the commit is planned in parts directly.
+        size = sa.request_size(sa.judgment_request(batch, sa.TRIAGE_MODEL))
+        with (
+            patch.object(sa, "BUDGET_TOKENS", size - 1),
+            patch.object(sa, "API_TEXT_BYTES", size - 1),
+            patch.object(sa, "count_tokens") as count,
+            patch.object(sa, "plan_parts", return_value=[{"part": 1}, {"part": 2}]) as plan,
+        ):
+            self.assertEqual(sa.parts_needed(batch, sa.TRIAGE_MODEL, "k"), [{"part": 1}, {"part": 2}])
+            count.assert_not_called()
+            plan.assert_called_once_with(batch)
 
     def test_a_file_too_large_alone_is_split_by_hunks_and_a_hunk_too_large_holds(self):
         lines = [f"theorem t{i} : {i} = {i} := rfl" for i in range(6000)]  # About 190 KB.
