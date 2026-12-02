@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO))
 
 from tauceti_queue import chain, diagnostics, feeds  # noqa: E402
 from tauceti_queue.controller import (  # noqa: E402
+    CONTROL_EVIDENCE,
     DEFAULT_SETTINGS,
     LIVE_PROGRESS_SECONDS,
     LOG_GRACE_SECONDS,
@@ -4537,6 +4538,10 @@ class PrepareOnUncheckedLaneTip(PreRebasedCase):
         self.activate_lane()
         head = self.head()
         self.controller.store.update("batches", {"id": head["id"]}, lane="control")
+        for member in self.controller._active_members(head):  # its members are control-file changes
+            row = self.controller.store.row("inputs", {"id": member["input_id"]})
+            evidence = {**loads(row["evidence"], {}), CONTROL_EVIDENCE: True}
+            self.controller.store.update("inputs", {"id": row["id"]}, evidence=json.dumps(evidence))
         self.assertFalse(self.controller._head_tip_verified(self.head()))
         self.controller.tick()
         return self.row(batch), self.head()
@@ -4590,6 +4595,48 @@ class PrepareOnUncheckedLaneTip(PreRebasedCase):
         sealed = self.head()
         self.assertEqual((sealed["id"], sealed["tip"]), (batch["id"], batch["pre_rebase_tip"]))
         self.assertTrue(self.controller._head_tip_verified(sealed), "sealed as the tip its worker verified")
+
+    def prepared_on_lane_tip(self):
+        batch, head = self.lane_head()
+        claimed = self.controller.claim_task("worker-1", "admin-worker")
+        self.controller.release_task(claimed.task_id, claimed.claim_token, "prepared_clean")
+        self.assertEqual(self.row(batch)["pre_rebase_prepared"], batch["pre_rebase_tip"])
+        self.assertEqual(self.controller._state("unchecked_lane_tips"), {head["tip"]: head["id"]})
+        return batch, head
+
+    def test_work_on_a_lane_tip_is_dropped_when_the_lane_stops_qualifying_before_it_lands(self):
+        """The lane is turned off (or an emergency takes the lane head out) before its CI verdict: the
+        preparation on its unchecked tip is discarded, and its seal would not adopt it either."""
+        batch, head = self.prepared_on_lane_tip()
+        with mock.patch.object(self.controller, "_control_lane_active", return_value=False):
+            self.assertTrue(self.controller._lane_dependency_broken(head["tip"]))
+            self.controller._discard_unverified_pre_rebase(self.clock())
+        [discarded] = [
+            e for e in self.controller.store.journal_entries("pre-rebase-discarded") if e["batch_id"] == batch["id"]
+        ]
+        self.assertEqual(discarded["detail"]["reason"], "lane-not-landed")
+        row = self.row(batch)
+        self.assertEqual((row["pre_rebase_prepared"], row["pre_rebase_verified"]), (None, None))
+
+    def test_a_lane_batch_with_an_ordinary_member_gets_no_exception(self):
+        batch = self.open_batch()
+        self.activate_lane()
+        head = self.head()
+        self.controller.store.update("batches", {"id": head["id"]}, lane="control")
+        self.assertFalse(self.controller._unchecked_lane_tip(self.head()), "101 is not a control-file change")
+        self.controller.tick()
+        self.assertEqual(self.pre_rebased_tasks(), [])
+        self.assertIsNotNone(self.controller._pre_rebased_prepare_blocked(self.row(batch)))
+
+    def test_a_seal_never_adopts_a_pre_rebase_made_on_a_failed_tip(self):
+        """Even before the cleanup has run: the seal itself checks the parent."""
+        batch, head = self.prepared_on_lane_tip()
+        attempt = self.controller._current_attempt(head)
+        self.controller.store.update("ci_attempts", {"id": attempt["id"]}, outcome="source-failure")
+        sealing = dict(self.row(batch), state="head")
+        self.assertFalse(self.controller._seal_from_pre_rebase(sealing, head["tip"], self.clock()))
+        [unused] = self.controller.store.journal_entries("pre-rebase-unused")
+        self.assertEqual(unused["detail"]["reason"], "parent-not-good")
 
     def test_when_the_lane_head_fails_the_preparation_on_its_tip_is_discarded(self):
         batch, head = self.lane_head()

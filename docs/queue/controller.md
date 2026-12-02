@@ -490,11 +490,17 @@ Unchecked control-file lane tips (decision 299 C, `_unchecked_lane_tip`): the on
 known-good rule. A control-file lane head changes only control files and is never repaired, and its
 parallel check loses the race to its own short staging run, so under decision 174 the batch after a
 lane landing was always staged unprepared (1443, 1452, 1463, 1472 and 1485 in November and December).
-So while the head is an active lane's batch on `main` whose tip CI has not failed on the source, the
-next batch's pre-rebased chain is prepared on that tip as if it were known-good (`_head_tip_preparable`
+So while the head is an active lane's batch on `main`, every active member a control-file change (a
+lane batch staged as an ordinary one while the lane was off may have taken others), and CI has not
+failed its tip on the source, the next batch's pre-rebased chain is prepared on that tip as if it were known-good (`_head_tip_preparable`
 in `_pre_rebased_prepare_blocked`, `_pre_rebase_target_verified` and `_discard_unverified_pre_rebase`).
 Nothing else changes: no early staging or attested landing on a lane head, and when CI fails the lane
-tip, `_discard_unverified_pre_rebase` discards the preparation (`head-failed`) as for any head. Such a
+tip, `_discard_unverified_pre_rebase` discards the preparation (`head-failed`) as for any head. The
+lane tip is recorded (`state:unchecked_lane_tips`) while work rests on it; if the lane batch then
+stops qualifying without landing (an emergency evicts it, it is rebuilt or removed, or the lane is
+turned off), that work is discarded too (`lane-not-landed`), a preserved preparation claim on it stops
+being current, and `_seal_from_pre_rebase` never adopts verification work whose parent tip failed CI or is
+such a lane tip (`pre-rebase-unused` with `parent-not-good`), even before the cleanup has run. Such a
 preparation is visible: journal `prepare-on-unchecked-lane-tip` (`task_id`, `lane_head`, `onto`) when
 its task is created, `unchecked_lane_tip` (the lane head's id) on its `pre-rebase-prepared` or
 `prepared` entry, counter `prepares_on_unchecked_lane_tip`, and `pre_rebase.unchecked_lane_tip` in the

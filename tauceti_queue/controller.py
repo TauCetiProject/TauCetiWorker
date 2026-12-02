@@ -7636,7 +7636,39 @@ class Controller:
             and head["base"] == self._canonical
             and not self._head_tip_verified(head)
             and not self._tip_failed(head["tip"])
+            # Every member a control-file change that is never repaired: a lane batch staged as an
+            # ordinary one while the lane was off may have taken ordinary members.
+            and bool(members := self._active_members(head))
+            and all(self._control_input(self.store.row("inputs", {"id": m["input_id"]}) or {}) for m in members)
         )
+
+    def _lane_dependency_broken(self, onto: str | None) -> bool:
+        """Work prepared on an unchecked lane tip `onto` (recorded in `state:unchecked_lane_tips`) whose
+        lane batch neither landed (its CI passed) nor is still the head with that tip under the
+        exception: an emergency evicted it, it was rebuilt or removed, or the lane was turned off.
+        Such work rests on a tip nobody verified and that will not land as it is."""
+        lane_id = (self._state("unchecked_lane_tips") or {}).get(onto or "")
+        if lane_id is None:
+            return False
+        lane = self.store.row("batches", {"id": lane_id})
+        if lane is not None and lane["state"] == BATCH_LANDED:
+            return False
+        head = self._head()
+        if head is not None and head["id"] == lane_id and head["tip"] == onto:
+            return not (self._unchecked_lane_tip(head) or self._head_tip_verified(head))
+        return True
+
+    def _prune_unchecked_lane_tips(self) -> None:
+        """Forget recorded lane tips no open batch's pre-rebase or open task is on any more."""
+        recorded = self._state("unchecked_lane_tips") or {}
+        if not recorded:
+            return
+        used = {b["pre_rebase_onto"] for b in self._open_batches()} | {
+            t["onto"] for t in self.store.rows("tasks", {"state": TASK_OPEN, "kind": TASK_PREPARE})
+        }
+        kept = {tip: lane for tip, lane in recorded.items() if tip in used}
+        if kept != recorded:
+            self._set_state("unchecked_lane_tips", kept)
 
     def _head_tip_preparable(self, head: dict[str, Any] | None) -> bool:
         """The next batch may be verified and repaired on the head's tip: it is known-good
@@ -7701,6 +7733,8 @@ class Controller:
                 continue
             if self._tip_failed(onto):
                 reason = "head-failed"
+            elif self._lane_dependency_broken(onto):
+                reason = "lane-not-landed"
             elif head is None or self.store.row("batch_tips", {"batch_id": head["id"], "tip": onto}) is None:
                 continue  # landed, or another batch's tip (an emergency or lane head went ahead): kept
             elif onto != head["tip"]:
@@ -7730,6 +7764,7 @@ class Controller:
                     head_tip=head["tip"] if head is not None else None,
                     chain_kept=not edited,
                 )
+        self._prune_unchecked_lane_tips()
 
     def _open_pre_rebase_task(self, batch: dict[str, Any]) -> dict[str, Any] | None:
         return self.store.row(
@@ -8267,6 +8302,7 @@ class Controller:
             and bool(batch["pre_rebase_tip"])
             and batch["pre_rebase_onto"] == task["onto"]
             and not self._tip_failed(task["onto"])
+            and not self._lane_dependency_broken(task["onto"])
             and (
                 task["onto"] == self._preserved_onto(task)
                 or (task["onto"] == self._pre_rebase_target() and self._pre_rebase_target_verified())
@@ -8406,7 +8442,12 @@ class Controller:
             )
             if lane is not None:
                 # Decision 299 C: visible in the journal, counters and status, since it is the one
-                # preparation decision 174 would not have started.
+                # preparation decision 174 would not have started; recorded so the work is dropped if
+                # the lane batch then does not land as that tip (`_lane_dependency_broken`).
+                self._set_state(
+                    "unchecked_lane_tips",
+                    {**(self._state("unchecked_lane_tips") or {}), batch["pre_rebase_onto"]: lane},
+                )
                 self._count("prepares_on_unchecked_lane_tip")
                 self.store.journal(
                     now,
@@ -8629,6 +8670,14 @@ class Controller:
         """
         onto = head["pre_rebase_onto"]
         if head["pre_rebase_state"] not in PRE_REBASE_USABLE or not onto:
+            return False
+        if (self._tip_failed(onto) or self._lane_dependency_broken(onto)) and (
+            head["pre_rebase_prepared"] or head["pre_rebase_verified"] or self._pre_rebase_verification_work(head)
+        ):
+            # Verification work made on a tip CI failed, or on an unchecked lane tip that did not land:
+            # never adopted, even when the cleanup (`_discard_unverified_pre_rebase`) has not run yet. A
+            # conflicts-only pre-rebase is carried as before.
+            self._pre_rebase_unused(head, canonical, "parent-not-good", now)
             return False
         tip = head["pre_rebase_tip"]
         source = head["pre_rebase_source"]
