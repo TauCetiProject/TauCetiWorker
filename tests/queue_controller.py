@@ -4454,12 +4454,57 @@ class PreRebaseBehindNext(PreRebasedCase):
         self.assertEqual(self.clone_file(behind["pre_rebase_tip"], "P201.lean"), "201 and 301\n")
         self.assertEqual(self.clone_file(behind["pre_rebase_tip"], "P202.lean"), "202 fixed\n")
 
-    def test_an_unclaimed_task_onto_a_moved_chain_is_superseded_and_redone(self):
+    def assert_retired(self, behind, task_id):
+        task = self.controller.store.row("tasks", {"id": task_id})
+        self.assertEqual((task["state"], task["resolution"]), ("superseded", "behind-next-gone"))
+        self.assertEqual(self.controller._active_claims(behind["id"]), [])
+        self.assertNotIn(str(task_id), self.controller._state("emergency_preserved") or {})
+        [entry] = [
+            e
+            for e in self.controller.store.journal_entries("pre-rebase-discarded")
+            if e["batch_id"] == behind["id"] and e["detail"]["reason"] == "behind-next-gone"
+        ]
+        self.assertEqual(entry["detail"]["tasks_superseded"], 1)
+        record = self.controller._state(f"behind_next:{behind['id']}")
+        # The batch may be pre-rebased afresh in the same pass (a rebuilt head can rebuild the same tip).
+        self.assertTrue(record is None or record["onto"] == self.row(behind)["pre_rebase_onto"])
+
+    def test_when_the_chain_ahead_is_thrown_away_even_preserved_work_behind_it_goes(self):
+        """The chain ahead moves (kept and preserved), then is discarded (a head rebuild): the claimed
+        resolution behind it is superseded, its claim released and its preservation dropped."""
         ahead, behind = self.next_and_behind({"P201.lean": "301's version\n"})
-        [stale] = self.open_tasks_of(behind)
-        self.controller.store.update("batches", {"id": ahead["id"]}, pre_rebase_state="")  # the chain went away
+        self.controller.claim_task("worker-1", "admin-worker")  # the next batch's preparation
+        resolving = self.resolver("worker-2").claim(self.controller)
+        self.assertEqual(resolving.kind, "pre_rebase")
+        moved = "f" * 40
+        with mock.patch.object(self.controller, "_overlap_onto", return_value=moved):
+            self.controller._supersede_stale_pre_rebase(self.clock())  # the chain ahead moved: preserved
+        self.assertIn(str(resolving.task_id), self.controller._state("emergency_preserved"))
+        self.assertTrue(self.controller.rebuild_head(PROJECT, "kim")["rebuilt"])
         self.controller.tick()
-        self.assertEqual(self.controller.store.row("tasks", {"id": stale["id"]})["state"], "superseded")
+        self.assert_retired(behind, resolving.task_id)
+
+    def test_turning_the_overlap_off_retires_it_so_the_batch_behind_is_not_stranded(self):
+        _, behind = self.next_and_behind({"P201.lean": "301's version\n"})
+        [task] = self.open_tasks_of(behind)
+        self.controller.set_setting("pre_rebase_overlap_enabled", False, "t")
+        self.controller.tick()
+        self.assert_retired(behind, task["id"])
+        self.assertEqual(self.row(behind)["pre_rebase_state"], "", "free for own-base preparation again")
+
+    def test_the_pre_rebase_is_kept_when_the_next_batch_becomes_the_head(self):
+        ahead, behind = self.next_and_behind({"P301.lean": "301\n"})
+        preparing = self.controller.claim_task("worker-1", "admin-worker")
+        self.controller.release_task(preparing.task_id, preparing.claim_token, "prepared_clean")
+        self.land_head()
+        self.assertEqual(self.head()["id"], ahead["id"])
+        self.controller.tick()
+        self.assertEqual(self.row(behind)["pre_rebase_onto"], self.head()["tip"])
+        self.assertIsNone(self.controller._state(f"behind_next:{behind['id']}"), "handed over")
+        self.assertEqual(
+            [e for e in self.controller.store.journal_entries("pre-rebase-discarded") if e["batch_id"] == behind["id"]],
+            [],
+        )
 
 
 class ParallelHeadCheck(PreRebasedCase):

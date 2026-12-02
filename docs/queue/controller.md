@@ -409,15 +409,19 @@ and in `claim_task` its `pre_rebase` ranks with the next batch's background work
 When the next batch's preparation is adopted with edits its pre-rebased tip moves and the result is
 carried onto the new tip by replay; an unclaimed task onto the old tip is superseded and recreated,
 and a claimed one is preserved (`_preserve_behind_next`, `pre-rebase-preserved` with `behind_next`)
-while the batch ahead is open or the head, and its adopted result is carried the same way. A reshape of
-the batch ahead (`_discard_pre_rebase`) discards the pre-rebase onto its pre-rebased tip. When the
+while the overlap still holds, and its adopted result is carried the same way. The controller records
+each such pre-rebase (`state:behind_next:<batch>`, the batch ahead and the tip). Once the dependency
+goes (the batch ahead leaves, loses or redoes its own pre-rebase after a head rebuild, failure or move,
+an emergency or control-lane head goes ahead, or the setting is turned off), `_retire_behind_next`
+discards the pre-rebase and supersedes its tasks, claimed and preserved ones included (resolution
+`behind-next-gone`, journal `pre-rebase-discarded` with that reason, counter
+`pre_rebase_behind_next_discarded`), so nothing is carried from a chain that was thrown away and the
+batch is pre-rebased or prepared afresh by the ordinary rules. When the
 next batch seals from its pre-rebase unchanged, its tip is exactly what the batch behind was replayed
 onto, so `_pre_rebase_next` finds that pre-rebase up to date and the preparation of the pre-rebased
 chain starts as soon as the new head is dispatched; otherwise it is carried onto the head's tip by
-replay. Journal entries (`pre-rebased`, `pre-rebase-conflict`) carry `behind_next`, and the batch's
-status `pre_rebase.behind_next` names the batch it is on. Emergency and control-lane heads stop it
-(the next batch's pre-rebase is then not on `_pre_rebase_target`), and claimed work is preserved
-across them as before.
+replay, and the record is dropped. Journal entries (`pre-rebased`, `pre-rebase-conflict`) carry
+`behind_next`, and the batch's status `pre_rebase.behind_next` names the batch it is on.
 
 Preparing the pre-rebased chain (item 16 of "Five improvements from the first production repair" in
 the plan), on by default again since decision 174 (`prepare_pre_rebased` true; it was off from
