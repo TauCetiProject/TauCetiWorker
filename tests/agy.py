@@ -7,6 +7,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
 import contextlib
+import faulthandler
 import io
 import json
 import os
@@ -26,6 +27,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+# The module takes seconds. A hang (a proxy thread, a socket, a lock) should fail with every
+# thread's stack, which run-all prints, rather than stall the CI job until it is cancelled.
+faulthandler.dump_traceback_later(240, exit=True)
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
