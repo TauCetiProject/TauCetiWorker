@@ -63,6 +63,7 @@ from tauceti_queue import (
     repair_publish,
     repair_sandbox,
     repair_stream,
+    repair_stream_publish,
     repair_tools,
 )
 from tauceti_queue.repair import ChainCommit, PromptContext, git
@@ -929,16 +930,22 @@ def repair_groups(
                         group.status, group.detail = "fixups_not_applied", "the folded chain did not validate"
                 record["groups"] = [group.summary() for group in groups]
             elif not cancel.is_set():
-                # CI's offline bwrap sandbox, as every build the worker runs (``repair_sandbox``).
-                build = repair.run_logged(
-                    repair_sandbox.sandboxed_lake(
-                        [*cfg.lake, "build", *repair_publish.build_flags(worktree)], worktree, env_lake
-                    ),
-                    worktree,
-                    logdir / "verify-build.log",
-                    env_lake,
-                    cfg.build_timeout,
-                )
+                # CI's offline bwrap sandbox, as every build the worker runs (``repair_sandbox``), uploading
+                # each module's archive as the build writes it (``repair_stream_publish``).
+                stream = repair_stream_publish.start_for(worktree, env_lake, logdir)
+                try:
+                    build = repair.run_logged(
+                        repair_sandbox.sandboxed_lake(
+                            [*cfg.lake, "build", *repair_publish.build_flags(worktree)], worktree, env_lake
+                        ),
+                        worktree,
+                        logdir / "verify-build.log",
+                        env_lake,
+                        cfg.build_timeout,
+                    )
+                finally:
+                    if stream is not None:
+                        record["stream_publication"] = stream.stop()
                 if build["rc"] == 0 and getattr(cfg, "worker_audits", False) and task.kind == "repair":
                     # Staging's audits and lints over the green build, still under the lock.
                     checks = repair_audit.check(

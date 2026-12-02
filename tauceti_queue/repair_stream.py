@@ -282,8 +282,10 @@ class StreamingBuild:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.errors_path.write_text("")
         repair_tools.take_lock(self.lock_path, log=lambda *a, **k: None)
+        from tauceti_queue import repair_stream_publish
         from tauceti_queue.repair_publish import build_flags
 
+        self._archive_stream = None
         argv = [*self.lake, "build", *build_flags(self.worktree)]
         self.started_at = time.monotonic()
         with self.log_path.open("wb") as handle:
@@ -301,6 +303,8 @@ class StreamingBuild:
                 handle.write(f"{error}\n".encode())
                 self._end(127)
                 return self
+        # Upload each module's archive as the build writes it (repair_stream_publish); stopped in `_end`.
+        self._archive_stream = repair_stream_publish.start_for(self.worktree, self.env)
         if self.source_lints is not None:
             self._source_lint_thread = threading.Thread(
                 target=self._run_source_lints, name="repair-stream-source-lints", daemon=True
@@ -567,6 +571,10 @@ class StreamingBuild:
         return record
 
     def _end(self, rc: int | None) -> None:
+        stream = getattr(self, "_archive_stream", None)
+        if stream is not None:
+            self._archive_stream = None
+            self.stream_publication = stream.stop(wait=0)
         with self._lock:
             if self.finished.is_set():
                 return
