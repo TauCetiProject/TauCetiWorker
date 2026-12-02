@@ -66,6 +66,13 @@ def last_failure() -> dict | None:
     return _last_failure.get()
 
 
+def fallback():
+    """Context for the direct reads that replace this context's last read, when it failed because
+    the service did: those are the reads the host paces while the service is down."""
+    failure = _last_failure.get()
+    return transport.state_fallback(bool(failure) and failure.get("reason") != "coverage_unavailable")
+
+
 _SECRET_FIELD = re.compile(
     r"(?i)\b(authorization|proxy-authorization|bearer|basic|token|access_token|password|secret|api[_-]?key|cookie)\b"
     r"[\"']?\s*[:=]?\s*(?:(?:bearer|basic|token)\s+)?[\"']?[^\s\"',;}]+"

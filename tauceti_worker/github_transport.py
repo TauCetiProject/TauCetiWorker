@@ -28,6 +28,7 @@ _retry_reads = contextvars.ContextVar("github_retry_reads", default=True)
 _revision = contextvars.ContextVar("github_revision", default="")
 _cache_hit = contextvars.ContextVar("github_cache_hit", default=False)
 _cache_only = contextvars.ContextVar("source_cache_only", default=False)
+_state_fallback = contextvars.ContextVar("github_state_fallback", default=False)
 _request_context = contextvars.ContextVar("github_request_context", default=None)
 
 
@@ -108,6 +109,26 @@ def read_context(
         _retry_reads.reset(e)
         _advisory.reset(f)
         _cache_only.reset(g)
+
+
+@contextlib.contextmanager
+def state_fallback(active: bool = True):
+    """Mark the direct reads that stand in for a GitHub state service read that just failed.
+
+    Only these are paced while the service is failing (see FALLBACK_WINDOW): every other read on
+    the host, fresh and direct checks included, never asked the service and is not throttled by
+    its outage."""
+    token = _state_fallback.set(_state_fallback.get() or active)
+    try:
+        yield
+    finally:
+        _state_fallback.reset(token)
+
+
+def state_fallback_reads():
+    """Whether reads in this context replace a failed state service read (and a direct context
+    never asked the service)."""
+    return _state_fallback.get() and not _direct.get()
 
 
 def cache_only():
@@ -500,6 +521,22 @@ def shared_read(
         cm.__exit__(None, None, None)
     # Exceptions or broken cache storage must not serialize every full fetch.
     return fetch()
+
+
+def stable_read(key, fetch, *, ttl: float, identity=None):
+    """Share an answer about the credential itself (its login, its OAuth scopes) across the host.
+
+    These answers do not depend on a pull request's state, so a fresh or revision-pinned read
+    context must not force another request for them, and unrelated writes do not expire them: only
+    the TTL does, and a different credential has its own key."""
+
+    def read():
+        _fresh.set(False)
+        _revision.set("")
+        _cache_only.set(False)
+        return shared_read(key, fetch, ttl=ttl, identity=identity, generation_scope=["credential", *key])
+
+    return contextvars.copy_context().run(read)
 
 
 def remember_quota(record, identity):
@@ -1167,9 +1204,12 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
     started = time.monotonic()
     ceiling = min(3600, max(0, int(effective.get("TAUCETI_GH_PROXY_WAIT", "3600"))))
     sent_intent = False
-    # A command that met a service fallback stays paced through long quota waits: the marker
-    # can expire while every reader on the host sleeps, which is not evidence of recovery.
-    fallback_paced = readonly and not quota_probe and fallback_active()
+    # Only a read standing in for a failed state service read is paced; reads that never asked the
+    # service are not throttled by its outage. A command that met a service fallback stays paced
+    # through long quota waits: the marker can expire while every reader on the host sleeps, which
+    # is not evidence of recovery.
+    fallback_read = readonly and not quota_probe and state_fallback_reads()
+    fallback_paced = fallback_read and fallback_active()
     reserved = None
     while True:
         cooling = cooldown(effective)
@@ -1200,7 +1240,7 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
             print(f"gh: API rate limit exhausted ({bucket}); waiting {int(delay)}s for reset", file=sys.stderr)
             time.sleep(delay)
             continue
-        fallback_paced = fallback_paced or (readonly and not quota_probe and fallback_active())
+        fallback_paced = fallback_paced or (fallback_read and fallback_active())
         if fallback_paced and reserved is None:
             # Optional reads yield at once, as they do for other quota waits.
             limit = ceiling - (time.monotonic() - started)
@@ -1211,13 +1251,14 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
                 # sending the request. Wait a moment, so the ceiling below still ends the loop.
                 delay = 1.0
             if delay > budget:
-                retry = time.time() + max(1, min(delay, 3600))
-                record_block(resource, int(retry) + 1, scope(effective))
+                # A local, short wait: never GitHub's hourly limit. The pacing lasts only while
+                # the service keeps failing, and a real exhausted quota is refused above, so a
+                # caller asks again after at most FALLBACK_NOWAIT seconds instead of sleeping
+                # until the bucket's projected refill.
+                wait = int(max(1, min(delay, FALLBACK_NOWAIT))) + 1
+                record_block("fallback", time.time() + wait, scope(effective))
                 blocked = subprocess.CompletedProcess(
-                    argv,
-                    1,
-                    "",
-                    f"gh: API rate limit exceeded ({resource}); fallback read pacing; reset at {int(retry) + 1}\n",
+                    argv, 1, "", f"gh: fallback read pacing ({resource}); Retry-After: {wait}\n"
                 )
                 blocked.github_before_request = True
                 return blocked
@@ -1618,24 +1659,62 @@ def migrated_history(args):
     return subprocess.CompletedProcess(args, 0, body + "\n", "")
 
 
+USER_TTL = 3600  # Seconds a pinned credential's `/user` answer is shared on the host.
+
+
+def pinned_login(env=None):
+    """The login this process's credential was verified as at pin time, or None."""
+    env = os.environ if env is None else env
+    login = env.get("_TAUCETI_PINNED_GITHUB_ACCOUNT")
+    if login and login == env.get("TAUCETI_GITHUB_ACCOUNT") and scope(env) == env.get("_TAUCETI_PINNED_GITHUB_SCOPE"):
+        return login
+    return None
+
+
+def pinned_user(args):
+    """Answer a plain `gh api user` for a pinned credential from a shared observation.
+
+    The review engine asks for it on every launch to learn whose comments it may edit; the answer
+    is the identity the worker verified when it pinned this credential. The whole response is kept,
+    so callers reading other fields see GitHub's own object."""
+    login = pinned_login()
+    if not login:
+        return None
+
+    def fetch():
+        p = execute(["gh", *args], wait=True)
+        try:
+            body = json.loads(p.stdout or "")
+        except ValueError:
+            return None
+        if p.returncode or not isinstance(body, dict) or str(body.get("login", "")).lower() != login.lower():
+            return None  # Never share a failure, nor an answer naming another account.
+        return {"stdout": p.stdout}
+
+    value = stable_read(["pinned_user", login.lower()], fetch, ttl=USER_TTL)
+    if value is None:
+        return None
+    return subprocess.CompletedProcess(args, 0, value["stdout"], "")
+
+
 def migrated_identity(args):
-    if args not in (["api", "user", "--jq", ".login"], ["api", "/user", "--jq", ".login"]):
+    plain = args in (["api", "user"], ["api", "/user"])
+    if not plain and args not in (["api", "user", "--jq", ".login"], ["api", "/user", "--jq", ".login"]):
         return None
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from tauceti_worker import review_app
 
+    if plain:
+        # A publishing review App's installation token cannot read /user; it keeps GitHub's answer.
+        return None if review_app.publishing() else pinned_user(args)
     if review_app.publishing():
         # A review publishing through the App edits only the comments the App's bot wrote.
         bot = review_app.publishing_login()
         if bot is None:
             return subprocess.CompletedProcess(args, 1, "", "gh: review App login is not configured\n")
         return subprocess.CompletedProcess(args, 0, bot + "\n", "")
-    login = os.environ.get("_TAUCETI_PINNED_GITHUB_ACCOUNT")
-    if (
-        login
-        and login == os.environ.get("TAUCETI_GITHUB_ACCOUNT")
-        and scope() == os.environ.get("_TAUCETI_PINNED_GITHUB_SCOPE")
-    ):
+    login = pinned_login()
+    if login:
         event({"kind": "cache_hit", "read": "verified_identity"})
         return subprocess.CompletedProcess(args, 0, login + "\n", "")
     return execute(
@@ -1737,11 +1816,16 @@ if __name__ == "__main__":
         from tauceti_worker.config import GitHubUnavailable
         from tauceti_worker.constants import EX_GITHUB_WAIT
         from tauceti_worker.github_outbox import NOT_POSTED
+        from tauceti_worker.github_state import last_failure
 
+        # Pace this command only when it replaces a state service read that just failed above.
+        failure = last_failure()
+        replaces_service = bool(failure) and failure.get("reason") != "coverage_unavailable"
         app_env = None
         try:
             app_env = review_app.request_environment(args)
-            p = execute(["gh", *args], env=app_env, wait=os.environ.get("TAUCETI_GITHUB_EPHEMERAL") != "1")
+            with state_fallback(replaces_service):
+                p = execute(["gh", *args], env=app_env, wait=os.environ.get("TAUCETI_GITHUB_EPHEMERAL") != "1")
         except GitHubUnavailable as error:
             # The shell caller cannot catch Python exceptions. Preserve the
             # infrastructure wait marker for its owning worker's stage guard.

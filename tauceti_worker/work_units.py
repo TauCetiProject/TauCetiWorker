@@ -1706,9 +1706,15 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
             w.counters.write(key, min(value, w.counters.read(key)))
         event = blocking_event_since(started) or {}
         retry_at = event.get("reset")
-        if isinstance(retry_at, (int, float)) and event.get("resource") not in ("secondary", "publication"):
+        if isinstance(retry_at, (int, float)) and event.get("resource") not in ("secondary", "publication", "fallback"):
             # Each worker paused on this account's quota sees the same reset; spread their retries.
             retry_at += reset_jitter()
+        if event.get("resource") == "fallback":
+            raise GitHubUnavailable(
+                f"{stage}: direct GitHub reads paced while the state service fails; retrying shortly, "
+                "not charged to the PR",
+                retry_at=retry_at,
+            )
         raise GitHubUnavailable(
             f"{stage}: GitHub API exhausted — waiting for reset, not charged to the PR", retry_at=retry_at
         )

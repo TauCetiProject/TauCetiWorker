@@ -332,8 +332,9 @@ separate proxy are outside this accounting. The current science fleet runs on th
 The log rotates at 64 MiB and retains one previous file.
 
 When the state service fails (any reason except a coverage gap), the host records a two-minute
-fallback window in `state/github-shared/fallback.json`. A read-only direct `gh` command started in
-that window, including any quota waits it then makes, draws from a host-wide token bucket per
+fallback window in `state/github-shared/fallback.json`. A read-only `gh` command that replaces a
+service read which just failed, started in that window, including any quota waits it then makes,
+draws from a host-wide token bucket per
 account and quota bucket under `state/github-shared/fallback-pacing/`. It allows a burst of 20
 requests, then refills at `TAUCETI_GH_FALLBACK_SHARE` of the account's remaining quota, less 200
 kept for writes, spread over the time left before the reset. Concurrent readers reserve successive
@@ -341,8 +342,15 @@ refills instead of racing for one token; requests and GraphQL points beyond one 
 such as pagination, are debited after the command. While the remaining quota is within the 200
 kept back, readers wait for the reset without reserving. A caller that would fail fast on quota
 waits at most 60 seconds (never past `TAUCETI_GH_PROXY_WAIT`), optional reads not at all, then
-records a quota pause. Quota and cooldowns are checked again after each pacing wait. Writes,
-quota probes and reads served by the service are not paced.
+fails with `gh: fallback read pacing (...); Retry-After: N`, N at most 61 seconds. That is a local
+wait, never GitHub's hourly limit: `gh_run` retries the read in place a few times, and a stage that
+still gives up pauses for N seconds without charging the PR. Quota and cooldowns are checked again
+after each pacing wait. Writes, quota probes, reads served by the service, and reads that never
+asked it (fresh and direct checks, the review engine's and agents' own `gh` calls) are not paced.
+
+The worker also shares answers about its credential across the host for an hour: the review
+engine's plain `gh api user` (for a pinned, verified credential) and the OAuth scope check
+(`gh api --include user`). A reissued token is a new credential and asks again.
 
 A command is not sent while a quota bucket it spends is known to be exhausted. Commands other than
 `gh api` are classified in advance: `gh pr`, `gh issue` and `gh repo` spend GraphQL, `gh pr diff`
