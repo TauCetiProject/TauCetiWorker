@@ -29,6 +29,7 @@ from .agents import (
     _codex_review_model_override,
     _kiro_review_model,
     claude_review_file_flags,
+    description_command,
     fetch_git_source,
     fetch_ref,
     fill_prompt,
@@ -1525,6 +1526,7 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
             # the shared ownership, head, base and pause checks have passed.
             resolver = getattr(type(w.gh), "resolve_mergeability", None)
             if live.get("mergeable") == "UNKNOWN" and resolver is not None:
+                # Never `shared=True`: a survey's shared answer only selects; this decides.
                 live["mergeable"] = resolver(w.gh, w.cfg.state, c.pr, c.head)
             return live.get("mergeable") == "CONFLICTING" or (
                 "needs-rebase" in labels and w.gh.rebase_requested(c.pr, c.head)
@@ -2464,12 +2466,13 @@ def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
 def _agent_never_ran(label: str, rc: int | None) -> int | None:
     """End a round with no PR as no-progress when its agent exited non-zero without running.
 
-    PR stages get this from _refund_infra_failure. A roadmap round has no attempt counter to hand
-    back, but the outcome is the same: a credit or subscription refusal, an overload or an unreachable
-    provider ends the round before the agent does any work, so the round did nothing rather than
-    failed. On 30 Nov 2026, with the Anthropic API key out of credit, every roadmap round on
+    PR stages get this from _refund_infra_failure. Roadmap and overlap-fix rounds have no attempt
+    counter to hand back, but the outcome is the same: a credit or subscription refusal, an overload
+    or an unreachable provider ends the round before the agent does any work, so the round did
+    nothing rather than failed. On 30 Nov 2026, with the Anthropic API key out of credit, every roadmap round on
     tauchonki was recorded as `failed` on exactly this refusal, 182 in 40 minutes. The loop's
     back-off is the same either way; the classification keeps such an outage out of the failures.
+    The 18 overlap-fix rounds tauchonki recorded as `failed` that morning were the same refusal.
     """
     from .claude_api import blocked_failure
 
@@ -2670,6 +2673,7 @@ def _do_fixlike(
         HERE / "prompts" / "pr-outcome.md",
         PR=pr,
         HEAD=head,
+        DESCRIPTION_COMMAND=description_command(pr),
         CLOSE_AUTHORITY=(
             "You may close this PR only while its live author is the authenticated account on this source forge"
             + _adopted_authors_note(sv)
@@ -2691,6 +2695,10 @@ def _do_fixlike(
             "while unrelated migration failures remain. These instructions override any earlier "
             "requirement to never push red or to finish the entire library before pushing.\n"
         )
+        from . import bump_push
+
+        if bump_push.routed():
+            prompt += bump_push.PROMPT
     if label == "bump" and getattr(c, "bump_integration_failure", False):
         prompt += (
             f"\nThe exact head {head} failed alone in Bors integration: "
@@ -3924,6 +3932,9 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     fork_owner = fork.split("/", 1)[0]
     os.environ["TAUCETI_PUSH_REMOTE"] = source_repository_url(fork)
     os.environ.pop("TAUCETI_PUSH_EXPECT", None)  # a fresh branch ⇒ create-only CAS on the fork
+    from .bump_push import clear as clear_bump_push
+
+    clear_bump_push()  # authoring pushes to the fork directly, never through the bump push service
     source = getattr(opts, "source", None)
     source_dir = None
     if source is not None:

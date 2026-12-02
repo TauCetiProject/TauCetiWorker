@@ -298,6 +298,15 @@ class Claims:
         is keyed on the canonical PR number, so two workers contend for it wherever they are, whereas a
         claim in someone else's fork is one only its owner can push. `owner`/`repo` still name the head
         repo, because that is where the push arbiter's branch CAS runs."""
+        from . import bump_push
+
+        bump_push.clear()
+        try:
+            # An automatic bump this account cannot push goes through the queue service's App.
+            routed = bump_push.environment(pr, refname, owner, repo)
+        except bump_push.Unavailable as error:
+            log(f"branch #{pr}: {error} — skipping")
+            return False
         key = f"branch/{pr}"
         claim_repo = claims_repo()
         claim_env = {**os.environ, "CLAIM_REPO": claim_repo}
@@ -318,6 +327,7 @@ class Claims:
         os.environ["TAUCETI_PUSH_REF"] = refname
         os.environ["TAUCETI_PUSH_EXPECT"] = head
         os.environ["TAUCETI_PUSH_REMOTE"] = f"https://github.com/{owner}/{repo}"
+        os.environ.update(routed)
         os.environ["TAUCETI_CLAIM_SH"] = CLAIM_SH
         self.held = (key, claim_repo)
         # The push arbiter keeps this branch lease namespace independently of an agent's target claim.
@@ -408,6 +418,9 @@ class Claims:
             self.held = None
             os.environ.pop("TAUCETI_CLAIM_KEY", None)
             os.environ.pop("TAUCETI_CLAIM_REPO", None)
+            from .bump_push import clear
+
+            clear()
 
 
 HEARTBEAT_LOST = 3

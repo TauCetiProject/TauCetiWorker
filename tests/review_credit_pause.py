@@ -43,6 +43,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tests"))
 from fixtures.review_runtime_stub import install_runtime_stub
+from fixtures.usage_supervisor_retire import retire_usage_supervisor
 
 install_runtime_stub()
 
@@ -118,12 +119,18 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        # Runs before the cleanup above: a real ClaudeAPIContext starts a detached usage supervisor
+        # that writes into budget/ until retired, which races the directory's deletion.
+        self.addCleanup(self.retire_supervisor)
         env = patch.dict(
             os.environ,
             {"TAUCETI_BUDGET_DIR": str(self.root / "budget"), "TAUCETI_CLAUDE_BILLING": "api"},
         )
         env.start()
         self.addCleanup(env.stop)
+
+    def retire_supervisor(self):
+        self.assertTrue(retire_usage_supervisor(self.root / "budget"), "test usage supervisor did not retire")
 
     def review(self, w, rc, context, pr=42):
         """do_review with the engine stubbed to exit `rc` inside the given API context."""

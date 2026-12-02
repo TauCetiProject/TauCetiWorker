@@ -410,6 +410,7 @@ Most variables are tuning knobs with sane defaults.
 | `CODEX_HOME` | `~/.codex` | Codex config/credential source. Point it at a private directory to give TauCeti its own Codex account without disturbing the one your interactive `codex` uses. |
 | `TAUCETI_WORKER_ID` | _(unset)_ | Pin the id; when unset, `work` takes the lowest free `workerN`. |
 | `TAUCETI_FORK` | auto-created | Point at an existing fork instead of the one the worker creates. |
+| `TAUCETI_BUMP_PUSH_SERVICE` | _(unset)_ | The queue service URL (`https://...`). When set and the account cannot push to TauCeti, the worker tends automatic Mathlib bump PRs and `git-safe-push` stages their repairs on the worker's fork for the service to push with its App; see [bump pushes](queue/bump-push.md). |
 | `TAUCETI_ROADMAP_ONLY` | _(unset)_ | The single roadmap area or umbrella for `--roadmap-only`. Unset = a fresh random area each round (falls back to all areas if the list can't be fetched); `""` = all areas. |
 | `TAUCETI_ROADMAP_SKIP` | _(unset)_ | Comma-separated roadmap areas to exclude, for `--roadmap-skip`. |
 | `TAUCETI_ROADMAP_TARGETS` | _(unset)_ | Path of the operator target list, for `--roadmap-targets`; blank means no list. |

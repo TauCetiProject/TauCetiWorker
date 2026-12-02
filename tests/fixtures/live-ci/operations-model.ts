@@ -1,4 +1,7 @@
-/** Public operations contracts. Unknown fields are rejected at ingestion, not hidden by the UI. */
+/**
+ * Public operations contracts. Fields not on an allowlist are dropped at ingestion, before
+ * anything is stored, never hidden by the UI; malformed values of listed fields still reject.
+ */
 export const QUEUE_SCHEMA = "tauceti.operations.queue/v1";
 export const UPDATE_SCHEMA = "tauceti.operations.queue-update/v1";
 export const COLLECTIONS = [
@@ -95,15 +98,67 @@ const booleanFields = new Set([
   "dispatch_retryable",
 ]);
 
+/** Most distinct dropped paths reported for one validation. */
+export const DROPPED_PATH_LIMIT = 50;
+// Paths of the value under validation by `dropUnknown`, and the unlisted fields dropped so far.
+// Validators are synchronous, so one validation is active at a time.
+let paths: WeakMap<object, string> | undefined;
+let dropped: Set<string> | undefined;
+/** A path segment for a field name; names outside the usual alphabet are not echoed. */
+function segment(name: string) {
+  return /^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : "<nonstandard>";
+}
+/**
+ * Names `value` (and, for an array, its elements) for dropped-path reports. Paths are assigned
+ * as validation descends into retained fields, so a dropped subtree is never traversed.
+ */
+function label(value: any, path: string) {
+  if (!value || typeof value !== "object" || !paths) return;
+  paths.set(value, path);
+  if (Array.isArray(value))
+    for (const item of value)
+      if (item && typeof item === "object") paths.set(item, path + "[]");
+}
+/**
+ * Runs `validate` on `value`, recording the path (never the value) of every unlisted field it
+ * drops. Array elements share one path (`changes[].value`), and queue records are named by
+ * collection (`tasks[].progress.extra`).
+ */
+export function dropUnknown<T>(
+  value: any,
+  validate: (value: any) => T,
+): { value: T; dropped: string[] } {
+  paths = new WeakMap();
+  dropped = new Set();
+  try {
+    label(value, "");
+    const result = validate(value);
+    return { value: result, dropped: [...dropped].sort() };
+  } finally {
+    paths = dropped = undefined;
+  }
+}
+/**
+ * Checks that `value` is an object and deletes every field not in `allowed`, so an unlisted
+ * field is never stored or published. A publisher adding a field cannot stop the whole frame.
+ */
 export function object(
   value: any,
   allowed: string,
 ): asserts value is Record<string, any> {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("Expected object");
-  const names = new Set(allowed.split(" "));
-  if (Object.keys(value).some((k) => !names.has(k)))
-    throw new Error("Unknown public field");
+  const names = new Set(allowed.split(" ").filter(Boolean)),
+    base = paths?.get(value);
+  for (const key of Object.keys(value)) {
+    const path = base ? base + "." + segment(key) : segment(key);
+    if (names.has(key)) label(value[key], path);
+    else {
+      delete value[key];
+      if (dropped && dropped.size < DROPPED_PATH_LIMIT)
+        dropped.add(path.slice(0, 300));
+    }
+  }
 }
 export function integer(value: any, min = 0, max = Number.MAX_SAFE_INTEGER) {
   if (!Number.isSafeInteger(value) || value < min || value > max)
@@ -264,8 +319,12 @@ export function record(
       stamp(item.observed_at);
       if (item.models_truncated !== undefined && typeof item.models_truncated !== "boolean")
         throw new Error("Invalid model coverage");
-      if (item.coverage === "observed") {
-        string(item.state, 40);
+      // Coverage decides which fields are required, not which supplied ones are checked: an
+      // unavailable observation's known fields are validated (and their objects sanitized) too.
+      const observed = item.coverage === "observed",
+        has = (k: string) => observed || item[k] !== undefined;
+      {
+        if (has("state")) string(item.state, 40);
         if (item.build !== undefined) {
           const b = item.build;
           object(b, "stage completed_tasks total_tasks sampled_at log_updated_at last_progress_at");
@@ -281,14 +340,19 @@ export function record(
             throw new Error("Missing task build observation time");
         }
         if (
+          has("seconds") &&
           item.seconds !== null &&
           (!Number.isFinite(item.seconds) || item.seconds < 0)
         )
           throw new Error("Invalid duration");
-        list(item.providers, 10);
-        item.providers.forEach((v: any) => string(v, 100));
-        list(item.models, 100);
-        item.models.forEach((v: any) => string(v, 100));
+        if (has("providers")) {
+          list(item.providers, 10);
+          item.providers.forEach((v: any) => string(v, 100));
+        }
+        if (has("models")) {
+          list(item.models, 100);
+          item.models.forEach((v: any) => string(v, 100));
+        }
         if (item.usage !== undefined) {
           object(
             item.usage,
@@ -302,19 +366,21 @@ export function record(
             integer(row.unknown_attempts);
           }
         }
-        object(
-          item.cost,
-          "recorded_usd recorded_attempts unknown_attempts coverage",
-        );
-        if (item.cost.coverage !== "recorded_subtotal_only")
-          throw new Error("Invalid cost coverage");
-        for (const k of [
-          "recorded_usd",
-          "recorded_attempts",
-          "unknown_attempts",
-        ])
-          if (!Number.isFinite(item.cost[k]) || item.cost[k] < 0)
-            throw new Error("Invalid recorded cost");
+        if (has("cost")) {
+          object(
+            item.cost,
+            "recorded_usd recorded_attempts unknown_attempts coverage",
+          );
+          if (item.cost.coverage !== "recorded_subtotal_only")
+            throw new Error("Invalid cost coverage");
+          for (const k of [
+            "recorded_usd",
+            "recorded_attempts",
+            "unknown_attempts",
+          ])
+            if (!Number.isFinite(item.cost[k]) || item.cost[k] < 0)
+              throw new Error("Invalid recorded cost");
+        }
       }
     } else if (key === "task_binding") taskBinding(item);
     else if (key === "identity_coverage") {
@@ -492,12 +558,13 @@ export function metadata(value: any, repositories: string[]) {
     if (!["observed", "unavailable"].includes(worker.coverage))
       throw new Error("Invalid worker coverage");
     stamp(worker.observed_at);
-    if (worker.coverage === "observed") {
-      string(worker.state, 40);
-      stamp(worker.started_at);
-      if (worker.tasks !== null) integer(worker.tasks);
-      if (worker.errors !== null) integer(worker.errors);
-    }
+    // An unavailable worker need not report these, but any it does report are checked.
+    const has = (k: string) =>
+      worker.coverage === "observed" || worker[k] !== undefined;
+    if (has("state")) string(worker.state, 40);
+    if (has("started_at")) stamp(worker.started_at);
+    if (has("tasks") && worker.tasks !== null) integer(worker.tasks);
+    if (has("errors") && worker.errors !== null) integer(worker.errors);
   }
   // History is a separately versioned public projection, implemented with its
   // own allowlist rather than accepting raw pilot snapshots or outcome files.
@@ -526,6 +593,7 @@ export function queueFrame(value: any, repositories: string[]): QueueFrame {
     object(change, "collection id value");
     if (!COLLECTIONS.includes(change.collection))
       throw new Error("Invalid collection");
+    if (paths) label(change.value, change.collection + "[]");
     identity(change.id);
     if (change.value !== null)
       record(change.collection, change.value, repositories);

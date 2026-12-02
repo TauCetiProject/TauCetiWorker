@@ -621,6 +621,47 @@ class DispatchTests(unittest.TestCase):
         ):
             self.assertEqual(overlaps.do_fix(worker, None, Candidate(0, "123"), None, False), 0)
 
+    def test_repair_refused_by_provider_is_no_progress(self):
+        # 30 Nov 2026: with the API key out of credit, tauchonki recorded 18 overlap-fix rounds as
+        # `failed` although no agent ran. A refusal ends the round as no-progress; a real agent
+        # failure still returns its exit status.
+        from contextlib import nullcontext
+
+        from tauceti_worker import agents
+
+        row = {"number": 123, "body": overlaps.marker("f" * 64), "state": "open", "labels": []}
+        worker = SimpleNamespace(
+            cfg=SimpleNamespace(wid="test", checkout=Path("/tmp/co"), logdir=Path("/tmp/log")), gh=None
+        )
+        lease = SimpleNamespace(require=lambda: None, owner="alice/test/run", key="overlap-fix/123")
+        for failure in ("provider credit balance exhausted", None):
+
+            def agent(*_args, failure=failure, **_kw):
+                agents._LAST_AGENT_FAILURE = failure
+                return 1
+
+            with (
+                patch.object(overlaps, "require_shared"),
+                patch.object(overlaps, "me", return_value="alice"),
+                patch.object(overlaps, "state_for", return_value=None),
+                patch.object(overlaps, "Lease", return_value=nullcontext(lease)),
+                patch.object(overlaps, "issues", return_value=[row]),
+                patch.object(overlaps, "ensure_fork", return_value="alice/TauCeti"),
+                patch.object(overlaps, "overlap_prs", return_value=[]),
+                patch.object(agents, "prepare_checkout", return_value=True),
+                patch.object(agents, "run_agent_host", side_effect=agent),
+                patch.object(work_units, "_effective_authoring_profile", return_value="codex"),
+            ):
+                try:
+                    if failure:
+                        with self.assertRaisesRegex(NoProgress, "credit balance exhausted"):
+                            overlaps.do_fix(worker, None, Candidate(0, "123"), None, False)
+                        self.assertIsNone(agents._LAST_AGENT_FAILURE)
+                    else:
+                        self.assertEqual(overlaps.do_fix(worker, None, Candidate(0, "123"), None, False), 1)
+                finally:
+                    agents._LAST_AGENT_FAILURE = None
+
     def test_completed_local_result_retries_publication_without_another_agent(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "overlap-runs" / "old"

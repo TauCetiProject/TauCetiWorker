@@ -331,6 +331,18 @@ The active GitHub credential must have repository-admin permission, checked befo
 spending and again before updating the cursor. New toolchain tags must be at or
 behind the cursor; see [the policy](https://github.com/TauCetiProject/TauCeti/blob/main/docs/security-audit.md).
 
+The pool also pushes TauCeti's dated `main-YYYY-MM-DD` tags (`tauceti_worker/snapshot_tags.py`;
+TauCeti `docs/toolchain-tags.md`, "Which commits to pin"). A candidate is a nightly run of
+`nightly-verify-schedule.yml` on main that succeeded with its `snapshot-candidate` job green;
+its date is the run's UTC creation date. Once the candidate's commit is on main's first-parent
+history at or behind the cursor, the pool creates an annotated tag naming the nightly run and the
+cursor commit, re-reading the cursor, main and the existing tags just before the push. It checks
+after every cursor move and every 15 minutes, so a lagging audit tags late with the nightly's
+date, for nightlies up to 30 days old; an older one is never tagged. A date already tagged is final, a commit already tagged or behind an earlier tag gets no new
+tag, and no tag is ever moved or deleted. Only the security-audit GitHub App pushes these; without
+it nothing is tagged. A tagging failure is logged and retried an hour later, on its own backoff, and
+never holds the audit.
+
 To catch up a large backlog, an admin can run several isolated reviewers at once
 on the same audit state:
 
@@ -816,5 +828,7 @@ scans from open inventories. Progress batches complete labelled histories with
 independent cursors rather than caching a potentially incomplete reporting window.
 
 Use `tauceti work --self-tested` (or `self_tested = true` in a worker definition) to instruct source-changing agents to apply the `self-tested` label to eligible mathematics PRs after successful local verification. The existing shared checks cover `lake build --iofail && lake test && lake lint`; no additional verification pass is needed. Use `--no-self-tested` to disable the prompting. If direct labelling lacks permission, agents can request the label with a new standalone `self-tested` PR comment; only the PR author can use that command, and it declares that the author runs local verification. The label persists through fix/rebase pushes; remove it if verification fails or is incomplete. Members of `TauCetiProject/self-tested` have triage access after accepting their organisation invitation. Reviews and staging tests remain required.
+
+An agent whose workspace `gh` refuses `gh pr edit --body` but allows `gh pr comment` (some contributor sandboxes do) is told to replace the PR description by comment instead: a PR-author comment whose first line is exactly `<!--tauceti-description:v1-->` and whose remainder is the whole new description. TauCeti's `description-from-comment` workflow applies it on GitHub; Forgejo rounds get no such instruction.
 
 Agents run three of the PR template's quality-pass checks by default, Q1, Q2 and Q5, and begin each other line `declined — not run`. Use `tauceti work --full-quality` (or `full_quality = true` in a worker definition) to have them run all five.
