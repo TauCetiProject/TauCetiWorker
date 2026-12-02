@@ -1499,7 +1499,8 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     # Refuse a --roadmap-only (or $TAUCETI_ROADMAP_ONLY) that names no roadmap area or umbrella before
     # anything starts: a misspelling let authoring run past --max-open-prs (issue 1164). The driver
     # checks; its rounds check again in round_scope, since the dashboard can change the value live.
-    if not one_round:
+    # Explicit --pr targets replace the roadmap scope (round_scope), so they skip the check.
+    if not one_round and not prs:
         check_roadmap_scope()
     # --roadmap-targets likewise. The path is made absolute for loop children, and the driver parses
     # the file once so that a missing or unmarked list stops the worker at startup.

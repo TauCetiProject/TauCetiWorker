@@ -192,6 +192,15 @@ def unknown_roadmap(gh, name: str | None) -> str | None:
     names = umbrella_names(gh)
     if names is None or name in names:
         return None
+    # The lists above may come from a snapshot up to an hour old: confirm a miss against the API, so
+    # an area or umbrella merged since is not refused. A miss that cannot be confirmed is let through;
+    # every round checks again.
+    fresh = gh.api_jq(f"repos/{ROADMAP}/contents/{ROADMAP_DIR}", '.[] | select(.type=="dir") | .name')
+    if fresh is None or name in fresh.splitlines():
+        return None
+    if is_candidate(name) and gh.api_jq(f"repos/{ROADMAP}/contents/{UMBRELLA_DIR}/{name}.toml", ".type") == "file":
+        return None
+    areas = sorted(set(areas) | set(fresh.splitlines()))
     close = close_names(name, [*areas, *names])
     hint = f"did you mean {' or '.join(close)}?" if close else f"see the directories of {ROADMAP} and its umbrellas/"
     return f"--roadmap-only {name!r} names no roadmap area or umbrella in {ROADMAP}; {hint}"
