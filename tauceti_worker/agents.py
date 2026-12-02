@@ -619,6 +619,34 @@ def self_tested_guidance(policy: str) -> str:
     )
 
 
+def description_command(pr) -> str:
+    """How an author whose `gh` cannot edit the PR description replaces it by comment.
+
+    Some contributor fleets run agents in sandboxes whose `gh` allows `gh pr comment` but refuses
+    `gh pr edit --body`. TauCeti's `description-from-comment` workflow replaces the description from
+    the PR author's comment whose first line is the marker below. Only GitHub has that workflow, so
+    a Forgejo round gets nothing here."""
+    from .self_tested_label import forgejo
+    from .worker_sources import current
+
+    if forgejo(current()):
+        return ""
+    return (
+        " If `gh pr edit` refuses to change the description because your workspace cannot edit it, "
+        "do not ask a maintainer to paste it in: post the complete new description once, as a PR comment "
+        "whose first line is exactly `<!--tauceti-description:v1-->`. Write that line and then the whole "
+        "description, not only the changed lines, to a file outside the checkout and run "
+        f"`gh pr comment {pr} --repo TauCetiProject/TauCeti --body-file <file>`. TauCeti's automation "
+        "replaces the description with everything after the first line (for the PR author only; the "
+        "newest such comment wins) and then reacts to the comment with a thumbs-up. Posting the comment "
+        "is not the description changing: if you can read the PR, wait up to five minutes for that "
+        "thumbs-up or for the description to show your text before replying on the finding's thread. "
+        "If you cannot confirm it (your workspace may only stage the comment, or nothing appears in five "
+        "minutes), still reply on the thread, saying you posted a description command rather than that "
+        "the description changed, and do not post the command again in this round."
+    )
+
+
 def quality_scope() -> str:
     """Which quality-pass checks agents run: all of them under `--full-quality`, else the duplicate and
     proof-length checks, named as the template titles them. A PR keeps the template its branch was cut

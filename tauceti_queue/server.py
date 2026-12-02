@@ -5,6 +5,9 @@ worker and admin endpoints.
 daemon threads) that shares the one `Controller` object with the controller loop running in the
 same process. Routes:
 
+    GET  /                                            an HTML page saying Bors is retired (the queue is gerat) and where the
+                                                      queue's live views are (also `/repositories/<n>`)
+    GET  /batches/<id>                                302 to the batch's live view (RETIRED_BATCH_URL)
     GET  /health/                                     200 once the process serves
     GET  /status                                      the controller's status JSON plus the service's
                                                       revision, start time, GitHub client counters,
@@ -26,6 +29,9 @@ same process. Routes:
     POST /admin/emergency-cancel                      `{"repo", "pr"}`: its withdrawal
     POST /admin/revoke-identity                       `{"login": ...}`: forget the cached identity
                                                       and admin answers for a login
+    POST /bump-push                                   a listed worker's Mathlib bump repair, pushed to
+                                                      its `bump-mathlib/` branch with the App after
+                                                      the checks of `bump_push.py` (GitHub only)
 
 `/admin/settings` takes one JSON object `{"<setting>": <value>, ...}` whose keys are any of the
 controller's `DEFAULT_SETTINGS`, each value of the type of that setting's initial value.
@@ -70,6 +76,41 @@ log = logging.getLogger("tauceti_queue.server")
 MAX_BODY = 25 * 1024 * 1024
 SOURCE_BODY_DEADLINE_SECONDS = 10.0
 REPOSITORY_ROUTE = re.compile(r"^/repositories/(\d+)/(active-batches|candidates)$")
+REPOSITORY_ROOT = re.compile(r"^/repositories/\d+/?$")
+BATCH_PAGE = re.compile(r"^/batches/(\d{1,12})/?$")
+# The public live views. `bors.taucetiproject.org` (the queue's old name; `gerat.taucetiproject.org`
+# is its new one) still serves the Bors-compatible feeds that
+# TauCetiReview, the workers and scripts read, so it cannot redirect wholesale; a person (or an
+# agent) who opens the hostname itself, or a Bors-style batch link, is told where to look instead.
+LIVE_QUEUE_URL = "https://taucetiproject.org/ci/#queue"
+RETIRED_BATCH_URL = "https://taucetiproject.org/ci/#queue?batch={id}"
+FEED_HELP_LINK = f'<{LIVE_QUEUE_URL}>; rel="help"'
+RETIRED_PAGE = f"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gerat, the Tau Ceti merge queue (Bors is retired)</title>
+<h1>gerat, the Tau Ceti merge queue</h1>
+<p><strong>Bors is retired.</strong> Tau Ceti no longer runs bors-ng. Pull requests to
+<a href="https://github.com/TauCetiProject/TauCeti">TauCetiProject/TauCeti</a> land through
+Tau Ceti's own AI merge queue, gerat, which this host serves. <code>bors.taucetiproject.org</code>
+is its old name; <code>gerat.taucetiproject.org</code> is the new one.</p>
+<ul>
+<li>Live queue and batches: <a href="{LIVE_QUEUE_URL}">{LIVE_QUEUE_URL}</a></li>
+<li>One pull request's progress, readable without JavaScript:
+<code>https://ci-data.taucetiproject.org/queue/pr/&lt;number&gt;</code></li>
+<li>A pull request whose AI review is green on its current head is admitted without any command.</li>
+<li>Commands are comments starting with <code>gerat</code>: a repository admin's <code>gerat r+</code>
+approves changes to human-owned paths, and <code>gerat r-</code> withdraws an approval. The old
+<code>bors</code> spelling still works, but please use <code>gerat</code>. <code>try</code> and
+<code>retry</code> are not supported.</li>
+<li>A pull request in a staging batch lands as the revision that was approved. Commits pushed after
+that do not land with it.</li>
+</ul>
+<p>The JSON feeds under <code>/repositories/1/</code> keep their Bors-compatible format for the tools
+that read them.</p>
+</html>
+""".encode()
 TASK_ROUTE = re.compile(r"^/tasks/([A-Za-z0-9_.:-]+)/(renew|result|release|checkpoint)$")
 # `ControllerError.code` (tauceti_queue/controller.py) to HTTP status.
 ERROR_STATUS = {
@@ -82,6 +123,8 @@ ERROR_STATUS = {
     "claim-superseded": 409,
     "version-mismatch": 409,
     "not-authorized": 403,
+    "stale-head": 409,
+    "push-refused": 422,
 }
 
 
@@ -120,6 +163,9 @@ class ServerConfig:
     identity_revalidate_seconds: float = 300.0
     native_webhooks: bool = False
     prebound_socket: object | None = dataclasses.field(default=None, repr=False)
+    # Logins whose bump repairs `POST /bump-push` pushes (`bump_push.py`); empty turns the route off.
+    bump_push_logins: frozenset = frozenset()
+    bump_push_source_url: Callable[[str], str] | None = None  # tests fetch from local repositories
 
 
 def running_revision(package_dir: pathlib.Path | None = None) -> str:
@@ -334,6 +380,17 @@ class QueueHTTPServer(ThreadingHTTPServer):
         )
         self.revision = config.revision or running_revision()
         self.poller = None  # the approval poller, set by `create_server(..., poller=)`
+        self.bump_push = None
+        if self.source_authority is None and config.bump_push_logins:
+            from .bump_push import BumpPushService
+
+            self.bump_push = BumpPushService(
+                config.adapter,
+                next(iter(config.repositories.values())),
+                config.bump_push_logins,
+                canonical_branch=lambda: str(getattr(controller, "canonical_branch", "") or "main"),
+                **({"source_url": config.bump_push_source_url} if config.bump_push_source_url else {}),
+            )
         self._revalidator_stop = threading.Event()
 
     def identity_caches(self) -> list[StaleCache]:
@@ -582,7 +639,11 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(url.query)
         path = url.path
-        if path in ("/health", "/health/"):
+        if path == "/" or REPOSITORY_ROOT.match(path):
+            self._send(200, RETIRED_PAGE, "text/html; charset=utf-8", {"Cache-Control": "public, max-age=300"})
+        elif match := BATCH_PAGE.match(path):
+            self._send(302, b"", "text/plain", {"Location": RETIRED_BATCH_URL.format(id=int(match.group(1)))})
+        elif path in ("/health", "/health/"):
             self._send(200, b"ok\n", "text/plain")
         elif path in ("/status", "/status/"):
             self._call(self._status)
@@ -671,7 +732,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/tasks/inference":
             self._task_inference()
             return
+        if path == "/bump-push" and self.server.bump_push is not None:
+            self._bump_push()
+            return
         self._error(404, "no such route")
+
+    def _bump_push(self) -> None:
+        """`POST /bump-push`: one listed worker's bump repair (`bump_push.BumpPushService.submit`)."""
+        identity, body = self._authenticated_json()
+        if identity is None or body is None:
+            return
+        self._call(lambda: self.server.bump_push.submit(identity[0], body))
 
     def _counters(self) -> dict:
         adapter = self.server.config.adapter
@@ -818,7 +889,7 @@ class Handler(BaseHTTPRequestHandler):
         source = feeds.feed_source(self.server.controller)
         # Only the native controller guarantees retained, frozen admissions.
         # The legacy JSON schema and imported FeedSource behavior stay intact.
-        headers = {}
+        headers = {"Link": FEED_HELP_LINK}
         if which == "active-batches" and isinstance(source, feeds.ControllerFeedSource):
             headers["TauCeti-Admission"] = "frozen-accepted-head/v1"
         self._call(lambda: self._feed(which, repo, query, source=source), headers=headers)
@@ -1229,7 +1300,14 @@ def server_config(config, *, adapter=None, app=None, controller=None) -> ServerC
         host=config.listen_host,
         port=config.listen_port,
         review_app_id=int(getattr(config, "review_app_id", webhook.REVIEW_APP_ID) or webhook.REVIEW_APP_ID),
+        bump_push_logins=_bump_push_logins(getattr(config, "bump_push_logins", "")),
     )
+
+
+def _bump_push_logins(text: str) -> frozenset:
+    from .bump_push import parse_logins
+
+    return parse_logins(text)
 
 
 def create_server(

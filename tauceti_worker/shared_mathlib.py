@@ -1270,10 +1270,27 @@ def inventory(build):
     return result
 
 
-def ready_entry(entry, key, spec):
-    """Called with a lease. Preserve a damaged published lower for investigation."""
-    if not entry.exists():
+def _same_file(path, identity):
+    """Whether ``path`` still names the file whose (st_dev, st_ino) is ``identity``."""
+    try:
+        info = path.stat()
+    except OSError:
         return False
+    return (info.st_dev, info.st_ino) == identity
+
+
+def ready_entry(entry, key, spec):
+    """Called with a lease. Preserve a damaged published lower for investigation.
+
+    Eviction hides an entry by renaming it into trash before it waits for readers' leases
+    (``_retire``), so a reader verifying the inventory at that moment sees files vanish. That is
+    an eviction, not damage: if ``entry`` no longer names the directory the check started on, the
+    round stops with Unavailable instead of writing a safety stop."""
+    try:
+        info = entry.stat()
+    except OSError:
+        return False
+    identity = (info.st_dev, info.st_ino)
     ready = read_json(entry / "ready.json")
     try:
         valid = (
@@ -1286,10 +1303,14 @@ def ready_entry(entry, key, spec):
             and inventory(entry / "build") == ready["inventory"]
         )
     except (OSError, Unavailable) as error:
+        if not _same_file(entry, identity):
+            raise Unavailable(f"shared Mathlib {key[:12]} was evicted while it was being verified") from error
         raise IntegrityFailure(
             f"snapshot integrity failure for {key}: {error}; lower retained for inspection"
         ) from error
     if not valid:
+        if not _same_file(entry, identity):
+            raise Unavailable(f"shared Mathlib {key[:12]} was evicted while it was being verified")
         raise IntegrityFailure(f"snapshot integrity failure for {key}; lower retained for inspection")
     return True
 

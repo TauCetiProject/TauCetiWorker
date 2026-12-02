@@ -95,6 +95,32 @@ jobs:
       # Test against the TauCetiTools commit pinned in pyproject.toml, not Tools main.
       - name: Use the pinned TauCetiTools
         run: .github/scripts/tools-pin.sh apply
+      # queue_repair_cache.py copies fetch views back through the real bwrap sandbox. The infra
+      # runners have bubblewrap; GitHub's ubuntu-24.04 image, where fork pull requests always run,
+      # does not. Install it there rather than skip the sandboxed path, and fail here, with the
+      # reason, if it still cannot build a sandbox.
+      - name: Install bubblewrap on a GitHub-hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends bubblewrap
+          fi
+          bwrap="$(readlink -f -- "$(command -v bwrap)")"
+          # Ubuntu 24.04 denies unprivileged user namespaces through AppArmor. Grant them to this
+          # one binary, not to the whole runner through kernel.apparmor_restrict_unprivileged_userns.
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+              "profile bwrap \"$bwrap\" flags=(unconfined) {" '  userns,' '}' \
+              | sudo tee /etc/apparmor.d/bwrap >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          fi
+          "$bwrap" --version
+          if ! "$bwrap" --ro-bind / / --unshare-user --unshare-net --unshare-pid true; then
+            echo "::error::bwrap is installed but cannot create a sandbox on this runner, so the native tests of the sandboxed fetch would fail"
+            exit 1
+          fi
       - name: Run the native-filesystem test modules
         run: ./tests/run-all -j "$(nproc)" --group native
 
@@ -146,9 +172,10 @@ jobs:
           sparse-checkout: services/live-ci/src/operations-model.ts
           sparse-checkout-cone-mode: false
       # tests/fixtures/live-ci/operations-model.ts is a vendored copy, not a second schema: the
-      # receiver owns the public field lists. A snapshot field the receiver does not list makes it
-      # reject every snapshot (27-29 Nov 2026), so the publisher is tested against this copy and the
-      # copy is kept identical to the receiver on TauCetiCI main.
+      # receiver owns the public field lists. The receiver drops a snapshot field it does not list
+      # (it rejected the whole snapshot until 30 Nov 2026), so the publisher is tested against this
+      # copy to warn before a new field goes unpublished, and the copy is kept identical to the
+      # receiver on TauCetiCI main. This job is an optional check.
       - name: Compare the vendored receiver model with its source
         run: |
           if ! diff -u .live-ci/services/live-ci/src/operations-model.ts tests/fixtures/live-ci/operations-model.ts; then

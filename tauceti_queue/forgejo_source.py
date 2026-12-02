@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from urllib.parse import quote
 
 from tauceti_tools.ci_candidate import RepositoryIdentity
-from tauceti_tools.forge import ForgeError, Incomplete, PrincipalRef, Unsupported
+from tauceti_tools.forge import ForgeError, Incomplete, PrincipalRef, RepositoryRef, Unsupported
 
 from tauceti_worker.source_identity import SourceActor
 
@@ -23,6 +23,7 @@ from .admission import AdmissionPolicy, digest, policy, relevant_comment
 from .eligibility import KEEP
 from .forgejo_git import ForgejoGitSource
 from .github_adapter import comment_marker
+from .mixed_identity import SourceNumber
 from .task_identity import NATIVE_GIT_REFS
 
 
@@ -203,6 +204,26 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         except NativePullNotFound:
             return None
 
+    def fetch_pull_head(self, repo, number, sha, destination):
+        """Fetch a PR head from its head repository and branch, as the API reports them now.
+
+        Forgejo's `refs/pull/N/head` can be stale (its post-receive processing has failed; TauCeti
+        decision 245) and a fork PR's commits are then only in the fork. The head is fetched only
+        when the API names exactly `sha` as the PR's head; the caller checks the commit arrived.
+        Returns False when the PR no longer has that head or its head repository is gone."""
+        self._sha(sha)
+        self.repository.pull_url(number)
+        self._bound(repo)
+        row = self.client.pull(self.repository, number)
+        head = row.get("head") if isinstance(row, dict) else None
+        if not isinstance(head, dict) or head.get("sha") != sha:
+            return False
+        repository, branch = head.get("repo"), head.get("ref")
+        if not isinstance(repository, dict) or not isinstance(repository.get("full_name"), str):
+            return False  # the head repository was deleted
+        self.fetch_branch(repo, RepositoryRef(self.repository.forge, repository["full_name"]), branch, destination)
+        return True
+
     def _permission(self, actor):
         row = self.client.request(
             "GET", f"repos/{self.repository.name}/collaborators/{quote(actor.login, safe='')}/permission"
@@ -212,6 +233,23 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         permission = row.get("permission")
         if permission not in {"none", "read", "write", "admin", "owner"}:
             raise Incomplete("native actor permission is unavailable")
+        return permission
+
+    def repository_permission(self, login, repo=None, *, actor_id=None):
+        """The native repository permission (`none`, `read`, `write`, `admin` or `owner`) of the account
+        with this ID, read from the forge; a collaborator lookup the forge answers with 404 is `none`.
+        The login names the account in the URL only: the forge's answer must carry the same ID."""
+        if type(actor_id) is not int or actor_id < 1:
+            raise ValueError("native permission lookup requires an authenticated actor ID")
+        self._bound(repo or self.repository.name)
+        actor = SourceActor.from_native(self.repository.forge, {"id": actor_id, "login": login})
+        try:
+            permission = self._permission(actor)
+        except ForgeError as error:
+            if error.status == 404:
+                return "none"
+            raise
+        self._bound(repo or self.repository.name)
         return permission
 
     def repository_admin(self, login, repo=None, *, actor_id=None):
@@ -268,14 +306,25 @@ class ForgejoSourceAdapter(ForgejoGitSource):
             result[context] = state if valid else "error"
         return result
 
+    def _missing(self, *shas):
+        return [sha for sha in shas if self._git("cat-file", "-e", sha + "^{commit}", check=False).returncode]
+
     def _merge_base(self, repo, pull):
-        missing = [
-            sha
-            for sha in (pull.head_sha, pull.base_sha)
-            if self._git("cat-file", "-e", sha + "^{commit}", check=False).returncode
-        ]
+        missing = self._missing(pull.head_sha, pull.base_sha)
         if missing:
-            self.fetch_refs(repo, missing)
+            try:
+                self.fetch_refs(repo, missing)
+            except ForgeError:
+                # A fork PR whose `refs/pull/N/head` Forgejo left on an older commit (TauCeti
+                # decision 245): the repository lacks the head, which is then only on the head
+                # repository's branch. Fetch it from there while the API names it as the PR's head.
+                if pull.head_sha not in missing:
+                    raise
+                ref = "refs/tauceti-queue/pulls/" + SourceNumber(pull.number, self.repository_identity).ref_key
+                if not self.fetch_pull_head(repo, pull.number, pull.head_sha, ref) or self._missing(pull.head_sha):
+                    raise
+                if self._missing(pull.base_sha):
+                    self.fetch_refs(repo, [pull.base_sha])
         bases = self._git("merge-base", "--all", pull.base_sha, pull.head_sha).stdout.decode("ascii").splitlines()
         if len(bases) != 1:
             raise Incomplete("native pull comparison has no unique merge base")

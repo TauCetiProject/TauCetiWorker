@@ -65,6 +65,63 @@ class SourceGit(unittest.TestCase):
         self.assertIn("http.followRedirects=false", self.source.command)
         self.assertIn("http.sslVerify=true", self.source.command)
 
+    def test_a_head_branch_is_fetched_from_its_own_repository_on_the_same_forge(self):
+        fork = RepositoryRef(self.repository.forge, "writer/Math")
+        destination = "refs/tauceti-queue/pulls/7"
+        real = self.source._git
+        fetches = []
+
+        def git(*args, **kwargs):
+            if args[0] == "check-ref-format":
+                return real(*args, **kwargs)
+            fetches.append((args, kwargs))
+            return subprocess.CompletedProcess([], 0, b"", b"")
+
+        # The queue's staging refs, and the worker mergeability probe's private ones.
+        for target in (destination, "refs/mergeability/head"):
+            fetches.clear()
+            with patch.object(self.source, "_git", side_effect=git):
+                self.source.fetch_branch("team/Math", fork, "feature/x", target)
+            self.assertEqual(
+                fetches,
+                [
+                    (
+                        (
+                            "fetch",
+                            "--no-tags",
+                            "--no-recurse-submodules",
+                            "https://source.example/writer/Math.git",
+                            "+refs/heads/feature/x:" + target,
+                        ),
+                        {"urls": ("https://source.example/writer/Math.git",)},
+                    )
+                ],
+            )
+        env = self.source._environment(("https://source.example/writer/Math.git",))
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "3")
+        self.assertEqual(env["GIT_CONFIG_KEY_2"], "http.https://source.example/writer/Math.git.extraHeader")
+        self.assertEqual(env["GIT_CONFIG_VALUE_2"], env["GIT_CONFIG_VALUE_1"])
+        # A same-repository PR's head branch is in the base repository: one header, not two.
+        env = self.source._environment((self.repository.clone_url,))
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "2")
+        self.assertNotIn("GIT_CONFIG_KEY_2", env)
+        for head_repository, branch, target in (
+            (RepositoryRef(Forge("forgejo", "https://other.example"), "writer/Math"), "feature", destination),
+            ("writer/Math", "feature", destination),
+            (fork, "", destination),
+            (fork, "--upload-pack=evil", destination),
+            (fork, "a..b", destination),
+            (fork, "feature", "refs/heads/main"),
+            (fork, "feature", "refs/pull/7/head"),
+        ):
+            with (
+                self.subTest(head_repository=head_repository, branch=branch, target=target),
+                patch.object(self.source, "_bound") as bound,
+                self.assertRaises(ValueError),
+            ):
+                self.source.fetch_branch("team/Math", head_repository, branch, target)
+            bound.assert_not_called()
+
     def test_cross_origin_client_or_unqualified_source_is_refused(self):
         for identity, api in (
             (self.repository, self.api),
@@ -290,6 +347,64 @@ class SourceGit(unittest.TestCase):
         if state not in {"gone", "Z"}:
             os.kill(pid, signal.SIGKILL)
         self.assertIn(state, {"gone", "Z"})
+
+    def test_retention_pushes_bounded_atomic_groups_of_only_the_absent_refs(self):
+        prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
+        updates = [(prefix + "/candidate", "c" * 40)] + [(f"{prefix}/member-{i}", f"{i:040x}") for i in range(1, 24)]
+        present = {prefix + "/member-3": "3".zfill(40)}
+        pushes = []
+        real = self.source._git
+
+        def git(*args, **kwargs):
+            if args[0] == "check-ref-format":
+                return real(*args, **kwargs)
+            if args[0] == "push":
+                pushes.append([a for a in args if a.startswith("--force-with-lease=")])
+                for spec in args:
+                    if ":refs/" in spec and not spec.startswith("--"):
+                        sha, ref = spec.split(":", 1)
+                        present[ref] = sha
+            return subprocess.CompletedProcess([], 0, b"commit\n" if args[0] == "cat-file" else b"", b"")
+
+        def refs(repo, wanted):
+            return {ref: present.get(ref) for ref in wanted}
+
+        with (
+            patch.object(self.source, "_git", side_effect=git),
+            patch.object(self.source, "_remote_refs", side_effect=refs),
+        ):
+            self.source.update_refs("team/Math", updates)
+        self.assertEqual([len(p) for p in pushes], [10, 10, 3])
+        self.assertNotIn(f"--force-with-lease={prefix}/member-3:", [a for p in pushes for a in p])
+        self.assertEqual(present, dict(updates))
+
+    def test_a_failed_retention_group_keeps_earlier_groups_and_stays_uncertain(self):
+        prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
+        updates = [(f"{prefix}/member-{i}", f"{i:040x}") for i in range(1, 16)]
+        present = {}
+        real = self.source._git
+
+        def git(*args, **kwargs):
+            if args[0] == "check-ref-format":
+                return real(*args, **kwargs)
+            if args[0] == "push":
+                if present:
+                    raise AmbiguousWrite("source Git publication was refused or its outcome is uncertain")
+                for spec in args:
+                    if ":refs/" in spec and not spec.startswith("--"):
+                        sha, ref = spec.split(":", 1)
+                        present[ref] = sha
+            return subprocess.CompletedProcess([], 0, b"commit\n" if args[0] == "cat-file" else b"", b"")
+
+        with (
+            patch.object(self.source, "_git", side_effect=git),
+            patch.object(
+                self.source, "_remote_refs", side_effect=lambda repo, wanted: {r: present.get(r) for r in wanted}
+            ),
+            self.assertRaises(AmbiguousWrite),
+        ):
+            self.source.update_refs("team/Math", updates)
+        self.assertEqual(present, dict(updates[:10]))
 
     def test_retention_cannot_modify_canonical_or_arbitrary_refs(self):
         for ref in ("heads/main", "refs/heads/main", "refs/tags/release", "refs/tauceti-queue/../escape"):

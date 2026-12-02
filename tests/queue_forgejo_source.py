@@ -29,6 +29,7 @@ from tauceti_queue.forgejo_source import (
     NativePublishers,
     NativePullRequest,
 )
+from tauceti_queue.mixed_identity import SourceNumber
 from tauceti_queue.store import Store
 from tauceti_queue.task_identity import NATIVE_GIT_REFS
 from tauceti_worker.source_identity import SourceActor
@@ -134,6 +135,91 @@ class NativeSource(unittest.TestCase):
             {"id": i, "context": context, "status": state, "creator": {"id": creator[0], "login": creator[1]}}
             for i, context in enumerate(("build", "scope", "bump-guard"), 1)
         ]
+
+    def test_pull_head_is_fetched_from_the_branch_the_api_reports_only_at_that_head(self):
+        head, ref = "c" * 40, "refs/tauceti-queue/pulls/7"
+
+        fork = {"full_name": "writer/Math"}
+
+        def pull(head_sha="c" * 40, repo=fork):
+            return {"number": 7, "head": {"sha": head_sha, "ref": "feature", "repo": repo}}
+
+        for row, fetched in (
+            (pull(), True),
+            (pull(head_sha="d" * 40), False),  # the PR has moved on: its branch no longer holds `head`
+            (pull(repo=None), False),  # the head repository was deleted
+            ({"number": 7}, False),
+        ):
+            self.api.pull = Mock(return_value=row)
+            with self.subTest(row=row), patch.object(self.source, "fetch_branch") as branch:
+                self.assertEqual(self.source.fetch_pull_head("team/Math", 7, head, ref), fetched)
+            if fetched:
+                branch.assert_called_once_with(
+                    "team/Math", RepositoryRef(self.repository.forge, "writer/Math"), "feature", ref
+                )
+            else:
+                branch.assert_not_called()
+        self.api.pull = Mock(return_value=pull(repo={"full_name": "../escape"}))
+        with patch.object(self.source, "_git") as git, self.assertRaises(ValueError):
+            self.source.fetch_pull_head("team/Math", 7, head, ref)
+        git.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.source.fetch_pull_head("team/Math", 7, "not-a-sha", ref)
+
+    def test_merge_base_fetches_a_head_the_repository_lacks_from_its_head_branch(self):
+        """A fork PR whose `refs/pull/N/head` Forgejo left on an older commit (TauCeti decision
+        245): fetching the head by commit ID from the repository fails, so it comes from the fork."""
+
+        def git(*args, cwd=self.clone):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example", *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        forks = tempfile.TemporaryDirectory()
+        self.addCleanup(forks.cleanup)
+        fork = Path(forks.name)
+        subprocess.run(["git", "init", "-q", str(fork)], check=True, capture_output=True)
+        git("commit", "-q", "--allow-empty", "-m", "base", cwd=fork)
+        base = git("rev-parse", "HEAD", cwd=fork)
+        git("commit", "-q", "--allow-empty", "-m", "head", cwd=fork)
+        head = git("rev-parse", "HEAD", cwd=fork)
+        git("fetch", "-q", str(fork), f"{base}:refs/remotes/origin/main")
+        pull = replace(self.pull, number=7, head_sha=head, base_sha=base)
+        ref = "refs/tauceti-queue/pulls/" + SourceNumber(7, self.identity).ref_key
+
+        def from_fork(repo, number, sha, destination):
+            git("fetch", "-q", str(fork), f"+{sha}:{destination}")
+            return True
+
+        refused = ForgeError("source Git operation failed")
+        with (
+            patch.object(self.source, "fetch_refs", side_effect=refused) as fetch,
+            patch.object(self.source, "fetch_pull_head", side_effect=from_fork) as branch,
+        ):
+            self.assertEqual(self.source._merge_base("team/Math", pull), base)
+        fetch.assert_called_once_with("team/Math", [head])
+        branch.assert_called_once_with("team/Math", 7, head, ref)
+        self.assertEqual(git("rev-parse", ref), head)
+
+        # The PR has moved on, or its head repository is gone: the read still fails.
+        other = replace(pull, head_sha="c" * 40)
+        with (
+            patch.object(self.source, "fetch_refs", side_effect=refused),
+            patch.object(self.source, "fetch_pull_head", return_value=False),
+            self.assertRaises(ForgeError),
+        ):
+            self.source._merge_base("team/Math", other)
+        # A missing base is not a stale pull ref: nothing is fetched from the head branch.
+        with (
+            patch.object(self.source, "fetch_refs", side_effect=refused),
+            patch.object(self.source, "fetch_pull_head") as branch,
+            self.assertRaises(ForgeError),
+        ):
+            self.source._merge_base("team/Math", replace(pull, base_sha="d" * 40))
+        branch.assert_not_called()
 
     def test_native_policy_requires_qualified_source_local_publishers(self):
         with self.assertRaises(ValueError):

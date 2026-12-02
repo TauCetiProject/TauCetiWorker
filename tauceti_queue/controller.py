@@ -41,6 +41,7 @@ from . import (
     escalation,
     forgejo_pr_build,
     main_integration,
+    notices,
     repair_stall,
     stuck_heads,
 )
@@ -110,6 +111,12 @@ CONTROL_EVIDENCE = "control_files"
 # `inputs.last_probe` of a GitHub input the lane could not classify yet (its head is unavailable).
 CONTROL_UNCLASSIFIED = "control-lane: waits for its head to be classified"
 MERGED_TITLE_PREFIX = "[Merged by Bors] - "  # what bors-ng writes when it closes a squash-landed member
+# Approvals whose status comment starts at approval (a person's `bors` or `gerat` command); an
+# approval by review policy gets its first status comment when it enters staging.
+HUMAN_NOTICE_KINDS = frozenset({"issue_comment", "pull_request_review"})
+# The inputs whose status comment is still followed (`_sweep_status_notices`), and how often the sweep runs.
+STATUS_OPEN = "status_notice_open"
+STATUS_SWEEP_SECONDS = 300
 COMMENT_MARKER = "tauceti-queue"
 
 # Settings an operator can change at runtime (`set_setting`), with their initial values. The type of
@@ -195,6 +202,19 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Decision 243: when the review policy withdraws a human approval, say why on the PR, once per
     # head (`AdmissionPoller._withdrawal_comment`). False withdraws silently, as before.
     "withdrawal_comment_enabled": False,
+    # Decision 263 (b): one status comment per approved head, posted when a person approves it or
+    # when it enters staging, and edited in place as it moves (`notices.status_body`). Off until
+    # the wording is approved.
+    "status_notices_enabled": False,
+    # Decision 263 (a): reply to a refused `bors r+` and to every `bors r-`/`bors cancel`
+    # (`notices.approve_refusal`, `notices.withdraw_reply`). Off until the wording is approved.
+    "command_replies_enabled": False,
+    # The live progress link the notices and replies carry; `{number}` is the PR number and
+    # `{forge}` is `github` or `forgejo` (without `{forge}`, a Forgejo link gets `?forge=forgejo`).
+    # Decision 263: read `gerat`/`bors` commands on Forgejo PRs (the comment feed) and run them as
+    # GitHub's are run, with the commenter's Forgejo repository permission. False ignores them.
+    "forgejo_commands_enabled": False,
+    "status_notice_url": "https://ci-data.taucetiproject.org/queue/pr/{number}",
     "membership_label": "bors-staging",
     # Added to a landed member whose commit the queue modified (one with an edit summary in its landing
     # comment); created in the repository on first use. Empty disables it.
@@ -1315,6 +1335,7 @@ class Controller:
                     self.store.update(
                         "inputs", {"id": existing["id"]}, state=INPUT_CANCELLED, reason="superseded-by-new-approval"
                     )
+                    self._status_notice(existing, "withdrawn")
                 self._retain(ref, head_sha)
                 input_id = self.store.insert(
                     "inputs",
@@ -1347,6 +1368,8 @@ class Controller:
                 )
                 if no_repair:
                     self._count("no_repair_opt_outs")
+                if (evidence or {}).get("kind") in HUMAN_NOTICE_KINDS:
+                    self._status_notice({"id": input_id, "number": pr}, "approved")
             self._wake.set()
             self._refresh_snapshot()
             return {"accepted": True, "reason": "approved", "input": self.store.row("inputs", {"id": input_id})}
@@ -1508,14 +1531,74 @@ class Controller:
         )
 
     def unapprove(self, repo: str, pr: int, actor: str = "", *, head_sha: str = "") -> dict[str, Any]:
-        """`bors r-`: a waiting input is withdrawn; a batch member is not (membership is fixed)."""
+        """Withdraw a waiting input; a batch member is not withdrawn here. A person's `bors r-` comes
+        through `withdraw_by_command`, which can also take a member out of an unsealed batch."""
         return self._withdraw(repo, pr, "unapproved", actor, head_sha=head_sha)
 
     def cancel(self, repo: str, pr: int, actor: str = "", *, head_sha: str = "") -> dict[str, Any]:
         """`bors cancel`: the same as `unapprove`; the head is never cancelled."""
         return self._withdraw(repo, pr, "cancelled", actor, head_sha=head_sha)
 
-    def _withdraw(self, repo: str, pr: int, reason: str, actor: str, *, head_sha: str = "") -> dict[str, Any]:
+    def withdraw_by_command(
+        self, repo: str, pr: int, actor: str = "", *, kind: str = "unapprove", head_sha: str = ""
+    ) -> dict[str, Any]:
+        """A person's `r-` or `cancel` (`commands.run_comment`; decision 263 Q3): as `unapprove` or
+        `cancel`, and a member of an open, unsealed, unclaimed batch also leaves that batch, rebuilt
+        without it as the main-integration take-out rebuilds one (`main_integration.replay_without`).
+        A member of the head, a sealed or emergency batch, or one being prepared stays (`member`, with
+        `why`: `sealed`, `claimed`, `edited`, `emergency`, `moved` or `conflict: ...`)."""
+        reason = "cancelled" if kind == "cancel" else "unapproved"
+        return self._withdraw(repo, pr, reason, actor, head_sha=head_sha, remove_member=True)
+
+    def _remove_member_by_command(self, current: dict[str, Any], reason: str, actor: str, now: float) -> str:
+        """Take an inserted input out of its batch for `withdraw_by_command`; `removed` or why not."""
+        from .main_integration import _edited, replay_without
+
+        batch = self.store.row("batches", {"id": current["batch_id"]})
+        member = next(
+            (m for m in self._members(current["batch_id"]) if m["input_id"] == current["id"] and not m["withdrawn"]),
+            None,
+        )
+        if batch is None or member is None:
+            return "moved"
+        if batch["state"] != BATCH_OPEN or batch["sealed"]:
+            return "sealed"
+        if batch["urgent"] == URGENT_EMERGENCY or self._displaced(batch, member):
+            return "emergency"
+        if self._active_claims(batch["id"]):
+            return "claimed"
+        if _edited(batch, member):
+            return "edited"
+
+        def apply(version, tip):
+            self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
+            if self.admission is not None:
+                self.admission.withdraw(current["number"], current["head_sha"])
+            self.store.journal(
+                now,
+                "withdrawn",
+                batch["id"],
+                number=current["number"],
+                reason=reason,
+                actor=actor,
+                member_id=member["id"],
+                version=version,
+                tip=tip,
+            )
+            label = self.setting("membership_label")
+            if label and self.setting("publication_enabled"):
+                self._enqueue(
+                    "labels",
+                    f"withdrawn-labels:{current['id']}",
+                    {"number": current["number"], "add": [], "remove": [label], "input_id": current["id"]},
+                )
+            self._status_notice(current, "withdrawn")
+
+        return replay_without(self, batch, member, now, reason, apply)
+
+    def _withdraw(
+        self, repo: str, pr: int, reason: str, actor: str, *, head_sha: str = "", remove_member: bool = False
+    ) -> dict[str, Any]:
         with self._lock:
             self._check_repo(repo)
             pr = self._source_number(repo, pr)
@@ -1532,19 +1615,43 @@ class Controller:
                     if current is not None and current["state"] in (INPUT_WAITING, INPUT_RESERVED):
                         self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
                         self.store.journal(now, "withdrawn", number=pr, reason=reason, actor=actor)
+                        self._status_notice(current, "withdrawn")
                         self._refresh_snapshot()
-                        return {"withdrawn": True, "reason": reason}
+                        return {"withdrawn": True, "reason": reason, "head": current["head_sha"]}
             if current is None or current["state"] in (INPUT_LANDED, INPUT_CANCELLED):
                 self._drop_missing_source(current, reason, now)
                 return {"withdrawn": False, "reason": "not-waiting"}
             if current["state"] == INPUT_INSERTED:
-                self.store.journal(now, "withdrawal-refused", number=pr, reason=reason, actor=actor)
-                return {"withdrawn": False, "reason": "member"}
+                why = self._remove_member_by_command(current, reason, actor, now) if remove_member else "sealed"
+                if why == "removed":
+                    self._refresh_snapshot()
+                    return {
+                        "withdrawn": True,
+                        "reason": reason,
+                        "head": current["head_sha"],
+                        "batch_id": current["batch_id"],
+                    }
+                self.store.journal(
+                    now,
+                    "withdrawal-refused",
+                    number=pr,
+                    reason=reason,
+                    actor=actor,
+                    **({"why": why[:200]} if remove_member else {}),
+                )
+                return {
+                    "withdrawn": False,
+                    "reason": "member",
+                    "batch_id": current["batch_id"],
+                    "head": current["head_sha"],
+                    "why": why,
+                }
             with self.store.transaction():
                 self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
                 self.store.journal(now, "withdrawn", number=pr, reason=reason, actor=actor)
+                self._status_notice(current, "withdrawn")
             self._refresh_snapshot()
-            return {"withdrawn": True, "reason": reason}
+            return {"withdrawn": True, "reason": reason, "head": current["head_sha"]}
 
     def _drop_missing_source(self, current: dict[str, Any] | None, reason: str, now: float) -> None:
         """A withdrawal of a PR its `missing-source` refusal left cancelled: the refusal is no longer the
@@ -1799,6 +1906,12 @@ class Controller:
         if current["state"] == INPUT_INSERTED:
             # Scenario 21: closing, relabelling, re-reviewing a member changes nothing; the content lands.
             self.store.journal(now, "member-event-ignored", number=number, action=action, batch_id=current["batch_id"])
+            moved = (pull.get("head") or {}).get("sha")
+            if action == "synchronize" and moved and self._status_notices_on():
+                # A push does not land with the batch: say so on the status comment (and stop saying
+                # so if the branch is pushed back to the accepted head).
+                self._set_state(f"member_head_moved:{current['id']}", None if moved == current["head_sha"] else moved)
+                self._status_notice(current, f"moved:{moved}:{now}")
             return
         if current["state"] == INPUT_CANCELLED and current["reason"] in ("missing-source", MISSING_SOURCE_RECHECK):
             # A refusal `_recheck_missing_sources` would re-admit no longer stands for the PR as it is.
@@ -1814,14 +1927,17 @@ class Controller:
             reason = "merged-externally" if pull.get("merged") else "closed"
             self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
             self.store.journal(now, "withdrawn", number=number, reason=reason)
+            self._status_notice(current, "withdrawn")
         elif action == "synchronize":
             new_head = (pull.get("head") or {}).get("sha")
             if new_head and new_head != current["head_sha"]:
                 self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason="head-changed")
                 self.store.journal(now, "withdrawn", number=number, reason="head-changed", head=new_head)
+                self._status_notice(current, "withdrawn")
         elif action == "converted_to_draft":
             self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason="draft")
             self.store.journal(now, "withdrawn", number=number, reason="draft")
+            self._status_notice(current, "withdrawn")
 
     def _blocking_label_event(self, current: dict[str, Any], payload: dict[str, Any], now: float) -> None:
         """A `labeled`/`unlabeled` delivery refreshes a live input's `blocked_labels`: from the delivery's
@@ -3968,6 +4084,7 @@ class Controller:
         self._notify_stuck_heads(now)
         self._settle_repair_stalls(now)
         self._watch_head_progress(now)
+        self._sweep_status_notices(now)
         if self.mixed is not None and self.mixed.mode == "admit" and self.setting("publication_enabled"):
             sync_key = f"mixed-sync:startup:{self.mixed.generation}:{self.revision}"
             self._enqueue("mixed-sync", sync_key, {})
@@ -4988,9 +5105,10 @@ class Controller:
             if self.setting("publication_enabled") and self.setting("membership_label"):
                 self._enqueue(
                     "labels",
-                    f"member-label:{batch['id']}:{row['number']}",
+                    f"member-label:{batch['id']}:{row['number']}:{row['id']}",
                     {"number": row["number"], "add": [self.setting("membership_label")], "remove": []},
                 )
+            self._status_notice(row, f"inserted:{batch['id']}")
             if self.setting("admission_insertion_check") and not isinstance(row["number"], SourceNumber):
                 self._count("insertion_checks_passed")
             self.store.journal(
@@ -11152,6 +11270,7 @@ class Controller:
             f"rejected-close:{batch['id']}:{number}",
             {"number": number, "rejected": True, "head_sha": member["accepted_head"], "input_id": member["input_id"]},
         )
+        self._status_notice({"id": member["input_id"], "number": number}, "removed")
 
     def _withdraw_member(
         self,
@@ -11211,6 +11330,7 @@ class Controller:
         if not self.setting("publication_enabled"):
             return
         number = member["number"]
+        self._status_notice({"id": member["input_id"], "number": number}, "removed")
         marker = f"<!-- {COMMENT_MARKER} withdrawn:{self._source_pr(number)}:{member['input_id']} -->"
         if reason == EMPTY_COMMIT:
             # The PR stays open at its accepted head: hand that head to its worker.
@@ -11343,6 +11463,7 @@ class Controller:
             {"number": number, "body": body + "\n\n" + marker, "marker": marker},
         )
         self._enqueue("close_pr", f"landed-close:{batch['id']}:{number}", {"number": number})
+        self._status_notice({"id": member["input_id"], "number": number}, "landed")
 
     def _landed_outside_queue(self, member: dict[str, Any]) -> bool:
         """Whether the member's landed commit is the empty one carrying the landing note: its PR was
@@ -11783,6 +11904,133 @@ class Controller:
 
     # --- outbox ------------------------------------------------------------------------------------
 
+    def _status_notice(self, row: dict[str, Any], event: str) -> None:
+        """Have the input's status comment (decision 263 (b)) published again after `event`.
+
+        The comment is rendered when the outbox performs the entry, from the store as it is then, so
+        entries keyed by event may run late or out of order without showing an older state. A
+        person's approval starts the comment; otherwise it starts when the head enters staging, and
+        a withdrawal or removal of an input that never had one posts nothing."""
+        if not self._status_notices_on():
+            return
+        input_id = row["id"]
+        if event in ("withdrawn", "removed", "landed") or event.startswith("moved:"):
+            if self.store.row("outbox", {"key": f"status-notice:{input_id}:started"}) is None:
+                return
+        else:
+            if self.store.row("outbox", {"key": f"status-notice:{input_id}:started"}) is None:
+                self._set_state(STATUS_OPEN, sorted({*self._state(STATUS_OPEN, []), input_id}))
+            self._enqueue("status_notice", f"status-notice:{input_id}:started", {"input_id": input_id})
+        self._enqueue("status_notice", f"status-notice:{input_id}:{event}", {"input_id": input_id})
+
+    def _sweep_status_notices(self, now: float) -> None:
+        """Every STATUS_SWEEP_SECONDS, publish again each live status comment whose state has changed
+        by a path no hook covers (a successor becoming the head, a member returned to waiting, a
+        cancellation by conflict or a missing source). A comment whose input has reached a final state
+        is published once more and then no longer followed."""
+        if not self._status_notices_on():
+            return
+        if now - self._state("status_notice_swept_at", 0) < STATUS_SWEEP_SECONDS:
+            return
+        self._set_state("status_notice_swept_at", now)
+        signatures = self._state("status_notice_signatures", {})
+        still = []
+        for input_id in self._state(STATUS_OPEN, []):
+            row = self.store.row("inputs", {"id": input_id})
+            if row is None:
+                signatures.pop(str(input_id), None)
+                continue
+            signature = self._status_signature(row)
+            if signatures.get(str(input_id)) != signature:
+                digest = hashlib.sha256(signature.encode()).hexdigest()[:16]
+                self._enqueue("status_notice", f"status-notice:{input_id}:sweep:{digest}", {"input_id": input_id})
+                signatures[str(input_id)] = signature
+            if row["state"] in (INPUT_LANDED, INPUT_CANCELLED):
+                signatures.pop(str(input_id), None)
+            else:
+                still.append(input_id)
+        self._set_state(STATUS_OPEN, still)
+        self._set_state("status_notice_signatures", signatures)
+
+    def _status_signature(self, row: dict[str, Any]) -> str:
+        """What the status comment's text depends on, besides the input's own row."""
+        parts: list[Any] = [row["state"], row["reason"], row["batch_id"]]
+        batch = self.store.row("batches", {"id": row["batch_id"]}) if row["batch_id"] else None
+        if batch is not None and row["state"] == INPUT_INSERTED:
+            parts += [batch["state"], *self._batches_ahead(batch)[0]]
+            parts.append(self._state(f"member_head_moved:{row['id']}"))
+        return dumps(parts)
+
+    def _status_notices_on(self) -> bool:
+        return bool(self.setting("status_notices_enabled") and self.setting("publication_enabled"))
+
+    def _status_notice_rendering(self, input_id: int) -> tuple[Any, str, str] | None:
+        """`(number, body, marker)` for an input's status comment, or None when notices are off."""
+        if not self._status_notices_on():
+            return None
+        row = self.store.row("inputs", {"id": input_id})
+        if row is None:
+            return None
+        number = row["number"]
+        evidence = loads(row["evidence"], {})
+        human = evidence.get("kind") in HUMAN_NOTICE_KINDS
+        forge = "forgejo" if isinstance(number, SourceNumber) else "github"
+        view: dict[str, Any] = {
+            "url": notices.progress_url(self.setting("status_notice_url"), number, forge=forge),
+            "input": {
+                "head": row["head_sha"],
+                "state": row["state"],
+                "reason": row["reason"],
+                "actor": evidence.get("actor_login") if human else None,
+                "command": evidence.get("command") if human else None,
+                "human": human,
+            },
+            "final": None,
+        }
+        # The membership that acts for the input: an emergency return leaves a withdrawn slot behind.
+        memberships = self.store.rows("members", {"input_id": input_id}, order="id DESC")
+        member = next((m for m in memberships if not m["removed"] and not m["withdrawn"]), None) or next(
+            iter(memberships), None
+        )
+        batch = self.store.row("batches", {"id": member["batch_id"]}) if member else None
+        if batch is not None:
+            size = len([m for m in self._members(batch["id"]) if not m["withdrawn"]])
+            view["batch"] = {"id": batch["id"], "lane": batch["lane"], "size": size, "state": batch["state"]}
+        if row["state"] == INPUT_LANDED:
+            view["final"] = "landed"
+            view["landed_sha"] = row["landed_sha"] or (member or {}).get("commit_sha")
+        elif (
+            row["state"] == INPUT_CANCELLED
+            and member is not None
+            and member["removed"]
+            and member["removed_reason"] == row["reason"]
+            and row["reason"] in ("unapproved", "cancelled")
+        ):
+            # Taken out of an unsealed batch by `r-` or `cancel` (`withdraw_by_command`).
+            view["left_batch"] = member["batch_id"]
+        elif row["state"] == INPUT_CANCELLED and member is not None:
+            view["final"] = "removed"
+        elif row["state"] == INPUT_INSERTED and batch is not None:
+            view["ahead"], view["head_batch_id"] = self._batches_ahead(batch)
+            view["moved_head"] = self._state(f"member_head_moved:{input_id}")
+        marker = notices.STATUS_MARKER.format(source_pr=self._source_pr(number), input_id=input_id)
+        return number, notices.status_body(view), marker
+
+    def _batches_ahead(self, batch: dict[str, Any]) -> tuple[list[int], int | None]:
+        """The batches expected to be tested before `batch`, in order, and the head's id: the head,
+        then (for an ordinary batch) the control-file lane batch and the older open batches. Emergency
+        batches can still overtake; the notice says "expected"."""
+        head = self._head()
+        if batch["state"] == BATCH_HEAD:
+            return [], batch["id"]
+        ahead = [head["id"]] if head is not None else []
+        if batch["lane"] != LANE_CONTROL:
+            opened = self._open_batches(include_inert=True)
+            lane = [b["id"] for b in opened if b["lane"] == LANE_CONTROL and b["id"] != batch["id"]]
+            older = [b["id"] for b in opened if b["lane"] != LANE_CONTROL and b["id"] < batch["id"]]
+            ahead += lane + older
+        return ahead, head["id"] if head is not None else None
+
     def _enqueue(self, kind: str, key: str, payload: dict[str, Any]) -> None:
         now = self.clock()
         if self.store.row("outbox", {"key": key}) is not None:
@@ -11941,6 +12189,13 @@ class Controller:
             if not isinstance(payload.get("number"), SourceNumber):
                 raise ControllerError("source-status", "source statuses are posted on Forgejo only")
             return forgejo_pr_build.perform(self, repo, payload)
+        if kind == "status_notice":
+            with self._lock:
+                rendered = self._status_notice_rendering(payload["input_id"])
+            if rendered is None:
+                return "status-notice: off or input gone"
+            number, body, marker = rendered
+            return "status-notice " + str(self.source.post_comment(repo, number, body, marker))
         if kind == "comment":
             return "comment " + str(
                 self.source.post_comment(repo, payload["number"], payload["body"], payload["marker"])
@@ -11974,6 +12229,50 @@ class Controller:
             self._ensure_labels(repo, payload.get("ensure", []))
             self.source.set_labels(repo, payload["number"], payload.get("add", []), payload.get("remove", []))
             return "labels"
+        if kind == "queue_command":
+            # A Forgejo comment's `gerat`/`bors` commands (`NativePoller._enqueue_queue_commands`),
+            # run as a GitHub comment is run, with the commenter's Forgejo permission.
+            from . import commands
+            from .mixed_sources import ForgejoCommandPort
+
+            if not isinstance(payload["number"], SourceNumber):
+                raise ControllerError("queue-command", "comment commands are read from Forgejo only")
+            if not self.setting("forgejo_commands_enabled"):
+                return "forgejo-commands-disabled"
+            port = ForgejoCommandPort(
+                self.source,
+                self.mixed.native,
+                self.mixed.profile.forgejo.repository.name,
+                payload["author_login"],
+                payload["author_id"],
+            )
+            # Once-only effects. A newer command on the same PR that has already run supersedes this
+            # one (an older entry retried after a newer one ran must not undo it). The reads are made
+            # before anything happens, so a transient failure there retries cleanly; once effects
+            # start, the entry is marked started and is never run again, even if a reply fails.
+            order = payload["order"]
+            performed = self.store.get_setting(payload["performed_key"], [0, 0])
+            if order < performed:
+                return "superseded"
+            started_key = f"state:queue_command_started:{payload['comment_id']}"
+            if self.store.get_setting(started_key, False):
+                return "already-run"
+            port.prepare(repo, int(payload["number"]))
+            with self._lock:
+                self.store.set_setting(started_key, True, "native queue policy", self.clock())
+                if order > self.store.get_setting(payload["performed_key"], [0, 0]):
+                    self.store.set_setting(payload["performed_key"], order, "native queue policy", self.clock())
+            context = commands.CommentContext(
+                repo=repo,
+                pr_number=int(payload["number"]),
+                actor_login=payload["author_login"],
+                actor_id=payload["author_id"],
+                body=payload["body"],
+                created_at=payload["created_at"],
+                comment_id=payload["comment_id"],
+                comment_url=payload["comment_url"],
+            )
+            return f"queue-command: {len(commands.run_comment(self, port, context))} replies"
         if kind == "self_tested_request":
             # A Forgejo PR author's `self-tested` or `-self-tested` comment (`NativePoller`), applied
             # as GitHub's labels-from-comments workflow applies it: only from the PR's current author,
