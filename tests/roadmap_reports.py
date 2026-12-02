@@ -321,40 +321,104 @@ class Round(unittest.TestCase):
         ):
             self.assertEqual(tc.work_units.do_roadmap(self.w, None, c, opts, bubble=True), 0)
         self.assertIn(sentence, launched["p"])
-        # The issue lives on GitHub: a round whose source is another forge is not told to post there.
-        with patch.object(tc.worker_sources, "current", lambda: object()):
-            self.assertEqual(tc.work_units.report_issue_text("roadmap-reports"), "")
         self.assertEqual(tc.work_units.report_issue_text(None), "")
+        # A Forgejo round posts to the collecting issue of its own forge's library, through the
+        # source-bound gh wrapper; Forgejo rounds run on the host, so a Bubble one gets nothing.
+        origin = "https://git.example.org"
+        forgejo = types.SimpleNamespace(
+            repo="TauCetiProject/TauCeti",
+            repository=types.SimpleNamespace(
+                forge=types.SimpleNamespace(url=origin), url=origin + "/TauCetiProject/TauCeti"
+            ),
+        )
+        with patch.object(tc.worker_sources, "current", lambda: forgejo):
+            native = tc.work_units.report_issue_text("roadmap-reports")
+            self.assertEqual(tc.work_units.report_issue_text("roadmap-reports", bubble=True), "")
+            self.assertEqual(tc.work_units.report_issue_text(None), "")
+        self.assertNotEqual(native, sentence)
+        self.assertEqual(native.split(": `")[0], sentence.split(": `")[0])  # the same instruction
+        self.assertLess(len(native.split()), 56)
+        self.assertIn("gh issue list --repo TauCetiProject/TauCeti --label roadmap-reports --limit 1", native)
+        with (
+            patch.object(tc.worker_sources, "current", lambda: forgejo),
+            patch.dict(os.environ, TAUCETI_ROADMAP_REPORT_LABEL="roadmap-reports"),
+        ):
+            self.assertIn(native, self.round())
 
     def test_the_rendered_command_comments_only_when_an_issue_carries_the_label(self):
-        sentence = tc.work_units.report_issue_text("roadmap-reports")
+        self.run_command(
+            tc.work_units.report_issue_text("roadmap-reports"),
+            "api repos/TauCetiProject/TauCeti/issues?labels=roadmap-reports&state=open&per_page=1 --jq .[].number",
+        )
+        with patch.object(tc.worker_sources, "current", lambda: types.SimpleNamespace(repo="TauCetiProject/TauCeti")):
+            native = tc.work_units.report_issue_text("roadmap-reports")
+        self.run_command(
+            native,
+            "issue list --repo TauCetiProject/TauCeti --label roadmap-reports --limit 1 --json number --jq .[].number",
+        )
+
+    def run_command(self, sentence, lookup):
+        """Run the sentence's command against a fake gh that finds an issue only when FOUND is set."""
         command = sentence[sentence.index("`n=$(") + 1 : sentence.rindex("`")].replace("<file>", "report.md")
         bin_dir = self.tmp / "fake-gh"
-        bin_dir.mkdir()
+        bin_dir.mkdir(exist_ok=True)
         (bin_dir / "gh").write_text(
-            '#!/bin/sh\necho "$*" >> calls.txt\ncase "$2" in *labels=*) printf "%s" "$FOUND";; esac\n'
+            '#!/bin/sh\necho "$*" >> calls.txt\ncase "$*" in *--label*|*labels=*) printf "%s" "$FOUND";; esac\n'
         )
         (bin_dir / "gh").chmod(0o755)
-        for found, calls in (
-            (
-                "",
-                [
-                    "api repos/TauCetiProject/TauCeti/issues?labels=roadmap-reports&state=open&per_page=1 --jq .[].number"
-                ],
-            ),
-            (
-                "17",
-                [
-                    "api repos/TauCetiProject/TauCeti/issues?labels=roadmap-reports&state=open&per_page=1 --jq .[].number",
-                    "api repos/TauCetiProject/TauCeti/issues/17/comments -F body=@report.md",
-                ],
-            ),
-        ):
-            with self.subTest(found=found):
+        comment = "api repos/TauCetiProject/TauCeti/issues/17/comments -F body=@report.md"
+        for found, calls in (("", [lookup]), ("17", [lookup, comment])):
+            with self.subTest(found=found, lookup=lookup):
                 (self.tmp / "calls.txt").unlink(missing_ok=True)
                 env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", FOUND=found)
                 subprocess.run(["bash", "-c", command], cwd=self.tmp, env=env)
                 self.assertEqual((self.tmp / "calls.txt").read_text().splitlines(), calls)
+
+
+class ForgejoWrapper(unittest.TestCase):
+    """What the Forgejo sentence relies on in the source-bound gh wrapper and its Tools emulation."""
+
+    def test_the_lookup_is_an_emulated_issue_listing_filtered_by_label(self):
+        from tauceti_tools.forge import Forge, Forgejo, RepositoryRef
+        from tauceti_tools.forge_command import parse_command
+
+        command = parse_command(
+            ["issue", "list", "--repo", "TauCetiProject/TauCeti", "--label", "roadmap-reports", "--limit", "1"]
+            + ["--json", "number", "--jq", ".[].number"]
+        )
+        self.assertEqual(command.key, ("issue", "list"))
+        self.assertEqual(command.options["label"], ["roadmap-reports"])
+        forge = Forge("forgejo", "https://git.example.org")
+        api = Forgejo(forge)
+        label = [{"name": "roadmap-reports"}]
+        pages = [
+            [
+                {"number": 9, "labels": label, "pull_request": {"merged": False}},  # a labelled PR is skipped
+                {"number": 8, "labels": [], "pull_request": None},
+                {"number": 7, "labels": label, "pull_request": None},
+                {"number": 6, "labels": label, "pull_request": None},
+            ]
+        ]
+        with patch.object(api, "pages", lambda path: iter(pages)):
+            rows = api.issues(RepositoryRef(forge, "TauCetiProject/TauCeti"), limit=1, labels=["roadmap-reports"])
+        self.assertEqual([row["number"] for row in rows], [7])
+
+    def test_the_comment_is_posted_by_the_wrapper_itself(self):
+        from unittest.mock import Mock
+
+        from tauceti_tools.forge_command import parse_command
+
+        from tauceti_worker.source_cli import api_command
+
+        report = Path(tempfile.mkdtemp(prefix="roadmap-report-forgejo-")) / "report.md"
+        report.write_text("### Roadmap report\n\nA known error.\n" + marker(effect="blocked"))
+        source = Mock(repo="TauCetiProject/TauCeti")
+        source.repository.forge.url = "https://git.example.org"
+        source.api.request.return_value = {"id": 5}
+        endpoint = "repos/TauCetiProject/TauCeti/issues/17/comments"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(api_command(parse_command(["api", endpoint, "-F", f"body=@{report}"]), source), 0)
+        source.api.request.assert_called_once_with("POST", endpoint, {"body": report.read_text()})
 
 
 class Wiring(unittest.TestCase):

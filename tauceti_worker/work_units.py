@@ -3910,19 +3910,31 @@ def roadmap_head(path: Path) -> str:
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
 
 
-def report_issue_text(label: str | None) -> str:
-    """The roadmap prompt's sentence sending a report from a round with no PR to the library's open issue
-    carrying `label`; empty without a label, or when the round's source is not GitHub, where that issue
-    lives. The agent looks the issue up only if it needs it: the harness makes no call."""
+def report_issue_text(label: str | None, *, bubble: bool = False) -> str:
+    """The roadmap prompt's sentence sending a report from a round with no PR to the open issue carrying
+    `label` in the library on the round's own forge; empty without a label. The agent looks the issue up
+    only if it needs it: the harness makes no call. A GitHub round uses two REST calls, which Bubble's
+    repository-scoped proxy allows. A Forgejo round runs on the host with the source-bound `gh` wrapper,
+    which emulates `gh issue list` (issues only, label filter) and posts issue comments through `gh api`
+    itself (source_cli.api_command); it has no Bubble path, so a Bubble round with a Forgejo source
+    gets nothing."""
     from .worker_sources import current
 
-    if label is None or current() is not None:
+    source = current()
+    if label is None or (source is not None and bubble):
         return ""
-    return (
+    lead = (
         " If not even the counterexample can land as a PR, post the section and marker (`effect` `blocked`, "
         f"checked as above) as one comment on the open issue labelled `{label}`, if any: "
-        f"`n=$(gh api 'repos/{TAUCETI}/issues?labels={label}&state=open&per_page=1' --jq '.[].number') "
-        f'&& [ -n "$n" ] && gh api repos/{TAUCETI}/issues/$n/comments -F body=@<file>`.'
+    )
+    if source is None:
+        return lead + (
+            f"`n=$(gh api 'repos/{TAUCETI}/issues?labels={label}&state=open&per_page=1' --jq '.[].number') "
+            f'&& [ -n "$n" ] && gh api repos/{TAUCETI}/issues/$n/comments -F body=@<file>`.'
+        )
+    return lead + (
+        f"`n=$(gh issue list --repo {source.repo} --label {label} --limit 1 --json number --jq '.[].number') "
+        f'&& [ -n "$n" ] && gh api repos/{source.repo}/issues/$n/comments -F body=@<file>`.'
     )
 
 
@@ -4082,7 +4094,7 @@ other contributors' claims, or the hard rules of the repo.
                 WORKERID=w.cfg.wid,
                 ROADMAP_DIR="/opt/roadmap/" + roadmap_dir_name,
                 ROADMAP_SHA=roadmap_sha or "(unknown: run `git rev-parse HEAD` in the roadmap checkout)",
-                REPORT_ISSUE=report_issue_text(roadmap_report_label()),
+                REPORT_ISSUE=report_issue_text(roadmap_report_label(), bubble=True),
                 REVIEW_DIR="/opt/review",
                 RUBRICS=(
                     f"/opt/rubrics/{RUBRIC_BUNDLE}"
