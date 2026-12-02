@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from .config import Config, Die, legacy_project, log, worker_state_root
-from .paths import DATA_PARTS, HERE, canonical_candidate, legacy_data_root, self_env
+from .paths import DATA_PARTS, HERE, PLATFORM_EXECUTABLES, canonical_candidate, legacy_data_root, self_env
 from .runtime_status import atomic_json, read_json
 
 LIFETIME = 3 * 86400
@@ -59,7 +59,7 @@ def open_files():
 
 # macOS system agents that run as the user yet refuse inspection, and cannot use worker data.
 # Not /usr/bin or /bin in general: git, sh and python live there.
-_PLATFORM_EXECUTABLES = ("/System/", "/usr/libexec/", "/usr/bin/login")
+_PLATFORM_EXECUTABLES = PLATFORM_EXECUTABLES
 
 
 def _open_files_psutil():
@@ -79,7 +79,7 @@ def _open_files_psutil():
             paths = [item.path for item in process.open_files()]
         except psutil.NoSuchProcess:
             continue
-        except (psutil.Error, OSError):
+        except (psutil.Error, OSError, RuntimeError):  # macOS proc_pidinfo failures are RuntimeError
             try:
                 if process.exe().startswith(_PLATFORM_EXECUTABLES):
                     continue
@@ -88,7 +88,7 @@ def _open_files_psutil():
             except (psutil.Error, OSError):
                 pass
             return None  # Missing observations never mean that diagnostics are unused.
-        with contextlib.suppress(psutil.Error, OSError, TypeError):
+        with contextlib.suppress(psutil.Error, OSError, RuntimeError, TypeError):
             if cwd := process.cwd():
                 paths.append(cwd)
         for path in paths:
@@ -1313,7 +1313,7 @@ def _mac_process(psutil, process, uid):
             read()
         except psutil.NoSuchProcess:
             return None
-        except psutil.AccessDenied:
+        except (psutil.AccessDenied, RuntimeError):  # macOS proc_pidinfo failures are RuntimeError
             denied = True
     if denied:
         try:

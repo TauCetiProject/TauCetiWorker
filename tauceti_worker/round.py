@@ -12,8 +12,9 @@ import sys
 import threading
 import time
 
+from . import claim_outage
 from .config import ClaimCollision, Config, Die, GitHubUnavailable, log
-from .constants import CLAIM_HEARTBEAT_S, CLAIM_TTL_S, CLAIM_UNAVAILABLE_RETRY_S, ROUND_LOCK_WAIT, ROUND_TIMEOUT
+from .constants import CLAIM_HEARTBEAT_S, CLAIM_TTL_S, ROUND_LOCK_WAIT, ROUND_TIMEOUT
 from .github import claims_repo
 from .paths import CLAIM_SH, self_argv, self_env
 
@@ -293,6 +294,8 @@ class Claims:
         (caller skips this PR — dedup). A claim error raises GitHubUnavailable before any agent starts:
         the branch CAS would still stop a clobber, but not two paid agent runs on one PR, and an
         unreadable claim namespace is almost always GitHub itself being unreachable from this host.
+        Once the namespace has been unreachable for the bounded wait (claim_outage), the work
+        proceeds unclaimed instead, so a long outage cannot stop the worker.
 
         The claim goes to the worker's claim namespace, NOT to the PR's head repository: `branch/<pr>`
         is keyed on the canonical PR number, so two workers contend for it wherever they are, whereas a
@@ -312,23 +315,25 @@ class Claims:
         claim_env = {**os.environ, "CLAIM_REPO": claim_repo}
         self.lease_started = time.time()  # claim.sh dates the lease's expiry from no earlier than this
         rc = subprocess.run([CLAIM_SH, "acquire", key, str(CLAIM_TTL_S)], capture_output=True, env=claim_env).returncode
+        if rc == 0:
+            claim_outage.reached(self.cfg.state)
         if rc == 1:
             self.collisions += 1
             log(f"branch #{pr} claimed by another worker — skipping (COOP dedup)")
             return False
         if rc != 0:
-            log(f"claim acquire #{pr} errored (rc={rc}) against {claim_repo} — deferring (no agent runs unclaimed)")
             os.environ.pop("TAUCETI_CLAIM_KEY", None)
             os.environ.pop("TAUCETI_CLAIM_REPO", None)
-            raise GitHubUnavailable(
-                f"branch #{pr}: claim namespace {claim_repo} unavailable",
-                retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
-            )
+            retry_at = claim_outage.defer_or_proceed(self.cfg.state, key, f"branch #{pr}", claim_repo)
+            if retry_at is not None:
+                raise GitHubUnavailable(f"branch #{pr}: claim namespace {claim_repo} unavailable", retry_at=retry_at)
         os.environ["TAUCETI_PUSH_REF"] = refname
         os.environ["TAUCETI_PUSH_EXPECT"] = head
         os.environ["TAUCETI_PUSH_REMOTE"] = f"https://github.com/{owner}/{repo}"
         os.environ.update(routed)
         os.environ["TAUCETI_CLAIM_SH"] = CLAIM_SH
+        if rc != 0:
+            return True  # Unclaimed after the bounded wait; the branch CAS still stops a clobber.
         self.held = (key, claim_repo)
         # The push arbiter keeps this branch lease namespace independently of an agent's target claim.
         os.environ["TAUCETI_CLAIM_REPO"] = claim_repo
@@ -355,6 +360,7 @@ class Claims:
         self.lease_started = time.time()  # claim.sh dates the lease's expiry from no earlier than this
         rc = subprocess.run([CLAIM_SH, "acquire", key, str(CLAIM_TTL_S)], capture_output=True, env=claim_env).returncode
         if rc == 0:
+            claim_outage.reached(self.cfg.state)
             self.held = (key, claim_repo)
             self.ctx.add_cleanup(self.release)
             self.start_heartbeat(key, claim_repo)

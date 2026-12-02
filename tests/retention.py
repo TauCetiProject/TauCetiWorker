@@ -1341,15 +1341,15 @@ print('{"result":"kept on protocol stdout"}', flush=True)
             pass
 
         class Process:
-            def __init__(self, uid, files=(), denied=False, exe="/opt/bin/python3"):
-                self.uid, self.files, self.denied, self.executable = uid, files, denied, exe
+            def __init__(self, uid, files=(), denied=False, exe="/opt/bin/python3", error=Denied):
+                self.uid, self.files, self.denied, self.executable, self.error = uid, files, denied, exe, error
 
             def uids(self):
                 return SimpleNamespace(real=self.uid)
 
             def open_files(self):
                 if self.denied:
-                    raise Denied()
+                    raise self.error()
                 return [SimpleNamespace(path=str(path)) for path in self.files]
 
             def exe(self):
@@ -1367,6 +1367,14 @@ print('{"result":"kept on protocol stdout"}', flush=True)
         with patch.dict(sys.modules, {"psutil": fake([Process(mine, [held]), system, Process(mine + 1, denied=True)])}):
             self.assertEqual(retention._open_files_psutil(), {(info.st_dev, info.st_ino)})
         with patch.dict(sys.modules, {"psutil": fake([Process(mine, [held]), Process(mine, denied=True)])}):
+            self.assertIsNone(retention._open_files_psutil())
+        # psutil raises RuntimeError when macOS proc_pidinfo cannot list a process's descriptors.
+        failed = Process(mine, denied=True, exe="/usr/libexec/UserEventAgent", error=RuntimeError)
+        with patch.dict(sys.modules, {"psutil": fake([Process(mine, [held]), failed])}):
+            self.assertEqual(retention._open_files_psutil(), {(info.st_dev, info.st_ino)})
+        with patch.dict(
+            sys.modules, {"psutil": fake([Process(mine, [held]), Process(mine, denied=True, error=RuntimeError)])}
+        ):
             self.assertIsNone(retention._open_files_psutil())
 
     def test_timer_unit_bounds_each_run(self):

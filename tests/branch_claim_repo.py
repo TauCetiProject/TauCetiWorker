@@ -24,6 +24,7 @@ from types import SimpleNamespace
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from tauceti_worker import claim_outage  # noqa: E402
 from tauceti_worker import github as gh_mod  # noqa: E402
 from tauceti_worker import round as round_mod  # noqa: E402
 
@@ -82,7 +83,8 @@ class Harness:
 
         round_mod.subprocess.run = fake_run
         round_mod.Claims.start_heartbeat = fake_heartbeat
-        self.claims = round_mod.Claims(SimpleNamespace(), FakeContext())
+        self.state = Path(tempfile.mkdtemp())
+        self.claims = round_mod.Claims(SimpleNamespace(state=self.state), FakeContext())
 
     def __enter__(self):
         return self
@@ -468,6 +470,136 @@ def source_claim_setup_failure_is_unavailable_not_lost():
         source_claims._main = real
 
 
+class FakeClock:
+    """claim_outage's wall clock, and its warnings, under test control."""
+
+    def __init__(self, start=1_000_000.0):
+        self.now = start
+        self.warnings = []
+        self.real = (claim_outage.time, claim_outage.warn_red)
+
+    def __enter__(self):
+        claim_outage.time = SimpleNamespace(time=lambda: self.now)
+        claim_outage.warn_red = self.warnings.append
+        return self
+
+    def __exit__(self, *_exc):
+        claim_outage.time, claim_outage.warn_red = self.real
+
+
+def defers(claims, pr=143):
+    try:
+        claims.begin_branch_work(pr, "abc", "feature", "alice", "TauCeti")
+    except round_mod.GitHubUnavailable as error:
+        return error
+    raise AssertionError("expected the claim error to defer the work")
+
+
+def blip_shorter_than_the_bound_waits_then_claims():
+    with Harness([2, 2, 0, 2]) as h, FakeClock() as clock:
+        assert defers(h.claims).retry_at
+        clock.now += 60
+        defers(h.claims)
+        clock.now += 60
+        # The namespace answers: the work is claimed as usual and the outage record is gone.
+        assert h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        assert h.heartbeats == [("branch/143", CLAIMS)]
+        assert os.environ["TAUCETI_CLAIM_KEY"] == "branch/143"
+        assert not (h.state / claim_outage.STATE_FILE).exists()
+        assert clock.warnings == []
+        h.claims.release()
+        # A later blip waits the full bound again, however long ago the first one was.
+        clock.now += claim_outage.DEFAULT_WAIT_S
+        defers(h.claims)
+
+
+def outage_longer_than_the_bound_proceeds_unclaimed():
+    with Harness([2, 2]) as h, FakeClock() as clock:
+        defers(h.claims)
+        clock.now += claim_outage.DEFAULT_WAIT_S
+        assert h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        # Unclaimed: no lease to renew or release, but the branch CAS is still armed.
+        assert h.claims.held is None and h.heartbeats == []
+        assert "TAUCETI_CLAIM_KEY" not in os.environ and "TAUCETI_CLAIM_REPO" not in os.environ
+        assert os.environ["TAUCETI_PUSH_EXPECT"] == "abc"
+        assert os.environ["TAUCETI_PUSH_REMOTE"] == "https://github.com/alice/TauCeti"
+        assert len(clock.warnings) == 1 and "UNCLAIMED" in clock.warnings[0], clock.warnings
+
+
+def retries_do_not_reset_the_bound():
+    with Harness([2] * 12) as h, FakeClock() as clock:
+        start = clock.now
+        for _ in range(10):
+            # Each retry is a new round: a fresh Claims, as a new round process would build.
+            h.claims = round_mod.Claims(SimpleNamespace(state=h.state), FakeContext())
+            error = defers(h.claims)
+            # The retry never overshoots the bound by more than a second.
+            assert error.retry_at <= start + claim_outage.DEFAULT_WAIT_S + 1, error.retry_at - start
+            clock.now += 59
+        assert clock.now - start < claim_outage.DEFAULT_WAIT_S
+        clock.now = start + claim_outage.DEFAULT_WAIT_S
+        # Another candidate does not start a fresh wait: the outage belongs to the namespace.
+        assert h.claims.begin_branch_work(144, "def", "other", "bob", "TauCeti")
+        assert h.claims.held is None
+        assert len(clock.warnings) == 1, clock.warnings
+
+
+def a_stale_outage_record_is_forgotten():
+    with Harness([2, 2]) as h, FakeClock() as clock:
+        defers(h.claims)
+        clock.now += claim_outage.FORGET_S + 1
+        # No failure for half an hour: this is a new outage, which waits again.
+        defers(h.claims)
+
+
+def unrecordable_outage_proceeds_unclaimed():
+    with Harness([2]) as h, FakeClock() as clock:
+        h.state.rmdir()
+        h.state.write_text("not a directory")
+        # Without a durable record the wait could never end, so the work runs unclaimed.
+        assert h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        assert h.claims.held is None
+        assert len(clock.warnings) == 1
+
+
+def wait_bound_is_configurable():
+    with Harness([2]) as h, FakeClock() as clock:
+        os.environ["TAUCETI_CLAIM_UNREACHABLE_WAIT_S"] = "0"
+        assert h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        assert len(clock.warnings) == 1
+    for raw, expected in (("", 600), ("90", 90), ("-1", 600), ("soon", 600)):
+        os.environ["TAUCETI_CLAIM_UNREACHABLE_WAIT_S"] = raw
+        assert claim_outage.wait_bound() == expected, (raw, claim_outage.wait_bound())
+    os.environ.pop("TAUCETI_CLAIM_UNREACHABLE_WAIT_S")
+
+
+def collisions_do_not_reset_the_bound():
+    # A revoked push permission: the namespace is readable (peer-held candidates collide) but no
+    # claim can be written. Collisions between the failures must not restart the wait.
+    with Harness([1, 2] * 10 + [2]) as h, FakeClock() as clock:
+        start = clock.now
+        while clock.now - start < claim_outage.DEFAULT_WAIT_S:
+            assert not h.claims.begin_branch_work(1, "a", "one", "alice", "TauCeti")
+            defers(h.claims, pr=2)
+            clock.now += 60
+        assert h.claims.begin_branch_work(2, "b", "two", "bob", "TauCeti")
+        assert h.claims.held is None
+
+
+def rotating_keys_keep_the_outage_dated_from_its_first_failure():
+    # A different candidate fails every minute for longer than the forgetting interval: the outage
+    # still dates from its first failure, so a longer configured bound is reached too.
+    with Harness([2] * 200) as h, FakeClock() as clock:
+        os.environ["TAUCETI_CLAIM_UNREACHABLE_WAIT_S"] = str(claim_outage.FORGET_S + 600)
+        start, pr = clock.now, 1000
+        while clock.now - start < claim_outage.FORGET_S + 600:
+            defers(h.claims, pr=pr)
+            pr += 1
+            clock.now += 60
+        assert h.claims.begin_branch_work(pr, "abc", "feature", "alice", "TauCeti")
+        assert len(clock.warnings) == 1
+
+
 fails = sum(
     check(name, case)
     for name, case in (
@@ -477,6 +609,20 @@ fails = sum(
         ("explicit CLAIM_REPO remains authoritative", explicit_override),
         ("a skipped candidate cannot leak into the next candidate", skipped_candidate_does_not_leak),
         ("a claim error defers the PR before any agent runs", acquire_error_defers_before_any_agent),
+        ("a blip shorter than the bound waits, then claims", blip_shorter_than_the_bound_waits_then_claims),
+        (
+            "an outage longer than the bound proceeds unclaimed with a warning",
+            outage_longer_than_the_bound_proceeds_unclaimed,
+        ),
+        ("retries and new rounds do not reset the bound", retries_do_not_reset_the_bound),
+        ("collisions do not reset the bound", collisions_do_not_reset_the_bound),
+        (
+            "rotating candidates keep the outage dated from its first failure",
+            rotating_keys_keep_the_outage_dated_from_its_first_failure,
+        ),
+        ("an outage record with no recent failure is forgotten", a_stale_outage_record_is_forgotten),
+        ("an outage that cannot be recorded proceeds unclaimed", unrecordable_outage_proceeds_unclaimed),
+        ("the bound is configurable", wait_bound_is_configurable),
         (
             "an unreadable claim namespace is an error, not an absent claim",
             unreadable_namespace_is_an_error_not_an_absent_claim,
