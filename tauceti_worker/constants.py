@@ -221,6 +221,10 @@ GH_TRANSIENT_TRIES = 3  # retries after a transient failure, then surface it
 
 GH_TRANSIENT_BASE = 5  # first transient-failure sleep, doubling per retry (5s, 10s, 20s)
 
+# The worker's own refusal of a read that replaces a failing state service (github_transport
+# FALLBACK_*). It carries a short Retry-After and must never read as GitHub's hourly limit.
+FALLBACK_PACING = "fallback read pacing"
+
 _GH_PRIMARY_RE = re.compile(r"(?:API )?rate limit exceeded|rate limit.*exceeded", re.I)
 
 _GH_SECONDARY_RE = re.compile(r"secondary rate limit|abuse detection", re.I)

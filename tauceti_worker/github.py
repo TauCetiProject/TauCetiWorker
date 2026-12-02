@@ -3,6 +3,7 @@ GitHub REST rate-limit handling."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import http.client
 import json
@@ -25,6 +26,7 @@ from .constants import (
     _GH_TRANSIENT_RE,
     CLAIMS,
     CONTEST_CLAIM_EMOJI,
+    FALLBACK_PACING,
     GH_SECONDARY_BASE,
     GH_TRANSIENT_BASE,
     GH_TRANSIENT_TRIES,
@@ -32,6 +34,14 @@ from .constants import (
     OPEN_PR_PAGE,
     TAUCETI,
 )
+
+
+def fallback():
+    """Pace the direct reads that replace a state service read which just failed (see
+    github_state.fallback); every other read goes out unpaced."""
+    from .github_state import fallback as state_fallback
+
+    return state_fallback()
 
 
 def validate_github_account(value: str) -> str:
@@ -386,13 +396,26 @@ def token_scopes() -> frozenset[str] | None:
 
     if current() is not None:
         return None
-    try:
-        r = gh_run(["gh", "api", "--include", "user"])
-    except (OSError, subprocess.SubprocessError):
-        return None  # gh missing or not executable: unknown, as documented
-    if r.returncode != 0:
+
+    def fetch():
+        try:
+            r = gh_run(["gh", "api", "--include", "user"])
+        except (OSError, subprocess.SubprocessError):
+            return None  # gh missing or not executable: unknown, as documented
+        if r.returncode != 0:
+            return None  # A failed read is never shared.
+        scopes = parse_oauth_scopes(r.stdout or "")
+        return {"scopes": None if scopes is None else sorted(scopes)}
+
+    # A credential's scopes change only when it is reissued, which changes the shared key, so
+    # every round on the host need not ask again.
+    value = transport.stable_read(["token_scopes"], fetch, ttl=TOKEN_SCOPES_TTL)
+    if not isinstance(value, dict) or value.get("scopes") is None:
         return None
-    return parse_oauth_scopes(r.stdout or "")
+    return frozenset(value["scopes"])
+
+
+TOKEN_SCOPES_TTL = 3600  # Seconds one credential's OAuth scopes are shared on the host.
 
 
 def workflow_scope_missing() -> bool:
@@ -696,11 +719,32 @@ def gh_run(argv: list[str], *, cwd: Path | None = None, max_wait: int | None = N
     waited = 0
     attempt = 0
     tries = 0
+    paced = 0
+    began = time.time()
     while True:
-        p = run(argv, cwd=cwd)
+        with transport.latched_pacing() if paced else contextlib.nullcontext():
+            p = run(argv, cwd=cwd)
+        if paced and FALLBACK_PACING not in (p.stderr or ""):
+            # The paced read was finally sent: its earlier refusals are not a pause of this stage.
+            transport.clear_block("fallback", began)
         if p.returncode == 0:
             return p
         text = (p.stderr or "") + "\n" + (p.stdout or "")
+        if FALLBACK_PACING in text:
+            # This host's own pacing of reads that replace a failing state service: a short local
+            # wait, not GitHub's hourly limit, so the round keeps its work and asks again.
+            nap = _gh_secondary_wait(text, 0)
+            if (
+                paced >= GH_TRANSIENT_TRIES
+                or not transport.retry_reads()
+                or (max_wait is not None and waited + nap > max_wait)
+            ):
+                return p
+            log(f"gh: fallback read pacing; retrying in {nap}s ({' '.join(argv[1:3])})")
+            time.sleep(nap)
+            waited += nap
+            paced += 1
+            continue
         kind = _gh_rate_kind(text)
         if kind is None:
             if not (_gh_transient(text) and _gh_read_only(argv)) or tries >= GH_TRANSIENT_TRIES:
@@ -859,7 +903,8 @@ class GitHub:
         available, rows = read(self.repo, "open_prs")
         if available:
             return rows
-        return transport.shared_read(["open_prs", self.repo, page], lambda: self._open_prs(page=page), ttl=15)
+        with fallback():
+            return transport.shared_read(["open_prs", self.repo, page], lambda: self._open_prs(page=page), ttl=15)
 
     def _open_prs(self, *, page: int = OPEN_PR_PAGE) -> list[dict]:
         """Every open PR, paged, in the same shape `gh pr list --json` returns (so PRInfo.from_json
@@ -921,8 +966,10 @@ class GitHub:
     def pr_list(self, fields: list[str], *, author: str | None = None, state: str = "open") -> list[dict]:
         from .github_state import read
 
+        paced = contextlib.nullcontext()  # Only an open listing asks the state service first.
         if state == "open":
             available, rows = read(self.repo, "open_prs")
+            paced = fallback()
             if available and all(all(f in row for f in fields) for row in rows):
                 return [
                     {f: row[f] for f in fields}
@@ -932,7 +979,8 @@ class GitHub:
         args = ["pr", "list", "--repo", self.repo, "--state", state, "--limit", "200", "--json", ",".join(fields)]
         if author:
             args += ["--author", author]
-        p = self._gh(args)
+        with paced:
+            p = self._gh(args)
         if p.returncode != 0:
             raise GitHubError(f"gh pr list failed: {p.stderr.strip()}")
         return json.loads(p.stdout or "[]")
@@ -1031,8 +1079,10 @@ class GitHub:
         GitHubError on failure."""
         from .github_state import read
 
+        paced = contextlib.nullcontext()  # Only an open listing asks the state service first.
         if state == "open":
             available, rows = read(repo, "open_issues")
+            paced = fallback()
             if available and all(all(f in row for f in fields) for row in rows):
                 return [
                     {f: row[f] for f in fields}
@@ -1049,7 +1099,8 @@ class GitHub:
                 raise GitHubError(f"gh issue list failed: {p.stderr.strip()}")
             return json.loads(p.stdout or "[]")
 
-        return transport.shared_read(["issue_list", repo, fields, labels, state, limit], fetch, ttl=ttl)
+        with paced:
+            return transport.shared_read(["issue_list", repo, fields, labels, state, limit], fetch, ttl=ttl)
 
     def pr_view(self, pr: int, fields: list[str]) -> dict | None:
         from .github_state import read
@@ -1057,7 +1108,8 @@ class GitHub:
         available, row = read(self.repo, "pr", number=pr)
         if available and all(f in row for f in fields):
             return {f: row[f] for f in fields}
-        p = self._gh(["pr", "view", str(pr), "--repo", self.repo, "--json", ",".join(fields)])
+        with fallback():
+            p = self._gh(["pr", "view", str(pr), "--repo", self.repo, "--json", ",".join(fields)])
         if p.returncode != 0:
             return None
         return json.loads(p.stdout or "{}")
@@ -1201,7 +1253,8 @@ class GitHub:
         available, rows = read(self.repo, "issue_comments", number=pr)
         if available:
             return rows
-        return transport.shared_read(["issue_comments", self.repo, pr], lambda: self._issue_comments(pr))
+        with fallback():
+            return transport.shared_read(["issue_comments", self.repo, pr], lambda: self._issue_comments(pr))
 
     def _query(self, query: str, **variables) -> dict | None:
         args = ["api", "graphql", "-f", f"query={query}"]
@@ -1279,7 +1332,8 @@ class GitHub:
 
         available, rows = read(self.repo, "review_comments", number=pr)
         if not available:
-            rows = transport.shared_read(["review_comments", self.repo, pr], lambda: self._review_comments(pr))
+            with fallback():
+                rows = transport.shared_read(["review_comments", self.repo, pr], lambda: self._review_comments(pr))
         if rows is not None:
             self._review_nodes.update({c["id"]: c["node_id"] for c in rows})
         return rows
@@ -1352,15 +1406,17 @@ class GitHub:
         available, row = read(self.repo, "progress", number=pr)
         if available:
             return row
+        paced = fallback()
         owner, _, name = self.repo.partition("/")
         q = (
             "query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){"
             "pullRequest(number:$pr){headRefOid state isDraft lastEditedAt labels(first:100){nodes{name}} "
             "comments{totalCount} reviewThreads(first:100){totalCount nodes{comments{totalCount}}}}}}"
         )
-        p = self._gh(
-            ["api", "graphql", "-f", f"query={q}", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"pr={pr}"]
-        )
+        with paced:
+            p = self._gh(
+                ["api", "graphql", "-f", f"query={q}", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"pr={pr}"]
+            )
         if p.returncode != 0:
             return None
         try:
@@ -1370,7 +1426,8 @@ class GitHub:
             d = payload["data"]["repository"]["pullRequest"]
             threads = d["reviewThreads"]
             if threads["totalCount"] > 100:  # beyond one page — get the exact count via REST
-                return self._pr_progress_state_rest(pr, d["headRefOid"], d.get("state"))
+                with fallback():
+                    return self._pr_progress_state_rest(pr, d["headRefOid"], d.get("state"))
             nc = d["comments"]["totalCount"] + sum(t["comments"]["totalCount"] for t in threads["nodes"])
             return {
                 "head": d["headRefOid"],
@@ -1455,6 +1512,10 @@ class GitHub:
         available, rows = read(self.repo, "reactions", id=comment_id)
         if available:
             return rows
+        with fallback():
+            return self._reactions_direct(comment_id)
+
+    def _reactions_direct(self, comment_id: int) -> list[dict] | None:
         from .github_catalog import prefer_rest, rest_collection
 
         if prefer_rest():

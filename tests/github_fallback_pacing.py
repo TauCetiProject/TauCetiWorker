@@ -62,8 +62,13 @@ class FallbackPacing(unittest.TestCase):
         for name in ("TAUCETI_GH_FALLBACK_SHARE", "TAUCETI_GH_PROXY_WAIT", "TAUCETI_GITHUB_EPHEMERAL"):
             os.environ.pop(name, None)
 
-    def run_gh(self, clock, *args, wait=False):
-        with patch.object(tr.time, "time", clock.time), patch.object(tr.time, "sleep", clock.sleep):
+    def run_gh(self, clock, *args, wait=False, fallback=True):
+        # By default the read replaces a failed state service read, the only kind that is paced.
+        with (
+            patch.object(tr.time, "time", clock.time),
+            patch.object(tr.time, "sleep", clock.sleep),
+            tr.state_fallback(fallback),
+        ):
             return tr._execute(["gh", *args], wait=wait)
 
     def sent(self):
@@ -161,7 +166,7 @@ class FallbackPacing(unittest.TestCase):
         from types import SimpleNamespace
 
         from tauceti_worker import work_units
-        from tauceti_worker.config import NoProgress
+        from tauceti_worker.config import GitHubUnavailable
         from tauceti_worker.github import gh_run
 
         os.environ.pop("GH_TOKEN", None)
@@ -183,12 +188,16 @@ class FallbackPacing(unittest.TestCase):
 
         def fix(*args):
             values["fix-7-abc"] += 1
-            return gh_run(["gh", "api", "repos/o/r"]).returncode
+            with tr.state_fallback():
+                return gh_run(["gh", "api", "repos/o/r"]).returncode
 
         with patch.object(tr.time, "time", clock.time), patch.object(tr.time, "sleep", clock.sleep):
-            with self.assertRaises(NoProgress):
+            with self.assertRaises(GitHubUnavailable) as raised:
                 work_units._run_github_stage("fix", fix, worker, None, candidate, None, False)
-            self.assertEqual(tr.blocking_event_since(clock.now - 1)["resource"], "core")
+            self.assertEqual(tr.blocking_event_since(clock.now - 1)["resource"], "fallback")
+        # A short local wait, not the hourly reset, and no "API exhausted" wording.
+        self.assertLessEqual(raised.exception.retry_at - clock.now, tr.FALLBACK_NOWAIT + 1)
+        self.assertNotIn("exhausted", str(raised.exception))
         self.assertEqual(self.sent(), [])
         self.assertEqual(values["fix-7-abc"], 3)
 
@@ -222,11 +231,12 @@ class FallbackPacing(unittest.TestCase):
         for p in results[allowed:]:
             self.assertEqual(p.returncode, 1)
             self.assertTrue(p.github_before_request)
-            self.assertIn("rate limit exceeded (graphql)", p.stderr)
+            self.assertIn("fallback read pacing (graphql)", p.stderr)
+            self.assertNotIn("rate limit", p.stderr)
         self.assertEqual(len(self.sent()), allowed)
         # The refusal is recorded so the stage pauses instead of charging the PR.
         with patch.object(tr.time, "time", clock.time):
-            self.assertEqual(tr.blocking_event_since(clock.now - 1)["resource"], "graphql")
+            self.assertEqual(tr.blocking_event_since(clock.now - 1)["resource"], "fallback")
 
     def test_rate_follows_the_accounts_remaining_quota(self):
         clock = Clock(advance=False)
@@ -328,6 +338,188 @@ class FallbackPacing(unittest.TestCase):
         self.assertEqual(self.run_gh(clock, "api", "-X", "PATCH", "repos/o/r/issues/1").returncode, 0)
         self.assertEqual(self.run_gh(clock, "api", "rate_limit").returncode, 0)
         self.assertEqual(clock.sleeps, [])
+
+    def test_a_state_service_503_is_a_short_local_wait_not_the_hourly_limit(self):
+        # 2 Dec 2026: github-state answered 503, the pacer refused a read with "API rate limit
+        # exceeded", gh_run read that as GitHub's hourly limit and every round on the host waited
+        # 10 to 20 minutes for the pacer's projected refill. GitHub had not refused the token.
+        from tauceti_worker.github import _gh_rate_kind, gh_run
+
+        clock = Clock(advance=False)
+        with patch.object(tr.time, "time", clock.time):
+            github_state._unavailable("o/r", "pr", "http_503", status=503)
+            # Many concurrent fallback readers leave the host bucket deep in debt.
+            tr.atomic(self.bucket(), {"tokens": -500, "updated": clock.now})
+        with (
+            patch.object(tr.time, "time", clock.time),
+            patch.object(tr.time, "sleep", clock.sleep),
+            github_state.fallback(),
+        ):
+            p = gh_run(["gh", "api", "repos/o/r/pulls/1"])
+            event = tr.blocking_event_since(clock.now - 1)
+        self.assertEqual(p.returncode, 1)
+        self.assertIsNone(_gh_rate_kind(p.stderr))
+        self.assertIn("fallback read pacing", p.stderr)
+        self.assertEqual(self.sent(), [])
+        # Each wait, in place and as published to the stage, is at most about a minute.
+        self.assertTrue(clock.sleeps)
+        self.assertTrue(all(nap <= tr.FALLBACK_NOWAIT + 1 for nap in clock.sleeps))
+        self.assertEqual(event["resource"], "fallback")
+        self.assertLessEqual(event["reset"] - clock.now, tr.FALLBACK_NOWAIT + 1)
+        # Nothing about the account's real quota was recorded.
+        self.assertEqual(tr.observed_budget(), {})
+
+    def test_paced_read_is_retried_in_place_once_a_slot_frees(self):
+        from tauceti_worker.github import gh_run
+
+        clock = Clock()
+        with patch.object(tr.time, "time", clock.time):
+            tr.note_fallback()
+            tr.atomic(self.bucket(), {"tokens": -50, "updated": clock.now})
+        with (
+            patch.object(tr.time, "time", clock.time),
+            patch.object(tr.time, "sleep", clock.sleep),
+            patch.object(tr.time, "monotonic", clock.time),
+            tr.state_fallback(),
+        ):
+            p = gh_run(["gh", "api", "repos/o/r/pulls/1"])
+            # The read was sent in the end, so its refusal is no reason to pause the stage.
+            self.assertIsNone(tr.blocking_event_since(0))
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(self.sent(), ["api repos/o/r/pulls/1"])
+
+    def test_a_refused_read_stays_paced_after_the_marker_expires(self):
+        from tauceti_worker.github import gh_run
+
+        clock = Clock()
+        with patch.object(tr.time, "time", clock.time):
+            tr.note_fallback()
+            tr.atomic(self.bucket(), {"tokens": -500, "updated": clock.now})
+        with (
+            patch.object(tr.time, "time", clock.time),
+            patch.object(tr.time, "sleep", clock.sleep),
+            patch.object(tr.time, "monotonic", clock.time),
+            tr.state_fallback(),
+        ):
+            gh_run(["gh", "api", "repos/o/r/pulls/1"])
+            self.assertFalse(tr.fallback_active())  # Readers waiting do not renew the marker.
+        # Every retry still drew from the indebted bucket instead of going straight out.
+        self.assertEqual(self.sent(), [])
+
+    def test_reads_that_never_asked_the_service_are_not_paced_by_its_outage(self):
+        clock = Clock(advance=False)
+        with patch.object(tr.time, "time", clock.time):
+            github_state._unavailable("o/r", "pr", "http_503", status=503)
+            tr.atomic(self.bucket(), {"tokens": -1000, "updated": clock.now})
+        # An ordinary read (an engine probe, an agent's gh) and a deliberately direct fresh check.
+        self.assertEqual(self.run_gh(clock, "api", "repos/o/r/pulls/1", fallback=False).returncode, 0)
+        with tr.read_context(fresh=True, direct=True):
+            self.assertEqual(self.run_gh(clock, "api", "repos/o/r/pulls/2").returncode, 0)
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_only_a_service_failure_marks_the_replacing_reads(self):
+        github_state._last_failure.set(None)
+        with github_state.fallback():
+            self.assertFalse(tr.state_fallback_reads())
+        github_state._unavailable("o/r", "pr", "coverage_unavailable")
+        with github_state.fallback():
+            self.assertFalse(tr.state_fallback_reads())
+        github_state._unavailable("o/r", "pr", "timeout")
+        with github_state.fallback():
+            self.assertTrue(tr.state_fallback_reads())
+        self.assertFalse(tr.state_fallback_reads())
+
+
+class CredentialFacts(unittest.TestCase):
+    """The login and OAuth scopes of a credential are asked once per host, not once per round."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.log = root / "sent"
+        fake = root / "fake-gh"
+        fake.write_text(
+            "#!/bin/sh\n"
+            f'echo "$@" >> {self.log}\n'
+            'if [ "$2" = "--include" ]; then printf "HTTP/2.0 200 OK\\nX-Oauth-Scopes: repo, workflow\\n\\n"; fi\n'
+            'printf \'{"login":"%s","id":7}\\n\' "$FAKE_LOGIN"\n'
+        )
+        fake.chmod(0o700)
+        env = {
+            "GH_TOKEN": "fake-private-token",
+            "GH_HOST": "github.com",
+            "TAUCETI_GITHUB_SHARED_DIR": str(root / "shared"),
+            "TAUCETI_WORKER_ID": "test",
+            "TAUCETI_REAL_GH": str(fake),
+            "FAKE_LOGIN": "fleet-bot",
+        }
+        patcher = patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def sent(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def pin(self, login="fleet-bot"):
+        os.environ.update(
+            _TAUCETI_PINNED_GITHUB_ACCOUNT=login,
+            TAUCETI_GITHUB_ACCOUNT=login,
+            _TAUCETI_PINNED_GITHUB_SCOPE=tr.scope(),
+        )
+
+    def test_plain_user_read_is_shared_for_a_pinned_credential(self):
+        self.pin()
+        for _ in range(3):
+            with tr.read_context(fresh=True):
+                p = tr.migrated_identity(["api", "user"])
+            self.assertEqual(p.returncode, 0)
+            self.assertEqual(json.loads(p.stdout), {"login": "fleet-bot", "id": 7})
+        self.assertEqual(self.sent(), ["api user"])
+
+    def test_plain_user_read_is_not_answered_without_a_verified_pin(self):
+        self.assertIsNone(tr.migrated_identity(["api", "user"]))
+        self.pin()
+        os.environ["_TAUCETI_PINNED_GITHUB_SCOPE"] = "another-credential"
+        self.assertIsNone(tr.migrated_identity(["api", "user"]))
+        self.assertEqual(self.sent(), [])
+
+    def test_an_answer_naming_another_account_is_never_shared(self):
+        self.pin()
+        os.environ["FAKE_LOGIN"] = "someone-else"
+        self.assertEqual(tr.migrated_identity(["api", "user"]).returncode, 0)
+        self.assertEqual(tr.migrated_identity(["api", "user"]).returncode, 0)
+        self.assertEqual(self.sent(), ["api user", "api user"])
+
+    def test_a_failed_user_read_is_returned_not_sent_again(self):
+        self.pin()
+        os.environ["FAKE_LOGIN"] = "someone-else"
+        p = tr.migrated_identity(["api", "user"])
+        self.assertEqual(json.loads(p.stdout)["login"], "someone-else")
+        self.assertEqual(self.sent(), ["api user"])
+
+    def test_plain_user_read_is_shared_while_a_review_app_publishes(self):
+        from tauceti_worker import review_app
+
+        self.pin()
+        env = {review_app.DIR_ENV: "/app", review_app.PUBLISH_ENV: "1", review_app.LOGIN_ENV: "poster[bot]"}
+        with patch.dict(os.environ, env):
+            for _ in range(2):
+                self.assertEqual(json.loads(tr.migrated_identity(["api", "user"]).stdout)["login"], "fleet-bot")
+        self.assertEqual(self.sent(), ["api user"])
+
+    def test_token_scopes_are_shared_per_credential(self):
+        from tauceti_worker import github
+
+        for _ in range(3):
+            with tr.read_context(fresh=True, revision="abc"):
+                self.assertEqual(github.token_scopes(), frozenset({"repo", "workflow"}))
+        self.assertEqual(self.sent(), ["api --include user"])
+        # A reissued token is another credential and asks again.
+        os.environ["GH_TOKEN"] = "fake-reissued-token"
+        self.assertEqual(github.token_scopes(), frozenset({"repo", "workflow"}))
+        self.assertEqual(len(self.sent()), 2)
 
 
 if __name__ == "__main__":
