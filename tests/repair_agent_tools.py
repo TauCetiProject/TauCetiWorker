@@ -323,7 +323,7 @@ class LeanJobs(Fixture):
                 text = ast.unparse(node)
                 off = any(k.arg == "cap_jobs" and ast.unparse(k.value) == "False" for k in node.keywords)
                 (opted_out if off else builds).append(text)
-        self.assertEqual(len(opted_out), 4, opted_out)
+        self.assertEqual(len(opted_out), 6, opted_out)
         self.assertFalse([t for t in opted_out if "'build'" in t], opted_out)
         self.assertTrue([t for t in builds if "'build'" in t and "verify-build.log" in t], builds)
         self.assertTrue([t for t in builds if "'build'" in t and "'build.log'" in t], builds)

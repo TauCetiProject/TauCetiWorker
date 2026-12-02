@@ -26,6 +26,7 @@ this is not yet a security boundary (step 6 of the plan).
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -324,6 +325,31 @@ def open_for_writing():
     return found
 
 
+MFD_CLOEXEC = getattr(os, "MFD_CLOEXEC", 0x1)  # <linux/memfd.h>
+MFD_HUGETLB = getattr(os, "MFD_HUGETLB", 0x4)
+
+
+def _memfd_create(name, flags):
+    """`os.memfd_create`, or the same libc call where this Python was built without it (uv's
+    CPython 3.14.6 on some Linux hosts): without a memfd probe `_Scan` never learns the internal
+    shmem mount, and every memfd a process holds reads as a busy inode on every device."""
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, flags)
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    create = getattr(libc, "memfd_create", None)  # glibc 2.27 and later, musl 1.1.20 and later
+    if create is None:
+        raise OSError(errno.ENOSYS, "memfd_create is unavailable")
+    create.argtypes = (ctypes.c_char_p, ctypes.c_uint)
+    create.restype = ctypes.c_int
+    fd = create(name.encode(), flags)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
 class _Scan:
     """What one `/proc` scan learns once from descriptors of our own."""
 
@@ -342,9 +368,9 @@ class _Scan:
             opened.append(os.eventfd(0))
         # A memfd lives on the kernel's internal shmem mount, which no path reaches either; a
         # huge-page memfd on the internal hugetlbfs mount of the default page size.
-        for flags in ("", "MFD_HUGETLB"):
+        for flags in (MFD_CLOEXEC, MFD_CLOEXEC | MFD_HUGETLB):
             with contextlib.suppress(OSError, AttributeError):
-                opened.append(os.memfd_create("tauceti-scan", os.MFD_CLOEXEC | (getattr(os, flags) if flags else 0)))
+                opened.append(_memfd_create("tauceti-scan", flags))
         for fd in opened:
             fields = _fdinfo("/proc/self", str(fd)) or {}
             if fields.get("mnt_id", "").isdigit():

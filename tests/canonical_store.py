@@ -889,6 +889,28 @@ class Canonical(unittest.TestCase):
             self.skipTest("fdinfo names no mount")
         self.assertIn(fields["mnt_id"], scan.internal)
 
+    def test_a_python_without_memfd_create_still_learns_the_memfd_mount(self):
+        # uv's CPython 3.14.6 is built without `os.memfd_create` on some Linux hosts. The scan's own
+        # memfd probe then never ran, and any memfd a process held read as busy on every device.
+        native = getattr(os, "memfd_create", None)
+        if native is not None:
+            os.close(native("probe", 0))  # The kernel has memfds: the fallback must make one too.
+            del os.memfd_create
+            self.addCleanup(setattr, os, "memfd_create", native)
+        try:
+            mem = canonical._memfd_create("desktop", 0)
+        except OSError as error:
+            if native is not None:
+                raise
+            self.skipTest(f"no memfd_create in this libc or kernel: {error}")
+        self.addCleanup(os.close, mem)
+        scan = canonical._Scan()
+        fields = canonical._fdinfo(f"/proc/{os.getpid()}", str(mem))
+        if not fields.get("mnt_id", "").isdigit():
+            self.skipTest("fdinfo names no mount on this kernel")
+        self.assertIn(fields["mnt_id"], scan.internal)
+        self.assertEqual(canonical._descriptor(f"/proc/{os.getpid()}", str(mem), scan), set())
+
     def test_a_pty_or_other_devices_inode_does_not_defer_a_staged_output(self):
         # ext4 hands a new output a small inode. The writer scan used to publish that kernel
         # inode as `(None, ino)`, busy on every device, so tmux's `/dev/ptmx` or a desktop memfd
@@ -897,10 +919,18 @@ class Canonical(unittest.TestCase):
         output = self.root / "Basic.olean"
         output.write_bytes(b"staged")
         dev, ino = output.stat().st_dev, output.stat().st_ino
-        master, slave = os.openpty()
+        try:
+            master, slave = os.openpty()
+        except FileNotFoundError:
+            # Only where the system has no pty multiplexer at all: TauCetiFleet's native CI guest
+            # (`native_runner.py`) builds a minimal /dev with no /dev/ptmx or devpts mount. Any
+            # other failure to open a pty still fails the test.
+            if os.path.lexists("/dev/ptmx"):
+                raise
+            self.skipTest("no /dev/ptmx on this system (TauCetiFleet's native runner mounts no devpts)")
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
-        mem = os.memfd_create("desktop")
+        mem = canonical._memfd_create("desktop", 0)  # also where this Python lacks os.memfd_create
         self.addCleanup(os.close, mem)
         scan = canonical._Scan()
         self.assertTrue(scan.inodes)  # The false positive is the fdinfo-inode path.
