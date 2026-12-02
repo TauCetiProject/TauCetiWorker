@@ -604,7 +604,11 @@ has a time budget holds because the service re-exposes the task.
    underscored prefix or suffix are paired as a rename), and from those the collisions (a name added
    by two or more members) and rename ripples (a name removed or renamed by one member and still
    referenced, whole word, in another member's changed files at the chain tip or in the target's
-   version of a file no member changed). Every collision and ripple is in
+   version of a file no member changed), and the base collisions (a name a member adds that the
+   chain tip also declares in a file no member adds it to, found by a whole-word `git grep` of the
+   name's last component on declaration lines and confirmed by the same line scan; usually a
+   declaration that reached `main` after the member's PR was tested, which the duplicate-declarations
+   audit would otherwise reject only after the whole-library build). Every collision and ripple is in
    `.tauceti-repair/collisions.jsonl` with line numbers; the prompt's "Likely collisions and
    renames" section lists them with member positions, PRs and files up
    to `repair_context.SECTION_LINES` bullets and points at that file for the rest. One `git
