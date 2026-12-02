@@ -301,6 +301,17 @@ CREATE TABLE IF NOT EXISTS output_provenance (
     batch_id INTEGER NOT NULL,
     recorded_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS seeded_outputs (
+    id INTEGER PRIMARY KEY,
+    batch_id INTEGER NOT NULL,
+    revision TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    toolchain TEXT NOT NULL DEFAULT '',
+    artifacts INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    recorded_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS seeded_outputs_batch ON seeded_outputs (batch_id, revision);
 CREATE TABLE IF NOT EXISTS batch_tips (
     id INTEGER PRIMARY KEY,
     batch_id INTEGER NOT NULL,

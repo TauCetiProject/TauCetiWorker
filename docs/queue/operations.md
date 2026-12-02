@@ -1531,6 +1531,21 @@ are marked incomplete; missing telemetry never changes the checker verdict. Phas
 records survive worktree collection, so further checker optimization can be guided by
 measurements rather than inferred from one combined duration.
 
+### Seed the repair cache from an operator's build
+
+`tauceti-queue seed-outputs BUILD --batch N` publishes an operator's verified build (for example a
+Mathlib bump lead's complete build of the fixed tree) to the repair cache under its commit and lists that
+commit for batch N, so the batch's repair tasks and staging runs restore it (decision 298). It refuses,
+publishing nothing, unless BUILD is a committed checkout (at `--revision` when given) with a
+platform-independent layout, `lake build --no-build` passes there, the checkout is unchanged after
+Lake writes the output map into a private cache, and every output and archive matches its trace or name
+(`repair_outputs.damaged`). The upload is the repair publication's (`repair_upload.upload`, with the
+`TAUCETI_REPAIR_CACHE_*` settings of the repair units), and the service records the seed under the
+authenticated admin's login (`POST /admin/seed-outputs`, table `seeded_outputs`, journal
+`outputs-seeded`). `--dry-run` checks and stages only. Each run writes `seed.json` and its logs to a new
+directory under `~/TauCetiQueue-data/seeds/`. Seeded outputs never count toward an attestation: the
+controller refuses any verification pool that restored a seeded revision (`_pool_problem`).
+
 ### Overlap repair publication with verification
 
 With the default `TAUCETI_REPAIR_PUBLISH=after`, a green whole-library build freezes its

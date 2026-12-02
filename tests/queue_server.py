@@ -134,6 +134,10 @@ class FakeController(FakeSource):
         self.calls.append(("request_emergency", repo, pr, actor, surface, reason))
         return {"accepted": True, "reason": "accepted", "behind": None}
 
+    def record_seeded_outputs(self, batch_id, revision, operator, *, toolchain="", artifacts=0, note=""):
+        self.calls.append(("record_seeded_outputs", batch_id, revision, operator, toolchain, artifacts, note))
+        return {"seeded": True, "batch_id": batch_id, "revision": revision, "operator": operator}
+
     def cancel_emergency(self, repo, pr, actor, *, surface):
         self.calls.append(("cancel_emergency", repo, pr, actor, surface))
         return {"cancelled": True, "reason": "cancelled"}
@@ -676,6 +680,24 @@ class ServerTest(unittest.TestCase):
         )
         self.assertEqual((status, reply["cancelled"]), (200, True))
         self.assertEqual(self.controller.calls[-1], ("cancel_emergency", TAUCETI, 42, "kim-em", "endpoint"))
+
+    def test_seed_outputs_needs_an_admin_and_records_the_login(self):
+        body = {"batch_id": 1492, "revision": "5" * 40, "toolchain": "leanprover/lean4:v4.37.0-rc1", "artifacts": 3}
+        self.assertEqual(self.request("POST", "/admin/seed-outputs", body)[0], 401)
+        self.assertEqual(self.request("POST", "/admin/seed-outputs", body, self.bearer("ghp_worker"))[0], 403)
+        for bad in ({"batch_id": "1492"}, {"batch_id": True}, {"batch_id": 0}, {"revision": 5}, {"artifacts": "3"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(
+                    self.request("POST", "/admin/seed-outputs", dict(body, **bad), self.bearer("ghp_kim"))[0], 400
+                )
+        status, reply = self.request(
+            "POST", "/admin/seed-outputs", dict(body, note="bump lead"), self.bearer("ghp_kim")
+        )
+        self.assertEqual((status, reply["seeded"], reply["operator"]), (200, True, "kim-em"))
+        self.assertEqual(
+            self.controller.calls[-1],
+            ("record_seeded_outputs", 1492, "5" * 40, "kim-em", "leanprover/lean4:v4.37.0-rc1", 3, "bump lead"),
+        )
 
     def test_import_bors_and_reconcile_approvals_endpoints(self):
         feed = {"schema": "tauceti-bors.observation/v1", "repo": TAUCETI, "batches": []}
