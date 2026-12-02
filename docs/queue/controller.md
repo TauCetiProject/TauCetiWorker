@@ -486,6 +486,26 @@ published outputs may seed a later batch's pool. A tip built before decision 202
 every batch shared, has none, so the rule holds by induction from the first clean pools. Status
 shows it as `head.attestation_problem` and `pre_rebase.attestation_problem`.
 
+Unchecked control-file lane tips (decision 299 C, `_unchecked_lane_tip`): the one exception to the
+known-good rule. A control-file lane head changes only control files and is never repaired, and its
+parallel check loses the race to its own short staging run, so under decision 174 the batch after a
+lane landing was always staged unprepared (1443, 1452, 1463, 1472 and 1485 in November and December).
+So while the head is an active lane's batch on `main`, every active member a control-file change (a
+lane batch staged as an ordinary one while the lane was off may have taken others), and CI has not
+failed its tip on the source, the next batch's pre-rebased chain is prepared on that tip as if it were known-good (`_head_tip_preparable`
+in `_pre_rebased_prepare_blocked`, `_pre_rebase_target_verified` and `_discard_unverified_pre_rebase`).
+Nothing else changes: no early staging or attested landing on a lane head, and when CI fails the lane
+tip, `_discard_unverified_pre_rebase` discards the preparation (`head-failed`) as for any head. The
+lane tip is recorded (`state:unchecked_lane_tips`) while work rests on it; if the lane batch then
+stops qualifying without landing (an emergency evicts it, it is rebuilt or removed, or the lane is
+turned off), that work is discarded too (`lane-not-landed`), a preserved preparation claim on it stops
+being current, and `_seal_from_pre_rebase` never adopts verification work whose parent tip failed CI or is
+such a lane tip (`pre-rebase-unused` with `parent-not-good`), even before the cleanup has run. Such a
+preparation is visible: journal `prepare-on-unchecked-lane-tip` (`task_id`, `lane_head`, `onto`) when
+its task is created, `unchecked_lane_tip` (the lane head's id) on its `pre-rebase-prepared` or
+`prepared` entry, counter `prepares_on_unchecked_lane_tip`, and `pre_rebase.unchecked_lane_tip` in the
+open batch's status while it is prepared or preparing there. Every other head still needs a verified tip.
+
 The attested landing (decision 200, setting `attested_landing_enabled`, default false) acts on it:
 a head's dispatch, and the next batch's early run (`_early_staging`), is sent with event
 `tauceti-bors-attested` instead of `tauceti-bors-staging` (`ci_attempts.dispatch_kind` `attested`,
