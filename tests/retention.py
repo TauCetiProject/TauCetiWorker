@@ -212,6 +212,116 @@ class Retention(unittest.TestCase):
         retention.recycle(self.cfg, now=self.clock + 30)
         self.assertTrue(private.exists())
 
+    def lake_store(self, size=64 * 1024):
+        """A young generation whose private Lake store holds one file of its own."""
+        atomic_json(self.state / "cache-generation.json", dict(started_at=self.clock))
+        own = self.state / "home/.cache/lake/artifacts/0123456789abcdef.olean"
+        own.parent.mkdir(parents=True, exist_ok=True)
+        own.write_bytes(b"x" * size)
+        return own
+
+    def cap(self, gib):
+        atomic_json(self.root / "managed" / retention.LAKE_STORE_POLICY, dict(cap_gib=gib))
+
+    def test_lake_store_past_the_host_cap_is_cleared_keeping_the_build_tree(self):
+        build = self.cache()
+        own = self.lake_store()
+        self.cap(16 * 1024 / retention.GIB)  # 16 KiB
+        retention.recycle(self.cfg, now=self.clock + 10)
+        self.assertFalse(own.exists())
+        self.assertFalse((self.state / "home/.cache/lake").exists())
+        self.assertTrue(build.exists())  # The warm build tree is not this cap's business.
+        marker = read_json(self.state / retention.LAKE_STORE_MARKER)
+        self.assertEqual(marker["verdict"], "over")
+        self.assertEqual(marker["checked_at"], self.clock + 10)
+        # The generation is unchanged: only the store was over its cap.
+        self.assertEqual(read_json(self.state / "cache-generation.json")["started_at"], self.clock)
+
+    def test_lake_store_without_a_cap_or_under_it_is_kept(self):
+        own = self.lake_store()
+        for policy in (
+            None,
+            {"cap_gib": 0},
+            {"cap_gib": "off"},
+            {"cap_gib": "many"},
+            {"cap_gib": True},
+            {"cap_gib": 1},
+        ):
+            with self.subTest(policy=policy):
+                path = self.root / "managed" / retention.LAKE_STORE_POLICY
+                path.unlink(missing_ok=True)
+                (self.state / retention.LAKE_STORE_MARKER).unlink(missing_ok=True)
+                if policy is not None:
+                    atomic_json(path, policy)
+                retention.recycle(self.cfg, now=self.clock + 10)
+                self.assertTrue(own.exists())
+        self.assertEqual(read_json(self.state / retention.LAKE_STORE_MARKER)["verdict"], "under")
+
+    def test_environment_cap_overrides_the_host_file(self):
+        own = self.lake_store()
+        self.cap(16 * 1024 / retention.GIB)
+        with patch.dict(os.environ, {"TAUCETI_LAKE_STORE_CAP_GIB": "off"}):
+            retention.recycle(self.cfg, now=self.clock + 10)
+        self.assertTrue(own.exists())
+        self.cap(1)
+        with patch.dict(os.environ, {"TAUCETI_LAKE_STORE_CAP_GIB": str(16 * 1024 / retention.GIB)}):
+            retention.recycle(self.cfg, now=self.clock + 10)
+        self.assertFalse(own.exists())
+
+    def test_lake_store_links_into_shared_stores_do_not_count_against_the_cap(self):
+        own = self.lake_store()
+        pool = self.root / "build-cache/canonical-v1/objects/fedcba9876543210.olean"
+        pool.parent.mkdir(parents=True)
+        pool.write_bytes(b"y" * (256 * 1024))
+        linked = own.with_name(pool.name)
+        os.link(pool, linked)
+        # Two names inside the store for one inode: what deleting the store frees, so it counts.
+        inner = own.with_name("aaaaaaaaaaaaaaaa.ilean")
+        os.link(own, inner)
+        own.unlink()
+        own.write_bytes(b"z" * 1024)
+        os.link(inner, own.with_name("bbbbbbbbbbbbbbbb.ilean"))
+        measured, verdict = retention.private_bytes(
+            self.state / "home/.cache/lake", limit=10 * retention.GIB, deadline=time.monotonic() + 60
+        )
+        self.assertEqual(verdict, "under")
+        self.assertGreaterEqual(measured, 64 * 1024 + 1024)
+        self.assertLess(measured, 256 * 1024)
+        self.cap(128 * 1024 / retention.GIB)  # Below the pool file, above what the store alone holds.
+        retention.recycle(self.cfg, now=self.clock + 10)
+        self.assertTrue(linked.exists())
+        self.assertTrue(pool.exists())
+
+    def test_lake_store_is_measured_at_most_every_check_interval(self):
+        own = self.lake_store()
+        self.cap(1)
+        retention.recycle(self.cfg, now=self.clock + 10)
+        self.cap(16 * 1024 / retention.GIB)
+        retention.recycle(self.cfg, now=self.clock + 10 + retention.LAKE_STORE_CHECK_SECONDS - 1)
+        self.assertTrue(own.exists())  # Measured under the old cap moments ago.
+        retention.recycle(self.cfg, now=self.clock + 10 + retention.LAKE_STORE_CHECK_SECONDS)
+        self.assertFalse(own.exists())
+
+    def test_lake_store_walk_past_its_deadline_decides_nothing(self):
+        self.lake_store()
+        measured, verdict = retention.private_bytes(
+            self.state / "home/.cache/lake", limit=1, deadline=time.monotonic() - 1
+        )
+        self.assertEqual((measured, verdict), (0, "unknown"))
+        self.cap(16 * 1024 / retention.GIB)
+        with patch.object(retention, "LAKE_STORE_WALK_SECONDS", -1):
+            retention.recycle(self.cfg, now=self.clock + 10)
+        self.assertTrue((self.state / "home/.cache/lake").exists())
+        self.assertEqual(read_json(self.state / retention.LAKE_STORE_MARKER)["verdict"], "unknown")
+
+    def test_dry_run_reports_an_over_cap_store_without_clearing_it(self):
+        own = self.lake_store()
+        self.cap(16 * 1024 / retention.GIB)
+        report = retention.recycle(self.cfg, now=self.clock + 10, dry=True)
+        self.assertTrue(own.exists())
+        self.assertFalse((self.state / retention.LAKE_STORE_MARKER).exists())
+        self.assertIn(str(self.state / "home/.cache/lake"), report["removed"])
+
     def test_critical_space_recovers_independently_and_through_hysteresis(self):
         self.clock = time.time()
         cache = self.cache()

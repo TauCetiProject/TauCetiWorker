@@ -653,6 +653,29 @@ a target larger than the reclaimable data does not trigger a fleet-wide cache wi
 Mathlib's own `cache clean` runs at most daily in the private archive store, removing stale links
 for dependency trees no longer in use so those archives cannot be perpetually re-promoted.
 
+### Capping each worker's Lake store
+
+Lake never evicts from its artifact store, and a worker's store is private (it is not safe to
+share: Lake rewrites `outputs/` mappings in place, and other workers must not restore a PR's
+outputs another worker's agent built). Most of a store is hard links into the host's build pool,
+which cost nothing, but the rest grows: outputs Lake copied because a hard link could not cross the
+shared-Mathlib overlay, what agents built, and pool artifacts the pool has since evicted, which the
+store's links keep on disk. On a host whose disk is shared with other work, set a cap:
+
+```json
+{"cap_gib": 12}
+```
+
+in `lake-store.json` in the workers state directory (`~/.local/state/tauceti/workers/` on Linux),
+or `TAUCETI_LAKE_STORE_CAP_GIB` in the environment, which overrides the file; `0` or `off` means no
+cap, the default. At a round boundary, at most every 30 minutes, retention measures the bytes of
+inodes whose every link lies in the worker's default store (what deleting it would free), in a walk
+bounded to 60 seconds. Past the cap, it deletes the store as the pressure path does, keeping the
+warm build tree; the next preparation links the pool's artifacts back in. The result is recorded in
+`<worker state>/lake-store-size.json`. An operator-supplied `LAKE_CACHE_DIR` is never measured or
+deleted. The cap bounds the store between rounds, not within one: a cold worker's first round can
+still write several GiB before the next boundary.
+
 Below 5% free space, new rounds enter `waiting-storage`, without consuming repair attempts
 or escalating failure backoff. Existing rounds continue; admission resumes automatically above
 15% free. The existing cleanup service is requested asynchronously under pressure, with a

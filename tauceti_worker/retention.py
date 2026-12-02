@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,13 @@ LIFETIME = 3 * 86400
 # Agent transcripts are the per-turn record of a round; keep a month of them. Claude prunes its own
 # (cleanupPeriodDays in the isolated settings); Codex keeps every session forever.
 TRANSCRIPT_LIFETIME = 30 * 86400
+# A worker's private Lake store (`LAKE_CACHE_DIR`) has no eviction of its own. Where the host sets a
+# cap, the store is measured at most this often at a round boundary, each walk bounded in time.
+LAKE_STORE_CHECK_SECONDS = 1800
+LAKE_STORE_WALK_SECONDS = 60.0
+LAKE_STORE_POLICY = "lake-store.json"
+LAKE_STORE_MARKER = "lake-store-size.json"
+GIB = 1024**3
 
 
 def safe(path, root):
@@ -417,6 +425,118 @@ def review_workspace(cfg):
             collect_review_scratch(cfg, fresh_report())
 
 
+def lake_store_cap(env=None):
+    """The host's cap on each worker's private Lake store, in bytes; None when unset or off.
+
+    `TAUCETI_LAKE_STORE_CAP_GIB` overrides `cap_gib` in `<workers state>/lake-store.json`, which is
+    read at every round boundary, so setting or changing it needs no restart. An invalid value is
+    logged and treated as no cap: this runs inside recycling, which must not fail on it."""
+    env = os.environ if env is None else env
+    raw = env.get("TAUCETI_LAKE_STORE_CAP_GIB")
+    source = "TAUCETI_LAKE_STORE_CAP_GIB"
+    if raw is None:
+        from .worker_manager import workers_state_dir
+
+        path = workers_state_dir() / LAKE_STORE_POLICY
+        raw = read_json(path).get("cap_gib")
+        source = f"cap_gib in {path}"
+    if raw is None or (isinstance(raw, str) and raw.strip().lower() in ("", "off")):
+        return None
+    try:
+        if isinstance(raw, bool):
+            raise ValueError
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        log(f"retention: ignoring {source}={raw!r}; it must be a non-negative number of GiB (0 or off: no cap)")
+        return None
+    return int(value * GIB) or None
+
+
+def private_bytes(root, *, limit, deadline):
+    """Allocated bytes of the inodes whose every link lies under *root*: what deleting it frees.
+
+    A file hard-linked from the shared build pool or a checkout has a link outside, so it is not
+    counted. Symlinks and other filesystems are never entered. Returns (bytes, verdict): "over"
+    once the count passes *limit* (the walk stops there), "under" after a complete walk, and
+    "unknown" when *deadline* (time.monotonic()) passed first."""
+    root = Path(root)
+    try:
+        device = root.lstat().st_dev
+    except FileNotFoundError:
+        return 0, "under"
+    total = 0
+    shared = {}  # (dev, ino) -> [links seen under root, st_nlink, bytes]
+    stack = [root]
+    while stack:
+        if time.monotonic() > deadline:
+            return total, "unknown"
+        directory = stack.pop()
+        try:
+            entries = os.scandir(directory)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        with entries:
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    if info.st_dev == device:
+                        stack.append(entry.path)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                size = getattr(info, "st_blocks", 0) * 512 or info.st_size
+                if info.st_nlink <= 1:
+                    total += size
+                    if total > limit:
+                        return total, "over"
+                else:
+                    row = shared.setdefault((info.st_dev, info.st_ino), [0, info.st_nlink, size])
+                    row[0] += 1
+    total += sum(size for seen, links, size in shared.values() if seen >= links)
+    return total, ("over" if total > limit else "under")
+
+
+def lake_store_over_cap(cfg, *, now, dry=False):
+    """The worker's private Lake store, as [(path, anchor)], when it holds more than the host's cap.
+
+    Only the default store under the worker's own home is measured (`cache_roots`), never an
+    operator-supplied `LAKE_CACHE_DIR`. Deleting it keeps the build tree: the next preparation links
+    the pool's artifacts back in, and only what the store alone held is rebuilt or copied again."""
+    cap = lake_store_cap()
+    if cap is None:
+        return []
+    lake = [(path, anchor) for path, anchor in cache_roots(cfg) if path.name == "lake"]
+    if not lake or lake[0][0].is_symlink() or not lake[0][0].is_dir():
+        return []
+    marker = cfg.state / LAKE_STORE_MARKER
+    checked = read_json(marker).get("checked_at")
+    if isinstance(checked, (int, float)) and math.isfinite(checked) and 0 <= now - checked < LAKE_STORE_CHECK_SECONDS:
+        return []
+    started = time.monotonic()
+    measured, verdict = private_bytes(lake[0][0], limit=cap, deadline=started + LAKE_STORE_WALK_SECONDS)
+    if not dry:
+        with contextlib.suppress(OSError):
+            atomic_json(
+                marker,
+                dict(checked_at=now, private_bytes=measured, verdict=verdict, cap_bytes=cap),
+            )
+    if verdict == "unknown":
+        log(f"retention: Lake store size check stopped after {LAKE_STORE_WALK_SECONDS:.0f}s; retrying later")
+        return []
+    if verdict != "over":
+        return []
+    log(
+        f"retention: {cfg.wid}'s Lake store alone holds over {measured / GIB:.1f} GiB, past the "
+        f"{cap / GIB:g} GiB cap; clearing it (the build tree stays)"
+    )
+    return lake
+
+
 def recycle(cfg, *, now=None, dry=False):
     """At a round boundary, a generation expires even if short rounds kept using it."""
     now = time.time() if now is None else now
@@ -462,7 +582,8 @@ def recycle(cfg, *, now=None, dry=False):
         and request.get("until", 0) > now
         and (not valid or request.get("requested_at", 0) > last_pressure)
     )
-    if valid and not forced and now - born < LIFETIME and not pending:
+    over_cap = lake_store_over_cap(cfg, now=now, dry=dry)
+    if valid and not forced and now - born < LIFETIME and not pending and not over_cap:
         return report
     # Deleting this worker's caches: a between-rounds relink must not be walking them.
     from .background_relink import paused
@@ -474,6 +595,8 @@ def recycle(cfg, *, now=None, dry=False):
         # These paths were renamed only after being eligible for disposal. Retry them without
         # removing younger replacement workspaces.
         for path, root in pending:
+            remove(path, root, report, dry=dry)
+        for path, root in over_cap:
             remove(path, root, report, dry=dry)
         if not valid and not forced:
             if not dry:
