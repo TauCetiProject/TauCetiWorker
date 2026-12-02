@@ -7722,6 +7722,85 @@ class StreamAudits(WorkerAudits):
     test_a_changed_lint_too_large_for_the_driver_runs_the_whole_library_lint_instead = None
 
 
+class SessionStartLints(Fixture):
+    """Decision 292, option D: the checks' style and dot-notation lints, which need no build, run on the chain
+    as the streaming build starts, and their findings join the error list the agent reads."""
+
+    BASE_FILES = WorkerAudits.BASE_FILES
+
+    def setUp(self):
+        super().setUp()
+        os.environ[repair_audit.URL_VARIABLE] = str(TOOLS_REPOSITORY)
+        self.addCleanup(os.environ.pop, repair_audit.URL_VARIABLE, None)
+
+    def errors_file(self) -> list[dict]:
+        path = self.root / "state" / "worktrees" / "task-1" / ".tauceti-repair" / "errors.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_the_lints_return_the_checks_findings_without_a_build(self):
+        (self.stub_dir / "style-findings").write_text(
+            "TauCeti/Three.lean: Copyright too short!\nerror: TauCeti/Two.lean:1: Line too long\n"
+        )
+        (self.stub_dir / "dot-notation-findings").write_text(
+            "TauCeti/Three.lean:2:0: error: dot-notation namespace lint: TauCeti.Nat.z puts a Mathlib type's namespace\n"
+        )
+        cfg = self.config()
+        logdir = cfg.root / "logs"
+        record = repair_audit.source_lints(
+            self.content.clone, repair.lake_env(cfg.root), tools_root=cfg.root / "tools", logdir=logdir
+        )
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual((record["style_lint"]["findings"], record["dot_notation"]["findings"]), (2, 1))
+        self.assertEqual(
+            {(d["kind"], d.get("linter")) for d in record["diagnostics"]}, {("lint", "style"), ("lint", "dot-notation")}
+        )
+        self.assertTrue((logdir / "session-lint-style.log").exists())
+        self.assertTrue((logdir / "session-lint-dot-notation.log").exists())
+        # Neither needs the candidate's build: no audit, environment lint or Lake build ran.
+        self.assertFalse((self.stub_dir / "audit-runs.log").exists())
+        self.assertFalse((self.stub_dir / "lint-runs.log").exists())
+        self.assertEqual(list((cfg.root / "tools" / repair_audit.VERIFIER_DIR).iterdir()), [], "verifier removed")
+
+    def test_an_unreadable_pin_leaves_them_unavailable(self):
+        commit(self.content.clone, "no pin", {"tauceti.toml": "[tools]\n"})
+        cfg = self.config()
+        record = repair_audit.source_lints(
+            self.content.clone, repair.lake_env(cfg.root), tools_root=cfg.root / "tools", logdir=cfg.root / "logs"
+        )
+        self.assertEqual(record["status"], "unavailable", record)
+        self.assertEqual(record["diagnostics"], [])
+
+    def test_they_run_as_the_build_streams_and_the_agent_is_told(self):
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertEqual(outcome["stream_build"]["source_lints"]["status"], "passed")
+        logs = self.root / "state" / "tasks" / "1" / "logs"
+        self.assertTrue((logs / "session-lint-style.log").exists())
+        self.assertTrue((logs / "session-lint-dot-notation.log").exists())
+        prompt = self.agent_calls()[0]["prompt"]
+        self.assertIn("the worker also ran the style lint and the dot-notation lint on this chain", prompt)
+        # The checks after the session ran the style lint again.
+        self.assertGreaterEqual(len((self.stub_dir / "style-runs.log").read_text().splitlines()), 2)
+
+    def test_their_findings_join_the_error_list_once(self):
+        finding = {
+            "kind": "lint",
+            "module": "TauCeti.Two",
+            "path": "TauCeti/Two.lean",
+            "message": "error: TauCeti/Two.lean:1: Line too long",
+            "linter": "style",
+        }
+        record = {"status": "failed", "diagnostics": [finding], "seconds": 1.0}
+        with patch.object(repair_audit, "source_lints", lambda *a, **k: json.loads(json.dumps(record))):
+            cfg = self.config(keep_worktree=True)
+            outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertEqual(outcome["stream_build"]["source_lints"], {"status": "failed", "seconds": 1.0})
+        lint = [e for e in self.errors_file() if e.get("kind") == "lint"]
+        self.assertEqual([(e["module"], e["member"]) for e in lint], [("TauCeti.Two", f"{PROJECT}#2")])
+
+
 class BuildScript(unittest.TestCase):
     """The agent's scoped build, ``.tauceti-repair/build``, on a small fixture library with a fake ``lake``
     on PATH that records its arguments and exits with ``FAKE_LAKE_STATUS``."""

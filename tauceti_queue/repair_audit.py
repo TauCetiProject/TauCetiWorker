@@ -684,6 +684,110 @@ def remove_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def pinned_scripts(worktree: Path, tools_root: Path, verifier: Path, record: dict) -> tuple[Path, str]:
+    """The pinned TauCetiTools scripts with the policy files, materialized into ``verifier/scripts``, and
+    the pin's exact commit; ``record`` gets the pin, the policy commit and the timings. The pin and policy
+    files come from the task's policy commit (`main`), as staging takes them, when the controller named
+    one; otherwise, and when it cannot be read, from the worktree. Raises ``Unavailable``."""
+    setup_started = time.monotonic()
+    source = worktree
+    policy_commit = (read_settings(worktree) or {}).get("policy_commit")
+    if policy_commit:
+        try:
+            source = policy_tree(worktree, policy_commit, tools_root)
+            record["policy_commit"] = policy_commit
+        except Unavailable as error:
+            record["policy_error"] = str(error)
+    try:
+        repo, ref = tools_pin(source)
+        record["tools"] = f"{repo}@{ref}"
+        checkout = tools_checkout(tools_root, repo, ref)
+        ref = checkout.name  # the exact commit, which keys the compiled drivers
+        record["tools_commit"] = f"{repo}@{ref}"
+        record["tools_seconds"] = round(time.monotonic() - setup_started, 3)
+        materialize_started = time.monotonic()
+        scripts = materialize(checkout, source, verifier / "scripts")
+    finally:
+        if source != worktree:
+            shutil.rmtree(source, ignore_errors=True)
+    record["materialize_seconds"] = round(time.monotonic() - materialize_started, 3)
+    return scripts, ref
+
+
+def source_lint_jobs(worktree: Path, scripts: Path) -> list[tuple]:
+    """The style lint and the dot-notation lint, as `_check`'s jobs: both read only the source text (and
+    Mathlib's), so they need no build of the candidate. The style lint may build Mathlib's lint-style
+    executable, so its build outputs stay writable."""
+    project = {"TAUCETI_PROJECT_ROOT": worktree, "TAUCETI_TRUSTED_SCRIPTS": scripts, "LINT_CHANGED_ONLY": "0"}
+    dot_notation = [
+        "python3",
+        scripts / "lint-dot-notation.py",
+        "--baseline",
+        scripts / "lint-dot-notation-baseline.txt",
+    ]
+    dot_notation += ["--mathlib-root", ".lake/packages/mathlib/Mathlib", "--source-root", "TauCeti"]
+    return [
+        ("style_lint", "lint", ["bash", scripts / "lint-style.sh"], project, "lint-style.log", False),
+        ("dot_notation", "lint", dot_notation, None, "lint-dot-notation.log", False),
+    ]
+
+
+SESSION_LOG_PREFIX = "session-"  # the session-start lints' logs, beside the checks' own
+
+
+def source_lints(worktree: Path, env: dict, *, tools_root: Path, logdir: Path, timeout: float | None = None) -> dict:
+    """The style and dot-notation lints of the checks, run on the chain as the agent's session starts
+    (decision 292, option D), so the agent sees their findings while the build streams rather than after
+    its first check run. They need no build, take no lock (the streaming build holds the build lock, and
+    the heavy-check lock is for the import-heavy checks) and run in the sandbox with the checks' pinned
+    scripts. The record has ``check``'s shape: ``status`` (``passed``, ``failed`` with ``diagnostics``,
+    or ``unavailable`` with ``reason``) and one entry per lint. The checks still run both lints."""
+    started = time.monotonic()
+    record: dict = {"status": "passed", "diagnostics": []}
+    verifier_root = tools_root / VERIFIER_DIR
+    try:
+        verifier_root.mkdir(parents=True, exist_ok=True)
+        verifier = Path(tempfile.mkdtemp(prefix="source-lints-", dir=verifier_root))
+    except OSError as error:
+        return record | {"status": "unavailable", "reason": str(error)}
+    try:
+        try:
+            scripts, _ = pinned_scripts(worktree, tools_root, verifier, record)
+        except (Unavailable, OSError, subprocess.SubprocessError) as error:
+            record.update(status="unavailable", reason=str(error), seconds=round(time.monotonic() - started, 1))
+            return record
+        jobs = source_lint_jobs(worktree, scripts)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = [
+                pool.submit(
+                    _sandboxed,
+                    argv,
+                    worktree,
+                    env,
+                    extra,
+                    logdir / (SESSION_LOG_PREFIX + log),
+                    timeout,
+                    read_only_build=read_only,
+                    ro_binds=(verifier,),
+                    cap_jobs=False,
+                )
+                for _, _, argv, extra, log, read_only in jobs
+            ]
+            runs = {job[0]: future.result() for job, future in zip(jobs, futures, strict=True)}
+        for name, kind, _, _, log, _ in jobs:
+            found = findings_of(kind, log.removesuffix(".log"), runs[name])
+            record[name] = {k: v for k, v in runs[name].items() if k != "output"} | {"findings": len(found)}
+            record["diagnostics"] += found
+    except (repair_sandbox.SandboxUnavailable, OSError) as error:
+        record.update(status="unavailable", reason=str(error), seconds=round(time.monotonic() - started, 1))
+        return record
+    finally:
+        remove_tree(verifier)
+    record["status"] = "failed" if record["diagnostics"] else "passed"
+    record["seconds"] = round(time.monotonic() - started, 1)
+    return record
+
+
 def changed_modules(worktree: Path, base: str) -> list[str]:
     """``lint-scope.sh``'s module list: the TauCeti modules changed between ``base`` and HEAD (no rename
     detection, deletions left out)."""
@@ -777,32 +881,9 @@ def _check(
     if work.is_symlink():
         work.unlink()
     work.mkdir(parents=True, exist_ok=True)
-    setup_started = time.monotonic()
     record["sandbox"] = not repair_sandbox.disabled(env)
     try:
-        # The pin and policy files come from the task's policy commit (`main`), as staging takes them,
-        # when the controller named one; otherwise, and when it cannot be read, from the worktree.
-        source = worktree
-        policy_commit = (read_settings(worktree) or {}).get("policy_commit")
-        if policy_commit:
-            try:
-                source = policy_tree(worktree, policy_commit, tools_root)
-                record["policy_commit"] = policy_commit
-            except Unavailable as error:
-                record["policy_error"] = str(error)
-        try:
-            repo, ref = tools_pin(source)
-            record["tools"] = f"{repo}@{ref}"
-            checkout = tools_checkout(tools_root, repo, ref)
-            ref = checkout.name  # the exact commit, which keys the compiled drivers
-            record["tools_commit"] = f"{repo}@{ref}"
-            record["tools_seconds"] = round(time.monotonic() - setup_started, 3)
-            materialize_started = time.monotonic()
-            scripts = materialize(checkout, source, verifier / "scripts")
-        finally:
-            if source != worktree:
-                shutil.rmtree(source, ignore_errors=True)
-        record["materialize_seconds"] = round(time.monotonic() - materialize_started, 3)
+        scripts, ref = pinned_scripts(worktree, tools_root, verifier, record)
         # The first lint covers the changed modules (staging's PR preflight scope). It misses findings
         # in unchanged declarations, such as a new simp lemma breaking an old one's simp normal form,
         # so a round that finds nothing ends with the whole-library lint below.
@@ -886,15 +967,7 @@ def _check(
         lint_env.pop("LINT_ENV_INPUTS", None)
         if changed_inputs is not None:
             lint_env["LINT_ENV_INPUTS"] = changed_inputs
-    dot_notation = [
-        "python3",
-        scripts / "lint-dot-notation.py",
-        "--baseline",
-        scripts / "lint-dot-notation-baseline.txt",
-    ]
-    dot_notation += ["--mathlib-root", ".lake/packages/mathlib/Mathlib", "--source-root", "TauCeti"]
-    # (record key, finding kind, argv, sandbox environment, log, build outputs read-only). The
-    # style lint may build Mathlib's lint-style executable, so its build outputs stay writable.
+    # (record key, finding kind, argv, sandbox environment, log, build outputs read-only).
     jobs = [
         (
             "audit",
@@ -913,8 +986,7 @@ def _check(
             "module-system.log",
             True,
         ),
-        ("style_lint", "lint", ["bash", scripts / "lint-style.sh"], project, "lint-style.log", False),
-        ("dot_notation", "lint", dot_notation, None, "lint-dot-notation.log", False),
+        *source_lint_jobs(worktree, scripts),
     ]
     # The audit and the lints together, then the whole-library lint: one worker on the host at a time.
     try:

@@ -1548,6 +1548,9 @@ def admission_verification(task: Task, tip: str, outcome: dict, stream_findings:
 
 
 ARTIFACT_ANCESTORS = 50  # first-parent ancestors of the build revision asked for a published cache mapping
+# The session-start style and dot-notation lints (``repair_audit.source_lints``): 70 to 160 s and 20 to 35 s
+# in the checks on tauchonki2. A lint past this is stopped; the checks after the session run it again.
+SOURCE_LINT_TIMEOUT_SECONDS = 900
 
 
 def pre_rebased(task: Task) -> dict | None:
@@ -3544,6 +3547,18 @@ def _run_task(
                     logdir=logdir,
                     lake=tuple(cfg.lake),
                     timeout=cfg.build_timeout,
+                )
+                if cfg.worker_audits
+                else None,
+                # The checks' style and dot-notation lints need no build: run them as the build starts, so
+                # the agent sees their findings in the error list (decision 292, option D).
+                source_lints=functools.partial(
+                    repair_audit.source_lints,
+                    worktree,
+                    env_lake,
+                    tools_root=tools_root,
+                    logdir=logdir,
+                    timeout=SOURCE_LINT_TIMEOUT_SECONDS,
                 )
                 if cfg.worker_audits
                 else None,
