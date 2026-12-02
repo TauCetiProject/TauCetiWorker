@@ -835,8 +835,8 @@ class Canonical(unittest.TestCase):
 
         writable = "flags:\t0100002\nmnt_id:\t{}\nino:\t{}\n"
         self.assertEqual(fd(f"flags:\t0100000\nmnt_id:\t{mount}\nino:\t{ino}\n"), set())  # Read-only.
-        # Proven regular file, stat inode == kernel inode: busy on this device only.
-        self.assertEqual(fd(writable.format(mount, ino)), {(dev, ino)})
+        # A regular file stays busy on any device: overlayfs shows one file with two `st_dev`s.
+        self.assertEqual(fd(writable.format(mount, ino)), {(dev, ino), (None, ino)})
         self.assertEqual(fd(writable.format("14", ino)), set())  # Pipes and sockets never count.
         # The original false positive: read-only output O (inode 5) before the read, writable lock
         # L (inode 6) at the read and after it. Only L is busy.
@@ -850,7 +850,6 @@ class Canonical(unittest.TestCase):
             found = fd(writable.format(mount, 42))
         self.assertTrue(busy(found, (10, 42)))
         self.assertTrue(busy(found, (20, 42)))
-        self.assertNotIn((None, 42), found)
         # NFS without 64-bit inode numbers: the kernel inode is not the reported `st_ino`, and the
         # pin supplies the reported one.
         kernel = (1 << 32) + 3
@@ -881,7 +880,8 @@ class Canonical(unittest.TestCase):
     def test_a_pty_or_other_devices_inode_does_not_defer_a_staged_output(self):
         # ext4 hands a new output a small inode. The writer scan used to publish that kernel
         # inode as `(None, ino)`, busy on every device, so tmux's `/dev/ptmx` or a desktop memfd
-        # deferred the output ("in use or changed") and the agent never started.
+        # deferred the output ("in use or changed") and the agent never started. A pty is proven
+        # a device node; a memfd is on the kernel's internal shmem mount, like a pipe.
         output = self.root / "Basic.olean"
         output.write_bytes(b"staged")
         dev, ino = output.stat().st_dev, output.stat().st_ino
@@ -916,13 +916,12 @@ class Canonical(unittest.TestCase):
         info = os.fstat(mem)
         fields = canonical._fdinfo(f"/proc/{os.getpid()}", str(mem))
         self.assertTrue(int(fields["flags"], 8) & (os.O_WRONLY | os.O_RDWR))
-        self.assertNotIn(fields["mnt_id"], scan.internal)
+        self.assertIn(fields["mnt_id"], scan.internal)
         self.assertTrue(stat.S_ISREG(info.st_mode))
         self.assertNotEqual(info.st_dev, dev)
         found = canonical._descriptor(f"/proc/{os.getpid()}", str(mem), scan)
-        self.assertNotIn((None, info.st_ino), found)
+        self.assertEqual(found, set())
         self.assertFalse(colliding(found, info.st_ino))
-        self.assertTrue(canonical.Guard(writable=found).busy(info))  # The memfd itself still blocks.
 
         # The same collision, injected: the fd entry points at the pty, and its proven pin
         # reuses the staged output's inode number on another device.
@@ -955,11 +954,12 @@ class Canonical(unittest.TestCase):
             found = describe()
         self.assertNotIn((None, ino), found)
         self.assertTrue(canonical.Guard(writable=found).busy(output.stat()))
+        # A proven regular file elsewhere keeps the wildcard: an overlayfs file has one `st_dev`
+        # through its merged path and another through the layer it lives on.
         with pinned(stat.S_IFREG, dev + 1):
             found = describe()
-        self.assertEqual(found, {(dev + 1, ino)})
-        self.assertFalse(canonical.Guard(writable=found).busy(output.stat()))
-        self.assertTrue(canonical.Guard(writable=found).busy(SimpleNamespace(st_dev=dev + 1, st_ino=ino)))
+        self.assertEqual(found, {(dev + 1, ino), (None, ino)})
+        self.assertTrue(canonical.Guard(writable=found).busy(output.stat()))
         # No proven device: stay cautious, including for the staged output.
         with patch.object(canonical, "_pin", return_value=None):
             found = describe()
