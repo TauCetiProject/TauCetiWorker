@@ -225,6 +225,8 @@ with tempfile.TemporaryDirectory() as d:
             "GIT_CONFIG_GLOBAL",
         )
     }
+    (src_home / ".gemini" / "antigravity-cli" / "jetski_state.pbtxt").write_text("state")
+    (src_home / ".gemini" / "antigravity-cli" / "jetbox_summaries_proto.pb").write_bytes(b"personal-summaries")
     iso_env["HOME"] = str(src_home)
     with (
         patch.dict(os.environ, iso_env, clear=True),
@@ -242,6 +244,11 @@ with tempfile.TemporaryDirectory() as d:
             == str(src_home / ".gemini" / "antigravity-cli")
             and stat.S_IMODE((iso_target / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").stat().st_mode)
             == 0o600,
+        )
+        check(
+            "isolate_home copies login metadata but not the conversation-summary store",
+            (iso_target / ".gemini" / "antigravity-cli" / "jetski_state.pbtxt").read_text() == "state"
+            and not (iso_target / ".gemini" / "antigravity-cli" / "jetbox_summaries_proto.pb").exists(),
         )
         # mirror_creds updates iso_agy antigravity-oauth-token when source rotates
         (src_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
@@ -607,6 +614,7 @@ with tempfile.TemporaryDirectory() as d:
     cfg_tok = replace(tc.Config.resolve("w-agy-tok"), state=base / "state", home=base / "worker_home")
     (token_dir / "antigravity-oauth-token").write_text('{"token":{"access_token":"file-tok"}}', encoding="utf-8")
     (token_dir / "jetski_state.pbtxt").write_text("state-meta", encoding="utf-8")
+    (token_dir / "jetbox_summaries_proto.pb").write_bytes(b"personal-summaries")
     with (
         patch.dict(os.environ, {"TAUCETI_AGY_HOME": str(base / "agy_home")}),
         patch.object(agents, "_agy_keyring_token", side_effect=AssertionError("should not touch keyring")),
@@ -668,6 +676,10 @@ with tempfile.TemporaryDirectory() as d:
                 and stat.S_IMODE((staged_home / "jetski_state.pbtxt").stat().st_mode) == 0o644
                 and staged_tok_data["token"]["access_token"] == "staged-tok"
                 and "refresh_token" not in staged_tok_data["token"],
+            )
+            check(
+                "_stage_agy_creds_for_bubble does not stage the conversation-summary store",
+                not (staged_home / "jetbox_summaries_proto.pb").exists(),
             )
         finally:
             shutil.rmtree(seed_root, ignore_errors=True)

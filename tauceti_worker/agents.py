@@ -2380,7 +2380,9 @@ AGY_BUBBLE_DOMAINS = (
     "jetski-webchannel.googleapis.com",
 )
 _AGY_BUBBLE_MIN_TOKEN_TTL_S = 2700
-_AGY_STAGE_META_FILES = ("installation_id", "jetski_state.pbtxt", "jetbox_summaries_proto.pb")
+# Login metadata only. Never add jetbox_summaries_proto.pb (the operator's conversation-summary
+# store) or conversations/: they hold personal session history, not login state.
+_AGY_STAGE_META_FILES = ("installation_id", "jetski_state.pbtxt")
 
 
 def bubble_supports_allow_domain() -> bool:
