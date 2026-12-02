@@ -487,8 +487,11 @@ class Unchanged(RoundHarness):
     def test_a_name_that_is_no_area_or_umbrella_stops_the_round_before_its_survey(self):
         # Issue 1164: the agent authored in the area meant, while backpressure counted the typo.
         self.roadmap_only.return_value = "Topolgy"
-        with patch("tauceti_worker.github_state.read_survey") as query, self.assertRaisesRegex(
-            Die, r"--roadmap-only 'Topolgy' names no roadmap area or umbrella .*did you mean Topology\?"
+        with (
+            patch("tauceti_worker.github_state.read_survey") as query,
+            self.assertRaisesRegex(
+                Die, r"--roadmap-only 'Topolgy' names no roadmap area or umbrella .*did you mean Topology\?"
+            ),
         ):
             run_round(self.w, self.opts)
         query.assert_not_called()
