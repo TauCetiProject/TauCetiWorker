@@ -919,7 +919,15 @@ class Canonical(unittest.TestCase):
         output = self.root / "Basic.olean"
         output.write_bytes(b"staged")
         dev, ino = output.stat().st_dev, output.stat().st_ino
-        master, slave = os.openpty()
+        try:
+            master, slave = os.openpty()
+        except FileNotFoundError:
+            # Only where the system has no pty multiplexer at all: TauCetiFleet's native CI guest
+            # (`native_runner.py`) builds a minimal /dev with no /dev/ptmx or devpts mount. Any
+            # other failure to open a pty still fails the test.
+            if os.path.lexists("/dev/ptmx"):
+                raise
+            self.skipTest("no /dev/ptmx on this system (TauCetiFleet's native runner mounts no devpts)")
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
         mem = canonical._memfd_create("desktop", 0)  # also where this Python lacks os.memfd_create
