@@ -860,7 +860,6 @@ def project(
                 "prepare_quiet_seconds",
                 "prepare_open_batches",
                 "pre_rebase_enabled",
-                "pre_rebase_overlap_enabled",
                 "prepare_pre_rebased",
                 "parallel_check_enabled",
                 "early_staging_enabled",
