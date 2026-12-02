@@ -996,6 +996,13 @@ def parse_lake_build_log(text: str) -> dict:
 
 
 MAPPING_MISSING = "outputs not found for revision"  # lake's message for a revision the service has no mapping for
+# The unaudited scope: the public service under `--repo <repository>-unaudited`, where a staging run whose
+# build passed but whose audits or lints failed publishes the outputs it built (TauCetiTools pr-build.yml,
+# publish-unaudited-candidate-cache). Candidate code built them in CI's sandbox and no audit passed on them,
+# so they have the repair cache's trust, not the public cache's: a fetch from here is a pool seed
+# (`_note_seed`), never exempt like a public one.
+UNAUDITED_SERVICE = "tauceti-unaudited"
+UNAUDITED_SUFFIX = "-unaudited"
 
 
 def _fetch_mapping(
@@ -1020,7 +1027,11 @@ def _fetch_mapping(
     public = service == CACHE_SERVICE
     log = logdir / (f"cache-get-{revision[:12]}.log" if public else f"cache-get-{service}-{revision[:12]}.log")
     offset = log.stat().st_size if log.exists() else 0
-    argv = [*lake, "cache", "get", "--service", service, "--repo", repository, f"--rev={revision}"]
+    if service == UNAUDITED_SERVICE:
+        lake_service, scope = CACHE_SERVICE or "tauceti-public", repository + UNAUDITED_SUFFIX
+    else:
+        lake_service, scope = service, repository
+    argv = [*lake, "cache", "get", "--service", lake_service, "--repo", scope, f"--rev={revision}"]
     if mappings_only:
         argv.append("--mappings-only")
     fetch = run_logged(

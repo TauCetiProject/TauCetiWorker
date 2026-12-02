@@ -424,7 +424,16 @@ has a time budget holds because the service re-exposes the task.
    of them, then for the task's `tip`, `onto` and `base` (`repair_publish.warm`, without repeats). All
    are tried, not only the first that answers: Lake keys outputs by input trace, so each mapping adds
    the artifacts of its own tree and a nearly identical tree's outputs serve nearly completely. A
-   revision without a mapping is skipped. For a `pre_rebase` the public walk then starts at the last warm
+   revision without a mapping is skipped. After the repair namespace, the worker asks the unaudited
+   scope (`repair.UNAUDITED_SERVICE`: the public service under `--repo <repository>-unaudited`) for
+   the same warm revisions except the task's base. A staging run whose build passed but whose audits or
+   lints failed publishes its outputs there (TauCetiTools pr-build.yml,
+   `publish-unaudited-candidate-cache`), so a repair of that head restores what the failed attempt
+   built instead of rebuilding it (batch 1492's repair 1867 rebuilt about 104,000 jobs on a new
+   Mathlib after attempt 517 failed only the environment lint). Those outputs have the repair cache's
+   trust, not the public cache's: a hit is a pool seed, so that verification's attestation cannot
+   stand in for staging (`Controller._pool_problem`), and the batch stages in full, warm. A miss there
+   is normal and is not logged. For a `pre_rebase` the public walk then starts at the last warm
    revision (the head's base, a `main` commit) rather than at the head's tip. The record carries `warm_attempts`
    and `warmed_from`, and the worker logs `repair outputs warmed the tree from <shas>; no published
    mapping for <shas>`. A warm hit alone makes the artifacts available. The prompt for every task kind

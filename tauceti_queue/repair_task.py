@@ -3423,10 +3423,21 @@ def _run_task(
                 )
             if artifacts.get("warm_attempts"):
                 warmed = artifacts.get("warmed_from") or []
-                missing = [a["revision"][:12] for a in artifacts["warm_attempts"] if not a["mapping_found"]]
+
+                def label(attempt: dict) -> str:
+                    unaudited = attempt.get("service") == repair.UNAUDITED_SERVICE
+                    return attempt["revision"][:12] + (" (unaudited)" if unaudited else "")
+
+                # A miss in the unaudited scope is the normal case (only a failed staging attempt publishes there).
+                missing = [
+                    label(a)
+                    for a in artifacts["warm_attempts"]
+                    if not a["mapping_found"] and a.get("service") != repair.UNAUDITED_SERVICE
+                ]
+                found = [label(a) for a in artifacts["warm_attempts"] if a["mapping_found"]]
                 log(
                     f"task {task.task_id}: repair outputs warmed the tree from "
-                    + (", ".join(r[:12] for r in warmed) if warmed else "no revision")
+                    + (", ".join(found) if warmed else "no revision")
                     + (f"; no published mapping for {', '.join(missing)}" if missing else "")
                 )
             if artifacts["cache_revision"]:

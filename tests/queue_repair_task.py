@@ -109,7 +109,8 @@ TOKEN = "worker-token"
 LAKE = r'''#!/usr/bin/env python3
 """lake stub: `cache get` succeeds unless STUB_LAKE_CACHE_FAIL=1 or the `--rev` is listed in
 STUB_LAKE_CACHE_FAIL_REVS (comma separated); from the repair namespace (`--service tauceti-repair`)
-only the revisions in STUB_LAKE_REPAIR_REVS are published. `build` fails modules containing BROKEN,
+only the revisions in STUB_LAKE_REPAIR_REVS are published, and from the unaudited scope (`--repo
+<repository>-unaudited`) only those in STUB_LAKE_UNAUDITED_REVS. `build` fails modules containing BROKEN,
 and those named in STUB_LAKE_NUMPROJ (comma separated stems) with a numeric projection, and with `-o FILE` writes an output map naming one artifact in the pool. `build --iofail` replays the
 file STUB_LAKE_BUILD_SCRIPT when set (literal lines, `sleep S`, `exit N`), the first time only. `env CMD ...`
 runs CMD, as `lake env` does."""
@@ -150,6 +151,13 @@ if args[:2] == ["build", "--iofail"] and os.environ.get("STUB_LAKE_BUILD_SCRIPT"
     sys.exit(0)
 if args[:1] == ["env"]:
     os.execvp(args[1], args[1:])
+if args[:2] == ["cache", "get"] and any(a.endswith("-unaudited") for a in args):
+    rev = next((a[len("--rev="):] for a in args if a.startswith("--rev=")), "")
+    if rev not in os.environ.get("STUB_LAKE_UNAUDITED_REVS", "").split(","):
+        print("error: outputs not found for revision")
+        sys.exit(1)
+    print("downloaded artifact 0033")
+    sys.exit(0)
 if args[:2] == ["cache", "get"] and "tauceti-repair" in args:
     rev = next((a[len("--rev="):] for a in args if a.startswith("--rev=")), "")
     if rev not in os.environ.get("STUB_LAKE_REPAIR_REVS", "").split(","):
@@ -1342,6 +1350,7 @@ class Fixture(unittest.TestCase):
         os.environ.pop(repair_sandbox.BACKGROUND_VARIABLE, None)
         os.environ.pop("STUB_LAKE_CACHE_FAIL_REVS", None)
         os.environ.pop("STUB_LAKE_REPAIR_REVS", None)
+        os.environ.pop("STUB_LAKE_UNAUDITED_REVS", None)
         os.environ.pop("STUB_LAKE_PUT_FAIL", None)
         os.environ.pop("STUB_LAKE_BUILD_SCRIPT", None)
         os.environ.pop("STUB_LAKE_NUMPROJ", None)
@@ -4055,8 +4064,12 @@ class PublishOutputs(Fixture):
             [onto, unpublished, previous, self.content.base, self.content.tip],
             "every warm revision was tried in order, then the batch's own tip, each once",
         )
-        public = [c.split("--rev=")[1] for c in fetches if "--service tauceti-repair " not in c]
+        public = [
+            c.split("--rev=")[1] for c in fetches if "--service tauceti-repair " not in c and "-unaudited " not in c
+        ]
         self.assertEqual(public, [self.content.base], "the public walk starts at the head's base, not its tip")
+        unaudited = [c.split("--rev=")[1] for c in fetches if "--repo TauCetiProject/TauCeti-unaudited " in c]
+        self.assertEqual(unaudited, [onto, unpublished, previous], "the warm revisions but the base, unaudited")
         artifacts = outcome["artifacts"]
         self.assertEqual(artifacts["warmed_from"], [previous, self.content.base])
         self.assertEqual(artifacts["cache_revision"], self.content.base)
@@ -4101,6 +4114,7 @@ class PublishOutputs(Fixture):
         self.assertEqual(artifacts["cache_attempts"], [], "no public walk on a warm tree")
         later = self.lake_calls()[fetched:]
         fetches = [c for c in later if c.startswith("cache get")]
+        fetches = [c for c in fetches if "-unaudited " not in c]
         self.assertTrue(fetches and all("--service tauceti-repair " in c for c in fetches), fetches)
         self.assertEqual(
             [c.split("--rev=")[1] for c in fetches],
@@ -4130,6 +4144,36 @@ class PublishOutputs(Fixture):
         self.assertEqual(artifacts["cache_service"], "tauceti-repair")
         self.assertTrue(artifacts["available"])
         self.assertNotIn("cold", artifacts)
+
+    def test_a_repair_warms_from_the_failed_staging_attempt_s_unaudited_outputs(self):
+        """Batch 1492's repair 1867 (2 Dec 2026): staging built the head's tip on a new Mathlib and failed
+        only a lint, so nothing but the unaudited scope has the tip's outputs. The repair restores them
+        there instead of rebuilding the library, after asking the repair namespace first."""
+        raw = self.content.task()
+        raw["warm_revs"] = [self.content.tip, self.content.base]
+        self.service.tasks = {1: raw}
+        os.environ["STUB_LAKE_UNAUDITED_REVS"] = self.content.tip
+        os.environ["STUB_LAKE_CACHE_FAIL"] = "1"  # nothing public at all
+        cfg = self.config(publish=self.settings())
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        fetches = [c for c in self.lake_calls() if c.startswith("cache get")]
+        unaudited = [c for c in fetches if "--repo TauCetiProject/TauCeti-unaudited " in c]
+        self.assertEqual(
+            unaudited,
+            [f"cache get --service tauceti-public --repo TauCetiProject/TauCeti-unaudited --rev={self.content.tip}"],
+            "only the tip: the base is main's, which never publishes there",
+        )
+        self.assertLess(
+            fetches.index(f"cache get --service tauceti-repair --repo TauCetiProject/TauCeti --rev={self.content.tip}"),
+            fetches.index(unaudited[0]),
+        )
+        artifacts = outcome["artifacts"]
+        self.assertEqual(artifacts["warmed_from"], [self.content.tip])
+        self.assertEqual(
+            (artifacts["cache_revision"], artifacts["cache_service"]), (self.content.tip, "tauceti-unaudited")
+        )
+        self.assertTrue(artifacts["available"])
 
     def test_a_head_repair_warms_from_the_first_published_tip_of_the_head(self):
         """Production head 2's repair task 10: its current tip was never published, but the repair
