@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:  # annotations only; importing at runtime would invert the layer order
     from .work_units import RoundOpts, Worker
 
-from . import build_caches
+from . import build_caches, claim_outage
 from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
     AUTHORING_DEFAULTS,
@@ -3081,29 +3081,32 @@ def review_in_bubble(
     from .github import claims_repo
 
     nonce = uuid.uuid4().hex
-    claim = GitClaim(claims_repo(), f"review/{TAUCETI.lower()}/{pr}/{head}", f"{w.cfg.wid}-{nonce}")
+    key = f"review/{TAUCETI.lower()}/{pr}/{head}"
+    claim = GitClaim(claims_repo(), key, f"{w.cfg.wid}-{nonce}")
     rc = claim.acquire()
+    if rc in (0, 1):
+        claim_outage.reached(w.cfg.state)
     if rc == 1:
         return EX_CLAIM_COLLISION
     if rc != 0:
-        # A paid review never runs unclaimed: an unreadable namespace is a host or GitHub outage
-        # that every idle worker here sees at once. Pause the worker, not this PR.
-        from .constants import CLAIM_UNAVAILABLE_RETRY_S
-
-        log("Git review claim unavailable; deferring the review")
-        raise GitHubUnavailable(
-            f"review #{pr}: claim namespace {claims_repo()} unavailable",
-            retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
-        )
-    claim.start_heartbeat()
+        # An unreadable namespace is a host or GitHub outage that every idle worker here sees at
+        # once: pause the worker, not this PR, so a blip never reviews one head twice. After the
+        # bounded wait the review runs unclaimed, so a long outage cannot stop the fleet.
+        repo = claims_repo()
+        retry_at = claim_outage.defer_or_proceed(w.cfg.state, key, f"review #{pr}", repo)
+        if retry_at is not None:
+            raise GitHubUnavailable(f"review #{pr}: claim namespace {repo} unavailable", retry_at=retry_at)
+    else:
+        claim.start_heartbeat()
     try:
         try:
-            record_review_start(TAUCETI, pr, head, nonce, git_held=True)
+            record_review_start(TAUCETI, pr, head, nonce, git_held=rc == 0)
         except Exception:
             pass  # Reporting must not prevent useful work.
         return _review_in_bubble(w, pr, head, reviewers, opts, result_file=result_file)
     finally:
-        claim.release()
+        if rc == 0:
+            claim.release()
 
 
 _REVIEW_SOURCE_STAGING = ".tauceti-source-staging.json"

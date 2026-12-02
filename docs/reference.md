@@ -103,6 +103,16 @@ running it unclaimed: branch, authoring and review claims wait about a minute
 and select again, and a progress round is skipped. `claim.sh` reports a claim
 namespace it cannot read as an error (exit 2), never as an absent claim.
 
+The wait is bounded, because duplicate paid work is a smaller risk than a fleet
+that stops: once a worker's claim namespace has been unreachable for
+`TAUCETI_CLAIM_UNREACHABLE_WAIT_S` seconds (default 600; 0 never waits), branch,
+authoring and review work proceeds unclaimed with a red warning in the log and a
+`claim_unclaimed` activity receipt. The outage is dated from its first failed
+acquire, recorded in the worker's `claim-outage.json` state file so that round
+exits and retries do not restart the wait; any acquire that reaches the
+namespace ends it, and a record with no failure in the last 30 minutes is
+forgotten. Progress rounds keep skipping, which stops no other work.
+
 ## Claims on the intentions board
 
 These are a different mechanism from the leases above: a coarse, human-visible
@@ -417,6 +427,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
+| `TAUCETI_CLAIM_UNREACHABLE_WAIT_S` | `600` | Seconds a worker defers claimed work while its claim namespace is unreachable before running it unclaimed; `0` never waits. |
 | `TAUCETI_PR` | _(unset)_ | Comma-separated pull request numbers for `--pr`. |
 | `TAUCETI_QUOTA_CMD` | — | Default for `--quota-cmd`. |
 | `TAUCETI_AUTO_REFRESH` | _(unset)_ | `1` is the same as `--auto-refresh`. |
