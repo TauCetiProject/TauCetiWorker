@@ -71,6 +71,15 @@ LINT_SHARDS = "2"
 # LINT_ENV_INPUTS reads them from there instead of generating them under the candidate-writable
 # ``$TMPDIR`` (``.lake/tmp`` in the sandbox), where code the docstring scan runs could shrink them.
 LINT_PREPARE_OPTION = "--prepare"
+# ``lint-env.sh --docscan-only`` (decision 292, option C) runs only the whole-library lint's docstring
+# scan and ``@[nolint]`` ratchet, and with LINT_DOCSCAN_SAVE writes the scan's output to a file when it
+# passes; a whole-library run given that file, sealed, in LINT_DOCSCAN_RESULT validates it again and
+# reads it instead of scanning. The first stage runs it when its own lint is the changed-only one, so a
+# docstring finding comes with the other first-stage findings and the second stage does not spend the
+# scan's minutes (78 s on tauchonki2). A pin without the option runs the scan in the second stage.
+DOCSCAN_OPTION = "--docscan-only"
+DOCSCAN_DIR = "docscan"  # under the check's verifier directory, writable only by the scan's own job
+DOCSCAN_FILE = "docscan.txt"
 MODULE_PATH = re.compile(r"^TauCeti(/[A-Za-z_][A-Za-z0-9_']*)+\.lean$")
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -916,10 +925,25 @@ def _check(
         ("style_lint", "lint", ["bash", scripts / "lint-style.sh"], project, "lint-style.log", False),
         ("dot_notation", "lint", dot_notation, None, "lint-dot-notation.log", False),
     ]
+    # The whole-library docstring scan joins the first stage when that stage's lint is the changed-only
+    # one (with the whole-library lint there, its own scan already runs in it). Measured on chungus2 over
+    # TauCeti main (2 Dec 2026, 53,511 modules): 29.5 GB peak RSS, of which under 1 GB is anonymous memory;
+    # the rest is the mapped build outputs: page cache, shared with every check that maps the same files and
+    # reclaimable. So it adds about 1 GB of committed memory to the stage, which stays below the
+    # whole-library lint's peak.
+    docscan_dir = None
+    if (
+        scope_file is not None
+        and full_inputs is not None
+        and DOCSCAN_OPTION in (scripts / "lint-env.sh").read_text(errors="replace")
+    ):
+        docscan_dir = verifier / DOCSCAN_DIR
+        docscan_dir.mkdir()
+    docscan_reused = False
     # The audit and the lints together, then the whole-library lint: one worker on the host at a time.
     try:
         with heavy_lock(env, record, logdir, cancel):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs) + 1) as pool:
                 futures = [
                     pool.submit(
                         _sandboxed,
@@ -935,13 +959,38 @@ def _check(
                     )
                     for _, _, argv, extra, log, read_only in jobs
                 ]
+                docscan_future = None
+                if docscan_dir is not None:
+                    docscan_future = pool.submit(
+                        _sandboxed,
+                        ["bash", scripts / "lint-env.sh", DOCSCAN_OPTION],
+                        worktree,
+                        env,
+                        {**full_lint_env, "LINT_DOCSCAN_SAVE": docscan_dir / DOCSCAN_FILE},
+                        logdir / "lint-env-docscan.log",
+                        timeout,
+                        read_only_build=True,
+                        ro_binds=(verifier, drivers),
+                        rw_binds=(docscan_dir,),
+                        cap_jobs=False,
+                    )
                 runs = {job[0]: future.result() for job, future in zip(jobs, futures, strict=True)}
+                if docscan_future is not None:
+                    runs["docscan"] = docscan_future.result()
             # Read the markers through the host-only hard link in the log directory, never through the path under
             # `.lake`: candidate code could have replaced that with a link to any host file meanwhile.
             record["audit_phases"] = audit_phases(phase_record, runs["audit"])
             with contextlib.suppress(OSError):
                 shutil.copyfile(phase_record, logdir / "audit-phases.tsv")
             found = {name: findings_of(kind, log.removesuffix(".log"), runs[name]) for name, kind, _, _, log, _ in jobs}
+            if "docscan" in runs:
+                # A changed module's docstring finding is in both lints' reports: keep the changed lint's.
+                known = {(f.get("linter"), f.get("declaration")) for f in found["lint"] if f.get("declaration")}
+                found["docscan"] = [
+                    f
+                    for f in findings_of("lint", "lint-env", runs["docscan"])
+                    if not f.get("declaration") or (f.get("linter"), f["declaration"]) not in known
+                ]
             scope = "full"
             if modules is not None:
                 scope = "changed"
@@ -954,11 +1003,12 @@ def _check(
                     }
                     if driver_failed:
                         record["changed_lint"]["skipped"] = "driver_failure"
+                    reuse = sealed_docscan(docscan_dir, runs.get("docscan"))
                     runs["lint"] = _sandboxed(
                         ["bash", scripts / "lint-env.sh"],
                         worktree,
                         env,
-                        full_lint_env,
+                        {**full_lint_env, **reuse},
                         logdir / "lint-env.log",
                         timeout,
                         read_only_build=True,
@@ -966,16 +1016,35 @@ def _check(
                         cap_jobs=False,
                     )
                     found["lint"] = findings_of("lint", "lint-env", runs["lint"])
+                    docscan_reused = bool(reuse)
+                    if reuse and driver_failure(runs["lint"], found["lint"]):
+                        # The saved scan did not validate: scan again rather than report a check of our own.
+                        record["docscan_reuse_failed"] = {k: v for k, v in runs["lint"].items() if k != "output"}
+                        runs["lint"] = _sandboxed(
+                            ["bash", scripts / "lint-env.sh"],
+                            worktree,
+                            env,
+                            full_lint_env,
+                            logdir / "lint-env.log",
+                            timeout,
+                            read_only_build=True,
+                            ro_binds=(verifier, drivers),
+                            cap_jobs=False,
+                        )
+                        found["lint"] = findings_of("lint", "lint-env", runs["lint"])
+                        docscan_reused = False
                     scope = "full"
     except Cancelled as error:  # raised only while waiting, before any check started
         record.update(
             status="unavailable", reason=str(error), cancelled=True, seconds=round(time.monotonic() - started, 1)
         )
         return record
-    for name, *_ in jobs:
+    for name in [job[0] for job in jobs] + (["docscan"] if "docscan" in runs else []):
         record[name] = {k: v for k, v in runs[name].items() if k != "output"} | {"findings": len(found[name])}
         record["diagnostics"] += found[name]
     record["lint"]["scope"] = scope
+    if "docscan" in runs:
+        record["lint"]["docscan_reused"] = docscan_reused
     # The scripts, scope files, sealed lint inputs and drivers lived outside the worktree and were mounted
     # read-only into every check (decision 200); without the sandbox nothing kept the candidate's code away
     # from them.
@@ -992,6 +1061,23 @@ def _check(
             json.dumps({k: v for k, v in record.items() if k != "diagnostics"}, indent=2) + "\n"
         )
     return record
+
+
+def sealed_docscan(directory: Path | None, run: dict | None) -> dict:
+    """``{"LINT_DOCSCAN_RESULT": file}`` for the whole-library lint when the first stage's docstring scan
+    passed and saved its output in ``directory``, now made read-only; else empty. The scan's job, the only
+    one that could write there, has ended; the lint validates the output again."""
+    if directory is None or run is None or run["rc"] != 0:
+        return {}
+    saved = directory / DOCSCAN_FILE
+    if saved.is_symlink() or not saved.is_file():
+        return {}
+    try:
+        os.chmod(saved, 0o444)
+        os.chmod(directory, 0o555)
+    except OSError:
+        return {}
+    return {"LINT_DOCSCAN_RESULT": saved}
 
 
 def audit_phases(path: Path, run: dict) -> list[dict]:

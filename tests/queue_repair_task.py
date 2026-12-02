@@ -725,13 +725,34 @@ TOOLS_SCRIPTS = {
 }
 
 
-def make_tools_repository(root: Path) -> tuple[Path, str]:
+# ``lint-env.sh`` of a pin with ``--docscan-only`` (decision 292, option C): that run logs to
+# ``docscan-runs.log``, prints ``$STUB_DIR/docscan-findings`` once and fails, or saves a stand-in scan to
+# LINT_DOCSCAN_SAVE; a full run given LINT_DOCSCAN_RESULT checks the file is sealed and logs ``reused``, and
+# fails as a driver failure while ``docscan-reuse-fails`` exists.
+DOCSCAN_LINT_ENV = TOOLS_SCRIPTS["lint-env.sh"].replace(
+    'echo sealed >> "$STUB_DIR/lint-sealed.log"; else echo unsealed >> "$STUB_DIR/lint-sealed.log"; fi\n',
+    'echo sealed >> "$STUB_DIR/lint-sealed.log"; else echo unsealed >> "$STUB_DIR/lint-sealed.log"; fi\n'
+    'if [ "${1:-}" = --docscan-only ]; then '
+    'echo "${LINT_CHANGED_ONLY:-0} ${LINT_DOCSCAN_SAVE:+save}" >> "$STUB_DIR/docscan-runs.log"; '
+    'if [ -f "$STUB_DIR/docscan-findings" ]; then cat "$STUB_DIR/docscan-findings"; '
+    'mv "$STUB_DIR/docscan-findings" "$STUB_DIR/docscan-findings.reported"; echo "LINT-ENV: FAIL"; exit 1; fi; '
+    'echo "DOCSCAN-SUMMARY stub" > "$LINT_DOCSCAN_SAVE"; echo "LINT-ENV: DOCSCAN PASS"; exit 0; fi\n'
+    'if [ -n "${LINT_DOCSCAN_RESULT:-}" ]; then '
+    '{ { [ "$(id -u)" = 0 ] || [ ! -w "$LINT_DOCSCAN_RESULT" ]; } && grep -q DOCSCAN-SUMMARY "$LINT_DOCSCAN_RESULT" '
+    '&& [ ! -f "$STUB_DIR/docscan-reuse-fails" ]; } '
+    '|| { echo "LINT-ENV: FAIL \u2014 driver failure: the saved scan did not validate"; exit 1; }; '
+    'echo reused >> "$STUB_DIR/docscan-reused.log"; fi\n',
+)
+assert DOCSCAN_LINT_ENV != TOOLS_SCRIPTS["lint-env.sh"]
+
+
+def make_tools_repository(root: Path, scripts: dict[str, str] | None = None) -> tuple[Path, str]:
     repo = root / "TauCetiTools"
     package = repo / "tauceti_tools"
     (package / "assets" / "scripts").mkdir(parents=True)
     (package / "__init__.py").write_text("")
     (package / "__main__.py").write_text(TOOLS_MAIN)
-    for name, text in TOOLS_SCRIPTS.items():
+    for name, text in (scripts or TOOLS_SCRIPTS).items():
         (package / "assets" / "scripts" / name).write_text(text)
     subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
     sh(repo, "add", "-A")
@@ -7720,6 +7741,92 @@ class StreamAudits(WorkerAudits):
     test_a_changed_only_driver_failure_falls_back_to_the_whole_library_lint = None
     test_the_driver_failure_fallback_runs_even_when_another_check_fails = None
     test_a_changed_lint_too_large_for_the_driver_runs_the_whole_library_lint_instead = None
+
+
+DOCSCAN_TOOLS_REPOSITORY, DOCSCAN_TOOLS_REF = make_tools_repository(
+    TMP / "tools-docscan", TOOLS_SCRIPTS | {"lint-env.sh": DOCSCAN_LINT_ENV}
+)
+
+
+class FirstStageDocscan(Fixture):
+    """With a pin that has ``lint-env.sh --docscan-only``, the whole-library docstring scan runs in the
+    first stage beside the changed-module lint, and the whole-library lint reuses its saved output."""
+
+    BASE_FILES = {
+        ".gitignore": ".lake/\n",
+        "tauceti.toml": f'[tools.tools]\nrepo = "TauCetiProject/TauCetiTools"\nref = "{DOCSCAN_TOOLS_REF}"\n',
+        "scripts/lint-baseline.txt": "",
+        "lean-toolchain": "leanprover/lean4:v4.37.0-rc1\n",
+    }
+
+    def setUp(self):
+        super().setUp()
+        os.environ[repair_audit.URL_VARIABLE] = str(DOCSCAN_TOOLS_REPOSITORY)
+        self.addCleanup(os.environ.pop, repair_audit.URL_VARIABLE, None)
+
+    def findings(self, name: str, text: str) -> None:
+        (self.stub_dir / name).write_text(text + "\n")
+
+    def log(self, name: str) -> list[str]:
+        path = self.stub_dir / name
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_the_whole_library_lint_reuses_the_first_stage_scan(self):
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        checks = verification["checks"]
+        self.assertEqual((checks["docscan"]["rc"], checks["docscan"]["findings"]), (0, 0))
+        self.assertEqual(checks["lint"]["scope"], "full")
+        self.assertIs(checks["lint"]["docscan_reused"], True)
+        # One scan, of the whole library, with its output saved; the whole-library lint read it.
+        self.assertEqual(self.log("docscan-runs.log"), ["0 save"])
+        self.assertEqual(self.log("docscan-reused.log"), ["reused"])
+        self.assertEqual(
+            self.log("lint-runs.log"),
+            ["1 TauCeti.One TauCeti.Three TauCeti.Two", "0 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two"],
+        )
+        # The scan ran in the sandbox over the read-only build, with only its own directory writable.
+        [scan] = [c["argv"] for c in self.bwrap_calls() if c["argv"][-1] == repair_audit.DOCSCAN_OPTION]
+        writable = [scan[i + 1] for i, a in enumerate(scan[: scan.index("--")]) if a == "--bind"]
+        self.assertEqual([Path(w).name for w in writable if "verifier" in w], [repair_audit.DOCSCAN_DIR])
+
+    def test_a_docstring_finding_comes_with_the_other_first_stage_findings(self):
+        location = {"linter": "docString", "declaration": "TauCeti.A.a", "unknown": "missing_or_ambiguous_record"}
+        self.findings("docscan-findings", "LINT-ENV-LOCATIONS " + json.dumps({"version": 1, "findings": [location]}))
+        self.findings("audit-findings", DUPLICATE_LINE)
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        first, second = outcome["verification"]
+        self.assertFalse(first["ok"])
+        self.assertEqual(first["checks"]["docscan"]["findings"], 1)
+        self.assertEqual(first["checks"]["lint"]["scope"], "changed", "no second stage after first-stage findings")
+        self.assertIs(first["checks"]["lint"]["docscan_reused"], False)
+        prompt = self.agent_calls()[1]["prompt"]
+        self.assertIn("- linter `docString`: `TauCeti.A.a`", prompt)
+        self.assertIn(DUPLICATE_LINE, prompt)
+        self.assertTrue(second["ok"], second)
+        self.assertIs(second["checks"]["lint"]["docscan_reused"], True)
+        self.assertEqual(self.log("docscan-runs.log"), ["0 save", "0 save"])
+
+    def test_a_saved_scan_that_does_not_validate_is_scanned_again(self):
+        (self.stub_dir / "docscan-reuse-fails").write_text("")
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        checks = verification["checks"]
+        self.assertEqual(checks["docscan_reuse_failed"]["rc"], 1)
+        self.assertIs(checks["lint"]["docscan_reused"], False)
+        self.assertEqual(checks["lint"]["findings"], 0)
+        self.assertEqual(
+            self.log("lint-runs.log"),
+            ["1 TauCeti.One TauCeti.Three TauCeti.Two", "0 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two"],
+        )
 
 
 class BuildScript(unittest.TestCase):
