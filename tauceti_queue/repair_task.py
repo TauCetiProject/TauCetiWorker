@@ -3904,6 +3904,24 @@ def _run_task(
                 outcome["verification_skipped"] = "pre_rebase: conflicts only"
             elif cfg.worker_audits and (not artifacts_cold or continuation) and not verified:
                 outcome.pop("repair_checkpoint", None)
+                # The failed staging attempt's outputs may have reached the unaudited scope since the task began.
+                rewarmed = repair.rewarm_unaudited(
+                    worktree,
+                    outcome.get("artifacts") or state.record.get("artifacts"),
+                    env_lake,
+                    logdir,
+                    repository=task.repository,
+                    lake=tuple(cfg.lake),
+                )
+                if rewarmed:
+                    outcome["rewarm_unaudited"] = [
+                        {k: fetch.get(k) for k in ("revision", "mapping_found", "rc", "seconds")} for fetch in rewarmed
+                    ]
+                    hits = [fetch["revision"][:12] for fetch in rewarmed if fetch["mapping_found"]]
+                    if hits:
+                        log(
+                            f"task {task.task_id}: restored the unaudited outputs of {', '.join(hits)} before verifying"
+                        )
                 # Compile the final chain, capture its native output map and run every check.
                 state.write("verifying", attempt=attempt, tip=tip)
                 verification = repair_audit.verify(

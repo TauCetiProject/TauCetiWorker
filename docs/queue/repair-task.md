@@ -433,7 +433,9 @@ has a time budget holds because the service re-exposes the task.
    Mathlib after attempt 517 failed only the environment lint). Those outputs have the repair cache's
    trust, not the public cache's: a hit is a pool seed, so that verification's attestation cannot
    stand in for staging (`Controller._pool_problem`), and the batch stages in full, warm. A miss there
-   is normal and is not logged. For a `pre_rebase` the public walk then starts at the last warm
+   is normal and is not logged. The queue opens the repair while the failed run's publisher is still
+   uploading, so just before the verification build the worker asks the unaudited scope again for each
+   revision it missed (`repair.rewarm_unaudited`, recorded as `rewarm_unaudited`). For a `pre_rebase` the public walk then starts at the last warm
    revision (the head's base, a `main` commit) rather than at the head's tip. The record carries `warm_attempts`
    and `warmed_from`, and the worker logs `repair outputs warmed the tree from <shas>; no published
    mapping for <shas>`. A warm hit alone makes the artifacts available. The prompt for every task kind

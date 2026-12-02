@@ -1162,6 +1162,44 @@ def _warm_fetches(
     return attempts
 
 
+def rewarm_unaudited(
+    worktree: Path,
+    artifacts: dict | None,
+    env: dict,
+    logdir: Path,
+    *,
+    repository: str,
+    lake: tuple[str, ...],
+) -> list[dict]:
+    """Ask the unaudited scope again for the warm revisions it had no outputs for when the task began.
+
+    The queue opens a repair as soon as staging reports its failure, while that run's publisher is
+    still uploading what it built (TauCetiTools pr-build.yml, publish-unaudited-candidate-cache), so
+    the task's first lookup usually misses. Asked again just before the verification build, which
+    starts long after, the same revision restores the failed attempt's outputs into the pool and the
+    build compiles only what the agent changed. Returns the fetches made (none when nothing missed).
+    """
+    missed = [
+        str(attempt["revision"])
+        for attempt in (artifacts or {}).get("warm_attempts") or ()
+        if attempt.get("service") == UNAUDITED_SERVICE and not attempt.get("mapping_found") and attempt.get("revision")
+    ]
+    if not missed:
+        return []
+    from tauceti_queue.repair_cache import downloads
+
+    with downloads(env) as fetch_env:
+        return _warm_fetches(
+            worktree,
+            tuple((UNAUDITED_SERVICE, revision) for revision in dict.fromkeys(missed)),
+            env,
+            fetch_env,
+            logdir,
+            repository=repository,
+            lake=lake,
+        )
+
+
 def prepare_artifacts(
     worktree: Path,
     base: str,

@@ -48,7 +48,7 @@ import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -110,7 +110,8 @@ LAKE = r'''#!/usr/bin/env python3
 """lake stub: `cache get` succeeds unless STUB_LAKE_CACHE_FAIL=1 or the `--rev` is listed in
 STUB_LAKE_CACHE_FAIL_REVS (comma separated); from the repair namespace (`--service tauceti-repair`)
 only the revisions in STUB_LAKE_REPAIR_REVS are published, and from the unaudited scope (`--repo
-<repository>-unaudited`) only those in STUB_LAKE_UNAUDITED_REVS. `build` fails modules containing BROKEN,
+<repository>-unaudited`) only those in STUB_LAKE_UNAUDITED_REVS (with STUB_LAKE_UNAUDITED_LATE=1, only
+from the second time each is asked). `build` fails modules containing BROKEN,
 and those named in STUB_LAKE_NUMPROJ (comma separated stems) with a numeric projection, and with `-o FILE` writes an output map naming one artifact in the pool. `build --iofail` replays the
 file STUB_LAKE_BUILD_SCRIPT when set (literal lines, `sleep S`, `exit N`), the first time only. `env CMD ...`
 runs CMD, as `lake env` does."""
@@ -153,7 +154,10 @@ if args[:1] == ["env"]:
     os.execvp(args[1], args[1:])
 if args[:2] == ["cache", "get"] and any(a.endswith("-unaudited") for a in args):
     rev = next((a[len("--rev="):] for a in args if a.startswith("--rev=")), "")
-    if rev not in os.environ.get("STUB_LAKE_UNAUDITED_REVS", "").split(","):
+    asked = stub / f"unaudited-{rev}"
+    late = os.environ.get("STUB_LAKE_UNAUDITED_LATE") == "1" and not asked.exists()
+    asked.touch()
+    if late or rev not in os.environ.get("STUB_LAKE_UNAUDITED_REVS", "").split(","):
         print("error: outputs not found for revision")
         sys.exit(1)
     print("downloaded artifact 0033")
@@ -1351,6 +1355,7 @@ class Fixture(unittest.TestCase):
         os.environ.pop("STUB_LAKE_CACHE_FAIL_REVS", None)
         os.environ.pop("STUB_LAKE_REPAIR_REVS", None)
         os.environ.pop("STUB_LAKE_UNAUDITED_REVS", None)
+        os.environ.pop("STUB_LAKE_UNAUDITED_LATE", None)
         os.environ.pop("STUB_LAKE_PUT_FAIL", None)
         os.environ.pop("STUB_LAKE_BUILD_SCRIPT", None)
         os.environ.pop("STUB_LAKE_NUMPROJ", None)
@@ -4174,6 +4179,25 @@ class PublishOutputs(Fixture):
             (artifacts["cache_revision"], artifacts["cache_service"]), (self.content.tip, "tauceti-unaudited")
         )
         self.assertTrue(artifacts["available"])
+
+    def test_a_repair_asks_the_unaudited_scope_again_before_verifying(self):
+        """The failed run's publisher is still uploading when the repair is claimed: the first lookup
+        misses, and the one just before the verification build restores the attempt's outputs."""
+        raw = self.content.task()
+        raw["warm_revs"] = [self.content.tip, self.content.base]
+        self.service.tasks = {1: raw}
+        os.environ["STUB_LAKE_UNAUDITED_REVS"] = self.content.tip
+        os.environ["STUB_LAKE_UNAUDITED_LATE"] = "1"
+        cfg = self.config(publish=self.settings())
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        unaudited = [c for c in self.lake_calls() if c.startswith("cache get") and "-unaudited " in c]
+        self.assertEqual(len(unaudited), 2, unaudited)
+        self.assertEqual(outcome["artifacts"]["warmed_from"], [], "the first lookup missed")
+        self.assertEqual(
+            outcome["rewarm_unaudited"],
+            [{"revision": self.content.tip, "mapping_found": True, "rc": 0, "seconds": ANY}],
+        )
 
     def test_a_head_repair_warms_from_the_first_published_tip_of_the_head(self):
         """Production head 2's repair task 10: its current tip was never published, but the repair
