@@ -672,9 +672,10 @@ cap, the default. At a round boundary, at most every 30 minutes, retention measu
 inodes whose every link lies in the worker's default store (what deleting it would free), in a walk
 bounded to 60 seconds. Past the cap, it deletes the store as the pressure path does, keeping the
 warm build tree; the next preparation links the pool's artifacts back in. The result is recorded in
-`<worker state>/lake-store-size.json`. An operator-supplied `LAKE_CACHE_DIR` is never measured or
-deleted. The cap bounds the store between rounds, not within one: a cold worker's first round can
-still write several GiB before the next boundary.
+`<worker state>/lake-store-size.json`. `lake-store` and `round-storage` are reserved worker ids,
+so these policy files are never listed as workers. An operator-supplied `LAKE_CACHE_DIR` is never
+measured or deleted. The cap bounds the store between rounds, not within one: a cold worker's first
+round can still write several GiB before the next boundary.
 
 Below 5% free space, new rounds enter `waiting-storage`, without consuming repair attempts
 or escalating failure backoff. Existing rounds continue; admission resumes automatically above
