@@ -243,6 +243,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # tip is known-good; otherwise they happen once the batch is the head, on `main`. While this is
     # on, the next batch is never rebased onto `main` unless the head has failed CI (`_successor_rebase_held`).
     "pre_rebase_enabled": True,
+    # Decision 294: while the next batch is prepared on the head's tip, pre-rebase the batch behind it
+    # onto the next batch's pre-rebased chain (`_pre_rebase_behind_next`), so its conflicts are
+    # resolved off the critical path and its own preparation starts as soon as the next batch seals.
+    # Off: the batch behind waits until the next batch is the head, as before.
+    "pre_rebase_overlap_enabled": True,
     # A claimed `rebase_conflict` task onto `main` of the next batch younger than this is superseded
     # when its pre-rebase onto the head's tip can start (`_take_over_rebase`); an unclaimed one always
     # is. An older claim runs to the end. 0: only an unclaimed one is taken over.
@@ -994,6 +999,9 @@ class Controller:
     def _set_state(self, key: str, value: Any) -> None:
         self.store.set_setting(f"state:{key}", value, "controller", self.clock())
 
+    def _clear_state(self, key: str) -> None:
+        self.store.execute("DELETE FROM settings WHERE key=?", (f"state:{key}",))
+
     def _count(self, counter: str, by: int = 1) -> None:
         counters = self._state("counters", {})
         counters[counter] = counters.get(counter, 0) + by
@@ -1054,6 +1062,13 @@ class Controller:
             wanted = [(self.batch_ref(batch["id"], batch["version"]), batch["tip"])]
             for member in self._members(batch["id"]):
                 wanted.append((self.input_ref(member["number"], member["accepted_head"]), member["accepted_head"]))
+            for task in self.store.rows(
+                "tasks", {"batch_id": batch["id"], "state": TASK_OPEN, "kind": TASK_PRE_REBASE}
+            ):
+                # The next batch's pre-rebased chain a pre-rebase behind it is made onto, which its worker fetches.
+                ahead = self._behind_next_of(task)
+                if ahead is not None:
+                    wanted.append((self.pre_rebased_ref(ahead, task["onto"]), task["onto"]))
             for task in self.store.rows(
                 "tasks", {"batch_id": batch["id"], "state": TASK_OPEN, "kind": TASK_REBASE_CONFLICT}
             ):
@@ -2354,12 +2369,23 @@ class Controller:
         successor = self._open_batch()
         if successor is None:
             return None
+        # The batch behind the next one, when it is pre-rebased onto the next batch's pre-rebased chain
+        # (decision 294): that pre-rebase is on the critical path too, after the next head's own work.
+        overlap = self._pre_rebase_overlap()
+        behind = overlap[1] if overlap is not None and overlap[0]["id"] == successor["id"] else None
         pre_rebase = next(
             (
                 pair
                 for pair in unheld
                 if pair[1]["id"] == successor["id"]
                 and (pair[0]["kind"] == TASK_PRE_REBASE or self._pre_rebased_prepare(pair[0]))
+            ),
+            None,
+        ) or next(
+            (
+                pair
+                for pair in unheld
+                if behind is not None and pair[1]["id"] == behind["id"] and pair[0]["kind"] == TASK_PRE_REBASE
             ),
             None,
         )
@@ -2369,7 +2395,7 @@ class Controller:
             claim
             for claim in background
             if claim["operation"] == f"task:{TASK_PREPARE}"
-            and claim["batch_id"] != successor["id"]
+            and claim["batch_id"] not in (successor["id"], pre_rebase[1]["id"])
             and (self.store.row("tasks", {"id": claim["task_id"]}) or {}).get("pre_rebase_source") is None
         ]
         if not preparations:
@@ -2380,7 +2406,7 @@ class Controller:
         self.store.journal(
             now,
             "pre-rebase-first",
-            successor["id"],
+            pre_rebase[1]["id"],
             task_id=pre_rebase[0]["id"],
             superseded_batch=newest["batch_id"],
             superseded_task=newest["task_id"],
@@ -3333,8 +3359,12 @@ class Controller:
                 refs.insert(2, self.batch_ref(ahead["id"], ahead["version"]))
         if task["kind"] == TASK_PRE_REBASE:
             ahead = self._head()
+            behind_next = self._behind_next_of(task)
             if ahead is not None and ahead["tip"] == task["onto"]:
                 refs.insert(1, self.batch_ref(ahead["id"], ahead["version"]))  # where `onto` is fetched from
+            elif behind_next is not None:
+                # Made onto the next batch's pre-rebased chain (`_pre_rebase_behind_next`), retained there.
+                refs.insert(1, self.pre_rebased_ref(behind_next, task["onto"]))
         if task["kind"] == TASK_REBASE_CONFLICT:
             for diagnostic in loads(task["diagnostics"], []):
                 if isinstance(diagnostic, dict) and diagnostic.get("kind") == "pre_rebased_chain":
@@ -7124,6 +7154,10 @@ class Controller:
                         f"open batch {batch['id']}: no rebase onto main; it is pre-rebased onto the head's tip"
                     )
                     continue
+            if index == 1 and self._overlap_onto(batch) is not None:
+                # Pre-rebased onto the next batch's pre-rebased chain instead (`_pre_rebase_behind_next`),
+                # as the next batch is onto the head's tip: an own-base pass would rewrite the chain under it.
+                continue
             if index == 1 and behind and self.setting("pre_rebase_enabled") and self._handoff_window(head):
                 # R2 (decision 153): in the handoff window this batch is about to become the next batch,
                 # whose rebase onto `main` R1 holds; started now, it would block its pre-rebase (465, 477
@@ -7679,7 +7713,7 @@ class Controller:
             task["state"] == TASK_OPEN
             and batch["state"] == BATCH_OPEN
             and chain.is_ancestor(self.clone, task["tip"], batch["tip"])
-            and task["onto"] in (self._pre_rebase_target(), self._preserved_onto(task))
+            and task["onto"] in (self._pre_rebase_target(), self._preserved_onto(task), self._overlap_onto(batch))
         )
 
     def _set_pre_rebase(
@@ -7749,6 +7783,8 @@ class Controller:
         tasks; the next pass replays from scratch. In normal operation only the first open batch has a
         pre-rebase, onto the head; a pre-rebase onto another batch's tip (the emergency lane) is kept."""
         tips = {row["tip"] for row in self.store.rows("batch_tips", {"batch_id": reshaped["id"]})} | {reshaped["tip"]}
+        if reshaped.get("pre_rebase_tip"):
+            tips.add(reshaped["pre_rebase_tip"])  # what the batch behind it is pre-rebased onto (decision 294)
         for batch in self._open_batches():
             if not batch["pre_rebase_state"] and self._open_pre_rebase_task(batch) is None:
                 continue
@@ -7764,11 +7800,12 @@ class Controller:
     def _supersede_stale_pre_rebase(self, now: float) -> None:
         """Supersede (releasing its claims) a `pre_rebase` task whose `onto` is no longer the head's tip,
         or whose batch has moved on; the replay is redone by `_pre_rebase` when the head allows it."""
+        self._retire_behind_next(now)
         for task in self.store.rows("tasks", {"state": TASK_OPEN, "kind": TASK_PRE_REBASE}):
             batch = self.store.row("batches", {"id": task["batch_id"]})
             if batch is None or batch["state"] != BATCH_OPEN or self._pre_rebase_task_current(task, batch):
                 continue
-            if self._preserve_across_head_round(task, batch, now):
+            if self._preserve_across_head_round(task, batch, now) or self._preserve_behind_next(task, batch, now):
                 continue
             with self.store.transaction():
                 self._supersede_pre_rebase_tasks(batch["id"], "head-moved", now)
@@ -7806,8 +7843,17 @@ class Controller:
         When that does not apply cleanly, or there is none, the batch's own chain is replayed onto the
         head's tip; a conflict becomes a `pre_rebase` task with the conflict evidence and the predicted
         cross-batch ripples. `_seal_from_pre_rebase` uses the result when the head lands.
+
+        Then the batch behind it is pre-rebased onto that batch's own pre-rebased chain
+        (`_pre_rebase_behind_next`), so its conflicts are resolved while the next batch is prepared
+        rather than after it seals.
         """
         self._supersede_stale_pre_rebase(now)
+        self._pre_rebase_next(now)
+        self._pre_rebase_behind_next(now)
+
+    def _pre_rebase_next(self, now: float) -> None:
+        """`_pre_rebase` for the oldest open batch, onto the head's tip."""
         batch = self._open_batch()
         if batch is None or not self._members(batch["id"]):
             return
@@ -7826,7 +7872,20 @@ class Controller:
         if blocked is not None:
             return
         assert head is not None
-        onto = head["tip"]
+        self._replay_pre_rebase(batch, head["tip"], head, now)
+
+    def _replay_pre_rebase(
+        self, batch: dict[str, Any], onto: str, ahead: dict[str, Any], now: float, *, behind_next: bool = False
+    ) -> None:
+        """Bring `batch`'s pre-rebase onto `onto`, the tip of `ahead` (the head, or with `behind_next`
+        the next batch's pre-rebased chain, given as its `base` and `tip`): carry a usable one forward,
+        else replay the batch's own chain, and hand a conflict to a `pre_rebase` task."""
+        tagged = {"behind_next": ahead["id"]} if behind_next else {}
+        if behind_next:
+            # What `_retire_behind_next` checks the dependency against; a later write onto the head's
+            # tip (another `onto`) makes the record stale.
+            self._set_state(f"behind_next:{batch['id']}", {"ahead": ahead["id"], "onto": onto})
+        where = "the next batch's pre-rebased tip" if behind_next else "the head's tip"
         own_prepare = self._open_own_base_prepare(batch)
         if own_prepare and not self._active_claims(batch["id"], task_id=own_prepare["id"]):
             self._supersede_prepare(batch["id"], "pre-rebase", now, own_base_only=True)
@@ -7866,14 +7925,14 @@ class Controller:
                 self._set_pre_rebase(
                     batch, batch["pre_rebase_state"], now, tip=tip, onto=onto, source=batch["tip"], edits=edits
                 )
-                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=tip, carried=True)
+                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=tip, carried=True, **tagged)
             return
         assert result is not None
         if result.status == chain.CLEAN:
             with self.store.transaction():
                 self._set_pre_rebase(batch, PRE_REBASE_CLEAN, now, tip=result.tip, onto=onto, source=batch["tip"])
                 self._count("pre_rebases")
-                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=result.tip, carried=False)
+                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=result.tip, carried=False, **tagged)
             return
         conflict = result.conflict
         diagnostics = [
@@ -7884,14 +7943,17 @@ class Controller:
                 "paths": list(conflict.conflict_paths) if conflict else [],
                 "onto": onto,
                 "message": (
-                    f"replaying the open batch onto the head's tip {onto[:12]} conflicts at "
+                    f"replaying the open batch onto {where} {onto[:12]} conflicts at "
                     f"{conflict.source_pr if conflict else '?'}"
                 ),
                 "pending": [r.source_pr for r in result.commits if r.status == chain.PENDING],
                 "clean_prefix_tip": result.tip,
                 "landed_on_base": result.landed_on_base,
+                # The next batch whose pre-rebased chain `onto` is (`_pre_rebase_behind_next`), which
+                # `_preserve_behind_next` follows; absent for a pre-rebase onto the head's tip.
+                **tagged,
             },
-            self._cross_batch(head, batch),
+            self._cross_batch(ahead, batch),
         ]
         with self.store.transaction():
             self._set_pre_rebase(batch, PRE_REBASE_CONFLICT, now, onto=onto, source=batch["tip"])
@@ -7903,6 +7965,7 @@ class Controller:
                 source_pr=conflict.source_pr if conflict else None,
                 landed_on_base=result.landed_on_base,
                 waits_for_prepare=waiting,
+                **tagged,
             )
         if waiting is not None:
             # The agent resolves the conflict on the prepared chain: a preparation adopted later would
@@ -7912,8 +7975,180 @@ class Controller:
         prepared = self._prepare_outcome(batch)
         if prepared is not None:
             diagnostics.append(prepared)
+        if behind_next:
+            # The worker fetches `onto` from GitHub; the next batch's preparation published only the tip it
+            # was created for, and an adopted preparation's tip only under its submission ref.
+            self._retain(self.pre_rebased_ref(ahead["id"], onto), onto)
         self._create_task(batch, TASK_PRE_REBASE, onto, diagnostics, now)
-        self._reasons.append(f"open batch {batch['id']} needs an agent to resolve its pre-rebase onto the head")
+        target = f"next batch {ahead['id']}'s pre-rebased chain" if behind_next else "the head"
+        self._reasons.append(f"open batch {batch['id']} needs an agent to resolve its pre-rebase onto {target}")
+
+    def _pre_rebase_overlap(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """`(next, behind)`: the next batch and the batch behind it, when the batch behind is pre-rebased
+        onto the next batch's pre-rebased chain (`_pre_rebase_behind_next`), else None.
+
+        That holds while `pre_rebase_enabled` and `pre_rebase_overlap_enabled` are on, the next batch is
+        sealed (its membership, and so the chain the batch behind sits on, no longer grows) and its own
+        pre-rebase is usable and up to date: on `_pre_rebase_target`, covering its tip. That is when
+        the next batch's preparation of its pre-rebased chain runs, which takes the longest step of
+        each landing cycle, so the conflicts of the batch behind are resolved meanwhile rather than
+        once the next batch seals. Emergency and control-lane batches are never either batch."""
+        if not self.setting("pre_rebase_enabled") or not self.setting("pre_rebase_overlap_enabled"):
+            return None
+        staging = self._staging_batches()
+        if len(staging) < 2:
+            return None
+        ahead, batch = staging[0], staging[1]
+        if (
+            not ahead["sealed"]
+            or ahead["pre_rebase_state"] not in PRE_REBASE_USABLE
+            or not ahead["pre_rebase_tip"]
+            or ahead["pre_rebase_onto"] != self._pre_rebase_target()
+            or ahead["pre_rebase_source"] != ahead["tip"]
+        ):
+            return None
+        return ahead, batch
+
+    def _overlap_onto(self, batch: dict[str, Any]) -> str | None:
+        """The next batch's pre-rebased tip when `batch` is the batch behind it (`_pre_rebase_overlap`)."""
+        overlap = self._pre_rebase_overlap()
+        if overlap is None or overlap[1]["id"] != batch["id"]:
+            return None
+        return overlap[0]["pre_rebase_tip"]
+
+    def _pre_rebase_behind_next(self, now: float) -> None:
+        """Pre-rebase the batch behind the next batch onto the next batch's pre-rebased chain.
+
+        Without it, that batch's conflicts with the head and the next batch are resolved only once
+        the next batch seals, after its preparation: a `pre_rebase` task of 10 to 45 minutes on the
+        critical path of every landing cycle, and when it outlasts the head's staging run no
+        preparation starts and the batch is staged unprepared (decision 294). Started while the next
+        batch is prepared, the resolution is ready when it seals, so its preparation can start at once.
+
+        Conflict resolution only, as for the next batch (decision 153, S1): the task runs no build,
+        so nothing acts on another batch's failures. When the next batch's chain changes (its
+        preparation is adopted with edits) the result is carried onto the new tip by replay, like a
+        pre-rebase onto a head whose tip moved; once the next batch is the head, `_pre_rebase_next`
+        carries it onto the head's tip, which is the same commit when the head sealed from its
+        pre-rebase unchanged. A claimed task whose `onto` stopped being current is kept
+        (`_preserve_behind_next`) and its result carried the same way."""
+        overlap = self._pre_rebase_overlap()
+        if overlap is None:
+            return
+        ahead, batch = overlap
+        if not self._members(batch["id"]):
+            return
+        if self._preserved_tasks(batch):
+            self._note_reason(f"open batch {batch['id']} waits for claimed pre-rebase work")
+            return
+        if self._retained_tasks(batch):
+            return
+        rebase = self._open_rebase_task(batch)
+        if rebase is not None and not self._take_over_rebase(batch, rebase, now):
+            self._note_reason(f"open batch {batch['id']} waits for its rebase onto main")
+            return
+        onto = ahead["pre_rebase_tip"]
+        chain_ahead = dict(ahead, base=ahead["pre_rebase_onto"], tip=onto)
+        self._replay_pre_rebase(batch, onto, chain_ahead, now, behind_next=True)
+
+    @staticmethod
+    def _behind_next_of(task: dict[str, Any]) -> int | None:
+        """The batch ahead whose pre-rebased chain a `pre_rebase` task was made onto
+        (`_pre_rebase_behind_next`), or None for one made onto the head's tip."""
+        for diagnostic in loads(task["diagnostics"], []):
+            if isinstance(diagnostic, dict) and diagnostic.get("kind") == "conflict":
+                ahead = diagnostic.get("behind_next")
+                return int(ahead) if isinstance(ahead, int) else None
+        return None
+
+    def _retire_behind_next(self, now: float) -> None:
+        """Discard the pre-rebase of a batch made onto the next batch's pre-rebased chain
+        (`_pre_rebase_behind_next`) once that dependency no longer holds: the batch ahead left, lost or
+        redid its own pre-rebase (a head rebuild, failure or move discarded it), an emergency or
+        control-lane head went ahead, or `pre_rebase_overlap_enabled` was turned off. Its result,
+        its open `pre_rebase` tasks made behind the next batch (claimed or preserved ones included,
+        with their claims and preservation) and its record go, so nothing is carried from a chain
+        that was thrown away, and the batch is pre-rebased or prepared afresh by the ordinary rules.
+        While the overlap still holds (the chain ahead merely moved) nothing is discarded. Once the
+        batch ahead is the head and this batch the next one, `_pre_rebase_next` takes over: the
+        record is dropped and the pre-rebase kept, carried onto the head's tip as any other."""
+        overlap = self._pre_rebase_overlap()
+        head = self._head()
+        for row in self.store.query("SELECT key, value FROM settings WHERE key LIKE 'state:behind_next:%'"):
+            batch_id = int(row["key"].rsplit(":", 1)[1])
+            record = loads(row["value"], {}) or {}
+            ahead_id = record.get("ahead")
+            batch = self.store.row("batches", {"id": batch_id})
+            tasks = [
+                task
+                for task in self.store.rows(
+                    "tasks", {"batch_id": batch_id, "state": TASK_OPEN, "kind": TASK_PRE_REBASE}
+                )
+                if self._behind_next_of(task) is not None
+            ]
+            if batch is None or batch["state"] != BATCH_OPEN:
+                self._clear_state(f"behind_next:{batch_id}")
+                continue
+            if batch["pre_rebase_onto"] != record.get("onto") and not tasks:
+                self._clear_state(f"behind_next:{batch_id}")  # redone onto another target since
+                continue
+            if overlap is not None and overlap[0]["id"] == ahead_id and overlap[1]["id"] == batch_id:
+                continue  # still behind the next batch
+            if head is not None and head["id"] == ahead_id and (self._open_batch() or {}).get("id") == batch_id:
+                if not tasks:
+                    self._clear_state(f"behind_next:{batch_id}")
+                continue  # the batch ahead sealed: `_pre_rebase_next` carries it onto the head's tip
+            with self.store.transaction():
+                preserved = self._state("emergency_preserved") or {}
+                for task in tasks:
+                    self.store.update(
+                        "tasks",
+                        {"id": task["id"]},
+                        state=TASK_SUPERSEDED,
+                        resolved_at=now,
+                        resolution="behind-next-gone",
+                    )
+                    for claim in self._active_claims(batch_id, task_id=task["id"]):
+                        self._release_claim(claim, "superseded", now)
+                    preserved.pop(str(task["id"]), None)
+                self._set_state("emergency_preserved", preserved)
+                if batch["pre_rebase_onto"] == record.get("onto") or batch["pre_rebase_state"] == PRE_REBASE_CONFLICT:
+                    self._set_pre_rebase(batch, "", now)
+                self._clear_state(f"behind_next:{batch_id}")
+                self._count("pre_rebase_behind_next_discarded")
+                self.store.journal(
+                    now,
+                    "pre-rebase-discarded",
+                    batch_id,
+                    reason="behind-next-gone",
+                    behind_next=ahead_id,
+                    tasks_superseded=len(tasks),
+                )
+
+    def _preserve_behind_next(self, task: dict[str, Any], batch: dict[str, Any], now: float) -> bool:
+        """Keep a claimed `pre_rebase` task made onto the pre-rebased chain of the batch ahead
+        (`_pre_rebase_behind_next`) when that chain moves (the batch ahead's preparation is adopted
+        with edits, or it seals as a replay), as `_preserve_across_head_round` keeps one across a head
+        round: its owner may still submit onto that tip, and the next pass carries the adopted result
+        onto the new target by replay. The batch ahead must still be live (open or the head) and the
+        task's chain a prefix of the batch's. True when preserved."""
+        ahead_id = self._behind_next_of(task)
+        if (
+            ahead_id is None
+            or not self._active_claims(batch["id"], task_id=task["id"])
+            or not chain.is_ancestor(self.clone, task["tip"], batch["tip"])
+        ):
+            return False
+        overlap = self._pre_rebase_overlap()
+        if overlap is None or overlap[0]["id"] != ahead_id or overlap[1]["id"] != batch["id"]:
+            return False  # the dependency went away: `_retire_behind_next` discards the work
+        preserved = self._state("emergency_preserved") or {}
+        preserved[str(task["id"])] = task["onto"]
+        self._set_state("emergency_preserved", preserved)
+        self.store.journal(
+            now, "pre-rebase-preserved", batch["id"], task_id=task["id"], onto=task["onto"], behind_next=ahead_id
+        )
+        return True
 
     def _take_over_rebase(self, batch: dict[str, Any], task: dict[str, Any], now: float) -> bool:
         """R3 (decision 153): supersede the next batch's open `rebase_conflict` task onto `main` so its
@@ -12897,8 +13132,15 @@ class Controller:
             "source": batch["pre_rebase_source"],
             "at": batch["pre_rebase_at"],
             "current": bool(batch["pre_rebase_onto"])
-            and batch["pre_rebase_onto"] == target
+            and batch["pre_rebase_onto"] in (target, self._overlap_onto(batch))
             and batch["pre_rebase_source"] == batch["tip"],
+            # The next batch whose pre-rebased chain this batch is pre-rebased onto (decision 294); None
+            # when it is the next batch, pre-rebased onto the head's tip.
+            "behind_next": overlap[0]["id"]
+            if (overlap := self._pre_rebase_overlap()) is not None
+            and overlap[1]["id"] == batch["id"]
+            and batch["pre_rebase_onto"] == overlap[0]["pre_rebase_tip"]
+            else None,
             "edited": sorted(loads(batch["pre_rebase_edits"], {})),
             "task_id": None if task is None else task["id"],
             "preparation": preparation,
