@@ -48,13 +48,22 @@ merged. See [the claim namespace](docs/reference.md#the-claim-namespace).
 ## Quickstart
 
 You need `gh`, `git`, `uv`, and `jq`. Log `gh` in as the account the worker should
-act as, and log in to each subscription agent you want to use:
+act as, with the `workflow` scope, and log in to each subscription agent you want to use:
 
 ```bash
-gh auth login
+gh auth login --scopes workflow
 codex login            # for --agent codex, or auto
 claude auth login      # for --agent claude, or auto
 kiro-cli login         # for explicit --agent kiro
+```
+
+Without the `workflow` scope GitHub rejects any push that changes `.github/workflows/`,
+which merging `main` into a PR branch often does, so a conflict or fix round would do
+its work and then fail to publish it. Rounds that may push refuse to start without it,
+and `tauceti doctor` reports it. To add it to an existing login:
+
+```bash
+gh auth refresh --hostname github.com --scopes workflow
 ```
 
 Code-writing phases on the host also need an `elan`/`lake` toolchain. The
