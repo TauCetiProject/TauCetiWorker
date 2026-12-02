@@ -903,7 +903,7 @@ class Canonical(unittest.TestCase):
             # Only where the system has no pty multiplexer at all: TauCetiFleet's native CI guest
             # (`native_runner.py`) builds a minimal /dev with no /dev/ptmx or devpts mount. Any
             # other failure to open a pty still fails the test.
-            if os.path.exists("/dev/ptmx"):
+            if os.path.lexists("/dev/ptmx"):
                 raise
             self.skipTest("no /dev/ptmx on this system (TauCetiFleet's native runner mounts no devpts)")
         self.addCleanup(os.close, master)
