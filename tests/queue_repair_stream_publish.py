@@ -155,15 +155,55 @@ class Stream(unittest.TestCase):
             [f"PUT {self.art('33dd33dd33dd33dd')} {repair_upload.ARTIFACT_TYPE}"],
         )
 
-    def test_unsettled_symlinked_and_odd_names_are_skipped(self):
+    def ready(self, stream) -> list[str]:
+        directory = stream._artifacts()
+        try:
+            return [name for name, _ in stream.ready(directory)]
+        finally:
+            os.close(directory)
+
+    def test_unsettled_symlinked_oversized_and_odd_names_are_skipped(self):
         self.archive("44ee44ee44ee44ee")
         target = self.root / "elsewhere.ltar"
         target.write_bytes(b"55ff55ff55ff55ff-archive")
         (self.pool / "artifacts" / "55ff55ff55ff55ff.ltar").symlink_to(target)
         (self.pool / "artifacts" / "notahash.ltar").write_bytes(b"x")
         (self.pool / "artifacts" / "66aa66aa66aa66aa.olean").write_bytes(b"66aa66aa66aa66aa")
-        self.assertEqual(self.stream(settle=3600).ready(), [])
-        self.assertEqual([p.name for p in self.stream().ready()], ["44ee44ee44ee44ee.ltar"])
+        self.assertEqual(self.ready(self.stream(settle=3600)), [])
+        self.assertEqual(self.ready(self.stream()), ["44ee44ee44ee44ee.ltar"])
+        with mock.patch.object(repair_stream_publish, "MAX_ARCHIVE", 8):
+            stream = self.stream()
+            self.assertEqual(self.ready(stream), [])
+            self.assertIn("44ee44ee44ee44ee.ltar", stream.handled)
+
+    def test_a_symlinked_artifacts_directory_is_refused(self):
+        # Candidate code can write the pool: it must not point the stream at another directory.
+        elsewhere = self.root / "other-pool-artifacts"
+        elsewhere.mkdir()
+        (elsewhere / "77aa77aa77aa77aa.ltar").write_bytes(b"77aa77aa77aa77aa-archive")
+        (self.pool / "artifacts").rmdir()
+        (self.pool / "artifacts").symlink_to(elsewhere)
+        stream = self.stream()
+        with self.assertRaises(OSError):
+            self.sweep(stream)
+        self.assertEqual(self.requests(), [])
+
+    def test_a_file_still_growing_is_read_on_a_later_pass(self):
+        path = self.archive("88aa88aa88aa88aa")
+        stream = self.stream()
+        directory = stream._artifacts()
+        self.addCleanup(os.close, directory)
+        target = self.root / "copy.ltar"
+        original = os.fstat
+
+        def grown(fd):
+            info = original(fd)
+            return os.stat_result((*info[:6], 3, *info[7:]))  # it was 3 bytes when opened
+
+        with mock.patch.object(repair_stream_publish.os, "fstat", grown):
+            self.assertFalse(stream._copy(directory, path.name, target, time.monotonic() + 60))
+        self.assertTrue(stream._copy(directory, path.name, target, time.monotonic() + 60))
+        self.assertEqual(target.read_bytes(), path.read_bytes())
 
     def test_a_failed_put_is_tried_again_on_a_later_pass(self):
         self.archive("77bb77bb77bb77bb")

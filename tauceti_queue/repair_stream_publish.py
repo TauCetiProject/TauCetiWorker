@@ -12,9 +12,13 @@ built about 120,000 jobs).
 seconds:
 
 * it lists the pool's ``*.ltar`` written since the build started (regular files only, unchanged for
-  ``SETTLE`` seconds), skipping those it already handled;
-* copies each into a private directory, so the bytes it checks are the bytes it sends (the pool is
-  writable by later sandboxed builds, decision 202), and hashes the copies with Lake's own hash
+  ``SETTLE`` seconds, at most ``MAX_ARCHIVE`` bytes), skipping those it already handled, through a
+  descriptor of the ``artifacts`` directory opened without following a symlink, so candidate code,
+  which can write the pool, cannot point it at another directory;
+* copies each, by name relative to that descriptor and never through a symlink, into a directory
+  beside the task's logs, so the bytes it checks are the bytes it sends (the pool is writable by
+  later sandboxed builds, decision 202), at most ``MAX_CHUNK_BYTES`` per chunk and never past the
+  size the file had when opened, and hashes the copies with Lake's own hash
   (``repair_outputs.native_hashes``); a copy whose hash is not its name (a file still being written,
   or damaged) is not uploaded and is tried again on a later pass, up to ``TRIES`` times;
 * uploads the copies the bucket lacks exactly as publication does (``repair_upload.put_missing``: the
@@ -36,7 +40,7 @@ off.
 from __future__ import annotations
 
 import os
-import shutil
+import re
 import stat
 import tempfile
 import threading
@@ -52,6 +56,11 @@ TRIES = 3  # passes an archive whose copy does not hash to its name is tried aga
 FAILURES = 5  # failed passes in a row before the stream gives up
 SWITCH = "TAUCETI_REPAIR_STREAM_PUBLISH"  # "off" disables streaming
 LOG = "stream-publish.log"
+STREAM_CHUNK = 500  # archives per chunk
+MAX_ARCHIVE = 2 * 1024**3  # bytes: a larger archive is left to the final publication
+MAX_CHUNK_BYTES = 8 * 1024**3  # bytes copied per chunk
+BLOCK = 1024**2
+ARCHIVE = re.compile(r"[0-9a-f]{16}\.ltar")
 
 
 class ArchiveStream:
@@ -151,57 +160,103 @@ class ArchiveStream:
                 counts = dict(self.counts)
             self.log(f"stopped: {counts}")
 
-    def ready(self) -> list[Path]:
-        """The pool's archives written since the build started, settled, not yet handled."""
-        directory = self.pool / "artifacts"
+    def _artifacts(self) -> int | None:
+        """A descriptor of the pool's ``artifacts`` directory, refusing a symlink: candidate code can
+        write the pool, and every archive is then listed and opened relative to this descriptor."""
+        try:
+            return os.open(self.pool / "artifacts", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise OSError(f"the pool's artifacts directory cannot be opened safely: {error}") from error
+
+    def ready(self, directory: int) -> list[tuple[str, int]]:
+        """``(name, size)`` of the archives in ``directory`` written since the build started, settled,
+        not yet handled and at most ``MAX_ARCHIVE`` bytes (a larger one is left to the publication)."""
         now = time.time()
         found = []
-        try:
-            entries = list(os.scandir(directory))
-        except FileNotFoundError:
-            return []
-        for entry in entries:
-            name = entry.name
-            if not name.endswith(".ltar") or name in self.handled or len(name) != len("0123456789abcdef.ltar"):
-                continue
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if not stat.S_ISREG(info.st_mode) or info.st_mtime < self.since or now - info.st_mtime < self.settle:
-                continue
-            found.append(Path(entry.path))
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if not ARCHIVE.fullmatch(name) or name in self.handled:
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime < self.since or now - info.st_mtime < self.settle:
+                    continue
+                if info.st_size > MAX_ARCHIVE:
+                    self.handled.add(name)
+                    self.log(f"not streaming {name}: {info.st_size} bytes is over {MAX_ARCHIVE}")
+                    continue
+                found.append((name, info.st_size))
         return sorted(found)
 
     def sweep(self, record=None) -> None:
-        """One pass: every ready archive, in chunks."""
-        ready = self.ready()
+        """One pass: every ready archive, in chunks of at most ``STREAM_CHUNK`` archives and
+        ``MAX_CHUNK_BYTES`` bytes."""
         with self._lock:
             self.counts["passes"] += 1
-        for start in range(0, len(ready), repair_upload.CHUNK):
-            if self._stop.is_set():
-                return
-            self._send(ready[start : start + repair_upload.CHUNK], record)
+        directory = self._artifacts()
+        if directory is None:
+            return
+        try:
+            chunk: list[tuple[str, int]] = []
+            total = 0
+            for name, size in self.ready(directory):
+                if chunk and (len(chunk) >= STREAM_CHUNK or total + size > MAX_CHUNK_BYTES):
+                    if self._stop.is_set():
+                        return
+                    self._send(directory, chunk, record)
+                    chunk, total = [], 0
+                chunk.append((name, size))
+                total += size
+            if chunk and not self._stop.is_set():
+                self._send(directory, chunk, record)
+        finally:
+            os.close(directory)
 
-    def _send(self, archives: list[Path], record) -> None:
-        with tempfile.TemporaryDirectory(prefix="repair-stream-publish-") as scratch:
-            copies: dict[Path, Path] = {}
-            for archive in archives:
-                copy = Path(scratch) / archive.name
-                try:
-                    fd = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                    with os.fdopen(fd, "rb") as source:
-                        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                            continue
-                        with copy.open("wb") as target:
-                            shutil.copyfileobj(source, target)
-                except OSError:
-                    continue
-                copies[archive] = copy
+    def _copy(self, directory: int, name: str, target: Path, deadline: float) -> bool:
+        """Copy archive ``name`` (opened relative to ``directory``, never through a symlink) to
+        ``target``; False when it is not a regular file, grows past the size it had when opened, or
+        the stream is stopping or out of time."""
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except OSError:
+            return False
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ARCHIVE:
+                return False
+            left = info.st_size
+            with target.open("wb") as copy:
+                while True:
+                    if self._stop.is_set() or time.monotonic() > deadline:
+                        return False
+                    block = source.read(min(BLOCK, left + 1))
+                    if not block:
+                        return left == 0
+                    if len(block) > left:
+                        return False  # still being written: a later pass reads it whole
+                    copy.write(block)
+                    left -= len(block)
+
+    def _send(self, directory: int, archives: list[tuple[str, int]], record) -> None:
+        scratch_root = self.log_path.parent / ".stream-scratch"
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self.chunk_timeout
+        with tempfile.TemporaryDirectory(prefix="chunk-", dir=scratch_root) as scratch:
+            copies: dict[str, Path] = {}
+            for name, _ in archives:
+                copy = Path(scratch) / name
+                if self._copy(directory, name, copy, deadline):
+                    copies[name] = copy
+                if self._stop.is_set() or time.monotonic() > deadline:
+                    return
             hashes = self.hasher(list(copies.values())) if copies else {}
             items = []
-            for archive, copy in copies.items():
-                name = archive.name
+            for name, copy in copies.items():
                 if hashes.get(str(copy)) == name.removesuffix(".ltar"):
                     items.append(
                         (repair_upload.artifact_url(self.base, self.repository, name.removesuffix(".ltar")), copy, name)
@@ -226,7 +281,7 @@ class ArchiveStream:
             if not pending:
                 return
             curl = repair_upload.Curl(
-                self.key, self.env, self.log, deadline=time.monotonic() + self.chunk_timeout, prefix=self.prefix
+                self.key, self.env, self.log, deadline=max(deadline, time.monotonic() + 60), prefix=self.prefix
             )
             sent = repair_upload.put_missing(curl, record, pending)
             failed = sent["failed"]
