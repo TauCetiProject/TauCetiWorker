@@ -698,7 +698,8 @@ class SharedIndexSurveys(unittest.TestCase):
         self.api.pulls.side_effect = lambda *a, **k: [{**row, "mergeable": False} for row in listing(*a, **k)]
         checked = []
 
-        def resolve(source, state, number, head):
+        def resolve(source, state, number, head, *, shared):
+            self.assertTrue(shared, "a survey's check is advisory")
             checked.append(number)
             return "MERGEABLE"
 
@@ -709,7 +710,7 @@ class SharedIndexSurveys(unittest.TestCase):
             self.assertFalse(result.rebaseable.actionable)
             checked.clear()
             conflicting = {9}
-            resolve_conflicts = lambda source, state, number, head: (  # noqa: E731
+            resolve_conflicts = lambda source, state, number, head, shared: (  # noqa: E731
                 checked.append(number) or ("CONFLICTING" if number in conflicting else "MERGEABLE")
             )
             with patch.object(ForgejoWorkerSource, "resolve_mergeability", resolve_conflicts):

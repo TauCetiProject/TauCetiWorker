@@ -21,6 +21,7 @@ decides what bytes are published, and a record that cannot be opened only costs 
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import sqlite3
@@ -80,6 +81,19 @@ def staged_artifacts(stage: Path) -> list[str]:
     return list(hashes)
 
 
+def _lock_within(handle, seconds: float) -> None:
+    """Take an exclusive ``flock`` on ``handle``, or raise ``TimeoutError`` after ``seconds``."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("another publisher held the upload record's setup lock") from None
+            time.sleep(0.01)
+
+
 class UploadRecord:
     """Artifact URLs this host has seen in the bucket, with when.
 
@@ -95,16 +109,26 @@ class UploadRecord:
         self.limit = limit
         self.error: str | None = None
         self._db: sqlite3.Connection | None = None
+        db = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            db = sqlite3.connect(path, timeout=BUSY_TIMEOUT, isolation_level=None)
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("PRAGMA synchronous=NORMAL")
-            db.execute("CREATE TABLE IF NOT EXISTS uploaded (url TEXT PRIMARY KEY, at REAL NOT NULL) WITHOUT ROWID")
-            db.execute("CREATE INDEX IF NOT EXISTS uploaded_at ON uploaded (at)")
+            # Concurrent switches of a new file to WAL can bypass the busy timeout (SQLite does so to
+            # avoid deadlock), so a publisher opening the record while another one set it up failed
+            # at once with "database is locked". The setup is serialized on a sidecar lock: never a
+            # lock on the database file itself, whose close would drop SQLite's own POSIX locks in
+            # this process. The wait is bounded like SQLite's own; past it the record goes unused.
+            with open(path.with_name(path.name + ".lock"), "a") as lock:
+                _lock_within(lock, BUSY_TIMEOUT)
+                db = sqlite3.connect(path, timeout=BUSY_TIMEOUT, isolation_level=None)
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=NORMAL")
+                db.execute("CREATE TABLE IF NOT EXISTS uploaded (url TEXT PRIMARY KEY, at REAL NOT NULL) WITHOUT ROWID")
+                db.execute("CREATE INDEX IF NOT EXISTS uploaded_at ON uploaded (at)")
             self._db = db
         except (sqlite3.Error, OSError) as error:
             self.error = f"{type(error).__name__}: {error}"
+            if db is not None:
+                db.close()
 
     def known(self, urls: list[str], now: float | None = None) -> set[str]:
         if self._db is None or not urls:
