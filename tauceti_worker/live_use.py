@@ -15,7 +15,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from .paths import canonical_candidate
+from .paths import canonical_candidate, platform_process
 
 # Untracked or ignored directories that hold dependency/build caches, never source.
 CACHE_DIRS = frozenset(
@@ -181,11 +181,18 @@ def _darwin_process_references():
                     # Like Linux procfs, another user's private references are
                     # outside this best-effort observation. Inspect all as root.
                     if visible:
-                        with contextlib.suppress(psutil.Error, OSError):
-                            paths.append(process.cwd())
-                        with contextlib.suppress(psutil.Error, OSError):
-                            files = process.open_files()
-                            paths.extend(item.path for item in files)
+                        try:
+                            with contextlib.suppress(psutil.Error, OSError):
+                                paths.append(process.cwd())
+                            with contextlib.suppress(psutil.Error, OSError):
+                                files = process.open_files()
+                                paths.extend(item.path for item in files)
+                        except RuntimeError:
+                            # psutil reports some failed macOS proc_pidinfo reads as RuntimeError.
+                            # macOS's own agents hold no checkout; any other unread process may,
+                            # so the inventory is unknown rather than missing its references.
+                            if not platform_process(process):
+                                return None
                         # Kernel vnode paths are already canonical. Resolving them
                         # could block on unrelated network mounts or autofs triggers.
                 result.append((str(pid), session, f"{pid} (process)", paths))

@@ -324,6 +324,48 @@ def can_push(repo: str) -> bool | None:
     return transport.shared_read(["permissions", repo], fetch, ttl=300)
 
 
+# GitHub rejects any push that creates or changes a file under .github/workflows/ unless the
+# credential holds the `workflow` OAuth scope. Merging main into a PR branch carries main's workflow
+# edits, so without it a conflict or fix round builds and checks its work, then cannot publish it.
+WORKFLOW_SCOPE_REFRESH = "gh auth refresh --hostname github.com --scopes workflow"
+
+
+def parse_oauth_scopes(response: str) -> frozenset[str] | None:
+    """The `X-OAuth-Scopes` header of an `gh api --include` response, or None when it is absent."""
+    for line in response.splitlines():
+        if not line.strip():
+            break  # end of the headers
+        name, sep, value = line.partition(":")
+        if sep and name.strip().lower() == "x-oauth-scopes":
+            return frozenset(s.strip() for s in value.split(",") if s.strip())
+    return None
+
+
+def token_scopes() -> frozenset[str] | None:
+    """Classic OAuth scopes GitHub reports for the active credential, or None when unknown.
+
+    Unknown covers a failed read and tokens that carry permissions instead of scopes (fine-grained
+    PATs, App tokens), which GitHub reports no scope list for. Callers must never treat None as
+    missing. Forgejo sources have no OAuth scopes, so they are always unknown."""
+    from .worker_sources import current
+
+    if current() is not None:
+        return None
+    try:
+        r = gh_run(["gh", "api", "--include", "user"])
+    except (OSError, subprocess.SubprocessError):
+        return None  # gh missing or not executable: unknown, as documented
+    if r.returncode != 0:
+        return None
+    return parse_oauth_scopes(r.stdout or "")
+
+
+def workflow_scope_missing() -> bool:
+    """True only when GitHub reports this credential's scopes and `workflow` is not among them."""
+    scopes = token_scopes()
+    return scopes is not None and "workflow" not in scopes
+
+
 def claims_repo() -> str:
     """Where this worker publishes its cooperative claim leases (`refs/tauceti-claims/<key>`).
 

@@ -161,7 +161,13 @@ while IFS=$'\t' read -r flag destination summary; do
             '[remote rejected]'*)
                 git update-ref "$REJECTED_REF" "$ATTEMPT" 2>/dev/null || true
                 git update-ref -d "$PENDING" "$ATTEMPT" 2>/dev/null || true
-                echo "git-safe-push: server policy rejected this push" >&2; exit 79 ;;
+                echo "git-safe-push: server policy rejected this push" >&2
+                # GitHub refuses workflow-file changes from a credential without the workflow scope.
+                if grep -qiE 'workflow.*scope|scope.*workflow' <<<"$summary"; then
+                    echo "git-safe-push: the push credential lacks GitHub's workflow scope; the operator must run:" >&2
+                    echo "    gh auth refresh --hostname github.com --scopes workflow" >&2
+                fi
+                exit 79 ;;
         esac
     fi
 done <"$PUSH_STATUS"
