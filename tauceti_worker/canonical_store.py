@@ -333,13 +333,18 @@ class _Scan:
         self.internal = set()
         self.inodes = False  # Whether fdinfo names the inode and mount (Linux 5.14 and later).
         opened = []
+        # Each probe on its own: a syscall policy that refuses one must not hide the others.
         with contextlib.suppress(OSError, AttributeError):
             opened.extend(os.pipe())
-            pair = socket.socketpair()
-            opened.extend(p.detach() for p in pair)
+        with contextlib.suppress(OSError, AttributeError):
+            opened.extend(p.detach() for p in socket.socketpair())
+        with contextlib.suppress(OSError, AttributeError):
             opened.append(os.eventfd(0))
-            # A memfd lives on the kernel's internal shmem mount, which no path reaches either.
-            opened.append(os.memfd_create("tauceti-scan"))
+        # A memfd lives on the kernel's internal shmem mount, which no path reaches either; a
+        # huge-page memfd on the internal hugetlbfs mount of the default page size.
+        for flags in ("", "MFD_HUGETLB"):
+            with contextlib.suppress(OSError, AttributeError):
+                opened.append(os.memfd_create("tauceti-scan", os.MFD_CLOEXEC | (getattr(os, flags) if flags else 0)))
         for fd in opened:
             fields = _fdinfo("/proc/self", str(fd)) or {}
             if fields.get("mnt_id", "").isdigit():

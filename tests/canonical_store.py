@@ -877,6 +877,18 @@ class Canonical(unittest.TestCase):
         (process / "fdinfo/7").unlink()
         self.assertEqual(canonical._descriptor(str(process), "7", scan), {(dev, ino)})
 
+    def test_the_memfd_mount_is_learned_even_when_another_probe_is_refused(self):
+        if not hasattr(os, "memfd_create"):
+            self.skipTest("os.memfd_create unavailable")
+        with patch.object(os, "eventfd", side_effect=PermissionError("fixture syscall policy")):
+            scan = canonical._Scan()
+        mem = os.memfd_create("probe")
+        self.addCleanup(os.close, mem)
+        fields = canonical._fdinfo(f"/proc/{os.getpid()}", str(mem))
+        if not fields.get("mnt_id", "").isdigit():
+            self.skipTest("fdinfo names no mount")
+        self.assertIn(fields["mnt_id"], scan.internal)
+
     def test_a_pty_or_other_devices_inode_does_not_defer_a_staged_output(self):
         # ext4 hands a new output a small inode. The writer scan used to publish that kernel
         # inode as `(None, ino)`, busy on every device, so tmux's `/dev/ptmx` or a desktop memfd
