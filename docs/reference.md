@@ -103,6 +103,16 @@ running it unclaimed: branch, authoring and review claims wait about a minute
 and select again, and a progress round is skipped. `claim.sh` reports a claim
 namespace it cannot read as an error (exit 2), never as an absent claim.
 
+The wait is bounded, because duplicate paid work is a smaller risk than a fleet
+that stops: once a worker's claim namespace has been unreachable for
+`TAUCETI_CLAIM_UNREACHABLE_WAIT_S` seconds (default 600; 0 never waits), branch,
+authoring and review work proceeds unclaimed with a red warning in the log and a
+`claim_unclaimed` activity receipt. The outage is dated from its first failed
+acquire, recorded in the worker's `claim-outage.json` state file so that round
+exits, retries and other candidates do not restart the wait; only a successful
+acquire ends it (a collision shows the namespace readable, not writable), and a
+record with no failure in the last 30 minutes is forgotten. Progress rounds keep skipping, which stops no other work.
+
 ## Claims on the intentions board
 
 These are a different mechanism from the leases above: a coarse, human-visible
@@ -410,6 +420,7 @@ Most variables are tuning knobs with sane defaults.
 | `CODEX_HOME` | `~/.codex` | Codex config/credential source. Point it at a private directory to give TauCeti its own Codex account without disturbing the one your interactive `codex` uses. |
 | `TAUCETI_WORKER_ID` | _(unset)_ | Pin the id; when unset, `work` takes the lowest free `workerN`. |
 | `TAUCETI_FORK` | auto-created | Point at an existing fork instead of the one the worker creates. |
+| `TAUCETI_BUMP_PUSH_SERVICE` | _(unset)_ | The queue service URL (`https://...`). When set and the account cannot push to TauCeti, the worker tends automatic Mathlib bump PRs and `git-safe-push` stages their repairs on the worker's fork for the service to push with its App; see [bump pushes](queue/bump-push.md). |
 | `TAUCETI_ROADMAP_ONLY` | _(unset)_ | The single roadmap area or umbrella for `--roadmap-only`. Unset = a fresh random area each round (falls back to all areas if the list can't be fetched); `""` = all areas. |
 | `TAUCETI_ROADMAP_SKIP` | _(unset)_ | Comma-separated roadmap areas to exclude, for `--roadmap-skip`. |
 | `TAUCETI_ROADMAP_TARGETS` | _(unset)_ | Path of the operator target list, for `--roadmap-targets`; blank means no list. |
@@ -417,6 +428,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
 | `TAUCETI_ROADMAP_REPORT_LABEL` | _(unset)_ | Label of the open library issue, on the round's own forge (GitHub or Forgejo), that collects [roadmap reports](roadmap-reports.md) from authoring rounds that open no PR. A short plain name (letters, digits, `.`, `_`, `:`, `-`; at most 50 characters); unset, empty or anything else, the prompt does not mention it and nothing is posted. |
+| `TAUCETI_CLAIM_UNREACHABLE_WAIT_S` | `600` | Seconds a worker defers claimed work while its claim namespace is unreachable before running it unclaimed; `0` never waits. |
 | `TAUCETI_PR` | _(unset)_ | Comma-separated pull request numbers for `--pr`. |
 | `TAUCETI_QUOTA_CMD` | — | Default for `--quota-cmd`. |
 | `TAUCETI_AUTO_REFRESH` | _(unset)_ | `1` is the same as `--auto-refresh`. |

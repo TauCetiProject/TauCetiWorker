@@ -30,8 +30,8 @@ TRIGGER = "bors"
 
 WAITING_WITHDRAWALS = {
     "head-changed": "a new commit was pushed. Approve the new head once its review is green",
-    "unapproved": "it was unapproved (`bors r-`)",
-    "cancelled": "it was cancelled (`bors cancel`)",
+    "unapproved": "it was unapproved (`gerat r-`)",
+    "cancelled": "it was cancelled (`gerat cancel`)",
     "review-unsafe": "the newest AI scoreboard for this head is not all-green",
     "closed": "the pull request was closed",
     "draft": "the pull request was converted to a draft",

@@ -56,6 +56,20 @@ MAX_IN_FLIGHT = 50
 PASS_AT = "forgejo_pr_build_pass_at"
 
 
+# A status Forgejo refuses because its head is not in the repository is asked again this often, and
+# given up once it is this old.
+UNPOSTABLE_RETRY_SECONDS = 3 * 3600
+UNPOSTABLE_GIVE_UP_SECONDS = 7 * 86400
+
+
+class HeadNotInRepository(Exception):
+    """Forgejo refused a status because the head commit is not in the base repository: a fork PR's
+    head whose `refs/pull/N/head` Forgejo has not updated (TauCeti decision 245). The ref can still
+    reach it (a Forgejo restart replays its queue), so the post waits and is asked again rarely."""
+
+    retry_at: float | None = None
+
+
 def enabled(ctl) -> bool:
     mixed = getattr(ctl, "mixed", None)
     execution = ctl.execution
@@ -387,15 +401,35 @@ def perform(ctl, repo: str, payload: dict[str, Any]) -> str:
     row = ctl.store.row("pr_builds", {"id": payload["build_id"]})
     if row is None or row["posted"] != payload["intent"]:
         return "superseded"
-    ctl.source.post_source_status(
-        repo,
-        payload["number"],
-        payload["sha"],
-        context=CONTEXT,
-        state=payload["state"],
-        description=payload["description"],
-        target_url=payload["target_url"],
-    )
+    try:
+        ctl.source.post_source_status(
+            repo,
+            payload["number"],
+            payload["sha"],
+            context=CONTEXT,
+            state=payload["state"],
+            description=payload["description"],
+            target_url=payload["target_url"],
+        )
+    except HeadNotInRepository as error:
+        now = ctl.clock()
+        # The intent ends with the time it was made (`_post`).
+        expired = now - float(payload["intent"].rsplit(":", 1)[-1]) >= UNPOSTABLE_GIVE_UP_SECONDS
+        with ctl._lock:  # the outbox performs this entry without the controller lock
+            ctl._count("forgejo_pr_build_unpostable")
+            ctl.store.journal(
+                now,
+                "forgejo-pr-build-unpostable",
+                None,
+                number=row["number"],
+                head=row["head_sha"],
+                state=payload["state"],
+                given_up=expired,
+            )
+        if expired:
+            return f"build {payload['state']} not posted: head not in the Forgejo repository"
+        error.retry_at = now + UNPOSTABLE_RETRY_SECONDS
+        raise
     if payload["state"] in (SUCCESS, FAILURE, ERROR) and getattr(ctl, "admission", None) is not None:
         # A status does not move the PR's Forgejo update time: evaluate it again now, so admission
         # that waits for this build need not wait for the periodic recheck.

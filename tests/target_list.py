@@ -464,6 +464,10 @@ class Round(unittest.TestCase):
         with self.assertRaisesRegex(tc.GitHubUnavailable, "claim namespace .* unavailable"):
             self.author()
         self.assertEqual(len(self.prompts), prompts)
+        # Past the bounded wait, authoring proceeds unclaimed on the item whose claim failed.
+        self.claims.begin_target_work.side_effect = [1, 2]
+        with patch.dict(os.environ, {"TAUCETI_CLAIM_UNREACHABLE_WAIT_S": "0"}):
+            self.assertIn("Your target is assigned: `s1` in `Algebra`", self.author())
         self.claims.begin_target_work.side_effect = None
         self.claims.begin_target_work.reset_mock(return_value=True)
         self.claims.begin_target_work.return_value = 1
@@ -629,7 +633,11 @@ class Forgejo(unittest.TestCase):
             yield
 
         cleanups = []
-        claims = SourceClaims(SimpleNamespace(wid="w1"), SimpleNamespace(add_cleanup=cleanups.append), self.source)
+        claims = SourceClaims(
+            SimpleNamespace(wid="w1", state=Path(tempfile.mkdtemp())),
+            SimpleNamespace(add_cleanup=cleanups.append),
+            self.source,
+        )
         with (
             patch("tauceti_worker.worker_sources.shared_github_environment", shared),
             patch("tauceti_worker.round.claims_repo", return_value="org/claims"),
@@ -695,7 +703,11 @@ class ForgejoIdentity(unittest.TestCase):
         from tauceti_worker.source_claims import SourceClaims
 
         cleanups = []
-        claims = SourceClaims(SimpleNamespace(wid="w1"), SimpleNamespace(add_cleanup=cleanups.append), self.source)
+        claims = SourceClaims(
+            SimpleNamespace(wid="w1", state=Path(tempfile.mkdtemp())),
+            SimpleNamespace(add_cleanup=cleanups.append),
+            self.source,
+        )
         stale = Mock()
         claims.lease = stale  # what begin_branch_work leaves behind when another worker holds the branch
         with (
@@ -739,7 +751,9 @@ class ClaimsBeforeAuthoring(unittest.TestCase):
 
     def test_a_held_github_branch_claim_is_released_first(self):
         cleanups = []
-        claims = tc.Claims(SimpleNamespace(wid="w1"), SimpleNamespace(add_cleanup=cleanups.append))
+        claims = tc.Claims(
+            SimpleNamespace(wid="w1", state=Path(tempfile.mkdtemp())), SimpleNamespace(add_cleanup=cleanups.append)
+        )
         claims.held = ("branch/5", "org/claims")
         with (
             patch("tauceti_worker.round.claims_repo", return_value="org/claims"),
@@ -757,7 +771,9 @@ class ClaimsBeforeAuthoring(unittest.TestCase):
 
     def test_the_branch_heartbeat_stops_before_the_author_claim(self):
         """Even when releasing the branch claim fails, its renewer must not outlive the handoff."""
-        claims = tc.Claims(SimpleNamespace(wid="w1"), SimpleNamespace(add_cleanup=lambda _f: None))
+        claims = tc.Claims(
+            SimpleNamespace(wid="w1", state=Path(tempfile.mkdtemp())), SimpleNamespace(add_cleanup=lambda _f: None)
+        )
         renewer = Mock()
         read_end, write_end = os.pipe()
         self.addCleanup(os.close, read_end)
@@ -781,7 +797,11 @@ class ClaimsBeforeAuthoring(unittest.TestCase):
         fixture = Forgejo()
         fixture.setUp()
         cleanups = []
-        claims = SourceClaims(SimpleNamespace(wid="w1"), SimpleNamespace(add_cleanup=cleanups.append), fixture.source)
+        claims = SourceClaims(
+            SimpleNamespace(wid="w1", state=Path(tempfile.mkdtemp())),
+            SimpleNamespace(add_cleanup=cleanups.append),
+            fixture.source,
+        )
         acquired = Mock()
         claims.lease, claims.held = acquired, ("branch/5", "forgejo-key")
         with (
@@ -1075,7 +1095,9 @@ class Wiring(unittest.TestCase):
 
     def test_claim(self):
         cleanups = []
-        claims = tc.Claims(SimpleNamespace(wid="worker3"), SimpleNamespace(add_cleanup=cleanups.append))
+        claims = tc.Claims(
+            SimpleNamespace(wid="worker3", state=Path(tempfile.mkdtemp())), SimpleNamespace(add_cleanup=cleanups.append)
+        )
         with (
             patch("tauceti_worker.round.claims_repo", return_value="org/claims"),
             patch("tauceti_worker.round.subprocess.run", return_value=SimpleNamespace(returncode=1)) as run,

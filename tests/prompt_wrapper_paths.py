@@ -328,8 +328,8 @@ def main():
             ran.returncode == 0 and ("CLOSED" in ran.stdout) == closes,
         )
 
-    # 11) An agent whose `gh` cannot edit the description replaces it by a TauCeti comment command
-    # (TauCeti's description-from-comment workflow), which only GitHub has.
+    # 11) An agent whose `gh` cannot edit the description posts its quality-pass report in its thread
+    # reply, which the rubric accepts; only GitHub rounds are told so.
     from types import SimpleNamespace
     from unittest import mock
 
@@ -337,10 +337,9 @@ def main():
     with mock.patch("tauceti_worker.worker_sources.current", return_value=forge("github")):
         command = tc.agents.description_command(123)
     check(
-        "description command: first line marker, whole description, posted as a PR comment",
-        "first line is exactly `<!--tauceti-description:v1-->`" in command
-        and "the whole description" in command
-        and "`gh pr comment 123 --repo TauCetiProject/TauCeti --body-file <file>`" in command
+        "description command: the whole quality-pass block in the thread reply, no maintainer",
+        "put the whole updated `Quality pass:` block, every line, in your reply on the finding's thread" in command
+        and "<!--tauceti-description" not in command
         and "do not ask a maintainer" in command,
     )
     with mock.patch("tauceti_worker.worker_sources.current", return_value=forge("forgejo")):

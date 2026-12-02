@@ -1009,6 +1009,28 @@ class ViewTests(Fixture):
             pass
         self.assertEqual(self.downloads, 0)
 
+    def test_eviction_during_verification_does_not_latch_integrity_stop(self):
+        key, spec, entry, *_ = self.published()
+        real_inventory = s.inventory
+
+        def evicted_mid_walk(build):
+            s._hide(self.P, key, entry)  # what _retire does before it waits for readers' leases
+            return real_inventory(build)
+
+        with patch.object(s, "inventory", side_effect=evicted_mid_walk):
+            with self.assertRaisesRegex(s.Unavailable, "evicted while it was being verified") as raised:
+                s.ready_entry(entry, key, spec)
+        self.assertNotIsInstance(raised.exception, s.IntegrityFailure)
+        self.assertFalse((self.pool / "safety-stop.json").exists())
+
+    def test_damaged_entry_still_latches_integrity_failure(self):
+        key, spec, entry, *_ = self.published()
+        victim = next(p for p in (entry / "build").rglob("*") if p.is_file())
+        os.chmod(victim.parent, 0o755)
+        victim.unlink()
+        with self.assertRaisesRegex(s.IntegrityFailure, "snapshot integrity failure"):
+            s.ready_entry(entry, key, spec)
+
     def test_mount_setup_failure_does_not_latch_integrity_stop(self):
         real_run = subprocess.run
 

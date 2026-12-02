@@ -18,6 +18,7 @@ from pathlib import Path
 from tauceti_tools.forge import RepositoryRef
 
 from . import peer_claims
+from .bump_push import service as bump_push_service
 from .config import Config, log, roadmap_only, roadmap_skip
 from .config import max_open_prs as configured_max_open_prs
 from .constants import (
@@ -1153,10 +1154,17 @@ def classify_survey(
         p.author_is_bot and p.head_owner == TAUCETI_OWNER for p in nondraft
     )
     tend_bot = supports_external_repair and bot_on_canonical and can_push(TAUCETI) is True
+    # Without push access, automatic bumps can still be tended when the queue service pushes their
+    # repairs with its App (bump_push.py); other bot PRs (lint repairs) stay with accounts that can push.
+    tend_bumps = tend_bot or (supports_external_repair and bot_on_canonical and bool(bump_push_service()))
     tended = [
         p
         for p in nondraft
-        if (sv.owns(p) or (tend_bot and p.author_is_bot and p.head_owner == TAUCETI_OWNER))
+        if (
+            sv.owns(p)
+            or (tend_bot and p.author_is_bot and p.head_owner == TAUCETI_OWNER)
+            or (tend_bumps and p.automatic_bump)
+        )
         and not {label.lower() for label in p.labels} & {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}
         and (allow_queue_owned or "bors-staging" not in {label.lower() for label in p.labels})
     ]

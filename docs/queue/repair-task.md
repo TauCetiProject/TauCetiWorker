@@ -604,7 +604,13 @@ has a time budget holds because the service re-exposes the task.
    underscored prefix or suffix are paired as a rename), and from those the collisions (a name added
    by two or more members) and rename ripples (a name removed or renamed by one member and still
    referenced, whole word, in another member's changed files at the chain tip or in the target's
-   version of a file no member changed). Every collision and ripple is in
+   version of a file no member changed), and the base collisions (a name a member adds that the
+   chain tip also declares in a `TauCeti/` file no member adds it to while an adder's file still
+   declares it, found by one `git grep` of declaration lines matched on the name's last component and
+   confirmed by the same line scan; a failed search is recorded as `base_error` in the summary and
+   leaves the rest of the context in place; usually a
+   declaration that reached `main` after the member's PR was tested, which the duplicate-declarations
+   audit would otherwise reject only after the whole-library build). Every collision and ripple is in
    `.tauceti-repair/collisions.jsonl` with line numbers; the prompt's "Likely collisions and
    renames" section lists them with member positions, PRs and files up
    to `repair_context.SECTION_LINES` bullets and points at that file for the rest. One `git
@@ -645,7 +651,21 @@ has a time budget holds because the service re-exposes the task.
    elements, and a changed-only run that ends in a `lint-env.sh` driver failure (`LINT-ENV: FAIL` naming `driver failure`) with no finding
    naming a module (`driver_failure`), whatever the other checks found. A finding outside
    the changed modules, such as a new simp lemma breaking an unchanged declaration's simp normal
-   form, therefore surfaces in that final lint and costs another round. The sources are the TauCetiTools pin
+   form, therefore surfaces in that final lint and costs another round. Beside the changed-only lint, the
+   first round also runs the whole-library lint's docstring scan and `@[nolint]` ratchet
+   (`lint-env.sh --docscan-only` with the whole library's sealed inputs, `checks.docscan`, its log
+   `lint-env-docscan.log`; decision 292, option C), so a new docstring violation comes with the other
+   first-round findings. When it passes it saves its output (`LINT_DOCSCAN_SAVE`) in a directory only its
+   own sandboxed job can write and prints the output's SHA-256 on a `LINT-ENV-DOCSCAN-SHA256` line. The
+   worker reads that job's output through a pipe, which code in the sandbox can add to but not rewrite, and
+   takes the saved file only when exactly one digest line came and the file matches it: validation alone
+   cannot tell a scan from a copy that candidate code outliving the scan rewrote keeping every tally.
+   It copies the file to a directory made after the job ended, read-only, and the whole-library lint reads
+   that (`LINT_DOCSCAN_RESULT`, validated again against the sealed nonce) instead of scanning again
+   (`lint.docscan_reused`; `checks.docscan_not_reused` says why not). When the lint rejects the saved
+   scan, it runs again with its own scan (`checks.docscan_reuse_failed`). The scan adds under 1 GB of anonymous memory to the first round: its
+   29.5 GB peak RSS is mostly the mapped build outputs. A pin whose `lint-env.sh` lacks `--docscan-only`
+   scans in the whole-library lint as before. The sources are the TauCetiTools pin
    that `tauceti.toml` names (`[tools.tools] repo`, `ref`), and its `scripts/` the policy directory,
    both taken as staging takes them from `main` (decision 200): from the offer's `policy_commit` (the
    controller's canonical commit at the claim, `extra.policy_commit`, recorded in `audit.json`), read

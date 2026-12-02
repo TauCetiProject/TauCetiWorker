@@ -725,13 +725,37 @@ TOOLS_SCRIPTS = {
 }
 
 
-def make_tools_repository(root: Path) -> tuple[Path, str]:
+# ``lint-env.sh`` of a pin with ``--docscan-only`` (decision 292, option C): that run logs to
+# ``docscan-runs.log``, prints ``$STUB_DIR/docscan-findings`` once and fails, or saves a stand-in scan to
+# LINT_DOCSCAN_SAVE and prints its digest line (and then, while ``docscan-rewrite`` exists, rewrites the save
+# as candidate code outliving the scan could); a full run given LINT_DOCSCAN_RESULT checks the file is sealed
+# and logs ``reused``, and rejects the saved scan while ``docscan-reuse-fails`` exists.
+DOCSCAN_LINT_ENV = TOOLS_SCRIPTS["lint-env.sh"].replace(
+    'echo sealed >> "$STUB_DIR/lint-sealed.log"; else echo unsealed >> "$STUB_DIR/lint-sealed.log"; fi\n',
+    'echo sealed >> "$STUB_DIR/lint-sealed.log"; else echo unsealed >> "$STUB_DIR/lint-sealed.log"; fi\n'
+    'if [ "${1:-}" = --docscan-only ]; then '
+    'echo "${LINT_CHANGED_ONLY:-0} ${LINT_DOCSCAN_SAVE:+save}" >> "$STUB_DIR/docscan-runs.log"; '
+    'if [ -f "$STUB_DIR/docscan-findings" ]; then cat "$STUB_DIR/docscan-findings"; '
+    'mv "$STUB_DIR/docscan-findings" "$STUB_DIR/docscan-findings.reported"; echo "LINT-ENV: FAIL"; exit 1; fi; '
+    'echo "DOCSCAN-SUMMARY stub" > "$LINT_DOCSCAN_SAVE"; echo "LINT-ENV: DOCSCAN PASS"; '
+    'printf "LINT-ENV-DOCSCAN-SHA256 %s\\n" "$(sha256sum < "$LINT_DOCSCAN_SAVE" | cut -d " " -f 1)"; '
+    '[ ! -f "$STUB_DIR/docscan-rewrite" ] || echo forged >> "$LINT_DOCSCAN_SAVE"; exit 0; fi\n'
+    'if [ -n "${LINT_DOCSCAN_RESULT:-}" ]; then '
+    '{ { [ "$(id -u)" = 0 ] || [ ! -w "$LINT_DOCSCAN_RESULT" ]; } && grep -q DOCSCAN-SUMMARY "$LINT_DOCSCAN_RESULT" '
+    '&& [ ! -f "$STUB_DIR/docscan-reuse-fails" ]; } '
+    '|| { echo "LINT-ENV: FAIL \u2014 driver failure: the saved docstring scan was rejected: stub"; exit 1; }; '
+    'echo reused >> "$STUB_DIR/docscan-reused.log"; fi\n',
+)
+assert DOCSCAN_LINT_ENV != TOOLS_SCRIPTS["lint-env.sh"]
+
+
+def make_tools_repository(root: Path, scripts: dict[str, str] | None = None) -> tuple[Path, str]:
     repo = root / "TauCetiTools"
     package = repo / "tauceti_tools"
     (package / "assets" / "scripts").mkdir(parents=True)
     (package / "__init__.py").write_text("")
     (package / "__main__.py").write_text(TOOLS_MAIN)
-    for name, text in TOOLS_SCRIPTS.items():
+    for name, text in (scripts or TOOLS_SCRIPTS).items():
         (package / "assets" / "scripts" / name).write_text(text)
     subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
     sh(repo, "add", "-A")
@@ -7722,6 +7746,122 @@ class StreamAudits(WorkerAudits):
     test_a_changed_lint_too_large_for_the_driver_runs_the_whole_library_lint_instead = None
 
 
+DOCSCAN_TOOLS_REPOSITORY, DOCSCAN_TOOLS_REF = make_tools_repository(
+    TMP / "tools-docscan", TOOLS_SCRIPTS | {"lint-env.sh": DOCSCAN_LINT_ENV}
+)
+
+
+class FirstStageDocscan(Fixture):
+    """With a pin that has ``lint-env.sh --docscan-only``, the whole-library docstring scan runs in the
+    first stage beside the changed-module lint, and the whole-library lint reuses its saved output."""
+
+    BASE_FILES = {
+        ".gitignore": ".lake/\n",
+        "tauceti.toml": f'[tools.tools]\nrepo = "TauCetiProject/TauCetiTools"\nref = "{DOCSCAN_TOOLS_REF}"\n',
+        "scripts/lint-baseline.txt": "",
+        "lean-toolchain": "leanprover/lean4:v4.37.0-rc1\n",
+    }
+
+    def setUp(self):
+        super().setUp()
+        os.environ[repair_audit.URL_VARIABLE] = str(DOCSCAN_TOOLS_REPOSITORY)
+        self.addCleanup(os.environ.pop, repair_audit.URL_VARIABLE, None)
+
+    def findings(self, name: str, text: str) -> None:
+        (self.stub_dir / name).write_text(text + "\n")
+
+    def log(self, name: str) -> list[str]:
+        path = self.stub_dir / name
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_the_whole_library_lint_reuses_the_first_stage_scan(self):
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        checks = verification["checks"]
+        self.assertEqual((checks["docscan"]["rc"], checks["docscan"]["findings"]), (0, 0))
+        self.assertEqual(checks["lint"]["scope"], "full")
+        self.assertIs(checks["lint"]["docscan_reused"], True)
+        # One scan, of the whole library, with its output saved; the whole-library lint read it.
+        self.assertEqual(self.log("docscan-runs.log"), ["0 save"])
+        self.assertEqual(self.log("docscan-reused.log"), ["reused"])
+        self.assertEqual(
+            self.log("lint-runs.log"),
+            ["1 TauCeti.One TauCeti.Three TauCeti.Two", "0 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two"],
+        )
+        # The scan ran in the sandbox over the read-only build, with only its own directory writable.
+        [scan] = [c["argv"] for c in self.bwrap_calls() if c["argv"][-1] == repair_audit.DOCSCAN_OPTION]
+        writable = [scan[i + 1] for i, a in enumerate(scan[: scan.index("--")]) if a == "--bind"]
+        self.assertEqual([Path(w).name for w in writable if "verifier" in w], [repair_audit.DOCSCAN_DIR])
+
+    def test_a_docstring_finding_comes_with_the_other_first_stage_findings(self):
+        location = {"linter": "docString", "declaration": "TauCeti.A.a", "unknown": "missing_or_ambiguous_record"}
+        self.findings("docscan-findings", "LINT-ENV-LOCATIONS " + json.dumps({"version": 1, "findings": [location]}))
+        self.findings("audit-findings", DUPLICATE_LINE)
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        first, second = outcome["verification"]
+        self.assertFalse(first["ok"])
+        self.assertEqual(first["checks"]["docscan"]["findings"], 1)
+        self.assertEqual(first["checks"]["lint"]["scope"], "changed", "no second stage after first-stage findings")
+        self.assertIs(first["checks"]["lint"]["docscan_reused"], False)
+        prompt = self.agent_calls()[1]["prompt"]
+        self.assertIn("- linter `docString`: `TauCeti.A.a`", prompt)
+        self.assertIn(DUPLICATE_LINE, prompt)
+        self.assertTrue(second["ok"], second)
+        self.assertIs(second["checks"]["lint"]["docscan_reused"], True)
+        self.assertEqual(self.log("docscan-runs.log"), ["0 save", "0 save"])
+
+    def test_a_saved_scan_that_does_not_validate_is_scanned_again(self):
+        (self.stub_dir / "docscan-reuse-fails").write_text("")
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        checks = verification["checks"]
+        self.assertEqual(checks["docscan_reuse_failed"]["rc"], 1)
+        self.assertIs(checks["lint"]["docscan_reused"], False)
+        self.assertEqual(checks["lint"]["findings"], 0)
+        self.assertEqual(
+            self.log("lint-runs.log"),
+            ["1 TauCeti.One TauCeti.Three TauCeti.Two", "0 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two"],
+        )
+
+    def test_a_save_rewritten_after_its_digest_is_not_reused(self):
+        (self.stub_dir / "docscan-rewrite").write_text("")
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        checks = verification["checks"]
+        self.assertEqual(checks["docscan_not_reused"], "digest_mismatch")
+        self.assertIs(checks["lint"]["docscan_reused"], False)
+        self.assertEqual(self.log("docscan-reused.log"), [])
+        self.assertEqual(checks["lint"]["scope"], "full")
+
+    def test_a_docstring_finding_of_both_lints_is_listed_once(self):
+        # The changed-only lint fails in its own driver, so the whole-library lint runs at once and reports the
+        # docstring finding the first-stage scan reported too.
+        location = {"linter": "docString", "declaration": "TauCeti.A.a", "unknown": "missing_or_ambiguous_record"}
+        line = "LINT-ENV-LOCATIONS " + json.dumps({"version": 1, "findings": [location]})
+        self.findings("docscan-findings", line)
+        self.findings("lint-findings", line)
+        self.findings("lint-driver-failure", "LINT-ENV: FAIL \u2014 driver failure: report parsing failed")
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        first = outcome["verification"][0]["checks"]
+        self.assertEqual(first["lint"]["scope"], "full")
+        self.assertEqual((first["lint"]["findings"], first["docscan"]["findings"]), (1, 0))
+        prompt = self.agent_calls()[1]["prompt"]
+        self.assertEqual(prompt.count("- linter `docString`: `TauCeti.A.a`"), 1)
+
+
 class BuildScript(unittest.TestCase):
     """The agent's scoped build, ``.tauceti-repair/build``, on a small fixture library with a fake ``lake``
     on PATH that records its arguments and exits with ``FAKE_LAKE_STATUS``."""
@@ -8108,6 +8248,91 @@ class RepairContextTests(unittest.TestCase):
         self.assertNotIn(
             "Likely collisions", repair.compose_prompt(prompt_context, repair_task.task_findings(task), chain, repo)
         )
+
+    def test_a_name_the_tip_already_declares_elsewhere_is_a_base_collision(self):
+        repo, base, chain = self.chain_repo(
+            "base-collision-",
+            {
+                "TauCeti/Box.lean": "namespace TauCeti\ntheorem coordinateBox : True := trivial\nend TauCeti\n",
+                "TauCeti/Full.lean": "theorem TauCeti.written_in_full : True := trivial\n",
+                "TauCeti/Other.lean": "namespace Bar\ntheorem same_short : True := trivial\nend Bar\n",
+                "TauCeti/Uses.lean": "theorem uses : True := TauCeti.only_used\n",
+                "TauCeti/Moved.lean": "namespace TauCeti\ntheorem moved_away : True := trivial\nend TauCeti\n",
+                # Outside the library: the audit never sees it.
+                "scripts/Example.lean": "theorem TauCeti.only_used : True := trivial\n",
+            },
+            {
+                1: {
+                    "TauCeti/Local.lean": "namespace TauCeti\n@[simp] theorem coordinateBox : True := trivial\n"
+                    "theorem written_in_full : True := trivial\ntheorem same_short : True := trivial\n"
+                    "theorem only_used : True := trivial\ntheorem moved_later : True := trivial\nend TauCeti\n"
+                },
+                # Moved by this member out of a base file: not a duplicate at the tip.
+                2: {
+                    "TauCeti/Moved.lean": "-- moved\n",
+                    "TauCeti/New.lean": "namespace TauCeti\ntheorem moved_away : True := trivial\nend TauCeti\n",
+                },
+                # Moves member 1's addition to another file: one declaration survives at the tip.
+                3: {
+                    "TauCeti/Local.lean": "namespace TauCeti\n@[simp] theorem coordinateBox : True := trivial\n"
+                    "theorem written_in_full : True := trivial\ntheorem same_short : True := trivial\n"
+                    "theorem only_used : True := trivial\nend TauCeti\n",
+                    "TauCeti/Later.lean": "namespace TauCeti\ntheorem moved_later : True := trivial\nend TauCeti\n",
+                },
+            },
+        )
+        context = repair_context.compute(repo, chain, base, repo)
+        self.assertIsNone(context.error)
+        self.assertEqual(context.collisions, [])
+        self.assertEqual(
+            context.base_collisions,
+            [
+                {
+                    "kind": "base_collision",
+                    "name": "TauCeti.coordinateBox",
+                    "added_by": [{"position": 1, "pr": 1, "file": "TauCeti/Local.lean"}],
+                    "declared_in": ["TauCeti/Box.lean"],
+                },
+                {
+                    "kind": "base_collision",
+                    "name": "TauCeti.written_in_full",
+                    "added_by": [{"position": 1, "pr": 1, "file": "TauCeti/Local.lean"}],
+                    "declared_in": ["TauCeti/Full.lean"],
+                },
+            ],
+        )
+        self.assertEqual(context.summary()["base_collisions"], 2)
+        records = [
+            json.loads(line) for line in (repo / ".tauceti-repair" / "collisions.jsonl").read_text().splitlines()
+        ]
+        self.assertEqual([r["kind"] for r in records], ["base_collision", "base_collision"])
+        lines = context.prompt_lines()
+        self.assertIn("2 added names are already declared in another file at the chain tip", "\n".join(lines))
+        self.assertIn(
+            "- `TauCeti.coordinateBox` is added by position 1 (PR #1, `TauCeti/Local.lean`) and already declared in "
+            "`TauCeti/Box.lean` at the chain tip",
+            lines,
+        )
+
+    def test_a_failed_base_collision_search_keeps_the_rest_of_the_context(self):
+        from unittest import mock
+
+        repo, base, chain = self.chain_repo(
+            "base-collision-error-",
+            {},
+            {
+                1: {"TauCeti/One.lean": "theorem shared_name : True := trivial\n"},
+                2: {"TauCeti/Two.lean": "theorem shared_name : True := trivial\n"},
+            },
+        )
+        with mock.patch.object(repair_context, "base_collisions", side_effect=RuntimeError("git grep failed (128)")):
+            context = repair_context.compute(repo, chain, base, repo)
+        self.assertIsNone(context.error)
+        self.assertEqual(context.base_error, "RuntimeError: git grep failed (128)")
+        self.assertEqual(context.summary()["base_error"], "RuntimeError: git grep failed (128)")
+        self.assertEqual([r["name"] for r in context.collisions], ["shared_name"])
+        context.collisions = []
+        self.assertIn("the search for added names already declared elsewhere failed", "\n".join(context.prompt_lines()))
 
     def test_a_clean_batch_says_so_and_a_large_one_stays_under_the_cap(self):
         repo, base, chain = self.chain_repo(

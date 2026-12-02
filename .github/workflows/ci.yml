@@ -172,9 +172,10 @@ jobs:
           sparse-checkout: services/live-ci/src/operations-model.ts
           sparse-checkout-cone-mode: false
       # tests/fixtures/live-ci/operations-model.ts is a vendored copy, not a second schema: the
-      # receiver owns the public field lists. A snapshot field the receiver does not list makes it
-      # reject every snapshot (27-29 Nov 2026), so the publisher is tested against this copy and the
-      # copy is kept identical to the receiver on TauCetiCI main.
+      # receiver owns the public field lists. The receiver drops a snapshot field it does not list
+      # (it rejected the whole snapshot until 30 Nov 2026), so the publisher is tested against this
+      # copy to warn before a new field goes unpublished, and the copy is kept identical to the
+      # receiver on TauCetiCI main. This job is an optional check.
       - name: Compare the vendored receiver model with its source
         run: |
           if ! diff -u .live-ci/services/live-ci/src/operations-model.ts tests/fixtures/live-ci/operations-model.ts; then

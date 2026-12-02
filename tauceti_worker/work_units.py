@@ -1527,6 +1527,7 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
             # the shared ownership, head, base and pause checks have passed.
             resolver = getattr(type(w.gh), "resolve_mergeability", None)
             if live.get("mergeable") == "UNKNOWN" and resolver is not None:
+                # Never `shared=True`: a survey's shared answer only selects; this decides.
                 live["mergeable"] = resolver(w.gh, w.cfg.state, c.pr, c.head)
             return live.get("mergeable") == "CONFLICTING" or (
                 "needs-rebase" in labels and w.gh.rebase_requested(c.pr, c.head)
@@ -2708,6 +2709,10 @@ def _do_fixlike(
             "while unrelated migration failures remain. These instructions override any earlier "
             "requirement to never push red or to finish the entire library before pushing.\n"
         )
+        from . import bump_push
+
+        if bump_push.routed():
+            prompt += bump_push.PROMPT
     if label == "bump" and getattr(c, "bump_integration_failure", False):
         prompt += (
             f"\nThe exact head {head} failed alone in Bors integration: "
@@ -3142,6 +3147,7 @@ def _do_progress_claimed(w, opts) -> int | None:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
         return None
     if rc_claim != 0:
+        # Not bounded like the other claimed work: skipping a progress report stops nothing else.
         log(
             f"progress: claim acquire errored (rc={rc_claim}) against {claim_env['CLAIM_REPO']} — skipping. "
             f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole fleet can "
@@ -3880,19 +3886,15 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
                 log(f"target {name} is claimed by another worker — trying the next")
                 continue
             if rc != 0 and claims is not None:
-                # Authoring is the most expensive work a worker does; never start it unclaimed.
+                # Authoring is the most expensive work a worker does: wait for the claim namespace,
+                # but only for the bounded time, so a long outage cannot stop the worker.
+                from . import claim_outage
                 from .config import GitHubUnavailable
-                from .constants import CLAIM_UNAVAILABLE_RETRY_S
 
-                log(
-                    f"claim acquire author/{name} errored (rc={rc}) against {claims_repo()} — deferring. "
-                    f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole "
-                    f"fleet can push to> to pick the namespace yourself."
-                )
-                raise GitHubUnavailable(
-                    f"roadmap: claim namespace {claims_repo()} unavailable",
-                    retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
-                )
+                repo = claims_repo()
+                retry_at = claim_outage.defer_or_proceed(w.cfg.state, f"author/{name}", f"roadmap {name}", repo)
+                if retry_at is not None:
+                    raise GitHubUnavailable(f"roadmap: claim namespace {repo} unavailable", retry_at=retry_at)
             log(f"→ ROADMAP target: {name} ({len(offered)} eligible in {path.name})")
             return live, item
     except (GitHubError, SourceUnavailable) as e:
@@ -4018,6 +4020,9 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     fork_owner = fork.split("/", 1)[0]
     os.environ["TAUCETI_PUSH_REMOTE"] = source_repository_url(fork)
     os.environ.pop("TAUCETI_PUSH_EXPECT", None)  # a fresh branch ⇒ create-only CAS on the fork
+    from .bump_push import clear as clear_bump_push
+
+    clear_bump_push()  # authoring pushes to the fork directly, never through the bump push service
     source = getattr(opts, "source", None)
     source_dir = None
     if source is not None:

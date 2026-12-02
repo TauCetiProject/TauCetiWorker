@@ -4,8 +4,10 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import fcntl
 import json
 import os
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -253,6 +255,47 @@ class Upload(unittest.TestCase):
         self.assertEqual(errors, [])
         record = repair_upload.UploadRecord(self.record)
         self.assertEqual(len(record.known([f"u{i}-{n}" for i in range(4) for n in range(50)])), 200)
+        record.close()
+
+    def test_publishers_opening_a_new_record_together_all_set_it_up(self):
+        # Turning a new file to WAL does not wait on the busy timeout: unserialized, about one round
+        # in fifteen lost an opener to "database is locked".
+        import threading
+
+        def run(path, barrier, errors):
+            barrier.wait()
+            record = repair_upload.UploadRecord(path)
+            if record.error:
+                errors.append(record.error)
+            record.close()
+
+        for round_ in range(100):
+            path = self.root / "fresh" / f"{round_}.sqlite3"
+            barrier = threading.Barrier(8)
+            errors = []
+            threads = [threading.Thread(target=run, args=(path, barrier, errors)) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [], f"round {round_}")
+            db = sqlite3.connect(path)
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+            db.close()
+
+    def test_a_held_setup_lock_costs_the_record_not_the_publication(self):
+        path = self.root / "cache" / "held.sqlite3"
+        path.parent.mkdir(parents=True)
+        with open(path.with_name(path.name + ".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            saved, repair_upload.BUSY_TIMEOUT = repair_upload.BUSY_TIMEOUT, 0.2
+            try:
+                record = repair_upload.UploadRecord(path)
+            finally:
+                repair_upload.BUSY_TIMEOUT = saved
+        self.assertIn("TimeoutError", record.error)
+        self.assertEqual(record.known(["a"]), set())
+        record.add(["a"])
         record.close()
 
     def test_a_control_character_never_reaches_the_curl_config(self):
