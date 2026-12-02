@@ -8118,17 +8118,26 @@ class RepairContextTests(unittest.TestCase):
                 "TauCeti/Other.lean": "namespace Bar\ntheorem same_short : True := trivial\nend Bar\n",
                 "TauCeti/Uses.lean": "theorem uses : True := TauCeti.only_used\n",
                 "TauCeti/Moved.lean": "namespace TauCeti\ntheorem moved_away : True := trivial\nend TauCeti\n",
+                # Outside the library: the audit never sees it.
+                "scripts/Example.lean": "theorem TauCeti.only_used : True := trivial\n",
             },
             {
                 1: {
                     "TauCeti/Local.lean": "namespace TauCeti\n@[simp] theorem coordinateBox : True := trivial\n"
                     "theorem written_in_full : True := trivial\ntheorem same_short : True := trivial\n"
-                    "theorem only_used : True := trivial\nend TauCeti\n"
+                    "theorem only_used : True := trivial\ntheorem moved_later : True := trivial\nend TauCeti\n"
                 },
                 # Moved by this member out of a base file: not a duplicate at the tip.
                 2: {
                     "TauCeti/Moved.lean": "-- moved\n",
                     "TauCeti/New.lean": "namespace TauCeti\ntheorem moved_away : True := trivial\nend TauCeti\n",
+                },
+                # Moves member 1's addition to another file: one declaration survives at the tip.
+                3: {
+                    "TauCeti/Local.lean": "namespace TauCeti\n@[simp] theorem coordinateBox : True := trivial\n"
+                    "theorem written_in_full : True := trivial\ntheorem same_short : True := trivial\n"
+                    "theorem only_used : True := trivial\nend TauCeti\n",
+                    "TauCeti/Later.lean": "namespace TauCeti\ntheorem moved_later : True := trivial\nend TauCeti\n",
                 },
             },
         )
@@ -8164,6 +8173,26 @@ class RepairContextTests(unittest.TestCase):
             "`TauCeti/Box.lean` at the chain tip",
             lines,
         )
+
+    def test_a_failed_base_collision_search_keeps_the_rest_of_the_context(self):
+        from unittest import mock
+
+        repo, base, chain = self.chain_repo(
+            "base-collision-error-",
+            {},
+            {
+                1: {"TauCeti/One.lean": "theorem shared_name : True := trivial\n"},
+                2: {"TauCeti/Two.lean": "theorem shared_name : True := trivial\n"},
+            },
+        )
+        with mock.patch.object(repair_context, "base_collisions", side_effect=RuntimeError("git grep failed (128)")):
+            context = repair_context.compute(repo, chain, base, repo)
+        self.assertIsNone(context.error)
+        self.assertEqual(context.base_error, "RuntimeError: git grep failed (128)")
+        self.assertEqual(context.summary()["base_error"], "RuntimeError: git grep failed (128)")
+        self.assertEqual([r["name"] for r in context.collisions], ["shared_name"])
+        context.collisions = []
+        self.assertIn("the search for added names already declared elsewhere failed", "\n".join(context.prompt_lines()))
 
     def test_a_clean_batch_says_so_and_a_large_one_stays_under_the_cap(self):
         repo, base, chain = self.chain_repo(
