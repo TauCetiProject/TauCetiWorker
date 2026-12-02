@@ -894,11 +894,14 @@ class Canonical(unittest.TestCase):
         # memfd probe then never ran, and any memfd a process held read as busy on every device.
         native = getattr(os, "memfd_create", None)
         if native is not None:
+            os.close(native("probe", 0))  # The kernel has memfds: the fallback must make one too.
             del os.memfd_create
             self.addCleanup(setattr, os, "memfd_create", native)
         try:
             mem = canonical._memfd_create("desktop", 0)
         except OSError as error:
+            if native is not None:
+                raise
             self.skipTest(f"no memfd_create in this libc or kernel: {error}")
         self.addCleanup(os.close, mem)
         scan = canonical._Scan()
