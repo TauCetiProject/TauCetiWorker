@@ -7621,6 +7621,36 @@ class Controller:
             return False
         return not self._tip_failed(head["tip"])
 
+    def _unchecked_lane_tip(self, head: dict[str, Any] | None) -> bool:
+        """Decision 299 C: the head is a control-file lane batch whose tip no worker has verified, which
+        the next batch may still be prepared on. A lane batch changes only control files and is never
+        repaired, and its local check loses the race to its own short staging run, so under decision
+        174 the batch after a lane landing was always staged unprepared. The exception covers exactly
+        that: an active lane's head on `main` whose tip CI has not failed on the source. When CI fails
+        it, `_discard_unverified_pre_rebase` discards the preparation (`head-failed`) as for any head."""
+        return (
+            head is not None
+            and head["lane"] == LANE_CONTROL
+            and head["urgent"] != URGENT_EMERGENCY
+            and self._control_lane_active()
+            and head["base"] == self._canonical
+            and not self._head_tip_verified(head)
+            and not self._tip_failed(head["tip"])
+        )
+
+    def _head_tip_preparable(self, head: dict[str, Any] | None) -> bool:
+        """The next batch may be verified and repaired on the head's tip: it is known-good
+        (`_head_tip_verified`, decision 174), or it is an unchecked control-file lane tip
+        (`_unchecked_lane_tip`, decision 299 C)."""
+        return self._head_tip_verified(head) or self._unchecked_lane_tip(head)
+
+    def _unchecked_lane_onto(self, onto: str | None) -> int | None:
+        """The lane head's id when `onto` is the current head's tip and that tip is an unchecked lane tip."""
+        head = self._head()
+        if head is None or not onto or head["tip"] != onto or not self._unchecked_lane_tip(head):
+            return None
+        return head["id"]
+
     def _tip_failed(self, tip: str | None) -> bool:
         """CI ever failed `tip` on the source, at any version of any batch."""
         return (
@@ -7639,7 +7669,7 @@ class Controller:
     def _pre_rebase_target_verified(self) -> bool:
         """`_head_tip_verified` for `_pre_rebase_target`: `main` once no head is left (it landed)."""
         head = self._head()
-        return head is None or self._head_tip_verified(head)
+        return head is None or self._head_tip_preparable(head)
 
     def _pre_rebase_verification_work(self, batch: dict[str, Any]) -> bool:
         """The batch's stored pre-rebase carries edits a preparation of the pre-rebased chain made
@@ -7675,7 +7705,7 @@ class Controller:
                 continue  # landed, or another batch's tip (an emergency or lane head went ahead): kept
             elif onto != head["tip"]:
                 reason = "head-moved"
-            elif not self._head_tip_verified(head):
+            elif not self._head_tip_preparable(head):
                 reason = "head-unverified"
             else:
                 continue
@@ -8291,7 +8321,7 @@ class Controller:
         blocked = self._pre_rebase_blocked(head)
         if blocked is not None:
             return blocked
-        if not self._head_tip_verified(head):
+        if not self._head_tip_preparable(head):
             assert head is not None
             return f"head {head['id']}'s tip {head['tip'][:12]} has not passed its own verification"
         assert head is not None
@@ -8369,10 +8399,23 @@ class Controller:
         self._retain(self.pre_rebased_ref(batch["id"], tip), tip)
         head = self._head()
         diagnostics = [self._cross_batch(head, batch)] if head is not None else []
+        lane = self._unchecked_lane_onto(batch["pre_rebase_onto"])
         with self.store.transaction():
-            self._create_task(
+            task_id = self._create_task(
                 batch, TASK_PREPARE, batch["pre_rebase_onto"], diagnostics, now, pre_rebased=(tip, batch["tip"])
             )
+            if lane is not None:
+                # Decision 299 C: visible in the journal, counters and status, since it is the one
+                # preparation decision 174 would not have started.
+                self._count("prepares_on_unchecked_lane_tip")
+                self.store.journal(
+                    now,
+                    "prepare-on-unchecked-lane-tip",
+                    batch["id"],
+                    task_id=task_id,
+                    lane_head=lane,
+                    onto=batch["pre_rebase_onto"],
+                )
             if not batch["sealed"]:
                 # Decision 174, step 3: the verification is a frozen snapshot of the batch. Sealing its
                 # membership now lets the run finish on exactly what the next head will be, and sends
@@ -8413,7 +8456,14 @@ class Controller:
                 self._record_provenance(notes, task["tip"], batch["id"], now)
             self._count("pre_rebased_prepares_clean")
             self.store.journal(
-                now, "prepared", task["batch_id"], task_id=task["id"], tip=task["tip"], clean=True, pre_rebased=True
+                now,
+                "prepared",
+                task["batch_id"],
+                task_id=task["id"],
+                tip=task["tip"],
+                clean=True,
+                pre_rebased=True,
+                **({"unchecked_lane_tip": lane} if (lane := self._unchecked_lane_onto(task["onto"])) else {}),
             )
         elif reason in PREPARE_FAILED_REASONS:
             self.store.update("tasks", {"id": task["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution="failed")
@@ -8493,6 +8543,7 @@ class Controller:
                 onto=task["onto"],
                 tip=tip_sha,
                 provenance=provenance,
+                **({"unchecked_lane_tip": lane} if (lane := self._unchecked_lane_onto(task["onto"])) else {}),
             )
         self.report_inference(claim["worker"], True)
         self._wake.set()
@@ -13149,6 +13200,11 @@ class Controller:
             "prepare_claimed": preparing is not None
             and bool(self._active_claims(batch["id"], task_id=preparing["id"])),
             "prepare_blocked": None if preparing is not None or prepared else self._pre_rebased_prepare_blocked(batch),
+            # Decision 299 C: the control-file lane head whose unchecked tip this pre-rebase sits on, when
+            # its preparation runs or ran there; None otherwise.
+            "unchecked_lane_tip": self._unchecked_lane_onto(batch["pre_rebase_onto"])
+            if preparing is not None or prepared
+            else None,
             # Decision 200: why the worker's verification of the prepared tip would not stand in for
             # staging's checks; None when it would. Only for a verified tip.
             "attestation_problem": self._attestation_problem(

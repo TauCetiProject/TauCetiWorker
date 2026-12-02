@@ -4518,6 +4518,103 @@ class PreRebaseBehindNext(PreRebasedCase):
         )
 
 
+class PrepareOnUncheckedLaneTip(PreRebasedCase):
+    """Decision 299 C: the next batch may be prepared on a control-file lane head's unchecked tip, a
+    lane-only exception to decision 174; any other head still needs a verified tip."""
+
+    def activate_lane(self):
+        """An active lane needs mixed sources; these cases are about the head's tip, so once the head
+        and the next batch are set up the lane is reported active and its insertion pass (which needs
+        mixed sources) is left out."""
+        for name, value in (("_control_lane_active", True), ("_control_lane_insertion", None)):
+            patcher = mock.patch.object(self.controller, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def lane_head(self):
+        """The head made a control-file lane batch; its tip is not verified."""
+        batch = self.open_batch()
+        self.activate_lane()
+        head = self.head()
+        self.controller.store.update("batches", {"id": head["id"]}, lane="control")
+        self.assertFalse(self.controller._head_tip_verified(self.head()))
+        self.controller.tick()
+        return self.row(batch), self.head()
+
+    def fail_head(self):
+        run = self.github.runs[-1]
+        self.assertEqual(run.head_sha, self.head()["tip"])
+        run.verdict, run.diagnostics = "fail", [{"kind": "compiler", "module": "A.lean", "message": "boom"}]
+        self.github.complete_runs()
+        self.controller.handle_event("status", {"sha": run.head_sha, "context": "build"})
+        self.controller.tick()
+
+    def test_a_non_lane_head_still_needs_a_verified_tip(self):
+        batch = self.open_batch()
+        self.activate_lane()
+        head = self.head()
+        self.controller.tick()
+        self.assertEqual(self.pre_rebased_tasks(), [])
+        self.assertEqual(
+            self.controller._pre_rebased_prepare_blocked(self.row(batch)),
+            f"head {head['id']}'s tip {head['tip'][:12]} has not passed its own verification",
+        )
+        self.assertEqual(self.controller.store.journal_entries("prepare-on-unchecked-lane-tip"), [])
+
+    def test_the_lane_exception_needs_an_active_lane(self):
+        batch = self.open_batch()
+        self.controller.store.update("batches", {"id": self.head()["id"]}, lane="control")
+        with mock.patch.object(self.controller, "_control_lane_active", return_value=False):
+            self.controller.tick()
+            self.assertEqual(self.pre_rebased_tasks(), [])
+            self.assertIsNotNone(self.controller._pre_rebased_prepare_blocked(self.row(batch)))
+
+    def test_the_next_batch_is_prepared_on_a_lane_tip_and_seals_checked_when_the_lane_lands(self):
+        batch, head = self.lane_head()
+        [task] = self.pre_rebased_tasks()
+        self.assertEqual((task["batch_id"], task["onto"]), (batch["id"], head["tip"]))
+        [entry] = self.controller.store.journal_entries("prepare-on-unchecked-lane-tip")
+        self.assertEqual(
+            (entry["batch_id"], entry["detail"]["task_id"], entry["detail"]["lane_head"]),
+            (batch["id"], task["id"], head["id"]),
+        )
+        self.assertEqual(self.controller.status()["counters"]["prepares_on_unchecked_lane_tip"], 1)
+        self.assertEqual(self.preparation()["unchecked_lane_tip"], head["id"])
+        claimed = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertEqual((claimed.kind, claimed.task_id), ("prepare", task["id"]))
+        self.controller.release_task(claimed.task_id, claimed.claim_token, "prepared_clean")
+        prepared = self.controller.store.journal_entries("prepared")[-1]
+        self.assertEqual(prepared["detail"]["unchecked_lane_tip"], head["id"])
+        self.assertEqual(self.row(batch)["pre_rebase_verified"], batch["pre_rebase_tip"])
+        self.land_head()
+        sealed = self.head()
+        self.assertEqual((sealed["id"], sealed["tip"]), (batch["id"], batch["pre_rebase_tip"]))
+        self.assertTrue(self.controller._head_tip_verified(sealed), "sealed as the tip its worker verified")
+
+    def test_when_the_lane_head_fails_the_preparation_on_its_tip_is_discarded(self):
+        batch, head = self.lane_head()
+        agent = ScriptedAgent(
+            "worker-1",
+            "admin-worker",
+            self.repo,
+            self.root / "worker-1",
+            lambda _: {f"{PROJECT}#202": Resolution({"P202.lean": "202 fixed\n"}, explanation="Fixed.")},
+            verified=True,
+        )
+        self.assertTrue(agent.run(self.controller).accepted)
+        self.assertEqual(
+            self.controller.store.journal_entries("pre-rebase-prepared")[-1]["detail"]["unchecked_lane_tip"], head["id"]
+        )
+        self.assertEqual(self.row(batch)["pre_rebase_state"], "adopted")
+        self.fail_head()
+        [discarded] = [
+            e for e in self.controller.store.journal_entries("pre-rebase-discarded") if e["batch_id"] == batch["id"]
+        ]
+        self.assertEqual((discarded["detail"]["reason"], discarded["detail"]["onto"]), ("head-failed", head["tip"]))
+        self.assertFalse(self.controller._unchecked_lane_tip(self.head()), "a failed lane tip is no exception")
+        self.assertEqual(self.pre_rebased_tasks(), [])
+
+
 class ParallelHeadCheck(PreRebasedCase):
     """Decision 174, step 4 (decision 172's A): a head dispatched to staging on a tip no worker verified
     is verified locally at the same time; a clean check makes the tip known-good, errors are repaired
