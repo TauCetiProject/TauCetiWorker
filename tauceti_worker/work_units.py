@@ -66,6 +66,7 @@ from .config import (
     respect_claims,
     roadmap_areas,
     roadmap_only,
+    roadmap_report_issue,
     roadmap_skip,
     roadmap_targets,
     warn_red,
@@ -3909,6 +3910,20 @@ def roadmap_head(path: Path) -> str:
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
 
 
+def report_issue_text(issue: int | None) -> str:
+    """The roadmap prompt's sentence sending a report from a round with no PR to the collecting issue;
+    empty without one, or when the round's source is not GitHub, which that issue lives on."""
+    from .worker_sources import current
+
+    if issue is None or current() is not None:
+        return ""
+    return (
+        " If not even the counterexample can land as a PR, post the section and marker (`effect` `blocked`, "
+        f"checked as above) as one comment on issue #{issue} instead: "
+        f"`gh api repos/{TAUCETI}/issues/{issue}/comments -F body=@<file>`."
+    )
+
+
 def roadmap_snapshot(w) -> tuple[Path, str] | None:
     """The worker's read-only roadmap checkout and its commit, refreshed as roadmap rounds refresh it
     (one shared shallow fetch per host and hour); None when it cannot be had. Never raises."""
@@ -4065,6 +4080,7 @@ other contributors' claims, or the hard rules of the repo.
                 WORKERID=w.cfg.wid,
                 ROADMAP_DIR="/opt/roadmap/" + roadmap_dir_name,
                 ROADMAP_SHA=roadmap_sha or "(unknown: run `git rev-parse HEAD` in the roadmap checkout)",
+                REPORT_ISSUE=report_issue_text(roadmap_report_issue()),
                 REVIEW_DIR="/opt/review",
                 RUBRICS=(
                     f"/opt/rubrics/{RUBRIC_BUNDLE}"
@@ -4096,6 +4112,7 @@ other contributors' claims, or the hard rules of the repo.
         WORKERID=w.cfg.wid,
         ROADMAP_DIR=str(refs / "roadmap" / roadmap_dir_name),
         ROADMAP_SHA=roadmap_sha or "(unknown: run `git rev-parse HEAD` in the roadmap checkout)",
+        REPORT_ISSUE=report_issue_text(roadmap_report_issue()),
         REVIEW_DIR=str(refs / "review"),
         RUBRICS=(str(bundle) if bundle is not None else f"{refs / 'review' / 'rubrics'} (read every .md file in it)"),
         SOURCE_GUIDANCE=source_guidance,

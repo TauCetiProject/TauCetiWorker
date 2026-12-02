@@ -154,6 +154,14 @@ def respect_claims() -> bool:
     return os.environ.get("TAUCETI_RESPECT_CLAIMS", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
+def roadmap_report_issue() -> int | None:
+    """The library issue that collects roadmap reports from authoring rounds that open no PR
+    (docs/roadmap-reports.md): TAUCETI_ROADMAP_REPORT_ISSUE, a positive issue number. Unset, empty or
+    anything else means none, and the prompt does not mention it."""
+    raw = os.environ.get("TAUCETI_ROADMAP_REPORT_ISSUE", "").strip()
+    return int(raw) if raw.isascii() and raw.isdigit() and int(raw) > 0 else None
+
+
 def _only_label(sv=None) -> str:
     """Friendly render of the roadmap-only area for the status bar. Prefers the survey's sanitized
     value ("auto"/"any"/area); falls back to the raw env tri-state before the first survey lands."""

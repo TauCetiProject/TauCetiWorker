@@ -226,7 +226,12 @@ class Round(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="roadmap-report-round-"))
         self.env = patch.dict(
             os.environ,
-            {"TAUCETI_RESPECT_CLAIMS": "false", "TAUCETI_ROADMAP_SKIP": "", "TAUCETI_ROADMAP_TARGETS": ""},
+            {
+                "TAUCETI_RESPECT_CLAIMS": "false",
+                "TAUCETI_ROADMAP_SKIP": "",
+                "TAUCETI_ROADMAP_TARGETS": "",
+                "TAUCETI_ROADMAP_REPORT_ISSUE": "",
+            },
         )
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -278,6 +283,46 @@ class Round(unittest.TestCase):
         self.assertIn(
             f'roadmap-report-check" --roadmaps {self.tmp / "refs" / "roadmap" / "TauCetiRoadmap"}', self.prompt
         )
+        self.assertNotIn("issue #", self.prompt)
+
+    def round(self):
+        opts = types.SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
+        c = types.SimpleNamespace(reason="QuadraticFormInvariants", pr=0, head="", progress=None)
+        self.assertEqual(tc.work_units.do_roadmap(self.w, None, c, opts, bubble=False), 0)
+        return self.prompt
+
+    def test_the_collecting_issue_is_named_only_when_configured(self):
+        without = self.round()
+        with patch.dict(os.environ, TAUCETI_ROADMAP_REPORT_ISSUE="4242"):
+            with_issue = self.round()
+        sentence = tc.work_units.report_issue_text(4242)
+        self.assertIn("it says what each field must be." + sentence + "\n", with_issue)
+        self.assertEqual(with_issue.replace(sentence, ""), without)  # nothing else changes
+        self.assertLess(len(sentence.split()), 45)
+        self.assertIn("If not even the counterexample can land as a PR", sentence)
+        self.assertIn("`effect` `blocked`", sentence)
+        self.assertIn("`gh api repos/TauCetiProject/TauCeti/issues/4242/comments -F body=@<file>`", sentence)
+        for raw in ("", "  ", "0", "-3", "abc", "#12", "٣"):
+            with self.subTest(raw=raw), patch.dict(os.environ, TAUCETI_ROADMAP_REPORT_ISSUE=raw):
+                self.assertIsNone(tc.config.roadmap_report_issue())
+                self.assertEqual(self.round(), without)
+        # Bubble's repo-scoped REST proxy lets the round post to an issue of its own library, so a
+        # Bubble round gets the same sentence.
+        opts = types.SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
+        c = types.SimpleNamespace(reason="QuadraticFormInvariants", pr=0, head="", progress=None)
+        launched = {}
+        with (
+            patch.dict(os.environ, TAUCETI_ROADMAP_REPORT_ISSUE="4242"),
+            patch.object(
+                tc.work_units, "run_in_bubble", lambda w, target, prompt, opts, **k: launched.update(p=prompt) or 0
+            ),
+        ):
+            self.assertEqual(tc.work_units.do_roadmap(self.w, None, c, opts, bubble=True), 0)
+        self.assertIn(sentence, launched["p"])
+        # The issue lives on GitHub: a round whose source is another forge is not told to post there.
+        with patch.object(tc.worker_sources, "current", lambda: object()):
+            self.assertEqual(tc.work_units.report_issue_text(4242), "")
+        self.assertEqual(tc.work_units.report_issue_text(None), "")
 
 
 class Wiring(unittest.TestCase):

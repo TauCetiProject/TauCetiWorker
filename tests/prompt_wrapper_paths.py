@@ -79,6 +79,7 @@ CALL_SITES = {
         WORKERID="worker5",
         ROADMAP_DIR="/opt/roadmap/TauCetiRoadmap",
         ROADMAP_SHA="b" * 40,
+        REPORT_ISSUE="",
         REVIEW_DIR="/opt/review",
         RUBRICS="/opt/rubrics/rubrics.md",
         SOURCE_GUIDANCE="",
