@@ -23,6 +23,7 @@ from .admission import AdmissionPolicy, digest, policy, relevant_comment
 from .eligibility import KEEP
 from .forgejo_git import ForgejoGitSource
 from .github_adapter import comment_marker
+from .mixed_identity import SourceNumber
 from .task_identity import NATIVE_GIT_REFS
 
 
@@ -305,14 +306,25 @@ class ForgejoSourceAdapter(ForgejoGitSource):
             result[context] = state if valid else "error"
         return result
 
+    def _missing(self, *shas):
+        return [sha for sha in shas if self._git("cat-file", "-e", sha + "^{commit}", check=False).returncode]
+
     def _merge_base(self, repo, pull):
-        missing = [
-            sha
-            for sha in (pull.head_sha, pull.base_sha)
-            if self._git("cat-file", "-e", sha + "^{commit}", check=False).returncode
-        ]
+        missing = self._missing(pull.head_sha, pull.base_sha)
         if missing:
-            self.fetch_refs(repo, missing)
+            try:
+                self.fetch_refs(repo, missing)
+            except ForgeError:
+                # A fork PR whose `refs/pull/N/head` Forgejo left on an older commit (TauCeti
+                # decision 245): the repository lacks the head, which is then only on the head
+                # repository's branch. Fetch it from there while the API names it as the PR's head.
+                if pull.head_sha not in missing:
+                    raise
+                ref = "refs/tauceti-queue/pulls/" + SourceNumber(pull.number, self.repository_identity).ref_key
+                if not self.fetch_pull_head(repo, pull.number, pull.head_sha, ref) or self._missing(pull.head_sha):
+                    raise
+                if self._missing(pull.base_sha):
+                    self.fetch_refs(repo, [pull.base_sha])
         bases = self._git("merge-base", "--all", pull.base_sha, pull.head_sha).stdout.decode("ascii").splitlines()
         if len(bases) != 1:
             raise Incomplete("native pull comparison has no unique merge base")
