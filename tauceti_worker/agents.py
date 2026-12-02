@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:  # annotations only; importing at runtime would invert the layer order
     from .work_units import RoundOpts, Worker
 
-from . import build_caches
+from . import build_caches, claim_outage
 from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
     AUTHORING_DEFAULTS,
@@ -620,12 +620,13 @@ def self_tested_guidance(policy: str) -> str:
 
 
 def description_command(pr) -> str:
-    """How an author whose `gh` cannot edit the PR description replaces it by comment.
+    """What an author whose `gh` cannot edit the PR description does instead.
 
-    Some contributor fleets run agents in sandboxes whose `gh` allows `gh pr comment` but refuses
-    `gh pr edit --body`. TauCeti's `description-from-comment` workflow replaces the description from
-    the PR author's comment whose first line is the marker below. Only GitHub has that workflow, so
-    a Forgejo round gets nothing here."""
+    Some contributor fleets run agents in sandboxes whose `gh` allows `gh pr comment` and thread
+    replies but refuses `gh pr edit --body`. The `quality-pass` rubric accepts a report the PR's
+    author posts in a comment (TauCetiReview `runner/quality_pass_comments.py`), so such an agent
+    posts the report in its reply on the finding's thread. Forgejo lets a PR's poster edit its body,
+    so a Forgejo round gets nothing here."""
     from .self_tested_label import forgejo
     from .worker_sources import current
 
@@ -633,17 +634,11 @@ def description_command(pr) -> str:
         return ""
     return (
         " If `gh pr edit` refuses to change the description because your workspace cannot edit it, "
-        "do not ask a maintainer to paste it in: post the complete new description once, as a PR comment "
-        "whose first line is exactly `<!--tauceti-description:v1-->`. Write that line and then the whole "
-        "description, not only the changed lines, to a file outside the checkout and run "
-        f"`gh pr comment {pr} --repo TauCetiProject/TauCeti --body-file <file>`. TauCeti's automation "
-        "replaces the description with everything after the first line (for the PR author only; the "
-        "newest such comment wins) and then reacts to the comment with a thumbs-up. Posting the comment "
-        "is not the description changing: if you can read the PR, wait up to five minutes for that "
-        "thumbs-up or for the description to show your text before replying on the finding's thread. "
-        "If you cannot confirm it (your workspace may only stage the comment, or nothing appears in five "
-        "minutes), still reply on the thread, saying you posted a description command rather than that "
-        "the description changed, and do not post the command again in this round."
+        "do not ask a maintainer to paste it in. For a `quality-pass` finding, put the whole updated "
+        "`Quality pass:` block, every line, in your reply on the finding's thread: the rubric accepts a "
+        "report the PR's author posts in a comment, and the reply re-runs it. For any other finding about "
+        "the description, say in your reply on its thread that your workspace cannot edit the description, "
+        "and give the corrected text there."
     )
 
 
@@ -3081,29 +3076,32 @@ def review_in_bubble(
     from .github import claims_repo
 
     nonce = uuid.uuid4().hex
-    claim = GitClaim(claims_repo(), f"review/{TAUCETI.lower()}/{pr}/{head}", f"{w.cfg.wid}-{nonce}")
+    key = f"review/{TAUCETI.lower()}/{pr}/{head}"
+    claim = GitClaim(claims_repo(), key, f"{w.cfg.wid}-{nonce}")
     rc = claim.acquire()
+    if rc == 0:
+        claim_outage.reached(w.cfg.state)
     if rc == 1:
         return EX_CLAIM_COLLISION
     if rc != 0:
-        # A paid review never runs unclaimed: an unreadable namespace is a host or GitHub outage
-        # that every idle worker here sees at once. Pause the worker, not this PR.
-        from .constants import CLAIM_UNAVAILABLE_RETRY_S
-
-        log("Git review claim unavailable; deferring the review")
-        raise GitHubUnavailable(
-            f"review #{pr}: claim namespace {claims_repo()} unavailable",
-            retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
-        )
-    claim.start_heartbeat()
+        # An unreadable namespace is a host or GitHub outage that every idle worker here sees at
+        # once: pause the worker, not this PR, so a blip never reviews one head twice. After the
+        # bounded wait the review runs unclaimed, so a long outage cannot stop the fleet.
+        repo = claims_repo()
+        retry_at = claim_outage.defer_or_proceed(w.cfg.state, key, f"review #{pr}", repo)
+        if retry_at is not None:
+            raise GitHubUnavailable(f"review #{pr}: claim namespace {repo} unavailable", retry_at=retry_at)
+    else:
+        claim.start_heartbeat()
     try:
         try:
-            record_review_start(TAUCETI, pr, head, nonce, git_held=True)
+            record_review_start(TAUCETI, pr, head, nonce, git_held=rc == 0)
         except Exception:
             pass  # Reporting must not prevent useful work.
         return _review_in_bubble(w, pr, head, reviewers, opts, result_file=result_file)
     finally:
-        claim.release()
+        if rc == 0:
+            claim.release()
 
 
 _REVIEW_SOURCE_STAGING = ".tauceti-source-staging.json"
