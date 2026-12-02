@@ -425,6 +425,22 @@ def review_workspace(cfg):
             collect_review_scratch(cfg, fresh_report())
 
 
+def _host_workers_state_dir():
+    """The login user's workers state directory, even after Linux HOME isolation.
+
+    Managed workers inherit `TAUCETI_WORKERS_STATE_DIR`; a standalone worker's isolated HOME would
+    otherwise move the default beneath its own state, away from the host's policy file."""
+    from .worker_manager import workers_state_dir
+
+    if sys.platform == "linux" and not (
+        os.environ.get("TAUCETI_WORKERS_STATE_DIR") or os.environ.get("XDG_STATE_HOME")
+    ):
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / "tauceti" / "workers"
+    return workers_state_dir()
+
+
 def lake_store_cap(env=None):
     """The host's cap on each worker's private Lake store, in bytes; None when unset or off.
 
@@ -435,9 +451,7 @@ def lake_store_cap(env=None):
     raw = env.get("TAUCETI_LAKE_STORE_CAP_GIB")
     source = "TAUCETI_LAKE_STORE_CAP_GIB"
     if raw is None:
-        from .worker_manager import workers_state_dir
-
-        path = workers_state_dir() / LAKE_STORE_POLICY
+        path = _host_workers_state_dir() / LAKE_STORE_POLICY
         raw = read_json(path).get("cap_gib")
         source = f"cap_gib in {path}"
     if raw is None or (isinstance(raw, str) and raw.strip().lower() in ("", "off")):
@@ -478,7 +492,10 @@ def private_bytes(root, *, limit, deadline):
         except (FileNotFoundError, NotADirectoryError):
             continue
         with entries:
-            for entry in entries:
+            for seen, entry in enumerate(entries):
+                # Lake's artifacts/ is one flat directory, so the deadline is checked within it too.
+                if seen % 1024 == 1023 and time.monotonic() > deadline:
+                    return total, "unknown"
                 try:
                     info = entry.stat(follow_symlinks=False)
                 except FileNotFoundError:
@@ -489,7 +506,9 @@ def private_bytes(root, *, limit, deadline):
                     continue
                 if not stat.S_ISREG(info.st_mode):
                     continue
-                size = getattr(info, "st_blocks", 0) * 512 or info.st_size
+                # Allocated bytes; zero is real (a sparse file), only a missing field falls back.
+                blocks = getattr(info, "st_blocks", None)
+                size = info.st_size if blocks is None else blocks * 512
                 if info.st_nlink <= 1:
                     total += size
                     if total > limit:

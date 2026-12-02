@@ -314,6 +314,42 @@ class Retention(unittest.TestCase):
         self.assertTrue((self.state / "home/.cache/lake").exists())
         self.assertEqual(read_json(self.state / retention.LAKE_STORE_MARKER)["verdict"], "unknown")
 
+    def test_lake_store_walk_checks_its_deadline_inside_a_flat_directory(self):
+        store = self.state / "home/.cache/lake/artifacts"
+        store.mkdir(parents=True)
+        for index in range(3000):
+            (store / f"{index:016x}.olean").write_bytes(b"x")
+        # 100 s per clock read: both directories start in time, only a check inside one can stop it.
+        ticks = iter(range(0, 10**8, 100))
+        with patch.object(retention.time, "monotonic", side_effect=lambda: next(ticks)):
+            measured, verdict = retention.private_bytes(store.parent, limit=10 * retention.GIB, deadline=150)
+        self.assertEqual(verdict, "unknown")
+
+    def test_sparse_files_count_their_allocated_bytes_not_their_length(self):
+        store = self.state / "home/.cache/lake/artifacts"
+        store.mkdir(parents=True)
+        sparse = store / "0123456789abcdef.olean"
+        with sparse.open("wb") as stream:
+            stream.truncate(64 * 1024**2)
+        if sparse.stat().st_blocks:
+            self.skipTest("this filesystem allocates blocks for an unwritten file")
+        measured, verdict = retention.private_bytes(store.parent, limit=1024, deadline=time.monotonic() + 60)
+        self.assertEqual((measured, verdict), (0, "under"))
+
+    def test_isolated_standalone_worker_reads_the_login_users_policy(self):
+        import pwd
+
+        login = self.root / "login-home"
+        with (
+            patch.dict(os.environ, {"HOME": str(self.root / "isolated")}),
+            patch.object(retention.sys, "platform", "linux"),
+            patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(login))),
+        ):
+            os.environ.pop("TAUCETI_WORKERS_STATE_DIR", None)
+            os.environ.pop("XDG_STATE_HOME", None)
+            atomic_json(login / ".local/state/tauceti/workers" / retention.LAKE_STORE_POLICY, dict(cap_gib=3))
+            self.assertEqual(retention.lake_store_cap({}), 3 * retention.GIB)
+
     def test_dry_run_reports_an_over_cap_store_without_clearing_it(self):
         own = self.lake_store()
         self.cap(16 * 1024 / retention.GIB)
