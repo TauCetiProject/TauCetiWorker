@@ -57,6 +57,10 @@ MAX_BYTES = 1024 * 1024  # Batch target: about 600k tokens of Lean source, insid
 MAX_BLOB_BYTES = 4 * 1024 * 1024
 # Input tokens one request may carry: the reviewers' context is 1M, leaving room for the output.
 BUDGET_TOKENS = 850_000
+# The most text the API accepts in one request, token count included ("too many total text bytes:
+# N > 32000000"). A request over it can neither be counted nor sent whole, so it is planned in parts
+# without a count.
+API_TEXT_BYTES = 32_000_000
 SHA = re.compile(r"[0-9a-f]{40}")
 # Optional GitHub App for the cursor push and the readiness dispatch, so the audit never depends on
 # a personal account's REST quota. The directory holds `github-app.json` and
@@ -1087,16 +1091,22 @@ def parts_needed(batch: dict, model: str, key: str) -> list[dict] | None:
     if len(batch["commits"]) != 1:
         return None  # A range of several commits over the context is split by commits (audit_pool).
     request = judgment_request(batch, model)
-    if request_size(request) <= BUDGET_TOKENS:
+    bound = request_size(request)
+    if bound <= BUDGET_TOKENS:
         return None
-    try:
-        tokens = count_tokens(request, key)
-    except Exception as exc:  # noqa: BLE001 - nothing was judged; the attempt is retried.
-        raise NotJudged(f"security-audit: token count failed: {exc}") from exc
-    if tokens <= BUDGET_TOKENS:
-        return None
+    if bound > API_TEXT_BYTES:
+        # The API refuses to count it, every time: retrying the count would never end.
+        size_note = f"{bound} bytes, too large to count"
+    else:
+        try:
+            tokens = count_tokens(request, key)
+        except Exception as exc:  # noqa: BLE001 - nothing was judged; the attempt is retried.
+            raise NotJudged(f"security-audit: token count failed: {exc}") from exc
+        if tokens <= BUDGET_TOKENS:
+            return None
+        size_note = f"{tokens} tokens"
     parts = plan_parts(batch)
-    log(f"security-audit: {batch['commits'][0]['sha'][:12]} is {tokens} tokens; reviewing it in {len(parts)} parts")
+    log(f"security-audit: {batch['commits'][0]['sha'][:12]} is {size_note}; reviewing it in {len(parts)} parts")
     return parts
 
 
