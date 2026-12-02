@@ -25,6 +25,7 @@ from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
     BuildCacheWait,
+    _agy_review_model,
     _claude_review_model,
     _codex_review_model_override,
     _kiro_review_model,
@@ -47,6 +48,7 @@ from .agents import (
     run_to_logfile,
     scope_policy,
     take_last_agent_infra_failure,
+    validate_agy_model_access,
     validate_kiro_model_access,
     wrapper_bin,
 )
@@ -1396,7 +1398,7 @@ def _host_agent_binary(stage: str, model: str) -> str | None:
     if stage == "review":
         if model in OPENROUTER_MODELS:
             return "pi"
-        return {"codex": "codex", "claude": "claude", "kiro": "kiro-cli"}.get(model)
+        return {"codex": "codex", "claude": "claude", "agy": "agy", "kiro": "kiro-cli"}.get(model)
     argv, _ = host_agent_argv("", model)
     return argv[0] if argv else None
 
@@ -1868,8 +1870,12 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     kiro_probe_profile = profile
     if stage == "review" and opts.work_model == "kiro":
         kiro_probe_profile = resolve_authoring_profile("kiro", cli_model=_kiro_review_model("kiro"))
+    agy_probe_profile = profile
+    if stage == "review" and opts.work_model == "agy":
+        agy_probe_profile = resolve_authoring_profile("agy", cli_model=_agy_review_model("agy"))
     needs_codex_probe = bool(profile and profile.provider == "codex" and profile.fallback_model)
     needs_kiro_probe = bool(kiro_probe_profile and kiro_probe_profile.provider == "kiro")
+    needs_agy_probe = bool(agy_probe_profile and agy_probe_profile.provider == "agy")
     # Preflight the host agent binary. A host round shells out to `codex`/`claude`/`pi`; if that binary
     # has slipped off the worker's PATH (an npm reinstall relocating codex is the case that bit us), the
     # review engine rejects `--reviewer codex` and do_review counts it as a PER-PR review error — so a
@@ -1878,7 +1884,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     # would hit the identical failure, so it must not be charged to any single PR's error budget.
     # A default Codex authoring round also makes its read-only entitlement probe on the host before
     # entering Bubble, against the same mirrored subscription credential. Explicit Codex pins bypass it.
-    if not bubble or needs_codex_probe or needs_kiro_probe:
+    if not bubble or needs_codex_probe or needs_kiro_probe or needs_agy_probe:
         binname = (
             "codex"
             if needs_codex_probe
@@ -1929,6 +1935,10 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         # the exact pin before entering either backend; Kiro Auto is never a
         # fallback for an account that lacks Sol/Opus access.
         checked = validate_kiro_model_access(w.cfg, kiro_probe_profile)
+        if stage != "review":
+            opts.authoring_profile = checked
+    if needs_agy_probe:
+        checked = validate_agy_model_access(w.cfg, agy_probe_profile)
         if stage != "review":
             opts.authoring_profile = checked
     from . import shared_mathlib
@@ -2142,6 +2152,11 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             cm = _codex_review_model_override(reviewers)  # operator override; else the engine default
             claude_model = _claude_review_model(reviewers)
             km = _kiro_review_model(reviewers)
+            am = _agy_review_model(reviewers)
+            if am:
+                from . import agents as _agents
+
+                _agents._ensure_isolated_agy_auth(w.cfg.home)
             from .retention import review_workspace
 
             # A share of GitHub reviews publishes as the review App, a second GitHub identity with
@@ -2173,6 +2188,7 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                         head,
                         *(["--claude-model", claude_model] if claude_model else []),
                         *(["--codex-model", cm] if cm else []),
+                        *(["--agy-model", am] if am else []),
                         *(["--kiro-model", km] if km else []),
                         *(["--submitted-by", review_publisher()] if app_env else []),
                     ],

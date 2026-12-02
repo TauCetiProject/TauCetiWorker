@@ -102,6 +102,7 @@ def configure_api(args, agent):
             ("pace", "TAUCETI_PACE"),
             ("pace_claude", "TAUCETI_PACE_CLAUDE"),
             ("pace_codex", "TAUCETI_PACE_CODEX"),
+            ("pace_agy", "TAUCETI_PACE_AGY"),
         )
         for value in [getattr(args, dest, None) if getattr(args, dest, None) is not None else os.environ.get(variable)]
     )

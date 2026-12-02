@@ -29,6 +29,7 @@ for key in (
     "TAUCETI_PACE",
     "TAUCETI_PACE_CLAUDE",
     "TAUCETI_PACE_CODEX",
+    "TAUCETI_PACE_AGY",
 ):
     os.environ.pop(key, None)
 os.environ["XDG_CONFIG_HOME"] = str(root / "config")
@@ -452,7 +453,7 @@ worker1 — waiting for quota
   phases:   rebase, review, fix-ci, fix, bump, progress, roadmap, lint-repair,
             overlap-scan, overlap-fix
   agent:    auto · host sandbox
-  pacing:   normal · configured curves: claude 60:40, codex 60:40
+  pacing:   normal · configured curves: claude 60:40, codex 60:40, agy 60:40
   roadmap:  auto (random each round)
   activity: —
   quota:    codex ~ (weekly ahead, 84% left)
@@ -471,7 +472,7 @@ worker2 — running
 worker3 — backing off
   phases:   roadmap, fix, fix-ci
   agent:    claude · bubble sandbox
-  pacing:   normal · configured curves: claude 0:100, codex 50%@1h
+  pacing:   normal · configured curves: claude 0:100, codex 50%@1h, agy 50%@1h
   roadmap:  RepresentationTheory
             skip: Algebra
             also treat as self: maintainer

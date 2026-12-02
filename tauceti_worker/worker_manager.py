@@ -75,6 +75,7 @@ _WORKER_KEYS = {
     "pace",
     "pace_claude",
     "pace_codex",
+    "pace_agy",
     "stream",
     "isolate_home",
     "restart",
@@ -357,6 +358,7 @@ class WorkerSpec:
     pace: str | None = None
     pace_claude: str | None = None
     pace_codex: str | None = None
+    pace_agy: str | None = None
     stream: bool = False
     isolate_home: bool = False
     restart: str = "always"
@@ -438,6 +440,7 @@ class WorkerSpec:
             pace=_pace(raw.get("pace"), f"workers[{index}].pace"),
             pace_claude=_pace(raw.get("pace_claude"), f"workers[{index}].pace_claude"),
             pace_codex=_pace(raw.get("pace_codex"), f"workers[{index}].pace_codex"),
+            pace_agy=_pace(raw.get("pace_agy"), f"workers[{index}].pace_agy"),
             stream=_boolean(raw.get("stream", False), f"workers[{index}].stream"),
             isolate_home=_boolean(raw.get("isolate_home", False), f"workers[{index}].isolate_home"),
             restart=restart,
@@ -540,6 +543,7 @@ class WorkerSpec:
             "pace",
             "pace_claude",
             "pace_codex",
+            "pace_agy",
         ):
             item = getattr(self, name)
             if item is not None:
@@ -608,6 +612,7 @@ class WorkerSpec:
             (self.pace, "--pace"),
             (self.pace_claude, "--pace-claude"),
             (self.pace_codex, "--pace-codex"),
+            (self.pace_agy, "--pace-agy"),
         ):
             if field is not None:
                 argv += [flag, field]
@@ -2573,7 +2578,7 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument("--extra-roadmap-prompt", help="extra guidance for roadmap rounds, appended to the agent's prompt")
     add.add_argument("--source", help="source repository; requires roadmap in --only and one pinned roadmap area")
     add.add_argument("--author-model", help="exact authoring model; needs an explicit --agent")
-    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/kiro agent")
+    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/agy/kiro agent")
     add.add_argument("--pace", help="soft pacing curve as time%%:budget%% points, e.g. 0:10,50:70,90:90")
     for provider in PACE_PROVIDERS:
         add.add_argument(f"--pace-{provider}", help=f"soft pacing curve for {provider}'s windows only")
@@ -2690,6 +2695,7 @@ def cmd_workers(args) -> int:
                     "pace",
                     "pace_claude",
                     "pace_codex",
+                    "pace_agy",
                 ):
                     value = getattr(args, key, None)
                     if value is not None:

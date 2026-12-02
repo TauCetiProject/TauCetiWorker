@@ -161,6 +161,7 @@ RUN_STDLIB=(
   isolate_home_macos.py
   isolate_home_paths.py
   legacy_data_root.py
+  agy.py
   kiro.py
   local_verification_scope.py
   local_axioms.py
