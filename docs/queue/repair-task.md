@@ -780,11 +780,14 @@ With worker audits enabled, the worker also runs the checks' style lint and dot-
 (`repair_audit.source_lints`, logs `session-lint-style.log` and `session-lint-dot-notation.log`) on the
 chain as the build starts (decision 292, option D). Both read only source text, so they need no build;
 they run in the sandbox with the pinned scripts, beside the build, under neither the build lock nor the
-heavy-check lock. Their findings join the error list like the checks' (`kind` `lint`, with `member`), so
-the agent sees them during its session rather than in the worker's first check run after it returns,
-and the prompt says so. The build counts as finished only once they are done (`stream_build.source_lints`
-records them), and a finding they reported is not listed again by the checks after a green build. The
-checks still run both lints.
+heavy-check lock, with the worktree's own build outputs read-only (the style lint may build Mathlib's
+`lint-style` executable in the packages, never what the streaming build writes). Their located findings
+join the error list like the checks' (`kind` `lint`, with `member`) and launch the agent if no compiler
+error has, so it sees them during its session rather than in the worker's first check run after it
+returns, and the prompt says so; a lint that fails to run is recorded (`errors`), not listed. The checks
+after a green build start only once they are done, the build counts as finished only then
+(`stream_build.source_lints` records them), a finding they reported is not listed twice, and stopping
+the build stops them. The checks still run both lints.
 When the build ends the worker appends a `build finished, exit N, M errors total` line to the error
 list, removes the lock and copies the log to `tasks/<id>/logs/stream-build.log`; the outcome records
 the build under `stream_build`. When worker verification is enabled, the agent returns after focused

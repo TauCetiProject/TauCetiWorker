@@ -330,7 +330,8 @@ class StreamingBuild:
         if self._thread is not None:
             self._thread.join(timeout)
         if self._source_lint_thread is not None:
-            self._source_lint_thread.join(timeout)
+            # ``_stop`` cancels them (their sandboxes are killed), so this join is short.
+            self._source_lint_thread.join()
         if not self.finished.is_set():
             self._end(process.returncode if process is not None and process.returncode is not None else -1)
 
@@ -472,6 +473,8 @@ class StreamingBuild:
                 and process.wait() == 0
                 and not self.errors
             ):
+                if self._source_lint_thread is not None:
+                    self._source_lint_thread.join()  # the checks run the same lints: never two at once
                 self._run_audit()
         finally:
             os.close(fd)
@@ -506,7 +509,7 @@ class StreamingBuild:
 
     def _run_source_lints(self) -> None:
         try:
-            record = self.source_lints()
+            record = self.source_lints(cancel=self._stop)
         except Exception as error:  # the build goes on without them; the checks run them again
             self.source_lint_record = {"status": "unavailable", "reason": f"{type(error).__name__}: {error}"}
             return
@@ -519,10 +522,14 @@ class StreamingBuild:
         from tauceti_queue import repair_audit
 
         with self._lock:
+            if self.finished.is_set():
+                return  # the build's record is closed (a stopped task); nothing is appended after its end line
             seen = {(f.get("kind"), f.get("module"), f.get("message")) for f in self.findings}
             found = [f for f in found if (f.get("kind"), f.get("module"), f.get("message")) not in seen]
             repair_audit.append_errors(self.directory, found, owner=self._owner)
             self.findings += found
+        if found:
+            self.ready.set()  # something to fix: launch the agent now if no compiler error has yet
 
     def _owner(self, path: str) -> dict:
         """The member whose squash commit last touched ``path``: ``member`` (``owner/repo#N``) and ``commit``."""

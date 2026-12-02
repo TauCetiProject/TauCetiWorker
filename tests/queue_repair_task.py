@@ -7761,6 +7761,29 @@ class SessionStartLints(Fixture):
         self.assertFalse((self.stub_dir / "lint-runs.log").exists())
         self.assertEqual(list((cfg.root / "tools" / repair_audit.VERIFIER_DIR).iterdir()), [], "verifier removed")
 
+    def test_a_lint_that_fails_to_run_is_no_source_finding(self):
+        (self.stub_dir / "style-findings").write_text("lint-style: could not build its executable\n")
+        cfg = self.config()
+        record = repair_audit.source_lints(
+            self.content.clone, repair.lake_env(cfg.root), tools_root=cfg.root / "tools", logdir=cfg.root / "logs"
+        )
+        self.assertEqual(record["status"], "passed", record)
+        self.assertEqual((record["style_lint"]["findings"], record["style_lint"]["errors"]), (0, 1))
+
+    def test_findings_wake_the_agent_and_none_follow_the_end_of_the_build(self):
+        directory = self.root / "stream"
+        build = repair_stream.StreamingBuild(directory.parent, directory, {}, chain=[], repository=PROJECT)
+        directory.mkdir()
+        finding = {"kind": "lint", "module": "TauCeti.Two", "path": "TauCeti/Two.lean", "message": "m"}
+        build._add_findings([dict(finding)])
+        build._add_findings([dict(finding)])
+        self.assertTrue(build.ready.is_set())
+        self.assertEqual(len(build.findings), 1, "listed once")
+        build.finished.set()
+        build._add_findings([dict(finding, message="later")])
+        self.assertEqual(len(build.findings), 1)
+        self.assertEqual(len((directory / repair_stream.ERRORS_FILE).read_text().splitlines()), 1)
+
     def test_an_unreadable_pin_leaves_them_unavailable(self):
         commit(self.content.clone, "no pin", {"tauceti.toml": "[tools]\n"})
         cfg = self.config()
