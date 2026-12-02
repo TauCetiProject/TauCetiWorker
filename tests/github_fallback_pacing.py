@@ -142,6 +142,75 @@ class FallbackPacing(unittest.TestCase):
             self.assertAlmostEqual(delay, i / rate, places=3)
         self.assertEqual(len(self.sent()), tr.FALLBACK_BURST + 10)
 
+    def test_credential_store_reads_are_paced_on_a_shared_bucket(self):
+        # gh logged in through its credential store: no token in the environment, no quota scope.
+        os.environ.pop("GH_TOKEN", None)
+        os.environ.pop("GITHUB_TOKEN", None)
+        self.assertIsNone(tr.scope())
+        clock = Clock()
+        with patch.object(tr.time, "time", clock.time):
+            tr.note_fallback()
+        results = [self.run_gh(clock, "api", "user", wait=True) for _ in range(tr.FALLBACK_BURST + 2)]
+        self.assertTrue(all(p.returncode == 0 for p in results))
+        self.assertEqual(len(self.sent()), tr.FALLBACK_BURST + 2)
+        # Past the burst the reads are paced, on the bucket every such caller shares.
+        self.assertEqual(len(clock.sleeps), 2)
+        self.assertTrue((tr.root() / "fallback-pacing" / tr.FALLBACK_UNSCOPED / "core.json").exists())
+
+    def test_unscoped_pacing_refusal_pauses_the_stage_without_charging_the_pr(self):
+        from types import SimpleNamespace
+
+        from tauceti_worker import work_units
+        from tauceti_worker.config import NoProgress
+        from tauceti_worker.github import gh_run
+
+        os.environ.pop("GH_TOKEN", None)
+        os.environ.pop("GITHUB_TOKEN", None)
+        clock = Clock(advance=False)
+        with patch.object(tr.time, "time", clock.time):
+            tr.note_fallback()
+            # Concurrent readers run the shared bucket into debt: the next read waits past
+            # FALLBACK_NOWAIT, so a fast-failing caller is refused before sending.
+            for _ in range(60):
+                tr.fallback_slot(None, "core", 3600)
+        values = {"fix-7-abc": 3}
+        worker = SimpleNamespace(
+            counters=SimpleNamespace(read=lambda key: values.get(key, 0), write=values.__setitem__)
+        )
+        candidate = SimpleNamespace(
+            pr=7, head="abc", contest=None, contest_reply_id=None, rebase_budget_key="rebase-pr-7"
+        )
+
+        def fix(*args):
+            values["fix-7-abc"] += 1
+            return gh_run(["gh", "api", "repos/o/r"]).returncode
+
+        with patch.object(tr.time, "time", clock.time), patch.object(tr.time, "sleep", clock.sleep):
+            with self.assertRaises(NoProgress):
+                work_units._run_github_stage("fix", fix, worker, None, candidate, None, False)
+            self.assertEqual(tr.blocking_event_since(clock.now - 1)["resource"], "core")
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(values["fix-7-abc"], 3)
+
+    def test_an_ungranted_slot_with_no_wait_cannot_spin(self):
+        clock = Clock()
+        with patch.object(tr.time, "time", clock.time):
+            tr.note_fallback()
+        os.environ["TAUCETI_GH_PROXY_WAIT"] = "5"
+        # The wait ceiling reads the monotonic clock: let the paced sleeps advance it too.
+        with (
+            patch.object(tr, "fallback_slot", return_value=(0.0, False)) as slot,
+            patch.object(tr.time, "monotonic", clock.time),
+        ):
+            p = self.run_gh(clock, "api", "user")
+        self.assertEqual(p.returncode, 1)
+        self.assertTrue(p.github_before_request)
+        self.assertIn("fallback read pacing", p.stderr)
+        self.assertEqual(self.sent(), [])
+        # One second a turn until the five-second ceiling, then a visible refusal.
+        self.assertLessEqual(slot.call_count, 6)
+        self.assertEqual(set(clock.sleeps), {1.0})
+
     def test_fast_failing_reader_is_refused_past_its_wait(self):
         clock = Clock(advance=False)
         with patch.object(tr.time, "time", clock.time):
