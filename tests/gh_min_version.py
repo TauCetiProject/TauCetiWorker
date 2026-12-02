@@ -80,6 +80,12 @@ check("fix round on gh 2.82.1 is not refused", not refused(["fix"], (2, 82, 1))[
 check("fix round on an unknown gh is not refused", not refused(["fix"], None)[0])
 blocked, calls = refused(["review"], (2, 46, 0))
 check("review-only round is never refused and never checks", not blocked and not calls)
+os.environ["TAUCETI_WORKER_FORGES"] = "forgejo"
+blocked, calls = refused(["fix"], (2, 46, 0))
+check("Forgejo-only fix round is never refused and never checks", not blocked and not calls)
+os.environ["TAUCETI_WORKER_FORGES"] = "both"
+check("a worker that also works on GitHub IS refused", refused(["fix"], (2, 46, 0))[0])
+os.environ.pop("TAUCETI_WORKER_FORGES", None)
 
 # --- doctor row -----------------------------------------------------------------------------------
 installed["value"] = (2, 46, 0)

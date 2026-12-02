@@ -1997,9 +1997,11 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
         ensure_fork_proxy_current()
     # Stages that may update a PR (all but review and overlap-scan) run `gh pr edit` for descriptions
     # and labels, which an old gh fails only after the round has spent its inference. This reads the
-    # host's gh; a --bubble round's agent uses the container's own gh. An unknown version does not block.
+    # host's gh; a --bubble round's agent uses the container's own gh. An unknown version does not block,
+    # and a Forgejo-only worker edits its PRs through the Forgejo API, never GitHub's.
     edits_prs = any(want(opts.only, s) for s in WORK_TASKS if s not in ("review", "overlap-scan", "security-audit"))
-    if edits_prs and not opts.dry_run and (old := gh_too_old()):
+    github_work = os.environ.get("TAUCETI_WORKER_FORGES") != "forgejo"
+    if edits_prs and github_work and not opts.dry_run and (old := gh_too_old()):
         raise Die(
             f"preflight: gh {format_version(old)} is too old; `gh pr edit` fails on GitHub's retired Projects "
             f"(classic) API, so this round could not update its PR. Install gh {format_version(GH_MIN_VERSION)} "
