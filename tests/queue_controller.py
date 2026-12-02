@@ -4018,6 +4018,17 @@ class Attestation(PreRebasedCase):
         # The tip itself, its ancestors (main), and the batch's own tips land with it.
         clean(tip, head["base"], self.controller._canonical)
         self.assertIsNone(seeded(tip, head["base"], self.controller._canonical))
+        # Outputs a failed staging run published to the unaudited scope never count, even for a revision whose
+        # own worker-built outputs have clean provenance.
+        unaudited = [{"service": "tauceti-unaudited", "revision": tip, "packages": "seed"}]
+        self.assertEqual(
+            self.problem(tip, artifact_pool={"scope": "batch", "batch_id": str(head["id"]), "seeds": unaudited}),
+            f"the artifact pool was seeded with {tip[:12]}'s unaudited staging outputs",
+        )
+        from tauceti_queue import controller as controller_module
+        from tauceti_queue import repair
+
+        self.assertEqual(controller_module.UNAUDITED_SEED_SERVICE, repair.UNAUDITED_SERVICE)
         # Another batch's unlanded tip does not: its outputs may be of members that never land.
         unrelated = run_git(self.repo.scratch, "commit-tree", "-m", "elsewhere", f"{tip}^{{tree}}").strip()
         run_git(self.repo.scratch, "push", "-q", "origin", f"{unrelated}:refs/heads/unrelated")

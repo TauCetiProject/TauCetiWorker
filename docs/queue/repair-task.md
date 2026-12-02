@@ -426,7 +426,9 @@ has a time budget holds because the service re-exposes the task.
    the artifacts of its own tree and a nearly identical tree's outputs serve nearly completely. A
    revision without a mapping is skipped. After the repair namespace, the worker asks the unaudited
    scope (`repair.UNAUDITED_SERVICE`: the public service under `--repo <repository>-unaudited`) for
-   the same warm revisions except the task's base. A staging run whose build passed but whose audits or
+   the warm revisions it has not restored yet, except the task's base, last and in a download view of
+   their own (Lake reuses a revision map it already holds whatever scope is asked, and the pool keeps the
+   repair and public records it got first). A staging run whose build passed but whose audits or
    lints failed publishes its outputs there (TauCetiTools pr-build.yml,
    `publish-unaudited-candidate-cache`), so a repair of that head restores what the failed attempt
    built instead of rebuilding it (batch 1492's repair 1867 rebuilt about 104,000 jobs on a new

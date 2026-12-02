@@ -1028,7 +1028,7 @@ def _fetch_mapping(
     log = logdir / (f"cache-get-{revision[:12]}.log" if public else f"cache-get-{service}-{revision[:12]}.log")
     offset = log.stat().st_size if log.exists() else 0
     if service == UNAUDITED_SERVICE:
-        lake_service, scope = CACHE_SERVICE or "tauceti-public", repository + UNAUDITED_SUFFIX
+        lake_service, scope = CACHE_SERVICE, repository + UNAUDITED_SUFFIX
     else:
         lake_service, scope = service, repository
     argv = [*lake, "cache", "get", "--service", lake_service, "--repo", scope, f"--rev={revision}"]
@@ -1257,8 +1257,15 @@ def prepare_artifacts(
     record: dict = {}
     seconds = 0.0
     reasons: list[str] = []
+    unmapped: str | None = None  # why no revision's mapping was restored, unless the unaudited scope has one
     from tauceti_queue.repair_cache import downloads
 
+    # The unaudited scope's fetches run last, in a download view of their own: Lake reads a revision map it
+    # already holds locally whatever the scope asked, so in a shared view a later repair or public lookup of
+    # the same revision would restore the unaudited map under a trusted service's name; and the pool keeps
+    # the records it already has for an input, so the repair and public records restored first win.
+    unaudited = tuple(item for item in warm if item[0] == UNAUDITED_SERVICE)
+    warm = tuple(item for item in warm if item[0] != UNAUDITED_SERVICE)
     if not fetch:
         record.update(warm_tree=True, cache_revision=None, cache_attempts=[], warm_attempts=[], warmed_from=[])
         if warm:
@@ -1324,7 +1331,7 @@ def prepare_artifacts(
             record["cache_service"] = found["service"] if found else None
             record["cache_skipped"] = _skipped_summary(attempts, base)
             if found is None:
-                reasons.append("; ".join(record["cache_skipped"]))
+                unmapped = "; ".join(record["cache_skipped"])
             if candidate:
                 own = _fetch_mapping(
                     worktree, candidate, fetch_env, logdir, repository=repository, lake=lake, mappings_only=True
@@ -1333,6 +1340,21 @@ def prepare_artifacts(
                 _note_seed(env, own, worktree)
                 record["candidate_outputs_published"] = own
                 seconds += own["seconds"]
+    if unaudited:
+        restored = set(record.get("warmed_from") or ()) | {record.get("cache_revision")}
+        pending = tuple(item for item in unaudited if item[1] not in restored)
+        if pending:
+            with downloads(env) as fetch_env:
+                extra = _warm_fetches(worktree, pending, env, fetch_env, logdir, repository=repository, lake=lake)
+            seconds += sum(attempt["seconds"] for attempt in extra)
+            hits = [attempt for attempt in extra if attempt["mapping_found"]]
+            record["warm_attempts"] = [*(record.get("warm_attempts") or ()), *extra]
+            record["warmed_from"] = [*(record.get("warmed_from") or ()), *(attempt["revision"] for attempt in hits)]
+            if fetch and record.get("cache_revision") is None and hits:
+                record.update(cache_revision=hits[0]["revision"], cache_distance=None, cache_service=hits[0]["service"])
+                unmapped = None
+    if unmapped is not None:
+        reasons.append(unmapped)
     if build and not reasons:
         built = run_logged(
             repair_sandbox.sandboxed_lake([*lake, "build", "--iofail"], worktree, env),

@@ -4074,7 +4074,9 @@ class PublishOutputs(Fixture):
         ]
         self.assertEqual(public, [self.content.base], "the public walk starts at the head's base, not its tip")
         unaudited = [c.split("--rev=")[1] for c in fetches if "--repo TauCetiProject/TauCeti-unaudited " in c]
-        self.assertEqual(unaudited, [onto, unpublished, previous], "the warm revisions but the base, unaudited")
+        self.assertEqual(
+            unaudited, [onto, unpublished], "the warm revisions but the base and those already restored, unaudited"
+        )
         artifacts = outcome["artifacts"]
         self.assertEqual(artifacts["warmed_from"], [previous, self.content.base])
         self.assertEqual(artifacts["cache_revision"], self.content.base)
@@ -4166,7 +4168,10 @@ class PublishOutputs(Fixture):
         unaudited = [c for c in fetches if "--repo TauCetiProject/TauCeti-unaudited " in c]
         self.assertEqual(
             unaudited,
-            [f"cache get --service tauceti-public --repo TauCetiProject/TauCeti-unaudited --rev={self.content.tip}"],
+            # The public service, under whatever name the worker configured it (empty in these tests).
+            [
+                f"cache get --service {repair.CACHE_SERVICE} --repo TauCetiProject/TauCeti-unaudited --rev={self.content.tip}"
+            ],
             "only the tip: the base is main's, which never publishes there",
         )
         self.assertLess(

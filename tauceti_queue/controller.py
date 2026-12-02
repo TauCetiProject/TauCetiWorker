@@ -85,6 +85,9 @@ LOG_GRACE_SECONDS = 600  # publication grace for a completed run's bound verdict
 # installation token), so this costs at most one call a minute.
 SOURCE_PHASES_INTERVAL_SECONDS = 60
 DISPATCH_EVENT = "tauceti-bors-staging"
+# The seed service name a worker records for a fetch from the unaudited scope (`repair.UNAUDITED_SERVICE`):
+# outputs a failed staging run built, which never give an attestation's artifact pool clean provenance.
+UNAUDITED_SEED_SERVICE = "tauceti-unaudited"
 # How many of a batch's previous tips a CI dispatch names in `repair_outputs_revs`.
 REPAIR_OUTPUTS_PREVIOUS_TIPS = 4
 # How many of the most recently landed heads lend their published tips as fetch candidates.
@@ -7555,6 +7558,10 @@ class Controller:
                 return "the attestation lists an invalid artifact pool seed"
             if seed.get("packages") != "seed":
                 return "a fetch into the artifact pool ran with candidate-writable packages"
+            if seed.get("service") == UNAUDITED_SEED_SERVICE:
+                # Built by CI from candidate code whose audits or lints failed: never clean provenance, even
+                # when a worker's own outputs for the same revision are (`output_provenance` is by tip only).
+                return f"the artifact pool was seeded with {str(revision)[:12]}'s unaudited staging outputs"
             if not revision:
                 continue  # Mathlib's own cache fetch, with the read-only seed: nothing of any batch's
             if self.store.row("output_provenance", {"tip": revision}) is None:
