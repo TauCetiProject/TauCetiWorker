@@ -29,6 +29,7 @@ _revision = contextvars.ContextVar("github_revision", default="")
 _cache_hit = contextvars.ContextVar("github_cache_hit", default=False)
 _cache_only = contextvars.ContextVar("source_cache_only", default=False)
 _state_fallback = contextvars.ContextVar("github_state_fallback", default=False)
+_pacing_latched = contextvars.ContextVar("github_fallback_pacing_latched", default=False)
 _request_context = contextvars.ContextVar("github_request_context", default=None)
 
 
@@ -123,6 +124,32 @@ def state_fallback(active: bool = True):
         yield
     finally:
         _state_fallback.reset(token)
+
+
+@contextlib.contextmanager
+def latched_pacing():
+    """Keep pacing a read that was already refused for pacing when it is asked again: readers
+    waiting out the pacer stop asking the service, so the fallback marker expiring meanwhile is not
+    evidence that it recovered."""
+    token = _pacing_latched.set(True)
+    try:
+        yield
+    finally:
+        _pacing_latched.reset(token)
+
+
+def clear_block(resource, since):
+    """Forget this worker's `resource` block recorded at or after `since` (its read then succeeded),
+    so a later unrelated failure is not taken for a GitHub pause."""
+    identity = quota_scope(scope()) or FALLBACK_UNSCOPED
+    worker = hashlib.sha256(os.environ.get("TAUCETI_WORKER_ID", "unknown").encode()).hexdigest()
+    path = root() / "blocked" / identity / (worker + ".json")
+    try:
+        record = json.loads(path.read_text())
+        if record.get("resource") == resource and record.get("time", 0) >= since:
+            path.unlink()
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
 
 
 def state_fallback_reads():
@@ -1209,7 +1236,7 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
     # through long quota waits: the marker can expire while every reader on the host sleeps, which
     # is not evidence of recovery.
     fallback_read = readonly and not quota_probe and state_fallback_reads()
-    fallback_paced = fallback_read and fallback_active()
+    fallback_paced = fallback_read and (_pacing_latched.get() or fallback_active())
     reserved = None
     while True:
         cooling = cooldown(effective)
@@ -1681,19 +1708,22 @@ def pinned_user(args):
     if not login:
         return None
 
+    attempted = None
+
     def fetch():
-        p = execute(["gh", *args], wait=True)
+        nonlocal attempted
+        attempted = execute(["gh", *args], wait=True)
         try:
-            body = json.loads(p.stdout or "")
+            body = json.loads(attempted.stdout or "")
         except ValueError:
             return None
-        if p.returncode or not isinstance(body, dict) or str(body.get("login", "")).lower() != login.lower():
+        if attempted.returncode or not isinstance(body, dict) or str(body.get("login", "")).lower() != login.lower():
             return None  # Never share a failure, nor an answer naming another account.
-        return {"stdout": p.stdout}
+        return {"stdout": attempted.stdout}
 
     value = stable_read(["pinned_user", login.lower()], fetch, ttl=USER_TTL)
     if value is None:
-        return None
+        return attempted  # GitHub's own answer, never a second request for it.
     return subprocess.CompletedProcess(args, 0, value["stdout"], "")
 
 
@@ -1705,8 +1735,11 @@ def migrated_identity(args):
     from tauceti_worker import review_app
 
     if plain:
-        # A publishing review App's installation token cannot read /user; it keeps GitHub's answer.
-        return None if review_app.publishing() else pinned_user(args)
+        # Only a request the review App would send with its own token keeps GitHub's answer; any
+        # other is sent as the pinned account, whose answer the shared copy already is.
+        if review_app.publishing() and review_app.publication_request(args):
+            return None
+        return pinned_user(args)
     if review_app.publishing():
         # A review publishing through the App edits only the comments the App's bot wrote.
         bot = review_app.publishing_login()

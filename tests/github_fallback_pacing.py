@@ -383,8 +383,28 @@ class FallbackPacing(unittest.TestCase):
             tr.state_fallback(),
         ):
             p = gh_run(["gh", "api", "repos/o/r/pulls/1"])
+            # The read was sent in the end, so its refusal is no reason to pause the stage.
+            self.assertIsNone(tr.blocking_event_since(0))
         self.assertEqual(p.returncode, 0)
         self.assertEqual(self.sent(), ["api repos/o/r/pulls/1"])
+
+    def test_a_refused_read_stays_paced_after_the_marker_expires(self):
+        from tauceti_worker.github import gh_run
+
+        clock = Clock()
+        with patch.object(tr.time, "time", clock.time):
+            tr.note_fallback()
+            tr.atomic(self.bucket(), {"tokens": -500, "updated": clock.now})
+        with (
+            patch.object(tr.time, "time", clock.time),
+            patch.object(tr.time, "sleep", clock.sleep),
+            patch.object(tr.time, "monotonic", clock.time),
+            tr.state_fallback(),
+        ):
+            gh_run(["gh", "api", "repos/o/r/pulls/1"])
+            self.assertFalse(tr.fallback_active())  # Readers waiting do not renew the marker.
+        # Every retry still drew from the indebted bucket instead of going straight out.
+        self.assertEqual(self.sent(), [])
 
     def test_reads_that_never_asked_the_service_are_not_paced_by_its_outage(self):
         clock = Clock(advance=False)
@@ -468,9 +488,26 @@ class CredentialFacts(unittest.TestCase):
     def test_an_answer_naming_another_account_is_never_shared(self):
         self.pin()
         os.environ["FAKE_LOGIN"] = "someone-else"
-        self.assertIsNone(tr.migrated_identity(["api", "user"]))
-        self.assertIsNone(tr.migrated_identity(["api", "user"]))
+        self.assertEqual(tr.migrated_identity(["api", "user"]).returncode, 0)
+        self.assertEqual(tr.migrated_identity(["api", "user"]).returncode, 0)
         self.assertEqual(self.sent(), ["api user", "api user"])
+
+    def test_a_failed_user_read_is_returned_not_sent_again(self):
+        self.pin()
+        os.environ["FAKE_LOGIN"] = "someone-else"
+        p = tr.migrated_identity(["api", "user"])
+        self.assertEqual(json.loads(p.stdout)["login"], "someone-else")
+        self.assertEqual(self.sent(), ["api user"])
+
+    def test_plain_user_read_is_shared_while_a_review_app_publishes(self):
+        from tauceti_worker import review_app
+
+        self.pin()
+        env = {review_app.DIR_ENV: "/app", review_app.PUBLISH_ENV: "1", review_app.LOGIN_ENV: "poster[bot]"}
+        with patch.dict(os.environ, env):
+            for _ in range(2):
+                self.assertEqual(json.loads(tr.migrated_identity(["api", "user"]).stdout)["login"], "fleet-bot")
+        self.assertEqual(self.sent(), ["api user"])
 
     def test_token_scopes_are_shared_per_credential(self):
         from tauceti_worker import github

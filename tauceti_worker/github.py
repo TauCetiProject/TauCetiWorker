@@ -720,8 +720,13 @@ def gh_run(argv: list[str], *, cwd: Path | None = None, max_wait: int | None = N
     attempt = 0
     tries = 0
     paced = 0
+    began = time.time()
     while True:
-        p = run(argv, cwd=cwd)
+        with transport.latched_pacing() if paced else contextlib.nullcontext():
+            p = run(argv, cwd=cwd)
+        if paced and FALLBACK_PACING not in (p.stderr or ""):
+            # The paced read was finally sent: its earlier refusals are not a pause of this stage.
+            transport.clear_block("fallback", began)
         if p.returncode == 0:
             return p
         text = (p.stderr or "") + "\n" + (p.stdout or "")
@@ -1401,19 +1406,17 @@ class GitHub:
         available, row = read(self.repo, "progress", number=pr)
         if available:
             return row
-        with fallback():
-            return self._pr_progress_state_direct(pr)
-
-    def _pr_progress_state_direct(self, pr: int) -> dict | None:
+        paced = fallback()
         owner, _, name = self.repo.partition("/")
         q = (
             "query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){"
             "pullRequest(number:$pr){headRefOid state isDraft lastEditedAt labels(first:100){nodes{name}} "
             "comments{totalCount} reviewThreads(first:100){totalCount nodes{comments{totalCount}}}}}}"
         )
-        p = self._gh(
-            ["api", "graphql", "-f", f"query={q}", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"pr={pr}"]
-        )
+        with paced:
+            p = self._gh(
+                ["api", "graphql", "-f", f"query={q}", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"pr={pr}"]
+            )
         if p.returncode != 0:
             return None
         try:
@@ -1423,7 +1426,8 @@ class GitHub:
             d = payload["data"]["repository"]["pullRequest"]
             threads = d["reviewThreads"]
             if threads["totalCount"] > 100:  # beyond one page — get the exact count via REST
-                return self._pr_progress_state_rest(pr, d["headRefOid"], d.get("state"))
+                with fallback():
+                    return self._pr_progress_state_rest(pr, d["headRefOid"], d.get("state"))
             nc = d["comments"]["totalCount"] + sum(t["comments"]["totalCount"] for t in threads["nodes"])
             return {
                 "head": d["headRefOid"],
