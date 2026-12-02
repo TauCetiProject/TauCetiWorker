@@ -173,6 +173,8 @@ I/O, below):
 6. Pre-rebase (below): supersede stale `pre_rebase` tasks; once the head's chain is submitted and
    waits for its verdict, replay the oldest open batch onto the head's tip, creating a `pre_rebase`
    task for a conflict only once the batch is prepared (below).
+   Then, once that batch is sealed with a pre-rebase on the head's tip, replay the batch behind it
+   onto that pre-rebased chain (below, "Pre-rebase behind the next batch").
 7. Background preparation (below): supersede `prepare` tasks whose batch sealed or changed;
    otherwise create the `prepare` tasks that are due, whatever the head is doing, except on a batch
    whose `pre_rebase` task a worker holds.
@@ -386,6 +388,36 @@ tip, rather than onto `main` first and again as the head. While `pre_rebase_enab
   `pre_rebase_takeover_seconds` (1200), whose claim is then released; the pre-rebase starts in the
   same pass. An older claim runs to the end, as before: the batch is then on `main`, and its
   pre-rebase carries only the head's own conflicts.
+
+Pre-rebase behind the next batch (decision 294, setting `pre_rebase_overlap_enabled`, default true):
+each landing cycle runs, in order, the next batch's preparation of its pre-rebased chain (the longest
+step), and only once that batch seals, the pre-rebase of the batch behind onto it. A conflict there is a
+`pre_rebase` task of 10 to 45 minutes on the critical path, and when it outlasts the head's staging
+run no preparation starts (`head N passed CI and is landing`) and the batch is staged unprepared, as
+1485 was on 2 December. So `_pre_rebase_behind_next` replays the second staging batch onto the next
+batch's pre-rebased chain as soon as the next batch is sealed (its preparation's verification
+snapshot seals it) and its own pre-rebase is usable and up to date (on `_pre_rebase_target`,
+covering its tip; `_pre_rebase_overlap`). It is the same step as the next batch's (`_replay_pre_rebase`): a
+usable earlier result is carried forward by replay, a clean replay is recorded as `clean`, and a
+conflict becomes a `pre_rebase` task whose `onto` is the next batch's pre-rebased tip, retained as
+`refs/tauceti-queue/batches/<next>/pre-rebased/<tip>` (published, listed in the claim's retained refs
+and republished with the live batches' refs) and whose conflict diagnostic carries `behind_next`, the
+next batch's id. The worker treats it like any `pre_rebase` task: textual conflicts only, no build
+(decision 153, S1), so nothing acts on another batch's failures. While this applies the batch behind
+gets no own-base preparation, as the next batch gets none while it is pre-rebased onto the head's tip,
+and in `claim_task` its `pre_rebase` ranks with the next batch's background work (`pre-rebase-first`).
+When the next batch's preparation is adopted with edits its pre-rebased tip moves and the result is
+carried onto the new tip by replay; an unclaimed task onto the old tip is superseded and recreated,
+and a claimed one is preserved (`_preserve_behind_next`, `pre-rebase-preserved` with `behind_next`)
+while the batch ahead is open or the head, and its adopted result is carried the same way. A reshape of
+the batch ahead (`_discard_pre_rebase`) discards the pre-rebase onto its pre-rebased tip. When the
+next batch seals from its pre-rebase unchanged, its tip is exactly what the batch behind was replayed
+onto, so `_pre_rebase_next` finds that pre-rebase up to date and the preparation of the pre-rebased
+chain starts as soon as the new head is dispatched; otherwise it is carried onto the head's tip by
+replay. Journal entries (`pre-rebased`, `pre-rebase-conflict`) carry `behind_next`, and the batch's
+status `pre_rebase.behind_next` names the batch it is on. Emergency and control-lane heads stop it
+(the next batch's pre-rebase is then not on `_pre_rebase_target`), and claimed work is preserved
+across them as before.
 
 Preparing the pre-rebased chain (item 16 of "Five improvements from the first production repair" in
 the plan), on by default again since decision 174 (`prepare_pre_rebased` true; it was off from
