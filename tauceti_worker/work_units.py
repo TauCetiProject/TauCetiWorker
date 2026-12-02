@@ -3141,6 +3141,7 @@ def _do_progress_claimed(w, opts) -> int | None:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
         return None
     if rc_claim != 0:
+        # Not bounded like the other claimed work: skipping a progress report stops nothing else.
         log(
             f"progress: claim acquire errored (rc={rc_claim}) against {claim_env['CLAIM_REPO']} — skipping. "
             f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole fleet can "
@@ -3879,19 +3880,15 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
                 log(f"target {name} is claimed by another worker — trying the next")
                 continue
             if rc != 0 and claims is not None:
-                # Authoring is the most expensive work a worker does; never start it unclaimed.
+                # Authoring is the most expensive work a worker does: wait for the claim namespace,
+                # but only for the bounded time, so a long outage cannot stop the worker.
+                from . import claim_outage
                 from .config import GitHubUnavailable
-                from .constants import CLAIM_UNAVAILABLE_RETRY_S
 
-                log(
-                    f"claim acquire author/{name} errored (rc={rc}) against {claims_repo()} — deferring. "
-                    f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole "
-                    f"fleet can push to> to pick the namespace yourself."
-                )
-                raise GitHubUnavailable(
-                    f"roadmap: claim namespace {claims_repo()} unavailable",
-                    retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
-                )
+                repo = claims_repo()
+                retry_at = claim_outage.defer_or_proceed(w.cfg.state, f"author/{name}", f"roadmap {name}", repo)
+                if retry_at is not None:
+                    raise GitHubUnavailable(f"roadmap: claim namespace {repo} unavailable", retry_at=retry_at)
             log(f"→ ROADMAP target: {name} ({len(offered)} eligible in {path.name})")
             return live, item
     except (GitHubError, SourceUnavailable) as e:
