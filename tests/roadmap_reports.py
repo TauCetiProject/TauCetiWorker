@@ -230,7 +230,7 @@ class Round(unittest.TestCase):
                 "TAUCETI_RESPECT_CLAIMS": "false",
                 "TAUCETI_ROADMAP_SKIP": "",
                 "TAUCETI_ROADMAP_TARGETS": "",
-                "TAUCETI_ROADMAP_REPORT_ISSUE": "",
+                "TAUCETI_ROADMAP_REPORT_LABEL": "",
             },
         )
         self.env.start()
@@ -293,26 +293,28 @@ class Round(unittest.TestCase):
 
     def test_the_collecting_issue_is_named_only_when_configured(self):
         without = self.round()
-        with patch.dict(os.environ, TAUCETI_ROADMAP_REPORT_ISSUE="4242"):
-            with_issue = self.round()
-        sentence = tc.work_units.report_issue_text(4242)
-        self.assertIn("it says what each field must be." + sentence + "\n", with_issue)
-        self.assertEqual(with_issue.replace(sentence, ""), without)  # nothing else changes
-        self.assertLess(len(sentence.split()), 45)
+        with patch.dict(os.environ, TAUCETI_ROADMAP_REPORT_LABEL="roadmap-reports"):
+            with_label = self.round()
+        sentence = tc.work_units.report_issue_text("roadmap-reports")
+        self.assertIn("it says what each field must be." + sentence + "\n", with_label)
+        self.assertEqual(with_label.replace(sentence, ""), without)  # nothing else changes
+        self.assertLess(len(sentence.split()), 50)
         self.assertIn("If not even the counterexample can land as a PR", sentence)
         self.assertIn("`effect` `blocked`", sentence)
-        self.assertIn("`gh api repos/TauCetiProject/TauCeti/issues/4242/comments -F body=@<file>`", sentence)
-        for raw in ("", "  ", "0", "-3", "abc", "#12", "٣"):
-            with self.subTest(raw=raw), patch.dict(os.environ, TAUCETI_ROADMAP_REPORT_ISSUE=raw):
-                self.assertIsNone(tc.config.roadmap_report_issue())
+        for raw in ("", "  ", "-x", "two words", "a'b", "a;rm", "a&b", "$(x)", "a`b", "é", "x" * 51, "a/b"):
+            with self.subTest(raw=raw), patch.dict(os.environ, TAUCETI_ROADMAP_REPORT_LABEL=raw):
+                self.assertIsNone(tc.config.roadmap_report_label())
                 self.assertEqual(self.round(), without)
-        # Bubble's repo-scoped REST proxy lets the round post to an issue of its own library, so a
-        # Bubble round gets the same sentence.
+        for raw in ("roadmap-reports", "reports:collecting", "v1.2_x"):
+            with self.subTest(raw=raw), patch.dict(os.environ, TAUCETI_ROADMAP_REPORT_LABEL=raw):
+                self.assertEqual(tc.config.roadmap_report_label(), raw)
+        # Bubble's repo-scoped REST proxy lets the round read and comment on issues of its own library,
+        # so a Bubble round gets the same sentence.
         opts = types.SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
         c = types.SimpleNamespace(reason="QuadraticFormInvariants", pr=0, head="", progress=None)
         launched = {}
         with (
-            patch.dict(os.environ, TAUCETI_ROADMAP_REPORT_ISSUE="4242"),
+            patch.dict(os.environ, TAUCETI_ROADMAP_REPORT_LABEL="roadmap-reports"),
             patch.object(
                 tc.work_units, "run_in_bubble", lambda w, target, prompt, opts, **k: launched.update(p=prompt) or 0
             ),
@@ -321,8 +323,38 @@ class Round(unittest.TestCase):
         self.assertIn(sentence, launched["p"])
         # The issue lives on GitHub: a round whose source is another forge is not told to post there.
         with patch.object(tc.worker_sources, "current", lambda: object()):
-            self.assertEqual(tc.work_units.report_issue_text(4242), "")
+            self.assertEqual(tc.work_units.report_issue_text("roadmap-reports"), "")
         self.assertEqual(tc.work_units.report_issue_text(None), "")
+
+    def test_the_rendered_command_comments_only_when_an_issue_carries_the_label(self):
+        sentence = tc.work_units.report_issue_text("roadmap-reports")
+        command = sentence[sentence.index("`n=$(") + 1 : sentence.rindex("`")].replace("<file>", "report.md")
+        bin_dir = self.tmp / "fake-gh"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(
+            '#!/bin/sh\necho "$*" >> calls.txt\ncase "$2" in *labels=*) printf "%s" "$FOUND";; esac\n'
+        )
+        (bin_dir / "gh").chmod(0o755)
+        for found, calls in (
+            (
+                "",
+                [
+                    "api repos/TauCetiProject/TauCeti/issues?labels=roadmap-reports&state=open&per_page=1 --jq .[].number"
+                ],
+            ),
+            (
+                "17",
+                [
+                    "api repos/TauCetiProject/TauCeti/issues?labels=roadmap-reports&state=open&per_page=1 --jq .[].number",
+                    "api repos/TauCetiProject/TauCeti/issues/17/comments -F body=@report.md",
+                ],
+            ),
+        ):
+            with self.subTest(found=found):
+                (self.tmp / "calls.txt").unlink(missing_ok=True)
+                env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", FOUND=found)
+                subprocess.run(["bash", "-c", command], cwd=self.tmp, env=env)
+                self.assertEqual((self.tmp / "calls.txt").read_text().splitlines(), calls)
 
 
 class Wiring(unittest.TestCase):

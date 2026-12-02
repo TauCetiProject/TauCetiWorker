@@ -68,13 +68,19 @@ prompt tells the agent to leave the marker out and say so; a later round adds it
 
 A round that opens no pull request normally leaves no report: reports travel in pull
 request descriptions, where the work behind them is checked and reviewed. An operator can
-name one standing issue of the library repository that collects the exceptions, with
-`TAUCETI_ROADMAP_REPORT_ISSUE=<number>`. The authoring prompt then gains one sentence: if
-not even the counterexample can land as a pull request, post the section and marker, with
-`effect` `blocked`, as one comment on that issue (through `gh api`'s REST endpoint, which
-Bubble's repository-scoped proxy allows for an issue of the round's own library). The job
-board harvests such comments from the library's members and contributors and marks the
-resulting jobs as unreviewed, since no review stands behind them. Unset, empty or not a
-positive number, nothing is posted and the prompt says nothing. A round whose source is
-Forgejo is not offered the issue, which lives on GitHub. Repair rounds never are: they
-always have a pull request to carry the report.
+mark one open issue of the library repository as the collector of the exceptions, with a
+label, and name that label in `TAUCETI_ROADMAP_REPORT_LABEL` (a short plain name: letters,
+digits, `.`, `_`, `:` and `-`, at most 50 characters; anything else counts as unset). A
+label rather than an issue number lets a maintainer rotate the collecting issue when it
+fills up (open a new one, move the label, close the old one) with no worker
+configuration change, and only accounts with triage rights can apply it. The authoring
+prompt then gains one sentence: if not even the counterexample can land as a pull
+request, post the section and marker, with `effect` `blocked`, as one comment on the open
+issue carrying that label, through a two-step `gh api` command the agent runs only then
+(look the issue up by label, comment if one is found). Both REST calls are within
+Bubble's repository-scoped proxy. The job board harvests such comments from the
+library's members and contributors and marks the resulting jobs as unreviewed, since no
+review stands behind them. With the setting unset or empty, nothing is posted and the
+prompt says nothing. A round whose source is Forgejo is not offered the issue, which
+lives on GitHub. Repair rounds never are: they always have a pull request to carry the
+report.
