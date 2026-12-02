@@ -539,11 +539,9 @@ class _AgyOAuthBase:
 
         with self._refresh_lock:
             now = time.time()
-            if (
-                self._cached_access_token
-                and self._cached_expiry_ts is not None
-                and self._cached_expiry_ts - now > _TOKEN_CACHE_SKEW_S
-            ):
+            # Refresh early only when a refresh is possible; otherwise serve the access token until it expires.
+            skew = _TOKEN_CACHE_SKEW_S if self._real_refresh_token else 0.0
+            if self._cached_access_token and self._cached_expiry_ts is not None and self._cached_expiry_ts - now > skew:
                 return (
                     200,
                     "OK",

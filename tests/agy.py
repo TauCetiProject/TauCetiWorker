@@ -508,6 +508,32 @@ with tempfile.TemporaryDirectory() as d:
                 "a worker on Claude models only ignores an exhausted Gemini group",
                 claude_only.available and claude_only.model == "claude-opus-5-5-thinking",
             )
+        # One group over pace and the other exhausted: the combined verdict keeps the hard block, so
+        # --ignore-quota (which overrides only pacing) must still wait. Check both group orders.
+        from tauceti_worker.loop import _ignore_quota_verdict
+
+        for over_pace, exhausted, label in (
+            ("gemini_rem", "claude_rem", "authoring over pace, review exhausted"),
+            ("claude_rem", "gemini_rem", "authoring exhausted, review over pace"),
+        ):
+            payload_file.write_text(
+                json.dumps(sample_usage_payload(**{over_pace: (0.40, 0.98), exhausted: (0.0, 0.90)}))
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "TAUCETI_AUTHORING_AGY_MODEL": "gemini-pro-orchestrator-neon",
+                    "TAUCETI_REVIEW_AGY_MODEL": "claude-opus-5-5-thinking",
+                },
+            ):
+                mixed = q.agy(refresh=True)
+                check(
+                    f"mixed agy groups keep the hard block ({label})",
+                    not mixed.available
+                    and any(w.status == "exhausted" for w in mixed.windows)
+                    and _ignore_quota_verdict(None, mixed) == "wait",
+                    str([(w.name, w.status) for w in mixed.windows]),
+                )
         payload_file.write_text(json.dumps(sample_usage_payload()))
         q.agy(refresh=True)
 
@@ -628,8 +654,14 @@ with tempfile.TemporaryDirectory() as d:
     cur_h = base / "cur_home"
     (cur_h / ".gemini" / "antigravity-cli").mkdir(parents=True)
     (cur_h / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text('{"a":1}')
-    pe_cur = agents.agy_process_env({"HOME": str(cur_h), "TAUCETI_AGY_HOME": str(base / "agy_home")})
-    check("agy_process_env keeps cur HOME when antigravity-oauth-token exists", pe_cur["HOME"] == str(cur_h))
+    pe_cur = agents.agy_process_env({"HOME": str(cur_h), "TAUCETI_AGY_HOME": str(base / "empty")})
+    check("agy_process_env keeps cur HOME when TAUCETI_AGY_HOME has no login", pe_cur["HOME"] == str(cur_h))
+    # With logins in both, agy must spend the TAUCETI_AGY_HOME account that the pacer and Bubble seed read.
+    pe_both = agents.agy_process_env({"HOME": str(cur_h), "TAUCETI_AGY_HOME": str(base / "agy_home")})
+    check(
+        "agy_process_env prefers a TAUCETI_AGY_HOME login over a login in HOME",
+        pe_both["HOME"] == str(base / "agy_home"),
+    )
 
     # Invalid file token falls back to keyring; missing/bad keyring returns None
     (token_dir / "antigravity-oauth-token").write_text("not-json", encoding="utf-8")
@@ -1216,6 +1248,31 @@ with tempfile.TemporaryDirectory() as d:
                 fwd_t2.join(timeout=2.0)
         finally:
             tls_proxy.stop()
+
+        # Access-only login (no refresh token on the host): the access token is served until it
+        # expires, not refused inside the refresh-ahead margin, and refused once it has expired.
+        for ttl, want in ((300, 200), (-60, 400)):
+            access_only = agy_oauth_proxy.AgyOAuthProxy(
+                oauth_token_json=json.dumps(
+                    {"token": {"access_token": "access-only-at", "expiry": iso(ttl), "token_type": "Bearer"}}
+                ),
+                token_exchanger=fake_exchanger,
+                userinfo_fetcher=fake_userinfo,
+            )
+            try:
+                n_before = len(exchanged)
+                code, _, body = access_only._validate_and_exchange_token(
+                    {"grant_type": ["refresh_token"], "refresh_token": [access_only.placeholder_refresh_token]}, {}
+                )
+                check(
+                    f"access-only agy token with {ttl}s left answers {want}",
+                    code == want
+                    and len(exchanged) == n_before
+                    and ((body.get("access_token") == "access-only-at") if want == 200 else "access_token" not in body),
+                    f"{code} {body}",
+                )
+            finally:
+                access_only.stop()
 
         # scrub-hook unit & CLI behavior
         scrubbed = agy_oauth_proxy.scrub_hook_command(

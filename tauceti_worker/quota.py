@@ -2793,9 +2793,15 @@ class Quota:
             return verdicts[0]
         if len(blocked) == 1:
             return blocked[0]
-        # Both groups are blocked: work resumes only once both have room.
+        # Both groups are blocked: work resumes only once both have room. Keep every group's windows,
+        # so an exhausted group still reads as a hard block when the other is only over pace.
         frees = [p.next_eligible for p in blocked]
-        return replace(blocked[0], next_eligible=max(frees) if all(frees) else None)
+        return replace(
+            blocked[0],
+            windows=[w for p in blocked for w in p.windows],
+            error=next((p.error for p in blocked if p.error), None),
+            next_eligible=max(frees) if all(frees) else None,
+        )
 
     def agy(self, *, refresh: bool = False, model: str | None = None) -> Provider:
         result = self._agy_pass(refresh=refresh, model=model)
