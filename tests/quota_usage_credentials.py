@@ -404,6 +404,9 @@ try:
         patch.dict(os.environ, {"HOME": str(tmp), "CLAUDE_CODE_OAUTH_TOKEN": "env-setup-token"}),
         patch.object(reviewers, "REV_HOME_BASE", str(tmp / "rev")),
     ):
+        # This covers the default ~/.claude route; Review honors a configured CLAUDE_CONFIG_DIR, and
+        # an earlier section of this module leaves one set.
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         reviewer_env, reviewer_home = reviewers.reviewer_env("claude", {}, subscription=True)
     check("the rubric reviewer is not given the environment token", "CLAUDE_CODE_OAUTH_TOKEN" in reviewer_env, False)
     check(
