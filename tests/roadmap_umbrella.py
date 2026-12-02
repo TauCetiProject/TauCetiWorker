@@ -202,6 +202,64 @@ class Reading(unittest.TestCase):
         self.assertIn("showing GRH without its umbrella", log.call_args.args[0])
 
 
+class Validation(unittest.TestCase):
+    """--roadmap-only and --roadmap-skip are checked against the roadmap repository (issue 1164)."""
+
+    def test_areas_umbrellas_and_the_special_values_are_accepted(self):
+        roadmap = Roadmap(self, files={"GRH": GRH}).install(self)
+        for name in (None, "", "any", "auto"):
+            self.assertIsNone(umbrellas.unknown_roadmap(None, name))
+        self.assertEqual(roadmap.reads, 0, "an unpinned worker reads nothing")
+        for name in ("Topology", "GRH"):
+            self.assertIsNone(umbrellas.unknown_roadmap(None, name))
+
+    def test_a_misspelling_is_refused_naming_the_close_names(self):
+        Roadmap(self, areas=[*AREAS, "SelmerIwasawaCohomology"], files={"GRH": GRH}).install(self)
+        problem = umbrellas.unknown_roadmap(None, "SelmerIwasawaCohomlogy")
+        self.assertIn("'SelmerIwasawaCohomlogy' names no roadmap area or umbrella", problem)
+        self.assertIn("did you mean SelmerIwasawaCohomology?", problem)
+        self.assertIn("did you mean Topology?", umbrellas.unknown_roadmap(None, "topology"))
+        self.assertIn("did you mean GRH?", umbrellas.unknown_roadmap(None, "grh"))
+        self.assertIn("see the directories of", umbrellas.unknown_roadmap(None, "Zzzzzz"))
+
+    def test_unreadable_lists_do_not_refuse(self):
+        roadmap = Roadmap(self).install(self)
+        roadmap.available = False
+        gh = SimpleNamespace(api_jq=Mock(return_value=None))
+        self.assertIsNone(umbrellas.unknown_roadmap(gh, "Typo"))
+        listed = {f"repos/{ROADMAP}/contents/{ROADMAP_DIR}": "\n".join(AREAS)}
+        gh = SimpleNamespace(api_jq=Mock(side_effect=lambda path, jq: listed.get(path)))
+        self.assertIsNone(umbrellas.unknown_roadmap(gh, "Typo"), "the umbrella list could not be read")
+        listed[f"repos/{ROADMAP}/contents/{umbrellas.UMBRELLA_DIR}"] = "GRH"
+        self.assertIsNone(umbrellas.unknown_roadmap(gh, "GRH"))
+        self.assertIn("did you mean Topology?", umbrellas.unknown_roadmap(gh, "Topolgy"))
+
+    def test_skip_entries_that_name_no_area_are_warned_about(self):
+        Roadmap(self).install(self)
+        self.assertIsNone(umbrellas.unknown_skips(None, []))
+        self.assertIsNone(umbrellas.unknown_skips(None, ["Topology", "Other"]))
+        self.assertEqual(
+            umbrellas.unknown_skips(None, ["Topolgy", "Other", "Zzzzzz"]),
+            "--roadmap-skip names no roadmap area: Topolgy (did you mean Topology?), Zzzzzz; those entries skip nothing",
+        )
+
+    def test_the_work_command_refuses_to_start_with_an_unknown_name(self):
+        Roadmap(self, files={"GRH": GRH}).install(self)
+        with patch.dict(os.environ, {"TAUCETI_ROADMAP_ONLY": "Topolgy", "TAUCETI_ROADMAP_SKIP": ""}):
+            with self.assertRaisesRegex(Die, "did you mean Topology"):
+                cli.check_roadmap_scope(gh=SimpleNamespace())
+        for value in ("Topology", "GRH", "", "auto"):
+            with patch.dict(os.environ, {"TAUCETI_ROADMAP_ONLY": value, "TAUCETI_ROADMAP_SKIP": "Topolgy"}):
+                with patch.object(cli, "warn_red") as warn:
+                    cli.check_roadmap_scope(gh=SimpleNamespace())
+                self.assertIn("Topolgy (did you mean Topology?)", warn.call_args.args[0])
+
+    def test_the_driver_checks_before_any_round(self):
+        source = (REPO / "tauceti_worker" / "cli.py").read_text()
+        body = source[source.index("def cmd_work(") :]
+        self.assertLess(body.index("check_roadmap_scope()"), body.index("return cmd_loop("))
+
+
 class RoundHarness(unittest.TestCase):
     """Whole rounds through run_round, as tests/global_maintenance.py drives them, with GRH defined."""
 
@@ -424,11 +482,21 @@ class Unchanged(RoundHarness):
         self.assertIsNone(self.calls[0][3].umbrella)
         areas.assert_not_called()
         self.assertEqual(self.draws, [])
-        self.assertEqual(self.roadmap.reads, 1, "one snapshot read finds no umbrellas/Topology.toml")
+        self.assertEqual(self.roadmap.reads, 2, "one read finds no umbrellas/Topology.toml, one finds the area")
 
-    def test_an_unknown_name_still_names_one_area(self):
+    def test_a_name_that_is_no_area_or_umbrella_stops_the_round_before_its_survey(self):
+        # Issue 1164: the agent authored in the area meant, while backpressure counted the typo.
+        self.roadmap_only.return_value = "Topolgy"
+        with patch("tauceti_worker.github_state.read_survey") as query, self.assertRaisesRegex(
+            Die, r"--roadmap-only 'Topolgy' names no roadmap area or umbrella .*did you mean Topology\?"
+        ):
+            run_round(self.w, self.opts)
+        query.assert_not_called()
+
+    def test_an_area_whose_list_cannot_be_read_still_names_one_area(self):
         self.roadmap_only.return_value = "Typo"
-        query = self.run_round([])
+        with patch.object(umbrellas, "roadmap_areas", return_value=[]):
+            query = self.run_round([])
         self.assertEqual(query.call_args.args[1], "Typo")
         self.assertEqual(self.calls[0][:3], ("roadmap", 0, "Typo"))
 
