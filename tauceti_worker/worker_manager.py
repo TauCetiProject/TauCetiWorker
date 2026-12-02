@@ -175,6 +175,11 @@ def rotate_log(path: Path, limit: int = MANAGER_LOG_BYTES) -> None:
         pass  # a missing or unmovable log never prevents running the manager
 
 
+# Per-host policy files kept in the workers state directory beside each `<worker id>.json`
+# status file: `retention.LAKE_STORE_POLICY` and `round_storage.policy_path()`.
+HOST_POLICY_IDS = frozenset({"lake-store", "round-storage"})
+
+
 def workers_state_dir() -> Path:
     override = os.environ.get("TAUCETI_WORKERS_STATE_DIR")
     if override:
@@ -377,6 +382,8 @@ class WorkerSpec:
         assert wid is not None
         if not wid or len(wid) > 40 or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in wid):
             raise WorkersError(f"workers[{index}].id must match [a-z0-9-]+ and be at most 40 characters")
+        if wid in HOST_POLICY_IDS:
+            raise WorkersError(f"workers[{index}].id {wid!r} is reserved: {wid}.json is a host policy file")
         enabled = _boolean(raw.get("enabled", True), f"workers[{index}].enabled")
         agent = _string(raw.get("agent", "auto"), f"workers[{index}].agent")
         if agent not in AGENTS:
@@ -724,6 +731,15 @@ def status_path(worker_id: str, state_dir: Path | None = None) -> Path:
     return (state_dir or workers_state_dir()) / f"{worker_id}.json"
 
 
+def status_ids(state_dir: Path | None = None) -> set[str]:
+    """Worker ids with a status file; the host policy files beside them are not workers."""
+    try:
+        paths = (state_dir or workers_state_dir()).glob("*.json")
+        return {path.stem for path in paths} - HOST_POLICY_IDS
+    except OSError:
+        return set()
+
+
 def runner_socket(worker_id: str, runtime_dir: Path | None = None) -> Path:
     return (runtime_dir or workers_runtime_dir()) / f"w-{worker_id}.sock"
 
@@ -787,10 +803,7 @@ def worker_snapshots(specs: list[WorkerSpec] | None = None, config: Path | None 
     wanted = {spec.id: spec for spec in specs}
     ids = set(wanted)
     state = workers_state_dir()
-    try:
-        ids.update(path.stem for path in state.glob("*.json"))
-    except OSError:
-        pass
+    ids.update(status_ids(state))
     snapshots: list[dict] = []
     for wid in sorted(ids):
         spec = wanted.get(wid)
@@ -1333,10 +1346,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                             fingerprint = spec.fingerprint() if spec else "removed"
                             unreported_exit(wid, fingerprint)
                 known_ids = set(wanted)
-                try:
-                    known_ids.update(path.stem for path in state_dir.glob("*.json"))
-                except OSError:
-                    pass
+                known_ids.update(status_ids(state_dir))
                 scopes.cleanup_unknown(known_ids)
                 for wid in sorted(known_ids):
                     # Reconciliation can outlast the control client's deadline on

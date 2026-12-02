@@ -376,6 +376,23 @@ try:
     assert desired_snapshot["actual_spec_hash"] == "old"
     assert desired_snapshot["spec"] == desired_spec.as_dict()
 
+    # Host policy files share the state directory but are not workers, and their names are reserved.
+    from tauceti_worker import retention, round_storage
+
+    assert {Path(retention.LAKE_STORE_POLICY).stem, round_storage.policy_path().stem} == wm.HOST_POLICY_IDS
+    (wm.workers_state_dir() / retention.LAKE_STORE_POLICY).write_text('{"cap_gib": 12}')
+    round_storage.policy_path().write_text('{"mode": "off"}')
+    assert "snapshot" in wm.status_ids() and not wm.HOST_POLICY_IDS & wm.status_ids()
+    assert not wm.HOST_POLICY_IDS & {row["id"] for row in wm.worker_snapshots([desired_spec])}
+    for name in wm.HOST_POLICY_IDS:
+        try:
+            wm.WorkerSpec.from_dict({"id": name}, 0)
+            raise AssertionError(f"{name}, a host policy file name, should be rejected as a worker id")
+        except wm.WorkersError:
+            pass
+    for name in wm.HOST_POLICY_IDS:
+        (wm.workers_state_dir() / f"{name}.json").unlink()
+
     # Human status is a scan-friendly block, with URLs and provider quota details on separate lines.
     legacy_log = root / "legacy-worker.log"
     legacy_log.write_text(
