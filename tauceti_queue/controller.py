@@ -1718,6 +1718,12 @@ class Controller:
                 return {"seeded": False, "reason": f"no batch {batch_id}"}
             if batch["state"] in (BATCH_LANDED, BATCH_REMOVED):
                 return {"seeded": False, "reason": f"batch {batch_id} is {batch['state']}"}
+            # A revision a worker published (its own outputs, possibly with clean provenance) or a batch
+            # reached is never replaced by an operator's: seed only the operator's own commit.
+            if self.store.row("output_provenance", {"tip": revision}) is not None or self.store.row(
+                "batch_tips", {"tip": revision}
+            ):
+                return {"seeded": False, "reason": f"{revision[:12]} is a batch's tip or a worker's published revision"}
             now = self.clock()
             existing = self.store.row("seeded_outputs", {"batch_id": batch_id, "revision": revision})
             with self.store.transaction():

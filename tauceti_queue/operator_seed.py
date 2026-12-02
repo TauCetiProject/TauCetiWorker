@@ -12,16 +12,21 @@ What it accepts, checked here and in this order (any failure publishes nothing):
 * ``BUILD`` is a Git checkout at ``--revision`` (when given) with no tracked change, a
   platform-independent layout with no toolchain-scoping option, and a toolchain pin;
 * ``lake build --no-build`` succeeds: every target is built and up to date, so the build succeeded;
-* ``lake build --rehash -o .lake/outputs.jsonl`` into a private artifact cache writes the native output
-  map and packs each module's archive (it compiles nothing after the check above);
+* every root-package archive (``.lake/build/ir/**/*.ltar`` and its ``.hash``) is removed, and
+  ``lake build --rehash -o .lake/outputs.jsonl`` into a private artifact cache writes the native output
+  map and packs each module's archive afresh from its outputs (it compiles nothing after the check
+  above; without the removal Lake would reuse an archive another build left);
 * the checkout is still at the same commit with no tracked change;
 * every output and every archive the map names is the bytes its trace or name says
   (``repair_outputs.damaged``, the check publication runs);
 * ``lake cache stage`` stages the map, and the stage passes ``repair_publish.validate_native_stage``.
 
-Then it uploads the stage exactly as a repair publication does (``repair_upload.upload``: artifacts the
-bucket lacks, then the map) and asks the queue service to record the seed (``POST /admin/seed-outputs``,
-an admin's token; the service records the authenticated login as the operator and journals it). A
+Then it asks the queue service to record the seed (``POST /admin/seed-outputs``, an admin's token; the
+service records the authenticated login as the operator and journals it, and refuses a revision a worker
+already published or a batch reached), and only once the seed is recorded, so that no pool can restore
+the outputs before the controller knows to keep them out of attestations, uploads the stage exactly as
+a repair publication does (``repair_upload.upload``: artifacts the bucket lacks, then the map). A failed
+upload leaves a recorded seed whose lookups miss; running the command again completes it. A
 record of every step, the operator's name included, is written to ``--logdir``.
 
 Seeded outputs never count toward an attestation: the controller refuses any verification pool seeded
@@ -125,6 +130,14 @@ def verify_and_stage(
         raise SeedError(
             f"`lake build --no-build` failed: the build is incomplete or failed (see {logdir}/no-build.log)"
         )
+    # Lake reuses a module's existing archive (`.ltar`) for the map without repacking it, so an archive
+    # left by another build would be published under this build's input. Remove every root-package
+    # archive first: Lake then packs each one afresh from the outputs `damaged` checks below.
+    ir = build / ".lake/build/ir"
+    if ir.is_dir() and not ir.is_symlink():
+        for archive in [*ir.rglob("*.ltar"), *ir.rglob("*.ltar.hash")]:
+            if archive.is_file() or archive.is_symlink():
+                archive.unlink()
     mapping = build / ".lake/outputs.jsonl"
     mapping.unlink(missing_ok=True)
     if _run([*lake, "build", "--rehash", "-o", str(mapping)], build, lake_env, logdir / "map-build.log", timeout):
@@ -222,7 +235,9 @@ def run(
         if dry_run:
             record["result"] = "verified; nothing published (dry run)"
             return record
-        record["upload"] = publish(staged, settings, repository=repository, logdir=logdir)
+        reason = settings.disabled_reason()
+        if reason:
+            raise SeedError(f"repair cache publication is unavailable: {reason}")
         answer = register(
             {
                 "batch_id": batch_id,
@@ -235,6 +250,7 @@ def run(
         record["registered"] = answer
         if not answer.get("seeded"):
             raise SeedError(f"the queue did not record the seed: {answer.get('reason') or answer}")
+        record["upload"] = publish(staged, settings, repository=repository, logdir=logdir)
         record["result"] = f"seeded batch {batch_id} with {staged['revision']}"
         return record
     except SeedError as error:

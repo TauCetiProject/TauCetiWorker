@@ -4052,6 +4052,8 @@ class Attestation(PreRebasedCase):
         self.assertFalse(refused["seeded"])
         self.assertFalse(self.controller.record_seeded_outputs(10_000, seed, "kim-em")["seeded"])
         self.assertFalse(self.controller.record_seeded_outputs(head["id"], seed, "")["seeded"])
+        # Never a revision a batch reached or a worker published: those outputs are the worker's.
+        self.assertFalse(self.controller.record_seeded_outputs(head["id"], tip, "kim-em")["seeded"])
         answer = self.controller.record_seeded_outputs(head["id"], seed, "kim-em", artifacts=3, note="bump lead")
         self.assertEqual((answer["seeded"], answer["operator"], answer["repeated"]), (True, "kim-em", False))
         self.assertTrue(self.controller.record_seeded_outputs(head["id"], seed, "kim-em")["repeated"])

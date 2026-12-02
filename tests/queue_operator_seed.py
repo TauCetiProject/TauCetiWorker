@@ -190,11 +190,22 @@ class Seed(unittest.TestCase):
     def test_outputs_that_differ_from_their_traces_are_refused(self):
         self.refused("differ from their traces", damaged=lambda build, env: [{"module": "TauCeti.A"}])
 
-    def test_a_queue_that_does_not_record_the_seed_fails_the_command(self):
+    def test_a_queue_that_does_not_record_the_seed_fails_the_command_before_any_upload(self):
+        # The seed is recorded first, so no pool can restore the outputs before the controller keeps them
+        # out of attestations.
         self.answer = {"seeded": False, "reason": "batch 1492 is landed"}
         with self.assertRaises(operator_seed.SeedError) as caught:
             self.seed()
         self.assertIn("batch 1492 is landed", str(caught.exception))
+        self.assertEqual(self.uploaded(), [])
+
+    def test_archives_another_build_left_are_removed_so_lake_packs_them_afresh(self):
+        stale = [self.build / ".lake/build/ir/TauCeti/A.ltar", self.build / ".lake/build/ir/TauCeti/A.ltar.hash"]
+        for path in stale:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("from another build")
+        self.seed()
+        self.assertFalse(any(path.exists() for path in stale))
 
     def test_a_dry_run_uploads_and_records_nothing(self):
         record = self.seed(dry_run=True)
