@@ -855,6 +855,8 @@ with tempfile.TemporaryDirectory() as d:
         patch.object(tc.cli, "bubble_supports_lake_cache_service", return_value=True),
         patch.object(tc.cli, "tauceti_cache_unreachable_reason", return_value=None),
         patch.object(tc.cli, "ensure_fork_proxy_current", return_value=None),
+        # Otherwise preflight asks GitHub for the token's scopes, which blocks on CI runners.
+        patch.object(tc.cli, "workflow_scope_missing", return_value=False),
     ]
     with (
         contextlib.ExitStack() as st,
