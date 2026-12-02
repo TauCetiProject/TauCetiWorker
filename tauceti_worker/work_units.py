@@ -2695,6 +2695,10 @@ def _do_fixlike(
             "while unrelated migration failures remain. These instructions override any earlier "
             "requirement to never push red or to finish the entire library before pushing.\n"
         )
+        from . import bump_push
+
+        if bump_push.routed():
+            prompt += bump_push.PROMPT
     if label == "bump" and getattr(c, "bump_integration_failure", False):
         prompt += (
             f"\nThe exact head {head} failed alone in Bors integration: "
@@ -3928,6 +3932,9 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     fork_owner = fork.split("/", 1)[0]
     os.environ["TAUCETI_PUSH_REMOTE"] = source_repository_url(fork)
     os.environ.pop("TAUCETI_PUSH_EXPECT", None)  # a fresh branch ⇒ create-only CAS on the fork
+    from .bump_push import clear as clear_bump_push
+
+    clear_bump_push()  # authoring pushes to the fork directly, never through the bump push service
     source = getattr(opts, "source", None)
     source_dir = None
     if source is not None:

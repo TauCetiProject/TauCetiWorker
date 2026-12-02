@@ -29,6 +29,9 @@ same process. Routes:
     POST /admin/emergency-cancel                      `{"repo", "pr"}`: its withdrawal
     POST /admin/revoke-identity                       `{"login": ...}`: forget the cached identity
                                                       and admin answers for a login
+    POST /bump-push                                   a listed worker's Mathlib bump repair, pushed to
+                                                      its `bump-mathlib/` branch with the App after
+                                                      the checks of `bump_push.py` (GitHub only)
 
 `/admin/settings` takes one JSON object `{"<setting>": <value>, ...}` whose keys are any of the
 controller's `DEFAULT_SETTINGS`, each value of the type of that setting's initial value.
@@ -120,6 +123,8 @@ ERROR_STATUS = {
     "claim-superseded": 409,
     "version-mismatch": 409,
     "not-authorized": 403,
+    "stale-head": 409,
+    "push-refused": 422,
 }
 
 
@@ -158,6 +163,9 @@ class ServerConfig:
     identity_revalidate_seconds: float = 300.0
     native_webhooks: bool = False
     prebound_socket: object | None = dataclasses.field(default=None, repr=False)
+    # Logins whose bump repairs `POST /bump-push` pushes (`bump_push.py`); empty turns the route off.
+    bump_push_logins: frozenset = frozenset()
+    bump_push_source_url: Callable[[str], str] | None = None  # tests fetch from local repositories
 
 
 def running_revision(package_dir: pathlib.Path | None = None) -> str:
@@ -372,6 +380,17 @@ class QueueHTTPServer(ThreadingHTTPServer):
         )
         self.revision = config.revision or running_revision()
         self.poller = None  # the approval poller, set by `create_server(..., poller=)`
+        self.bump_push = None
+        if self.source_authority is None and config.bump_push_logins:
+            from .bump_push import BumpPushService
+
+            self.bump_push = BumpPushService(
+                config.adapter,
+                next(iter(config.repositories.values())),
+                config.bump_push_logins,
+                canonical_branch=lambda: str(getattr(controller, "canonical_branch", "") or "main"),
+                **({"source_url": config.bump_push_source_url} if config.bump_push_source_url else {}),
+            )
         self._revalidator_stop = threading.Event()
 
     def identity_caches(self) -> list[StaleCache]:
@@ -713,7 +732,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/tasks/inference":
             self._task_inference()
             return
+        if path == "/bump-push" and self.server.bump_push is not None:
+            self._bump_push()
+            return
         self._error(404, "no such route")
+
+    def _bump_push(self) -> None:
+        """`POST /bump-push`: one listed worker's bump repair (`bump_push.BumpPushService.submit`)."""
+        identity, body = self._authenticated_json()
+        if identity is None or body is None:
+            return
+        self._call(lambda: self.server.bump_push.submit(identity[0], body))
 
     def _counters(self) -> dict:
         adapter = self.server.config.adapter
@@ -1271,7 +1300,14 @@ def server_config(config, *, adapter=None, app=None, controller=None) -> ServerC
         host=config.listen_host,
         port=config.listen_port,
         review_app_id=int(getattr(config, "review_app_id", webhook.REVIEW_APP_ID) or webhook.REVIEW_APP_ID),
+        bump_push_logins=_bump_push_logins(getattr(config, "bump_push_logins", "")),
     )
+
+
+def _bump_push_logins(text: str) -> frozenset:
+    from .bump_push import parse_logins
+
+    return parse_logins(text)
 
 
 def create_server(
