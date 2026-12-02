@@ -87,7 +87,8 @@ print("PASS: unchanged host/bubble reviews select other work; real and older-eng
 
 # Bubble's repo-scoped proxy cannot reach the claims repository. Own the same
 # lease host-side before starting the container, and retain it through posting.
-for code in (0, 1, 2):
+review_state = Path(tempfile.mkdtemp())
+for code, wait in ((0, None), (1, None), (2, None), (2, "0")):
     lease = SimpleNamespace(acquire=lambda code=code: code, start_heartbeat=lambda: None, release=lambda: None)
     from unittest.mock import Mock
 
@@ -95,11 +96,12 @@ for code in (0, 1, 2):
     lease.release = Mock()
     with (
         patch("tauceti_tools.claims.GitClaim", return_value=lease) as claim,
-        patch("tauceti_tools.claims.record_review_start", side_effect=TypeError("reporting unavailable")),
+        patch("tauceti_tools.claims.record_review_start", side_effect=TypeError("reporting unavailable")) as start,
         patch("tauceti_worker.github.claims_repo", return_value="org/claims"),
         patch.object(agents, "_review_in_bubble", return_value=0) as engine,
+        patch.dict(os.environ, {"TAUCETI_CLAIM_UNREACHABLE_WAIT_S": wait} if wait else {}),
     ):
-        w = SimpleNamespace(cfg=SimpleNamespace(wid="worker"))
+        w = SimpleNamespace(cfg=SimpleNamespace(wid="worker", state=review_state))
         try:
             rc = agents.review_in_bubble(w, 42, HEAD, "claude", SimpleNamespace())
         except agents.GitHubUnavailable as error:
@@ -108,12 +110,17 @@ for code in (0, 1, 2):
         if code == 1:
             assert rc == agents.EX_CLAIM_COLLISION
             engine.assert_not_called()
-        elif code == 2:
+        elif code == 2 and wait is None:
             # An unreachable claim namespace waits rather than risk every idle worker reviewing one head.
             assert isinstance(rc, agents.GitHubUnavailable) and rc.retry_at > time.time()
             engine.assert_not_called()
+        elif code == 2:
+            # Past the bounded wait the review runs unclaimed: nothing to renew or release.
+            assert rc == 0
+            engine.assert_called_once()
+            assert start.call_args.kwargs["git_held"] is False
         else:
             assert rc == 0
             engine.assert_called_once()
         assert lease.start_heartbeat.call_count == lease.release.call_count == (1 if code == 0 else 0)
-print("PASS: bubble claims run on host; collisions avoid container launch; outages wait; reporting failures progress")
+print("PASS: bubble claims run on host; collisions avoid container launch; outages wait, then run unclaimed")

@@ -94,12 +94,15 @@ from .cost_model import format_report as format_cost_report
 from .github import (
     GH_INSTALL_URL,
     GH_MIN_VERSION,
+    WORKFLOW_SCOPE_REFRESH,
     GitHub,
     format_version,
     gh_too_old,
     gh_version,
     pin_github_account,
     shared_claims_granted,
+    token_scopes,
+    workflow_scope_missing,
 )
 from .loop import cmd_loop, resolve_work_model
 from .paths import HERE, ensure_ssl_cert_file, legacy_data_root
@@ -1747,15 +1750,18 @@ def cmd_doctor(args) -> int:
         for field in args.field:
             flags.extend(["--field", field])
         status = project_doctor(flags)
-        # The project doctor checks project setup, not this host's gh; report the one host check
-        # that silently wastes whole rounds here too, as the data root check above does.
+        # The project doctor checks project setup, not this host's gh or its push credential; report
+        # the host checks that silently waste whole rounds here too, as the data root check above does.
         if old_gh := gh_too_old():
             print(
                 f"tauceti doctor: gh {format_version(old_gh)} is too old for `gh pr edit`; install "
                 f"{format_version(GH_MIN_VERSION)} or newer from {GH_INSTALL_URL}",
                 file=sys.stderr,
             )
-        return status or (1 if problem or old_gh else 0)
+        scope_problem = workflow_scope_missing()
+        if scope_problem:
+            print(f"tauceti doctor: {_WORKFLOW_SCOPE_MISSING}; run: {WORKFLOW_SCOPE_REFRESH}", file=sys.stderr)
+        return status or (1 if problem or old_gh or scope_problem else 0)
     print("For project setup, run tauceti-tools doctor from the content checkout.")
     return cmd_host_doctor(args)
 
@@ -1775,6 +1781,26 @@ def _gh_version_row() -> tuple[str, bool, str]:
             f"{GH_INSTALL_URL} (distribution packages are often too old)",
         )
     return ("gh version", True, f"{format_version(version)} (needs {minimum} or newer)")
+
+
+_WORKFLOW_SCOPE_MISSING = (
+    "the GitHub token lacks the `workflow` scope, so pushes that change .github/workflows/ "
+    "(merging main into a PR branch often does) are rejected after the round's work is done"
+)
+
+
+def _workflow_scope_row() -> tuple[str, bool, str]:
+    """Doctor row for the `workflow` OAuth scope; a token that reports no scopes is not a failure."""
+    scopes = token_scopes()
+    if scopes is None:
+        note = (
+            "not reported (fine-grained or App token, or GitHub unreachable); "
+            "pushes that change workflow files need Workflows: write"
+        )
+        return ("workflow scope", True, note)
+    if "workflow" in scopes:
+        return ("workflow scope", True, "present; pushes may change .github/workflows/")
+    return ("workflow scope", False, f"{_WORKFLOW_SCOPE_MISSING}. Run: {WORKFLOW_SCOPE_REFRESH}")
 
 
 def _virtualenv_data_problem() -> str | None:
@@ -1802,6 +1828,8 @@ def cmd_host_doctor(args) -> int:
     github_account = os.environ.get("TAUCETI_GITHUB_ACCOUNT")
     gh_note = f"GitHub account: {github_account}" if github_account else "current gh authentication"
     rows.append(("gh auth", gh_auth, gh_note + "; its PRs are the ones the worker tends"))
+    if gh_auth:
+        rows.append(_workflow_scope_row())
     # Which claim namespace this account gets, and therefore how far its de-duplication reaches. The
     # row is not a failure: the fork always works, it just does not coordinate beyond your own fleet.
     # Deliberately does not resolve the fork, so `doctor` never creates one as a side effect.
@@ -1882,7 +1910,7 @@ def cmd_host_doctor(args) -> int:
     print(f"tauceti doctor — worker '{cfg.wid}'")
     for name, ok, note in rows:
         mark = "ok " if ok else "MISSING"
-        if not ok and name in ("gh", "gh version", "git", "uv/uvx", "gh auth", "data root"):
+        if not ok and name in ("gh", "gh version", "git", "uv/uvx", "gh auth", "workflow scope", "data root"):
             bad += 1
         print(f"  [{mark:7}] {name:14} {note}")
     return 1 if bad else 0
@@ -1995,13 +2023,24 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # Account-selected reviews also require the account-aware daemon.
     if (uses_fork or (uses_bubble and os.environ.get("TAUCETI_GITHUB_ACCOUNT"))) and not opts.dry_run:
         ensure_fork_proxy_current()
-    # Stages that may update a PR (all but review and overlap-scan) run `gh pr edit` for descriptions
-    # and labels, which an old gh fails only after the round has spent its inference. This reads the
-    # host's gh; a --bubble round's agent uses the container's own gh. An unknown version does not block,
-    # and a Forgejo-only worker edits its PRs through the Forgejo API, never GitHub's.
-    edits_prs = any(want(opts.only, s) for s in WORK_TASKS if s not in ("review", "overlap-scan", "security-audit"))
+    # Any stage that may push (all but review and overlap-scan, host or bubble) can carry main's
+    # workflow-file edits into a PR branch, and GitHub refuses those pushes without the `workflow`
+    # scope only after the round has spent its inference and build. Unknown scopes do not block, and
+    # a Forgejo-only worker never pushes with its GitHub credential.
+    pushes = any(want(opts.only, s) for s in WORK_TASKS if s not in ("review", "overlap-scan", "security-audit"))
     github_work = os.environ.get("TAUCETI_WORKER_FORGES") != "forgejo"
-    if edits_prs and github_work and not opts.dry_run and (old := gh_too_old()):
+    if pushes and github_work and not opts.dry_run and workflow_scope_missing():
+        raise Die(
+            "preflight: your GitHub token lacks the `workflow` scope, so GitHub will reject any push that "
+            "changes .github/workflows/ (merging main into a PR branch often does). Add it with\n"
+            f"    {WORKFLOW_SCOPE_REFRESH}\n"
+            "  then re-run, or restrict this worker to review with --only review."
+        )
+    # The same stages run `gh pr edit` for descriptions and labels, which an old gh fails only after
+    # the round has spent its inference. This reads the host's gh; a --bubble round's agent uses the
+    # container's own gh. An unknown version does not block, and a Forgejo-only worker edits its PRs
+    # through the Forgejo API, never GitHub's.
+    if pushes and github_work and not opts.dry_run and (old := gh_too_old()):
         raise Die(
             f"preflight: gh {format_version(old)} is too old; `gh pr edit` fails on GitHub's retired Projects "
             f"(classic) API, so this round could not update its PR. Install gh {format_version(GH_MIN_VERSION)} "

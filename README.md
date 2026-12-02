@@ -52,14 +52,23 @@ You need `gh` 2.82.1 or newer, `git`, `uv`, and `jq`. Install `gh` from
 Debian's are older, and on those `gh pr edit` fails on GitHub's retired Projects
 (classic) API, so rounds cannot update their PRs. `tauceti doctor` reports the
 version, and rounds that edit PRs refuse to start on an older one. Log `gh` in as
-the account the worker should act as, and log in to each subscription agent you
-want to use:
+the account the worker should act as, with the `workflow` scope, and log in to each
+subscription agent you want to use:
 
 ```bash
-gh auth login
+gh auth login --scopes workflow
 codex login            # for --agent codex, or auto
 claude auth login      # for --agent claude, or auto
 kiro-cli login         # for explicit --agent kiro
+```
+
+Without the `workflow` scope GitHub rejects any push that changes `.github/workflows/`,
+which merging `main` into a PR branch often does, so a conflict or fix round would do
+its work and then fail to publish it. Rounds that may push refuse to start without it,
+and `tauceti doctor` reports it. To add it to an existing login:
+
+```bash
+gh auth refresh --hostname github.com --scopes workflow
 ```
 
 Code-writing phases on the host also need an `elan`/`lake` toolchain. The
@@ -834,6 +843,6 @@ independent cursors rather than caching a potentially incomplete reporting windo
 
 Use `tauceti work --self-tested` (or `self_tested = true` in a worker definition) to instruct source-changing agents to apply the `self-tested` label to eligible mathematics PRs after successful local verification. The existing shared checks cover `lake build --iofail && lake test && lake lint`; no additional verification pass is needed. Use `--no-self-tested` to disable the prompting. If direct labelling lacks permission, agents can request the label with a new standalone `self-tested` PR comment; only the PR author can use that command, and it declares that the author runs local verification. The label persists through fix/rebase pushes; remove it if verification fails or is incomplete. Members of `TauCetiProject/self-tested` have triage access after accepting their organisation invitation. Reviews and staging tests remain required.
 
-An agent whose workspace `gh` refuses `gh pr edit --body` but allows `gh pr comment` (some contributor sandboxes do) is told to replace the PR description by comment instead: a PR-author comment whose first line is exactly `<!--tauceti-description:v1-->` and whose remainder is the whole new description. TauCeti's `description-from-comment` workflow applies it on GitHub; Forgejo rounds get no such instruction.
+An agent whose workspace `gh` refuses `gh pr edit --body` but allows comments (some contributor sandboxes do) is told not to ask a maintainer to edit the description. For a `quality-pass` finding it posts the whole `Quality pass:` block in its reply on the finding's thread, which the rubric accepts as the author's report (TauCetiReview `runner/quality_pass_comments.py`). Forgejo rounds get no such instruction, since Forgejo lets a PR's poster edit its body.
 
 Agents run three of the PR template's quality-pass checks by default, Q1, Q2 and Q5, and begin each other line `declined — not run`. Use `tauceti work --full-quality` (or `full_quality = true` in a worker definition) to have them run all five.

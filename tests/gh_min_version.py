@@ -60,6 +60,7 @@ installed = {"value": None}
 github.gh_version = lambda: installed["value"]
 tc.cli.gh_version = github.gh_version
 tc.cli._have = lambda tool: True
+tc.cli.workflow_scope_missing = lambda: False  # the other host check; tests/workflow_scope.py pins it
 CFG = object()
 
 
