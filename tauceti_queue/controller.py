@@ -1693,6 +1693,70 @@ class Controller:
             self._refresh_snapshot()
             return {"changed": True, "priority": priority}
 
+    def record_seeded_outputs(
+        self,
+        batch_id: int,
+        revision: str,
+        operator: str,
+        *,
+        toolchain: str = "",
+        artifacts: int = 0,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """An operator published a verified build's outputs to the repair cache under `revision` for batch
+        `batch_id` (`tauceti-queue seed-outputs`, decision 298): list `revision` for the batch's repair
+        tasks (`_warm_revs`) and CI dispatches (`_repair_outputs_revs`). The seed is recorded with who
+        made it and journaled. Seeded outputs never give an attestation's pool clean provenance
+        (`_pool_problem`): they were built outside any worker's batch pool."""
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+            return {"seeded": False, "reason": "revision must be a full commit SHA"}
+        if not operator:
+            return {"seeded": False, "reason": "the operator is unknown"}
+        with self._lock:
+            batch = self.store.row("batches", {"id": batch_id})
+            if batch is None or batch.get("repository", self.repository) != self.repository:
+                return {"seeded": False, "reason": f"no batch {batch_id}"}
+            if batch["state"] in (BATCH_LANDED, BATCH_REMOVED):
+                return {"seeded": False, "reason": f"batch {batch_id} is {batch['state']}"}
+            now = self.clock()
+            existing = self.store.row("seeded_outputs", {"batch_id": batch_id, "revision": revision})
+            with self.store.transaction():
+                if existing is None:
+                    self.store.insert(
+                        "seeded_outputs",
+                        batch_id=batch_id,
+                        revision=revision,
+                        operator=operator,
+                        toolchain=str(toolchain)[:200],
+                        artifacts=int(artifacts),
+                        note=str(note)[:2000],
+                        recorded_at=now,
+                    )
+                self.store.journal(
+                    now,
+                    "outputs-seeded",
+                    batch_id,
+                    revision=revision,
+                    actor=operator,
+                    artifacts=int(artifacts),
+                    repeated=existing is not None,
+                )
+            self._wake.set()
+            return {
+                "seeded": True,
+                "batch_id": batch_id,
+                "revision": revision,
+                "operator": operator,
+                "repeated": existing is not None,
+            }
+
+    def _seeded_revs(self, batch_id: int) -> list[str]:
+        """The revisions operators seeded for batch `batch_id`, newest first (`record_seeded_outputs`)."""
+        return [
+            row["revision"]
+            for row in self.store.rows("seeded_outputs", {"batch_id": batch_id}, order="recorded_at DESC, id DESC")
+        ]
+
     def mark_urgent(self, repo: str, pr: int, actor: str) -> dict[str, Any]:
         """The operator's urgent lane: the PR is drawn next and its batch seals as soon as the head lands."""
         with self._lock:
@@ -3875,6 +3939,8 @@ class Controller:
             add(tip)
         add(head["base"])
         add(self._canonical)
+        for seeded in self._seeded_revs(head["id"]):  # an operator's verified build (decision 298)
+            add(seeded)
         return revs
 
     def _previous_tips(self, batch: dict[str, Any], version: int | None = None) -> list[str]:
@@ -3976,6 +4042,10 @@ class Controller:
             landed()
             add(task["base"])
             add(self._canonical)
+        # Every kind: the outputs an operator seeded for this batch from a verified build (decision 298),
+        # last, since the batch's own tips are nearer to what the task builds.
+        for seeded in self._seeded_revs(batch["id"]):
+            add(seeded)
         return revs
 
     def _create_open_batch(self, base: str, now: float) -> dict[str, Any]:
@@ -7598,6 +7668,9 @@ class Controller:
                 return f"the artifact pool was seeded with {str(revision)[:12]}'s unaudited staging outputs"
             if not revision:
                 continue  # Mathlib's own cache fetch, with the read-only seed: nothing of any batch's
+            if self.store.row("seeded_outputs", {"revision": revision}) is not None:
+                # Built outside every worker's batch pool, by an operator: never clean provenance (decision 298).
+                return f"the artifact pool was seeded with {revision[:12]}'s operator-seeded outputs"
             if self.store.row("output_provenance", {"tip": revision}) is None:
                 return f"the artifact pool was seeded with {revision[:12]}'s outputs, whose own pool is not known clean"
             if revision == tip or self.store.row("batch_tips", {"batch_id": batch_id, "tip": revision}) is not None:

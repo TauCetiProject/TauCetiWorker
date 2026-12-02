@@ -4042,6 +4042,40 @@ class Attestation(PreRebasedCase):
         self.controller.store.update("batches", {"id": batch["id"]}, tip=unrelated, state="landed")
         self.assertIsNone(seeded(unrelated))
 
+    def test_operator_seeded_outputs_are_listed_for_their_batch_and_never_attest(self):
+        # Decision 298: an operator's verified build, published to the repair cache, is restored by the
+        # batch's repair tasks and staging runs, but never gives an attestation's pool clean provenance.
+        batch = self.open_batch()
+        head = self.head()
+        tip, seed = head["tip"], "5" * 40
+        refused = self.controller.record_seeded_outputs(head["id"], "not-a-sha", "kim-em")
+        self.assertFalse(refused["seeded"])
+        self.assertFalse(self.controller.record_seeded_outputs(10_000, seed, "kim-em")["seeded"])
+        self.assertFalse(self.controller.record_seeded_outputs(head["id"], seed, "")["seeded"])
+        answer = self.controller.record_seeded_outputs(head["id"], seed, "kim-em", artifacts=3, note="bump lead")
+        self.assertEqual((answer["seeded"], answer["operator"], answer["repeated"]), (True, "kim-em", False))
+        self.assertTrue(self.controller.record_seeded_outputs(head["id"], seed, "kim-em")["repeated"])
+        row = self.controller.store.row("seeded_outputs", {"batch_id": head["id"], "revision": seed})
+        self.assertEqual((row["operator"], row["artifacts"], row["note"]), ("kim-em", 3, "bump lead"))
+        self.assertIn(seed, self.controller._repair_outputs_revs(head))
+        if batch["id"] != head["id"]:
+            self.assertNotIn(seed, self.controller._repair_outputs_revs(batch), "only the batch it was seeded for")
+        # Even when a worker's own clean outputs exist for the same revision.
+        self.controller.store.execute(
+            "INSERT OR IGNORE INTO output_provenance (tip, batch_id, recorded_at) VALUES (?, ?, 0)", (seed, head["id"])
+        )
+        pool = {
+            "scope": "batch",
+            "batch_id": str(head["id"]),
+            "seeds": [{"service": "tauceti-repair", "revision": seed, "packages": "seed"}],
+        }
+        self.assertEqual(
+            self.problem(tip, artifact_pool=pool),
+            f"the artifact pool was seeded with {seed[:12]}'s operator-seeded outputs",
+        )
+        journal = [row for row in self.controller.store.rows("journal") if row["kind"] == "outputs-seeded"]
+        self.assertEqual(len(journal), 2)
+
     def test_a_submission_records_its_outputs_clean_only_from_a_qualifying_pool(self):
         self.open_batch()
         head = self.head()
