@@ -448,6 +448,10 @@ OUTCOME_PASS = "pass"
 OUTCOME_SOURCE_FAILURE = "source-failure"
 OUTCOME_INFRASTRUCTURE = "infrastructure"
 OUTCOME_SUPERSEDED = "superseded"
+# `ci_attempts.outcome_detail` prefix of a closed attempt that a re-adoption of an older attempt of the
+# same tip set aside (`_readopt_live_run`): it keeps its outcome, so the retry count stands, but is no
+# longer the head's current attempt (`_current_attempt`), so the re-adopted run's result is observed.
+READOPTED_OVER = "readopted-over:"
 # `ci_attempts.early`: 0 an ordinary head attempt; 1 the trusted run of an open batch's prepared tip,
 # sent before it is the head (`_early_staging`); 2 such a run the batch adopted when it sealed as that tip.
 EARLY_PENDING = 1
@@ -3913,8 +3917,9 @@ class Controller:
     def _current_attempt(self, head: dict[str, Any]) -> dict[str, Any] | None:
         rows = self.store.query(
             "SELECT * FROM ci_attempts WHERE batch_id=? AND batch_version=? AND early!=? "
-            "AND NOT (dispatch_state='rejected' AND outcome='superseded') ORDER BY id DESC LIMIT 1",
-            (head["id"], head["version"], EARLY_PENDING),
+            "AND NOT (dispatch_state='rejected' AND outcome='superseded') "
+            "AND substr(outcome_detail, 1, ?) != ? ORDER BY id DESC LIMIT 1",
+            (head["id"], head["version"], EARLY_PENDING, len(READOPTED_OVER), READOPTED_OVER),
         )
         return rows[0] if rows else None
 
@@ -9714,12 +9719,24 @@ class Controller:
                 return True
             # A late live run belongs to a previously sent attempt, including its
             # existing candidate ref. Newer rejected receipts must not hide it.
-            for rejected in attempts:
-                if rejected["id"] > attempt["id"] and rejected["dispatch_state"] == "rejected":
-                    match = {"id": rejected["id"]}
+            for newer in attempts:
+                if newer["id"] <= attempt["id"]:
+                    continue
+                if newer["dispatch_state"] == "rejected":
+                    match = {"id": newer["id"]}
                     if candidate_ci is not None:
-                        match.update(dispatch_state="rejected", outcome=rejected["outcome"])
+                        match.update(dispatch_state="rejected", outcome=newer["outcome"])
                     self.store.update("ci_attempts", match, outcome=OUTCOME_SUPERSEDED)
+                elif newer["outcome"] != OUTCOME_PENDING and not newer["outcome_detail"].startswith(READOPTED_OVER):
+                    # A newer sent attempt that already closed (an infrastructure failure whose own run
+                    # never appeared) would otherwise stay the current attempt, and the re-adopted run
+                    # would never be observed. Set it aside without changing its outcome.
+                    self.store.update(
+                        "ci_attempts",
+                        {key: newer[key] for key in ("id", "outcome", "outcome_detail")},
+                        outcome_detail=f"{READOPTED_OVER} attempt {attempt['id']} re-adopted run {run.run_id}; "
+                        f"{newer['outcome_detail']}",
+                    )
             self._count("ci_readoptions")
             self.store.journal(
                 now,
