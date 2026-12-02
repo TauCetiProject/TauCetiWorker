@@ -1299,11 +1299,19 @@ def verify(
     lock = lock or worktree / repair_tools.TOOLS_DIR / repair_tools.LOCK_DIR
     repair_tools.take_lock(lock, log=lambda *a, **k: None)
     try:
+        from tauceti_queue import repair_stream_publish
         from tauceti_queue.repair_publish import build_flags
 
-        build = _sandboxed(
-            [*lake, "build", *build_flags(worktree)], worktree, env, None, logdir / "verify-build.log", timeout
-        )
+        # Upload each module's archive as the build writes it, so publication after the build has only
+        # the map and the last archives left (repair_stream_publish).
+        stream = repair_stream_publish.start_for(worktree, env, logdir)
+        try:
+            build = _sandboxed(
+                [*lake, "build", *build_flags(worktree)], worktree, env, None, logdir / "verify-build.log", timeout
+            )
+        finally:
+            if stream is not None:
+                record["stream_publication"] = stream.stop()
         record["build"] = {k: v for k, v in build.items() if k != "output"}
         if build["rc"] != 0:
             found = [d for d in diagnostics.parse_log(build["output"].splitlines()) if d["kind"] == "compiler"]

@@ -1556,6 +1556,20 @@ The upload receives the key only in its own environment. There is no staging pol
 waiter or cross-service coordination. This gives uploads a head start; it does not
 guarantee a hit if publication remains slower than verification and staging setup.
 
+### Stream archives during the build
+
+The whole-library builds that write an output map (worker verification, the streaming first build and
+the parallel repair's final build) also upload each module's archive while they run
+(`repair_stream_publish`). Lake packs a module's `<hash>.ltar` into the batch pool as soon as the module
+is built, and one background thread uploads every archive written since the build started: a private
+copy, hashed with Lake's own hash, sent only when the hash is its name, through the host's upload
+record, a HEAD and a PUT, as publication does. Publication after the build then finds those archives in
+the record and sends little more than the map. Archives are inert until a map names them, and the map
+is still published only after a green build whose outputs all match their traces, so restores are
+unchanged. The stream never fails or delays the build: one chunk in flight, the publisher's niceness,
+errors logged to `tasks/<id>/logs/stream-publish.log`, and it gives up after five failed passes in a
+row. `TAUCETI_REPAIR_STREAM_PUBLISH=off` turns it off.
+
 The [mixed-source queue configuration](mixed-sources.md) adds an explicit,
 default-disabled Forgejo input to the existing queue. It documents observation,
 admission, trusted native reviews, CI roles and the serialized primary change.
