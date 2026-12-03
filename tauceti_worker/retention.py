@@ -366,10 +366,34 @@ def collect_retired(cfg, report, *, now, dry=False, discard_checkout=False):
             remove(checkout.with_name(checkout.name + ".lake-between-rounds"), cfg.state, report, dry=dry)
 
 
-def collect_review_scratch(cfg, report, *, dry=False):
-    """Only worker-owned review inputs; review results and outboxes live elsewhere."""
+class ProcessReferences:
+    """One /proc inventory shared by every in-use check of a cleanup pass, taken only when first
+    needed and retaken once it is older than ``max_age`` seconds, so a long pass never trusts a
+    stale observation. Rescanning /proc per directory cost millions of reads per run."""
+
+    def __init__(self, max_age=30.0):
+        self.max_age = max_age
+        self.taken = None
+        self.value = None
+
+    def users(self, path):
+        from . import live_use
+
+        clock = time.monotonic()
+        if self.taken is None or clock - self.taken > self.max_age:
+            self.value = live_use.process_references()
+            self.taken = time.monotonic()
+        return live_use.referenced_users(path, self.value)
+
+
+def collect_review_scratch(cfg, report, *, dry=False, references=None):
+    """Only worker-owned review inputs; review results and outboxes live elsewhere.
+
+    ``references`` (a ``ProcessReferences``) lets a cleanup run share one /proc inventory across
+    workers; without it this call takes at most one of its own."""
     from . import live_use
 
+    references = references or ProcessReferences()
     parent = cfg.state / "review-work"
     for path in children(parent, report):
         if not path.name.startswith("review-") or path.is_symlink() or not path.is_dir():
@@ -377,9 +401,7 @@ def collect_review_scratch(cfg, report, *, dry=False):
         try:
             with locked(path / "live.lock", dry=dry):
                 owner = read_json(path / "owner.json")
-                if not (owner.get("finished") or live_use.owner_stopped(owner.get("process"))) or live_use.live_users(
-                    path
-                ):
+                if not (owner.get("finished") or live_use.owner_stopped(owner.get("process"))):
                     note(report, "protected", str(path))
                     continue
                 publication = read_json(path / "publication.json")
@@ -396,6 +418,10 @@ def collect_review_scratch(cfg, report, *, dry=False):
                     continue
                 mounts = mount_points()
                 if mounts is None or any(p == path.resolve() or p.is_relative_to(path.resolve()) for p in mounts):
+                    note(report, "protected", str(path))
+                    continue
+                # Last, so only real deletion candidates need the process inventory.
+                if references.users(path):
                     note(report, "protected", str(path))
                     continue
                 remove(path, parent, report, dry=dry, check_users=False, mounts=mounts)
@@ -848,10 +874,11 @@ def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_co
             except (OSError, ValueError) as error:
                 note(report, "errors", f"shared cache cleanup: {error}")
 
+    review_references = ProcessReferences()
     for cfg in configs:
         if defer(f"worker {cfg.wid}"):
             continue
-        collect_review_scratch(cfg, report, dry=dry)
+        collect_review_scratch(cfg, report, dry=dry, references=review_references)
         try:
             if not safe(cfg.state, cfg.state.parent):
                 continue

@@ -929,6 +929,37 @@ class Retention(unittest.TestCase):
         self.assertFalse(stale.exists())
         self.assertFalse((self.cfg.state / "recovery-cleanup").exists())
 
+    def test_review_scratch_collection_takes_one_process_inventory(self):
+        parent = self.cfg.state / "review-work"
+        stopped = live_use.process_owner() | dict(pid=99999999)
+        for name in ("review-a", "review-b", "review-c", "review-busy"):
+            (parent / name).mkdir(parents=True)
+            atomic_json(parent / name / "owner.json", dict(process=stopped))
+        (parent / "review-live").mkdir()
+        atomic_json(parent / "review-live/owner.json", dict(process=live_use.process_owner()))
+        busy = str((parent / "review-busy").resolve())
+        inventory = [("4242", None, "4242", [busy + "/Input.lean"])]
+        with patch.object(live_use, "process_references", return_value=inventory) as scan:
+            report = retention.fresh_report()
+            references = retention.ProcessReferences()
+            retention.collect_review_scratch(self.cfg, report, references=references)
+            retention.collect_review_scratch(self.cfg, report, references=references)
+        self.assertEqual(scan.call_count, 1)
+        self.assertEqual(sorted(path.name for path in parent.iterdir()), ["review-busy", "review-live"])
+        # An unavailable inventory protects every candidate.
+        with patch.object(live_use, "process_references", return_value=None):
+            retention.collect_review_scratch(self.cfg, retention.fresh_report())
+        self.assertTrue((parent / "review-busy").exists())
+        # A stale inventory is retaken rather than trusted.
+        with (
+            patch.object(live_use, "process_references", side_effect=[inventory, []]) as scan,
+            patch.object(retention.time, "monotonic", side_effect=[0, 0, 100, 100]),
+        ):
+            references = retention.ProcessReferences(max_age=30)
+            self.assertTrue(references.users(parent / "review-busy"))
+            self.assertFalse(references.users(parent / "review-busy"))
+        self.assertEqual(scan.call_count, 2)
+
     def test_requests_preserve_new_demand_while_debouncing_service_start(self):
         directory = activity.root()
         atomic_json(directory / "cleanup-service.json", dict(installed=True))
