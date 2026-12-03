@@ -1,7 +1,10 @@
 """Process ownership and live-use observations, and small Git helpers for worker checkouts.
 
 Cleanup never deletes a tree a live process still uses: ``live_users`` reports the visible
-processes whose working directory, root or open files lie inside a path. ``process_owner`` and
+processes whose working directory, root or open files lie inside a path. Worktree preparation
+passes ``walkers=False`` to disregard read-only descriptors on directories: a search of the whole
+filesystem (an agent's `find /`) holds one on every directory it walks, in every worker's tree,
+for minutes. Files open for reading or writing, a working directory and a root still count. ``process_owner`` and
 ``owner_stopped`` record and test a process's birth identity without PID namespace support.
 """
 
@@ -12,7 +15,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from .paths import canonical_candidate
+from .paths import canonical_candidate, platform_process
 
 # Untracked or ignored directories that hold dependency/build caches, never source.
 CACHE_DIRS = frozenset(
@@ -178,11 +181,18 @@ def _darwin_process_references():
                     # Like Linux procfs, another user's private references are
                     # outside this best-effort observation. Inspect all as root.
                     if visible:
-                        with contextlib.suppress(psutil.Error, OSError):
-                            paths.append(process.cwd())
-                        with contextlib.suppress(psutil.Error, OSError):
-                            files = process.open_files()
-                            paths.extend(item.path for item in files)
+                        try:
+                            with contextlib.suppress(psutil.Error, OSError):
+                                paths.append(process.cwd())
+                            with contextlib.suppress(psutil.Error, OSError):
+                                files = process.open_files()
+                                paths.extend(item.path for item in files)
+                        except RuntimeError:
+                            # psutil reports some failed macOS proc_pidinfo reads as RuntimeError.
+                            # macOS's own agents hold no checkout; any other unread process may,
+                            # so the inventory is unknown rather than missing its references.
+                            if not platform_process(process):
+                                return None
                         # Kernel vnode paths are already canonical. Resolving them
                         # could block on unrelated network mounts or autofs triggers.
                 result.append((str(pid), session, f"{pid} (process)", paths))
@@ -195,8 +205,28 @@ def _darwin_process_references():
     return result
 
 
-def process_references():
-    """One read-only process inventory, reusable within a cleanup pass only."""
+def _walking(entry: Path, fd: str) -> bool:
+    """Whether descriptor ``fd`` of process ``entry`` is a directory open for reading only, as a
+    traversal holds it. Unknown is not."""
+    import stat
+
+    try:
+        if not stat.S_ISDIR(os.stat(entry / "fd" / fd).st_mode):
+            return False
+        for line in (entry / "fdinfo" / fd).read_text().splitlines():
+            if line.startswith("flags:"):
+                return int(line.split()[1], 8) & os.O_ACCMODE == os.O_RDONLY
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
+def process_references(*, walkers_under: str | None = None):
+    """One read-only process inventory, reusable within a cleanup pass only.
+
+    With ``walkers_under`` (a canonical path), read-only directory descriptors inside it are left
+    out; files open inside it, a working directory and a root still count. Linux only: macOS
+    inventories keep every reference."""
     import sys
 
     if sys.platform == "darwin":
@@ -233,8 +263,16 @@ def process_references():
             for link in links:
                 with contextlib.suppress(OSError):
                     where = os.readlink(link)
-                    if where.startswith("/"):
-                        paths.append(where)
+                    if not where.startswith("/"):
+                        continue
+                    if (
+                        walkers_under is not None
+                        and link.parent.name == "fd"
+                        and (where == walkers_under or where.startswith(walkers_under.rstrip("/") + "/"))
+                        and _walking(entry, link.name)
+                    ):
+                        continue
+                    paths.append(where)
         result.append((entry.name, session, entry.name, paths))
     return result
 
@@ -259,9 +297,17 @@ def referenced_users(repo: Path, references, *, session=None) -> list[str]:
     return found
 
 
-def live_users(repo: Path, *, session=None) -> list[str]:
-    """Fresh process references for ordinary callers; no cached negative liveness evidence."""
-    return referenced_users(repo, process_references(), session=session)
+def live_users(repo: Path, *, session=None, walkers=True) -> list[str]:
+    """Fresh process references for ordinary callers; no cached negative liveness evidence.
+
+    ``walkers=False`` disregards read-only directory descriptors (see the module docstring)."""
+    under = None
+    if not walkers:
+        try:
+            under = str(canonical_candidate(repo))
+        except OSError:
+            return ["candidate path unavailable"]
+    return referenced_users(repo, process_references(walkers_under=under), session=session)
 
 
 def fsync_dir(path: Path) -> None:
