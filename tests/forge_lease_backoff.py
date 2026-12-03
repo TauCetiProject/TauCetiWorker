@@ -371,7 +371,7 @@ class Probe(Base):
         pause = probe.settle("failed", now=until + 30)
         record = json.loads(backoff._path(FORGE).read_text())
         self.assertEqual(record["interval"], 2 * backoff.BASE_S, "a failed probe doubles the pause")
-        self.assertNotIn("probe", record)
+        self.assertNotIn("probe", json.loads(backoff._slots_path(FORGE).read_text()))
         self.assertGreater(pause, 300)
         self.assertIsNone(backoff.admit(FORGE, now=until + 31)[0])
         # The next probe takes its lease: the pause ends for every worker.
@@ -395,7 +395,7 @@ class Probe(Base):
         self.assertTrue(first.probe)
         first.settle("none", now=until + 5)  # a peer held the head's lease, say
         record = json.loads(backoff._path(FORGE).read_text())
-        self.assertNotIn("probe", record)
+        self.assertNotIn("probe", json.loads(backoff._slots_path(FORGE).read_text()))
         self.assertGreater(record["interval"], 0, "the pause is not over until a probe leases")
         second = backoff.admit(FORGE, now=until + 6)[0]
         self.assertTrue(second.probe)
@@ -406,17 +406,61 @@ class Probe(Base):
         path = backoff._path(FORGE)
         record = json.loads(path.read_text())
         record.update(until=now - 1)
+        path.write_text(json.dumps(record))
+        slots = backoff._slots_path(FORGE)
         for probe in (
             {"token": "gone", "pid": dead_pid(), "at": now - 5},
             {"token": "old", "pid": os.getpid(), "at": now - backoff.HOLD_S - 1},
         ):
             with self.subTest(probe=probe["token"]):
-                path.write_text(json.dumps({**record, "probe": probe}))
+                slots.write_text(json.dumps({"holders": [probe], "probe": probe}))
                 self.assertEqual(backoff.blocked(FORGE, now=now), "")
                 ticket = backoff.admit(FORGE, now=now)[0]
                 self.assertTrue(ticket and ticket.probe)
-        path.write_text(json.dumps({**record, "probe": {"token": "live", "pid": os.getpid(), "at": now - 5}}))
+        live = {"token": "live", "pid": os.getpid(), "at": now - 5}
+        slots.write_text(json.dumps({"holders": [live], "probe": live}))
         self.assertIsNone(backoff.admit(FORGE, now=now)[0])
+
+    def test_a_settlement_that_could_not_be_written_is_retried(self):
+        now = 10_000.0
+        backoff.failed(FORGE, now - 30, now=now)
+        until = json.loads(backoff._path(FORGE).read_text())["until"]
+        probe = backoff.admit(FORGE, now=until + 1)[0]
+        real = backoff.atomic_json
+        calls = []
+
+        def flaky(path, value, **kwargs):
+            calls.append(path.name)
+            if path.name.endswith(".slots.json") and len(calls) == 2:
+                raise OSError("disk full")
+            return real(path, value, **kwargs)
+
+        with patch.object(backoff, "atomic_json", side_effect=flaky):
+            probe.settle("leased", now=until + 5)
+            self.assertEqual(json.loads(backoff._path(FORGE).read_text())["interval"], 0, "the outcome stands")
+            self.assertEqual(len(backoff._slots(FORGE, until + 6)[0]), 1, "the slot write failed")
+            probe.settle("none", now=until + 7)  # the watcher's exit retries; the first outcome already stands
+        self.assertEqual(json.loads(backoff._path(FORGE).read_text())["interval"], 0)
+        self.assertEqual(backoff.blocked(FORGE, now=until + 8), "")
+        self.assertEqual(backoff._slots(FORGE, until + 8), ([], None))
+
+    def test_concurrent_processes_get_at_most_the_limit(self):
+        script = (
+            "import sys, time; sys.path.insert(0, sys.argv[1]);"
+            "from tauceti_worker import forge_lease_backoff as b;"
+            "t, why = b.admit(sys.argv[2]); print('admitted' if t else 'refused', flush=True); time.sleep(3)"
+        )
+        children = [
+            subprocess.Popen(
+                [sys.executable, "-c", script, str(REPO), FORGE], stdout=subprocess.PIPE, text=True, env=os.environ
+            )
+            for _ in range(10)
+        ]
+        results = [child.communicate(timeout=60)[0].strip() for child in children]
+        self.assertEqual(sorted(results), ["admitted"] * backoff.SLOTS + ["refused"] * (10 - backoff.SLOTS))
+        # Every child has exited, so its slot is free again.
+        self.assertEqual(backoff._holders(FORGE, time.time()), [])
+        self.assertEqual(len(json.loads(backoff._slots_path(FORGE).read_text())["holders"]), backoff.SLOTS)
 
     def test_lease_outcomes_from_engine_output(self):
         self.assertEqual(backoff.lease_outcome("x\n" + LEASED_LINE), "leased")

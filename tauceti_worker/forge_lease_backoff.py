@@ -205,13 +205,22 @@ def _slots_path(forge: str) -> Path:
     return _path(forge).with_suffix(".slots.json")
 
 
-def _holders(forge: str, now: float) -> list[dict]:
+def _slots(forge: str, now: float) -> tuple[list[dict], dict | None]:
+    """The live slot holders and the live probe. Both live in one file, so admission writes once."""
     try:
         value = json.loads(_slots_path(forge).read_text())
     except (OSError, ValueError):
-        return []
-    holders = value.get("holders") if isinstance(value, dict) else None
-    return [entry for entry in holders if _live(entry, now)] if isinstance(holders, list) else []
+        return [], None
+    if not isinstance(value, dict):
+        return [], None
+    holders = value.get("holders")
+    holders = [entry for entry in holders if _live(entry, now)] if isinstance(holders, list) else []
+    probe = value.get("probe")
+    return holders, probe if _live(probe, now) else None
+
+
+def _holders(forge: str, now: float) -> list[dict]:
+    return _slots(forge, now)[0]
 
 
 def _pending(record: dict | None, now: float) -> bool:
@@ -219,11 +228,11 @@ def _pending(record: dict | None, now: float) -> bool:
     return bool(record) and record["interval"] > 0 and record["until"] <= now
 
 
-def _refusal(forge: str, record: dict | None, holders: list[dict], now: float) -> str:
+def _refusal(forge: str, record: dict | None, holders: list[dict], probe: dict | None, now: float) -> str:
     if record and record["until"] > now:
         return f"{forge} review leases backing off host-wide, {record['until'] - now:.0f}s left"
     if _pending(record, now):
-        if _live(record.get("probe"), now):
+        if probe:
             return f"{forge} review leases backing off host-wide; a peer is probing the forge"
         return ""
     limit = slot_limit()
@@ -237,14 +246,14 @@ def blocked(forge: str, *, now: float | None = None) -> str:
     read-only, so candidate selection can skip a held review before any request to the forge."""
     now = time.time() if now is None else now
     try:
-        return _refusal(forge, _read(_path(forge), now), _holders(forge, now), now)
+        return _refusal(forge, _read(_path(forge), now), *_slots(forge, now), now)
     except OSError:
         return ""
 
 
 @dataclass
 class Ticket:
-    """One admitted lease attempt. `settle` it once its outcome is known; settling twice is harmless."""
+    """One admitted lease attempt. `settle` it once its outcome is known; settling again is harmless."""
 
     forge: str
     token: str
@@ -255,29 +264,32 @@ class Ticket:
 
     def settle(self, outcome: str, *, now: float | None = None) -> float:
         """`outcome` is "leased", "failed" (the lease was unavailable) or "none" (no lease outcome:
-        a peer held it, the engine stopped first, or the outcome is unknown). Frees the slot, and for
-        a probe ends the pause, re-arms it or hands the probe on. Returns the pause a failure set."""
+        a peer held it, the engine stopped first, or the outcome is unknown). Records the outcome,
+        then frees the slot and, for a probe, hands the probe on. Returns the pause a failure set.
+
+        The ticket counts as settled only once both writes succeeded, so a later call (the watcher's
+        exit) retries after a transient error; the outcome's own write is idempotent."""
+        now = time.time() if now is None else now
         with self._guard:
             if self._settled:
                 return 0.0
+            pause = 0.0
+            try:
+                with _locked(self.forge) as path:
+                    record = _read(path, now)
+                    if outcome == "leased":
+                        _succeed(path, record, self.launched, now)
+                    elif outcome == "failed":
+                        pause = _fail(path, record, self.launched, now)
+                    holders, probe = _slots(self.forge, now)
+                    value = {"holders": [entry for entry in holders if entry["token"] != self.token]}
+                    if probe and probe["token"] != self.token:
+                        value["probe"] = probe
+                    atomic_json(_slots_path(self.forge), value, durable=False)
+            except OSError:
+                return pause
             self._settled = True
-        now = time.time() if now is None else now
-        try:
-            with _locked(self.forge) as path:
-                slots = _slots_path(self.forge)
-                holders = [entry for entry in _holders(self.forge, now) if entry.get("token") != self.token]
-                atomic_json(slots, {"holders": holders}, durable=False)
-                record = _read(path, now)
-                if outcome == "leased":
-                    _succeed(path, record, self.launched, now)
-                elif outcome == "failed":
-                    return _fail(path, record, self.launched, now)
-                elif record and (record.get("probe") or {}).get("token") == self.token:
-                    record.pop("probe", None)
-                    atomic_json(path, record, durable=False)
-        except OSError:
-            pass
-        return 0.0
+            return pause
 
 
 def admit(forge: str, *, now: float | None = None) -> tuple[Ticket | None, str]:
@@ -288,17 +300,17 @@ def admit(forge: str, *, now: float | None = None) -> tuple[Ticket | None, str]:
     try:
         with _locked(forge) as path:
             record = _read(path, now)
-            holders = _holders(forge, now)
-            why = _refusal(forge, record, holders, now)
+            holders, probe = _slots(forge, now)
+            why = _refusal(forge, record, holders, probe, now)
             if why:
                 return None, why
             entry = {"token": uuid.uuid4().hex, "pid": os.getpid(), "at": now}
-            probe = _pending(record, now)
-            if probe:
-                record["probe"] = entry
-                atomic_json(path, record, durable=False)
-            atomic_json(_slots_path(forge), {"holders": [*holders, entry]}, durable=False)
-            return Ticket(forge, entry["token"], now, probe), ""
+            value = {"holders": [*holders, entry]}
+            probing = _pending(record, now)
+            if probing:
+                value["probe"] = entry
+            atomic_json(_slots_path(forge), value, durable=False)
+            return Ticket(forge, entry["token"], now, probing), ""
     except OSError:
         return None, ""
 
