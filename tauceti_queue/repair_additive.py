@@ -50,7 +50,7 @@ MAX_BYTES = 512_000  # a larger file is left to the agent
 LABELS = ("ours", "base", "theirs")
 _MARKER_LINE = re.compile(r"^(?:<{7}|\|{7}|={7}|>{7})(?: |$)")
 
-IMPORT = re.compile(r"^(?:(?:public|private|meta)\s+)*import\s+\S+\s*$")
+IMPORT = re.compile(r"^(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?\S+\s*$")
 HEADER_LINE = re.compile(r"^(?:module|prelude)\s*$")
 LIST_ITEM = re.compile(r"^\s*(?:[*+-]|\d+[.)])\s")
 

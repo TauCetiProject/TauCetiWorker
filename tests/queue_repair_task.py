@@ -4662,6 +4662,19 @@ class ParallelRepair(Fixture):
         own = repair_tools.write_build_script(self.root / "own")
         self.assertIn('LOCK = ROOT / ".tauceti-repair" / "build.lock"', own.read_text())
 
+    def test_group_imports_follow_every_lean_import_form(self):
+        tree = self.root / "imports-of"
+        (tree / "TauCeti").mkdir(parents=True)
+        (tree / "TauCeti" / "X.lean").write_text(
+            "module\n\npublic import TauCeti.A\nmeta import TauCeti.B\npublic meta import TauCeti.C\n"
+            "import all TauCeti.D\nimport TauCeti.E\n"
+        )
+        self.assertEqual(
+            repair_parallel.imports_of(tree, "TauCeti/X.lean"),
+            [f"TauCeti/{m}.lean" for m in "ABCDE"],
+            "every Lean import form, and `import all` names its module",
+        )
+
     def test_the_group_prompt_is_provider_neutral_and_dependent_failures_stay_sequential(self):
         clone = self.content.clone
         chain = repair.read_chain(clone, self.content.base, self.content.tip)
@@ -8108,6 +8121,30 @@ class BuildScript(unittest.TestCase):
         self.build("TauCeti.A", "--dependents")
         self.assertEqual(self.lake_calls()[-1][:3], ["build", "--iofail", "TauCeti.A"], "the named modules come first")
         self.assertEqual(set(self.lake_calls()[-1][3:]), {"TauCeti", "TauCeti.B", "TauCeti.C", "TauCeti.D"})
+
+    def test_dependents_follow_every_lean_import_form(self):
+        """Lean's import command is `public`? `meta`? `import` `all`? Module; TauCeti's files mostly use
+        `public import`, so a scan of bare `import` lines alone misses most dependents."""
+        files = {
+            "TauCeti/B.lean": "module\n\npublic import TauCeti.A\n",
+            "TauCeti/C.lean": "module\n\nmeta import TauCeti.A\n",
+            "TauCeti/D.lean": "module\n\npublic meta import TauCeti.A\n",
+            "TauCeti/E.lean": "module\n\nimport all TauCeti.A\n",
+            "TauCeti/F.lean": "module\n\npublic import Mathlib.Logic.Basic\npublic import TauCeti.D\n",
+            "TauCeti/G.lean": "module\n\npublic import Mathlib.Logic.Basic\n",
+        }
+        for name, text in files.items():
+            (self.root / name).write_text(text)
+        (self.root / "TauCeti.lean").write_text("module\n\npublic import TauCeti.G\n")
+        repair_tools.write_build_script(self.root / ".tauceti-repair")
+        self.assertEqual(self.build("TauCeti.A", "--dependents")[0], 0)
+        self.assertEqual(self.lake_calls()[-1][:3], ["build", "--iofail", "TauCeti.A"])
+        self.assertEqual(
+            set(self.lake_calls()[-1][3:]), {"TauCeti.B", "TauCeti.C", "TauCeti.D", "TauCeti.E", "TauCeti.F"}
+        )
+        cache = json.loads((self.root / ".tauceti-repair" / "imports.json").read_text())
+        self.assertEqual(cache["TauCeti.E"], ["TauCeti.A"], "`import all` names the module, not `all`")
+        self.assertEqual(cache["TauCeti.F"], ["Mathlib.Logic.Basic", "TauCeti.D"])
 
     def test_the_helpers_run_under_the_release_venv_even_as_python3_helper(self):
         """A release-shaped layout: the package copied into a release directory, with a ``.venv`` whose

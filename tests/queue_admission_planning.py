@@ -255,6 +255,20 @@ class Planning(unittest.TestCase):
             ["TauCeti.Good"],
         )
 
+    def test_every_lean_import_form_is_an_import_edge(self):
+        header = (
+            "module\npublic import TauCeti.A\nmeta import TauCeti.B\npublic meta import TauCeti.C\n"
+            "import all TauCeti.D\nimport TauCeti.E\n"
+        )
+        expected = [f"TauCeti.{m}" for m in "ABCDE"]
+        self.assertEqual(admission_planning.imports(header), expected, "`import all` does not end the header")
+        self.assertEqual([admission_planning.IMPORT_LINE.match(line)[1] for line in header.splitlines()[1:]], expected)
+        for line in header.splitlines()[1:]:
+            grep = subprocess.run(
+                ["grep", "-E", "-e", admission_planning.IMPORT_LINE_ERE], input=line, text=True, capture_output=True
+            )
+            self.assertEqual(grep.returncode, 0, line)
+
     def test_budget_failure_keeps_known_paths_and_marks_unknown(self):
         self.repo.advance_main(
             {"TauCeti/A.lean": "def a := 0\n", "TauCeti/B.lean": "def b := 0\n", "TauCeti/C.lean": "def c := 0\n"}

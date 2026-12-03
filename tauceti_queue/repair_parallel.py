@@ -73,7 +73,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 GROUP_HEADING = "## Your part of the repair"
 API_KEY_ENV = "TAUCETI_QUEUE_GROUP_API_KEY"  # the api provider's key, handed to the child in its environment only
 FIXUP_SUBJECT = re.compile(r"^(fixup|squash)! (.+)$")
-IMPORT_LINE = re.compile(r"^\s*import\s+([A-Za-z_][\w'.]*)", re.M)
+# Lean's import command: `public`? `meta`? `import` `all`? Module (Lean.Parser.Module).
+IMPORT_LINE = re.compile(r"^[ \t]*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([A-Za-z_][\w'.]*)", re.M)
 # Agent statuses that mean the provider, not the group, is the problem; with no group repaired they
 # release the task under the same name (``repair_task.RELEASED_AGENT_STATUSES``).
 PROVIDER_STATUSES = ("inference_unavailable", "artifacts_unavailable", "agent_launch_failed")

@@ -30,9 +30,10 @@ MAX_GAP_CANDIDATES = 64  # importers of an absent source one scan confirms by he
 # One line of a Lean import header naming a project module (POSIX ERE for `git grep`, and the
 # Python form that extracts the module from a matched line).
 IMPORT_LINE_ERE = (
-    r"^[[:space:]]*((public|private|meta)[[:space:]]+)*import[[:space:]]+TauCeti(\.[A-Za-z0-9_']+)+[[:space:]]*$"
+    r"^[[:space:]]*((public|private|meta)[[:space:]]+)*import[[:space:]]+(all[[:space:]]+)?"
+    r"TauCeti(\.[A-Za-z0-9_']+)+[[:space:]]*$"
 )
-IMPORT_LINE = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\s+(TauCeti(?:\.[A-Za-z0-9_']+)+)\s*$")
+IMPORT_LINE = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?(TauCeti(?:\.[A-Za-z0-9_']+)+)\s*$")
 
 
 def imports(text: str) -> list[str]:
@@ -48,7 +49,7 @@ def imports(text: str) -> list[str]:
         line = line.strip()
         if not line or line in ("module", "prelude"):
             continue
-        match = re.fullmatch(r"(?:(?:public|private|meta)\s+)*import\s+([\w.']+)", line)
+        match = re.fullmatch(r"(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?([\w.']+)", line)
         if match:
             out.append(match[1])
         else:
