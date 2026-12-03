@@ -689,14 +689,34 @@ def _legacy_entries(pool):
     return [e for e in entries.iterdir() if KEY.fullmatch(e.name) and e.is_dir() and not e.is_symlink()]
 
 
+def _bump_slot(pool):
+    """The newest recent bump pin, which holds a version slot of its own, or None.
+
+    Right after a bump lands, open PRs still use the previous pin and main uses the new one; the
+    next bump PR then needs a third Mathlib. Counted against VERSION_CAP, those three evict each
+    other in turn, killing every round on the loser, so no bump round can finish. The newest bump
+    pin therefore sits outside the cap and is never evicted by it: a host holds at most current
+    main, previous main and the next main."""
+    newest = None
+    with contextlib.suppress(OSError):
+        for path in (Path(pool) / "bump-pins").iterdir():
+            with contextlib.suppress(OSError):
+                age = path.stat().st_mtime
+                if time.time() - age < BUMP_PIN_SECONDS and (newest is None or age > newest[0]):
+                    newest = (age, path.name)
+    return newest and newest[1]
+
+
 def _excess(P, pool, keep):
-    others = {r: t for r, t in _versions(P).items() if r != keep}
+    slot = _bump_slot(pool)
+    others = {r: t for r, t in _versions(P).items() if r not in (keep, slot)}
     legacy = _legacy_entries(pool)
-    return len(others) + len(legacy) + 1 - VERSION_CAP, others, legacy
+    return len(others) + len(legacy) + (keep != slot) - VERSION_CAP, others, legacy
 
 
 def enforce_version_cap(P, keep, allowed, env, *, pool=None):
-    """Hold at most VERSION_CAP versions, counting ``keep``, the revision about to be used.
+    """Hold at most VERSION_CAP versions, counting ``keep``, the revision about to be used, plus
+    the newest recent bump pin (``_bump_slot``).
 
     Legacy-layout builds go first, then versions outside ``allowed``, then the oldest. A round
     holding an evicted version is killed and abandoned: keeping a third Mathlib is never the
