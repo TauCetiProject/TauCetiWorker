@@ -2207,9 +2207,13 @@ def run_repair_agent(
                 # Not a failure: the work stays in the tree and a fresh session takes it up from the handoff note.
                 record["continued"] = True
                 continuations += 1
-                log(f"agent session {continuations} reached {cfg.agent_session_seconds:.0f}s; continuing in a fresh one")
+                log(
+                    f"agent session {continuations} reached {cfg.agent_session_seconds:.0f}s; continuing in a fresh one"
+                )
                 prompt = continuation_prompt(worktree, task_prompt, cfg.agent_session_seconds)
-                prompt_path = logdir / f"prompt-{label}-continuation-{continuations}-{time.strftime('%Y%m%d-%H%M%S')}.md"
+                prompt_path = (
+                    logdir / f"prompt-{label}-continuation-{continuations}-{time.strftime('%Y%m%d-%H%M%S')}.md"
+                )
                 prompt_path.write_text(prompt)
                 sessions[provider] = None
                 eligible = [provider, *(p for p in eligible if p != provider)]
