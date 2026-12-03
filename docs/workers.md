@@ -644,6 +644,14 @@ The collector measures allocated bytes across shared and worker-private caches, 
 hard-linked inodes once. Its eviction target defaults to 25% of filesystem capacity;
 `TAUCETI_CACHE_MAX_GIB` sets an explicit target instead. Pressure collection begins when
 that target is exceeded or free space falls below 15%, and aims to restore 20% free space.
+The full measurement walks every name in the shared pool and in every worker's build trees, which
+keeps their filesystem metadata cached, so collections in between reuse the last one, grown by the
+device's growth since. A full measurement runs every 12 hours (`TAUCETI_CACHE_INVENTORY_HOURS`),
+at once when free space nears 20% or growth may have crossed the target, and, once one has found
+the target exceeded, again for the target alone only every 6 hours
+(`TAUCETI_CACHE_CAP_INVENTORY_HOURS`): where workers' own build trees hold most of the bytes,
+deletion cannot meet the target, and walking again every run only confirms it. The cleanup report's
+`inventory` field shows which kind each run did, with the names walked and the walk's seconds.
 Entries use explicit last-reuse timestamps. Unused entries expire after 72 hours; abandoned
 publication/download staging can be removed after four hours when its publisher lock is free.
 After pool eviction, the collector can request private-store reclamation from one older worker
