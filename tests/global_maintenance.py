@@ -927,6 +927,9 @@ class GlobalMaintenance(unittest.TestCase):
         if route == "rebase":
             sv, c, _ = self.rebase_fixture()
             return lambda: work._close_spent_pr(self.w, sv, c, stage="rebase")
+        if route == "fix-ci":
+            sv, c, _ = self.ci_fixture()
+            return lambda: work._close_spent_pr(self.w, sv, c, stage="fix-ci")
         sv, c, _ = self.spent_fixture()
         if route == "fix cap":
             return lambda: work._close_capped_pr(self.w, sv, c)
@@ -942,7 +945,7 @@ class GlobalMaintenance(unittest.TestCase):
 
         counters = self.w.counters
         # A claim error defers within the outage wait, then proceeds unclaimed; neither closes.
-        for route in ("rebase", "fix cap", "review cap"):
+        for route in ("rebase", "fix-ci", "fix cap", "review cap"):
             for wait in ("600", "0"):
                 with self.subTest(route=route, wait=wait):
                     self.w.counters = counters
