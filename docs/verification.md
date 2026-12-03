@@ -22,12 +22,21 @@ history. Missing canonical main fails closed with an incomplete receipt: there i
 bind evidence to. Unknown lint scope remains incomplete instead of silently establishing lint evidence.
 A stage-only build or audit does not claim the skipped requested lint succeeded.
 
+A verification stops itself two minutes before the agent's shell budget (`BASH_MAX_TIMEOUT_MS`,
+one hour by default) would kill it, or after `TAUCETI_VERIFY_DEADLINE_S` seconds when that is set.
+It records the phase it reached as incomplete with reason `deadline` instead of being killed with
+nothing recorded. Outputs already built are kept, so rerunning the verify continues the build.
+
 All stages run the whole-library `lake build --iofail`, fast changed-file axiom diagnostics,
 module-system, source style lint, changed-module environment/documentation lint, and the shim ratchet.
 A stage-only call runs that stage; it does not assert that prerequisites or other stages passed.
 The shim checker receives merge-base source and registry snapshots, strict `--fail-on-available`,
-and `--only-new` for unchanged pins outside bump policy. Older source revisions without the checker
-record an empty shim phase. CI still owns whole-library environment lint. For failures in unchanged
+and `--only-new` for unchanged pins outside bump policy. The base snapshot holds only the registry
+and the sources it tracks, which is all the checker reads there. With unchanged pins outside bump
+policy, the checker also receives `--changed-paths` listing the complete local diff against the
+merge base, as CI's ordinary-PR scope does, so its coverage scan reads the changed sources and
+sources dropped from the base registry instead of every module; checkers that predate the option
+keep the full scan. Older source revisions without the checker record an empty shim phase. CI still owns whole-library environment lint. For failures in unchanged
 modules, `--lint-modules /absolute/list` adds validated existing dotted TauCeti module names to the
 local lint list; its contents are fingerprinted. Use the same option for final verification. Write this
 list and any extra diagnostic logs outside the checkout; untracked checkout files are inputs.
@@ -108,8 +117,9 @@ The warm bound assumes a matching validated installation identity. A new identit
 mount/provenance change or identity-cache cleanup may require a full cold payload hash under the
 installation lock; other callers reuse the resulting seal. Writable/unavailable-cache fallbacks
 retain ordinary stat-keyed hashes and complete input validation.
-Temporary shim archives are removed after use. Source metadata sampling every two seconds catches mutations restored to their original bytes; a final full digest
-check rejects changed inputs. Mutable toolchain/dependency metadata is checked at phase boundaries rather
+Temporary shim archives are removed after use. Source metadata sampling catches mutations restored to their original bytes; a final full digest
+check rejects changed inputs. Each sample waits at least 20 times the previous one's cost (2 to 60 s; about 25 s on a
+42,000-file checkout), so sampling costs about 5% of a core; a file created and deleted again between samples is not seen. Mutable toolchain/dependency metadata is checked at phase boundaries rather
 than repeatedly scanning large installations during tool execution. Environment hashing is limited to build
 configuration and tool-search variables; provider credentials and agent-session variables are excluded. Generated Lake outputs are not source inputs. These fingerprints identify
 built inputs; they do not establish proof correctness or make writable caches or local receipts a
