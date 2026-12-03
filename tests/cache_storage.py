@@ -622,10 +622,35 @@ class Storage(unittest.TestCase):
             with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
                 result = storage.collect([cfg])
         self.assertEqual(result["inventory"]["mode"], "estimated")
-        self.assertEqual(json.loads(request.read_text()), asked)
-        self.assertGreater(asked["until"], time.time())
+        kept = json.loads(request.read_text())
+        self.assertEqual((kept["requested_at"], kept["workers"]), (asked["requested_at"], ["1"]))
+        self.assertGreaterEqual(kept["until"], asked["until"])
+        later = time.time() + 5400  # the selected worker is still in a long round
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}),
+            patch.object(storage, "inventory", side_effect=AssertionError("walked")),
+        ):
+            storage.collect([cfg], now=later)
+        renewed = json.loads(request.read_text())
+        self.assertEqual((renewed["requested_at"], renewed["workers"]), (asked["requested_at"], ["1"]))
+        self.assertGreaterEqual(renewed["until"], later + 7200)
         storage.collect([cfg])  # under the cap again: the estimate clears the request
         self.assertEqual(json.loads(request.read_text())["workers"], [])
+
+    def test_a_cap_met_by_deletion_is_not_pressure_in_the_next_estimate(self):
+        old = self.entry(age=4 * 86400)
+        (old / "data").write_bytes(b"x" * 4 * 1024**2)
+        with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": str(1 / 1024)}):  # 1 MiB
+            first = storage.collect([])
+            self.assertEqual(first["inventory"]["mode"], "full")
+            self.assertFalse(old.exists())
+            self.assertFalse(first["pressure"])
+            row = next(iter(json.loads(self.inventory_record.read_text())["devices"].values()))
+            self.assertLessEqual(row["managed_bytes"], 1024**2)
+            with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+                second = storage.collect([])
+        self.assertEqual(second["inventory"]["mode"], "estimated")
+        self.assertFalse(second["pressure"])
 
     def test_inventory_intervals_come_from_the_environment(self):
         self.assertEqual(

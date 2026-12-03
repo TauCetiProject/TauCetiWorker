@@ -691,6 +691,21 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 reclaimed_bytes=max(0, usage.free - row["free_before"]),
             )
         )
+    if not dry and mode in ("full", "estimated") and any(removed_bytes.values()):
+        # Later estimates start from the last inventory: carry this run's known removals into it,
+        # with the device's use measured after them, so a cap deletion met is not pressure again.
+        stored = read_json(record_path)
+        rows = stored.get("devices") if isinstance(stored, dict) else None
+        if isinstance(rows, dict) and stored.get("pool") == str(pool):
+            for row in report["filesystems"]:
+                kept = rows.get(str(row["device"]))
+                if isinstance(kept, dict) and row["device"] in after:
+                    kept["managed_bytes"] = row["managed_bytes"]
+                    kept["used_bytes"] = row["total"] - row["free_bytes"]
+            try:
+                atomic_json(record_path, stored)
+            except OSError as error:
+                note(report, "errors", f"{record_path}: {error}")
     report["managed_bytes"] = sum(row["managed_bytes"] for row in report["filesystems"])
     report["named_bytes"] = sum(row.get("named_bytes", 0) for row in report["filesystems"])
     report["unique_inodes"] = sum(row.get("unique_inodes", 0) for row in report["filesystems"])
@@ -703,8 +718,15 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     ]
     report["pressure"] = bool(pressured)
     # Only a full inventory knows each worker's private bytes. Under pressure, an estimated
-    # collection leaves the last full one's request to run its course rather than cancel it.
-    if not dry and not (mode == "estimated" and pressured):
+    # collection keeps the last full one's request open, as its selected worker may be in a long
+    # round, rather than cancel it or let it lapse before the next full inventory.
+    if not dry and mode == "estimated" and pressured:
+        asked = read_json(request)
+        until = asked.get("until") if isinstance(asked, dict) else None
+        if asked.get("workers") and isinstance(until, (int, float)) and not isinstance(until, bool) and until > now:
+            with contextlib.suppress(OSError):
+                atomic_json(request, dict(asked, until=max(until, now + 7200)))
+    elif not dry:
         busy_workers = set()
         for cfg in configs if pressured else ():
             try:
