@@ -304,8 +304,11 @@ class Releases(unittest.TestCase):
         [repair_release] = self.release_dirs(self.first)
         repair_pid = self.pid("tauceti-queue-repair.service")
         second = self.commit("second")
+        removed = self.home / "TauCetiQueue-data/forgejo-claims-removed.txt"
         self.run_script("install-monitoring.sh", "--wait", "0")
         [monitoring_release] = self.release_dirs(second)
+        # the claims-writers removal list is seeded once and then belongs to the maintainers
+        self.assertIn("\ntauceti-team-sync\n", removed.read_text())
         for unit in (
             "tauceti-queue-monitoring.service",
             "tauceti-queue-task-activity.service",
@@ -322,6 +325,9 @@ class Releases(unittest.TestCase):
         # the installer's own uv calls never resync a built release
         calls = (self.state / "uv-calls").read_text().splitlines()
         self.assertTrue(all("UV_NO_SYNC=1" in c for c in calls if " run " in f" {c.split(' ', 2)[2]} "), calls)
+        removed.write_text("mallory\n")
+        self.run_script("install-monitoring.sh", "--wait", "0")
+        self.assertEqual(removed.read_text(), "mallory\n")
 
     def test_controller_install_verifies_status_and_moves_the_backup_with_it(self):
         self.old_layout()
