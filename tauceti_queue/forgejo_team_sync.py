@@ -35,12 +35,13 @@ def log(message):
     print(f"forgejo-team-sync: {message}", file=sys.stderr, flush=True)
 
 
-def request(method, url, token, scheme="token"):
-    req = urllib.request.Request(
-        url,
-        method=method,
-        headers={"Authorization": f"{scheme} {token}", "Accept": "application/json", "User-Agent": "tauceti-team-sync"},
-    )
+def request(method, url, token, scheme="token", body=None):
+    headers = {"Authorization": f"{scheme} {token}", "Accept": "application/json", "User-Agent": "tauceti-team-sync"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=60) as response:
         body = response.read()
         return (json.loads(body) if body else None), response.headers.get("Link", "")
