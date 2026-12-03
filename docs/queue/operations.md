@@ -266,7 +266,8 @@ while any of these is in flight:
   `landing-uncertain` until reconciled.
 - a CI dispatch: an attempt in `dispatch_state` `sending` sent in the last 5 minutes. Cut off
   before GitHub's acknowledgement is recorded, its outcome stays unknown: the head waits until the
-  run is discovered or, with none, `dispatch_timeout_seconds` (600) turns it into an infrastructure
+  run is discovered or, with none, the dispatch timeout (`dispatch_timeout_seconds`, 600, longer while
+  GitHub creates runs late) turns it into an infrastructure
   outcome that is retried, delaying the head's CI by about ten minutes.
 - a controller replay: an unexpired, unreleased claim of worker `controller`, held while an
   insertion probe or a head rebase replays a chain. A restart releases it (`released` in the
@@ -1038,6 +1039,8 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `publication_enabled` | `false` | `true` or `false` |
 | `claim_ttl_seconds` | `900` | integer, at least 0 |
 | `dispatch_timeout_seconds` | `600` | integer, at least 0 |
+| `dispatch_timeout_max_seconds` | `2700` | integer, at least 0; the dispatch timeout doubles per late dispatch in a row up to this |
+| `late_run_scan_seconds` | `300` | integer, at least 0; 0 turns the search for late runs of closed attempts off |
 | `lost_run_seconds` | `14400` | integer, at least 0 |
 | `infrastructure_retry_backoff_seconds` | `60` | integer, at least 0 |
 | `inference_failure_threshold` | `3` | integer, at least 0 |
