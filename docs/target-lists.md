@@ -100,9 +100,15 @@ window. Candidate items are also checked before assignment. These reads preserve
 partial-marker, explicit `partial:` and base-branch checks. Complete recent
 listings avoid these per-item reads, and completed/in-flight items do not trigger
 searches for their own prerequisites. A round searches at most 40 unresolved
-prerequisites, those whose own needs are done first and in random order within
-each group, so a long list is covered over successive rounds; the log says when
-the limit applies. Ticking `[x]` in the
+prerequisites, the least recently searched first, keeping 10 of the 40 for
+those that still wait on others; the log says when the limit applies. The
+worker records each search and each landing it finds in
+`target-prerequisites.json` in its state directory, so a landing found in one
+round counts in the next without another search, and a list with P pending
+prerequisites is searched through in about P/30 rounds. A recorded landing no
+longer counts once the item's clauses or the base branch change, and is
+searched again after seven days and dropped if the search no longer finds it.
+An unreadable record is ignored. Ticking `[x]` in the
 file records an operator completion and avoids repeated historical lookups.
 
 ## Selection
