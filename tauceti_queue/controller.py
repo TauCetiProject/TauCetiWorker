@@ -2532,8 +2532,10 @@ class Controller:
             if self._pre_rebased_prepare(task):
                 # An offer made while the head's CI ran is not newly claimed once it passed (`_head_landing`);
                 # an owner already holding it finishes.
-                if self._pre_rebased_prepare_current(task, batch) and not (
-                    task["onto"] == (self._head() or {}).get("tip") and self._head_landing(self._head())
+                if (
+                    self._pre_rebased_prepare_current(task, batch)
+                    and not (task["onto"] == (self._head() or {}).get("tip") and self._head_landing(self._head()))
+                    and not self._ref_publishing(self.pre_rebased_ref(task["batch_id"], task["tip"]), task["tip"])
                 ):
                     found.append((task, batch))
                 continue
@@ -2564,6 +2566,13 @@ class Controller:
             )
         )
         return found
+
+    def _ref_publishing(self, ref: str, sha: str) -> bool:
+        """`_retain` queued `ref` at `sha` for GitHub and the push has not succeeded yet. A worker fetches
+        a pre-rebased preparation's chain from that ref, so the task is not offered before it is there
+        (decision 330: it can now be created while a head's CI send keeps the pass busy for minutes)."""
+        entry = self.store.row("outbox", {"key": f"retain:{ref}:{sha}"})
+        return entry is not None and entry["state"] == "pending"
 
     def _active_task_claims(self) -> list[dict[str, Any]]:
         """Every worker's live task claim, on any batch: what `repair_concurrency` bounds."""

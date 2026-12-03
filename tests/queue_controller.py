@@ -3146,6 +3146,20 @@ class PreRebaseBeforeDispatch(PreRebasedCase):
         self.controller.tick()
         self.assertEqual(len(self.pre_rebased_tasks()), 1, "the later steps add nothing")
 
+    def test_the_preparation_is_not_offered_before_its_ref_is_published(self):
+        batch = self.open_batch()
+        self.verify_head()
+        self.controller.tick()
+        [task] = self.pre_rebased_tasks()
+        key = f"retain:refs/tauceti-queue/batches/{batch['id']}/pre-rebased/{task['tip']}:{task['tip']}"
+        entry = self.controller.store.row("outbox", {"key": key})
+        self.assertEqual(entry["state"], "done")
+        self.controller.store.update("outbox", {"id": entry["id"]}, state="pending")
+        self.assertIsNone(self.controller.claim_task("worker-1", "admin-worker"), "a pending push holds it back")
+        self.controller.store.update("outbox", {"id": entry["id"]}, state="done")
+        claimed = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertEqual((claimed.kind, claimed.task_id), ("prepare", task["id"]))
+
     def test_a_head_sealed_from_its_prepared_chain_has_its_successor_prepared_before_the_send(self):
         batch = self.open_batch()
         self.verify_head()
@@ -4933,6 +4947,7 @@ class NextHeadPreparationPriority(ControllerCase):
         batch = self.controller.store.row("batches", {"id": self.successor["id"]})
         tip = batch["pre_rebase_tip"]
         self.controller._retain(self.controller.pre_rebased_ref(batch["id"], tip), tip)
+        self.controller._drain_outbox(self.clock())  # published, as the pass that creates it does
         return self.controller._create_task(
             batch, "prepare", batch["pre_rebase_onto"], [], self.clock(), pre_rebased=(tip, batch["tip"])
         )
