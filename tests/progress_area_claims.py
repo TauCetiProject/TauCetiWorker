@@ -38,7 +38,10 @@ class Scripted:
         self.calls.append((sub, key))
         if sub == "list":
             return subprocess.CompletedProcess(argv, 0, self.listing, "")
-        return subprocess.CompletedProcess(argv, self.verdicts.get((sub, key), 0))
+        verdict = self.verdicts.get((sub, key), 0)
+        if isinstance(verdict, list):  # one verdict per call, then 0
+            verdict = verdict.pop(0) if verdict else 0
+        return subprocess.CompletedProcess(argv, verdict)
 
 
 class ExchangeTests(unittest.TestCase):
@@ -77,12 +80,12 @@ class ExchangeTests(unittest.TestCase):
             claim, script = self.choosing(verdicts={("acquire", "progress-report/Alpha"): verdict})
             self.assertFalse(wu._progress_narrow_claim(claim, "Alpha"))
             self.assertEqual(script.calls, [("acquire", "progress-report/Alpha")])
-            self.assertEqual(claim.key, "progress")
+            self.assertEqual(claim.held, ["progress"])
 
     def test_a_name_that_is_no_claim_key_is_written_under_progress(self):
         claim, script = self.choosing()
         self.assertTrue(wu._progress_narrow_claim(claim, "../Alpha"))
-        self.assertEqual((script.calls, claim.key), ([], "progress"))
+        self.assertEqual((script.calls, claim.held), ([], ["progress"]))
 
     def test_the_round_releases_whichever_lease_it_ended_with(self):
         script = Scripted()
@@ -159,7 +162,7 @@ class PlanTests(unittest.TestCase):
         stage, args = self.stages[0]
         self.assertEqual([a for a in args if a.startswith("--skip-area")], ["--skip-area=Alpha"])
         self.assertEqual([stage for stage, _ in self.stages], ["plan", "facts"])
-        self.assertEqual(claim.key, "progress-report/Beta")
+        self.assertEqual(claim.held, ["progress-report/Beta"])
         self.assertEqual(
             script.calls.index(("release", "progress")), script.calls.index(("acquire", "progress-report/Beta")) + 1
         )
@@ -168,7 +171,69 @@ class PlanTests(unittest.TestCase):
         result, claim, script = self.prepare(verdicts={("acquire", "progress-report/Alpha"): 1})
         self.assertIsNone(result)
         self.assertEqual([stage for stage, _ in self.stages], ["plan"])
-        self.assertEqual(claim.key, "progress")
+        self.assertEqual(claim.held, ["progress"])
+
+    def stale_facts_once(self, stage, *args, **kwargs):
+        proc = self.run_tool(stage, *args, **kwargs)
+        if stage == "facts" and [s for s, _ in self.stages].count("facts") == 1:
+            out = Path(args[args.index("--out") + 1])
+            out.write_text(json.dumps({**FACTS, "docs_sha": "d" * 40}))  # not the plan's: replan
+        return proc
+
+    def test_a_replan_takes_progress_again_and_ends_the_round_while_another_worker_chooses(self):
+        for verdict in (1, 2):
+            self.stages.clear()
+            script = Scripted(verdicts={("acquire", "progress"): [0, verdict]})
+            with patch.object(wu.subprocess, "run", side_effect=script):
+                claim = wu._ProgressClaim()
+                claim.acquire("progress")
+                result = wu._prepare_progress(self.worker, self.stale_facts_once, self.roadmap, self.work, claim)
+            self.assertIsNone(result)
+            self.assertEqual([stage for stage, _ in self.stages], ["plan", "facts"])  # no second plan
+            self.assertEqual(claim.held, ["progress-report/Alpha"])
+
+    def test_a_replan_chooses_under_progress_and_gives_it_up_again(self):
+        script = Scripted()
+        with patch.object(wu.subprocess, "run", side_effect=script):
+            claim = wu._ProgressClaim()
+            claim.acquire("progress")
+            result = wu._prepare_progress(self.worker, self.stale_facts_once, self.roadmap, self.work, claim)
+        self.assertIsNotNone(result)
+        self.assertEqual([stage for stage, _ in self.stages], ["plan", "facts", "plan", "facts"])
+        claims = [call for call in script.calls if call[0] != "list"]
+        self.assertEqual(
+            claims,
+            [
+                ("acquire", "progress"),
+                ("acquire", "progress-report/Alpha"),
+                ("release", "progress"),
+                ("acquire", "progress"),
+                ("release", "progress"),
+            ],
+        )
+        self.assertEqual(claim.held, ["progress-report/Alpha"])
+
+    def test_a_retained_report_whose_roadmap_is_taken_is_not_charged_an_attempt(self):
+        from tauceti_worker import progress_publication as publication
+
+        (self.work / "plan.json").write_text(json.dumps(plan_for("Alpha")))
+        receipt = {"actor": "author", "attempts": publication.MAX_ATTEMPTS - 1}
+        script = Scripted(verdicts={("acquire", "progress-report/Alpha"): [1, 2, 0]})
+        with (
+            patch.object(wu.subprocess, "run", side_effect=script),
+            patch.object(wu, "me", return_value="author"),
+            patch.object(wu, "bust_progress_cache"),
+            patch.object(publication, "retained", return_value=receipt),
+            patch.object(publication, "defer", side_effect=lambda cfg, value: value) as charged,
+            patch.object(wu, "_apply_prepared_progress", return_value=5) as apply,
+        ):
+            for expected in (None, None, 5):
+                claim = wu._ProgressClaim()
+                claim.acquire("progress")
+                self.assertEqual(wu._do_progress_inner(self.worker, None, claim), expected)
+                self.assertEqual(charged.call_count, apply.call_count)
+            self.assertEqual((charged.call_count, apply.call_count), (1, 1))
+            self.assertEqual(claim.held, ["progress-report/Alpha"])
 
     def test_without_a_claim_the_plan_is_as_before(self):
         with patch.object(wu.subprocess, "run", side_effect=Scripted()):
@@ -224,7 +289,7 @@ class NamespaceTests(unittest.TestCase):
         with patch.dict(os.environ, self.env):
             claim = wu._ProgressClaim()
             self.assertEqual(claim.written_elsewhere(), ["Alpha"])
-            claim.key = "progress-report/Alpha"
+            claim.held.append("progress-report/Alpha")
             self.assertEqual(claim.written_elsewhere(), [])
         with patch.dict(os.environ, {**self.env, "GIT_CONFIG_KEY_0": "url.file:///absent.git.insteadOf"}):
             self.assertEqual(wu._ProgressClaim().written_elsewhere(), [])

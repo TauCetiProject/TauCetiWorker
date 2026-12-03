@@ -3204,37 +3204,38 @@ _PROGRESS_AREA_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # scripts/claim.
 
 
 class _ProgressClaim:
-    """The one lease a progress round holds: `progress` while `plan` chooses a roadmap, then
-    `progress-report/<roadmap>`, so the next worker can choose while this one writes."""
+    """The leases a progress round holds: `progress` whenever `plan` chooses a roadmap, and
+    `progress-report/<roadmap>` from then on, so the next worker can choose while this one writes."""
 
     def __init__(self):
         self.env = {**os.environ, "CLAIM_REPO": claims_repo()}
-        self.key = None
+        self.held = []
 
     def _run(self, *args, **kwargs):
         return subprocess.run([CLAIM_SH, *args], capture_output=True, env=self.env, **kwargs)
 
     def acquire(self, key: str) -> int:
+        if key in self.held:
+            return 0
         rc = self._run("acquire", key, str(CLAIM_TTL_S)).returncode
         if rc == 0:
-            self.key = key
+            self.held.append(key)
         return rc
 
-    def release(self) -> None:
-        if self.key:
-            self._run("release", self.key)
-            self.key = None
+    def release(self, keep: str | None = None) -> None:
+        for key in [key for key in self.held if key != keep]:
+            self._run("release", key)
+            self.held.remove(key)
 
     def narrow(self, area: str) -> int:
-        """Exchange the held lease for `area`'s, taking the new one first. claim.sh's verdict: on 0 the
-        old lease is released; otherwise it is kept. A name that is no claim key keeps the held lease."""
+        """Exchange the held leases for `area`'s, taking the new one first. claim.sh's verdict: on 0
+        the others are released; otherwise they are kept. A name that is no claim key keeps them."""
         key = f"{PROGRESS_REPORT_CLAIMS}/{area}"
-        if key == self.key or not _PROGRESS_AREA_KEY.fullmatch(area):
+        if not _PROGRESS_AREA_KEY.fullmatch(area):
             return 0
-        old = self.key
         rc = self.acquire(key)
-        if rc == 0 and old:
-            self._run("release", old)
+        if rc == 0:
+            self.release(keep=key)
         return rc
 
     def written_elsewhere(self) -> list[str]:
@@ -3253,7 +3254,7 @@ class _ProgressClaim:
             except (ValueError, AttributeError):
                 continue
             if (
-                key != self.key
+                key not in self.held
                 and key.startswith(PROGRESS_REPORT_CLAIMS + "/")
                 and type(expires) is int
                 and expires > now
@@ -3453,6 +3454,8 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
         }
 
     for attempt in range(3):
+        if not _progress_choosing_claim(claim):
+            return None
         # Checkout preparation and facts collection can take time. Observe
         # reports that landed since the round's fetch before every plan.
         if subprocess.run(["git", "-C", str(roadmap_dir), "fetch", "-q", "origin"]).returncode:
@@ -3592,6 +3595,19 @@ def _progress_narrow_claim(claim, area) -> bool:
     return rc == 0
 
 
+def _progress_choosing_claim(claim) -> bool:
+    """Whether the round may run `plan`: `progress` is this round's, or there is no claim. A replan
+    comes here holding only its roadmap's lease."""
+    if claim is None:
+        return True
+    rc = claim.acquire("progress")
+    if rc:
+        log(
+            f"progress: the progress claim is {'held by another worker' if rc == 1 else f'unavailable (rc={rc})'} — not replanning"
+        )
+    return rc == 0
+
+
 def _do_progress_inner(w, opts, claim=None) -> int | None:
     from . import progress_publication as publication
 
@@ -3608,6 +3624,13 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
             saved = publication.park(w.cfg, retained, "publication recovery attempt limit reached")
             log(f"progress: parked prepared report for recovery at {saved}; selecting unrelated work")
             w.counters.write(PROGRESS_ERROR_KEY, 0)
+            return None
+        # Before the attempt is charged: a roadmap held elsewhere is no attempt at publication.
+        try:
+            area = json.loads((w.cfg.state / "progress/work/plan.json").read_text())["roadmap"]
+        except (OSError, ValueError, KeyError, TypeError):
+            area = None
+        if isinstance(area, str) and not _progress_narrow_claim(claim, area):
             return None
         retained = publication.defer(w.cfg, retained)
     # Reserve separate mechanical spacing before checkout and every fallible preparation step.
@@ -3701,12 +3724,6 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
         return proc
 
     if retained:
-        try:
-            area = json.loads(plan_file.read_text())["roadmap"]
-        except (OSError, ValueError, KeyError, TypeError):
-            area = None
-        if isinstance(area, str) and not _progress_narrow_claim(claim, area):
-            return None
         log("progress: resuming prepared report publication with retained prose and window")
         return _apply_prepared_progress(w, run_tool, roadmap_dir, work, retained)
 
