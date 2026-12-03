@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""With --auto-refresh, the worker renews the operator's Codex access token instead of stalling on 401.
+"""With $TAUCETI_CODEX_AUTO_REFRESH=1, the worker renews the operator's Codex access token instead of
+stalling on 401.
 
 The Codex twin of quota_auto_refresh.py, and it runs on macOS as well: Codex keeps its credential in a
 file on every platform. The cases are the same boundary — a refresh token is single-use, so every path
-where it might not be ours to spend (no opt-in, a placeholder-only mirror, an inspecting caller, a
-credential store that is not the file) must leave it alone.
+where it might not be ours to spend (no opt-in, --auto-refresh alone, a placeholder-only mirror, an
+inspecting caller, a credential store that is not the file) must leave it alone.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import base64
 import json
 import os
@@ -67,17 +71,25 @@ def tokens(path):
     return json.loads(path.read_text())["tokens"]
 
 
-def setup(tmp, *, expires_in=60, refresh="operator-refresh", opt_in=True, plan="plus"):
+def setup(tmp, *, expires_in=60, refresh="operator-refresh", opt_in=True, plan="plus", claude_opt_in=False):
     """An isolated worker: it reads a MIRROR of the operator's auth.json, with a marker naming the
     original. Returns (quota, source path, mirror path, the access token both start with)."""
     src, dst = tmp / "real" / ".codex", tmp / "iso" / ".codex"
     for d in (src, dst):
         d.mkdir(parents=True)
     (dst / ".tauceti-creds-source").write_text(str(src))
-    for key in ("CLAUDE_CONFIG_DIR", "TAUCETI_AUTO_REFRESH", "TAUCETI_REFRESH_MIRROR", "TAUCETI_CODEX_REFRESH_PLANS"):
+    for key in (
+        "CLAUDE_CONFIG_DIR",
+        "TAUCETI_AUTO_REFRESH",
+        "TAUCETI_CODEX_AUTO_REFRESH",
+        "TAUCETI_REFRESH_MIRROR",
+        "TAUCETI_CODEX_REFRESH_PLANS",
+    ):
         os.environ.pop(key, None)
     os.environ["CODEX_HOME"] = str(dst)
     if opt_in:
+        os.environ["TAUCETI_CODEX_AUTO_REFRESH"] = "1"
+    if claude_opt_in:
         os.environ["TAUCETI_AUTO_REFRESH"] = "1"
     stale = jwt(expires_in, plan)
     (src / "auth.json").write_text(auth(stale, refresh))
@@ -211,11 +223,50 @@ try:
     seen, usage = usage_seen()
     with patch.object(oauth, "_post_json") as post, usage:
         quota.codex(renew=True)
-    check("without --auto-refresh nothing rotates", post.call_count, 0)
+    check("without the opt-in nothing rotates", post.call_count, 0)
     check("the stale token is still used as-is", seen, [f"Bearer {stale}"])
     check("the credential file is untouched", tokens(src), {"access_token": stale, "refresh_token": "operator-refresh"})
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
+
+# 5b) --auto-refresh vouches for the Claude credential only. A `codex` session renewing the same
+#     auth.json takes no TauCeti lock, so --auto-refresh alone must not spend its refresh token, on the
+#     skew path or on a 401.
+for name, expires_in, first in (("inside the skew", 60, (200, USAGE_OK, None)), ("a 401", 5 * DAY, (401, {}, None))):
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        quota, src, mirror, stale = setup(tmp, expires_in=expires_in, opt_in=False, claude_opt_in=True)
+        before = src.read_bytes()
+        seen, usage = usage_seen(first)
+        with patch.object(oauth, "_post_json") as post, usage:
+            quota.codex(refresh=True, renew=True)
+        check(f"--auto-refresh alone, {name}: no exchange", post.call_count, 0)
+        check(f"--auto-refresh alone, {name}: auth.json is byte-identical", src.read_bytes(), before)
+        check(f"--auto-refresh alone, {name}: no refresh markers", list(src.parent.glob(".auth.json.refresh.*")), [])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+# 5c) A misspelt opt-in is not silently off: renewal stands down with a log line, and every command
+#     refuses to start.
+for value in ("true", "yes", " 1", "2"):
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        quota, src, mirror, stale = setup(tmp, opt_in=False)
+        os.environ["TAUCETI_CODEX_AUTO_REFRESH"] = value
+        logged = []
+        with (
+            patch.object(oauth, "_post_json") as post,
+            usage_seen()[1],
+            patch.object(tc.quota, "log", side_effect=logged.append),
+        ):
+            quota.codex(renew=True)
+        check(f"opt-in {value!r} renews nothing", post.call_count, 0)
+        check(f"...and says so ({value!r})", any("TAUCETI_CODEX_AUTO_REFRESH" in line for line in logged), True)
+    finally:
+        os.environ.pop("TAUCETI_CODEX_AUTO_REFRESH", None)
+        shutil.rmtree(tmp, ignore_errors=True)
+for value, want in (("1", True), ("0", False), ("", False), (None, False)):
+    check(f"opt-in {value!r} parses", tc.quota.codex_auto_refresh(value), want)
 
 # 6) Under a keyring or ephemeral store auth.json is not the credential codex uses, and a leftover file
 #    may share its refresh token with the store that is.
@@ -421,9 +472,9 @@ class Reached(Exception):
     pass
 
 
-def startup(value):
+def startup(value, variable="TAUCETI_CODEX_REFRESH_PLANS"):
     with (
-        patch.dict(os.environ, {"TAUCETI_CODEX_REFRESH_PLANS": value}),
+        patch.dict(os.environ, {variable: value}),
         patch.object(tc.cli, "resolve_pace", side_effect=Reached),
     ):
         try:
@@ -436,6 +487,12 @@ def startup(value):
 
 check("a well-formed setting passes the startup check", startup("edu_pro"), "reached")
 check("a malformed setting stops the command", "TAUCETI_CODEX_REFRESH_PLANS" in startup("edu pro"), True)
+check("the opt-in passes the startup check", startup("1", "TAUCETI_CODEX_AUTO_REFRESH"), "reached")
+check(
+    "a malformed opt-in stops the command",
+    "TAUCETI_CODEX_AUTO_REFRESH" in startup("true", "TAUCETI_CODEX_AUTO_REFRESH"),
+    True,
+)
 
 
 # 6i) A `config_server` in a local requirements file makes Codex fetch configuration from that server
@@ -598,18 +655,27 @@ try:
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
-# 9) The manager's status names only the tokens the worker's agent can renew: agy, Kiro and
-#    OpenRouter agents never reach the pacer that renews them.
-for agent, want in (
-    ("auto", ["  credential:renews its own Claude and Codex access tokens (--auto-refresh)"]),
-    ("claude", ["  credential:renews its own Claude access token (--auto-refresh)"]),
-    ("codex", ["  credential:renews its own Codex access token (--auto-refresh)"]),
-    ("agy", []),
-    ("kiro", []),
-    ("deepseek", []),
+# 9) The manager's status names only the tokens the worker's agent can renew, each under its own opt-in:
+#    agy, Kiro and OpenRouter agents never reach the pacer that renews them.
+CLAUDE_LINE = "renews its own Claude access token (--auto-refresh)"
+CODEX_LINE = "renews its own Codex access token (TAUCETI_CODEX_AUTO_REFRESH)"
+CODEX_ON = {"TAUCETI_CODEX_AUTO_REFRESH": "1"}
+for agent, auto_refresh, env, want in (
+    ("auto", True, {}, [CLAUDE_LINE]),
+    ("auto", False, CODEX_ON, [CODEX_LINE]),
+    ("auto", True, CODEX_ON, [CLAUDE_LINE, CODEX_LINE]),
+    ("claude", True, CODEX_ON, [CLAUDE_LINE]),
+    ("codex", True, {}, []),
+    ("codex", False, CODEX_ON, [CODEX_LINE]),
+    ("agy", True, CODEX_ON, []),
+    ("kiro", True, CODEX_ON, []),
+    ("deepseek", True, CODEX_ON, []),
 ):
-    lines = _worker_configuration_lines({"spec": {"agent": agent, "auto_refresh": True}}, 120)
-    check(f"the credential line of an {agent!r} worker", [line for line in lines if "credential:" in line], want)
+    lines = _worker_configuration_lines({"spec": {"agent": agent, "auto_refresh": auto_refresh, "env": env}}, 120)
+    start = next((i for i, line in enumerate(lines) if line.startswith("  credential:")), len(lines))
+    block = lines[start : start + 1] + [line for line in lines[start + 1 : start + 2] if line.startswith(" " * 13)]
+    got = [line.removeprefix("  credential:").strip() for line in block]
+    check(f"the credential lines of an {agent!r} worker ({auto_refresh}, {sorted(env)})", got, want)
 
 print("FAIL" if fails else "PASS")
 sys.exit(1 if fails else 0)

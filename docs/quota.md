@@ -131,20 +131,66 @@ someone intervenes.
 `tauceti work --loop --auto-refresh` (or `$TAUCETI_AUTO_REFRESH=1`) lets the
 worker renew the token itself once it is within 90 minutes of expiry.
 
-The same flag covers Codex. The Codex CLI renews its login only while it runs,
-and the pacer reads usage before launching it, so an expired access token parks
-the worker at `codex token expired; refresh left to the operator`. With the flag
-on, the worker renews the operator's `~/.codex/auth.json` once the access token,
-which lasts about ten days, is within two days of expiry, or when the usage
-endpoint answers 401. It leaves the file alone unless `cli_auth_credentials_store`
-resolves to `file` both for the worker's own Codex directory and for the one that
-holds that `auth.json`, counting `/etc/codex/config.toml`, the requirements files
-in `/etc/codex` and any managed `com.openai.codex` preference as Codex does. It
-also leaves it alone when a project `.codex/config.toml` sets another store (or
-cannot be read) in any directory the worker starts Codex from, or in any parent
-of one: the checkout, the state directory and the progress-writer and
-overlap-scan directories inside it, and the temporary directory. A stop signal
-that arrives during the exchange takes effect once the new token is saved.
+**Only turn it on when nothing else uses that credential file.** Claude and Codex
+issue single-use refresh tokens: exchanging one retires it and returns a
+replacement. TauCeti serializes its own processes on the host, but it cannot
+serialize an interactive `claude` sharing `~/.claude/.credentials.json`, a second
+refresher, or a copy of the credential on another machine — a rotation here logs
+any of those out. The shape this is meant for is a worker running as its own
+user, with its own Claude account nobody signs into interactively;
+`$CLAUDE_CONFIG_DIR` gives the same separation on a shared login. On macOS the
+flag does nothing: the Keychain is the store, and the section below applies
+instead.
+
+When it is on: it renews the file the operator owns, never a worker's stripped
+mirror, and it never touches a credential carrying no refresh token, so the
+Docker deployment's dedicated refresher stays the single writer there. Rotations
+are rate-limited by markers beside the credential, shared across every worker on
+the host. Only the paths about to run something renew — the loop pacing towards a
+round, a round resolving the model it will launch, and the launch stage. Reading
+commands stay reads: `tauceti status` and the dashboard report an expired token
+rather than rotating it behind you.
+
+## Keeping the Codex token alive: `$TAUCETI_CODEX_AUTO_REFRESH`
+
+The Codex CLI renews its login only while it runs, and the pacer reads usage
+before launching it, so an expired access token parks the worker at
+`codex token expired; refresh left to the operator`. `--auto-refresh` does not
+change that. Codex renewal has its own opt-in, `TAUCETI_CODEX_AUTO_REFRESH=1`,
+because the Codex CLI rewrites `auth.json` without taking TauCeti's lock: a
+`codex` session using the same file and the worker can both spend the same
+single-use refresh token, and whichever exchanges second is logged out. Setting
+the variable asserts that the worker is the only process that ever renews that
+`auth.json`: no interactive `codex`, no second refresher, and no copy of the
+file on another machine. Give the worker its own `$CODEX_HOME` and Codex login
+nobody signs into interactively. For a managed worker, set it in the worker's
+`env` table in `workers.toml`:
+
+```toml
+[[workers]]
+id = "worker2"
+agent = "codex"
+env = { TAUCETI_CODEX_AUTO_REFRESH = "1" }
+```
+
+A worker started by hand takes it from its environment:
+`TAUCETI_CODEX_AUTO_REFRESH=1 tauceti work --loop`.
+
+`0` or unset leaves it off; any other value stops the worker at startup.
+
+With it on, the worker renews the operator's `~/.codex/auth.json` once the
+access token, which lasts about ten days, is within two days of expiry, or when
+the usage endpoint answers 401. It runs on macOS too, where Codex also keeps a
+file. It leaves the file alone unless `cli_auth_credentials_store` resolves to
+`file` both for the worker's own Codex directory and for the one that holds that
+`auth.json`, counting `/etc/codex/config.toml`, the requirements files in
+`/etc/codex` and any managed `com.openai.codex` preference as Codex does. It also
+leaves it alone when a project `.codex/config.toml` sets another store (or cannot
+be read) in any directory the worker starts Codex from, or in any parent of one:
+the checkout, the state directory and the progress-writer and overlap-scan
+directories inside it, and the temporary directory. A stop signal that arrives
+during the exchange takes effect once the new token is saved. The marker,
+placeholder and caller rules of the Claude section above apply unchanged.
 
 Two more sources can set the store's default: a workspace's cloud policy, which
 Codex fetches for business, education and enterprise plans, and a
@@ -165,39 +211,20 @@ depends on that file:
   `$TAUCETI_CODEX_REFRESH_PLANS`, and nothing at all while a `config_server` is
   enrolled. The variable is a comma-separated list of plan names exactly as
   Codex's tokens carry them, such as `edu_pro`. It is unset by default and
-  changes only the plan rule. A malformed value stops the worker at startup. Set
-  it per worker through the `env` table in `workers.toml`.
+  changes only the plan rule: it narrows what the opt-in renews and does
+  nothing without `TAUCETI_CODEX_AUTO_REFRESH=1`. A malformed value stops the
+  worker at startup. Set it per worker through the `env` table in `workers.toml`.
 
 Naming a plan asserts that your workspace's policy leaves Codex on the file store
 for this login, which `codex doctor` on the worker's host reports as the auth
 storage mode. If the policy defaults the store to the keyring, Codex keeps the
 login there, under a key derived from the Codex directory, and deletes
-`auth.json` whenever it saves to it. Renewing a leftover file is then usually just wasted: Codex never
-reads it, or the exchange fails because its refresh token was already spent. It
+`auth.json` whenever it saves to it. Renewing a leftover file is then usually
+just wasted: Codex never reads it, or the exchange fails because its refresh
+token was already spent. It
 logs you out only when the leftover file and the keyring hold the same refresh
 token, for example after a failed delete or a restored copy: the exchange retires
 the keyring's token, and that login needs `codex login` again.
-
-**Only turn it on when nothing else uses that credential file.** Claude and Codex
-issue single-use refresh tokens: exchanging one retires it and returns a
-replacement. TauCeti serializes its own processes on the host, but it cannot
-serialize an interactive `claude` sharing `~/.claude/.credentials.json` (or
-`codex` sharing `~/.codex/auth.json`), a second refresher, or a copy of the
-credential on another machine — a rotation here logs any of those out. The shape
-this is meant for is a worker running as its own user, with its own Claude and
-Codex accounts nobody signs into interactively; `$CLAUDE_CONFIG_DIR` and
-`$CODEX_HOME` give the same separation on a shared login. On macOS the Claude
-half of the flag does nothing: the Keychain is the store, and the section below
-applies instead. Codex keeps a file on macOS, so its half works there.
-
-When it is on: it renews the file the operator owns, never a worker's stripped
-mirror, and it never touches a credential carrying no refresh token, so the
-Docker deployment's dedicated refresher stays the single writer there. Rotations
-are rate-limited by markers beside the credential, shared across every worker on
-the host. Only the paths about to run something renew — the loop pacing towards a
-round, a round resolving the model it will launch, and the launch stage. Reading
-commands stay reads: `tauceti status` and the dashboard report an expired token
-rather than rotating it behind you.
 
 ## Agents on a setup-token: a separate usage login
 

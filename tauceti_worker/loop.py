@@ -524,8 +524,8 @@ def _credential_hint(agent: str, prov: Provider | None) -> str:
         return ""
     if agent != "claude":
         return (
-            ". Run `codex login` to renew the credential, or --auto-refresh to let an unattended worker"
-            " rotate it (see docs/quota.md)"
+            ". Run `codex login` to renew the credential, or set $TAUCETI_CODEX_AUTO_REFRESH=1 to let an"
+            " unattended worker rotate it (see docs/quota.md)"
         )
     usage = claude_usage_credentials()
     if usage is not None:

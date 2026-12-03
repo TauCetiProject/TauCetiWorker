@@ -1789,13 +1789,14 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
     lines.extend(_status_field("pacing", [pacing], width))
 
     # Worth stating rather than leaving implicit: this worker rotates the operator's credentials.
-    whose = {
-        "auto": "Claude and Codex access tokens",
-        "claude": "Claude access token",
-        "codex": "Codex access token",
-    }.get(agent)
-    if spec.get("auto_refresh") and whose:
-        lines.extend(_status_field("credential", [f"renews its own {whose} (--auto-refresh)"], width))
+    renews = []
+    if spec.get("auto_refresh") and agent in ("auto", "claude"):
+        renews.append("renews its own Claude access token (--auto-refresh)")
+    env = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+    if env.get("TAUCETI_CODEX_AUTO_REFRESH") == "1" and agent in ("auto", "codex"):
+        renews.append("renews its own Codex access token (TAUCETI_CODEX_AUTO_REFRESH)")
+    if renews:
+        lines.extend(_status_field("credential", renews, width))
 
     if "roadmap" in phases:
         focus = spec.get("roadmap_only")
@@ -2581,8 +2582,8 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument(
         "--auto-refresh",
         action="store_true",
-        help="renew this worker's Claude and Codex access tokens when they expire, instead of parking "
-        "until a human runs `claude` or `codex`. Only safe when nothing else uses the same credential file "
+        help="renew this worker's Claude access token when it expires, instead of parking until a "
+        "human runs `claude`. Only safe when nothing else uses the same credential file "
         "(see `tauceti work --help`)",
     )
     add.add_argument("--self-tested", action="store_true", help="apply the self-tested label after local verification")

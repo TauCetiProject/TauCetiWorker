@@ -113,6 +113,16 @@ CODEX_NO_CLOUD_POLICY_PLANS = frozenset(
 )
 
 
+def codex_auto_refresh(value: str | None) -> bool:
+    """$TAUCETI_CODEX_AUTO_REFRESH: `1` lets the worker renew the operator's Codex credential, unset,
+    empty or `0` does not; anything else raises ValueError, so a misspelt opt-in is not silently off."""
+    if value in (None, "", "0"):
+        return False
+    if value == "1":
+        return True
+    raise ValueError(f"$TAUCETI_CODEX_AUTO_REFRESH={value!r}: expected 1 or 0")
+
+
 def codex_refresh_plans(value: str | None) -> frozenset[str]:
     """The plans $TAUCETI_CODEX_REFRESH_PLANS adds to CODEX_NO_CLOUD_POLICY_PLANS: comma-separated plan
     strings exactly as Codex's tokens spell them. Unset or empty adds none; anything else that is not
@@ -2319,7 +2329,7 @@ class Quota:
             if isinstance(e, UsageTransportError):
                 return self._telemetry_failure("codex", fp, str(e), retry_after=self._cooldown("codex", fp)[0])
             return Provider("codex", False, None, error=str(e))
-        # Without --auto-refresh the worker never refreshes (the operator owns the single-use refresh
+        # Without $TAUCETI_CODEX_AUTO_REFRESH=1 the worker never refreshes (the operator owns the single-use refresh
         # token). On expiry the access token simply reads as unavailable until the operator's external
         # refresher rotates it and mirror_creds picks it up next cycle.
         if code != 200 or not payload:
@@ -2469,9 +2479,13 @@ class Quota:
         return None
 
     def _refresh_codex_credential(self, *, force: bool = False) -> bool:
-        """Codex's counterpart of _refresh_claude_credential, under the same --auto-refresh opt-in:
-        rotate the operator's source auth.json when its access token has expired or is about to, and
-        report whether the file changed. Unlike Claude's it runs on macOS, where Codex also keeps a file.
+        """Codex's counterpart of _refresh_claude_credential: rotate the operator's source auth.json when
+        its access token has expired or is about to, and report whether the file changed. Unlike
+        Claude's it runs on macOS, where Codex also keeps a file.
+
+        Its opt-in is $TAUCETI_CODEX_AUTO_REFRESH=1, not --auto-refresh. The Codex CLI renews the same
+        file without taking TauCeti's lock, so only the operator can say that no `codex` session or
+        other refresher shares it; --auto-refresh asserts that for the Claude credential alone.
 
         It stands down when codex's credential store is not verifiably that file: a keyring login can
         share the refresh token a leftover auth.json still carries, and spending it here would log that
@@ -2483,7 +2497,11 @@ class Quota:
         below the user's config.toml. When both directories set `file` there explicitly that default
         cannot apply; otherwise the plan must be one Codex fetches no cloud policy for, or one the
         operator names, and no configuration server may be enrolled."""
-        if os.environ.get("TAUCETI_AUTO_REFRESH") != "1":
+        try:
+            if not codex_auto_refresh(os.environ.get("TAUCETI_CODEX_AUTO_REFRESH")):
+                return False
+        except ValueError as e:
+            log(f"codex credential: not renewing ({e})")
             return False
         source = self._codex_creds_source()
         if self._codex_effective_store() is not None or self._codex_effective_store(source) is not None:
