@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -179,6 +180,35 @@ class SharedAttemptsTests(unittest.TestCase):
         self.assertFalse((self.root / "first" / "rebase-progress-7.json").exists())
         second.incr(renewed)
         self.assertEqual(first.read(renewed), 1)
+
+    def test_a_delayed_survey_cannot_restore_an_older_checkpoint(self):
+        first, second = self.counters("first"), self.counters("second")
+        older = replace(healthy(), head_oid="a" * 40, build_status_at=100)
+        newer = replace(healthy(), head_oid="b" * 40, build_status_at=200)
+        first.observe_rebase_progress(older, handoff=False)
+        second.observe_rebase_progress(newer, handoff=False)
+        current = second.rebase_budget_key(7)
+        for _ in range(3):
+            second.incr(current)
+
+        # The first worker's survey read these heads before the newer one was recorded.
+        first.observe_rebase_progress(older, handoff=False)
+        first.observe_rebase_progress(replace(older, head_oid="c" * 40, build_status_at=None), handoff=False)
+        self.assertEqual(first.rebase_budget_key(7), current)
+        self.assertEqual(first.read(current), 3)
+
+        first.observe_rebase_progress(replace(older, head_oid="d" * 40, build_status_at=300), handoff=False)
+        self.assertNotEqual(second.rebase_budget_key(7), current)
+
+    def test_a_test_process_never_inherits_the_shared_directory(self):
+        environment = {**os.environ, "TAUCETI_SHARED_ATTEMPTS_DIR": str(self.shared)}
+        environment.pop(_isolated_state.ROOT_VARIABLE)
+        code = "import os, _isolated_state; print(os.environ.get('TAUCETI_SHARED_ATTEMPTS_DIR', 'unset'))"
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=REPO / "tests", env=environment, capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(result.stdout.strip(), "unset", result.stderr)
+        self.assertIn("TAUCETI_SHARED_ATTEMPTS_DIR", _isolated_state.UNSET)
 
     def test_files_take_the_directory_read_and_write_bits(self):
         for mode, expected in ((0o2770, 0o660), (0o700, 0o600), (0o775, 0o664)):

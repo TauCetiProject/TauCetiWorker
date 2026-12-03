@@ -317,6 +317,10 @@ class Counters:
         )
 
     def _rebase_progress(self, pr: int) -> dict | None:
+        checkpoint = self._rebase_checkpoint(pr)
+        return None if checkpoint is None else {"head": checkpoint["head"]}
+
+    def _rebase_checkpoint(self, pr: int) -> dict | None:
         name = f"rebase-progress-{pr}.json"
         try:
             value = json.loads((self._store(name) / name).read_text())
@@ -332,7 +336,7 @@ class Counters:
         at = checkpoint.get("build_status_at")
         if not checkpoint["head"] or (at is not None and (type(at) is not int or at <= 0)):
             raise RebaseBudgetUnavailable("rebase checkpoint has invalid evidence")
-        return {"head": checkpoint["head"]}
+        return {"head": checkpoint["head"], "build_status_at": at}
 
     def rebase_budget_key(self, pr: int) -> str:
         checkpoint = self._rebase_progress(pr)
@@ -359,17 +363,26 @@ class Counters:
         at = patch.build_status_at
         if at is not None and (type(at) is not int or at <= 0):
             return
-        checkpoint = {"head": patch.head_oid}
-        if self._rebase_progress(patch.number) == checkpoint:
-            return
+        name = f"rebase-progress-{patch.number}.json"
+        lock = self._locked() if self._store(name) is self.shared else contextlib.nullcontext()
         try:
-            self._atomic_write(
-                f"rebase-progress-{patch.number}.json",
-                json.dumps({"schema": "tauceti-rebase-progress/v1", "checkpoint": checkpoint}),
-            )
+            with lock:
+                stored = self._rebase_checkpoint(patch.number)
+                if stored is not None and (
+                    stored["head"] == patch.head_oid or not self._rebase_checkpoint_is_newer(at, stored)
+                ):
+                    return
+                checkpoint = {"head": patch.head_oid, "build_status_at": at}
+                self._atomic_write(name, json.dumps({"schema": "tauceti-rebase-progress/v1", "checkpoint": checkpoint}))
         except OSError:
             # If the checkpoint cannot be persisted, retain the existing budget.
             return
+
+    @staticmethod
+    def _rebase_checkpoint_is_newer(at: int | None, stored: dict) -> bool:
+        """Whether a head whose build turned green at `at` supersedes the stored checkpoint. The times
+        are the forge's own, so they order surveys made by any worker; an untimed head is unordered."""
+        return at is not None and (stored["build_status_at"] is None or at > stored["build_status_at"])
 
 
 # ============================================================================

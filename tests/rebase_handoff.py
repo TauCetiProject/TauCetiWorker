@@ -121,7 +121,7 @@ def test_verified_progress_restores_budget_without_unbounded_retries():
             assert survey_mod.survey(cfg, gh, None, counters, deep=False).rebaseable.suppressed[0].attempts == 3
             # A new commit alone and a hold both leave that cap in place.
             raw["headRefOid"] = "b" * 40
-            raw["statusCheckRollup"][0]["state"] = "FAILURE"
+            raw["statusCheckRollup"][0].update(state="FAILURE", startedAt="2026-10-12T01:00:00Z")
             assert survey_mod.survey(cfg, gh, None, counters, deep=False).rebaseable.suppressed[0].attempts == 3
             raw["mergeable"] = "MERGEABLE"
             raw["statusCheckRollup"][0]["state"] = "SUCCESS"
