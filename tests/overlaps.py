@@ -429,6 +429,220 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(overlaps.overlap_prs(gh, fresh=True)[0]["author"]["login"], "bob")
 
 
+DAY = 86400.0
+NOW = 1_800_000_000.0
+
+
+def iso(seconds_ago: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - seconds_ago))
+
+
+def holder(number, login="carol", labels=("awaiting-author",), fingerprint="f" * 64, **author):
+    return {
+        "number": number,
+        "body": overlaps.marker(fingerprint),
+        "isDraft": False,
+        "author": {"login": login, **author},
+        "labels": [{"name": name} for name in labels],
+    }
+
+
+def activity(
+    number,
+    login="carol",
+    *,
+    created=30,
+    pushed=None,
+    forced=None,
+    labelled=None,
+    labels=None,
+    typename="User",
+    suite=None,
+):
+    """A pull request activity GraphQL payload; ages are in days. `suite` dates the head's CI."""
+    pushes = []
+    if pushed is not None:
+        pushes.append({"__typename": "PullRequestCommit", "commit": {"committedDate": iso(pushed * DAY)}})
+    if forced is not None:
+        pushes.append({"__typename": "HeadRefForcePushedEvent", "createdAt": iso(forced * DAY)})
+    events = []
+    if labelled is not None:
+        events.append({"createdAt": iso(labelled * DAY), "label": {"name": "awaiting-author"}})
+    head = {"oid": "h" * 40, "committedDate": iso((pushed if pushed is not None else created) * DAY)}
+    head["checkSuites"] = {"nodes": [] if suite is None else [{"createdAt": iso(suite * DAY)}]}
+    return {
+        "number": number,
+        "state": "OPEN",
+        "createdAt": iso(created * DAY),
+        "headRefOid": "h" * 40,
+        "author": {"login": login, "__typename": typename},
+        "labels": {"nodes": [{"name": name} for name in (labels or ["awaiting-author"])]},
+        "commits": {"nodes": [{"commit": head}]},
+        "pushes": {"nodes": pushes},
+        "labelled": {"nodes": events},
+    }
+
+
+class FakeGraphQL:
+    def __init__(self, nodes):
+        self.nodes = {node["number"]: node for node in nodes}
+        self.asked = []
+
+    def _gh(self, args):
+        number = int(next(a.split("=", 1)[1] for a in args if a.startswith("number=")))
+        self.asked.append(number)
+        payload = {"data": {"repository": {"pullRequest": self.nodes.get(number)}}}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+
+@patch.dict(os.environ, {"TAUCETI_GITHUB_CACHE_BYPASS": "1"})
+@patch.object(overlaps, "me", return_value="alice")
+class ReclaimTests(unittest.TestCase):
+    def stalled(self, holders, nodes):
+        gh = FakeGraphQL(nodes)
+        return overlaps.stalled(gh, holders, now=NOW), gh
+
+    def test_threshold_counts_from_last_push_and_labelling(self, _me):
+        for pushed, labelled, expected in ((4.9, 5.5, False), (5.1, 5.5, True), (6, 4, False), (8, 7, True)):
+            with self.subTest(pushed=pushed, labelled=labelled):
+                result, _ = self.stalled([holder(7)], [activity(7, pushed=pushed, labelled=labelled)])
+                self.assertEqual(result is not None, expected)
+        with patch.dict(os.environ, {"TAUCETI_OVERLAP_RECLAIM_DAYS": "10"}):
+            self.assertIsNone(self.stalled([holder(7)], [activity(7, pushed=8, labelled=8)])[0])
+        with patch.dict(os.environ, {"TAUCETI_OVERLAP_RECLAIM_DAYS": "0"}):
+            result, gh = self.stalled([holder(7)], [activity(7, pushed=80, labelled=80)])
+            self.assertIsNone(result)
+            self.assertEqual(gh.asked, [])
+        with patch.dict(os.environ, {"TAUCETI_OVERLAP_RECLAIM_DAYS": "five"}), self.assertRaises(Die):
+            overlaps.reclaim_days()
+        self.assertEqual(overlaps.reclaim_days(), 5)
+
+    def test_push_resets_the_reclaim(self, _me):
+        stale = activity(7, pushed=9, labelled=8)
+        self.assertIsNotNone(self.stalled([holder(7)], [stale])[0])
+        stale["pushes"]["nodes"].append({"__typename": "PullRequestCommit", "commit": {"committedDate": iso(DAY)}})
+        self.assertIsNone(self.stalled([holder(7)], [stale])[0])
+        self.assertIsNone(self.stalled([holder(7)], [activity(7, pushed=9, forced=1, labelled=8)])[0])
+        # An old commit pushed yesterday: its CI check suite dates the push.
+        self.assertIsNone(self.stalled([holder(7)], [activity(7, pushed=9, labelled=8, suite=1)])[0])
+        self.assertIsNotNone(self.stalled([holder(7)], [activity(7, pushed=9, labelled=8, suite=8.5)])[0])
+        # Labelling outside the fetched history is unknown, and unknown holds the issue.
+        self.assertIsNone(self.stalled([holder(7)], [activity(7, pushed=9)])[0])
+        # A push removes `awaiting-author` in the review pipeline; without it the PR is never stalled.
+        unlabelled = activity(7, pushed=9, labelled=8, labels=["awaiting-review"])
+        self.assertIsNone(self.stalled([holder(7, labels=())], [unlabelled])[0])
+        self.assertIsNone(self.stalled([holder(7)], [unlabelled])[0])
+
+    def test_bot_and_own_prs_are_never_reclaimed(self, _me):
+        for pr in (holder(7, "alice"), holder(7, "app/tauceti-review", is_bot=True), holder(7, "dependabot[bot]")):
+            with self.subTest(author=pr["author"]):
+                result, gh = self.stalled([pr], [activity(7, pr["author"]["login"], pushed=30, labelled=30)])
+                self.assertIsNone(result)
+                self.assertEqual(gh.asked, [])
+        # The inventory can lag; the live author is checked again.
+        self.assertIsNone(self.stalled([holder(7)], [activity(7, "alice", pushed=30, labelled=30)])[0])
+        self.assertIsNone(
+            self.stalled([holder(7)], [activity(7, "tauceti-review", pushed=30, labelled=30, typename="Bot")])[0]
+        )
+
+    def test_multiple_fix_prs(self, _me):
+        both, _ = self.stalled(
+            [holder(7), holder(8, "dave")],
+            [activity(7, pushed=9, labelled=9), activity(8, "dave", pushed=6, labelled=6)],
+        )
+        self.assertEqual([pr["number"] for pr in both], [7, 8])
+        note = overlaps.reclaim_note(both)
+        self.assertIn("Supersedes #7 and #8 if they don't move; credit to @carol and @dave", note)
+        self.assertIn("Never comment on", note)
+        one_active, _ = self.stalled(
+            [holder(7), holder(8, "dave")],
+            [activity(7, pushed=9, labelled=9), activity(8, "dave", pushed=1, labelled=9)],
+        )
+        self.assertIsNone(one_active)
+        # Once our reclaiming PR is open the issue is held again: no second reclaim.
+        ours, gh = self.stalled([holder(7), holder(9, "alice", labels=())], [activity(7, pushed=9, labelled=9)])
+        self.assertIsNone(ours)
+        self.assertEqual(gh.asked, [])
+        self.assertEqual(overlaps.reclaim_note([]), "")
+        single = overlaps.reclaim_note(self.stalled([holder(7)], [activity(7, pushed=9, labelled=9)])[0])
+        self.assertIn("Supersedes #7 if that one doesn't move; credit to @carol for the earlier work.", single)
+
+    def test_survey_offers_only_stalled_issues(self, _me):
+        state = SimpleNamespace(cursor=lambda: ("checkpoint", "a" * 40))
+        rows = [
+            {"number": n, "title": "overlap", "body": overlaps.marker(c * 64), "state": "open", "labels": []}
+            for n, c in ((1, "a"), (2, "b"), (3, "c"))
+        ]
+        prs = [holder(7, fingerprint="a" * 64), holder(8, fingerprint="b" * 64)]
+        gh = FakeGraphQL([activity(7, pushed=9, labelled=9), activity(8, pushed=1, labelled=1)])
+        sv = Survey(worker_id="test")
+        with (
+            patch.object(overlaps, "can_push", return_value=True),
+            patch.object(overlaps, "state_for", return_value=state),
+            patch.object(overlaps, "sources", return_value=(Path("/tmp"), "t" * 40, "a" * 40)),
+            patch.object(overlaps, "issues", return_value=rows),
+            patch.object(overlaps, "overlap_prs", return_value=prs),
+            patch.object(overlaps.time, "time", return_value=NOW),
+        ):
+            overlaps.survey_overlaps(SimpleNamespace(wid="test"), gh, sv)
+        offered = {c.head: c.reason for c in sv.overlap_fix.actionable}
+        self.assertEqual(sorted(offered), ["1", "3"])
+        self.assertIn("reclaim: stalled contributor PR #7", offered["1"])
+        self.assertNotIn("reclaim", offered["3"])
+
+    def test_repair_credits_and_ignores_the_stalled_pr(self, _me):
+        from contextlib import nullcontext
+
+        from tauceti_worker import agents
+
+        row = {"number": 123, "body": overlaps.marker("f" * 64), "state": "open", "labels": []}
+        worker = SimpleNamespace(
+            cfg=SimpleNamespace(wid="test", checkout=Path("/tmp/co"), logdir=Path("/tmp/log")),
+            gh=FakeGraphQL([activity(7, pushed=9, labelled=9)]),
+        )
+        lease = SimpleNamespace(require=lambda: None, owner="alice/test/run", key="overlap-fix/123")
+        prompts = []
+
+        def agent(_cwd, prompt, *_args, **_kw):
+            prompts.append(prompt)
+            return 0
+
+        for after, outcome in (([holder(7)], NoProgress), ([holder(7), holder(9, "alice", labels=())], 0)):
+            with (
+                patch.object(overlaps, "require_shared"),
+                patch.object(overlaps, "state_for", return_value=None),
+                patch.object(overlaps, "Lease", return_value=nullcontext(lease)),
+                patch.object(overlaps, "issues", return_value=[row]),
+                patch.object(overlaps, "ensure_fork", return_value="alice/TauCeti"),
+                patch.object(overlaps, "overlap_prs", side_effect=[[holder(7)], after]),
+                patch.object(overlaps.time, "time", return_value=NOW),
+                patch.object(agents, "prepare_checkout", return_value=True),
+                patch.object(agents, "run_agent_host", side_effect=agent),
+                patch.object(work_units, "_effective_authoring_profile", return_value="codex"),
+            ):
+                if outcome is NoProgress:
+                    with self.assertRaises(NoProgress):
+                        overlaps.do_fix(worker, None, Candidate(0, "123"), None, False)
+                else:
+                    self.assertEqual(overlaps.do_fix(worker, None, Candidate(0, "123"), None, False), 0)
+        self.assertIn("Supersedes #7 if that one doesn't move; credit to @carol", prompts[0])
+        self.assertIn("not named as reclaimed above", prompts[0])
+        self.assertIn("#7 at " + "h" * 40, prompts[0])
+        self.assertIn("do not publish, and stop", prompts[0])
+        # A push between survey and launch keeps the issue held: no agent runs.
+        worker.gh = FakeGraphQL([activity(7, pushed=0.5, labelled=9)])
+        with (
+            patch.object(overlaps, "require_shared"),
+            patch.object(overlaps, "state_for", return_value=None),
+            patch.object(overlaps, "Lease", return_value=nullcontext(lease)),
+            patch.object(overlaps, "issues", return_value=[row]),
+            patch.object(overlaps, "overlap_prs", return_value=[holder(7)]),
+            patch.object(overlaps.time, "time", return_value=NOW),
+            patch.object(agents, "run_agent_host", side_effect=AssertionError("reclaimed after a push")),
+        ):
+            self.assertIsNone(overlaps.do_fix(worker, None, Candidate(0, "123"), None, False))
+
+
 class BatchTests(unittest.TestCase):
     def test_chronology_bounds_and_no_gap(self):
         with (
