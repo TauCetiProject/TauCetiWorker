@@ -800,6 +800,15 @@ renewal of a held Forgejo lease is retried after 30 s, 60 s, 120 s and then
 every 240 s until one succeeds; GitHub renewals keep retrying every 30 s.
 GitHub branch leases never take a slot.
 
+Forgejo leases on TauCetiProject/TauCeti pull requests, review and branch, live in
+the small repository TauCetiProject/tauceti-claims rather than in TauCeti itself,
+so a lease push no longer receives TauCeti's whole ref advertisement. Until no
+client leases in TauCeti any more, taking a lease first reads the same key there
+and treats a live lease as held. A lease that cannot be placed (no push access,
+Actions enabled, the repository unreadable) is unavailable and logged as such,
+never taken in TauCeti instead. `TAUCETI_FORGEJO_CLAIM_REPO` overrides the
+repository for testing.
+
 Use `tauceti budget --json` for scripts. To recover a missing cost or correct a
 settlement, use `tauceti budget --reconcile INVOCATION --cost USD --note TEXT`;
 the correction is appended to history. A cold model runs one calibration
