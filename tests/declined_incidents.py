@@ -11,6 +11,9 @@ record holds as well.
 Exit 0 = all assertions hold; 1 = a mismatch.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import hashlib
 import importlib
@@ -255,6 +258,12 @@ def test_round(root, tmp):
         }
         return 0
 
+    # The default Codex round preflights a literal `codex` on PATH before its (mocked) access probe.
+    codex_bin = tmp / "codex-bin"
+    codex_bin.mkdir()
+    (codex_bin / "codex").write_text("#!/bin/sh\nexit 97\n")
+    (codex_bin / "codex").chmod(0o755)
+
     def round_over(prs, *, dry_run=False, bump=False, codex=False):
         sv = tc.Survey(worker_id="test")
         sv.open_prs = [SimpleNamespace(number=n, automatic_bump=bump, labels=[]) for n in prs]
@@ -284,6 +293,9 @@ def test_round(root, tmp):
                 profile = tc.AuthoringProfile("codex", "sol", "high", "default", "default", fallback_model="luna")
                 stack.enter_context(patch.object(work_units, "_effective_authoring_profile", return_value=profile))
                 stack.enter_context(patch.object(work_units, "resolve_codex_model_access", return_value=profile))
+                stack.enter_context(
+                    patch.dict(os.environ, {"PATH": f"{codex_bin}{os.pathsep}{os.environ.get('PATH', '')}"})
+                )
             work_units.run_round(
                 worker,
                 tc.RoundOpts(only=["fix", "fix-ci"], agent=agent, work_model=agent, sandbox_host=True, dry_run=dry_run),
