@@ -784,6 +784,17 @@ finds every slot busy does other work meanwhile. A slot or probe whose process
 has exited, or that is older than 5 minutes, is free again. GitHub reviews
 never take a slot.
 
+Forgejo fix, rebase and other branch-writing rounds share the same record and
+slots, because their branch leases cross the same repository. A worker skips
+them while the forge is paused or every slot is busy, before any request to
+the forge, and otherwise holds a slot only while its branch lease is being
+taken. A branch lease that times out starts or doubles the pause and leaves a
+host hint, so the host's other workers skip that PR for 10 minutes instead of
+each trying it, as they already do after finding a PR held by a peer. A failed
+renewal of a held Forgejo lease is retried after 30 s, 60 s, 120 s and then
+every 240 s until one succeeds; GitHub renewals keep retrying every 30 s.
+GitHub branch leases never take a slot.
+
 Use `tauceti budget --json` for scripts. To recover a missing cost or correct a
 settlement, use `tauceti budget --reconcile INVOCATION --cost USD --note TEXT`;
 the correction is appended to history. A cold model runs one calibration

@@ -434,6 +434,25 @@ HEARTBEAT_LOST = 3
 # about who holds the lease.
 RENEW_LOST = 1
 RENEW_ERROR_RETRY_S = 30
+# A native forge's failed renewals back off exponentially from RENEW_ERROR_RETRY_S to this cap
+# (decision 317, 4 Dec 2026: 60 to 210 failed Forgejo branch lease renewals per 10 minutes, each
+# retried every 30 s against an already overloaded repository).
+RENEW_ERROR_RETRY_CAP_S = 240
+
+
+def renew_retry_interval(key: str, failures: int) -> float:
+    """Seconds before retrying `key`'s renewal after `failures` consecutive failed ones.
+
+    A Forgejo lease (claim.sh hands it to source_claims while a native source is bound; author leases
+    stay on GitHub) doubles from RENEW_ERROR_RETRY_S per failure up to RENEW_ERROR_RETRY_CAP_S.
+    GitHub leases keep the flat RENEW_ERROR_RETRY_S. Never longer than the regular heartbeat."""
+    native = bool(os.environ.get("TAUCETI_SOURCE_BINDING")) and not key.startswith("author/")
+    retry = RENEW_ERROR_RETRY_S
+    if native:
+        retry = min(RENEW_ERROR_RETRY_S * 2 ** max(failures - 1, 0), RENEW_ERROR_RETRY_CAP_S)
+    return min(CLAIM_HEARTBEAT_S, retry)
+
+
 RENEW_TIMEOUT_S = 60
 # Give up this long before the last renewed lease expires: the slack covers a renewal's own
 # duration and peers' clocks.
@@ -486,8 +505,9 @@ def cmd_heartbeat(args) -> int:
 
     Only a renewal that reports the lease taken or gone loses it at once. A renewal that errors (the
     forge or its Git transport briefly unavailable, or a renewal that times out) is retried sooner,
-    because the lease renewed last is still ours until it expires. The heartbeat gives up while a
-    margin of that lease remains, so no renewal attempt can outlast it. Times are wall-clock, the
+    because the lease renewed last is still ours until it expires: after 30 s on GitHub, and on a
+    native forge after 30 s, 60 s, 120 s and then every 240 s (renew_retry_interval). The heartbeat
+    gives up while a margin of that lease remains, so no renewal attempt can outlast it. Times are wall-clock, the
     clock claim.sh dates `expires_at` by; a renewal's expiry is dated from no earlier than when it
     was started."""
     import select
@@ -506,6 +526,7 @@ def cmd_heartbeat(args) -> int:
     except (KeyError, ValueError):
         renewed = time.time()
     interval = CLAIM_HEARTBEAT_S
+    failures = 0
     while True:
         if time.time() + interval + RENEW_EXPIRY_MARGIN_S >= renewed + ttl:
             interval = max(0, renewed + ttl - RENEW_EXPIRY_MARGIN_S - time.time())
@@ -524,11 +545,12 @@ def cmd_heartbeat(args) -> int:
             return HEARTBEAT_LOST  # no renewal can finish inside the lease that is still ours
         rc = _renew(key)
         if rc == 0:
-            renewed, interval = attempted, CLAIM_HEARTBEAT_S
+            renewed, interval, failures = attempted, CLAIM_HEARTBEAT_S, 0
             continue
         if rc == RENEW_LOST:
             return HEARTBEAT_LOST  # stop renewing so it can expire, and tell the round
-        interval = min(CLAIM_HEARTBEAT_S, RENEW_ERROR_RETRY_S)
+        failures += 1
+        interval = renew_retry_interval(key, failures)
         log(f"claim {key}: renewal unavailable (rc={rc}); retrying in {interval}s")
 
 
