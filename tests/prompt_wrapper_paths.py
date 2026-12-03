@@ -61,7 +61,14 @@ CALL_SITES = {
     ),
     "overlap-scan.md": dict(BATCH="/tmp/batch.json", RESULT="/tmp/result.json"),
     "overlap-fix.md": dict(
-        ISSUE=123, BODY="Evidence", FORK="alice/TauCeti", FORK_OWNER="alice", BIN="/bin", **VERIFY, **QUALITY
+        ISSUE=123,
+        BODY="Evidence",
+        RECLAIM="",
+        FORK="alice/TauCeti",
+        FORK_OWNER="alice",
+        BIN="/bin",
+        **VERIFY,
+        **QUALITY,
     ),
     "fix.md": FIXLIKE,
     "fix-ci.md": FIXLIKE,

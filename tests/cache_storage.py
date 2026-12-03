@@ -342,7 +342,8 @@ class Storage(unittest.TestCase):
             atomic_json(state / "cache-generation.json", dict(started_at=index))
             configs.append(SimpleNamespace(wid=str(index), state=state, checkout=state / "checkout"))
         with (
-            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}),
+            # Every collection here is a full inventory, as on a host whose cap is not yet confirmed.
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001", "TAUCETI_CACHE_CAP_INVENTORY_HOURS": "0"}),
             patch.object(storage, "MIN_PRIVATE_RECLAIM", 4096),
         ):
             with (
@@ -555,6 +556,113 @@ class Storage(unittest.TestCase):
         self.assertEqual(result["inventory"]["mode"], "deferred")
         self.assertNotIn("shared-cache-deletion", result["deferred"])
         self.assertFalse(old.exists())
+
+    def test_a_cap_already_found_exceeded_is_rewalked_only_after_a_pause(self):
+        tiny = patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"})
+        with tiny:
+            first = storage.collect([])
+            self.assertEqual(first["inventory"]["mode"], "full")
+            self.assertGreater(first["inventory"]["names_walked"], 0)
+            for _ in range(3):  # every round start asks for a collection
+                with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+                    result = storage.collect([])
+                self.assertEqual(result["inventory"]["mode"], "estimated")
+                self.assertTrue(result["pressure"])  # still over the cap: deletion stays urgent
+                self.assertNotIn("names_walked", result["inventory"])
+            self.age_inventory(at=storage.CAP_INVENTORY_INTERVAL)
+            with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+                result = storage.collect([])
+            self.assertEqual((walked.call_count, result["inventory"]["reason"]), (1, "cap"))
+            self.age_inventory(at=3600)
+            with (
+                patch.dict(os.environ, {"TAUCETI_CACHE_CAP_INVENTORY_HOURS": "1"}),
+                patch.object(storage, "inventory", wraps=storage.inventory) as walked,
+            ):
+                result = storage.collect([])
+            self.assertEqual((walked.call_count, result["inventory"]["reason"]), (1, "cap"))
+
+    def test_low_free_space_still_walks_at_once_while_the_cap_waits(self):
+        with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}):
+            storage.collect([])
+            total = shutil.disk_usage(self.root).total
+            low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET) - 1)
+            with (
+                patch.object(storage.shutil, "disk_usage", return_value=low),
+                patch.object(storage, "inventory", wraps=storage.inventory) as walked,
+            ):
+                result = storage.collect([])
+        self.assertEqual((walked.call_count, result["inventory"]["reason"]), (1, "free space"))
+
+    def test_an_estimated_collection_over_the_cap_still_deletes_what_only_the_pool_holds(self):
+        with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}):
+            storage.collect([])
+            young = self.entry(age=3600)  # urgent: under the cap, younger entries go too
+            linked = self.entry("b" * 16, age=4 * 86400)
+            os.link(linked / "data", self.root / "private")
+            with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+                result = storage.collect([])
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        self.assertFalse(young.exists())
+        self.assertTrue(linked.exists())  # a checkout may be using it: the next full inventory decides
+
+    def test_an_estimated_collection_keeps_the_last_full_inventorys_reclamation_request(self):
+        state = self.root / "1"
+        private = state / "home/.cache/lake"
+        private.mkdir(parents=True)
+        (private / "unused").write_bytes(b"x" * 8192)
+        atomic_json(state / "cache-generation.json", dict(started_at=1))
+        cfg = SimpleNamespace(wid="1", state=state, checkout=state / "checkout")
+        request = self.root / "activity/cache-pressure.json"
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}),
+            patch.object(storage, "MIN_PRIVATE_RECLAIM", 4096),
+        ):
+            self.assertEqual(storage.collect([cfg])["private_reclamation_worker"], "1")
+            asked = json.loads(request.read_text())
+            with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+                result = storage.collect([cfg])
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        kept = json.loads(request.read_text())
+        self.assertEqual((kept["requested_at"], kept["workers"]), (asked["requested_at"], ["1"]))
+        self.assertGreaterEqual(kept["until"], asked["until"])
+        later = time.time() + 5400  # the selected worker is still in a long round
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}),
+            patch.object(storage, "inventory", side_effect=AssertionError("walked")),
+        ):
+            storage.collect([cfg], now=later)
+        renewed = json.loads(request.read_text())
+        self.assertEqual((renewed["requested_at"], renewed["workers"]), (asked["requested_at"], ["1"]))
+        self.assertGreaterEqual(renewed["until"], later + 7200)
+        storage.collect([cfg])  # under the cap again: the estimate clears the request
+        self.assertEqual(json.loads(request.read_text())["workers"], [])
+
+    def test_a_cap_met_by_deletion_is_not_pressure_in_the_next_estimate(self):
+        old = self.entry(age=4 * 86400)
+        (old / "data").write_bytes(b"x" * 4 * 1024**2)
+        with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": str(1 / 1024)}):  # 1 MiB
+            first = storage.collect([])
+            self.assertEqual(first["inventory"]["mode"], "full")
+            self.assertFalse(old.exists())
+            self.assertFalse(first["pressure"])
+            row = next(iter(json.loads(self.inventory_record.read_text())["devices"].values()))
+            self.assertLessEqual(row["managed_bytes"], 1024**2)
+            with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+                second = storage.collect([])
+        self.assertEqual(second["inventory"]["mode"], "estimated")
+        self.assertFalse(second["pressure"])
+
+    def test_inventory_intervals_come_from_the_environment(self):
+        self.assertEqual(
+            (storage.inventory_interval(), storage.cap_inventory_interval()),
+            (storage.INVENTORY_INTERVAL, storage.CAP_INVENTORY_INTERVAL),
+        )
+        with patch.dict(os.environ, {"TAUCETI_CACHE_INVENTORY_HOURS": "24", "TAUCETI_CACHE_CAP_INVENTORY_HOURS": "48"}):
+            self.assertEqual((storage.inventory_interval(), storage.cap_inventory_interval()), (86400, 86400))
+        for bad in ("-1", "nan", "soon"):
+            with patch.dict(os.environ, {"TAUCETI_CACHE_INVENTORY_HOURS": bad}):
+                self.assertEqual(storage.inventory_interval(), storage.INVENTORY_INTERVAL)
+        self.assertIn("TAUCETI_CACHE_CAP_INVENTORY_HOURS", retention.COLLECTOR_ENV)
 
     def test_a_dry_run_records_no_inventory(self):
         storage.collect([], dry=True)
