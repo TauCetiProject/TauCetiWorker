@@ -1012,7 +1012,7 @@ edited is kept rather than replaced.
 
 Every round starts the cleanup collector (`tauceti cleanup --all-data-roots`) in
 the background, at most once an hour per data root, at low CPU and I/O priority
-and for at most 15 minutes, unless the systemd timer installed by `workers
+and for at most 40 minutes, unless the systemd timer installed by `workers
 service install` already collects that data root. The collector expires logs
 and verification runs older than three days, idle checkouts, and shared build
 pools, and deletes the data roots of earlier installations once no worker or

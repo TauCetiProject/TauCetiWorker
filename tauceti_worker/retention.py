@@ -1025,7 +1025,10 @@ FALLBACK_INTERVAL = 3600  # the installed timer's cadence
 TIMER_SECONDS = 2400  # an installed timer run's deletion budget, inside its hour
 TIMER_TIMEOUT = 3300  # systemd stops a run that has not finished by then
 FALLBACK_RETRY = 300  # after a start that never reported back
-FALLBACK_SECONDS = 900  # one fallback run's budget; durable cursors resume the rest next hour
+# One fallback run's budget, the timer's: a full inventory that missed its deadline may use the
+# whole run, and on a loaded 96-core host the walk takes about 17 minutes (58M names), more than a
+# 15-minute run allows. Runs without a walk end within minutes; durable cursors resume the rest.
+FALLBACK_SECONDS = TIMER_SECONDS
 FALLBACK_LOG_BYTES = 1024**2
 # The installed timer's environment: project selection and shared roots, nothing worker-specific.
 COLLECTOR_ENV = frozenset(
