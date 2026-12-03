@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Controller source-candidate dispatch, restart and fresh promotion evidence."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import sys
 import tempfile
@@ -18,7 +21,7 @@ from tauceti_queue import monitoring
 from tauceti_queue import runtime as rt
 from tauceti_queue.ci_execution import CandidateObservation
 from tauceti_queue.ci_requests import RequestLedger
-from tauceti_queue.controller import LOG_GRACE_SECONDS, SOURCE_PHASES_INTERVAL_SECONDS, Controller
+from tauceti_queue.controller import LOG_GRACE_SECONDS, SOURCE_PHASES_INTERVAL_SECONDS, Controller, ControllerError
 from tauceti_queue.fakes import make_controller, run_git
 from tauceti_queue.github_adapter import RateLimited
 from tauceti_queue.ports import CandidatePhase, CandidateRun, DispatchNotAccepted, PromotionRefused
@@ -262,8 +265,9 @@ class SourceController(unittest.TestCase):
         self.assertIn("step 2/3 Build exact candidate under bwrap (build / Build), running", rt.summarize(status))
         # Observation continues every polling interval; the jobs listing is read only every
         # SOURCE_PHASES_INTERVAL_SECONDS while the run is in progress.
+        self.store.set_setting("polling_interval_seconds", SOURCE_PHASES_INTERVAL_SECONDS // 2)
         observations = self.execution.observations
-        self.clock.advance(60)
+        self.clock.advance(SOURCE_PHASES_INTERVAL_SECONDS // 2)
         self.controller.tick()
         self.assertGreater(self.execution.observations, observations)
         self.assertEqual(reads, ["101"])
@@ -323,6 +327,42 @@ class SourceController(unittest.TestCase):
         self.assertEqual(current["phases"], "[]")
         self.assertTrue(any("source CI phases unavailable" in reason for reason in reasons), reasons)
         self.assertIsNone(self.controller.status()["head"]["ci"]["current_step"])
+
+    def test_eviction_reads_source_phases_afresh_and_needs_them(self):
+        attempt = self.start()
+        frozen = self.ledger.load(attempt["id"])
+        self.execution.add(frozen)
+        publishing = (
+            CandidatePhase("sandboxed-build", 100, None, "in_progress"),
+            CandidatePhase(
+                "sandboxed-build: Build exact candidate under bwrap, offline", 100, 200, "completed", "success"
+            ),
+            CandidatePhase("publish-merge-group-cache / publish", 210, None, "in_progress"),
+        )
+        phases = {"value": self.running_phases(2)}
+        reads = []
+
+        def progress(_frozen, run):
+            reads.append(run.run_id)
+            if phases["value"] is None:
+                raise OSError("rate limited")
+            return replace(run, phases=phases["value"])
+
+        self.execution.progress = progress
+        self.clock.advance(60)
+        self.controller.tick()
+        self.assertEqual(len(reads), 1)
+        head = self.store.rows("batches")[0]
+        phases["value"] = publishing
+        with self.controller._lock:
+            # Within SOURCE_PHASES_INTERVAL_SECONDS of the last read: the eviction check reads them again.
+            row = self.controller._eviction_observation(head, attempt, self.clock())
+            self.assertEqual(len(reads), 2)
+            self.assertEqual(self.controller._protection(head, row, observed=True), "it is publishing its final oleans")
+            phases["value"] = None
+            with self.assertRaises(ControllerError):
+                self.controller._eviction_observation(head, row, self.clock())
+        self.assertEqual(self.store.row("ci_attempts", {"id": attempt["id"]})["outcome"], "pending")
 
     def test_acknowledged_dispatch_without_evidence_resends_once_after_timeout(self):
         self.check_unknown_dispatch_recovery(lost=False)
@@ -1004,6 +1044,36 @@ class SourceController(unittest.TestCase):
             self.assertTrue(self.controller._readopt_live_run(self.controller._head(), self.clock()))
         self.assertEqual(self.store.row("ci_attempts", {"id": attempt["id"]})["outcome"], "superseded")
         self.assertEqual(self.store.count("journal", {"kind": "run-readopted"}), 0)
+
+    def test_readopted_older_attempt_is_observed_and_lands_without_a_new_dispatch(self):
+        # GitHub accepts two dispatches but creates neither run within the dispatch timeout, so both
+        # attempts close as infrastructure failures. The first attempt's run then appears late and is
+        # re-adopted; its verified pass must land the head although a newer attempt exists.
+        first = self.start()
+        self.clock.advance(700)
+        self.controller.tick()
+        self.assertEqual(self.store.row("ci_attempts", {"id": first["id"]})["outcome"], "infrastructure")
+        self.clock.advance(3600)
+        self.controller.tick()
+        self.assertEqual(len(self.execution.dispatches), 2)
+        second = self.store.rows("ci_attempts", order="id")[1]
+        self.clock.advance(700)
+        self.controller.tick()
+        self.assertEqual(self.store.row("ci_attempts", {"id": second["id"]})["outcome"], "infrastructure")
+        frozen = self.ledger.load(first["id"])
+        self.execution.add(frozen)
+        self.clock.advance(3600)
+        self.controller.tick()
+        self.assertEqual(self.store.count("journal", {"kind": "run-readopted"}), 1)
+        self.assertEqual(self.store.row("ci_attempts", {"id": first["id"]})["outcome"], "pending")
+        self.assertEqual(self.controller._current_attempt(self.controller._head())["id"], first["id"])
+        self.execution.add(frozen, classification="passed")
+        self.clock.advance(60)
+        self.controller.tick()
+        self.assertEqual(len(self.execution.dispatches), 2)
+        self.assertEqual(self.store.count("journal", {"kind": "run-readopted"}), 1)
+        self.assertEqual(self.repo.main_sha(), frozen.request.head)
+        self.assertEqual(self.store.rows("batches")[0]["state"], "landed")
 
     def test_retry_reports_changed_head_during_unlocked_liveness_check(self):
         attempt = self.start()

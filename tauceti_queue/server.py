@@ -5,22 +5,35 @@ worker and admin endpoints.
 daemon threads) that shares the one `Controller` object with the controller loop running in the
 same process. Routes:
 
+    GET  /                                            an HTML page saying Bors is retired (the queue is gerat) and where the
+                                                      queue's live views are (also `/repositories/<n>`)
+    GET  /batches/<id>                                302 to the batch's live view (RETIRED_BATCH_URL)
     GET  /health/                                     200 once the process serves
     GET  /status                                      the controller's status JSON plus the service's
                                                       revision, start time, GitHub client counters,
                                                       webhook counters and the identity cache
+    GET  /status/summary                              the sections the monitoring publisher reads,
+                                                      waiting at most HEALTHZ_LOCK_WAIT_SECONDS for
+                                                      the controller lock (else the last snapshot)
     GET  /repositories/<n>/active-batches?base=..     tauceti-bors.observation/v1 (feeds.py)
     GET  /repositories/<n>/candidates?base=..         tauceti-bors.candidates/v1 (feeds.py)
     POST /webhook/github                              HMAC-verified GitHub deliveries (webhook.py)
     POST /tasks/claim                                 worker endpoints: JSON bodies, authenticated by
     POST /tasks/<id>/renew                            a GitHub token in `Authorization: Bearer`,
-    POST /tasks/<id>/result                           resolved to a login through `GET /user`
+    POST /tasks/<id>/result                           resolved to a login through `GET /user` (or a
+                                                      co-located worker's `local_worker_bearer`,
+                                                      signed with the App key, for these alone)
     POST /admin/settings                              same bearer scheme; the controller checks the
     POST /admin/urgent                                caller's repository-admin permission
     POST /admin/emergency                             `{"repo", "pr", "reason"}`: an emergency request
     POST /admin/emergency-cancel                      `{"repo", "pr"}`: its withdrawal
+    POST /admin/seed-outputs                          `{"batch_id", "revision", "toolchain", "artifacts", "note"}`:
+                                                      list an operator's published verified build for a batch
     POST /admin/revoke-identity                       `{"login": ...}`: forget the cached identity
                                                       and admin answers for a login
+    POST /bump-push                                   a listed worker's Mathlib bump repair, pushed to
+                                                      its `bump-mathlib/` branch with the App after
+                                                      the checks of `bump_push.py` (GitHub only)
 
 `/admin/settings` takes one JSON object `{"<setting>": <value>, ...}` whose keys are any of the
 controller's `DEFAULT_SETTINGS`, each value of the type of that setting's initial value.
@@ -42,7 +55,6 @@ import json
 import logging
 import pathlib
 import re
-import subprocess
 import threading
 import time
 import traceback
@@ -50,7 +62,7 @@ import urllib.parse
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import feeds, webhook
+from . import feeds, github_app, webhook
 from .ports import GitHubUnavailable
 from .source_authority import (
     NativeQueueAuthority,
@@ -66,6 +78,41 @@ log = logging.getLogger("tauceti_queue.server")
 MAX_BODY = 25 * 1024 * 1024
 SOURCE_BODY_DEADLINE_SECONDS = 10.0
 REPOSITORY_ROUTE = re.compile(r"^/repositories/(\d+)/(active-batches|candidates)$")
+REPOSITORY_ROOT = re.compile(r"^/repositories/\d+/?$")
+BATCH_PAGE = re.compile(r"^/batches/(\d{1,12})/?$")
+# The public live views. `bors.taucetiproject.org` (the queue's old name; `gerat.taucetiproject.org`
+# is its new one) still serves the Bors-compatible feeds that
+# TauCetiReview, the workers and scripts read, so it cannot redirect wholesale; a person (or an
+# agent) who opens the hostname itself, or a Bors-style batch link, is told where to look instead.
+LIVE_QUEUE_URL = "https://taucetiproject.org/ci/#queue"
+RETIRED_BATCH_URL = "https://taucetiproject.org/ci/#queue?batch={id}"
+FEED_HELP_LINK = f'<{LIVE_QUEUE_URL}>; rel="help"'
+RETIRED_PAGE = f"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gerat, the Tau Ceti merge queue (Bors is retired)</title>
+<h1>gerat, the Tau Ceti merge queue</h1>
+<p><strong>Bors is retired.</strong> Tau Ceti no longer runs bors-ng. Pull requests to
+<a href="https://github.com/TauCetiProject/TauCeti">TauCetiProject/TauCeti</a> land through
+Tau Ceti's own AI merge queue, gerat, which this host serves. <code>bors.taucetiproject.org</code>
+is its old name; <code>gerat.taucetiproject.org</code> is the new one.</p>
+<ul>
+<li>Live queue and batches: <a href="{LIVE_QUEUE_URL}">{LIVE_QUEUE_URL}</a></li>
+<li>One pull request's progress, readable without JavaScript:
+<code>https://ci-data.taucetiproject.org/queue/pr/&lt;number&gt;</code></li>
+<li>A pull request whose AI review is green on its current head is admitted without any command.</li>
+<li>Commands are comments starting with <code>gerat</code>: a repository admin's <code>gerat r+</code>
+approves changes to human-owned paths, and <code>gerat r-</code> withdraws an approval. The old
+<code>bors</code> spelling still works, but please use <code>gerat</code>. <code>try</code> and
+<code>retry</code> are not supported.</li>
+<li>A pull request in a staging batch lands as the revision that was approved. Commits pushed after
+that do not land with it.</li>
+</ul>
+<p>The JSON feeds under <code>/repositories/1/</code> keep their Bors-compatible format for the tools
+that read them.</p>
+</html>
+""".encode()
 TASK_ROUTE = re.compile(r"^/tasks/([A-Za-z0-9_.:-]+)/(renew|result|release|checkpoint)$")
 # `ControllerError.code` (tauceti_queue/controller.py) to HTTP status.
 ERROR_STATUS = {
@@ -78,6 +125,8 @@ ERROR_STATUS = {
     "claim-superseded": 409,
     "version-mismatch": 409,
     "not-authorized": 403,
+    "stale-head": 409,
+    "push-refused": 422,
 }
 
 
@@ -116,17 +165,22 @@ class ServerConfig:
     identity_revalidate_seconds: float = 300.0
     native_webhooks: bool = False
     prebound_socket: object | None = dataclasses.field(default=None, repr=False)
+    # Logins whose bump repairs `POST /bump-push` pushes (`bump_push.py`); empty turns the route off.
+    bump_push_logins: frozenset = frozenset()
+    bump_push_source_url: Callable[[str], str] | None = None  # tests fetch from local repositories
 
 
 def running_revision(package_dir: pathlib.Path | None = None) -> str:
-    """The git SHA of the running checkout, so a deployment can be verified from `/status`."""
-    root = (package_dir or pathlib.Path(__file__).resolve().parent).parent
-    try:
-        return subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    """The git SHA of the code this process runs, so a deployment can be verified from `/status`.
+
+    Read once when the server starts: the release's baked `_revision.py` when present (each install
+    bakes one into its own release directory), else `git rev-parse HEAD` in the package's checkout.
+    Empty when neither answers.
+    """
+    from . import runtime
+
+    revision = runtime.running_revision(package_dir or pathlib.Path(__file__).resolve().parent)
+    return "" if revision.sha == "unknown" else revision.sha
 
 
 class BearerAuth:
@@ -137,6 +191,11 @@ class BearerAuth:
     out of their claims. With a `store` the digests and logins (never the tokens) are persisted, so
     a restart during such an outage keeps them too. A 401 from GitHub still evicts the entry and
     refuses the token.
+
+    A bearer of the form `github_app.local_worker_bearer` (a co-located repair worker holding the
+    App's private key) is checked against the adapter's App credentials with no GitHub request and no
+    cache entry, and resolves to the App's bot login (`local_worker_login`), which the controller
+    trusts for claims and submissions and `_admin` refuses.
     """
 
     def __init__(
@@ -148,6 +207,13 @@ class BearerAuth:
         store=None,
         max_age: float = MAX_AGE_SECONDS,
     ) -> None:
+        app_credentials = getattr(adapter, "app_credentials", None)
+        credentials = app_credentials() if callable(app_credentials) else None
+        self.local_credentials = credentials if isinstance(credentials, github_app.AppCredentials) else None
+        self.local_login = (
+            github_app.local_worker_login(self.local_credentials) if self.local_credentials is not None else None
+        )
+        self.clock = clock
         self.cache = StaleCache(
             adapter.user_for_token,
             ttl=ttl,
@@ -171,15 +237,44 @@ class BearerAuth:
         token = header[len("Bearer ") :].strip()
         if not token:
             return None
+        if token.startswith(github_app.LOCAL_WORKER_PREFIX):
+            if self.local_credentials is None or not github_app.verify_local_worker_bearer(
+                self.local_credentials, token, self.clock()
+            ):
+                log.warning("refused a local-worker bearer that is stale or not signed by the App's key")
+                return None
+            return self.local_login, 0
         digest = hashlib.sha256(token.encode()).hexdigest()
         try:
-            return self.cache.get(digest, token)
+            identity = self.cache.get(digest, token)
         except GitHubUnavailable as error:
             log.warning("bearer identity lookup failed with nothing cached for %s: %s", digest[:12], error)
             return None
+        if identity is not None and self.local_login is not None and identity[0] == self.local_login:
+            return None  # Only the App's key, never a GitHub token, speaks for the local worker login.
+        return identity
 
 
 HEALTHZ_LOCK_WAIT_SECONDS = 0.5
+# `/status/summary`: the small sections `tauceti_queue.monitoring` reads every few seconds. The full
+# document carries every open task's diagnostics and every waiting input (megabytes); the summary
+# omits them and, like `/healthz`, never waits long for a reconciliation pass.
+STATUS_SUMMARY_KEYS = (
+    "schema",
+    "generated_at",
+    "repository",
+    "canonical_branch",
+    "canonical_sha",
+    "service",
+    "settings",
+    "publication_enabled",
+    "inference_hold",
+    "head",
+    "alerts",
+    "stuck_heads",
+    "snapshot",
+    "stale_seconds",
+)
 
 
 class NativeBearerAuth:
@@ -287,6 +382,17 @@ class QueueHTTPServer(ThreadingHTTPServer):
         )
         self.revision = config.revision or running_revision()
         self.poller = None  # the approval poller, set by `create_server(..., poller=)`
+        self.bump_push = None
+        if self.source_authority is None and config.bump_push_logins:
+            from .bump_push import BumpPushService
+
+            self.bump_push = BumpPushService(
+                config.adapter,
+                next(iter(config.repositories.values())),
+                config.bump_push_logins,
+                canonical_branch=lambda: str(getattr(controller, "canonical_branch", "") or "main"),
+                **({"source_url": config.bump_push_source_url} if config.bump_push_source_url else {}),
+            )
         self._revalidator_stop = threading.Event()
 
     def identity_caches(self) -> list[StaleCache]:
@@ -535,12 +641,22 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(url.query)
         path = url.path
-        if path in ("/health", "/health/"):
+        if path == "/" or REPOSITORY_ROOT.match(path):
+            self._send(200, RETIRED_PAGE, "text/html; charset=utf-8", {"Cache-Control": "public, max-age=300"})
+        elif match := BATCH_PAGE.match(path):
+            self._send(302, b"", "text/plain", {"Location": RETIRED_BATCH_URL.format(id=int(match.group(1)))})
+        elif path in ("/health", "/health/"):
             self._send(200, b"ok\n", "text/plain")
         elif path in ("/status", "/status/"):
             self._call(self._status)
+        elif path == "/status/summary":
+            self._call(self._status_summary)
         elif path == "/statistics":
             self._call(self._statistics)
+        elif path == "/statistics/landings":
+            self._call(lambda: self._landings(query))
+        elif path == "/claims/forgejo-landers":
+            self._forgejo_landers()
         elif path == "/healthz":
             self._call(self._healthz)
         elif path == "/settings":
@@ -603,8 +719,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/admin/rebuild-head":
             self._admin_rebuild_head()
             return
+        if path == "/admin/evict-native":
+            self._admin_evict_native()
+            return
         if path == "/admin/import-bors":
             self._admin_import_bors()
+            return
+        if path == "/admin/seed-outputs":
+            self._admin_seed_outputs()
             return
         if path == "/admin/reconcile-approvals":
             self._admin_reconcile_approvals()
@@ -615,7 +737,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/tasks/inference":
             self._task_inference()
             return
+        if path == "/bump-push" and self.server.bump_push is not None:
+            self._bump_push()
+            return
         self._error(404, "no such route")
+
+    def _bump_push(self) -> None:
+        """`POST /bump-push`: one listed worker's bump repair (`bump_push.BumpPushService.submit`)."""
+        identity, body = self._authenticated_json()
+        if identity is None or body is None:
+            return
+        self._call(lambda: self.server.bump_push.submit(identity[0], body))
 
     def _counters(self) -> dict:
         adapter = self.server.config.adapter
@@ -650,6 +782,14 @@ class Handler(BaseHTTPRequestHandler):
             status.update({"revision": self.server.revision, "started_at": feeds._iso(self.server.started_at)})
         status.update(self._counters())
         return status
+
+    def _status_summary(self) -> dict:
+        status = self._status(wait=HEALTHZ_LOCK_WAIT_SECONDS)
+        summary = {key: status[key] for key in STATUS_SUMMARY_KEYS if key in status}
+        if isinstance(summary.get("head"), dict):
+            # The head's task carries the same bulky diagnostics as `tasks`; keep its identity and stall.
+            summary["head"] = {key: summary["head"][key] for key in ("id", "stall") if key in summary["head"]}
+        return summary
 
     def _healthz(self) -> dict:
         # The liveness probe must answer within a second even while a tick holds the controller lock.
@@ -686,6 +826,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(403, str(error))
                 return False
             return True
+        if login == getattr(self.server.auth, "local_login", None):
+            self._error(403, "the local repair worker's credential is for the worker endpoints only")
+            return False
         repo = next(iter(self.server.config.repositories.values()), None)
         if not repo:
             self._error(403, f"{login} is not a repository admin")
@@ -710,6 +853,40 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("repository statistics are not public")
         return snapshot(controller.store.path, repository, controller.canonical_branch, now=self.server.config.clock())
 
+    def _landings(self, query: dict) -> dict:
+        from .statistics import landings
+
+        controller = self.server.controller
+        if self.server.source_authority is not None or not hasattr(controller, "store"):
+            raise ValueError("controller ledger statistics are unavailable")
+        repository = getattr(controller, "repository", None)
+        if repository not in self.server.config.repositories.values():
+            raise ValueError("repository statistics are not public")
+        raw = (query.get("days") or ["14"])[-1]
+        if not raw.isdigit():
+            raise ValueError("days must be an integer")
+        return landings(controller.store.path, repository, days=int(raw), now=self.server.config.clock())
+
+    def _forgejo_landers(self) -> None:
+        """The GitHub accounts of the Forgejo authors the queue landed, as `tauceti_queue.claims_access`
+        last wrote them next to the ledger, for TauCeti's `claims-access` workflow. Served as written:
+        this process holds no Forgejo admin credential and does no attribution itself. 503 until the
+        file exists and is well formed, which the workflow reads as "nothing from Forgejo this run"."""
+        from .claims_access import OUTPUT_NAME, SCHEMA
+
+        controller = self.server.controller
+        if self.server.source_authority is not None or not hasattr(controller, "store"):
+            self._error(404, "claim attribution is unavailable")
+            return
+        try:
+            document = json.loads(pathlib.Path(controller.store.path).with_name(OUTPUT_NAME).read_text())
+        except (OSError, ValueError):
+            document = None
+        if not isinstance(document, dict) or document.get("schema") != SCHEMA:
+            self._error(503, "claim attribution is not available")
+            return
+        self._json(200, document)
+
     def _feed_reply(self, which: str, repo: str, query: dict) -> None:
         if self.server.source_authority is not None:
             self._error(503, "qualified native source feeds are not available")
@@ -717,7 +894,7 @@ class Handler(BaseHTTPRequestHandler):
         source = feeds.feed_source(self.server.controller)
         # Only the native controller guarantees retained, frozen admissions.
         # The legacy JSON schema and imported FeedSource behavior stay intact.
-        headers = {}
+        headers = {"Link": FEED_HELP_LINK}
         if which == "active-batches" and isinstance(source, feeds.ControllerFeedSource):
             headers["TauCeti-Admission"] = "frozen-accepted-head/v1"
         self._call(lambda: self._feed(which, repo, query, source=source), headers=headers)
@@ -834,6 +1011,10 @@ class Handler(BaseHTTPRequestHandler):
 
             if SCHEMA in schemas:
                 kwargs["mixed_capable"] = True
+        revision = body.get("revision")
+        if isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{7,64}", revision):
+            # The code the worker runs: a stalled repair is offered at once to a revision that has not tried it.
+            kwargs["worker_revision"] = revision
         self._call(lambda: self.server.controller.claim_task(self._worker_identity(body), login, **kwargs))
 
     def _task(self, task_id: str, action: str) -> None:
@@ -851,9 +1032,7 @@ class Handler(BaseHTTPRequestHandler):
         controller = self.server.controller
         if action == "renew":
             self._call(
-                lambda: _renewal(
-                    tid, controller.renew_task(tid, token, **self._source_task_kwargs(refresh=True)), controller
-                )
+                lambda: _renewal(tid, controller.renew_task(tid, token, **self._source_task_kwargs(refresh=True)))
             )
         elif action == "release":
             self._call(
@@ -862,6 +1041,8 @@ class Handler(BaseHTTPRequestHandler):
                     token,
                     str(body.get("reason") or "released"),
                     str(body.get("error") or ""),
+                    # A clean preparation's attestation (decision 200), passed only when sent.
+                    **({"notes": body["notes"]} if isinstance(body.get("notes"), dict) else {}),
                     **self._source_task_kwargs(),
                 )
             )
@@ -894,6 +1075,24 @@ class Handler(BaseHTTPRequestHandler):
         self._call(
             lambda: self.server.controller.rebuild_head(repo, identity[0], **self._source_task_kwargs(refresh=True))
         )
+
+    def _admin_evict_native(self) -> None:
+        identity, body = self._authenticated_json()
+        if identity is None or body is None or not self._admin(identity[0]):
+            return
+        if self.server.source_authority is not None:
+            self._error(400, "native-member eviction is for the GitHub-primary controller")
+            return
+        withdraw = body.get("withdraw", [])
+        if (
+            set(body) - {"repo", "withdraw"}
+            or not isinstance(withdraw, list)
+            or not all(isinstance(number, int) and not isinstance(number, bool) and number > 0 for number in withdraw)
+        ):
+            self._error(400, 'body must be {"withdraw": [GitHub PR numbers]} (optional `repo`)')
+            return
+        repo = str(body.get("repo") or next(iter(self.server.config.repositories.values()), ""))
+        self._call(lambda: self.server.controller.evict_native(repo, identity[0], withdraw=withdraw))
 
     def _admin_primary(self) -> None:
         identity, body = self._authenticated_json()
@@ -1006,6 +1205,41 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._call(lambda: controller.request_emergency(repo, pr, identity[0], surface="endpoint", reason=reason))
 
+    def _admin_seed_outputs(self) -> None:
+        """`POST /admin/seed-outputs`: an admin's verified build published under `revision`, listed for batch
+        `batch_id` (`tauceti-queue seed-outputs`, `Controller.record_seeded_outputs`). The seed is recorded
+        under the authenticated login."""
+        identity, body = self._authenticated_json()
+        if identity is None or body is None:
+            return
+        batch_id = body.get("batch_id")
+        revision = body.get("revision")
+        artifacts = body.get("artifacts", 0)
+        if (
+            not isinstance(batch_id, int)
+            or isinstance(batch_id, bool)
+            or batch_id <= 0
+            or not isinstance(revision, str)
+            or not isinstance(artifacts, int)
+            or isinstance(artifacts, bool)
+            or not isinstance(body.get("toolchain", ""), str)
+            or not isinstance(body.get("note", ""), str)
+        ):
+            self._error(400, "`batch_id` must be a positive integer, `revision` a SHA, `artifacts` an integer")
+            return
+        if not self._admin(identity[0]):
+            return
+        self._call(
+            lambda: self.server.controller.record_seeded_outputs(
+                batch_id,
+                revision,
+                identity[0],
+                toolchain=body.get("toolchain", ""),
+                artifacts=artifacts,
+                note=body.get("note", ""),
+            )
+        )
+
     def _admin_import_bors(self) -> None:
         """Bors's state at the cutover: `{"observation": feed, "candidates": journal | [journals], "dry_run", "release_head"}`."""
         identity, body = self._authenticated_json()
@@ -1079,12 +1313,8 @@ class Handler(BaseHTTPRequestHandler):
         self._call(revoke)
 
 
-def _renewal(task_id, result, controller=None) -> dict:  # noqa: E302
-    result = dict(result) if isinstance(result, dict) else {"task_id": task_id, "expires_at": result}
-    policy = getattr(controller, "task_check_policy", None)
-    if callable(policy):
-        result.update(policy(task_id))
-    return result
+def _renewal(task_id, result) -> dict:  # noqa: E302
+    return dict(result) if isinstance(result, dict) else {"task_id": task_id, "expires_at": result}
 
 
 def server_config(config, *, adapter=None, app=None, controller=None) -> ServerConfig:
@@ -1110,7 +1340,14 @@ def server_config(config, *, adapter=None, app=None, controller=None) -> ServerC
         host=config.listen_host,
         port=config.listen_port,
         review_app_id=int(getattr(config, "review_app_id", webhook.REVIEW_APP_ID) or webhook.REVIEW_APP_ID),
+        bump_push_logins=_bump_push_logins(getattr(config, "bump_push_logins", "")),
     )
+
+
+def _bump_push_logins(text: str) -> frozenset:
+    from .bump_push import parse_logins
+
+    return parse_logins(text)
 
 
 def create_server(

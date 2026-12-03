@@ -10,6 +10,10 @@ restarts, revalidated in the background, revocable), the controller
 error mapping (403, 404, 400, 500), the urgent-lane request validation and the emergency endpoints.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
+import dataclasses
 import http.client
 import json
 import sys
@@ -23,7 +27,7 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tests"))
 from queue_feeds import FakeSource  # noqa: E402
 
-from tauceti_queue import feeds, server, webhook  # noqa: E402
+from tauceti_queue import feeds, github_app, server, webhook  # noqa: E402
 from tauceti_queue.github_adapter import PullRequest  # noqa: E402
 from tauceti_queue.ports import GitHubUnavailable  # noqa: E402
 
@@ -73,8 +77,10 @@ class FakeController(FakeSource):
     def set_priority(self, repo, pr, priority):
         self.calls.append(("set_priority", repo, pr, priority))
 
-    def claim_task(self, worker_identity, github_login):
-        self.calls.append(("claim_task", worker_identity, github_login))
+    def claim_task(self, worker_identity, github_login, worker_revision=None):
+        self.calls.append(
+            ("claim_task", worker_identity, github_login, *([worker_revision] if worker_revision else []))
+        )
         if self.fail_with:
             raise self.fail_with
         return {"task": "repair-2650", "claim_token": "t1"} if worker_identity != "idle" else None
@@ -97,8 +103,8 @@ class FakeController(FakeSource):
             retained_ref="refs/x",
         )
 
-    def release_task(self, task_id, claim_token, reason, error=""):
-        self.calls.append(("release_task", task_id, claim_token, reason, error))
+    def release_task(self, task_id, claim_token, reason, error="", **kwargs):
+        self.calls.append(("release_task", task_id, claim_token, reason, error, *kwargs.items()))
 
     def retry_ci(self, repo, actor, *, request_id=None):
         self.calls.append(("retry_ci", repo, actor) if request_id is None else ("retry_ci", repo, actor, request_id))
@@ -127,6 +133,10 @@ class FakeController(FakeSource):
     def request_emergency(self, repo, pr, actor, *, surface, reason=""):
         self.calls.append(("request_emergency", repo, pr, actor, surface, reason))
         return {"accepted": True, "reason": "accepted", "behind": None}
+
+    def record_seeded_outputs(self, batch_id, revision, operator, *, toolchain="", artifacts=0, note=""):
+        self.calls.append(("record_seeded_outputs", batch_id, revision, operator, toolchain, artifacts, note))
+        return {"seeded": True, "batch_id": batch_id, "revision": revision, "operator": operator}
 
     def cancel_emergency(self, repo, pr, actor, *, surface):
         self.calls.append(("cancel_emergency", repo, pr, actor, surface))
@@ -235,6 +245,33 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/nope")[0], 404)
         self.assertEqual(self.request("POST", "/nope", {})[0], 404)
 
+    def test_the_bors_hostname_says_bors_is_retired_and_points_to_the_live_views(self):
+        def fetch(method, path):
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            connection.request(method, path)
+            response = connection.getresponse()
+            result = (response.status, dict(response.getheaders()), response.read())
+            connection.close()
+            return result
+
+        for path in ("/", "/repositories/1", "/repositories/1/"):
+            status, headers, body = fetch("GET", path)
+            self.assertEqual((status, headers["Content-Type"]), (200, "text/html; charset=utf-8"), path)
+            self.assertIn(b"Bors is retired", body)
+            self.assertIn(b"<code>gerat r+</code>", body)
+            self.assertIn(server.LIVE_QUEUE_URL.encode(), body)
+        status, headers, body = fetch("HEAD", "/")
+        self.assertEqual((status, body), (200, b""))
+        status, headers, _ = fetch("GET", "/batches/1453")
+        self.assertEqual((status, headers["Location"]), (302, "https://taucetiproject.org/ci/#queue?batch=1453"))
+        self.assertEqual(fetch("GET", "/batches/x")[0], 404)
+        self.assertEqual(fetch("GET", "/repositories/1/other")[0], 404)
+        # The feeds keep their JSON and gain only a help link.
+        for path in ("/repositories/1/active-batches?base=main", "/repositories/1/candidates?base=main"):
+            status, headers, body = fetch("GET", path)
+            self.assertEqual((status, headers["Link"]), (200, server.FEED_HELP_LINK), path)
+            self.assertIsInstance(json.loads(body), dict)
+
     def test_status(self):
         status, body = self.request("GET", "/status")
         self.assertEqual(status, 200)
@@ -243,6 +280,38 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(body["started_at"], "2026-11-04T07:06:39Z")
         self.assertEqual(body["github"], {"requests": 12, "rate_limit_remaining": 4800})
         self.assertEqual(set(body["webhooks"]), {"received", "duplicates", "ignored"})
+
+    def test_status_summary_omits_bulk_sections_and_waits_briefly(self):
+        full = {
+            "queue": {"approved_waiting": 3},
+            "settings": {"insertion_age_window": 16},
+            "head": {"id": 7, "stall": None, "task": {"diagnostics": ["x" * 3_000_000]}},
+            "alerts": ["x"],
+            "tasks": [{"diagnostics": "big"}],
+            "waiting": {"inputs": []},
+            "open_batches": [],
+            "snapshot": True,
+            "stale_seconds": 4.0,
+        }
+
+        def status(*, wait=None):
+            self.controller.status_waits.append(wait)
+            return dict(full)
+
+        with patch.object(self.controller, "status", status):
+            status, body = self.request("GET", "/status/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.controller.status_waits[-1], server.HEALTHZ_LOCK_WAIT_SECONDS)
+        self.assertEqual(
+            body,
+            {
+                "settings": {"insertion_age_window": 16},
+                "head": {"id": 7, "stall": None},
+                "alerts": ["x"],
+                "snapshot": True,
+                "stale_seconds": 4.0,
+            },
+        )
 
     def test_frozen_admission_header_only_for_native_observation(self):
         def fetch(path):
@@ -393,6 +462,16 @@ class ServerTest(unittest.TestCase):
     def bearer(self, token):
         return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
+    def test_a_claim_passes_the_worker_revision_for_stall_detection(self):
+        revision = "0123456789abcdef0123456789abcdef01234567"
+        body = {"worker": "w1", "revision": revision}
+        self.assertEqual(self.request("POST", "/tasks/claim", body, self.bearer("ghp_worker"))[0], 200)
+        self.assertEqual(self.controller.calls[-1], ("claim_task", "w1", "worker-login", revision))
+        for bad in ("unknown", "x" * 40, 7, None):
+            body = {"worker": "w1", "revision": bad}
+            self.assertEqual(self.request("POST", "/tasks/claim", body, self.bearer("ghp_worker"))[0], 200)
+            self.assertEqual(self.controller.calls[-1], ("claim_task", "w1", "worker-login"))
+
     def test_worker_endpoints_need_a_github_token(self):
         self.assertEqual(self.request("POST", "/tasks/claim", {"worker": "w1"})[0], 401)
         self.assertEqual(self.request("POST", "/tasks/claim", {"worker": "w1"}, self.bearer("ghp_bad"))[0], 401)
@@ -406,16 +485,6 @@ class ServerTest(unittest.TestCase):
         status, body = self.request("POST", "/tasks/17/renew", {"claim_token": "t1"}, self.bearer("ghp_worker"))
         self.assertEqual((status, body), (200, {"task_id": 17, "expires_at": 1_793_776_000.0}))
         self.assertEqual(self.controller.calls[-1], ("renew_task", 17, "t1"))
-        with patch.object(
-            self.controller,
-            "task_check_policy",
-            create=True,
-            return_value={"checks_owner": "staging", "renew_after": 15},
-        ):
-            status, renewed = self.request("POST", "/tasks/17/renew", {"claim_token": "t1"}, self.bearer("ghp_worker"))
-        self.assertEqual(status, 200)
-        self.assertEqual(renewed["checks_owner"], "staging")
-        self.assertEqual(renewed["renew_after"], 15)
         self.assertEqual(self.request("POST", "/tasks/17/renew", {}, self.bearer("ghp_worker"))[0], 400)
         status, body = self.request("POST", "/tasks/17/renew", {"claim_token": "stale"}, self.bearer("ghp_worker"))
         self.assertEqual((status, body), (409, {"error": "claim-expired", "detail": "the claim expired"}))
@@ -443,6 +512,17 @@ class ServerTest(unittest.TestCase):
             204,
         )
         self.assertEqual(self.controller.calls[-1], ("release_task", 17, "t1", "inference_unavailable", "429"))
+        note = {"attestation": {"tip": "c" * 40}}
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/tasks/17/release",
+                {"claim_token": "t1", "reason": "prepared_clean", "error": "", "notes": note},
+                self.bearer("ghp_worker"),
+            )[0],
+            204,
+        )
+        self.assertEqual(self.controller.calls[-1], ("release_task", 17, "t1", "prepared_clean", "", ("notes", note)))
         self.assertEqual(
             self.request(
                 "POST", "/tasks/inference", {"worker": "w1", "ok": False, "error": "credits"}, self.bearer("ghp_worker")
@@ -601,6 +681,24 @@ class ServerTest(unittest.TestCase):
         self.assertEqual((status, reply["cancelled"]), (200, True))
         self.assertEqual(self.controller.calls[-1], ("cancel_emergency", TAUCETI, 42, "kim-em", "endpoint"))
 
+    def test_seed_outputs_needs_an_admin_and_records_the_login(self):
+        body = {"batch_id": 1492, "revision": "5" * 40, "toolchain": "leanprover/lean4:v4.37.0-rc1", "artifacts": 3}
+        self.assertEqual(self.request("POST", "/admin/seed-outputs", body)[0], 401)
+        self.assertEqual(self.request("POST", "/admin/seed-outputs", body, self.bearer("ghp_worker"))[0], 403)
+        for bad in ({"batch_id": "1492"}, {"batch_id": True}, {"batch_id": 0}, {"revision": 5}, {"artifacts": "3"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(
+                    self.request("POST", "/admin/seed-outputs", dict(body, **bad), self.bearer("ghp_kim"))[0], 400
+                )
+        status, reply = self.request(
+            "POST", "/admin/seed-outputs", dict(body, note="bump lead"), self.bearer("ghp_kim")
+        )
+        self.assertEqual((status, reply["seeded"], reply["operator"]), (200, True, "kim-em"))
+        self.assertEqual(
+            self.controller.calls[-1],
+            ("record_seeded_outputs", 1492, "5" * 40, "kim-em", "leanprover/lean4:v4.37.0-rc1", 3, "bump lead"),
+        )
+
     def test_import_bors_and_reconcile_approvals_endpoints(self):
         feed = {"schema": "tauceti-bors.observation/v1", "repo": TAUCETI, "batches": []}
         self.assertEqual(self.request("POST", "/admin/import-bors", {"observation": feed})[0], 401)
@@ -663,6 +761,94 @@ class ServerTest(unittest.TestCase):
             self.assertTrue(poller.requested)
         finally:
             self.server.poller = None
+
+
+class LocalWorkerBearer(ServerTest):
+    """A co-located repair worker authenticates with a bearer signed by the App's private key."""
+
+    CREDENTIALS = github_app.AppCredentials(
+        app_id=5607007, slug="tauceti-queue", installation_id=178451644, private_key_pem=b"key", webhook_secret=b""
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        credentials = cls.CREDENTIALS
+        original = FakeAdapter.__init__
+
+        class AppAdapter(FakeAdapter):
+            def __init__(self):
+                original(self)
+                self.tokens["ghp_impostor"] = ("tauceti-queue[bot]", 9)
+
+            def app_credentials(self):
+                return credentials
+
+        cls.controller = FakeController()
+        cls.adapter = AppAdapter()
+        cls.clock = [1_793_775_999.0]
+        config = server.ServerConfig(
+            webhook_secret=SECRET,
+            repositories={1: TAUCETI},
+            adapter=cls.adapter,
+            host="127.0.0.1",
+            port=0,
+            revision="abc123",
+            clock=lambda: cls.clock[0],
+        )
+        cls.server = server.create_server(cls.controller, config)
+        cls.port = cls.server.server_address[1]
+        server.serve_in_thread(cls.server)
+
+    def local(self, *, at=None, credentials=None):
+        issued = self.clock[0] if at is None else at
+        return self.bearer(github_app.local_worker_bearer(credentials or self.CREDENTIALS, issued))
+
+    def test_the_worker_endpoints_accept_it_as_the_app_without_asking_github(self):
+        lookups, admin_checks = self.adapter.lookups, self.adapter.admin_checks
+        status, body = self.request("POST", "/tasks/claim", {"worker": "w1"}, self.local())
+        self.assertEqual((status, body["task"]), (200, "repair-2650"))
+        self.assertEqual(self.controller.calls[-1], ("claim_task", "w1", "tauceti-queue[bot]"))
+        status, _ = self.request("POST", "/tasks/7/renew", {"claim_token": "t1"}, self.local(at=self.clock[0] - 299))
+        self.assertEqual(status, 200)
+        self.assertEqual((self.adapter.lookups, self.adapter.admin_checks), (lookups, admin_checks))
+
+    def test_admin_endpoints_refuse_it(self):
+        admin_checks = self.adapter.admin_checks
+        for path, body in (
+            ("/admin/settings", {"insertion_age_window": 8}),
+            ("/admin/urgent", {"repo": TAUCETI, "pr": 42}),
+            ("/admin/retry-ci", {}),
+            ("/admin/revoke-identity", {"login": "kim-em"}),
+            ("/admin/primary", {"primary": "github"}),
+            ("/admin/rebuild-head", {}),
+            ("/admin/evict-native", {"withdraw": [1]}),
+            ("/admin/emergency", {"repo": TAUCETI, "pr": 42, "reason": "r"}),
+            ("/admin/emergency-cancel", {"repo": TAUCETI, "pr": 42}),
+            ("/admin/import-bors", {"observation": {}}),
+            ("/admin/reconcile-approvals", {}),
+        ):
+            status, answer = self.request("POST", path, body, self.local())
+            self.assertEqual(status, 403, (path, answer))
+        self.assertEqual(self.controller.calls, [])
+        self.assertEqual(self.adapter.admin_checks, admin_checks, "no GitHub admin read is spent on it")
+
+    def test_stale_future_or_forged_bearers_and_impostor_tokens_are_refused(self):
+        other = dataclasses.replace(self.CREDENTIALS, private_key_pem=b"another key")
+        for headers in (
+            self.local(at=self.clock[0] - 301),
+            self.local(at=self.clock[0] + 61),
+            self.local(credentials=other),
+            self.bearer(github_app.LOCAL_WORKER_PREFIX + "1793775999.00"),
+            self.bearer(github_app.LOCAL_WORKER_PREFIX + "x.y"),
+            self.bearer("ghp_impostor"),
+        ):
+            self.assertEqual(self.request("POST", "/tasks/claim", {"worker": "w1"}, headers)[0], 401, headers)
+        self.assertEqual(self.controller.calls, [])
+
+    def test_a_server_without_app_credentials_refuses_it(self):
+        auth = server.BearerAuth(FakeAdapter(), ttl=60, clock=lambda: self.clock[0])
+        header = "Bearer " + github_app.local_worker_bearer(self.CREDENTIALS, self.clock[0])
+        self.assertIsNone(auth.resolve(header))
 
 
 class PersistentIdentities(unittest.TestCase):

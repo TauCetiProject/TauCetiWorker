@@ -26,7 +26,62 @@ same private process lock.
 in the existing admission ledger. It does not approve native inputs or mutate
 Forgejo. GitHub admissions, worker claims, builds and landings continue through
 the existing queue. Native discovery errors appear in status without stopping
-GitHub discovery. `admit` enables native inputs in that same queue, including
+GitHub discovery. The poller lists every open Forgejo PR at most once per
+`approval_poll_interval_seconds` (or at once when discovery is requested, for
+example by re-enabling Forgejo admission), and spends the passes in between,
+each bounded by `reconcile_interval_seconds`, on evaluations. Each of those
+passes first lists, newest first, only the open PRs Forgejo updated since the
+newest update time already seen (less two minutes, and less the length of the
+last full listing), so a new PR, push, label or comment is seen within a pass;
+a recent listing that needs more than four pages of 50 asks for a full listing
+instead. Editing a comment does not change a Forgejo PR's update time (the review bot
+edits its scoreboard in place), so each of those passes also reads the
+repository's comment feed for comments created or edited since its last read
+(the position is kept across restarts, and moves only after a complete read)
+and evaluates again any settled PR with a new scoreboard or recovery request or
+an edited comment. Evidence neither shows is rechecked
+`forgejo_recheck_seconds` (default 6 hours) after a PR's last evaluation. The
+runtime setting `forgejo_recent_listing` (default true) turns the recent
+listings and the comment feed off.
+In `admit` mode the comment feed also carries `self-tested` requests, read as
+TauCeti's GitHub `labels-from-comments` workflow reads them: a standalone,
+unindented `self-tested` or `-self-tested` line, the last one winning, in a
+comment created since the feed's last position and never edited (the feed shows
+only the current body, so an edited comment is not a request; repost instead),
+and never in a review scoreboard. Each such comment becomes one
+`self_tested_request` outbox entry, keyed by the comment, which applies or
+removes the label as the queue's publisher only if the commenter is the PR's
+current author, and adds it only while the PR is open. The queue records each
+commenter's newest request per PR, so an older entry performed later (a retry,
+or a comment the feed found late) reports `superseded` and changes nothing. This is how a contributor fleet, whose account cannot edit
+Forgejo labels, declares local verification.
+With `forgejo_commands_enabled` on (default off, decision 263), the comment feed also carries
+queue commands: a comment created since the feed's last position, never edited, not a
+scoreboard and not from the queue's own account (`publisher_id`), with a `gerat ...` or
+`bors ...` line as `commands.parse` reads it on GitHub. Each becomes one `queue_command`
+outbox entry keyed by the comment, so a comment read again or edited later never runs twice.
+The entry reads the live PR and the commenter's permission before any effect, so a failed read
+retries cleanly; once effects start it is marked started and never runs again, even if its reply
+fails. An entry older than a command on the same PR that has already run reports `superseded`
+and does nothing, so a retry can never undo a newer command.
+Performing it runs the comment through `commands.run_comment` exactly as a GitHub comment is
+run, with the same replies. The permission is the commenter's Forgejo repository permission,
+read by the account ID the comment carries (`ForgejoSourceAdapter.repository_permission`), never
+by a GitHub login of the same name: `write`, `admin` or `owner` may approve, unapprove and set
+priority, and `admin` or `owner` counts as a repository admin (emergency requests, and the
+merge base recorded with an admin approval). An approval made this way is a person's approval
+(`issue_comment` evidence) like one made on GitHub. It still cannot carry a Forgejo PR outside
+the native path policy into a batch: such a PR waits, as before, with
+`require GitHub primary and a GitHub-only batch`; open those changes on GitHub.
+Because mixed
+landing freezes a contribution at admission, an approved Forgejo input is read
+once more just before it joins a batch: unless the PR still shows the listed
+facts admission evaluated (head, state, labels, body, update time, comment
+count) and the merge base it was reviewed against, and unless its review, read
+and judged once more, still admits the same scoreboard, the insertion is held
+and the PR is evaluated again, and a blocking
+label (`hold`, `wip` and the others approval refuses) holds it while it stays.
+`admit` enables native inputs in that same queue, including
 qualified repair tasks and exact candidate CI. Pause new native acceptance with
 the authenticated runtime setting, keeping `forgejo_mode = "admit"`:
 
@@ -53,8 +108,6 @@ private regular files as required by the existing control-policy loader.
   "schema": "tauceti-queue.mixed-sources/v1",
   "github": {"forge": {"kind": "github", "url": "https://github.com"}, "name": "team/Math", "id": 101},
   "forgejo": {"forge": {"kind": "forgejo", "url": "https://git.example.org"}, "name": "team/Math", "id": 41},
-  "authority_generation": "11111111111111111111111111111111",
-  "reviewer_ids": [3],
   "publisher_id": 4,
   "source_token_file": "/home/operator/.config/tauceti-queue/native-source-token",
   "execution": {
@@ -70,19 +123,20 @@ private regular files as required by the existing control-policy loader.
 }
 ```
 
-Observation needs only the schema, source identities, reviewer/publisher IDs and
-source token path. Admission additionally requires execution and mirror roles.
+Observation needs only the schema, source identities, publisher ID and
+source token path. Older profiles' `reviewer_ids` and `authority_generation`
+keys are accepted and ignored. Admission additionally requires execution and mirror roles.
 `check-config` validates the profile shape; it does not prove enabled-mode
 readiness. Startup also validates policy/configuration bytes, stored source
-bindings, authority history, credentials and remote repository identities.
+bindings, credentials and remote repository identities.
 Execution-main selection happens when preparing a new CI request, so an
 execution outage or invalid new caller does not prevent the service from
 starting and serving existing work. Request preparation reports and retries
 the execution error through the existing CI freeze-error path.
 Validate an enabled configuration against a disposable queue before applying it
 to the live service. A configuration check alone is insufficient for rollout.
-The source account needs repository access sufficient for current native
-publisher ACL checks. In admission mode its authenticated native ID must match
+The source account needs repository access sufficient to read the
+repository permissions of commit-status creators. In admission mode its authenticated native ID must match
 `publisher_id` before source publication or retention. Protect the native CI
 retention namespace for that actor. The protected-main writer must use a
 separate actor and token. The GitHub execution App role is repository-ID-scoped
@@ -90,72 +144,25 @@ with `contents:write, actions:write`; the follower mirror uses its separate
 `contents:write, workflows:write` role. No role is inferred from `gh` login or a
 similarly named account on the other host.
 
-Native review admission uses the existing revision-bound native publication
-protocol, including immutable status receipts, current publisher ACLs, body
-hashes and recovery holds. Ordinary scoreboards alone do not authorize admission:
-Forgejo writers can edit another author's comment. Managed native reviewers use
-the common Review publisher with
-`tauceti_worker.native_review_publisher:QueueReviewPublisher`. Provision a private
-`~/.config/tauceti-forgejo/review-publication.json` on the publishing host:
+Native review admission is the same as GitHub's. The shared review policy
+counts the newest completed scoreboard for the current head and merge base,
+whoever posted it; the hard boundary is CI, scope, the axiom audit and
+bump-guard. Reviewers publish with the common Review poster, as on GitHub, and
+older boards carrying a `tauceti-source:v2` provenance block still count. Only
+recovery holds are author-bound: a `Merge-queue recovery for head` comment
+counts from `publisher_id`, as GitHub counts it from the queue's bot logins.
 
-```json
-{
-  "schema": "tauceti-native-review-publisher/v1",
-  "publishers": {
-    "source": {"forge": {"kind": "forgejo", "url": "https://forge.example"}, "name": "team/Math", "id": 41},
-    "generation": "<effective publisher generation from the queue profile>",
-    "reviews": [7], "statuses": [8], "recoveries": [8]
-  },
-  "publisher_host_id": "<publishing host /etc/machine-id>",
-  "ledger": "/home/operator/.local/state/tauceti/native-review-publications/outbox.sqlite3"
-}
-```
+Forgejo, like GitHub, accepts `POST /repos/{owner}/{repo}/statuses/{sha}` only
+from users with write access to the repository's code. Forgejo Actions also
+posts statuses, as its system user, for any workflow a PR brings, under a
+context the workflow names. A native `build`, `scope`, `bump-guard` or
+`self-tested/*` status therefore counts only if its creator currently has
+write, admin or owner permission. Mixed admission ignores native statuses
+altogether and requires exact candidate CI.
 
-Project only `MixedProfile.publishers().record()` from the queue's current policy;
-this file needs no queue execution, mirror or main-writer credentials. The worker
-uses its existing source token and automatically selects the backend inside native
-rounds when this profile exists. Managed fleet services should explicitly set
-`TAUCETI_NATIVE_REVIEW_POLICY` to keep publication configured if the file becomes
-unavailable; publication then fails closed. Its directory must be owned by the
-operator with mode `0700`, the file must have mode `0600`, and its path must contain
-no symlinks. Other repositories must select their policy explicitly; the default
-is only for canonical Tau Ceti. Optional `publisher_host_id` prevents accidentally
-copying the authority to a different host with an independent allocator.
-The Review engine must report native publication protocol 2; Worker probes this
-before review inference. Ordinary standalone Review comments remain discussion
-unless a trusted backend is configured.
-
-Distribute an updated projection whenever queue publisher authority changes.
-Authority generations are random, not ordered; differing historical CI receipts
-cannot identify which policy is current. Verify the host projection against the
-queue's authoritative profile during deployment and trust changes.
-
-All reviewers of this source must share the single durable outbox and its sequence
-allocator on the publishing host. Keep this host as the publication authority until
-an equally durable shared allocator is deployed for multiple publishing hosts.
-Verdicts use the existing `ForgejoSourceAdapter.prepare_publication` / `publish`
-protocol. Before inference the backend validates the source, actor and local
-policy and reserves an ordered run with a nonce. Common Review retains this opaque
-reservation with the paid body. A delayed older output cannot obtain a newer
-sequence merely by retrying after another worker publishes. No extra early
-scoreboard is posted, so unchanged-review behavior stays shared with GitHub.
-
-Intents freeze before remote writes; common Review recovery retries the same paid
-output and intent. Both Worker survey and Review handoff read receipt-selected
-boards. Immutable history is retained, and superseded output cannot revive an
-older verdict. Periodic integrity checks use per-PR locks, bounded sweeps and
-bounded repair attempts, including after scratch cleanup. Repairs remain within
-the original run's sequence interval, before later runs. Retained negative facts
-are delivered even if the PR closes or moves to another head. Repeated damage,
-sequence conflicts and unsupported outbox versions require operator repair.
-Never bypass this gate to make a canary enter the queue.
-
-The explicit `authority_generation` is a fresh nonzero 128-bit value; rotate it
-when changing native review authority and never reuse a retired generation.
-Credential-path, caller, mirror and review-authority changes preserve paid repair
-claims, which bind to the enrolled repositories, queue epoch and CI scope.
-Landing always rechecks current review authority. A trust change can require fresh publication of the retained review;
-it does not require paying for the review again.
+Credential-path, caller and mirror changes preserve paid repair claims, which
+bind to the enrolled repositories, queue epoch and CI scope. Landing always
+rechecks the current review verdict.
 
 The execution policy must enroll both exact repository identities in its
 `member_sources` array. Its `source` is the Forgejo **retention** repository;
@@ -232,9 +239,9 @@ primary; otherwise every rule below is off.
   under `scripts/` changes Lake build inputs: it gets no cache hit and the next
   head waits for its base cache to be published.
 - **No repair.** A control-file input gets `no_repair`, which no label event
-  clears. Repair agents never edit it: a failing lane head is handled by the
-  ordinary escalation (attribution, withdrawal, bisection), and a repair may only
-  empty a member, which the queue then withdraws as `problem-anticipated`. The
+  clears. Repair agents never edit it: a failing lane head goes to repair like
+  any other, and a repair may only empty a member, which the queue then
+  withdraws as `problem-anticipated`. The
   withdrawal comment says the queue does not edit control files.
 
 Status shows `lane` on every open batch and on the head, `control` on each
@@ -325,3 +332,23 @@ integration, not an operational intake pause. Without native access, retained
 native batches wait for source recovery; a native-primary ledger requires its
 active mixed configuration. Production enablement, hosted mixed CI/landing
 evidence and production primary changes remain separate rollout actions.
+
+### Landing GitHub work while Forgejo is unavailable
+
+Under GitHub primary, a batch with no Forgejo member and no earlier
+source-candidate attempt dispatches and lands through GitHub alone; a batch with
+a Forgejo member needs Forgejo for both. When Forgejo cannot be used, hold
+Forgejo inputs out of insertion, then break apart the batches that hold them:
+
+```sh
+tauceti-queue settings set forgejo_placement_enabled false
+# POST /admin/evict-native (repository admin), body {} or {"withdraw": [<GitHub PR>, ...]}
+```
+
+`/admin/evict-native` removes every live batch (head and open) with an active
+Forgejo member or a named GitHub PR; all their members wait again at their
+original age with their approvals, and their repair edits are discarded. GitHub
+inputs are inserted into new GitHub-only batches; batches already GitHub-only
+are kept. A named PR is cancelled as `bors r-` would. It is refused while
+`forgejo_placement_enabled` is true. Once Forgejo works again, set it to `true`
+and the waiting Forgejo inputs are inserted as usual.

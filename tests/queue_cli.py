@@ -10,6 +10,9 @@ real process: `serve` in fallback mode answering /status, /healthz and /settings
 admin writes, verified by `status --expect-revision`, then stopped cleanly by SIGTERM.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import io
 import json
@@ -29,6 +32,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from tauceti_queue import __main__ as cli  # noqa: E402
+from tauceti_queue import build_progress  # noqa: E402
 from tauceti_queue import config as cfg  # noqa: E402
 from tauceti_queue import runtime as rt  # noqa: E402
 
@@ -259,12 +263,126 @@ class StatusCommand(Base):
         args = cli.build_parser().parse_args(["status", "--url", "http://queue.local:1/"])
         with captured() as (out, _err):
             self.assertEqual(cli.cmd_status(args, fetch=fetch), 0)
-        self.assertEqual(calls, ["http://queue.local:1/status"])
+        # The in-progress head's public build report is looked up too; this one is not a manifest.
+        self.assertEqual(calls, ["http://queue.local:1/status", build_progress.MANIFEST])
         self.assertIn("head: batch 1 v6", out.getvalue())
+        self.assertNotIn("build: ", out.getvalue())
         args = cli.build_parser().parse_args(["status", "--url", "http://queue.local:1", "--json"])
         with captured() as (out, _err):
             self.assertEqual(cli.cmd_status(args, fetch=fetch), 0)
         self.assertEqual(json.loads(out.getvalue())["head"]["id"], 1)
+
+    def test_head_build_progress_from_the_public_job_report(self):
+        scope = "a" * 64
+        path = f"/v1/operations/objects/{scope}/{'b' * 64}.json"
+        manifest = {"schema": "tauceti.operations.manifest/v1", "scope": scope, "domains": {"jobs": {"url": path}}}
+        report = {
+            "coverage": "untrusted_counters_trusted_reporter",
+            "observed_at": "2026-11-04T23:59:00Z",
+            "phase": "build",
+            "completed_modules": 25433,
+            "last_module": "TauCeti.Private",
+            "completed_tasks": 103917,
+            "total_tasks": 113955,
+            "tasks_per_minute": 850.4,
+            "estimated_total_tasks": 120000,
+            "estimate_source": {"run_id": "7", "job_class": "staging_build", "total_tasks": 120000},
+        }
+        run = {"run_id": "41934607574", "run_attempt": 1, "active": True}
+        pages = {
+            "root": {"job_pages": [{"url": path}, {"url": path}]},
+            "page": {
+                "records": [
+                    {**run, "name": "pick", "progress": {"coverage": "steps_only"}},
+                    {**run, "run_attempt": 2, "progress": dict(report, completed_tasks=1)},
+                    {**run, "name": "sandboxed-build", "progress": report},
+                ]
+            },
+        }
+        calls = []
+
+        def fetch(url, **_kwargs):
+            calls.append(url)
+            if url.endswith("/status"):
+                return json.loads(json.dumps(FIXTURE))
+            if url == build_progress.MANIFEST:
+                return manifest
+            return pages["root" if len(calls) == 3 else "page"]
+
+        args = cli.build_parser().parse_args(["status", "--url", "http://q"])
+        with captured() as (out, _err), mock.patch.object(rt, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            self.assertEqual(cli.cmd_status(args, fetch=fetch), 0)
+        self.assertEqual(len(calls), 4, "the first page held the run, so later pages are not read")
+        self.assertIn(
+            "  build: phase build, 103,917 jobs done, ~87% of ~120.0k jobs (from last staging run), 850/min,"
+            " ETA ~05 Nov 11:17 AEDT\n",
+            out.getvalue(),
+        )
+        self.assertNotIn("Private", out.getvalue())
+        text = build_progress.text(
+            dict(report, phase="lint-env", completed_tasks=113955, tasks_per_minute=None), NOW.timestamp() + 600
+        )
+        self.assertEqual(text, "build: phase environment lint, 113,955 jobs done, reported 11m ago")
+        # Without an estimate, or once the build passes it, only the done count and rate remain:
+        # Lake's own growing total is never used as a denominator.
+        for estimate in (None, 100000):
+            self.assertEqual(
+                build_progress.text(dict(report, estimated_total_tasks=estimate), NOW.timestamp()),
+                "build: phase build, 103,917 jobs done, 850/min",
+            )
+        self.assertEqual(
+            build_progress.text(dict(report, completed_tasks=None), NOW.timestamp()),
+            "build: phase build, 25,433 TauCeti modules built",
+        )
+        self.assertIsNone(build_progress.text({"observed_at": "2026-11-04T23:59:00Z"}, NOW.timestamp()))
+        self.assertEqual(
+            build_progress.text(
+                build_progress.reported(dict(report, completed_tasks=100, tasks_per_minute=1e-300)), NOW.timestamp()
+            ),
+            "build: phase build, 100 jobs done, ~0% of ~120.0k jobs (from last staging run), 0/min",
+        )
+        # A build job already finished while its run continues can sit behind terminal-only pages.
+        terminal = {"records": [{"run_id": "1", "active": False}]}
+        documents = iter([manifest, pages["root"], terminal, pages["page"]])
+        self.assertEqual(
+            build_progress.lookup("41934607574", 1, lambda *_a, **_k: next(documents))["completed_tasks"], 103917
+        )
+
+    def test_requests_name_their_client_because_ci_data_refuses_urllibs_default(self):
+        seen = []
+
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def urlopen(request, timeout=None):
+            seen.append(request.get_header("User-agent"))
+            return Response(b"{}")
+
+        with mock.patch.object(cli.urllib.request, "urlopen", urlopen):
+            self.assertEqual(cli.fetch_json(build_progress.MANIFEST, timeout=3), {})
+        self.assertEqual(seen, [cli.USER_AGENT])
+        self.assertNotIn("urllib", cli.USER_AGENT.lower())
+
+    def test_unavailable_build_progress_leaves_the_running_step(self):
+        for failure in (ConnectionRefusedError("down"), RuntimeError("HTTP 500"), {"schema": "other"}):
+
+            def fetch(url, failure=failure, **_kwargs):
+                if url.endswith("/status"):
+                    return json.loads(json.dumps(FIXTURE))
+                if isinstance(failure, Exception):
+                    raise failure
+                return failure
+
+            args = cli.build_parser().parse_args(["status", "--url", "http://q"])
+            with self.subTest(failure=failure), captured() as (out, _err):
+                self.assertEqual(cli.cmd_status(args, fetch=fetch), 0)
+                self.assertIn("ci run 41934607574", out.getvalue())
+                self.assertNotIn("build: ", out.getvalue())
 
     def test_default_url_comes_from_the_configuration(self):
         path = self.config_file()
@@ -273,7 +391,7 @@ class StatusCommand(Base):
         args = cli.build_parser().parse_args(["status", "--config", str(path)])
         with captured():
             cli.cmd_status(args, fetch=lambda url, **_: seen.append(url) or FIXTURE)
-        self.assertEqual(seen, [f"http://127.0.0.1:{port}/status"])
+        self.assertEqual(seen[0], f"http://127.0.0.1:{port}/status")
 
     def test_expected_revision(self):
         parser = cli.build_parser()
@@ -302,7 +420,7 @@ class StatusCommand(Base):
             args = cli.build_parser().parse_args(["status", "--url", "http://q", "--wait", "30"])
             with captured():
                 self.assertEqual(cli.cmd_status(args, fetch=fetch), 0)
-        self.assertEqual(len(attempts), 3)
+        self.assertEqual(len([url for url in attempts if url.startswith("http://q")]), 3)
         args = cli.build_parser().parse_args(["status", "--url", "http://q"])
         with captured() as (_out, err):
             self.assertEqual(cli.cmd_status(args, fetch=mock.Mock(side_effect=ConnectionRefusedError("down"))), 1)
@@ -354,6 +472,24 @@ class EmergencyCommand(Base):
             args = parser.parse_args(["emergency", "TauCetiProject/TauCeti", "x", "--url", "http://q", "--token", "t"])
             self.assertEqual(cli.cmd_emergency(args, fetch=fetch), 2)
         self.assertIn("positive integer", err.getvalue())
+
+    def test_emergency_waits_out_a_long_controller_lock_and_reports_a_lost_answer(self):
+        timeouts = []
+
+        def fetch(url, method="GET", body=None, token=None, timeout=10, **_kwargs):
+            timeouts.append(timeout)
+            if len(timeouts) > 1:
+                raise TimeoutError("timed out")
+            return {"accepted": True}
+
+        parser = cli.build_parser()
+        argv = ["emergency", "TauCetiProject/TauCeti", "42", "--url", "http://q", "--token", "t"]
+        with captured():
+            self.assertEqual(cli.cmd_emergency(parser.parse_args(argv), fetch=fetch), 0)
+        self.assertGreaterEqual(timeouts[0], 600, "a landing can hold the controller lock for minutes")
+        with captured() as (_out, err):
+            self.assertEqual(cli.cmd_emergency(parser.parse_args(argv), fetch=fetch), 1)
+        self.assertIn("may still apply the request", err.getvalue())
 
 
 class SettingsCommand(Base):
@@ -409,7 +545,7 @@ class SettingsCommand(Base):
             elif isinstance(initial, int):
                 raw, expected = str(initial + 1), initial + 1
             else:
-                raw, expected = f"{initial}-x", f"{initial}-x"
+                raw = expected = f"{initial}-x" if initial else "x"  # "-x" would read as an option
             fetch = mock.Mock(return_value={"settings": {key: expected}})
             with self.subTest(key=key), captured():
                 args = parser.parse_args(["settings", "--url", "http://q", "set", key, raw, "--token", "t"])

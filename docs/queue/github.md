@@ -93,7 +93,7 @@ accepts a status only when it names the candidate's own run (a status from anoth
 attempt, or a `pull_request` event on a member branch is not the candidate's verdict). The attempt
 passes only when all three are bound and `success`; a red `scope` or `bump-guard` beside a green
 `build` is a source failure of the head carrying the status description (a restricted path without a
-current admin approval, an oversized diff, a new file over 1000 lines, a failed pin validation), and a
+current admin approval, an oversized diff, a new file over 1250 lines, a failed pin validation), and a
 completed run with an absent, pending or unbound `build` status is observed again for
 `LOG_GRACE_SECONDS` (600 seconds) before it counts as infrastructure failure. The same grace
 applies to a green `build` with companion verdicts still missing. The completion timestamp is frozen
@@ -121,7 +121,7 @@ and mapped to the controller's records, dicts with `kind`, `module`, `message` a
 | log line | kind |
 | --- | --- |
 | `TauCeti/A/B.lean:12:3: error: ...`, `error: TauCeti/A/B.lean:12:3: ...` | `compiler` on `TauCeti.A.B` |
-| `audit-driver: import TauCeti.X failed, environment already contains '...' from TauCeti.Y` | `audit` on both modules |
+| `audit-driver: import TauCeti.X failed, environment already contains '...' from M` | `audit` on `TauCeti.X`, and on `M` when it is a project module |
 | `duplicate-declarations: name is declared in both M and N` | `audit` on the project modules |
 | `LINT-ENV-LOCATIONS {...}` (the environment linter's JSON) | `lint` on the defining path, `unknown` kept |
 | `Some required targets logged failures:` then `- TauCeti.A.B` | `compiler` per target, only when nothing was located |
@@ -130,7 +130,13 @@ Infrastructure findings (`kind == "infrastructure"`, with a `reason`) come from 
 `cancelled`, `timed_out`, `startup_failure`, `action_required` or `stale` run, a cancelled or
 timed-out job, a failed `finalize-merge-group-build` job (the `build` status may be missing), a lost
 runner named in the log, an unavailable log, or a completed failure with no status published. The
-controller uses those alone for classification and hands the rest to the repair task unchanged.
+controller uses those alone for classification and hands the rest to the repair task unchanged. The
+finalizer exits nonzero after it posts a failed `build` status, so once that status is bound to the
+run the finalizer's own finding is ignored: a bound `build=failure` with no other infrastructure
+finding is a source failure, repaired from the parsed findings or, when none parse, from the status.
+The exception is the finalizer's `sandboxed merge-group build did not complete`, which it posts when the
+`sandboxed-build` job produced no build-state (its runner died, or the job was cancelled or skipped
+before its report step): that status is no verdict, so it is infrastructure and retried.
 
 ## Admission: how approvals arrive
 
@@ -465,8 +471,8 @@ traceback logged. Workers push their result chain to the task's `submission_ref`
   observation feed; TauCetiReview's `runner/backend.py` reads `batch_ids`, `batches` (with `base`,
   `state` in `waiting`/`running`, `members`), `held` and `outcomes`, and requires
   `batch_ids == [b.id for b in batches]`; both hold. `work_units.py` links to
-  `https://bors.taucetiproject.org/batches/<id>` in a prompt, which the queue does not serve (text
-  in an agent prompt, not a read).
+  `https://bors.taucetiproject.org/batches/<id>` in a prompt; the queue answers that path with a
+  redirect to the batch's live view, `https://taucetiproject.org/ci/#queue?batch=<id>`.
 - The controller's `dispatch_candidate` port passes `members` as PR numbers; Bors's payload carries
   `{pr, head_sha}`. The adapter emits `{pr}` for bare numbers and `{pr, head_sha}` for mappings, and
   `pr-build.yml` only forwards the list to CI telemetry (`BORS_MEMBERS`), so CI is unaffected; for

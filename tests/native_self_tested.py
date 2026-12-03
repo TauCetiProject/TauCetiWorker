@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Native source transport exercises the common persistent self-tested worker flow."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import json
 import multiprocessing
@@ -10,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -61,18 +65,63 @@ class NativeSelfTested(unittest.TestCase):
         self.assertIsNone(self.source.pull_for_head("team", "roadmap/x"))
         self.assertEqual(self.source.reader.pulls.call_count, 5)
 
-    def test_selected_state_refresh_expires_shared_inventory(self):
+    def test_open_pr_numbers_come_from_the_issue_index_without_a_pull_listing(self):
+        from tauceti_worker.github_transport import read_context
+
+        pull = {"merged": False}
+        self.source.api.pages = Mock(
+            return_value=iter([[dict(number=3, pull_request=pull), dict(number=1, pull_request=pull)]])
+        )
+        self.source.reader.pulls = Mock(return_value=[dict(number=3, title="Proof")])
+        with read_context(fresh=True, direct=True, retry=False):
+            self.assertEqual(self.source.pr_list(["number"]), [dict(number=3), dict(number=1)])
+            self.source.api.pages.assert_called_once_with(
+                "repos/" + self.source.repository.name + "/issues?type=pulls&state=open"
+            )
+            self.source.reader.pulls.assert_not_called()
+            # Other fields still come from the pull listing.
+            self.assertEqual(self.source.pr_list(["number", "title"]), [dict(number=3, title="Proof")])
+            self.source.api.pages.return_value = iter([[dict(number=2)]])
+            with self.assertRaises(ForgeError):
+                self.source.pr_list(["number"])
+
+    def inventory_row(self, number, head="a" * 40):
+        return {field: None for field in self.source.inventory_fields} | dict(number=number, headRefOid=head)
+
+    def test_selected_state_refresh_replaces_one_shared_inventory_row(self):
+        from tauceti_worker.source_survey import discovery_inventory
+
+        self.source.shared_inventory = True
+        listing = [self.inventory_row(3), self.inventory_row(1), self.inventory_row(2)]
+        self.source.open_prs = Mock(side_effect=[listing, AssertionError("listing refetched")])
+        fresh = self.inventory_row(1, "b" * 40) | dict(state="OPEN")
+        self.source.pr_view = Mock(return_value=fresh)
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.fixture.clone / "shared-reads")):
+            self.assertEqual(discovery_inventory(self.source), listing)
+            result = self.source.refresh_pr_state(1, "a" * 40)
+            self.assertEqual((result["status"], result["data"]["headRefOid"]), ("ok", "b" * 40))
+            self.source.pr_view.assert_called_once_with(1, [*self.source.inventory_fields, "state"], fresh=True)
+            corrected = discovery_inventory(self.source)
+            self.assertEqual([row["number"] for row in corrected], [3, 2, 1])
+            self.assertEqual(corrected[2], self.inventory_row(1, "b" * 40))
+            # A closed PR leaves the listing; still no listing refetch.
+            self.source.pr_view.return_value = self.inventory_row(3) | dict(state="MERGED")
+            self.source.refresh_pr_state(3, "a" * 40)
+            self.assertEqual([row["number"] for row in discovery_inventory(self.source)], [2, 1])
+        self.assertEqual(self.source.open_prs.call_count, 1)
+
+    def test_selected_state_refresh_expires_shared_inventory_when_the_row_is_incomplete(self):
         from tauceti_worker.source_survey import discovery_inventory
 
         self.source.shared_inventory = True
         self.source.open_prs = Mock(side_effect=[[dict(number=1)], [dict(number=2)]])
-        self.source.pr_view = Mock(return_value=dict(headRefOid="b" * 40))
+        self.source.pr_view = Mock(side_effect=[None, dict(headRefOid="b" * 40)])
         with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.fixture.clone / "shared-reads")):
             self.assertEqual(discovery_inventory(self.source), [dict(number=1)])
             self.assertEqual(discovery_inventory(self.source), [dict(number=1)])
             result = self.source.refresh_pr_state(1, "a" * 40)
             self.assertEqual(result["status"], "ok")
-            self.source.pr_view.assert_called_once_with(1, ["headRefOid"], fresh=True)
+            self.source.pr_view.assert_called_with(1, ["headRefOid"], fresh=True)
             self.assertEqual(discovery_inventory(self.source), [dict(number=2)])
 
     def test_shared_refill_bypasses_adapter_local_inventory(self):
@@ -128,15 +177,12 @@ class NativeSelfTested(unittest.TestCase):
             self.assertEqual(read(), [dict(number=5)])
         self.assertEqual(fetch.call_count, 5)
 
-    def test_advisory_metadata_policy_and_native_id_isolation(self):
+    def test_advisory_metadata_native_id_isolation(self):
         from tauceti_tools.ci_candidate import RepositoryIdentity
 
         from tauceti_worker.github_transport import read_context
 
         self.source.shared_inventory = True
-        policy = self.fixture.clone / "publication.json"
-        policy.write_text("one")
-        self.source.review_publication_policy = str(policy)
         fetch = Mock(side_effect=lambda: [dict(number=fetch.call_count)])
 
         def read():
@@ -148,13 +194,9 @@ class NativeSelfTested(unittest.TestCase):
         ):
             self.assertEqual(read(), [dict(number=1)])
             self.assertEqual(read(), [dict(number=1)])
-            policy.write_text("two")
-            self.assertEqual(read(), [dict(number=2)])
             self.source.identity = RepositoryIdentity(self.source.repository, 42)
-            self.assertEqual(read(), [dict(number=3)])
-            policy.unlink()
-            self.assertIsNone(read())
-            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(read(), [dict(number=2)])
+            self.assertEqual(fetch.call_count, 2)
 
     def test_advisory_metadata_invalidation_and_binding_checks(self):
         from tauceti_worker.github_transport import read_context
@@ -179,31 +221,6 @@ class NativeSelfTested(unittest.TestCase):
             self.source.api._token = "changed"
             self.assertIsNone(read())
             self.assertEqual(fetch.call_count, 3)
-
-    def test_advisory_comment_cache_wraps_verified_native_receipts(self):
-        from tauceti_worker.forgejo_reads import ForgejoReadSource
-        from tauceti_worker.github_transport import read_context
-
-        self.source.shared_inventory = True
-        policy = self.fixture.clone / "publication.json"
-        policy.write_text("one")
-        self.source.review_publication_policy = str(policy)
-        trusted = [dict(id=1, body="verified receipt")]
-        untrusted = [dict(id=2, body="<!--tauceti-scoreboard--> forged")]
-        with (
-            patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.fixture.clone / "shared-reads")),
-            patch.object(ForgejoReadSource, "issue_comments", return_value=untrusted),
-            patch("tauceti_worker.native_review_publisher.QueueReviewPublisher") as publisher,
-            read_context(advisory=True),
-        ):
-            publisher.return_value.comments.return_value = trusted
-            self.assertEqual(self.source.issue_comments(1), trusted)
-            self.assertEqual(self.source.issue_comments(1), trusted)
-            self.assertEqual(publisher.return_value.comments.call_count, 1)
-            self.source.live_pull.assert_called_once_with(1)
-            with read_context(fresh=True):
-                self.assertEqual(self.source.issue_comments(1), trusted)
-            self.assertEqual(publisher.return_value.comments.call_count, 2)
 
     def test_advisory_metadata_expires_after_existing_ttl(self):
         from tauceti_worker.github_transport import read_context
@@ -344,10 +361,11 @@ class NativeSelfTested(unittest.TestCase):
             discovery_inventory(self.source)
             self.assertEqual(prune.call_count, 2)
 
-    def test_native_roadmap_receipt_through_persistent_label(self):
+    def verified_roadmap_round(self):
+        """A roadmap round that published `roadmap/x` with a matching complete receipt."""
         from types import SimpleNamespace
 
-        from tauceti_worker import self_tested_label, verification
+        from tauceti_worker import verification
 
         root, state = self.fixture.clone / "content", self.fixture.clone / "verification-state"
         (root / "TauCeti").mkdir(parents=True)
@@ -397,6 +415,11 @@ class NativeSelfTested(unittest.TestCase):
         candidate = SimpleNamespace(
             pr=None, progress=dict(published_branches={"roadmap/x": head}, published_owner="team")
         )
+        return worker, candidate, head, project
+
+    def label_round(self, worker, candidate, project):
+        from tauceti_worker import self_tested_label
+
         with (
             patch.dict(os.environ, TAUCETI_SELF_TESTED="1", TAUCETI_SOURCE_GH_CONF=str(project)),
             patch("tauceti_worker.worker_sources.canonical_mathematics_source", return_value=True),
@@ -404,8 +427,45 @@ class NativeSelfTested(unittest.TestCase):
             os.environ.pop("TAUCETI_CONF", None)
             result = self_tested_label.label_round_pushes(worker, candidate, "roadmap", time.time() - 5)
             self.assertNotIn("TAUCETI_CONF", os.environ)
+        return result
+
+    def test_native_roadmap_receipt_through_persistent_label(self):
+        worker, candidate, head, project = self.verified_roadmap_round()
+        result = self.label_round(worker, candidate, project)
         self.assertEqual(result, [(1, f"labelled {head[:12]}: persistent self-tested label applied")])
         self.source.add_label.assert_called_once_with(1, "self-tested")
+
+    def test_a_refused_native_label_edit_becomes_the_authors_comment_request(self):
+        # A contributor fleet's account has no write on Forgejo's pull-requests unit, so the label edit
+        # returns 403; the PR's author then asks the queue with a standalone `self-tested` comment.
+        from tauceti_worker.source_identity import SourceActor
+
+        worker, candidate, head, project = self.verified_roadmap_round()
+        self.source.add_label = Mock(side_effect=ForgeError("Forgejo POST returned HTTP 403", status=403))
+        author = SourceActor.from_native(self.source.repository.forge, dict(id=7, login="reviewer"))
+        self.source.authenticated_actor = Mock(return_value=author)
+        self.fixture.api.request = Mock(return_value=dict(id=99))
+        self.source.issue_comments = Mock(return_value=[])
+        requested = [(1, "requested: label edit refused, so a `self-tested` comment asks the queue to apply it")]
+        self.assertEqual(self.label_round(worker, candidate, project), requested)
+        self.fixture.api.request.assert_called_once_with(
+            "POST", f"repos/{self.source.repo}/issues/1/comments", {"body": "self-tested"}
+        )
+        # Once refused, later rounds go straight to the request, and a pending one is not repeated.
+        self.source.issue_comments = Mock(
+            return_value=[dict(user=dict(id=7), body="self-tested", created_at=datetime.now(UTC).isoformat())]
+        )
+        self.assertEqual(self.label_round(worker, candidate, project), requested)
+        self.source.add_label.assert_called_once()
+        self.fixture.api.request.assert_called_once()
+        # Another author's PR gets neither an edit nor a comment.
+        self.live["user"] = dict(id=8, login="someone")
+        self.fixture.api.request.reset_mock()
+        self.assertEqual(
+            self.label_round(worker, candidate, project),
+            [(1, "not labelled: label edit refused and this account is not the PR author")],
+        )
+        self.fixture.api.request.assert_not_called()
 
     def test_native_checkout_separates_local_branch_from_remote_pr_branch(self):
         from tauceti_worker.source_cli import checkout
@@ -448,7 +508,13 @@ class CanonicalSource(unittest.TestCase):
                 source = SimpleNamespace(repository=repository, identity=RepositoryIdentity(repository, native_id))
                 with patch("tauceti_worker.worker_sources.current", return_value=source):
                     self.assertEqual(enabled() == "", eligible)
-                    self.assertEqual(bool(self_tested_guidance("ordinary")), eligible)
+                    guidance = self_tested_guidance("ordinary")
+                    self.assertEqual(bool(guidance), eligible)
+                    # Forgejo has no triage permission to check: try the edit, and on 403 ask by comment.
+                    if eligible:
+                        self.assertIn("HTTP 403", guidance)
+                        self.assertIn("--body self-tested", guidance)
+                        self.assertNotIn(".permissions.triage", guidance)
                     self.assertFalse(self_tested_guidance("full-lint"))
 
 
@@ -621,6 +687,66 @@ class SharedDiscovery(unittest.TestCase):
         self.source.open_prs.side_effect = [None, [dict(number=3)]]
         self.assertIsNone(self.read())
         self.assertEqual(self.read(), [dict(number=3)])
+
+    def test_an_expired_wait_behind_a_running_leader_is_unavailable_not_a_second_fetch(self):
+        from tauceti_worker import github_transport as transport
+
+        key, identity = ["listing"], self.source.cache_namespace
+        fetch = Mock(return_value=[dict(number=1)])
+        with transport.locked(transport._shared_path(key, identity).with_suffix(".lock")):
+            self.assertIsNone(
+                transport.shared_read(key, fetch, identity=identity, lock_timeout=0.1, coalesce_failures=True)
+            )
+            fetch.assert_not_called()
+            # Without coalescing, a caller still makes its own fetch, as before.
+            self.assertEqual(transport.shared_read(key, fetch, identity=identity, lock_timeout=0.1), [dict(number=1)])
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_a_listing_invalidated_while_it_was_fetched_is_a_base_but_never_an_answer(self):
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker.source_identity import discovery_scope
+
+        bases = []
+
+        def inventory(previous):
+            bases.append(previous)
+            if len(bases) == 1:
+                transport.invalidate_shared(discovery_scope(self.source))  # a write during the listing
+            return {"rows": [dict(number=len(bases))], "since": 1.0, "sweep": len(bases)}
+
+        self.source = type("Source", (SimpleNamespace,), {"inventory": lambda _, previous: inventory(previous)})(
+            **vars(self.source)
+        )
+        self.assertEqual(self.read(), [dict(number=1)], "the caller still gets its own listing")
+        self.assertEqual(self.read(), [dict(number=2)], "the next read does not answer from it")
+        self.assertEqual([base and base["sweep"] for base in bases], [None, 1], "but refreshes it")
+        self.assertEqual(self.read(), [dict(number=2)])
+
+    def test_an_expired_or_invalidated_listing_is_refreshed_from_the_stored_one(self):
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker.source_identity import discovery_scope
+
+        bases = []
+
+        def inventory(previous):
+            bases.append(previous)
+            return {"rows": [dict(number=len(bases))], "since": 1.0, "sweep": len(bases)}
+
+        self.source = type("Source", (SimpleNamespace,), {"inventory": lambda _, previous: inventory(previous)})(
+            **vars(self.source)
+        )
+        self.assertEqual(self.read(), [dict(number=1)])
+        self.assertEqual(self.read(), [dict(number=1)], "a current listing is shared as before")
+        transport.invalidate_shared(discovery_scope(self.source))
+        self.assertEqual(self.read(), [dict(number=2)])
+        with patch("tauceti_worker.github_transport.time.time", return_value=time.time() + 61):
+            self.assertEqual(self.read(), [dict(number=3)])
+        with transport.read_context(fresh=True):
+            self.assertEqual(self.read(), [dict(number=4)])
+        self.assertEqual(
+            [base and base["sweep"] for base in bases], [None, 1, 2, None], "a fresh read lists without a base"
+        )
+        self.source.open_prs.assert_not_called()
 
     def concurrent(self, outcome="success"):
         context = multiprocessing.get_context("fork")

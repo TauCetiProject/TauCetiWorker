@@ -3,6 +3,7 @@ behind a short-TTL cache, with the predicates the cascade gates on."""
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -19,9 +20,9 @@ if TYPE_CHECKING:  # annotation only; survey is a higher layer
     from .survey import Counters
 
 from .config import Config
-from .constants import COMMENTS_MEMO_S, SBCACHE_BACKSTOP_S, SBCACHE_TTL
+from .constants import COMMENTS_MEMO_S, SBCACHE_BACKSTOP_S, SBCACHE_TTL, SOURCE_FACTS_TTL
 from .github import GitHub
-from .github_transport import cache_hit, invalidate, read_context
+from .github_transport import CacheOnlyMiss, cache_hit, invalidate, read_context
 from .survey_facts import newest_contest, scoreboard
 
 # ============================================================================
@@ -42,10 +43,86 @@ class Meta:
     # "stale"       — a fetch failed and a prior value was served instead
     # "missing"     — a successful read found no scoreboard
     # "fetch_failed"— a fetch failed with nothing cached to fall back on
+    # "deferred"    — a cache-only pass had no current observation of this PR: unknown
     # Only `fresh` may authorize a mutation. `assumed` is deliberately NOT `fresh`: the `updatedAt`
     # rule cannot see a DELETED comment, so a board that was deleted or forged could be served under
     # it for up to the backstop. Triage tolerates that; spending money on it does not.
     provenance: str
+
+
+class _Deferred(Exception):
+    """A cache-only pass may not read this PR remotely."""
+
+
+class CacheOnly:
+    """Mark a pass that answers from current observations only.
+
+    The survey refreshes the host-shared index first (refresh_index), so classification needs no
+    remote read; a PR that refresh could not read is reported as `deferred`, never read here.
+    Forced reads, which dispatch uses before acting, are never cache-only.
+    """
+
+    def __init__(self):
+        self.deferred: set[int] = set()
+        self.meta: dict[int, tuple[str, Meta]] = {}
+
+
+def shared_index_root() -> Path:
+    """The host's review-state index: one observation per PR and (updatedAt, head), shared by every
+    worker on the host that reads the same source with the same credential."""
+    from .github_transport import root
+
+    return root() / "review-index"
+
+
+_POLICIES: dict[tuple[str, int], object] = {}
+
+
+def _review_policy(cfg):
+    """The review engine's `runner/admission_policy.py`: from the checkout reviews run (so a row is
+    required only when our own review would add it), else the pinned installed engine, else None.
+    The checkout is only read here, never fetched; its module is reloaded when the file changes."""
+    import importlib.util
+
+    try:
+        from .review_runtime import engine_directory
+
+        path = engine_directory(cfg) / "runner" / "admission_policy.py"
+        key = (str(path), path.stat().st_mtime_ns)
+    except (AttributeError, TypeError, OSError):
+        key = None
+    if key is not None:
+        if key not in _POLICIES:
+            try:
+                spec = importlib.util.spec_from_file_location("_tauceti_review_admission_policy", key[0])
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+            except Exception:  # an unreadable checkout is a missing one; reviews report it themselves
+                module = None
+            _POLICIES.clear()
+            _POLICIES[key] = module
+        if _POLICIES[key] is not None:
+            return _POLICIES[key]
+    try:
+        from runner import admission_policy
+    except ImportError:
+        return None
+    return admission_policy
+
+
+def phased_rubrics(cfg, source, pr: int) -> list[str]:
+    """The rubrics the review policy phases in for PR `pr` of `source`'s repository (`PHASED_RUBRICS`
+    in TauCetiReview's admission_policy.py), named as the merge queue names it: the qualified key of
+    a direct source, else the `owner/name` of a GitHub one. Empty when the policy predates the table
+    or the repository is unknown."""
+    phased = getattr(_review_policy(cfg), "with_phased_rubrics", None)
+    repository = getattr(getattr(source, "repository", None), "key", None) or getattr(source, "repo", None)
+    if phased is None or not isinstance(repository, str) or not repository:
+        return []
+    try:
+        return list(phased([], repository, pr))
+    except Exception:
+        return []
 
 
 class ReviewState:
@@ -59,10 +136,61 @@ class ReviewState:
             # boundaries. Recovered sidecars must remain in the source scope.
             if not re.fullmatch(r"[0-9a-f]{64}", gh.cache_namespace):
                 raise ValueError("direct source cache namespace must be a qualified identity digest")
-            self.sbcache = self.sbcache / "sources" / gh.cache_namespace
+            # One index per host and (source, credential): an observation any worker reads serves
+            # every worker, so each PR change costs the host one read rather than one per worker.
+            index = getattr(cfg, "review_index", None)
+            self.sbcache = (index if index is not None else self.sbcache / "sources") / gh.cache_namespace
         self._comments: dict[int, tuple[float, list[dict] | None, bool]] = {}
         self._observed: dict[int, str] = {}
         self._survey_facts: dict[int, dict] = {}
+        self._budget: CacheOnly | None = None
+        # PRs whose newest thread read failed; refresh_index counts these, not the absence of an
+        # indexed thread (a read the shared read cache answered is not re-indexed, by design).
+        self.thread_failures: set[int] = set()
+
+    @contextlib.contextmanager
+    def cache_only(self):
+        """Answer this pass from current observations only; see CacheOnly."""
+        budget = CacheOnly()
+        previous, self._budget = self._budget, budget
+        try:
+            yield budget
+        finally:
+            self._budget = previous
+
+    def _budgeted(self, pr: int, read, force: bool):
+        """Run `read` normally, or from cache only in a cache-only pass (_Deferred on a miss)."""
+        budget = None if force else self._budget
+        if budget is None:
+            return read()
+        try:
+            with read_context(cache_only=True):
+                return read()
+        except CacheOnlyMiss:
+            budget.deferred.add(pr)
+            raise _Deferred from None
+
+    def current(self, pr: int, *, contest: bool = False) -> bool:
+        """Whether the index holds an observation entitled to answer for this PR's current state."""
+        sc = self._sidecar(self._contest_path(pr) if contest else self._key_path(pr), pr)
+        return sc is not None and ("contest" in sc if contest else sc.get("status") in ("present", "missing"))
+
+    @contextlib.contextmanager
+    def refresh_lock(self, timeout: float):
+        """Hold the host's refresh lock for this index, so one worker reads each changed PR while
+        the others wait and then reuse its observations. Yields False when the wait expired."""
+        from .github_transport import LockWaitExpired, locked
+
+        lock = locked(self.sbcache.parent / (self.sbcache.name + ".refresh.lock"), timeout=timeout)
+        try:
+            lock.__enter__()
+        except LockWaitExpired:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            lock.__exit__(None, None, None)
 
     def seed_survey(self, rows=()):
         """Facts last only for this pass. Force reads and post-write busts bypass them."""
@@ -86,7 +214,13 @@ class ReviewState:
         left the open list must go back to being unobserved rather than keep an answer from a previous
         pass. An empty `updated_at` is not recorded — "no clock" has to read as "cannot tell", which
         falls back to the plain TTL, not as a key that might match another blank."""
-        seen = {p.number: p.updated_at for p in prs if getattr(p, "updated_at", "")}
+        # A native source also keys on the head: its clock is the only freshness evidence, and a
+        # push that left it unmoved must still not reuse the previous head's review state.
+        seen = {
+            p.number: f"{p.updated_at}|{getattr(p, 'head_oid', '')}" if self._direct_source else p.updated_at
+            for p in prs
+            if getattr(p, "updated_at", "")
+        }
         # Drop memoized comments for any PR whose clock moved. The memo exists to coalesce the two
         # readers inside ONE pass; carried across a change it would hand a stale response to the fetch
         # that a moved clock just forced, and that response would then be written under the NEW key and
@@ -132,7 +266,7 @@ class ReviewState:
         if not isinstance(sc, dict) or sc.get("updated_at") != key:
             return None
         fetched = sc.get("fetched_at")
-        backstop = min(SBCACHE_BACKSTOP_S, self.gh.ttl) if self._direct_source else SBCACHE_BACKSTOP_S
+        backstop = SOURCE_FACTS_TTL if self._direct_source else SBCACHE_BACKSTOP_S
         if not isinstance(fetched, (int, float)) or not 0 <= time.time() - fetched < backstop:
             return None  # also rejects a future timestamp: a clock we cannot place is not a fresh one
         return sc if not self._direct_source or self.gh.binding_current() else None
@@ -165,9 +299,19 @@ class ReviewState:
         if self._direct_source:
             from .forgejo_reads import prune_state_cache
 
-            prune_state_cache(self.sbcache.parent)
+            marker = self.sbcache.parent / ".pruned"
+            try:
+                if 0 <= time.time() - marker.stat().st_mtime < 300:
+                    return  # one bounded sweep per five minutes, not one per write
+            except OSError:
+                pass
+            # Three files per open PR for every PR on the host; stay well above the live set so a
+            # pass never evicts its own observations.
+            prune_state_cache(self.sbcache.parent, max_files=32768, max_bytes=512 * 1024 * 1024)
+            with contextlib.suppress(OSError):
+                marker.touch()
 
-    def _write_source_cache(self, path, value, *, prune=True, observed_at=None):
+    def _write_source_cache(self, path, value, *, prune=True, observed_at=None, wait=False):
         """Private atomic source cache writes, without following a target symlink."""
         self.sbcache.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory = os.open(self.sbcache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -177,7 +321,8 @@ class ReviewState:
             os.fchmod(directory, 0o700)
             # Serialize only local atomic replacements. No network read holds
             # this lock; using the directory avoids persistent lock files.
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # A tombstone waits for the lock: it must land, or an older read could republish.
+            fcntl.flock(directory, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 if os.stat(path.name, dir_fd=directory, follow_symlinks=False).st_mtime > observed_at:
                     return  # An independently fetched later observation won.
@@ -226,6 +371,22 @@ class ReviewState:
         return Meta(data, provenance)
 
     def gh_meta(self, pr: int, *, force: bool = False) -> Meta:
+        budget = self._budget
+        if budget is None:
+            return self._gh_meta(pr, force=force)
+        key = self._observed.get(pr, "")
+        if force:
+            budget.meta.pop(pr, None)
+            return self._gh_meta(pr, force=True)
+        # One answer per PR per budgeted pass: the clean-head and blocking predicates each re-ask.
+        memo = budget.meta.get(pr)
+        if memo is not None and memo[0] == key:
+            return memo[1]
+        meta = self._gh_meta(pr)
+        budget.meta[pr] = (key, meta)
+        return meta
+
+    def _gh_meta(self, pr: int, *, force: bool = False) -> Meta:
         """Newest scoreboard's <!--tauceti-meta:v1 {...}--> JSON, identified by the <!--tauceti-scoreboard-->
         marker, with TTL cache.
 
@@ -271,7 +432,10 @@ class ReviewState:
             if age < ttl and cached is not None and (not self._direct_source or age >= 0):
                 return self._meta(cached, "assumed")
 
-        comments, reused = self._issue_comments(pr, force=force)
+        try:
+            comments, reused = self._budgeted(pr, lambda: self._issue_comments(pr, force=force), force)
+        except _Deferred:
+            return self._meta({}, "deferred")
         fetch_failed = comments is None
         # Source timestamps are normalized to fixed-width UTC by the adapter.
         # Stable timestamp sorting in the reducer then breaks ties by native ID.
@@ -339,10 +503,22 @@ class ReviewState:
         else:
             invalidate()
         self._cache_path(pr).unlink(missing_ok=True)
-        self._key_path(pr).unlink(missing_ok=True)
-        self._contest_path(pr).unlink(missing_ok=True)
+        if self._direct_source:
+            # The index is shared: a peer's read that started before this write could still land
+            # and republish the old state. A newer tombstone makes _write_source_cache refuse it.
+            now = time.time()
+            for path in (self._key_path(pr), self._contest_path(pr)):
+                try:
+                    self._write_source_cache(path, {"status": "invalidated"}, prune=False, observed_at=now, wait=True)
+                except (OSError, ValueError):
+                    path.unlink(missing_ok=True)
+        else:
+            self._key_path(pr).unlink(missing_ok=True)
+            self._contest_path(pr).unlink(missing_ok=True)
         self._comments.pop(pr, None)
         self._survey_facts.pop(pr, None)
+        if self._budget is not None:
+            self._budget.meta.pop(pr, None)
 
     # --- predicates over the meta (the cascade's clean-head / blocking rules) ---
     def ledger_clean_head(self, pr: int) -> str:
@@ -351,6 +527,11 @@ class ReviewState:
             return ""
         states = meta.get("states") or {}
         if states:
+            # The merge queue requires a rubric the review policy is phasing in for this PR, so a
+            # scoreboard without its row (from an engine that predates it) leaves the head unreviewed:
+            # our engine adds the row, keeping the other reviewer's approvals at this head.
+            phased = phased_rubrics(getattr(self, "cfg", None), getattr(self, "gh", None), pr)
+            states = {**dict.fromkeys(phased, "absent"), **states}
             # Carried verdicts can complete a head without generating any new runs.
             completed = {"green", "blocking_request", "blocking_block"}
             # Adverse findings defer stale approvals; a block also defers absent rubrics.
@@ -362,6 +543,9 @@ class ReviewState:
             return str(meta.get("head_sha") or "") if all(v in allowed for v in states.values()) else ""
         runs = meta.get("runs") or []
         if runs and all(r.get("verdict") != "error" for r in runs):
+            phased = phased_rubrics(getattr(self, "cfg", None), getattr(self, "gh", None), pr)
+            if set(phased) - {r.get("rubric") for r in runs}:
+                return ""
             return str(meta.get("head_sha") or "")
         return ""
 
@@ -396,12 +580,29 @@ class ReviewState:
         sc = None if force else self._sidecar(self._contest_path(pr), pr)
         if sc is not None and "contest" in sc:
             return sc["contest"]
-        with read_context(fresh=force, revision=self._observed.get(pr, "")):
-            rcs = self.gh.review_comments(pr)
+
+        started = time.time()
+
+        def read():
+            with read_context(fresh=force, revision=self._observed.get(pr, "")):
+                return self.gh.review_comments(pr), cache_hit()
+
+        try:
+            rcs, reused = self._budgeted(pr, read, force)
+        except _Deferred:
+            return None  # unread this survey; dispatch re-reads contests for the PR it selects
         if rcs is None:
+            self.thread_failures.add(pr)
             return None  # a fetch FAILURE answers nothing and must not be cached as "no contest"
+        self.thread_failures.discard(pr)
         best = self._newest_contest(rcs)
-        self._write_sidecar(self._contest_path(pr), pr, {"status": "present" if best else "missing", "contest": best})
+        if not (self._direct_source and reused):  # as for scoreboards: do not reset a reused observation's age
+            self._write_sidecar(
+                self._contest_path(pr),
+                pr,
+                {"status": "present" if best else "missing", "contest": best},
+                observed_at=started if self._direct_source else None,
+            )
         return best
 
     @staticmethod

@@ -50,6 +50,7 @@ are imported with guards: while absent, `serve` runs the status-only fallback se
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import importlib
 import json
 import os
@@ -224,8 +225,10 @@ class Service:
             canonical_branch=self.config.canonical_branch or None,
             mixed=mixed,
             revision_map_probe=module.revision_map_published,
+            live_progress=_live_progress,
         )
         self.controller.public_url = self.config.public_url
+        self.controller.stuck_heads_report = str(self.config.ci_recovery_report)
         self.loop_module = _optional("loop")
         poll_module = _optional("approval_poll")
         if poll_module is not None and hasattr(self.github, "list_open_pull_requests"):
@@ -357,6 +360,13 @@ class Service:
             self._native_store_lock = None
 
 
+def _live_progress(run_id: str, run_attempt: int) -> dict[str, Any] | None:
+    """The head run's public live build report, for the controller's stall report."""
+    from . import build_progress
+
+    return build_progress.lookup(run_id, run_attempt, fetch_json)
+
+
 def _install_signal_handlers(stop: rt.StopSignal) -> None:
     def handler(signum: int, _frame: Any) -> None:
         stop.set(signal.Signals(signum).name)
@@ -426,6 +436,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
 # --- status ----------------------------------------------------------------------------------------
 
 
+USER_AGENT = "tauceti-queue/1"
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -443,6 +456,9 @@ def fetch_json(
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(url, data=data, method=method)
     request.add_header("Accept", "application/json")
+    # Cloudflare in front of the public CI data (ci-data.taucetiproject.org) refuses urllib's default
+    # User-Agent with HTTP 403 ("blocked access based on your browser's signature").
+    request.add_header("User-Agent", USER_AGENT)
     if data is not None:
         request.add_header("Content-Type", "application/json")
     if token:
@@ -486,6 +502,9 @@ def cmd_status(args: argparse.Namespace, fetch: Callable[..., dict[str, Any]] = 
     except RuntimeError as exc:
         _log(str(exc))
         return 1
+    from . import build_progress
+
+    build_progress.attach(document, fetch)
     if args.json:
         print(json.dumps(document, indent=2, sort_keys=True))
     else:
@@ -668,6 +687,11 @@ def cmd_settings(args: argparse.Namespace, fetch: Callable[..., dict[str, Any]] 
 
 # --- emergency -------------------------------------------------------------------------------------
 
+# The controller answers an emergency request once it holds the controller lock, and one unit of its
+# work can hold that lock for minutes: recording the landing of a large batch takes about a second
+# per member (five minutes for batch 455's 480 members on 2026-11-19). Wait well past that.
+EMERGENCY_TIMEOUT_SECONDS = 900.0
+
 
 def cmd_emergency(args: argparse.Namespace, fetch: Callable[..., dict[str, Any]] = fetch_json) -> int:
     words = list(args.words)
@@ -695,9 +719,14 @@ def cmd_emergency(args: argparse.Namespace, fetch: Callable[..., dict[str, Any]]
             method="POST",
             body=body,
             token=_operator_token(args.token, getattr(args, "token_file", None)),
+            timeout=EMERGENCY_TIMEOUT_SECONDS,
         )
     except RuntimeError as exc:
         _log(str(exc))
+        return 1
+    except OSError as exc:
+        # The service may still apply a request it received: the answer, not the request, was lost.
+        _log(f"no answer from the queue service ({exc}); it may still apply the request, so check `status`")
         return 1
     print(json.dumps(document, indent=2, sort_keys=True))
     return 0 if document.get("accepted") or document.get("cancelled") else 1
@@ -758,6 +787,61 @@ def cmd_reconcile_approvals(args: argparse.Namespace, fetch: Callable[..., dict[
         _log(str(exc))
         return 1
     print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+# --- seed-outputs ----------------------------------------------------------------------------------
+
+
+def cmd_seed_outputs(args: argparse.Namespace, fetch: Callable[..., dict[str, Any]] = fetch_json) -> int:
+    """Publish an operator's verified build to the repair cache and list it for a batch (operator_seed)."""
+    import getpass
+    import time
+
+    from . import operator_seed, repair_publish
+
+    if args.revision is not None and not operator_seed.SHA.fullmatch(args.revision):
+        _log("--revision must be a full commit SHA")
+        return 2
+    if args.batch <= 0:
+        _log("--batch must be a positive batch id")
+        return 2
+    settings = repair_publish.Settings.from_env()
+    overrides = {
+        key: value
+        for key, value in (
+            ("url", args.cache_url and args.cache_url.rstrip("/")),
+            ("upload_url", args.upload_url and args.upload_url.rstrip("/")),
+            ("key_file", args.key_file),
+        )
+        if value
+    }
+    if overrides:
+        settings = dataclasses.replace(settings, **overrides)
+    logdir = args.logdir or Path.home() / "TauCetiQueue-data/seeds" / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    try:
+        base, fetch = (None, fetch) if args.dry_run else _operator_target(args, fetch)
+        token = None if args.dry_run else _operator_token(args.token, getattr(args, "token_file", None))
+
+        def register(body: dict[str, Any]) -> dict[str, Any]:
+            return fetch(base + "/admin/seed-outputs", method="POST", body=body, token=token, timeout=300)
+
+        record = operator_seed.run(
+            Path(args.build),
+            batch_id=args.batch,
+            logdir=logdir,
+            settings=settings,
+            register=register,
+            operator=getpass.getuser(),
+            revision=args.revision,
+            repository=args.repository,
+            note=args.note or "",
+            dry_run=args.dry_run,
+        )
+    except (RuntimeError, operator_seed.SeedError) as exc:
+        _log(f"{exc} (record: {logdir}/seed.json)")
+        return 1
+    print(json.dumps(record, indent=2, sort_keys=True))
     return 0
 
 
@@ -846,6 +930,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     importer.add_argument("--json", action="store_true", help="print the full report instead of the summary")
 
+    seed = commands.add_parser(
+        "seed-outputs",
+        help="publish an operator's verified build to the repair cache and list it for a batch",
+        description=(
+            "tauceti-queue seed-outputs BUILD --batch N: check that BUILD is a committed, complete Lake build "
+            "whose outputs match their traces, upload them to the repair cache under its commit, and ask the "
+            "service (an admin's token) to list that commit for batch N. Seeded outputs never count toward an "
+            "attestation. Repair cache settings come from TAUCETI_REPAIR_CACHE_* as for the repair units."
+        ),
+    )
+    seed.add_argument("build", help="the operator's build: a Git checkout whose `lake build` succeeded")
+    seed.add_argument("--batch", type=int, required=True, help="the batch to list the seeded revision for")
+    seed.add_argument("--revision", help="the commit BUILD must be at (default: its HEAD)")
+    seed.add_argument("--repository", default="TauCetiProject/TauCeti", help="the cache scope (owner/name)")
+    seed.add_argument("--note", help="why this build is seeded (journaled)")
+    seed.add_argument("--logdir", type=Path, help="where to keep the logs and seed.json (default: a new directory)")
+    seed.add_argument("--cache-url", help="repair cache read base (default: TAUCETI_REPAIR_CACHE_URL)")
+    seed.add_argument("--upload-url", help="repair cache S3 write base (default: TAUCETI_REPAIR_CACHE_UPLOAD_URL)")
+    seed.add_argument(
+        "--key-file", type=Path, help="repair cache write key file (default: TAUCETI_REPAIR_CACHE_KEY_FILE)"
+    )
+    seed.add_argument("--dry-run", action="store_true", help="check and stage only; upload and record nothing")
+    seed.add_argument("--url", help="service base URL (default: the configured listen address)")
+    seed.add_argument("--config", help="configuration file used to find the listen address")
+    seed_token = seed.add_mutually_exclusive_group()
+    seed_token.add_argument("--token", help="operator GitHub token (default: GITHUB_TOKEN, then gh auth token)")
+    seed_token.add_argument(
+        "--token-file", type=Path, help="private operator bearer file; requires explicit --url; no credential discovery"
+    )
+
     reconcile = commands.add_parser("reconcile-approvals", help="run one approval reconciliation pass now")
     reconcile.add_argument("--url", help="service base URL (default: the configured listen address)")
     reconcile.add_argument("--config", help="configuration file used to find the listen address")
@@ -874,6 +988,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_import_bors(args)
         if args.command == "reconcile-approvals":
             return cmd_reconcile_approvals(args)
+        if args.command == "seed-outputs":
+            return cmd_seed_outputs(args)
     except ConfigError as exc:
         _log(str(exc))
         return 1

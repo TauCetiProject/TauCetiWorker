@@ -11,13 +11,20 @@ Tables:
 - `settings`: runtime settings and small pieces of controller state (`key`, JSON `value`, actor, time).
 - `inputs`: approved inputs, one row per accepted PR revision, with the waiting/reserved/inserted/
   landed/cancelled state, priority, urgency, the retained ref of the accepted head, the `no_repair`
-  opt-out and, for a `problem-anticipated` withdrawal, what it waits for (`anticipated`).
+  opt-out, the blocking labels its PR gained after approval (`blocked_labels`, which keep it out of
+  batches), its PR's labels as last seen (`labels`, which sprint mode reads) and, for a
+  `problem-anticipated` withdrawal, what it waits for (`anticipated`).
+- `admission_evidence`, `admission_evidence_comments`, `admission_evidence_statuses`: the PR
+  evidence admission's shadow keeps from webhook deliveries and full reads
+  (`tauceti_queue/admission_evidence.py`); empty unless `admission_evidence_mode` is `shadow`.
 - `batches`: identity, version, base, tip, sealed flag, state (`open`, `head`, `landed`, `removed`),
   `state=open, sealed=1` denotes the fixed-membership successor, separate from the sole head;
   the expected parent recorded for promotion and, for a non-head batch, the version a `prepare` task
   last built (and repaired) on its own base and its pre-rebase onto the head's tip
   (`pre_rebase_state`, `_tip`, `_onto`, `_source`, `_edits`, `_at`, and `_prepared`, the pre-rebased
-  tip a `prepare` task last built and repaired on the head's tip).
+  tip a `prepare` task last built and repaired on the head's tip); and the worker's attestation
+  (decision 200) of its passing verification of the batch's tip (`attestation`) and of its
+  pre-rebased tip (`pre_rebase_attestation`), JSON, kept only for the tip it names.
 - `members`: per batch and position, the member's commit and provenance (`clean` or `edited`),
   the task that edited it, the explanation collected from its message, the `no_repair` opt-out and
   whether it was `withdrawn` (a member the queue sent back, an emptied `no_repair` member or one an
@@ -33,12 +40,20 @@ Tables:
   whose live run the controller cancelled because a newer dispatch, a landing, a removal or a
   rebuild superseded it records when (`cancelled_at`), the attempt that superseded it
   (`cancelled_by`, empty otherwise), why (`cancel_reason`) and GitHub's answer (`cancel_result`).
+  An `early` attempt (1) is the trusted run of an open batch's prepared tip on the head's tip,
+  dispatched before that batch is the head; 2 once the batch sealed as that tip and adopted it.
+  `generation` names its staging candidate branch (the batch version at dispatch, kept when the
+  attempt is adopted under a later version); `dispatch_kind` is the workflow it was sent as.
 - `outbox`: pending side effects (promotion, comments, closes, labels, ref retention) with an
   idempotency key and attempt history.
-- `failures`: one row per failed CI attempt of a head (`attempt_id` unique): its fingerprint
-  (`tauceti_queue/escalation.py`: verdict class, attributed members, digest of the finding lines),
-  the lines themselves, and what the controller did about it (`action`: `repair`, `withdraw`,
-  `bisect`, `dissolve`, `hold`), so the same failure on the same batch is recognised however often it recurs.
+- `failures`: history only, no longer written: one row per failed CI attempt of a head from when
+  a recurring failure could withdraw members or bisect the head, with its fingerprint, finding lines
+  and what the controller did about it (`action`: `repair`, `withdraw`, `bisect`, `dissolve`, `hold`).
+- `pr_builds`: the PR builds of Forgejo PR heads (`forgejo_pr_build.py`, decision 215), one row per
+  listed head: its state (`wanted`, `skipped` and why, `retaining`, `pending`, then `success`,
+  `failure`, `error` or `superseded`), the retained ref, the main it was built on, the dispatch time
+  and count, the result's description and run URL, the runs already counted (`runs`) and the newest
+  `build` status intent (`posted`), which alone the outbox posts.
 - `journal`: an append-only log of what the controller did, for status and tests.
 - `identity_cache`: answers GitHub gave about workers and operators, kept across restarts so a
   restart during a quota outage does not lock them out: per `namespace` (`bearer`, a token's
@@ -94,7 +109,10 @@ CREATE TABLE IF NOT EXISTS inputs (
     anticipated TEXT NOT NULL DEFAULT '{}',
     declaration_names TEXT NOT NULL DEFAULT '{}',
     declaration_fetch_attempts INTEGER NOT NULL DEFAULT 0,
-    declaration_retry_at REAL NOT NULL DEFAULT 0
+    declaration_retry_at REAL NOT NULL DEFAULT 0,
+    blocked_labels TEXT NOT NULL DEFAULT '[]',
+    labels TEXT NOT NULL DEFAULT '[]',
+    main_integration TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS inputs_state ON inputs (repository, state);
 CREATE TABLE IF NOT EXISTS admission_work (
@@ -111,6 +129,7 @@ CREATE TABLE IF NOT EXISTS admission_work (
     cancelled_head_sha TEXT NOT NULL DEFAULT '',
     cancelled_at REAL NOT NULL DEFAULT 0,
     urgent INTEGER NOT NULL DEFAULT 0,
+    recheck INTEGER NOT NULL DEFAULT 0,
     first_pending_at REAL NOT NULL DEFAULT 0,
     attempted_at REAL NOT NULL DEFAULT 0,
     queue_at REAL,
@@ -122,6 +141,60 @@ CREATE TABLE IF NOT EXISTS admission_work (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS admission_pr ON admission_work (repository, number);
 CREATE INDEX IF NOT EXISTS admission_due ON admission_work (repository, next_attempt_at, attempted_at);
+CREATE TABLE IF NOT EXISTS admission_evidence (
+    id INTEGER PRIMARY KEY,
+    repository TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL DEFAULT '',
+    base_sha TEXT NOT NULL DEFAULT '',
+    base_ref TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT '',
+    draft INTEGER NOT NULL DEFAULT 0,
+    body TEXT NOT NULL DEFAULT '',
+    labels TEXT NOT NULL DEFAULT '[]',
+    author TEXT NOT NULL DEFAULT '',
+    head_ref TEXT NOT NULL DEFAULT '',
+    head_repo TEXT NOT NULL DEFAULT '',
+    pr_updated_at REAL NOT NULL DEFAULT 0,
+    comments_count INTEGER NOT NULL DEFAULT -1,
+    count_updated_at REAL NOT NULL DEFAULT 0,
+    seeded_at REAL NOT NULL DEFAULT 0,
+    seeded_until REAL NOT NULL DEFAULT 0,
+    received_at REAL NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS admission_evidence_pr ON admission_evidence (repository, number);
+CREATE TABLE IF NOT EXISTS admission_evidence_comments (
+    id INTEGER PRIMARY KEY,
+    repository TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    comment_id INTEGER NOT NULL,
+    author TEXT NOT NULL DEFAULT '',
+    author_id INTEGER NOT NULL DEFAULT 0,
+    app_id INTEGER NOT NULL DEFAULT 0,
+    relevant INTEGER NOT NULL DEFAULT 0,
+    body TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_text TEXT NOT NULL DEFAULT '',
+    html_url TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    received_at REAL NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS admission_evidence_comment ON admission_evidence_comments (repository, number, comment_id);
+CREATE TABLE IF NOT EXISTS admission_evidence_statuses (
+    id INTEGER PRIMARY KEY,
+    repository TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    context TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT '',
+    status_id INTEGER NOT NULL DEFAULT 0,
+    sender TEXT NOT NULL DEFAULT '',
+    seeded_at REAL NOT NULL DEFAULT 0,
+    seeded_until REAL NOT NULL DEFAULT 0,
+    ambiguous INTEGER NOT NULL DEFAULT 0,
+    received_at REAL NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS admission_evidence_status ON admission_evidence_statuses (repository, sha, context);
 CREATE TABLE IF NOT EXISTS batches (
     id INTEGER PRIMARY KEY,
     repository TEXT NOT NULL,
@@ -145,7 +218,11 @@ CREATE TABLE IF NOT EXISTS batches (
     pre_rebase_edits TEXT NOT NULL DEFAULT '{}',
     pre_rebase_at REAL,
     pre_rebase_prepared TEXT,
-    lane TEXT NOT NULL DEFAULT ''
+    lane TEXT NOT NULL DEFAULT '',
+    verified_tip TEXT,
+    pre_rebase_verified TEXT,
+    attestation TEXT,
+    pre_rebase_attestation TEXT
 );
 CREATE TABLE IF NOT EXISTS members (
     id INTEGER PRIMARY KEY,
@@ -218,6 +295,23 @@ CREATE TABLE IF NOT EXISTS submissions (
     worker_notes TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS submissions_task ON submissions (task_id, id);
+CREATE TABLE IF NOT EXISTS output_provenance (
+    tip TEXT PRIMARY KEY,
+    batch_id INTEGER NOT NULL,
+    recorded_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS seeded_outputs (
+    id INTEGER PRIMARY KEY,
+    batch_id INTEGER NOT NULL,
+    revision TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    toolchain TEXT NOT NULL DEFAULT '',
+    artifacts INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    recorded_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS seeded_outputs_batch ON seeded_outputs (batch_id, revision);
 CREATE TABLE IF NOT EXISTS batch_tips (
     id INTEGER PRIMARY KEY,
     batch_id INTEGER NOT NULL,
@@ -267,9 +361,13 @@ CREATE TABLE IF NOT EXISTS ci_attempts (
     cancelled_at REAL,
     cancelled_by INTEGER,
     cancel_reason TEXT NOT NULL DEFAULT '',
-    cancel_result TEXT NOT NULL DEFAULT ''
+    cancel_result TEXT NOT NULL DEFAULT '',
+    early INTEGER NOT NULL DEFAULT 0,
+    generation INTEGER,
+    dispatch_kind TEXT NOT NULL DEFAULT 'staging'
 );
 CREATE INDEX IF NOT EXISTS ci_batch ON ci_attempts (batch_id, batch_version);
+CREATE INDEX IF NOT EXISTS ci_head_sha ON ci_attempts (head_sha);
 CREATE TABLE IF NOT EXISTS ci_requests (
     id INTEGER PRIMARY KEY,
     attempt_id INTEGER NOT NULL DEFAULT 0,
@@ -329,6 +427,27 @@ CREATE TABLE IF NOT EXISTS identity_cache (
     verified_at REAL NOT NULL,
     PRIMARY KEY (namespace, key)
 );
+CREATE TABLE IF NOT EXISTS pr_builds (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    observed_at REAL NOT NULL DEFAULT 0,
+    retry_at REAL NOT NULL DEFAULT 0,
+    ref TEXT NOT NULL DEFAULT '',
+    main_sha TEXT NOT NULL DEFAULT '',
+    dispatched_at REAL NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    runs TEXT NOT NULL DEFAULT '[]',
+    posted TEXT NOT NULL DEFAULT '',
+    settled_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pr_build_head ON pr_builds (source, number, head_sha);
+CREATE INDEX IF NOT EXISTS pr_build_state ON pr_builds (source, state);
 CREATE TABLE IF NOT EXISTS journal (
     id INTEGER PRIMARY KEY,
     at REAL NOT NULL,

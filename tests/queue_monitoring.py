@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Public export invariants using actual queue records and attributed Git history."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import io
 import json
 import os
@@ -283,6 +286,65 @@ url = "https://private.invalid"
         self.assertEqual(len(value["members"]), 1)
         self.assertEqual(value["batches"][0]["size"], 2)
 
+    def landed_batches(self, *sizes):
+        """Terminal batches, oldest first, each with members whose inputs have landed."""
+        store = self.controller.store
+        template = {k: v for k, v in self.controller._head().items() if k != "id"}
+        member = {k: v for k, v in store.rows("members")[0].items() if k != "id"}
+        source = {k: v for k, v in store.rows("inputs")[0].items() if k != "id"}
+        made = []
+        for index, size in enumerate(sizes):
+            batch = store.insert("batches", **(template | {"state": "landed", "landed_at": self.clock()}))
+            for position in range(size):
+                title = f"Landed {index}.{position}"
+                number = 1000 + 10 * index + position
+                item = store.insert("inputs", **(source | {"number": number, "state": "landed", "title": title}))
+                store.insert("members", **(member | {"batch_id": batch, "input_id": item, "number": number}))
+            made.append(str(batch))
+        return made
+
+    def test_the_row_limit_shortens_terminal_history_by_whole_batches(self):
+        oldest, middle, newest = self.landed_batches(3, 1, 2)
+        # Two active members leave room for three terminal ones: the newest two batches fit whole.
+        with patch.object(monitoring, "LIMIT", 5):
+            value = self.export()
+        retained = {b["id"] for b in value["batches"]}
+        self.assertTrue({middle, newest} <= retained)
+        self.assertNotIn(oldest, retained)
+        self.assertEqual(len(value["members"]), 5)
+        self.assertEqual(value["coverage"], "observed")
+        self.assertFalse(value["truncated"])
+        self.assertTrue(value["collection_complete"]["members"])
+
+    def test_members_keep_their_input_detail_outside_the_published_inputs(self):
+        [batch] = self.landed_batches(2)
+        with patch.object(monitoring, "TERMINAL_INPUTS", 0):
+            value = self.export()
+        self.assertNotIn("landed", {i["state"] for i in value["inputs"]})
+        landed = [m for m in value["members"] if m["batch_id"] == batch]
+        self.assertEqual(sorted(m["title"] for m in landed), ["Landed 0.0", "Landed 0.1"])
+        self.assertTrue(all(m["approved_at"] for m in landed))
+
+    def test_a_member_never_carries_a_private_input_detail(self):
+        [batch] = self.landed_batches(1)
+        self.controller.store.execute(
+            "UPDATE inputs SET repository='OtherOrg/Private', title='PRIVATE_TITLE', author='PRIVATE_AUTHOR' "
+            "WHERE id=(SELECT input_id FROM members WHERE batch_id=?)",
+            (int(batch),),
+        )
+        value = self.export()
+        [member] = [m for m in value["members"] if m["batch_id"] == batch]
+        self.assertEqual((member["title"], member["author"]), ("", ""))
+        self.assertNotIn("PRIVATE", json.dumps(value))
+
+    def test_live_inputs_leave_terminal_inputs_only_the_remaining_records(self):
+        self.landed_batches(1, 1)
+        live = sum(1 for r in self.controller.store.rows("inputs") if r["state"] in ("waiting", "reserved"))
+        with patch.object(monitoring, "LIMIT", live + 1):
+            value = self.export()
+        self.assertEqual(len(value["inputs"]), live + 1)
+        self.assertTrue(value["collection_complete"]["inputs"])
+
     def test_git_failures_are_retried_without_discarding_previous_evidence(self):
         facts = monitoring.CommitFacts(self.repo.clone)
         first = self.export(facts=facts)
@@ -317,6 +379,31 @@ url = "https://private.invalid"
         self.assertEqual([c["kind"] for c in value["conditions"]], ["inference_hold", "promotion_failed"])
         self.assertNotIn("secret provider token", json.dumps(value))
 
+    def test_stuck_heads_are_published_as_bounded_conditions_without_pr_detail(self):
+        now = self.clock()
+        stuck = {
+            "state": "fresh",
+            "observed_at": now - 60,
+            "count": 31,
+            "complete": True,
+            "heads": [{"pr": 40000 + n, "last_push_at": now - 4 * 3600 - n} for n in range(30)],
+        }
+        alert = "31 PR heads stuck without CI or a final state for 7h (oldest 4h)"
+        value = self.export(status={"stuck_heads": stuck, "alerts": [alert]})
+        kinds = [c["kind"] for c in value["conditions"]]
+        self.assertEqual(kinds, ["stuck_heads_observed"] + ["stuck_head"] * 30 + ["stuck_heads_truncated"])
+        self.assertEqual(value["conditions"][1]["since"], monitoring.iso(now - 4 * 3600))
+        self.assertNotIn("40000", json.dumps(value["conditions"]))
+        crowded = ["promotion is failing; see outbox history"] * 98
+        value = self.export(status={"stuck_heads": dict(stuck, complete=False), "alerts": crowded})
+        self.assertLessEqual(len(value["conditions"]), 100)
+        kinds = [c["kind"] for c in value["conditions"]]
+        self.assertEqual(kinds[-3:], ["stuck_heads_observed", "stuck_heads_partial", "stuck_heads_truncated"])
+        self.assertEqual(value["conditions"][-1]["kind"], "stuck_heads_truncated")
+        for state in ("stale", "missing", "unconfigured"):
+            value = self.export(status={"stuck_heads": dict(stuck, state=state)})
+            self.assertEqual(value["conditions"], [])
+
     def test_unclaimed_head_task_is_distinct_from_build_silence_without_duplicate_alert(self):
         head = self.controller.status()["head"]
         value = self.export(
@@ -344,6 +431,35 @@ url = "https://private.invalid"
                 }
             ],
         )
+
+    def test_a_stalled_repair_and_a_head_without_progress_are_conditions_without_private_detail(self):
+        head = self.controller.status()["head"]
+        since = self.clock() - 3600
+        stall = {
+            "batch_id": head["id"],
+            "task_id": 15,
+            "since": since,
+            "tip": "c" * 40,
+            "findings": ["lint: PRIVATE_FINDING"],
+            "conclusion": "PRIVATE_CONCLUSION: a human has to fix lint-env.sh",
+        }
+        alerts = [
+            "repair stalled: batch 1 repair task 15 retained tip cccccccccccc with the same findings 3 times; "
+            "agent: PRIVATE_CONCLUSION",
+            f"head batch {head['id']} made no progress since Sun 22 Nov 06:00 AEDT",
+        ]
+        progress = {"fingerprint": [head["id"], 2], "since": since, "alerted_at": self.clock()}
+        loop = {"repair_stalls": [stall, dict(stall, batch_id=999999)], "head_progress": progress}
+        value = self.export(status={"loop_termination": loop, "alerts": alerts})
+        self.assertEqual(
+            value["conditions"],
+            [
+                {"kind": "repair_stalled", "since": monitoring.iso(since), "batch_id": str(head["id"])},
+                {"kind": "head_no_progress", "since": monitoring.iso(since), "batch_id": str(head["id"])},
+            ],
+            "an unknown batch is not published, and the alerts add no source_condition",
+        )
+        self.assertNotIn("PRIVATE", json.dumps(value))
 
     def test_a_public_commit_link_cannot_point_to_an_arbitrary_origin(self):
         with self.assertRaises(ValueError):
@@ -678,6 +794,367 @@ class PublisherCadence(unittest.TestCase):
                     self.assertEqual(monitoring.run(args, stop, None, None, publisher), 0)
                 publisher.publish.assert_called_once()
                 stop.wait.assert_called_once_with(expected_wait)
+
+    def test_receiver_errors_without_a_code_are_not_reported_as_invalid_snapshots(self):
+        import urllib.error
+
+        from tauceti_queue.monitoring_protocol import PublicationRejected
+
+        for status, body, expected in [
+            (500, b"Internal Server Error", "server_error"),
+            (500, b'{"error":"Internal"}', "server_error"),
+            (502, b'{"code":"not_a_known_code"}', "server_error"),
+            (507, b'{"code":"storage_full"}', "storage_full"),
+            (503, b"", "receiver_unavailable"),
+            (400, b"[]", "invalid_snapshot"),
+            (409, b"[]", "invalid_snapshot"),
+            (400, b'{"code":"missing_batch"}', "missing_batch"),
+        ]:
+            with self.subTest(status=status, body=body), tempfile.TemporaryDirectory() as directory:
+                token = Path(directory) / "token"
+                token.write_text("test-telemetry-only-token")
+                args = SimpleNamespace(
+                    interval=10,
+                    follow=False,
+                    status_url="http://status",
+                    database="unused",
+                    worker_root=[],
+                    public_repository=[],
+                    output=None,
+                    publish_url="https://receiver",
+                    token_file=token,
+                )
+                opener = Mock()
+                opener.open.side_effect = urllib.error.HTTPError(
+                    "https://receiver", status, "error", {}, io.BytesIO(body)
+                )
+                raised = []
+
+                def publish(_observation, send, raised=raised):
+                    try:
+                        send({})
+                    except PublicationRejected as error:
+                        raised.append(error)
+                        raise
+
+                publisher = Mock()
+                publisher.publish.side_effect = publish
+                with (
+                    patch.object(monitoring.urllib.request, "urlopen", return_value=io.BytesIO(b"{}")),
+                    patch.object(monitoring, "project", return_value={}),
+                    patch("sys.stderr", new=io.StringIO()) as stderr,
+                ):
+                    self.assertEqual(
+                        monitoring.run(args, Mock(is_set=Mock(return_value=False)), None, opener, publisher), 1
+                    )
+                self.assertEqual([(e.status, e.code) for e in raised], [(status, expected)])
+                self.assertIn(f"HTTP {status} {expected}", stderr.getvalue())
+
+
+class PublicationAlerts(unittest.TestCase):
+    """A publisher whose snapshots stop committing says so once, and once more when they commit again."""
+
+    def health(self, directory, clock, notifier):
+        return monitoring.PublicationHealth(
+            Path(directory) / "publisher-health.json", notifier, threshold=1800, clock=lambda: clock[0]
+        )
+
+    def test_one_alert_per_outage_survives_restarts_and_recovers_once(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()):
+            clock, notifier = [1000.0], Mock()
+            health = self.health(directory, clock, notifier)
+            health.record(True)
+            for _ in range(5):  # 25 minutes of rejected snapshots: below the threshold
+                clock[0] += 300
+                health.record(False, "HTTP 400 invalid_frame")
+            notifier.send.assert_not_called()
+            # A restart (or crash loop) keeps the streak.
+            health = self.health(directory, clock, notifier)
+            clock[0] += 300
+            state = health.record(False, "HTTP 400 invalid_frame")
+            notifier.send.assert_called_once()
+            marker, content = notifier.send.call_args.args
+            self.assertEqual(marker, "tauceti-queue-publication-failing-1000")
+            self.assertIn(marker, content)
+            self.assertIn("No snapshot has committed for 30 min", content)
+            self.assertIn("6 failed attempts in a row; last error: HTTP 400 invalid_frame", content)
+            self.assertIs(notifier.send.call_args.kwargs["reconcile"], True)
+            self.assertEqual(state["incident"], 1000)
+            clock[0] += 300
+            health.record(False, "HTTP 400 invalid_frame")
+            self.assertEqual(notifier.send.call_count, 1)
+            clock[0] += 300
+            state = health.record(True)
+            self.assertEqual(notifier.send.call_count, 2)
+            self.assertEqual(notifier.send.call_args.args[0], "tauceti-queue-publication-recovered-1000")
+            self.assertEqual(set(state), {"last_commit_at"})
+            self.assertEqual(json.loads((Path(directory) / "publisher-health.json").read_text()), state)
+            health.record(True)
+            self.assertEqual(notifier.send.call_count, 2)
+
+    def test_time_without_a_commit_counts_while_the_publisher_was_stopped(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()):
+            clock, notifier = [0.0], Mock()
+            self.health(directory, clock, notifier).record(True)
+            clock[0] = 7200
+            self.assertIn("incident", self.health(directory, clock, notifier).record(False, "OSError"))
+            self.assertIn("for 120 min", notifier.send.call_args.args[1])
+
+    def test_messages_are_queued_before_sending_and_retried_with_backoff(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()) as stderr:
+            clock, notifier = [0.0], Mock()
+            path = Path(directory) / "publisher-health.json"
+            seen = []
+            outcomes = iter([OSError("offline"), None, TypeError("bad reply"), None, None])
+
+            def send(marker, _content, *, reconcile, seen=seen):
+                # The message is on disk before the request, so a lost reply is reconciled, not lost.
+                seen.append((marker, [m["marker"] for m in json.loads(path.read_text())["outbox"]]))
+                outcome = next(outcomes)
+                if outcome:
+                    raise outcome
+
+            notifier.send.side_effect = send
+            health = self.health(directory, clock, notifier)
+            health.record(False, "HTTP 503 receiver_unavailable")
+            clock[0] = 1800
+            self.assertEqual(health.record(False, "HTTP 503 receiver_unavailable")["incident"], 0)
+            clock[0] = 1900  # within the retry backoff: no request
+            health.record(False, "HTTP 503 receiver_unavailable")
+            self.assertEqual(notifier.send.call_count, 1)
+            clock[0] = 2100
+            health.record(False, "HTTP 503 receiver_unavailable")
+            self.assertEqual(notifier.send.call_count, 2)
+            # The recovery fails to send; a new outage still opens its own incident and alert.
+            clock[0] = 2200
+            self.assertNotIn("incident", health.record(True))
+            for minute in range(1, 32):
+                clock[0] = 2200 + 60 * minute
+                health.record(False, "HTTP 400 invalid_frame")
+            self.assertEqual(health.state["incident"], 2200)
+            self.assertNotIn("outbox", health.state)
+            self.assertEqual(
+                [marker for marker, _ in seen],
+                [
+                    "tauceti-queue-publication-failing-0",
+                    "tauceti-queue-publication-failing-0",
+                    "tauceti-queue-publication-recovered-0",
+                    "tauceti-queue-publication-recovered-0",
+                    "tauceti-queue-publication-failing-2200",
+                ],
+            )
+            self.assertIn("alert delivery failed (OSError)", stderr.getvalue())
+            self.assertIn("alert delivery failed (TypeError)", stderr.getvalue())
+
+    def test_unconfigured_alerts_go_to_the_journal_and_a_damaged_record_is_ignored(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()) as stderr:
+            path = Path(directory) / "publisher-health.json"
+            path.write_text('{"failures": "broken", "failing_since": 5}')
+            clock = [0.0]
+            health = self.health(directory, clock, None)
+            self.assertEqual(health.state, {})
+            health.record(False, "ValueError")
+            clock[0] = 1800
+            self.assertIn("incident", health.record(False, "ValueError"))
+            self.assertNotIn("outbox", health.state)
+            self.assertIn("public queue publication is failing", stderr.getvalue())
+
+    def test_the_publish_loop_records_each_iteration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token = Path(directory) / "token"
+            token.write_text("test-telemetry-only-token")
+            args = SimpleNamespace(
+                interval=10,
+                follow=True,
+                status_url="http://status",
+                database="unused",
+                worker_root=[],
+                public_repository=[],
+                output=None,
+                publish_url="https://receiver",
+                token_file=token,
+            )
+            stop = Mock()
+            stop.is_set.return_value = False
+            stop.wait.side_effect = [False, True]
+            publisher, health = Mock(), Mock()
+            publisher.publish.side_effect = [ValueError("rejected"), None]
+            health.record.side_effect = [AttributeError("advisory record broke"), None]
+            with (
+                patch.object(monitoring.urllib.request, "urlopen", return_value=io.BytesIO(b"{}")),
+                patch.object(monitoring, "project", return_value={}),
+                patch("sys.stderr", new=io.StringIO()),
+            ):
+                self.assertEqual(monitoring.run(args, stop, None, None, publisher, health), 0)
+            self.assertEqual([c.args for c in health.record.call_args_list], [(False, "ValueError"), (True, None)])
+
+
+def trim_one_batch_at_a_time(observation, budget):
+    """The previous trimming loop, one full encoding per removed batch, as the reference result."""
+    encode = monitoring.encode
+    while len(encode(observation)) > budget:
+        terminal = [b for b in observation["batches"] if b["state"] not in ("head", "open")]
+        if terminal:
+            drop = min(terminal, key=lambda b: int(b["id"]))["id"]
+            observation["batches"] = [b for b in observation["batches"] if b["id"] != drop]
+            for name in ("members", "attempts", "tasks", "events"):
+                observation[name] = [r for r in observation[name] if r["batch_id"] != drop]
+        else:
+            name = max(
+                (k for k in ("members", "inputs", "attempts", "tasks", "events") if observation[k]),
+                key=lambda k: len(encode(observation[k])),
+                default=None,
+            )
+            if name is None:
+                raise ValueError("metadata exceeds public projection budget")
+            observation[name] = observation[name][: max(0, len(observation[name]) - 100)]
+            observation["collection_complete"][name] = False
+            observation["truncated"] = True
+            observation["coverage"] = "partial"
+
+
+class ProjectionBudget(unittest.TestCase):
+    """The byte budget removes the same records as trimming one batch at a time, in a few encodings."""
+
+    @staticmethod
+    def observation(terminal, active, members_per_batch):
+        import random
+
+        rng = random.Random(terminal * 1000 + active)
+        names = ("batches", "inputs", "members", "attempts", "tasks", "events")
+        value = {
+            "schema": monitoring.SCHEMA,
+            "coverage": "observed",
+            "truncated": False,
+            "collection_complete": dict.fromkeys(names, True),
+            **{name: [] for name in names},
+        }
+        for number in range(1, terminal + active + 1):
+            batch = str(number)
+            state = "landed" if number <= terminal else ("head" if number == terminal + 1 else "open")
+            value["batches"].append({"id": batch, "state": state})
+            for _ in range(rng.randint(0, members_per_batch)):
+                ident = str(len(value["members"]) + 1)
+                value["members"].append({"id": ident, "batch_id": batch, "title": "x" * rng.randint(0, 400)})
+                value["inputs"].append({"id": ident, "title": "y" * rng.randint(0, 200)})
+            for name in ("attempts", "tasks", "events"):
+                for _ in range(rng.randint(0, 3)):
+                    value[name].append(
+                        {"id": str(len(value[name]) + 1), "batch_id": batch, "x": "z" * rng.randint(0, 99)}
+                    )
+        rng.shuffle(value["batches"])
+        return value
+
+    def assert_same_as_reference(self, value, budget):
+        expected = json.loads(json.dumps(value))
+        trim_one_batch_at_a_time(expected, budget)
+        full = []
+        real = monitoring.encode
+
+        def counted(item):
+            if isinstance(item, dict) and "schema" in item:
+                full.append(item)
+            return real(item)
+
+        with patch.object(monitoring, "encode", counted):
+            monitoring.fit(value, budget)
+        self.assertEqual(value, expected)
+        self.assertLessEqual(len(monitoring.encode(value)), budget)
+        return len(full)
+
+    def test_shortened_terminal_history_is_not_partial(self):
+        value = self.observation(terminal=50, active=2, members_per_batch=10)
+        active = {b["id"] for b in value["batches"] if b["state"] in ("head", "open")}
+        monitoring.fit(value, len(monitoring.encode(value)) // 2)
+        self.assertEqual(value["coverage"], "observed")
+        self.assertFalse(value["truncated"])
+        self.assertTrue(all(value["collection_complete"].values()))
+        self.assertTrue(active < {b["id"] for b in value["batches"]})
+        self.assertLess(len(value["batches"]), 52)
+
+    def test_active_only_overflow_is_partial(self):
+        value = self.observation(terminal=2, active=3, members_per_batch=300)
+        monitoring.fit(value, len(monitoring.encode(value)) // 2)
+        self.assertEqual(value["coverage"], "partial")
+        self.assertTrue(value["truncated"])
+        self.assertFalse(value["collection_complete"]["members"])
+
+    def test_terminal_history_is_shortened_oldest_first(self):
+        value = self.observation(terminal=200, active=3, members_per_batch=20)
+        size = len(monitoring.encode(value))
+        for fraction in (0.95, 0.6, 0.3, 0.1):
+            with self.subTest(fraction=fraction):
+                encodings = self.assert_same_as_reference(json.loads(json.dumps(value)), int(size * fraction))
+                self.assertLessEqual(encodings, 3)
+
+    def test_active_only_overflow_trims_the_largest_collection(self):
+        value = self.observation(terminal=5, active=4, members_per_batch=400)
+        size = len(monitoring.encode(value))
+        for fraction in (0.9, 0.5, 0.2):
+            with self.subTest(fraction=fraction):
+                self.assert_same_as_reference(json.loads(json.dumps(value)), int(size * fraction))
+
+    def test_a_fitting_projection_is_encoded_once_and_left_alone(self):
+        value = self.observation(terminal=3, active=2, members_per_batch=5)
+        expected = json.loads(json.dumps(value))
+        self.assertEqual(self.assert_same_as_reference(value, 10**9), 1)
+        self.assertEqual(value, expected)
+
+    def test_flag_bytes_count_toward_an_exact_fit(self):
+        # Clearing the flags saves bytes of their own; a budget met only with them still fits.
+        for terminal, active in ((0, 1), (1, 1), (6, 1)):
+            value = self.observation(terminal=terminal, active=active, members_per_batch=3)
+            value["members"] = value["members"][:1] or [{"id": "1", "batch_id": "1"}]
+            for slack in range(-3, 4):
+                with self.subTest(terminal=terminal, slack=slack):
+                    budget = len(monitoring.encode(value)) - len(monitoring.encode(value["members"][-1])) + slack
+                    try:
+                        self.assert_same_as_reference(json.loads(json.dumps(value)), budget)
+                    except ValueError:
+                        with self.assertRaises(ValueError):
+                            trim_one_batch_at_a_time(json.loads(json.dumps(value)), budget)
+
+    def test_metadata_alone_over_budget_is_refused(self):
+        value = self.observation(terminal=2, active=1, members_per_batch=3)
+        with self.assertRaises(ValueError):
+            monitoring.fit(value, 50)
+
+
+class StatusRead(unittest.TestCase):
+    """The publisher reads the status summary, and the full document from a controller without it."""
+
+    def serve(self, routes):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802 - stdlib naming
+                body = routes.get(self.path)
+                self.send_response(404 if body is None else 200)
+                self.end_headers()
+                self.wfile.write(json.dumps(body or {"error": "no such route"}).encode())
+
+            def log_message(self, *_):
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def test_summary_is_read_when_served(self):
+        base = self.serve({"/status/summary": {"head": {"id": 1}}, "/status": {"head": {"id": 2}}})
+        self.assertEqual(monitoring.read_status(base + "/status/summary"), {"head": {"id": 1}})
+
+    def test_older_controller_falls_back_to_the_full_document(self):
+        base = self.serve({"/status": {"head": {"id": 2}}})
+        self.assertEqual(monitoring.read_status(base + "/status/summary"), {"head": {"id": 2}})
+
+    def test_other_failures_leave_status_unavailable(self):
+        base = self.serve({})
+        self.assertEqual(monitoring.read_status(base + "/status"), {})
+        self.assertEqual(monitoring.read_status("http://127.0.0.1:1/status/summary", timeout=1), {})
 
 
 if __name__ == "__main__":

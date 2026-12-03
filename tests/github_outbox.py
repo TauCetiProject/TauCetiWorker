@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Publication survives REST exhaustion, process restart, and ambiguous acknowledgements."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import subprocess
@@ -54,10 +57,13 @@ print("{}")
     result = subprocess.run(
         command + args, env={**env, "TAUCETI_TEST_GH_FAIL": "1"}, cwd=work, capture_output=True, text=True
     )
-    assert result.returncode == 1 and "publication retained" in result.stderr
+    # The agent reading stderr must not believe a retained publication is on GitHub.
+    assert result.returncode == 1 and outbox.NOT_POSTED in result.stderr, result.stderr
+    assert "NOT confirmed as posted to GitHub" in outbox.NOT_POSTED
     started = time.time()
     result = subprocess.run(command + args, env=env, cwd=work, capture_output=True, text=True)
     assert result.returncode == 77 and "Traceback" not in result.stderr, result.stderr
+    assert outbox.NOT_POSTED in result.stderr, result.stderr
     assert len(calls.read_text().splitlines()) == 3, "an ambiguous write cannot be repeated by the shell entry point"
     with patch.dict(os.environ, env):
         block = tr.blocking_event_since(started)
@@ -93,6 +99,34 @@ with (
         replay.assert_not_called()
     for local in (["gh", "pr", "checkout", "15467", "--force"], ["gh", "repo", "clone", "org/repo"]):
         assert outbox.prepare(local, env, tmp) is None
+    # A label edit is idempotent: a denied one fails to the agent instead of blocking the PR.
+    for labels in (
+        ["gh", "pr", "edit", "9", "--repo", "org/repo", "--add-label", "self-tested"],
+        ["gh", "pr", "edit", "9", "--remove-label=self-tested", "-R", "org/repo"],
+        ["gh", "issue", "edit", "9", "--add-label", "a", "--add-label", "b"],
+    ):
+        assert outbox.prepare(labels, env, tmp) is None, labels
+    for compound in (
+        ["gh", "pr", "edit", "9", "--add-label", "self-tested", "--title", "t"],
+        ["gh", "pr", "edit", "9", "--repo", "org/repo"],
+    ):
+        assert not outbox.label_edit(compound[1:]), compound
+    legacy_label = outbox.directory(env) / "legacy-label.json"
+    tr.atomic(
+        legacy_label,
+        {
+            "argv": ["pr", "edit", "9", "--repo", "org/repo", "--add-label", "self-tested"],
+            "cwd": tmp,
+            "status": "ambiguous",
+            "retry_at": time.time() + 3600,
+        },
+    )
+    assert outbox.pending_for("org/repo", 9, env)
+    with patch.object(tr, "execute") as replay:
+        assert outbox.drain(env) == []
+        assert not legacy_label.exists() and legacy_label.with_suffix(".failed").exists()
+        replay.assert_not_called()
+    assert not outbox.pending_for("org/repo", 9, env)
     legacy_checkout = outbox.directory(env) / "legacy-checkout.json"
     tr.atomic(legacy_checkout, {"argv": ["pr", "checkout", "15467", "--force"], "cwd": tmp, "status": "ambiguous"})
     with patch.object(tr, "execute") as replay:
@@ -174,6 +208,73 @@ with (
         )
         expected = "rejected" if payload.get("data") is None else "ambiguous"
         assert path.exists() and json.loads(path.read_text())["status"] == expected
+    # `--include` prints headers before the body, and every GitHub response lists Retry-After in
+    # Access-Control-Expose-Headers. A validation failure sent that way is still final, and its
+    # stated reason is kept with the archived intent.
+    thread = [
+        "gh",
+        "api",
+        "-X",
+        "POST",
+        "/repos/org/repo/pulls/40976/comments",
+        "-f",
+        "body=finding",
+        "-f",
+        "commit_id=" + "a" * 40,
+        "-f",
+        "path=Quotient.lean",
+        "-f",
+        "subject_type=file",
+        "--include",
+    ]
+    reason = {
+        "message": "Validation Failed",
+        "errors": [{"resource": "PullRequestReviewComment", "code": "custom", "message": "fixture reason"}],
+    }
+    headers = (
+        "HTTP/2.0 422 Unprocessable Entity\r\n"
+        "Access-Control-Expose-Headers: ETag, Link, Location, Retry-After, X-RateLimit-Limit\r\n"
+        "X-Ratelimit-Remaining: 4946\r\n\r\n"
+    )
+    path = outbox.prepare(thread, env, tmp)
+    outbox.finish(
+        path,
+        subprocess.CompletedProcess(thread, 1, headers + json.dumps(reason), "gh: Validation Failed (HTTP 422)"),
+        [{"status": 422, "method": "POST", "remaining": 4946}],
+    )
+    assert not path.exists(), json.loads(path.read_text())
+    archived = json.loads(path.with_suffix(".failed").read_text())
+    assert archived["http_statuses"] == [422] and archived["github_message"] == "Validation Failed"
+    assert archived["github_errors"][0]["message"] == "fixture reason"
+    path.with_suffix(".failed").unlink()
+    # A real throttle answered with --include still waits, as the transport classified it.
+    throttle = {
+        "message": "Validation Failed",
+        "errors": [{"resource": "PullRequestReviewComment", "code": "custom", "message": "was submitted too quickly"}],
+    }
+    assert tr.content_throttle(headers + json.dumps(throttle))
+    path = outbox.prepare(thread, env, tmp)
+    answer = subprocess.CompletedProcess(
+        thread, 1, headers + json.dumps(throttle), "gh: secondary rate limit; Retry-After: 60"
+    )
+    answer.github_content_throttle = answer.github_retry_safe = True
+    outbox.finish(path, answer, [{"status": 422, "method": "POST", "remaining": 4946}])
+    assert json.loads(path.read_text())["status"] == "rejected" and not path.with_suffix(".failed").exists()
+    path.unlink()
+    # A request timeout may succeed on retry, so it is kept, not archived.
+    path = outbox.prepare(thread, env, tmp)
+    outbox.finish(
+        path,
+        subprocess.CompletedProcess(thread, 1, headers.replace("422 Unprocessable Entity", "408") + "{}", ""),
+        [{"status": 408, "method": "POST", "remaining": 4946}],
+    )
+    assert path.exists() and not path.with_suffix(".failed").exists()
+    path.unlink()
+    assert (
+        outbox.response_body("HTTP/2.0 200 OK\nLink: next\n\n[1]HTTP/2.0 200 OK\nA: b\n\n[2]")
+        == "[1]HTTP/2.0 200 OK\nA: b\n\n[2]"
+    )
+    assert outbox.response_body("HTTP/2.0 422\r\nA: b\r\n\r\n{}") == "{}"
     # Previously retained permission denials must reconcile and release the worker too.
     path = outbox.prepare(resolve, env, tmp)
     outbox.finish(path, subprocess.CompletedProcess(resolve, 1, "", "lost response"), [])

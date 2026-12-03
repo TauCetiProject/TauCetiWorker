@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ from pathlib import Path
 
 from .config import Die, NoProgress, log, max_open_prs, positive_integer
 from .constants import CLAIMS, TAUCETI
+from .excerpt import ends
 from .github import GitHub, can_push, ensure_fork, me, shared_claims_granted
 from .overlap_state import Lease, State, environment, git
 from .overlap_support import atomic, locked, read_context, root, shared_read, snapshot
@@ -161,10 +163,13 @@ def pinned_sources(repo: Path, pin: str) -> Path:
 
 def issues(gh: GitHub, *, fresh=False) -> list[dict]:
     def fetch():
+        # A fresh inventory never asked the state service, so its outage does not pace it.
+        paced = contextlib.nullcontext()
         if not fresh:
-            from .github_state import read
+            from .github_state import fallback, read
 
             available, rows = read(TAUCETI, "open_issues")
+            paced = fallback()
             if available:
                 return [
                     {**row, "state": row.get("state", "").lower(), "created_at": row.get("createdAt", "")}
@@ -172,11 +177,12 @@ def issues(gh: GitHub, *, fresh=False) -> list[dict]:
                     if LABEL in {label["name"] for label in row.get("labels", [])}
                 ]
         # REST pagination has no fixed 200-issue ceiling. Decode all pages before caching.
-        result = gh._gh(
-            ["api", "--paginate", "--slurp", f"repos/{TAUCETI}/issues?labels={LABEL}&state=all&per_page=100"]
-        )
+        with paced:
+            result = gh._gh(
+                ["api", "--paginate", "--slurp", f"repos/{TAUCETI}/issues?labels={LABEL}&state=all&per_page=100"]
+            )
         if result.returncode:
-            raise Die("overlap: issue inventory failed: " + result.stderr.strip()[-300:])
+            raise Die("overlap: issue inventory failed: " + ends(result.stderr, 300))
         pages = json.loads(result.stdout)
         if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
             raise Die("overlap: incomplete issue inventory")
@@ -190,15 +196,19 @@ def overlap_prs(gh, *, fresh=False):
     """Only body/ownership are needed here; do not spend GraphQL on CI/review state."""
 
     def fetch():
+        # A fresh inventory never asked the state service, so its outage does not pace it.
+        paced = contextlib.nullcontext()
         if not fresh:
-            from .github_state import read
+            from .github_state import fallback, read
 
             available, rows = read(TAUCETI, "open_prs")
+            paced = fallback()
             if available:
                 return rows
-        result = gh._gh(["api", "--paginate", "--slurp", f"repos/{TAUCETI}/pulls?state=open&per_page=100"])
+        with paced:
+            result = gh._gh(["api", "--paginate", "--slurp", f"repos/{TAUCETI}/pulls?state=open&per_page=100"])
         if result.returncode:
-            raise Die("overlap: open PR inventory failed: " + result.stderr.strip()[-300:])
+            raise Die("overlap: open PR inventory failed: " + ends(result.stderr, 300))
         pages = json.loads(result.stdout)
         if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
             raise Die("overlap: incomplete PR inventory")
@@ -308,7 +318,7 @@ def publish(gh, findings, lease):
         atomic(payload, {"title": finding["title"], "body": body, "labels": [LABEL]})
         result = gh._gh(["api", "--method", "POST", f"repos/{TAUCETI}/issues", "--input", str(payload)])
         if result.returncode:
-            raise Die("overlap: issue publication failed; cursor unchanged: " + result.stderr.strip()[-400:])
+            raise Die("overlap: issue publication failed; cursor unchanged: " + ends(result.stderr, 400))
         try:
             published = json.loads(result.stdout)
             number = published["number"]
@@ -570,7 +580,7 @@ def do_fix(w, sv, c, opts, bubble):
         run_in_bubble,
         wrapper_bin,
     )
-    from .work_units import _effective_authoring_profile
+    from .work_units import _agent_never_ran, _effective_authoring_profile
 
     require_shared()
     number = int(c.head)
@@ -627,7 +637,7 @@ def do_fix(w, sv, c, opts, bubble):
                     cancel_event=getattr(lease, "lost", None),
                     quota_cfg=w.cfg,
                 )
-        if rc:
+        if rc := _agent_never_ran("overlap-fix", rc):
             return rc
         lease.require()
         with read_context(fresh=True):

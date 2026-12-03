@@ -32,7 +32,7 @@ from .constants import (
 from .fleet_capacity import admission_reason as fleet_admission_reason
 from .github import github_budget
 from .github_state import enabled as github_state_enabled
-from .quota import Provider, Quota, _hours, _unavail_reason, quota_line
+from .quota import Provider, Quota, _hours, _unavail_reason, claude_usage_credentials, quota_line
 from .quota_wait import QuotaWait
 from .round import run_round_subprocess
 from .runtime_status import report_runtime, runtime_snapshot
@@ -83,7 +83,16 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
         f"loop start: worker={cfg.wid} only={','.join(only) or '(all)'}{targeted} "
         f"agent={agent}{' [bubble]' if bubble else ''}"
     )
-    report_runtime("idle", detail="loop started", phase=None, target=None, roadmap_focus=None, next_action_at=None)
+    report_runtime(
+        "idle",
+        detail="loop started",
+        phase=None,
+        target=None,
+        roadmap_focus=None,
+        roadmap_target=None,
+        next_action_at=None,
+        authoring=None,  # a new loop's sources or limits may differ; its first round reports afresh
+    )
     streak = 0
     admission_streak = 0
     collision_streak = 0
@@ -109,6 +118,9 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
 
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(DRAIN_SIGNAL, request_drain)
+    from . import background_relink
+
+    relinking = None  # The between-rounds relink child, if one is running.
     try:
         while True:
             if drain["requested"]:
@@ -143,6 +155,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                 phase=None,
                 target=None,
                 roadmap_focus=None,
+                roadmap_target=None,
                 failure_reason=None,
                 failure_code=None,
                 failure_log=None,
@@ -220,8 +233,11 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
             minimum = 1 if mirrored else GH_MIN_BUDGET
             low = {k: v for k, v in (gb or {}).items() if k in buckets and v[0] < minimum}
             if low:
+                from .github_transport import reset_jitter
+
                 reset = max(v[1] for v in low.values())
-                nap = max(POLL, min(reset - int(time.time()) + 5, 3600))
+                # Every loop on the account waits for the same reset; spread their relaunches.
+                nap = max(POLL, min(reset - int(time.time()) + 5 + int(reset_jitter()), 3600))
                 detail = ", ".join(f"{k}={gb[k][0]}" for k in low)
                 log(
                     f"github: REST budget low ({detail} remaining < {minimum}) — "
@@ -301,6 +317,9 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
             if drain["requested"]:
                 log(f"round finished (rc={rc}); restart requested, exiting at the round boundary")
                 raise _LoopDrained
+            # Off the next round's critical path: that round stops it before touching a checkout.
+            if getattr(cfg, "state", None) is not None:
+                relinking = background_relink.start(cfg.state, relinking)
             if rc == EX_CLAIM_COLLISION:
                 streak = 0
                 collision_streak += 1
@@ -385,6 +404,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                     phase=None,
                     target=None,
                     roadmap_focus=None,
+                    roadmap_target=None,
                     next_action_at=time.time() + INTERROUND,
                 )
                 time.sleep(INTERROUND)
@@ -421,6 +441,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
         log("loop interrupted — stopping")
         return 130
     finally:
+        background_relink.finish(relinking)
         report_runtime("stopping", detail="loop stopping", phase=None, target=None, next_action_at=None)
         signal.signal(signal.SIGTERM, previous_sigterm)
         signal.signal(DRAIN_SIGNAL, previous_drain)
@@ -503,6 +524,12 @@ def _credential_hint(agent: str, prov: Provider | None) -> str:
         return ""
     if agent != "claude":
         return ". Run `codex login` to renew the credential"
+    usage = claude_usage_credentials()
+    if usage is not None:
+        return (
+            f". Sign in again to the usage login at {usage}, or --auto-refresh to let an unattended worker"
+            " rotate it (see docs/quota.md)"
+        )
     if sys.platform == "darwin":
         # The Keychain is the store here and the worker never writes it, so --auto-refresh does nothing
         # and offering it would send the operator after a flag that cannot help.
@@ -554,7 +581,7 @@ def resolve_work_model(
         return agent
     if ignore_quota and not quota_cmd and agent == "auto":
         raise SystemExit(
-            "--ignore-quota needs an explicit paced --agent (codex/claude); 'auto' can't choose without the pacer"
+            "--ignore-quota needs an explicit paced --agent (codex/claude/agy); 'auto' can't choose without the pacer"
         )
     # The round is deciding what it will actually launch, so the token it hands the agent must be live.
     chosen, snap = choose_model(cfg, agent, quota_cmd, refresh=fresh, renew=True)

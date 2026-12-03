@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -19,6 +20,7 @@ from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from . import github_transport as transport
+from .constants import SOURCE_FACTS_TTL
 from .read_cache import prune_read_cache as prune_state_cache  # noqa: F401
 
 
@@ -174,6 +176,21 @@ class BoundedReadCache:
                 if not slot.users:
                     del self._active[key]
 
+    def peek(self, key, *, ttl, scope=None):
+        """A current entry, or CacheOnlyMiss. Never fetches, coalesces or publishes."""
+        self._validate_scope(scope)
+        key = (
+            scope,
+            json.dumps(key, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(),
+        )
+        now = self.clock()
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None or ttl <= 0 or not 0 <= now - item[1] < ttl or now >= item[2]:
+                raise transport.CacheOnlyMiss("no current local observation")
+            self._entries.move_to_end(key)
+            return json.loads(item[0])
+
     def _publish(self, key, encoded, ttl, started):
         # Caller owns _lock. A slow request cannot extend the observation's TTL
         # or overwrite the result of a later-started fetch.
@@ -238,10 +255,21 @@ class _ProjectionAPI:
             raise Incomplete("PR projection lifecycle is unavailable or inconsistent")
         return row
 
-    def pulls(self, repository, **filters):
+    def pulls(self, repository, *, page=None, sort=None, **filters):
+        from urllib.parse import urlencode
+
         from tauceti_tools.forge import Incomplete, RepositoryRef
 
-        rows = self.api.pulls(repository, **filters)
+        if page is None and sort is None:
+            rows = self.api.pulls(repository, **filters)
+        else:
+            # One native page of open PRs, for incremental discovery.
+            if type(page) is not int or page < 1 or filters != {"state": "open"}:
+                raise ValueError("a single listing page reads one positive page of open PRs")
+            query = {"state": "open", **({"sort": sort} if sort else {}), "limit": 50, "page": page}
+            rows = self.api.request("GET", f"repos/{repository.name}/pulls?{urlencode(query)}")
+            if not isinstance(rows, list):
+                raise Incomplete("source listing page is not an array")
         for row in rows:
             number = row.get("number") if isinstance(row, dict) else None
             if type(number) is not int or number < 1:
@@ -268,6 +296,125 @@ class _ProjectionAPI:
                 ):
                     raise Incomplete("source head repository belongs to another origin")
         return rows
+
+
+LISTING_PAGE_ATTEMPTS = 3
+# Updates committed while a listing pages, and the issue index's lag behind the database.
+RECENT_MARGIN_SECONDS = 120
+
+
+def _timestamp(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _unavailable_server(failure):
+    return failure.kind == "ForgeError" and (failure.status in (0, 408, 429) or failure.status >= 500)
+
+
+# The queue links a Forgejo `build` to its GitHub Actions run, and to nothing else.
+RUN_URL = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[0-9]+(/job/[0-9]+)?")
+# How long workers on one host share a head's `build` read (`trusted_build`).
+TRUSTED_BUILD_TTL = 180
+
+
+def _posted_at(value):
+    """A Forgejo timestamp in whole epoch seconds; None when it is missing or malformed."""
+    try:
+        return int(datetime.fromisoformat(value).timestamp())
+    except (TypeError, ValueError):
+        return None
+
+
+def _updated(row):
+    """A listed PR's update time in seconds; 0 when it has none."""
+    try:
+        return datetime.fromisoformat(row["updatedAt"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+
+def _resume(rows, since, started):
+    """Where the next incremental refresh starts: the newest update listed, less the margin and the
+    time this refresh took. None, forcing a full listing next time, when nothing says."""
+    newest = max(map(_updated, rows), default=0.0)
+    if not newest:
+        return since
+    resume = newest - RECENT_MARGIN_SECONDS - (time.time() - started)
+    return resume if since is None else max(since, resume)
+
+
+def _page_retrying(api, *, attempts=LISTING_PAGE_ATTEMPTS, sleep=time.sleep):
+    """A view of a native client whose GET requests retry transient failures, page by page.
+
+    A listing spans many pages; one 5xx or dropped connection should cost that page another
+    request, not the whole listing (and every survey waiting on it). Malformed responses, client
+    errors and every non-GET request keep their single attempt. Other clients are returned as is.
+    """
+    import copy
+
+    from tauceti_tools.forge import ForgeError, Forgejo, Incomplete
+
+    if not isinstance(api, Forgejo):
+        return api
+    view = copy.copy(api)
+    request = api.request
+
+    def retrying(method, path, *args, **kwargs):
+        for attempt in range(attempts):
+            try:
+                return request(method, path, *args, **kwargs)
+            except Incomplete:
+                raise
+            except ForgeError as error:
+                transient = error.status in (0, 408, 429) or error.status >= 500
+                if method.upper() != "GET" or not transient or attempt == attempts - 1:
+                    raise
+                sleep(2**attempt)
+
+    view.request = retrying
+    return view
+
+
+# Projected PR fields Tools derives from a pull listing's diff stat (`additions`, `deletions`,
+# `changed_files`). `files` is here because Tools checks the file list against those counts.
+STAT_FIELDS = frozenset({"additions", "deletions", "changedFiles", "files"})
+_PULL_LISTING = re.compile(r"/?repos/[^/]+/[^/]+/pulls")
+
+
+def needs_stat(fields):
+    """Whether a projection of `fields` reads the diff stat. None means every field."""
+    return fields is None or bool(STAT_FIELDS & set(fields))
+
+
+def without_listing_stat(api):
+    """A view of a native client whose pull listings ask Forgejo not to compute diff stats.
+
+    Forgejo runs `git diff-tree --shortstat` for every PR a pull listing renders, for `additions`,
+    `deletions` and `changed_files`. The TauCeti fork's `stat=false`
+    (https://github.com/TauCetiProject/forgejo/pull/2) skips it and reports zeros; an unpatched
+    Forgejo ignores the parameter and computes them as before. Use the view only for reads that
+    project none of STAT_FIELDS. Only GETs of `repos/{owner}/{repo}/pulls` change, not single PRs
+    or other paths. Other clients are returned as is.
+    """
+    import copy
+    from urllib.parse import parse_qsl, urlencode, urlunsplit
+
+    from tauceti_tools.forge import Forgejo
+
+    if not isinstance(api, Forgejo):
+        return api
+    view = copy.copy(api)
+    request = api.request
+
+    def statless(method, path, *args, **kwargs):
+        parsed = urlsplit(path)
+        query = parse_qsl(parsed.query, keep_blank_values=True)
+        if method.upper() == "GET" and _PULL_LISTING.fullmatch(parsed.path) and all(k != "stat" for k, _ in query):
+            path = urlunsplit(parsed._replace(query=urlencode([*query, ("stat", "false")])))
+        return request(method, path, *args, **kwargs)
+
+    view.request = statless
+    return view
 
 
 class ForgejoReadSource:
@@ -339,6 +486,64 @@ class ForgejoReadSource:
             self._failure.value = ReadFailure("binding", 0, "SourceBindingChanged")
             return False
 
+    def trusted_build(self, number, head, trusted_ids):
+        """The newest `build` commit status on `head` posted by one of `trusted_ids`, or None when
+        the statuses cannot be read.
+
+        On Forgejo the merge queue's publisher posts `build` from its GitHub Actions PR build
+        (TauCeti decision 215). Anyone with code write can post a status, contributor fleets
+        included, so a `build` from any other account is ignored. The result is a dict with the
+        lowercased `state`, its `description`, run `url` and posting time `at` (epoch seconds),
+        or an empty dict when the head has no trusted `build`."""
+        import re
+
+        if type(number) is not int or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head or ""):
+            raise ValueError("a trusted build is read for one PR head")
+        trusted = sorted({int(actor) for actor in trusted_ids})
+
+        def fetch():
+            # Workers on one host share each head's answer for a few minutes; a pending build
+            # takes at least that long, so this coalesces without hiding a verdict for long.
+            if getattr(self, "shared_inventory", False) is True:
+                from .source_identity import advisory_scope
+
+                return transport.shared_read(
+                    [*advisory_scope(self, number), "trusted_build", head, trusted],
+                    read,
+                    ttl=TRUSTED_BUILD_TTL,
+                    identity=self.cache_namespace,
+                    lock_timeout=60,
+                )
+            return read()
+
+        def read():
+            newest = None
+            for row in self.api.statuses(self.repository, head):
+                if not isinstance(row, dict) or row.get("context") != "build":
+                    continue
+                creator = row.get("creator")
+                if not isinstance(creator, dict) or type(creator.get("id")) is not int or creator["id"] not in trusted:
+                    continue
+                if type(row.get("id")) is not int:
+                    continue
+                if newest is None or row["id"] > newest["id"]:
+                    newest = row
+            if newest is None:
+                return {}
+            state = str(newest.get("status") or newest.get("state") or "").lower()
+            if state not in {"pending", "success", "failure", "error"}:
+                return {}
+            url = newest.get("target_url") or ""
+            description = "".join(ch for ch in str(newest.get("description") or "") if ch.isprintable())
+            return {
+                "state": state,
+                "description": description[:200],
+                "url": url if isinstance(url, str) and RUN_URL.fullmatch(url) else "",
+                "at": _posted_at(newest.get("created_at")),
+            }
+
+        return self._read("trusted_build", [number, head, trusted], fetch, cacheable=False)
+
     def invalidate(self, number=None):
         if number is not None:
             self.repository.pull_url(number)
@@ -379,6 +584,9 @@ class ForgejoReadSource:
                 return value
 
             key = (self.cache_namespace, operation, json.dumps(args, sort_keys=True), revision)
+            cache_only = transport.cache_only()
+            if cache_only and (fresh or force or not cacheable):
+                raise transport.CacheOnlyMiss("uncached source read")
             shared = (
                 getattr(self, "shared_inventory", False) is True
                 and transport.advisory_reads()
@@ -387,12 +595,9 @@ class ForgejoReadSource:
                 and number is not None
             )
             if shared:
-                from .source_identity import advisory_policy, advisory_scope
+                from .source_identity import advisory_scope
 
                 shared_scope = advisory_scope(self, number)
-                policy = advisory_policy(self)
-                if policy is None:
-                    raise ReadInvalidated("publication policy unavailable for advisory read")
                 global_epoch = transport.shared_generation(advisory_scope(self, None))
 
                 def fresh_fetch():
@@ -402,19 +607,21 @@ class ForgejoReadSource:
                         return bounded_fetch()
 
                 value = transport.shared_read(
-                    [*shared_scope, operation, args, policy, global_epoch],
+                    [*shared_scope, operation, args, global_epoch],
                     fresh_fetch,
-                    ttl=self.ttl,
+                    # A survey read names the PR's (updatedAt, head) as its revision, and
+                    # shared_read serves only that revision, so the observation answers until
+                    # the PR changes, a write invalidates it, or the edit/deletion backstop ends.
+                    ttl=SOURCE_FACTS_TTL if revision else self.ttl,
                     identity=self.cache_namespace,
                     lock_timeout=300,
                     generation_scope=shared_scope,
                     coalesce_failures=True,
                 )
-                # A cached projection never survives a credential/origin or
-                # publication-policy change in this process.
+                # A cached projection never survives a credential/origin change in this process.
                 self._bound()
-                if advisory_policy(self) != policy:
-                    raise ReadInvalidated("publication policy changed during advisory read")
+            elif cache_only:
+                value, hit = self.cache.peek(key, ttl=self.ttl, scope=(self.repository.key, number)), True
             elif cacheable:
                 value, hit = self.cache.read(
                     key, bounded_fetch, ttl=self.ttl, fresh=fresh or force, scope=(self.repository.key, number)
@@ -454,13 +661,57 @@ class ForgejoReadSource:
         )
 
     def refresh_pr_state(self, number, expected, observed=""):
-        """Correct a selected observation using only this bound source."""
-        self.invalidate_discovery()
+        """Correct a selected observation using only this bound source.
+
+        The fresh row replaces this PR's row in the shared listing (or removes a closed PR) instead
+        of expiring the whole listing, which every surveying worker would then have to refetch.
+        A row that cannot be placed falls back to expiring the listing.
+        """
         self.invalidate(number)
-        data = self.pr_view(number, ["headRefOid"], fresh=True)
+        data = self.pr_view(number, [*self.inventory_fields, "state"], fresh=True)
+        if data is not None and self._correct_discovery(number, data):
+            return dict(status="ok", outcome="refreshed", data=data)
+        self.invalidate_discovery()
+        if data is None:
+            data = self.pr_view(number, ["headRefOid"], fresh=True)
         if data is None:
             return dict(status="unavailable", reason="refresh_unavailable")
         return dict(status="ok", outcome="refreshed", data=data)
+
+    def _correct_discovery(self, number, data):
+        if getattr(self, "shared_inventory", False) is not True:
+            return True  # No shared listing; this adapter's own entries were invalidated above.
+        row = {key: data[key] for key in self.inventory_fields if key in data}
+        if set(row) != set(self.inventory_fields) or data.get("state") not in {"OPEN", "CLOSED", "MERGED"}:
+            return False
+        from .source_identity import discovery_scope
+        from .source_survey import discovery_key
+
+        def mutate(value):
+            rows = value["rows"]
+            if not isinstance(rows, list):
+                raise ValueError("cached listing is not a list")
+            kept = [item for item in rows if not (isinstance(item, dict) and item.get("number") == number)]
+            if data["state"] == "OPEN":
+                # Native listings are creation-descending, which PR numbers follow.
+                index = next((i for i, item in enumerate(kept) if item.get("number", 0) < number), len(kept))
+                kept.insert(index, row)
+            return {**value, "rows": kept}
+
+        return transport.update_shared(
+            discovery_key(self), mutate, identity=self.cache_namespace, generation_scope=discovery_scope(self)
+        )
+
+    def _listing_reader(self, api):
+        if api is self.api:
+            return self.reader
+        from tauceti_tools.forge_read import ForgejoReader
+
+        return ForgejoReader(_ProjectionAPI(api))
+
+    def _fields_reader(self, fields):
+        """The reader for a pull listing projecting `fields`: without diff stats unless they are read."""
+        return self.reader if needs_stat(fields) else self._listing_reader(without_listing_stat(self.api))
 
     def open_prs(self, *, fresh=False):
         """Complete bounded open inventory, excluding unverified CI observations.
@@ -470,7 +721,97 @@ class ForgejoReadSource:
         short-lived discovery observation, not a source snapshot or merge proof.
         """
         fields = list(self.inventory_fields)
-        return self._read("open_prs", [], lambda: self.reader.pulls(self.repository, fields, state="open"), fresh=fresh)
+
+        def fetch():
+            api = without_listing_stat(_page_retrying(self.api))
+            return self._listing_reader(api).pulls(self.repository, fields, state="open")
+
+        return self._read("open_prs", [], fetch, fresh=fresh)
+
+    def inventory(self, previous=None):
+        """The open inventory as {"rows", "since", "sweep"}, brought up to date from `previous`.
+
+        Forgejo renders every listed PR with git work (head, base and a diff stat), so listing all
+        of about 1,300 open PRs costs the server minutes. Without a usable `previous` this is
+        open_prs. Otherwise it reads PRs closed since `previous` from the issue index, which does no
+        git work; the update-ordered listing until it reaches PRs older than that; and one page of
+        the creation-ordered listing, a different page each time, so a change that moves no update
+        time (mergeability after the base branch moves) is seen once the pages come round. When
+        they do, open PRs missing from the issue index are dropped too. A refresh that fails for
+        any reason but an unavailable server lists in full instead. None when unavailable.
+        """
+        started = time.time()
+
+        def full():
+            rows = self.open_prs(fresh=True)
+            return None if rows is None else {"rows": rows, "since": _resume(rows, None, started), "sweep": 1}
+
+        try:
+            since, sweep, rows = previous["since"], previous["sweep"], previous["rows"]
+            usable = (
+                _timestamp(since)
+                and type(sweep) is int
+                and sweep >= 1
+                and isinstance(rows, list)
+                and all(isinstance(row, dict) and type(row.get("number")) is int for row in rows)
+            )
+        except (TypeError, KeyError):
+            usable = False
+        if not usable:
+            return full()
+        fields = list(self.inventory_fields)
+
+        def fetch():
+            from urllib.parse import urlencode
+
+            from tauceti_tools.forge import Incomplete
+
+            api = _page_retrying(self.api)
+            reader = self._listing_reader(without_listing_stat(api))
+
+            def issue_numbers(state, **query):
+                path = f"repos/{self.repository.name}/issues?" + urlencode({"type": "pulls", "state": state, **query})
+                numbers = set()
+                for batch in api.pages(path):
+                    for row in batch:
+                        if (
+                            not isinstance(row, dict)
+                            or type(row.get("number")) is not int
+                            or not row.get("pull_request")
+                        ):
+                            raise Incomplete("issue index did not identify a PR")
+                        numbers.add(row["number"])
+                return numbers
+
+            current = {row["number"]: row for row in rows}
+            stamp = datetime.fromtimestamp(since, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for number in issue_numbers("closed", since=stamp):
+                current.pop(number, None)
+            changed, page = [], 1
+            while True:
+                batch = reader.pulls(self.repository, fields, state="open", sort="recentupdate", page=page)
+                changed += batch
+                if not batch or _updated(batch[-1]) < since:
+                    break
+                page += 1
+            swept = reader.pulls(self.repository, fields, state="open", page=sweep)
+            for row in changed + swept:
+                current[row["number"]] = row
+            if not swept:
+                listed = issue_numbers("open")
+                current = {n: row for n, row in current.items() if n in listed or _updated(row) >= since}
+            return {
+                "rows": sorted(current.values(), key=lambda row: row["number"], reverse=True),
+                "since": _resume(changed, since, started),
+                "sweep": sweep + 1 if swept else 1,
+            }
+
+        value = self._read("open_inventory", [], fetch, fresh=True, cacheable=False)
+        failure = self.last_failure
+        if value is None and failure is not None and not _unavailable_server(failure):
+            # A malformed base or a rejected query would fail every later refresh too.
+            return full()
+        return value
 
     def authenticated_actor(self):
         """Fresh native actor identity; never infer it from a login or GitHub."""

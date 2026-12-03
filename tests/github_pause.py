@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Quota pauses retain stage work and reach the driver without failed-round backoff."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import subprocess
@@ -37,7 +40,7 @@ class GitHubPauseTests(unittest.TestCase):
             patch.object(transport.subprocess, "run") as send,
             patch.object(activity, "emit") as emit,
         ):
-            values = {"review-err-7": 2}
+            values = {"review-err-7": 2, "review-err-7-at": 1000}
             worker = SimpleNamespace(
                 counters=SimpleNamespace(
                     read=lambda key: values[key], write=lambda key, value: values.__setitem__(key, value)
@@ -47,6 +50,7 @@ class GitHubPauseTests(unittest.TestCase):
 
             def paced(*_args):
                 values["review-err-7"] += 1
+                values["review-err-7-at"] = 2000
                 return transport.execute(
                     ["gh", "api", "-X", "POST", "repos/org/repo/issues/7/comments", "-f", "body=review"],
                     wait=True,
@@ -58,6 +62,7 @@ class GitHubPauseTests(unittest.TestCase):
                 work_units._run_github_stage("review", paced, worker, None, candidate, None, False)
             round_.finish(waiting.exception)
             self.assertEqual(values["review-err-7"], 2)
+            self.assertEqual(values["review-err-7-at"], 1000, "the back-off timestamp is restored too")
             self.assertGreater(waiting.exception.retry_at, round_.started_at + 59)
             self.assertIn("round_waited", [call.args[0] for call in emit.call_args_list])
             self.assertNotIn("round_finished", [call.args[0] for call in emit.call_args_list])
@@ -86,7 +91,8 @@ class GitHubPauseTests(unittest.TestCase):
             with self.assertRaises(GitHubUnavailable) as raised:
                 work_units._run_github_stage("fix", interrupted, worker, None, candidate, None, False)
             self.assertEqual(values["fix-7-abc"], 3)
-            self.assertEqual(raised.exception.retry_at, reset)
+            # Workers paused on one account retry over a jittered window after its reset.
+            self.assertTrue(reset <= raised.exception.retry_at <= reset + 120)
 
     def test_unrelated_search_and_mirrored_read_quotas_do_not_gate_stages(self):
         with (
@@ -109,7 +115,7 @@ class GitHubPauseTests(unittest.TestCase):
             self.assertRaises(GitHubUnavailable) as waiting,
         ):
             work_units._check_stage_read_quota("review")
-        self.assertEqual(waiting.exception.retry_at, 2000)
+        self.assertTrue(2000 <= waiting.exception.retry_at <= 2000 + 120)
 
     def test_post_write_progress_bypasses_webhook_lag(self):
         from tauceti_worker.github import GitHub

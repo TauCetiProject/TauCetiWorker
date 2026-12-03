@@ -26,8 +26,12 @@ This harness pins the four properties that keep that true:
 Exit 0 = all assertions hold; 1 = a mismatch.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -53,6 +57,7 @@ CALL_SITES = {
         PR=123,
         HEAD="a" * 40,
         CLOSE_AUTHORITY="Closure authority is pinned by the worker.",
+        DESCRIPTION_COMMAND=" (description command)",
     ),
     "overlap-scan.md": dict(BATCH="/tmp/batch.json", RESULT="/tmp/result.json"),
     "overlap-fix.md": dict(
@@ -76,6 +81,8 @@ CALL_SITES = {
         RUBRICS="/opt/rubrics/rubrics.md",
         SOURCE_GUIDANCE="",
         EXTRA_ROADMAP_PROMPT="",
+        UMBRELLA="",
+        TARGET_LIST="",
         BIN="/bin",
         **VERIFY,
         **QUALITY,
@@ -278,6 +285,64 @@ def main():
         check(f"default scope runs {', '.join(numbers)} of the {shape}-check template", run == numbers)
         check(f"default scope numbers the {shape}-check template's checks the same way", stated in rest)
     check("default scope declines every other check", "Each other line" in rest and "`declined — not run`" in rest)
+
+    # 10) A supersession closure names its replacement unambiguously and closes only after its
+    # evidence comment is visible. A `#N` in a commit subject is usually a Forgejo PR number, and
+    # a comment the gh wrapper retained was never posted.
+    outcome = fill_prompt(PROMPTS / "pr-outcome.md", **CALL_SITES["pr-outcome.md"])
+    head = CALL_SITES["pr-outcome.md"]["HEAD"]
+    check(
+        "pr-outcome.md: marker names the forge and replacement commit",
+        f"tauceti-superseded:v2 head={head} main=<full-main-SHA> by=<forge>#<N>@<replacement-SHA>" in outcome
+        and "by=#" not in outcome,
+    )
+    check(
+        "pr-outcome.md: Forgejo replacements are verified through the Source-PR trailer",
+        "`Source-PR: forgejo:...#N`" in outcome and "do not look it up with `gh pr view N`" in outcome,
+    )
+    order = [
+        outcome.find("if gh pr comment 123 --repo TauCetiProject/TauCeti --body-file"),
+        outcome.find(f'select(contains("tauceti-superseded:v2 head={head}"))'),
+        outcome.find("gh pr close 123 --repo TauCetiProject/TauCeti"),
+    ]
+    check("pr-outcome.md: comment, re-read for the marker, then close", -1 not in order and order == sorted(order))
+    check(
+        "pr-outcome.md: a held or failed comment leaves the PR open",
+        "exits 77 or prints `NOT confirmed as posted`" in outcome
+        and "do not close" in outcome
+        and "Leave the PR\nopen" in outcome,
+    )
+    # Run the example block with a stub `gh`: it closes only after a posted, visible comment.
+    block = outcome.split("```")[1].replace("<evidence-file>", "/dev/null")
+    for comment_exit, visible, closes in ((0, 1, True), (77, 1, False), (1, 1, False), (0, 0, False)):
+        stub = (
+            f'gh() {{ case "$2" in comment) return {comment_exit};; view) echo {visible};; '
+            "close) echo CLOSED;; esac; }\n"
+        )
+        ran = subprocess.run(["bash", "--noprofile", "--norc", "-c", stub + block], capture_output=True, text=True)
+        check(
+            f"pr-outcome.md: comment exit {comment_exit}, {visible} visible marker(s) -> close={closes}",
+            ran.returncode == 0 and ("CLOSED" in ran.stdout) == closes,
+        )
+
+    # 11) An agent whose `gh` cannot edit the description posts its quality-pass report in its thread
+    # reply, which the rubric accepts; only GitHub rounds are told so.
+    from types import SimpleNamespace
+    from unittest import mock
+
+    forge = lambda kind: SimpleNamespace(repository=SimpleNamespace(forge=SimpleNamespace(kind=kind)))  # noqa: E731
+    with mock.patch("tauceti_worker.worker_sources.current", return_value=forge("github")):
+        command = tc.agents.description_command(123)
+    check(
+        "description command: the whole quality-pass block in the thread reply, no maintainer",
+        "put the whole updated `Quality pass:` block, every line, in your reply on the finding's thread" in command
+        and "<!--tauceti-description" not in command
+        and "do not ask a maintainer" in command,
+    )
+    with mock.patch("tauceti_worker.worker_sources.current", return_value=forge("forgejo")):
+        check("description command: none on Forgejo", tc.agents.description_command(123) == "")
+    filled = fill_prompt(PROMPTS / "pr-outcome.md", **{**CALL_SITES["pr-outcome.md"], "DESCRIPTION_COMMAND": command})
+    check("pr-outcome.md: carries the description command", command in filled)
 
     print("FAIL" if fails else "PASS")
     return 1 if fails else 0

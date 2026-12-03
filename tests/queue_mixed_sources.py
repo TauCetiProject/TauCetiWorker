@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """Default inertness and qualified mixed admission over real local Git history."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import copy
 import dataclasses
 import hashlib
+import json
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from tauceti_tools import ci_candidate as cc
-from tauceti_tools.forge import GITHUB, Forge, RepositoryRef
+from tauceti_tools.forge import GITHUB, Forge, ForgeError, RepositoryRef
 
 from tauceti_queue.config import Config, load, validate
 from tauceti_queue.fakes import FakeGitHub, make_controller
@@ -35,7 +40,17 @@ class Decision:
 
 class NativeFake(FakeGitHub):
     def list_open_pull_requests(self, repo, *, review_app_id=0, **kwargs):
-        return super().list_open_pull_requests(repo, review_app_id=review_app_id, **kwargs)
+        # Like the Forgejo adapter, the listing carries each PR's listed-facts version.
+        return [
+            dataclasses.replace(
+                pull,
+                admission={
+                    "discovery_version": self._discovery_version(self.fetch_pr(repo, pull.number)),
+                    "labels": sorted(self.labels.get(pull.number, ())),
+                },
+            )
+            for pull in super().list_open_pull_requests(repo, review_app_id=review_app_id, **kwargs)
+        ]
 
     def _discovery_version(self, pull):
         return pull.head_sha + ":" + pull.state
@@ -56,14 +71,7 @@ class MixedFixture:
         )
         self.github_id = cc.RepositoryIdentity(RepositoryRef(GITHUB, self.controller.repository), 42)
         self.github.repository_identity = self.github_id
-        self.profile = MixedProfile(
-            self.github_id,
-            self.native_id,
-            frozenset({3}),
-            4,
-            self.root / "unused-token",
-            {"authority_generation": "1" * 32},
-        )
+        self.profile = MixedProfile(self.github_id, self.native_id, 4, self.root / "unused-token", {})
         self.native = NativeFake(self.repo, self.clock, self.native_id.repository.name)
         self.native.repository_identity = self.native_id
         self.native.admission_policy = Decision()
@@ -117,6 +125,69 @@ class Mixed(MixedFixture, unittest.TestCase):
             service.build_controller()
         self.assertIsNone(service.forgejo_poller)
         self.assertIsNone(service.controller.mixed)
+
+    def test_head_fetch_without_a_pull_ref_falls_back_to_the_exact_commit(self):
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls = []
+
+        def fetch(repo, specs):
+            calls.append(list(specs))
+            if specs[0].startswith("+refs/pull/"):
+                raise ForgeError("source Git operation failed")
+
+        self.native.fetch_refs = fetch
+        with patch("tauceti_queue.mixed_sources.chain.object_exists", side_effect=[False, False, True]):
+            self.assertTrue(registry.fetch_head(number, head))
+        self.assertEqual(calls, [["+refs/pull/7/head:refs/tauceti-queue/pulls/" + number.ref_key], [head]])
+
+    def test_stale_pull_ref_falls_back_to_the_head_branch_before_the_commit_id(self):
+        # Forgejo's refs/pull/N/head can lag the PR (decision 245); a fork PR's head is then only on
+        # the fork's branch, so a fetch by commit ID from the base repository would fail.
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls, present = [], {"present": False}
+
+        def fetch(repo, specs):
+            calls.append(list(specs))  # the stale pull ref arrives, but not at `head`
+
+        def fetch_pull_head(repo, n, sha, ref):
+            calls.append(("branch", repo, n, sha, ref))
+            present["present"] = True
+            return True
+
+        self.native.fetch_refs, self.native.fetch_pull_head = fetch, fetch_pull_head
+        with patch("tauceti_queue.mixed_sources.chain.object_exists", side_effect=lambda *_: present["present"]):
+            self.assertTrue(registry.fetch_head(number, head))
+        ref = "refs/tauceti-queue/pulls/" + number.ref_key
+        self.assertEqual(calls, [["+refs/pull/7/head:" + ref], ("branch", "team/Math", 7, head, ref)])
+
+    def test_a_head_branch_without_the_wanted_commit_is_not_success(self):
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls = []
+        self.native.fetch_refs = lambda repo, specs: calls.append(list(specs))
+        self.native.fetch_pull_head = Mock(return_value=True)  # fetched, but the branch moved on
+        with patch("tauceti_queue.mixed_sources.chain.object_exists", return_value=False):
+            self.assertFalse(registry.fetch_head(number, head))
+        self.native.fetch_pull_head.assert_called_once()
+        self.assertEqual(calls[-1], [head])
+
+    def test_failed_head_branch_fetch_still_tries_the_exact_commit(self):
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls = []
+        self.native.fetch_refs = lambda repo, specs: calls.append(list(specs))
+        for failure in (ForgeError("source Git operation failed"), ValueError("invalid head branch")):
+            calls.clear()
+            self.native.fetch_pull_head = Mock(side_effect=failure)
+            with (
+                self.subTest(failure=failure),
+                patch("tauceti_queue.mixed_sources.chain.object_exists", side_effect=[False, False, False, True]),
+                self.assertLogs("tauceti_queue.mixed_sources", "WARNING"),
+            ):
+                self.assertTrue(registry.fetch_head(number, head))
+            self.assertEqual(calls[-1], [head])
 
     def test_number_identity_survives_database_json_copy_and_recreation(self):
         number = SourceNumber(1, self.native_id)
@@ -344,7 +415,7 @@ class Mixed(MixedFixture, unittest.TestCase):
         promotion = self.controller.store.rows("outbox", {"kind": "promote"})[0]
         self.assertEqual(loads(promotion["payload"])["primary_generation"], 2)
 
-    def test_native_discovery_skips_unchanged_snapshots_and_withdraws_recovery_holds(self):
+    def test_native_discovery_skips_unchanged_snapshots_and_withdraws_unsafe_reviews(self):
         registry = self.registry()
         head = self.native.create_pr(1, {"Native.lean": "native\n"})
         poller = NativePoller(registry, self.controller)
@@ -360,7 +431,7 @@ class Mixed(MixedFixture, unittest.TestCase):
 
         def revoked(snapshot):
             result, *rest = original(snapshot)
-            return ({**result, "merge": False, "recovery_authority_hold": True}, *rest)
+            return ({**result, "merge": False, "review_safe": False}, *rest)
 
         self.native.admission_policy.evaluate = revoked
         poller.invalidate(1, head=head, urgent=True)
@@ -369,6 +440,509 @@ class Mixed(MixedFixture, unittest.TestCase):
         self.assertFalse(poller.is_current(1, head))
         poller.withdraw(99, None)
         self.assertEqual(poller.state.get(99)["cancelled_head_sha"], "*")
+
+    def test_native_listing_runs_once_per_approval_poll_interval_and_evaluations_continue(self):
+        registry = self.registry()
+        poller = NativePoller(registry, self.controller)
+        self.native.create_pr(1, {"One.lean": "one\n"})
+
+        def listings():
+            return sum(name == "list_open_pull_requests" for name, _ in self.native.calls)
+
+        poller.run_once()
+        self.assertEqual(listings(), 1)
+        interval = self.controller.setting("approval_poll_interval_seconds")
+        self.assertGreater(interval, registry.poll_seconds)
+        # Work dirtied between listings is evaluated without listing again.
+        self.native.create_pr(2, {"Two.lean": "two\n"})
+        poller.invalidate(2, head=self.native.prs[2]["head_sha"])
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["evaluated"], 1)
+        self.assertEqual(listings(), 1)
+        self.assertLessEqual(poller.interval(), interval)
+        self.clock.advance(interval - registry.poll_seconds)
+        poller.run_once()
+        self.assertEqual(listings(), 2)
+        # A requested discovery (a canonical push, a setting change) still lists at once.
+        poller.request_discovery()
+        poller.run_once()
+        self.assertEqual(listings(), 3)
+
+    def native_approved(self):
+        from tauceti_queue.mixed_sources import AdmissionInputs
+
+        registry = self.registry()
+        poller = registry.poller = NativePoller(registry, self.controller)
+        self.controller.admission = AdmissionInputs(None, poller)
+        head = self.native.create_pr(1, {"Native.lean": "native\n"})
+        self.assertEqual(poller.run_once()["approved"], 1)
+        return poller, head
+
+    def native_input(self):
+        return self.controller.input_for(self.native_id.repository.key, 1)
+
+    def test_sprint_mode_reads_native_labels_from_the_listing(self):
+        poller, head = self.native_approved()
+        self.controller.set_setting("sprint_label", "grh", "operator")
+        self.controller.tick()
+        self.assertEqual(self.native_input()["state"], "waiting", "not labelled: it waits")
+        self.native.labels[1] = {"GRH"}
+        poller.request_discovery()
+        poller.run_once()
+        self.assertEqual(json.loads(self.native_input()["labels"]), ["grh"])
+        self.controller.tick()
+        self.assertEqual(self.native_input()["state"], "inserted", self.controller._reasons)
+
+    def test_native_insertion_reads_the_pr_once_more_and_inserts_it_unchanged(self):
+        poller, head = self.native_approved()
+        reads = sum(name == "fetch_pr" for name, _ in self.native.calls)
+        self.controller.tick()
+        self.assertEqual(self.native_input()["state"], "inserted")
+        self.assertGreater(sum(name == "fetch_pr" for name, _ in self.native.calls), reads)
+
+    def test_native_insertion_is_held_for_a_change_no_listing_has_seen(self):
+        poller, head = self.native_approved()
+        self.native.prs[1]["state"] = "closed"  # closed after evaluation, before the next listing
+        self.controller.tick()
+        row = self.native_input()
+        self.assertEqual((row["state"], row["last_probe"]), ("waiting", "admission-recheck"))
+        self.assertFalse(poller.is_current(1, head))
+        poller.run_once()
+        self.assertEqual(self.native_input()["state"], "cancelled")
+
+    def test_native_insertion_is_held_while_a_blocking_label_is_on_the_pr(self):
+        poller, head = self.native_approved()
+        self.native.labels[1] = {"hold"}  # added after approval; the fixture's listed facts omit labels
+        self.controller.tick()
+        self.assertEqual(self.native_input()["state"], "waiting")
+        self.native.labels[1] = set()
+        self.controller.tick()
+        self.assertEqual(self.native_input()["state"], "inserted")
+
+    def test_native_insertion_is_held_while_the_source_cannot_be_read(self):
+        poller, head = self.native_approved()
+
+        def unavailable(repo, number):
+            raise OSError("forge unreachable")
+
+        self.native.fetch_pr_or_none = unavailable
+        self.controller.tick()
+        self.assertEqual(self.native_input()["state"], "waiting")
+        del self.native.fetch_pr_or_none
+        self.controller.tick()
+        self.assertEqual(self.native_input()["state"], "inserted")
+
+    def recent_fixture(self):
+        """A native fake that reports update times and serves a recent listing."""
+        registry = self.registry()
+        poller = NativePoller(registry, self.controller)
+        self.updated = {}
+        recent_calls = []
+        plain = self.native.list_open_pull_requests
+
+        def stamped(pulls):
+            return [
+                dataclasses.replace(p, admission={**(p.admission or {}), "updated_at": self.updated.get(p.number, "")})
+                for p in pulls
+            ]
+
+        def full(repo, **kwargs):
+            return stamped(plain(repo, **kwargs))
+
+        def recent(repo, *, since):
+            recent_calls.append(since)
+            from tauceti_queue.forgejo_source import _forge_time
+
+            listed = [p for p in full(repo) if _forge_time(p.admission["updated_at"]) >= since]
+            newest = max([_forge_time(t) for t in self.updated.values()] or [0.0])
+            return listed, newest, True
+
+        self.native.list_open_pull_requests = full
+        self.native.list_recent_pull_requests = recent
+        return registry, poller, recent_calls
+
+    def test_recent_listing_finds_a_change_between_full_listings(self):
+        registry, poller, recent_calls = self.recent_fixture()
+
+        def listings():
+            return sum(name == "list_open_pull_requests" for name, _ in self.native.calls)
+
+        self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()  # full listing; evaluates #1
+        full = listings()
+        self.assertEqual(recent_calls, [])
+        # A new PR opens after the full listing: the next pass's recent listing finds it.
+        self.native.create_pr(2, {"Two.lean": "two\n"})
+        self.updated[2] = "2026-11-19T04:05:00Z"
+        self.clock.advance(registry.poll_seconds)
+        summary = poller.run_once()
+        self.assertEqual(len(recent_calls), 1)
+        self.assertEqual(summary.get("recent"), 2)  # #1 too: it is within the margin of the newest update
+        self.assertEqual(poller.state.get(2)["evaluated_generation"], poller.state.get(2)["generation"])
+        self.assertLessEqual(listings() - full, 1)  # only the fixture's own use, no full re-listing
+        # Turned off, passes between full listings list nothing.
+        self.controller.set_setting("forgejo_recent_listing", False, "operator")
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.assertEqual(len(recent_calls), 1)
+
+    def test_a_scoreboard_edit_from_the_comment_feed_dirties_its_settled_pr_once(self):
+        registry, poller, recent_calls = self.recent_fixture()
+        feed = []
+        self.native.list_recent_comments = lambda repo, *, since, **kw: (list(feed), 0.0, True)
+        head = self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+        work = poller.state.get(1)
+        self.assertEqual(work["generation"], work["evaluated_generation"])
+        board = "<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 {}-->"
+        feed[:] = [
+            (1, {"id": 50, "body": board, "updated_at": "2026-11-19T04:30:00Z"}),
+            (1, {"id": 51, "body": "thanks!", "updated_at": "2026-11-19T04:30:00Z"}),
+        ]
+        self.clock.advance(registry.poll_seconds)
+        poller.stopping.set()  # read the feed, evaluate nothing yet
+        summary = poller.run_once()
+        poller.stopping.clear()
+        self.assertEqual(summary["comment_feed"], {"read": 2, "dirtied": 1})
+        self.assertNotEqual(poller.state.get(1)["generation"], poller.state.get(1)["evaluated_generation"])
+        poller.run_once()  # evaluated; the same edit, listed again, is not dirtied again
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["comment_feed"]["dirtied"], 0)
+        self.assertTrue(poller.is_current(1, head))
+
+    def test_feed_edits_that_drop_a_marker_count_and_an_incomplete_read_keeps_its_place(self):
+        registry, poller, recent_calls = self.recent_fixture()
+        feed, complete = [], [True]
+        newest = datetime(2026, 11, 19, 5, tzinfo=UTC).timestamp()
+        self.native.list_recent_comments = lambda repo, *, since, **kw: (list(feed), newest, complete[0])
+        self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+        listed = poller.state.get(1)["observed_version"]
+        position = poller._comments_since
+        feed[:] = [
+            (
+                1,
+                {
+                    "id": 50,
+                    "body": "no longer a scoreboard",
+                    "created_at": "2026-11-19T03:00:00Z",
+                    "updated_at": "2026-11-19T04:30:00Z",
+                },
+            )
+        ]
+        complete[0] = False
+        self.clock.advance(registry.poll_seconds)
+        poller.stopping.set()
+        summary = poller.run_once()
+        poller.stopping.clear()
+        self.assertEqual(summary["comment_feed"]["dirtied"], 1)  # an edit, whatever it says now
+        self.assertEqual(poller.state.get(1)["observed_version"], listed)  # listed facts kept
+        self.assertEqual(poller._comments_since, position)  # unread pages may hold older edits
+        complete[0] = True
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.assertEqual(poller._comments_since, newest - 120)
+
+    def test_a_forgejo_authors_self_tested_comment_is_applied_once_by_the_queue(self):
+        from tauceti_queue.forgejo_source import NativePullRequest
+        from tauceti_queue.mixed_sources import self_tested_command
+
+        self.assertIs(self_tested_command("Verified locally.\r\nself-tested  \n"), True)
+        self.assertIs(self_tested_command("self-tested\n-self-tested"), False)
+        self.assertIsNone(self_tested_command(" self-tested\nSelf-tested\nself-tested please"))
+        registry, poller, recent_calls = self.recent_fixture()
+        self.controller.set_setting("publication_enabled", True, "fixture")
+        feed = []
+        self.native.list_recent_comments = lambda repo, *, since, **kw: (list(feed), 0.0, True)
+        plain = self.native.fetch_pr
+        self.native.fetch_pr = lambda repo, number: NativePullRequest(
+            **dataclasses.asdict(plain(repo, number)), author_id=7
+        )
+        self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+
+        def comment(id, user, body, created="2026-11-19T04:30:00Z", updated=None):
+            return (
+                1,
+                {"id": id, "user": {"id": user}, "body": body, "created_at": created, "updated_at": updated or created},
+            )
+
+        feed[:] = [
+            comment(60, 8, "self-tested"),  # not the PR's author
+            comment(61, 7, "Verified.\nself-tested\n"),
+            # An edit to a comment from before the feed's window is not a new request.
+            comment(62, 7, "-self-tested", created="2026-11-01T00:00:00Z", updated="2026-11-19T04:31:00Z"),
+        ]
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["comment_feed"]["self_tested_requests"], 2)
+        self.controller.tick()
+        self.assertIn("self-tested", self.native.labels[1])
+        results = {
+            loads(e["payload"])["comment_id"]: e["result"]
+            for e in self.controller.store.rows("outbox", {"kind": "self_tested_request"})
+        }
+        self.assertEqual(results, {60: "not-author", 61: "self-tested"})
+        # Read again (the feed's margin, or after a restart): no second request.
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["comment_feed"]["self_tested_requests"], 0)
+        feed[:] = [comment(63, 7, "-self-tested", created="2026-11-19T05:00:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()
+        self.assertNotIn("self-tested", self.native.labels[1])
+        feed[:] = [
+            # A scoreboard is never a command, even from the PR's author.
+            comment(64, 7, "<!--tauceti-scoreboard-->\nself-tested"),
+            # A recent comment edited since posting: the command may be the edit's, so it is not one.
+            comment(65, 7, "self-tested", created="2026-11-19T05:01:00Z", updated="2026-11-19T05:02:00Z"),
+        ]
+        self.clock.advance(registry.poll_seconds)
+        self.assertNotIn("self_tested_requests", poller.run_once()["comment_feed"])
+        # A request the feed finds after a newer one is superseded by it, whatever order they run in.
+        feed[:] = [comment(67, 7, "-self-tested", created="2026-11-19T05:10:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        feed[:] = [comment(66, 7, "self-tested", created="2026-11-19T05:05:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()
+        self.assertNotIn("self-tested", self.native.labels[1])
+        results = {
+            loads(e["payload"])["comment_id"]: e["result"]
+            for e in self.controller.store.rows("outbox", {"kind": "self_tested_request"})
+        }
+        self.assertEqual((results[66], results[67]), ("superseded", "already-unlabelled"))
+
+    def test_forgejo_queue_commands_run_once_with_the_commenter_s_forgejo_permission(self):
+        registry, poller, recent_calls = self.recent_fixture()
+        for key, value in (
+            ("publication_enabled", True),
+            ("forgejo_commands_enabled", True),
+            ("command_replies_enabled", True),
+            ("forgejo_admission_enabled", True),
+        ):
+            self.controller.set_setting(key, value, "fixture")
+        feed = []
+        self.native.list_recent_comments = lambda repo, *, since, **kw: (list(feed), 0.0, True)
+        permissions = {7: "read", 8: "write", 9: "admin"}
+        lookups = []
+
+        def repository_permission(login, repo=None, *, actor_id=None):
+            lookups.append((login, actor_id))
+            return permissions.get(actor_id, "none")
+
+        self.native.repository_permission = repository_permission
+
+        class Unreviewed(Decision):  # the review policy alone does not admit it
+            def evaluate(self, snapshot):
+                result, *rest = super().evaluate(snapshot)
+                return ({**result, "merge": False, "review_safe": False}, *rest)
+
+        self.native.admission_policy = Unreviewed()
+        head = self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+
+        def comment(id, user, body, created="2026-11-19T04:30:00Z", updated=None):
+            row = {"id": id, "user": {"id": user, "login": f"u{user}"}, "body": body}
+            return 1, {**row, "created_at": created, "updated_at": updated or created}
+
+        feed[:] = [
+            comment(70, 7, "gerat r+"),  # read access only: refused
+            comment(71, 8, "Looks good.\ngerat r+"),  # write access: approves
+            comment(72, 4, "gerat r+"),  # the queue's own account: ignored
+            comment(73, 8, "gerat r-", created="2026-11-19T04:31:00Z", updated="2026-11-19T04:32:00Z"),  # edited
+            comment(74, 8, "<!--tauceti-scoreboard-->\ngerat r+"),  # a scoreboard is never a command
+            comment(75, 8, "bors is slow today"),  # prose
+        ]
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["comment_feed"]["queue_commands"], 2)
+        self.controller.tick()
+        replies = {c["marker"]: c["body"] for c in self.native.comments if c["marker"].startswith("reply ")}
+        self.assertEqual(list(replies), ["reply issue_comment:70"])
+        self.assertIn("Permission denied", replies["reply issue_comment:70"])
+        row = self.controller.input_for(self.native_id.repository.key, 1)
+        self.assertEqual((row["head_sha"], row["reviewer"]), (head, "u8"))
+        evidence = loads(row["evidence"])
+        self.assertEqual(
+            (evidence["kind"], evidence["actor_id"], evidence["command"]), ("issue_comment", 8, "gerat r+")
+        )
+        self.assertEqual(sorted({actor for _, actor in lookups}), [7, 8], "permission is read by account ID")
+        # Read again (the feed's margin, or after a restart): nothing runs twice.
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["comment_feed"]["queue_commands"], 0)
+        # A `bors` command still works, and its reply says to use `gerat`.
+        self.assertEqual(self.controller.input_for(self.native_id.repository.key, 1)["state"], "inserted")
+        feed[:] = [comment(76, 8, "bors r-", created="2026-11-19T05:00:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()
+        reply = next(c["body"] for c in self.native.comments if c["marker"].startswith("reply issue_comment:76"))
+        # The approval entered staging on the tick that ran it, so the withdrawal is refused.
+        self.assertTrue(
+            reply.startswith(":-1: bors did not run `bors r-`: this pull request is in staging batch"), reply
+        )
+        self.assertIn("https://ci-data.taucetiproject.org/queue/pr/1?forge=forgejo", reply)
+        self.assertIn("use `gerat` instead of `bors`", reply)
+        # With the setting off, comments are not read as commands at all.
+        self.controller.set_setting("forgejo_commands_enabled", False, "fixture")
+        feed[:] = [comment(77, 9, "gerat r+", created="2026-11-19T05:10:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        self.assertNotIn("queue_commands", poller.run_once()["comment_feed"])
+
+    def test_a_retried_forgejo_command_neither_undoes_a_newer_one_nor_runs_twice(self):
+        registry, poller, recent_calls = self.recent_fixture()
+        for key in ("publication_enabled", "forgejo_commands_enabled", "forgejo_admission_enabled"):
+            self.controller.set_setting(key, True, "fixture")
+        feed = []
+        self.native.list_recent_comments = lambda repo, *, since, **kw: (list(feed), 0.0, True)
+        failures = {"permission": 1, "reply": 0}
+
+        def repository_permission(login, repo=None, *, actor_id=None):
+            if failures["permission"]:
+                failures["permission"] -= 1
+                raise RuntimeError("transient permission failure")
+            return "write"
+
+        self.native.repository_permission = repository_permission
+        self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+
+        def comment(id, body, created):
+            row = {"id": id, "user": {"id": 8, "login": "u8"}, "body": body}
+            return 1, {**row, "created_at": created, "updated_at": created}
+
+        feed[:] = [comment(80, "gerat p=5", "2026-11-19T04:30:00Z"), comment(81, "gerat p=1", "2026-11-19T04:31:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()  # 80 fails its permission read; 81 runs
+        self.clock.advance(3600)
+        self.controller.tick()  # 80 retries: 81 is newer and has run
+        results = {
+            loads(e["payload"])["comment_id"]: e["result"]
+            for e in self.controller.store.rows("outbox", {"kind": "queue_command"})
+        }
+        self.assertEqual(results[80], "superseded")
+        # Effects started, then the reply failed: the retry does not run the command again.
+        plain = self.native.post_comment
+
+        def flaky(*args, **kwargs):
+            if failures["reply"]:
+                failures["reply"] -= 1
+                raise RuntimeError("transient reply failure")
+            return plain(*args, **kwargs)
+
+        self.native.post_comment = flaky
+        failures["reply"] = 1
+        feed[:] = [comment(82, "gerat ping", "2026-11-19T05:00:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()
+        self.clock.advance(3600)
+        self.controller.tick()
+        entry = self.controller.store.row("outbox", {"key": f"queue-command:{self.native_id.repository.key}:82"})
+        self.assertEqual((entry["state"], entry["result"]), ("done", "already-run"))
+
+    def test_native_insertion_rejudges_a_review_no_listing_or_feed_reported(self):
+        poller, head = self.native_approved()
+        original = self.native.admission_policy.evaluate
+
+        def revoked(snapshot):  # the scoreboard was edited to red; nothing else changed
+            result, *rest = original(snapshot)
+            return ({**result, "merge": False, "review_safe": False}, *rest)
+
+        self.native.admission_policy.evaluate = revoked
+        self.controller.tick()
+        row = self.native_input()
+        self.assertEqual((row["state"], row["last_probe"]), ("waiting", "admission-recheck"))
+        self.assertFalse(poller.is_current(1, head))
+        poller.run_once()
+        self.assertEqual(self.native_input()["state"], "cancelled")
+
+    def test_native_insertion_is_held_when_the_merge_base_moved(self):
+        poller, head = self.native_approved()
+        work = poller.state.get(1)
+        decision = loads(work["decision"], {})
+        decision.setdefault("evidence", {})["merge_base_sha"] = "e" * 40
+        self.controller.store.update("admission_work", {"id": work["id"]}, decision=dumps(decision))
+        self.native._merge_base = lambda repo, pull: "f" * 40
+        self.controller.tick()
+        row = self.native_input()
+        self.assertEqual((row["state"], row["last_probe"]), ("waiting", "admission-recheck"))
+        self.assertFalse(poller.is_current(1, head))
+
+    def test_the_comment_feed_position_survives_a_restart(self):
+        registry, poller, recent_calls = self.recent_fixture()
+        positions = []
+
+        def feed(repo, *, since, **kw):
+            positions.append(since)
+            return [], datetime(2026, 11, 19, 5, tzinfo=UTC).timestamp(), True
+
+        self.native.list_recent_comments = feed
+        self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+        # The first read starts a recheck interval before the newest listed update.
+        listed = datetime(2026, 11, 19, 4, tzinfo=UTC).timestamp()
+        self.assertLess(positions[0], listed - self.controller.setting("forgejo_recheck_seconds") + 1)
+        restarted = NativePoller(registry, self.controller)
+        self.assertEqual(restarted._comments_since, datetime(2026, 11, 19, 5, tzinfo=UTC).timestamp() - 120)
+
+    def test_rechecks_follow_their_own_interval(self):
+        registry, poller, recent_calls = self.recent_fixture()
+        self.native.list_open_pull_requests = lambda repo, **kw: [
+            dataclasses.replace(p, admission={**(p.admission or {}), "recheck_seconds": 900, "updated_at": ""})
+            for p in NativeFake.list_open_pull_requests(self.native, repo, **kw)
+        ]
+        self.native.create_pr(1, {"One.lean": "one\n"})
+        poller.run_once()
+        self.controller.set_setting("forgejo_recheck_seconds", 3600, "operator")
+        self.clock.advance(1800)
+        poller.request_discovery()
+        poller.stopping.set()
+        poller.run_once()
+        poller.stopping.clear()
+        work = poller.state.get(1)
+        self.assertEqual(work["generation"], work["evaluated_generation"])  # 30 min: no recheck yet
+        self.clock.advance(1801)
+        poller.request_discovery()
+        poller.stopping.set()
+        poller.run_once()
+        poller.stopping.clear()
+        self.assertEqual(poller.state.get(1)["recheck"], 1)
+
+    def test_an_incomplete_recent_listing_asks_for_a_full_one(self):
+        registry, poller, recent_calls = self.recent_fixture()
+        self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+        self.native.list_recent_pull_requests = lambda repo, *, since: ([], 0.0, False)
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.assertEqual(poller.interval(), 0)  # the full listing is due at once
+
+    def test_native_readmit_rereads_admission_and_refuses_another_head_or_a_closed_pr(self):
+        registry = self.registry()
+        head = self.native.create_pr(1, {"Native.lean": "native\n"})
+        poller = NativePoller(registry, self.controller)
+        self.controller.admission = __import__(
+            "tauceti_queue.mixed_sources", fromlist=["AdmissionInputs"]
+        ).AdmissionInputs(None, poller)
+        self.assertEqual(poller.run_once()["approved"], 1)
+        number = registry.number(1)
+        self.assertTrue(poller.is_current(1, head))
+        self.assertFalse(self.controller.admission.readmit(number, "f" * 40))
+        self.assertTrue(self.controller.admission.readmit(number, head))
+        self.assertFalse(poller.is_current(1, head), "re-read before the input can be restored")
+        work = poller.state.get(1)
+        self.controller.store.update("admission_work", {"id": work["id"]}, disposition="closed")
+        self.assertFalse(self.controller.admission.readmit(number, head))
 
     def test_native_landed_head_is_not_readmitted_and_missing_head_is_retried(self):
         registry = self.registry()
@@ -408,50 +982,36 @@ class Mixed(MixedFixture, unittest.TestCase):
         self.assertEqual(self.native.calls, [])
         self.assertTrue(any(row["source_identity"] for row in self.controller.store.rows("members")))
 
-    def test_operational_profile_revert_does_not_reuse_retired_review_authority(self):
-        from types import SimpleNamespace
+    def test_profiles_load_with_or_without_retired_review_keys(self):
+        import json
+        import os
 
-        from tauceti_queue.mixed_native import MixedNativeSource
+        from tauceti_queue.config import ConfigError
 
+        raw = {
+            "schema": "tauceti-queue.mixed-sources/v1",
+            "github": self.github_id.record(),
+            "forgejo": self.native_id.record(),
+            "publisher_id": 4,
+            "source_token_file": str(self.root / "unused-token"),
+        }
         cfg = Config(repository=self.controller.repository, canonical_branch="main", forgejo_mode="observe")
+        path = self.root / "profile.json"
 
-        def configured(profile):
-            source = MixedNativeSource(
-                profile,
-                cfg,
-                self.repo.clone,
-                client=SimpleNamespace(forge=self.native_id.repository.forge),
-                token="fixture",
-                clock=self.clock,
-            )
-            source.configure_publisher_policy(self.controller.store)
+        def load(value):
+            path.unlink(missing_ok=True)
+            path.write_text(json.dumps(value))
+            os.chmod(path, 0o600)
+            return MixedProfile.load(path, cfg)
 
-        configured(self.profile)
-        old = dict(self.profile.raw)
-        self.profile.raw["execution"] = {"workflow_revision": "a" * 40}
-        configured(self.profile)
-        self.profile.raw.clear()
-        self.profile.raw.update(old)
-        configured(self.profile)
-        self.profile.raw["authority_generation"] = "2" * 32
-        configured(self.profile)
-        self.profile.raw.clear()
-        self.profile.raw.update(old)
-        with self.assertRaisesRegex(ValueError, "generation"):
-            configured(self.profile)
-
-    def test_operational_profile_edits_preserve_review_generation(self):
-        original = self.profile.publishers().generation
-        self.profile.raw.update(
-            execution={"workflow_revision": "a" * 40},
-            mirror={"approved_caller": "b" * 40},
-            source_token_file="/another/credential",
-        )
-        self.assertEqual(self.profile.publishers().generation, original)
-        self.profile.raw.pop("execution")
-        self.profile.raw.pop("mirror")
-        self.profile.raw.pop("source_token_file")
-        self.assertEqual(self.profile.publishers().generation, original)
+        # Production profiles still name the reviewer IDs and authority generation scoreboards no longer need.
+        for value in (raw, {**raw, "reviewer_ids": [3], "authority_generation": "1" * 32}):
+            profile = load(value)
+            self.assertEqual(profile.publisher, 4)
+            self.assertEqual(profile.publishers().record(), {"source": self.native_id.record(), "recoveries": [4]})
+        for value in ({**raw, "unknown": 1}, {k: v for k, v in raw.items() if k != "publisher_id"}):
+            with self.assertRaises(ConfigError):
+                load(value)
 
 
 class MixedExecution(MixedFixture, unittest.TestCase):
@@ -598,6 +1158,118 @@ class MixedExecution(MixedFixture, unittest.TestCase):
         self.assertEqual(len(self.execution.dispatches), 1)
         self.assertTrue(any(comment["number"] == 17 for comment in self.github.comments))
         self.assertTrue(any(comment["number"] == 17 for comment in self.native.comments))
+
+    def test_evict_native_returns_members_and_github_only_batch_dispatches_without_forgejo(self):
+        frozen = self.start_mixed()
+        head = self.controller._head()
+        other = self.github.create_pr(18, {"Other.lean": "other\n"})
+        self.controller.approve(self.controller.repository, 18, other, "fixture")
+        self.controller.tick()
+        self.assertEqual(
+            self.controller.evict_native(self.controller.repository, "operator")["reason"], "placement-enabled"
+        )
+        self.controller.set_setting("forgejo_placement_enabled", False, "operator")
+        result = self.controller.evict_native(self.controller.repository, "operator", withdraw=[18])
+        self.assertTrue(result["evicted"])
+        self.assertIn(head["id"], result["batches"])
+        self.assertEqual(result["withdrawn"], {18: True})
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "removed")
+        native = self.controller.input_for(self.native_id.repository.key, 17)
+        self.assertEqual(native["state"], "waiting")
+        self.assertEqual(self.controller.input_for(self.controller.repository, 18)["state"], "cancelled")
+        dispatches = len(self.execution.dispatches)
+        self.native.calls.clear()
+        self.controller.tick()
+        head = self.controller._head()
+        self.assertIsNotNone(head, self.controller._reasons)
+        self.assertEqual([m["number"] for m in self.controller._members(head["id"])], [17])
+        self.assertFalse(isinstance(self.controller._members(head["id"])[0]["number"], SourceNumber))
+        attempt = self.controller._current_attempt(head)
+        self.assertIsNotNone(attempt, self.controller._reasons)
+        self.assertIsNone(self.controller.store.row("ci_requests", {"attempt_id": attempt["id"]}))
+        self.assertEqual(attempt["dispatch_state"], "accepted")
+        self.assertEqual(len(self.execution.dispatches), dispatches)
+        self.assertFalse(any(name == "update_ref" for name, _ in self.native.calls))
+        self.assertEqual(self.controller.input_for(self.native_id.repository.key, 17)["state"], "waiting")
+        self.assertNotEqual(frozen.attempt_id, attempt["id"])
+        self.controller.set_setting("forgejo_placement_enabled", True, "operator")
+        self.controller.tick()
+        self.assertEqual(self.controller.input_for(self.native_id.repository.key, 17)["state"], "inserted")
+
+    def test_placement_pause_during_a_native_probe_keeps_the_input_waiting(self):
+        import threading
+
+        from tauceti_queue import chain
+
+        native = self.native.create_pr(17, {"Native.lean": "native\n"})
+        self.controller.approve(self.native_id.repository.key, 17, native, "fixture")
+        entered, release = threading.Event(), threading.Event()
+        build = chain.build
+        errors = []
+
+        def slow(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test release missing")
+            return build(*args, **kwargs)
+
+        def tick():
+            try:
+                self.controller.tick()
+            except Exception as error:
+                errors.append(error)
+
+        with patch.object(chain, "build", side_effect=slow):
+            thread = threading.Thread(target=tick)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.controller.input_for(self.native_id.repository.key, 17)["state"], "reserved")
+                self.controller.set_setting("forgejo_placement_enabled", False, "operator")
+                self.assertTrue(self.controller.evict_native(self.controller.repository, "operator")["evicted"])
+            finally:
+                release.set()
+                thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        row = self.controller.input_for(self.native_id.repository.key, 17)
+        self.assertEqual((row["state"], row["last_probe"]), ("waiting", "placement-paused"))
+        self.assertFalse(
+            any(isinstance(m["number"], SourceNumber) for m in self.controller.store.rows("members", {"removed": 0}))
+        )
+
+    def test_named_withdrawal_is_not_undone_by_insertion_while_runs_are_cancelled(self):
+        self.start_mixed()
+        self.controller.set_setting("forgejo_placement_enabled", False, "operator")
+        cancel = self.controller._cancel_superseded_runs
+
+        def cancel_then_insert(*args, **kwargs):
+            # Run cancellation may let the lock go; the loop's insertion can run meanwhile.
+            cancel(*args, **kwargs)
+            self.controller.tick()
+
+        with patch.object(self.controller, "_cancel_superseded_runs", side_effect=cancel_then_insert):
+            result = self.controller.evict_native(self.controller.repository, "operator", withdraw=[17])
+        self.assertEqual(result["withdrawn"], {17: True})
+        self.assertEqual(self.controller.input_for(self.controller.repository, 17)["state"], "cancelled")
+        self.controller.tick()
+        self.assertEqual(self.controller.input_for(self.controller.repository, 17)["state"], "cancelled")
+
+    def test_placement_pause_holds_a_native_emergency_request(self):
+        self.controller.set_setting("emergency_enabled", True, "operator")
+        native = self.native.create_pr(17, {"Native.lean": "native\n"})
+        self.controller.approve(self.native_id.repository.key, 17, native, "fixture")
+        self.controller.set_setting("forgejo_placement_enabled", False, "operator")
+        request = self.controller.request_emergency(
+            self.native_id.repository.key, 17, "admin", surface="test", live_head=native
+        )
+        self.assertTrue(request["accepted"], request)
+        self.controller.tick()
+        self.assertIsNone(self.controller._emergency_batch())
+        self.assertIsNone(self.controller._head())
+        row = self.controller.input_for(self.native_id.repository.key, 17)
+        self.assertEqual(row["state"], "waiting")
+        self.assertTrue(self.controller._emergency_requested(row))
 
     def test_admission_pause_keeps_accepted_waiting_inputs_and_lands_running_mixed_work(self):
         # Accept an input before pausing, including its pre-batch waiting state.
@@ -755,6 +1427,37 @@ class MixedExecution(MixedFixture, unittest.TestCase):
         self.assertEqual(self.repo.main_sha(), tip)
         self.assertEqual(self.native_repo.main_sha(), tip)
         self.assertFalse(restarted.setting("forgejo_admission_enabled"))
+
+    def test_a_repair_outside_the_native_path_policy_is_rejected_at_submission(self):
+        from tauceti_queue.fakes import Resolution, ScriptedAgent
+
+        self.start_mixed()
+        self.native.admission_policy.prefix = "Math/"
+        self.native.admission_policy.allow_files = ("Github.lean", "Native.lean")
+        batch = self.controller._head()
+        task_id = self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        self.github.admins.add("reviewer")
+        task = self.controller.claim_task("repair-worker", "reviewer", mixed_capable=True)
+        self.assertEqual(task.task_id, task_id)
+        github_pr = self.controller.repository + "#17"
+        for control in (".github/workflows/ci.yml", "lakefile.toml"):
+            agent = ScriptedAgent(
+                "repair-worker",
+                "reviewer",
+                self.repo,
+                self.root / f"repair-{control.replace('/', '-')}",
+                lambda task, control=control: {
+                    github_pr: Resolution({"Github.lean": "repaired\n", control: "edited\n"})
+                },
+            )
+            result = self.controller.submit_task(task_id, task.claim_token, agent.produce(task))
+            self.assertFalse(result.accepted, control)
+            self.assertEqual(result.reason, "invalid-chain")
+            self.assertEqual([v["code"] for v in result.violations], ["source-ci-scope"])
+        self.assertEqual(self.controller._head()["version"], batch["version"])
+        agent.script = lambda task: {github_pr: Resolution({"Github.lean": "repaired\n"})}
+        result = self.controller.submit_task(task_id, task.claim_token, agent.produce(task))
+        self.assertTrue(result.accepted, result)
 
     def test_historical_recovery_does_not_block_new_accepted_heads(self):
         frozen = self.start_mixed()
@@ -1478,8 +2181,6 @@ class MixedExecution(MixedFixture, unittest.TestCase):
         self.ledger.policy = dataclasses.replace(self.ledger.policy, require_publication=False)
         self.assertGreater(self.controller.renew_task(task_id, task.claim_token), self.clock())
         self.profile.raw["authority_generation"] = "2" * 32
-        self.assertGreater(self.controller.renew_task(task_id, task.claim_token), self.clock())
-        self.registry_value.profile = dataclasses.replace(self.profile, reviewers=frozenset({3, 5}))
         self.assertGreater(self.controller.renew_task(task_id, task.claim_token), self.clock())
         self.ledger.policy = dataclasses.replace(self.ledger.policy, base_branch="other")
         with self.assertRaises(TaskError):

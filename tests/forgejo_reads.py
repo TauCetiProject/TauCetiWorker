@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Qualified direct review-state reads never consult the shared service or gh."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import concurrent.futures
 import fcntl
 import json
@@ -359,11 +362,29 @@ class SourceTests(unittest.TestCase):
 
         self.api.pull.return_value = {
             "number": 12,
+            "title": "Proof",
+            "body": "",
             "html_url": self.repo.pull_url(12),
             "flow": 0,
             "state": "open",
             "merged": False,
-            "head": {"sha": "a" * 40},
+            "draft": False,
+            "mergeable": True,
+            "user": {"id": 2, "login": "operator"},
+            "labels": [],
+            "updated_at": "2026-11-07T00:00:00Z",
+            "head": {
+                "sha": "a" * 40,
+                "label": "feature",
+                "ref": "feature",
+                "repo": {
+                    "id": 7,
+                    "name": "project",
+                    "full_name": self.repo.name,
+                    "html_url": self.repo.url,
+                    "owner": {"id": 10, "login": "one"},
+                },
+            },
         }
         self.assertEqual(self.source.pr_view(12, ["headRefOid"]), {"headRefOid": "a" * 40})
         self.api.pull.return_value["head"]["sha"] = "b" * 40
@@ -451,11 +472,13 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(state.gh_meta(12).provenance, "missing")
         self.assertEqual(self.api.comments.call_count, 2)
 
-    def test_source_sidecar_expires_at_triage_ttl_even_if_pr_clock_stays_put(self):
+    def test_source_sidecar_answers_until_the_facts_backstop_while_the_pr_is_unchanged(self):
+        from tauceti_worker.constants import SOURCE_FACTS_TTL
+
         now = [10.0]
         self.source.cache.clock = lambda: now[0]
         state = self.state()
-        state.observe([SimpleNamespace(number=12, updated_at="unchanged")])
+        state.observe([SimpleNamespace(number=12, updated_at="unchanged", head_oid="a" * 40)])
         wall = time.time()
         with patch("tauceti_worker.review_state.time.time", return_value=wall):
             self.assertEqual(state.gh_meta(12).data["head_sha"], "a" * 40)
@@ -463,7 +486,19 @@ class SourceTests(unittest.TestCase):
         now[0] += 16
         with patch("tauceti_worker.review_state.time.time", return_value=wall + 16):
             result = state.gh_meta(12)
+        self.assertEqual((result.data["head_sha"], result.provenance), ("a" * 40, "assumed"))
+        self.assertEqual(self.api.comments.call_count, 1)
+        # An edit or deletion does not move Forgejo's clock; the backstop bounds that blind spot.
+        now[0] += SOURCE_FACTS_TTL
+        with patch("tauceti_worker.review_state.time.time", return_value=wall + 16 + SOURCE_FACTS_TTL):
+            result = state.gh_meta(12)
         self.assertEqual((result.data["head_sha"], result.provenance), ("b" * 40, "fresh"))
+        # A new head is a new observation key, whatever the clock says.
+        state.observe([SimpleNamespace(number=12, updated_at="unchanged", head_oid="c" * 40)])
+        self.api.comments.return_value = [self.comment("c" * 40)]
+        now[0] += 16
+        with patch("tauceti_worker.review_state.time.time", return_value=wall + 32 + SOURCE_FACTS_TTL):
+            self.assertEqual(state.gh_meta(12).data["head_sha"], "c" * 40)
 
     def test_source_disk_age_starts_before_fetch_and_older_writer_cannot_replace_newer(self):
         state = self.state()
@@ -765,6 +800,322 @@ repository="one/Project"
         self.api.comments.side_effect = fetch
         self.assertIsNone(self.source.issue_comments(12))
         self.assertEqual(self.source.last_failure.kind, "ReadInvalidated")
+
+    def test_cache_only_reads_answer_from_current_observations_and_never_fetch(self):
+        with self.assertRaises(transport.CacheOnlyMiss), transport.read_context(cache_only=True):
+            self.source.issue_comments(12)
+        self.api.comments.assert_not_called()
+        self.assertEqual(self.source.issue_comments(12), self.source.issue_comments(12))
+        self.assertEqual(self.api.comments.call_count, 1)
+        with transport.read_context(cache_only=True):
+            self.assertEqual(self.source.issue_comments(12)[0]["id"], 7)
+            self.assertTrue(transport.cache_hit())
+            with self.assertRaises(transport.CacheOnlyMiss):
+                self.source.issue_comments(12, fresh=True)
+        self.assertEqual(self.api.comments.call_count, 1)
+
+    def test_shared_cache_only_reads_never_lock_or_fetch_and_respect_revision(self):
+        calls = []
+
+        def fetch():
+            calls.append(1)
+            return ["value"]
+
+        with tempfile.TemporaryDirectory() as shared, patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared):
+            options = dict(identity="i" * 64, ttl=60, generation_scope=["scope"])
+            with transport.read_context(cache_only=True), self.assertRaises(transport.CacheOnlyMiss):
+                transport.shared_read(["key"], fetch, **options)
+            self.assertFalse(calls)
+            self.assertFalse(list(Path(shared).rglob("*.lock")), "a cache-only miss takes no lock")
+            with transport.read_context(revision="r1"):
+                self.assertEqual(transport.shared_read(["key"], fetch, **options), ["value"])
+            with transport.read_context(revision="r1", cache_only=True):
+                self.assertEqual(transport.shared_read(["key"], fetch, **options), ["value"])
+            with transport.read_context(revision="r2", cache_only=True), self.assertRaises(transport.CacheOnlyMiss):
+                transport.shared_read(["key"], fetch, **options)
+            transport.invalidate_shared(["scope"])
+            with transport.read_context(revision="r1", cache_only=True), self.assertRaises(transport.CacheOnlyMiss):
+                transport.shared_read(["key"], fetch, **options)
+            self.assertEqual(len(calls), 1)
+
+    def test_shared_row_update_keeps_age_and_refuses_another_generation(self):
+        with tempfile.TemporaryDirectory() as shared, patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared):
+            options = dict(identity="i" * 64, generation_scope=["scope"])
+            transport.shared_read(["key"], lambda: [1, 2], ttl=60, **options)
+            path = next(Path(shared).rglob("*.json"))
+            saved = json.loads(path.read_text())["time"]
+            self.assertTrue(transport.update_shared(["key"], lambda rows: rows + [3], **options))
+            self.assertEqual(json.loads(path.read_text())["time"], saved)
+            self.assertEqual(transport.shared_read(["key"], lambda: ["refetched"], ttl=60, **options), [1, 2, 3])
+            transport.invalidate_shared(["scope"])
+            self.assertFalse(transport.update_shared(["key"], lambda rows: rows + [4], **options))
+            self.assertFalse(transport.update_shared(["other"], lambda rows: rows, **options))
+
+
+class IncrementalInventory(unittest.TestCase):
+    """A stored listing is refreshed from what changed, not listed again."""
+
+    def setUp(self):
+        from datetime import UTC, datetime
+        from urllib.parse import parse_qsl, urlsplit
+
+        from tauceti_tools.forge import Forgejo
+
+        self.forge = Forge("forgejo", "https://git.example.org")
+        self.repo = RepositoryRef(self.forge, "one/project")
+        self.client = Forgejo(self.forge, token="t" * 8)
+        self.now = time.time()
+        # number -> native state; three listing pages of open PRs, older ones last updated longer ago
+        self.prs = {
+            n: dict(open=True, updated=self.now - 3600 - 60 * (121 - n), head="a" * 40, mergeable=True)
+            for n in range(1, 121)
+        }
+        self.calls = []
+
+        def stamp(value):
+            return datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def native(n, stat=True):
+            pr = self.prs[n]
+            return {
+                # Forgejo's diff stat, zero under the TauCeti fork's `stat=false`.
+                "additions": 3 if stat else 0,
+                "deletions": 1 if stat else 0,
+                "changed_files": 1 if stat else 0,
+                "number": n,
+                "title": "Proof",
+                "body": "",
+                "html_url": self.repo.pull_url(n),
+                "flow": 0,
+                "state": "open" if pr["open"] else "closed",
+                "merged": False,
+                "draft": False,
+                "mergeable": pr["mergeable"],
+                "user": {"id": 2, "login": "worker"},
+                "head": {
+                    "sha": pr["head"],
+                    "ref": f"roadmap/{n}",
+                    "label": f"roadmap/{n}",
+                    "repo": {
+                        "id": 7,
+                        "name": "project",
+                        "full_name": self.repo.name,
+                        "html_url": self.repo.url,
+                        "owner": {"id": 10, "login": "one"},
+                    },
+                },
+                "labels": [],
+                "updated_at": stamp(pr["updated"]),
+                "pull_request": {"merged": False},
+            }
+
+        def request(method, path, *args, **kwargs):
+            self.calls.append(path)
+            parsed = urlsplit(path)
+            query = dict(parse_qsl(parsed.query))
+            numbers = sorted(self.prs, reverse=True)
+            if parsed.path.endswith("/issues"):
+                wanted = query["state"] == "open"
+                numbers = [n for n in numbers if self.prs[n]["open"] == wanted]
+                if "since" in query:
+                    since = datetime.fromisoformat(query["since"]).timestamp()
+                    numbers = [n for n in numbers if self.prs[n]["updated"] >= since]
+            else:
+                numbers = [n for n in numbers if self.prs[n]["open"]]
+                if query.get("sort") == "recentupdate":
+                    numbers.sort(key=lambda n: self.prs[n]["updated"], reverse=True)
+            page, limit = int(query["page"]), int(query["limit"])
+            stat = query.get("stat") != "false"
+            return [native(n, stat) for n in numbers[(page - 1) * limit : page * limit]]
+
+        self.client.request = request
+        self.source = ForgejoReadSource(self.repo, self.client)
+
+    def numbers(self, inventory):
+        return [row["number"] for row in inventory["rows"]]
+
+    def test_a_refresh_reads_closures_changes_and_one_page_instead_of_the_whole_listing(self):
+        full = self.source.inventory(None)
+        self.assertEqual(self.numbers(full), list(range(120, 0, -1)))
+        self.assertEqual(full["sweep"], 1)
+        self.assertLess(full["since"], self.now - 3660)
+        self.assertEqual(len(self.calls), 4, "three pages and the empty page that ends them")
+        self.calls.clear()
+        self.prs[5].update(updated=time.time(), head="b" * 40)
+        self.prs[7].update(updated=time.time(), open=False)
+        refreshed = self.source.inventory(full)
+        self.assertNotIn(7, self.numbers(refreshed))
+        self.assertEqual(next(r for r in refreshed["rows"] if r["number"] == 5)["headRefOid"], "b" * 40)
+        self.assertEqual(self.numbers(refreshed), sorted(self.numbers(refreshed), reverse=True))
+        self.assertEqual(refreshed["sweep"], 2)
+        self.assertGreater(refreshed["since"], full["since"])
+        self.assertEqual(
+            [path.split("?")[0].rsplit("/", 1)[1] for path in self.calls], ["issues", "issues", "pulls", "pulls"]
+        )
+        self.assertEqual(sum("sort=recentupdate" in path for path in self.calls), 1)
+
+    def test_listings_ask_forgejo_to_skip_the_diff_stat(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        def stat(path):
+            return parse_qs(urlsplit(path).query).get("stat")
+
+        full = self.source.inventory(None)
+        self.source.inventory(full)
+        pulls = [path for path in self.calls if urlsplit(path).path.endswith("/pulls")]
+        self.assertEqual(len(pulls), 6, "the full listing's four pages and the refresh's two")
+        self.assertTrue(all(stat(path) == ["false"] for path in pulls), pulls)
+        self.assertTrue(all(stat(path) is None for path in self.calls if path not in pulls))
+
+        # A projection that reads the diff stat keeps it; one that does not drops it.
+        self.assertIs(self.source._fields_reader(["number", "additions"]), self.source.reader)
+        self.assertIs(self.source._fields_reader(None), self.source.reader)
+        self.calls.clear()
+        rows = self.source._fields_reader(["number", "title"]).pulls(self.repo, ["number", "title"], state="open")
+        self.assertEqual(len(rows), 120)
+        self.assertTrue(self.calls and all(stat(path) == ["false"] for path in self.calls))
+        self.assertFalse([path for path in self.calls if "/files" in path or "/git/refs" in path], "no stat recovery")
+        self.calls.clear()
+        rows = self.source._fields_reader(["number", "additions"]).pulls(
+            self.repo, ["number", "additions"], state="open"
+        )
+        self.assertEqual({row["additions"] for row in rows}, {3})
+        self.assertTrue(self.calls and all(stat(path) is None for path in self.calls))
+
+    def test_the_sweep_sees_unmoved_changes_and_drops_closures_the_index_missed(self):
+        inventory = self.source.inventory(None)
+        self.prs[15]["mergeable"] = False  # on the last page; its update time does not move
+        self.prs[60]["open"] = False  # closed without a newer update, so the closed feed misses it
+        for sweep in (1, 2):
+            self.assertEqual(inventory["sweep"], sweep)
+            inventory = self.source.inventory(inventory)
+            self.assertEqual(next(r for r in inventory["rows"] if r["number"] == 15)["mergeable"], "MERGEABLE")
+        inventory = self.source.inventory(inventory)
+        self.assertEqual(next(r for r in inventory["rows"] if r["number"] == 15)["mergeable"], "UNKNOWN")
+        self.assertIn(60, self.numbers(inventory), "absence from one page proves nothing")
+        self.calls.clear()
+        inventory = self.source.inventory(inventory)  # page 4 is empty: the sweep comes round
+        self.assertEqual(inventory["sweep"], 1)
+        self.assertNotIn(60, self.numbers(inventory))
+        self.assertEqual(len(self.numbers(inventory)), 119)
+        self.assertEqual(sum("state=open" in path and "/issues" in path for path in self.calls), 4)
+
+    def test_an_unusable_base_lists_in_full_and_a_failed_refresh_is_unavailable(self):
+        for previous in (
+            None,
+            [],
+            {"rows": []},
+            {"rows": [], "since": None, "sweep": 1},
+            {"rows": {}, "since": 1.0, "sweep": 1},
+        ):
+            self.calls.clear()
+            self.assertEqual(len(self.source.inventory(previous)["rows"]), 120)
+            self.assertNotIn("issues", " ".join(self.calls))
+        full = self.source.inventory(None)
+        from tauceti_worker import forgejo_reads
+
+        request = self.client.request
+        self.client.request = Mock(side_effect=ForgeError("busy", status=502))
+        with patch.dict(forgejo_reads._page_retrying.__kwdefaults__, sleep=lambda _: None):
+            self.assertIsNone(self.source.inventory(full))
+        self.assertEqual(self.client.request.call_count, 3, "one retried page; no full listing behind it")
+        self.assertEqual((self.source.last_failure.operation, self.source.last_failure.status), ("open_inventory", 502))
+
+        def rejecting(method, path, *args, **kwargs):
+            if "/issues?" in path:
+                raise ForgeError("unprocessable", status=422)
+            return request(method, path, *args, **kwargs)
+
+        # A refresh the server rejects would fail every time, so it lists in full instead.
+        self.client.request = rejecting
+        self.calls.clear()
+        self.assertEqual(len(self.source.inventory(full)["rows"]), 120)
+        self.assertEqual(sum("/pulls?" in path and "sort" not in path for path in self.calls), 4)
+
+
+class ListingWithoutStat(unittest.TestCase):
+    def test_only_pull_listings_gain_stat_false(self):
+        from tauceti_tools.forge import Forgejo
+
+        from tauceti_worker.forgejo_reads import _page_retrying, needs_stat, without_listing_stat
+
+        client = Forgejo(Forge("forgejo", "https://git.example.org"), token="t" * 8)
+        calls = []
+        client.request = lambda method, path, *args, **kwargs: calls.append((method, path)) or []
+        view = without_listing_stat(_page_retrying(client))
+        self.assertEqual(list(view.pages("repos/one/project/pulls?state=open")), [])
+        view.request("GET", "/repos/one/project/pulls")
+        view.request("GET", "repos/one/project/pulls?stat=true")
+        view.request("GET", "repos/one/project/pulls/7")
+        view.request("GET", "repos/one/project/issues?type=pulls")
+        view.request("POST", "repos/one/project/pulls")
+        self.assertEqual(
+            calls,
+            [
+                ("GET", "repos/one/project/pulls?state=open&limit=50&page=1&stat=false"),
+                ("GET", "/repos/one/project/pulls?stat=false"),
+                ("GET", "repos/one/project/pulls?stat=true"),
+                ("GET", "repos/one/project/pulls/7"),
+                ("GET", "repos/one/project/issues?type=pulls"),
+                ("POST", "repos/one/project/pulls"),
+            ],
+        )
+        calls.clear()
+        client.request("GET", "repos/one/project/pulls")
+        self.assertEqual(calls, [("GET", "repos/one/project/pulls")], "the client itself is unchanged")
+        double = Mock()
+        self.assertIs(without_listing_stat(double), double, "other clients pass through unchanged")
+        self.assertTrue(needs_stat(None))
+        self.assertTrue(needs_stat(["number", "files"]))
+        self.assertFalse(needs_stat(["number", "headRefOid", "statusCheckRollup"]))
+
+
+class ListingPageRetries(unittest.TestCase):
+    def setUp(self):
+        from tauceti_tools.forge import Forgejo
+
+        self.forge = Forge("forgejo", "https://git.example.org")
+        self.client = Forgejo(self.forge, token="t" * 8)
+        self.calls = []
+
+    def respond(self, failures):
+        def request(method, path, *args, **kwargs):
+            self.calls.append((method, path))
+            if failures:
+                raise failures.pop(0)
+            return []
+
+        self.client.request = request
+
+    def test_transient_page_failures_retry_that_page_only(self):
+        from tauceti_worker.forgejo_reads import _page_retrying
+
+        self.respond([ForgeError("gateway", status=502), ForgeError("transport")])
+        sleeps = []
+        view = _page_retrying(self.client, sleep=sleeps.append)
+        self.assertEqual(list(view.pages("repos/one/project/pulls?state=open")), [])
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len(set(self.calls)), 1, "the same page is requested again")
+        self.assertEqual(sleeps, [1, 2])
+
+    def test_permanent_malformed_and_exhausted_failures_still_fail(self):
+        from tauceti_worker.forgejo_reads import _page_retrying
+
+        for failures, attempts in [
+            ([ForgeError("missing", status=404)], 1),
+            ([Incomplete("not an array")], 1),
+            ([ForgeError("busy", status=503) for _ in range(3)], 3),
+        ]:
+            self.calls.clear()
+            self.respond(list(failures))
+            with self.assertRaises(ForgeError):
+                list(_page_retrying(self.client, sleep=lambda _: None).pages("repos/one/project/pulls"))
+            self.assertEqual(len(self.calls), attempts)
+        self.respond([ForgeError("busy", status=503)])
+        with self.assertRaises(ForgeError):
+            _page_retrying(self.client, sleep=lambda _: None).request("POST", "repos/one/project/issues")
+        double = Mock()
+        self.assertIs(_page_retrying(double), double, "other clients pass through unchanged")
 
 
 if __name__ == "__main__":

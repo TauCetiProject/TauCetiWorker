@@ -1,5 +1,8 @@
 """Canonical build outputs: one inode per host, sha256-checked convergence, and safe eviction."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import errno
 import hashlib
 import json
@@ -383,13 +386,25 @@ class Canonical(unittest.TestCase):
             time.sleep(0.01 * len(paths))  # Hashing dominates, as on a cold host.
             return fake_hashes(program, paths, directory)
 
+        # The pass's `/proc` scans cost time in proportion to the host's processes (seconds on a
+        # busy many-core host), and the open-for-writing one is inside the budget: left real, it
+        # spends every pass's 0.2s, so each pass converges only its guaranteed first file. No
+        # output here is open, so an empty scan is the truth, and only the hashing is slow.
         remaining = [unshared()]
-        for _ in range(60):
-            with patch.object(cache, "hashes", slow):
+        # Every pass gets a grace period for its first file, so one pass per file suffices unless a
+        # single file stalls for the whole grace.
+        for _ in range(remaining[0]):
+            with (
+                patch.object(cache, "hashes", slow),
+                patch.object(canonical, "open_for_writing", set),
+                patch.object(canonical, "writers", lambda checkout: []),
+            ):
                 report = self.relink(checkout, budget=0.2)
             remaining.append(unshared())
             if not report.get("incomplete"):
                 break
+        # The budget binds: a pass converges at most one batch, since its reserve outlasts 0.2s.
+        self.assertGreaterEqual(remaining[1], remaining[0] - canonical.BATCH, remaining)
         self.assertEqual(remaining[-1], 0)
         self.assertTrue(all(a > b for a, b in zip(remaining, remaining[1:], strict=False)), remaining)
 
@@ -468,6 +483,22 @@ class Canonical(unittest.TestCase):
         self.assertTrue(canonical.sidecar(canonical.store(self.pool), name).exists())
         sweep(set())
         self.assertFalse((objects / name).exists())
+
+    def test_sweep_stops_at_its_deadline(self):
+        from tauceti_worker import retention
+
+        checkout = self.checkout("w", "TauCeti.A")
+        self.relink(checkout)
+        objects = canonical.store(self.pool) / "objects"
+        name = paths(checkout)[0][1]
+        shutil.rmtree(checkout)
+        for lease in (canonical.store(self.pool) / "uses").glob("*"):
+            lease.unlink()
+        report = retention.fresh_report(time.time())
+        freed = canonical.sweep(self.pool, report, lifetime=1, remove=retention.remove, deadline=time.monotonic() - 1)
+        self.assertEqual(freed, 0)
+        self.assertEqual(report["deferred"], ["canonical-objects"])
+        self.assertTrue((objects / name).exists())
 
     def test_hashing_that_outlasts_the_grace_still_makes_progress(self):
         modules = [f"TauCeti.M{i}" for i in range(8)]
@@ -772,6 +803,250 @@ class Canonical(unittest.TestCase):
         self.assertTrue(held.exists() and later.exists())
         self.assertEqual(report["published_local"], len(found) - 2)
 
+    def test_a_reused_descriptor_never_charges_its_flags_to_another_file(self):
+        # A fake /proc/<pid> whose fd 7 is a symlink, like the real one; `_pin` follows it.
+        process = self.root / "proc"
+        (process / "fd").mkdir(parents=True)
+        (process / "fdinfo").mkdir()
+        output = self.root / "A.olean"
+        output.write_bytes(b"read-only output")
+        (process / "fd/7").symlink_to(output)
+        dev, ino = output.stat().st_dev, output.stat().st_ino
+        with open(output, "rb") as stream:
+            mount = canonical._fdinfo("/proc/self", str(stream.fileno()))["mnt_id"]
+        scan = SimpleNamespace(inodes=True, internal={"14"})
+
+        def fd(info):
+            (process / "fdinfo/7").write_text(info)
+            return canonical._descriptor(str(process), "7", scan)
+
+        def busy(found, key):
+            return canonical.Guard(writable=found).busy(SimpleNamespace(st_dev=key[0], st_ino=key[1]))
+
+        def pins(*observed):
+            # What fd 7 names at the pin before the fdinfo read and at the pin after it.
+            files = [
+                None
+                if o is None
+                else (o[0], o[1] and str(o[1]), SimpleNamespace(st_dev=o[2], st_ino=o[3], st_mode=stat.S_IFREG))
+                for o in observed
+            ]
+            return patch.object(canonical, "_pin", side_effect=files)
+
+        writable = "flags:\t0100002\nmnt_id:\t{}\nino:\t{}\n"
+        self.assertEqual(fd(f"flags:\t0100000\nmnt_id:\t{mount}\nino:\t{ino}\n"), set())  # Read-only.
+        # A regular file stays busy on any device: overlayfs shows one file with two `st_dev`s.
+        self.assertEqual(fd(writable.format(mount, ino)), {(dev, ino), (None, ino)})
+        self.assertEqual(fd(writable.format("14", ino)), set())  # Pipes and sockets never count.
+        # The original false positive: read-only output O (inode 5) before the read, writable lock
+        # L (inode 6) at the read and after it. Only L is busy.
+        with pins((mount, 5, 10, 5), (mount, 6, 10, 6)):
+            found = fd(writable.format(mount, 6))
+        self.assertFalse(busy(found, (10, 5)))
+        self.assertTrue(busy(found, (10, 6)))
+        # Writable A before and at the read, then A moves to an already-scanned fd and B, sharing
+        # A's kernel inode in one overlayfs mount, takes this one: A stays busy.
+        with pins((mount, 42, 10, 42), (mount, 42, 20, 42)):
+            found = fd(writable.format(mount, 42))
+        self.assertTrue(busy(found, (10, 42)))
+        self.assertTrue(busy(found, (20, 42)))
+        # NFS without 64-bit inode numbers: the kernel inode is not the reported `st_ino`, and the
+        # pin supplies the reported one.
+        kernel = (1 << 32) + 3
+        with pins((mount, kernel, 10, 3), None):
+            found = fd(writable.format(mount, kernel))
+        self.assertIn((None, kernel), found)  # Remapped inode: the device is not settled.
+        self.assertTrue(busy(found, (10, 3)))
+        # Out of descriptors: a pin is a plain stat of unknown identity, which still counts.
+        with pins((None, None, 10, 3), None):
+            found = fd(writable.format(mount, kernel))
+        self.assertTrue(busy(found, (10, 3)))
+        with pins((None, None, 10, 3)):
+            self.assertTrue(busy(fd("pos:\t0\n"), (10, 3)))
+        # Writable, then closed before either pin could see it: busy by inode.
+        with patch.object(canonical, "_pin", return_value=None):
+            self.assertEqual(fd(writable.format(mount, 6)), {(None, 6)})
+        self.assertEqual(fd("pos:\t0\n"), {(dev, ino)})  # Unreadable flags: the file pinned before.
+        (process / "fdinfo/7").unlink()  # Closed since listed.
+        self.assertEqual(canonical._descriptor(str(process), "7", scan), set())
+        # Kernels whose fdinfo names no inode judge each fd as main always did: stat first, and a
+        # file whose flags then cannot be read counts as writable.
+        scan.inodes = False
+        self.assertEqual(fd("flags:\t0100000\n"), set())
+        self.assertEqual(fd("flags:\t0100002\n"), {(dev, ino)})
+        (process / "fdinfo/7").unlink()
+        self.assertEqual(canonical._descriptor(str(process), "7", scan), {(dev, ino)})
+
+    def test_the_memfd_mount_is_learned_even_when_another_probe_is_refused(self):
+        if not hasattr(os, "memfd_create"):
+            self.skipTest("os.memfd_create unavailable")
+        with patch.object(os, "eventfd", side_effect=PermissionError("fixture syscall policy")):
+            scan = canonical._Scan()
+        mem = os.memfd_create("probe")
+        self.addCleanup(os.close, mem)
+        fields = canonical._fdinfo(f"/proc/{os.getpid()}", str(mem))
+        if not fields.get("mnt_id", "").isdigit():
+            self.skipTest("fdinfo names no mount")
+        self.assertIn(fields["mnt_id"], scan.internal)
+
+    def test_a_python_without_memfd_create_still_learns_the_memfd_mount(self):
+        # uv's CPython 3.14.6 is built without `os.memfd_create` on some Linux hosts. The scan's own
+        # memfd probe then never ran, and any memfd a process held read as busy on every device.
+        native = getattr(os, "memfd_create", None)
+        if native is not None:
+            os.close(native("probe", 0))  # The kernel has memfds: the fallback must make one too.
+            del os.memfd_create
+            self.addCleanup(setattr, os, "memfd_create", native)
+        try:
+            mem = canonical._memfd_create("desktop", 0)
+        except OSError as error:
+            if native is not None:
+                raise
+            self.skipTest(f"no memfd_create in this libc or kernel: {error}")
+        self.addCleanup(os.close, mem)
+        scan = canonical._Scan()
+        fields = canonical._fdinfo(f"/proc/{os.getpid()}", str(mem))
+        if not fields.get("mnt_id", "").isdigit():
+            self.skipTest("fdinfo names no mount on this kernel")
+        self.assertIn(fields["mnt_id"], scan.internal)
+        self.assertEqual(canonical._descriptor(f"/proc/{os.getpid()}", str(mem), scan), set())
+
+    def test_a_pty_or_other_devices_inode_does_not_defer_a_staged_output(self):
+        # ext4 hands a new output a small inode. The writer scan used to publish that kernel
+        # inode as `(None, ino)`, busy on every device, so tmux's `/dev/ptmx` or a desktop memfd
+        # deferred the output ("in use or changed") and the agent never started. A pty is proven
+        # a device node; a memfd is on the kernel's internal shmem mount, like a pipe.
+        output = self.root / "Basic.olean"
+        output.write_bytes(b"staged")
+        dev, ino = output.stat().st_dev, output.stat().st_ino
+        try:
+            master, slave = os.openpty()
+        except FileNotFoundError:
+            # Only where the system has no pty multiplexer at all: TauCetiFleet's native CI guest
+            # (`native_runner.py`) builds a minimal /dev with no /dev/ptmx or devpts mount. Any
+            # other failure to open a pty still fails the test.
+            if os.path.lexists("/dev/ptmx"):
+                raise
+            self.skipTest("no /dev/ptmx on this system (TauCetiFleet's native runner mounts no devpts)")
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        mem = canonical._memfd_create("desktop", 0)  # also where this Python lacks os.memfd_create
+        self.addCleanup(os.close, mem)
+        scan = canonical._Scan()
+        self.assertTrue(scan.inodes)  # The false positive is the fdinfo-inode path.
+
+        def colliding(found, foreign):
+            return canonical.Guard(writable=found).busy(SimpleNamespace(st_dev=dev, st_ino=foreign))
+
+        # Live fds: a fake entry is unnecessary when `/proc/self/fd` already points at the pty
+        # and the memfd. Force the collision the guard would see if the staged inode matched.
+        saw_pty = False
+        for fd in (master, slave):
+            fields = canonical._fdinfo(f"/proc/{os.getpid()}", str(fd))
+            flags = int(fields["flags"], 8)
+            if not flags & (os.O_WRONLY | os.O_RDWR) or fields["mnt_id"] in scan.internal:
+                continue
+            info = os.fstat(fd)
+            self.assertFalse(stat.S_ISREG(info.st_mode))
+            self.assertNotEqual(info.st_dev, dev)
+            found = canonical._descriptor(f"/proc/{os.getpid()}", str(fd), scan)
+            self.assertNotIn((None, info.st_ino), found)
+            self.assertFalse(colliding(found, info.st_ino))
+            saw_pty = True
+        self.assertTrue(saw_pty)
+
+        info = os.fstat(mem)
+        fields = canonical._fdinfo(f"/proc/{os.getpid()}", str(mem))
+        self.assertTrue(int(fields["flags"], 8) & (os.O_WRONLY | os.O_RDWR))
+        self.assertIn(fields["mnt_id"], scan.internal)
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertNotEqual(info.st_dev, dev)
+        found = canonical._descriptor(f"/proc/{os.getpid()}", str(mem), scan)
+        self.assertEqual(found, set())
+        self.assertFalse(colliding(found, info.st_ino))
+
+        # The same collision, injected: the fd entry points at the pty, and its proven pin
+        # reuses the staged output's inode number on another device.
+        process = self.root / "proc-pty"
+        (process / "fd").mkdir(parents=True)
+        (process / "fdinfo").mkdir()
+        (process / "fd/7").symlink_to(os.ttyname(slave))
+        mount = next(str(n) for n in range(1, 100) if str(n) not in scan.internal)
+        writable = f"flags:\t0100002\nmnt_id:\t{mount}\nino:\t{ino}\n"
+
+        def pinned(mode, device):
+            stat_result = SimpleNamespace(st_dev=device, st_ino=ino, st_mode=mode)
+            return patch.object(canonical, "_pin", return_value=(mount, str(ino), stat_result))
+
+        def describe():
+            (process / "fdinfo/7").write_text(writable)
+            return canonical._descriptor(str(process), "7", scan)
+
+        with pinned(stat.S_IFCHR, dev + 1):
+            found = describe()
+        self.assertNotIn((None, ino), found)
+        self.assertFalse(canonical.Guard(writable=found).busy(output.stat()))
+        # A device fd reused into a regular file we could not pin still defers that file.
+        unknown = (None, None, SimpleNamespace(st_dev=dev, st_ino=ino, st_mode=stat.S_IFREG))
+        with patch.object(
+            canonical,
+            "_pin",
+            side_effect=[(mount, str(ino), SimpleNamespace(st_dev=dev + 1, st_ino=ino, st_mode=stat.S_IFCHR)), unknown],
+        ):
+            found = describe()
+        self.assertNotIn((None, ino), found)
+        self.assertTrue(canonical.Guard(writable=found).busy(output.stat()))
+        # A proven regular file elsewhere keeps the wildcard: an overlayfs file has one `st_dev`
+        # through its merged path and another through the layer it lives on.
+        with pinned(stat.S_IFREG, dev + 1):
+            found = describe()
+        self.assertEqual(found, {(dev + 1, ino), (None, ino)})
+        self.assertTrue(canonical.Guard(writable=found).busy(output.stat()))
+        # No proven device: stay cautious, including for the staged output.
+        with patch.object(canonical, "_pin", return_value=None):
+            found = describe()
+        self.assertEqual(found, {(None, ino)})
+        self.assertTrue(canonical.Guard(writable=found).busy(output.stat()))
+
+        writer = os.open(output, os.O_RDWR)
+        self.addCleanup(os.close, writer)
+        found = canonical._descriptor(f"/proc/{os.getpid()}", str(writer), scan)
+        guard = canonical.Guard(writable=found)
+        self.assertTrue(guard.busy(output.stat()))
+        self.assertFalse(guard.link(output, output.lstat(), self.root / "spread", recent_ok=True))
+        self.assertFalse((self.root / "spread").exists())
+
+    def test_a_writer_handed_to_an_already_scanned_descriptor_stays_busy(self):
+        output = self.root / "A.olean"
+        output.write_bytes(b"being written")
+        writer = os.open(output, os.O_WRONLY)
+        spare = os.open(os.devnull, os.O_RDONLY)
+        self.addCleanup(os.close, spare)
+        scan = canonical._Scan()
+        fdinfo = canonical.Path.read_text
+
+        def hand_off(path, *args, **kwargs):
+            text = fdinfo(path, *args, **kwargs)
+            if path.name == str(writer):
+                os.dup2(writer, spare)  # The writer moves to a descriptor already scanned...
+                os.close(writer)  # ...and this one closes.
+            return text
+
+        with patch.object(canonical.Path, "read_text", hand_off):
+            found = canonical._descriptor(f"/proc/{os.getpid()}", str(writer), scan)
+        self.assertTrue(canonical.Guard(writable=set(found)).busy(output.stat()))
+
+    def test_the_live_scan_sees_our_writer_and_not_our_pipes(self):
+        output = self.root / "A.olean"
+        output.write_bytes(b"being written")
+        with open(output, "r+b"):
+            reader, writer = os.pipe()
+            self.addCleanup(os.close, reader)
+            self.addCleanup(os.close, writer)
+            found = canonical.open_for_writing()
+            self.assertTrue(canonical.Guard(writable=found).busy(output.stat()))
+        self.assertNotIn((None, os.fstat(writer).st_ino), found)
+
     def test_budget_and_host_slots_bound_relinking_and_it_resumes(self):
         modules = [f"TauCeti.M{i}" for i in range(4)]
         checkout = self.checkout("w", *modules)
@@ -908,6 +1183,171 @@ class Canonical(unittest.TestCase):
         self.assertEqual(report["stale_store_files"], 1)
         self.assertFalse((store / "artifacts" / name).exists())
 
+    def test_prepare_only_probes_and_between_rounds_relinks_the_parked_tree(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        env = dict(os.environ, LAKE_CACHE_DIR=str(self.root / "w-store"))
+        objects = canonical.store(self.pool) / "objects"
+        self.assertEqual(canonical.boundary(checkout, env, phase="prepare"), {})
+        self.assertFalse(objects.is_dir() and any(objects.iterdir()))  # The agent does not wait for it.
+        # Release parks `.lake` beside the worktree and removes the worktree itself.
+        parked = checkout.with_name(checkout.name + ".lake-between-rounds")
+        os.rename(checkout / ".lake", parked)
+        shutil.rmtree(checkout)
+        report = canonical.between_rounds(checkout, parked, env)
+        self.assertEqual(report["published_local"], 5)
+        self.assertEqual(report["setup_removed"], 1)  # The tree is idle: a boundary.
+        modules, _ = canonical.outputs(parked / "build")
+        for path, name in (pair for pairs in modules.values() for pair in pairs):
+            self.assertEqual(path.stat().st_ino, (objects / name).stat().st_ino)
+        # The next round unparks it: everything is already shared there.
+        checkout.mkdir()
+        os.rename(parked, checkout / ".lake")
+        report = canonical.boundary(checkout, env, phase="round-end")
+        self.assertEqual(report["in_place"], 5)
+
+    def test_a_stopped_pass_keeps_its_cursor_and_the_next_one_finishes(self):
+        checkout = self.checkout("w", "TauCeti.A", "TauCeti.B")
+        report = self.relink(checkout, stop=lambda: True)
+        self.assertTrue(report["stopped"] and report["incomplete"])
+        self.assertNotIn("published_local", report)
+        decided = []
+        real = canonical.Pass.decide
+
+        def decide(work, *args):
+            real(work, *args)
+            decided.append(args)
+
+        with patch.object(canonical.Pass, "decide", decide):
+            report = self.relink(checkout, stop=lambda: bool(decided))
+        self.assertTrue(report["stopped"] and report["incomplete"])
+        self.assertEqual((len(decided), report["published_local"]), (1, 1))  # It stops at the next file.
+        report = self.relink(checkout)
+        self.assertFalse(report.get("incomplete"))
+        self.assertEqual(report["published_local"], 9)
+
+    def test_private_only_names_are_not_work_items_unless_their_name_turns_suspect(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        store = self.root / "w-store"
+        self.relink(checkout)
+        (store / "artifacts").mkdir(parents=True)
+        others = [store / "artifacts" / (f"{i:016x}" + ".olean") for i in range(50)]
+        for path in others:
+            path.write_bytes(b"lake metadata")
+        report = canonical.relink(checkout, store, self.pool, sweep_private=True, limit=1)
+        self.assertFalse(report.get("incomplete"), report)  # Nothing to do, so the pass completes.
+        self.assertTrue(all(path.stat().st_nlink == 1 for path in others))
+        # Stale bytes beside B's trace, and a private copy of them Lake could restore.
+        module(checkout, "TauCeti.B", "same")
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "B.olean")
+        olean.write_bytes(b"interrupted rebuild")
+        os.utime(olean, (time.time() - 60,) * 2)
+        copy = store / "artifacts" / name
+        shutil.copyfile(olean, copy)
+        os.utime(copy, (time.time() - 60,) * 2)
+        report = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertFalse(olean.exists())
+        self.assertFalse(copy.exists())
+        self.assertEqual(report["stale_store_files"], 1)
+
+    def test_an_interrupted_round_gets_the_full_pass_before_the_next_agent(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        env = dict(os.environ, LAKE_CACHE_DIR=str(self.root / "w-store"))
+        marker = checkout / ".lake" / canonical.IN_PROGRESS
+        self.assertEqual(canonical.boundary(checkout, env, phase="prepare"), {})
+        self.assertTrue(marker.exists() and canonical.interrupted(checkout / ".lake"))
+        # The round is killed: no round-end. The next round checks the tree before its agent.
+        report = canonical.boundary(checkout, env, phase="prepare")
+        self.assertEqual(report["published_local"], 5)
+        self.assertTrue(marker.exists())
+        canonical.boundary(checkout, env, phase="round-end")
+        self.assertFalse(marker.exists())
+        self.assertEqual(canonical.boundary(checkout, env, phase="prepare"), {})
+        # A round end that found the tree busy is not quiescent: the marker stays.
+        with patch.object(canonical, "writers", lambda path: [1]):
+            canonical.boundary(checkout, env, phase="round-end")
+        self.assertTrue(marker.exists())
+
+    def test_a_suspect_private_copy_is_rechecked_even_after_an_interrupted_pass(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        store = self.root / "w-store"
+        self.relink(checkout)
+        module(checkout, "TauCeti.B", "same")
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "B.olean")
+        olean.write_bytes(b"interrupted rebuild")
+        os.utime(olean, (time.time() - 60,) * 2)
+        (store / "artifacts").mkdir(parents=True)
+        copy = store / "artifacts" / name
+        shutil.copyfile(olean, copy)
+        os.utime(copy, (time.time() - 60,) * 2)
+        report = {}
+        canonical.relink(
+            checkout,
+            store,
+            self.pool,
+            sweep_private=True,
+            report=report,
+            stop=lambda: report.get("invalidated_outputs", 0) > 0,
+        )
+        self.assertFalse(olean.exists())
+        self.assertTrue(copy.exists() and report["incomplete"])
+        # The checkout output is gone, so only the saved cursor can make the name suspect again.
+        report = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertFalse(copy.exists())
+        self.assertEqual(report["stale_store_files"], 1)
+        self.assertFalse(report.get("incomplete"))
+
+    def test_a_private_copy_of_an_output_published_in_the_same_pass_converges(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        store = self.root / "w-store"
+        (store / "artifacts").mkdir(parents=True)
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "A.olean")
+        shutil.copyfile(olean, store / "artifacts" / name)  # Lake's private copy, a separate inode.
+        os.utime(store / "artifacts" / name, (time.time() - 60,) * 2)
+        report = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        objects = canonical.store(self.pool) / "objects"
+        self.assertEqual((store / "artifacts" / name).stat().st_ino, (objects / name).stat().st_ino)
+        self.assertEqual(report["relinked_private"], 1)
+
+    def test_round_end_only_marks_the_tree_when_a_between_rounds_pass_follows(self):
+        from tauceti_worker import background_relink
+
+        checkout = self.checkout("w", "TauCeti.A")
+        state = self.root / "state" / "w"
+        state.mkdir(parents=True)
+        (state / "round.lock").touch()
+        env = dict(os.environ, LAKE_CACHE_DIR=str(self.root / "w-store"))
+        canonical.boundary(checkout, env, phase="prepare")
+        marker = checkout / ".lake" / canonical.IN_PROGRESS
+        requests = state / background_relink.REQUESTS
+        held = patch.dict(background_relink._HELD, {str(state): -1}, clear=True)
+        held.start()
+        self.addCleanup(held.stop)
+        passes = []
+        no_pass = patch.object(canonical, "relink", lambda *a, **k: passes.append(1) or {})
+        with patch.dict(os.environ, {background_relink.LOOP_ROUND: "1"}):
+            with no_pass, patch.object(canonical, "writers", lambda path: [1]):
+                self.assertEqual(canonical.boundary(checkout, env, phase="round-end"), {"skipped": "busy"})
+            self.assertTrue(marker.exists())  # Not quiescent: the next round checks the tree.
+            self.assertEqual(passes, [])
+            with no_pass, patch.object(background_relink, "request", lambda *a, **k: False):
+                canonical.boundary(checkout, env, phase="round-end")  # No request on disk: relink now.
+            self.assertEqual(passes, [1])
+            marker.touch()
+            passes.clear()
+            for count in range(1, background_relink.MAX_DEFERRED + 1):
+                with no_pass:
+                    self.assertEqual(canonical.boundary(checkout, env, phase="round-end"), {"deferred": True})
+                self.assertFalse(marker.exists())
+                self.assertEqual(json.loads(requests.read_text())[str(checkout.absolute())]["deferred"], count)
+                marker.touch()
+            self.assertEqual(passes, [])
+            # Deferred too often without a pass completing it: this round end relinks itself.
+            report = canonical.boundary(checkout, env, phase="round-end")
+            self.assertEqual(report["published_local"], 5)
+            self.assertFalse(marker.exists())
+        # A one-off round (not the loop's) has no pass to follow it.
+        self.assertFalse(background_relink.will_follow(env, checkout))
+
     def test_link_failure_is_fatal(self):
         first = self.checkout("first", "TauCeti.A")
         self.relink(first)
@@ -1006,7 +1446,16 @@ class Canonical(unittest.TestCase):
         totals = cache_storage.inventory([self.pool, checkout / ".lake"], details=details)
         row = details[(legacy.stat().st_dev, legacy.stat().st_ino)]
         self.assertEqual(row[1], 3)  # objects/, artifacts/ and the checkout: counted once.
-        self.assertEqual(sum(r["managed_bytes"] for r in totals.values()), sum(r[0] for r in details.values()))
+        # details keeps only hard-linked inodes; single-link files are totalled without being kept.
+        singles = sum(
+            info.st_blocks * 512
+            for root in (self.pool, checkout / ".lake")
+            for path in root.rglob("*")
+            if not path.is_symlink() and path.is_file() and (info := path.stat()).st_nlink == 1
+        )
+        self.assertEqual(
+            sum(r["managed_bytes"] for r in totals.values()), sum(r[0] for r in details.values()) + singles
+        )
         shutil.rmtree(checkout)
         for lease in (canonical.store(self.pool) / "uses").glob("*"):
             lease.unlink()
@@ -1053,6 +1502,11 @@ class Canonical(unittest.TestCase):
         for path in (first, second):
             result = lake(path, "build", "Fx")
             self.assertEqual(result.returncode, 0, result.stdout)
+        try:
+            # Relinking defers every decision without the helper, so there is nothing to check.
+            cache.native(first, env, self.pool)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.skipTest(f"Lake hash helper cannot be built with {toolchain}: {error}")
         self.assertTrue(list(first.rglob("*.setup.json")))
         self.assertNotEqual(
             (first / ".lake/build/lib/lean/Fx/A.olean").stat().st_ino,

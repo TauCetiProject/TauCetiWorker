@@ -33,11 +33,21 @@ MAX_FIX_ATTEMPTS = 3  # per-head: stop re-running the fixer on a commit it can't
 # The review-ROUND budget lives in CI now (TauCeti housekeeping closes a PR reviewed to its cap while
 # still blocking). The worker no longer caps its own review rounds — it keeps reviewing on every new
 # head until the PR merges or CI closes it — so every PR reaches a terminal state.
+# Per PR and host: once review has sent this many other heads of a PR back for a fix, the fleet
+# closes the PR if it maintains it (its own, or an adopted Forgejo author's) and otherwise stops
+# offering it fix rounds. An approved PR leaves the fix stage for the queue, so the count only grows
+# while review keeps asking for changes.
+MAX_FIX_ROUNDS_WITHOUT_APPROVAL = 6
 MAX_INFRA_REFUNDS = 20  # per-head: how many times a provider outage may hand an attempt back before
 # the budget starts charging anyway. Not a cost control — the escalating loop back-off already caps
 # retries at ~4/hour — but a stop on MISCLASSIFICATION: if some persistent, PR-specific failure ever
-# matched the transient patterns, an uncapped refund would retry it until a human noticed.
-MAX_REVIEW_ERRORS = 3  # per PR: after this many review rounds that ERROR without completing a review
+# matched the transient patterns, an uncapped refund would retry it forever.
+# Per PR and host: review rounds that ERROR without completing a review (the engine can't produce a
+# review at all) are retried with a back-off of REVIEW_ERROR_BACKOFF_S, doubling after each further
+# error. At MAX_REVIEW_ERRORS the fleet closes the PR if it maintains it (its own, or an adopted
+# Forgejo author's) and otherwise stops offering it review rounds. A completed review resets the count.
+MAX_REVIEW_ERRORS = 6
+REVIEW_ERROR_BACKOFF_S = 60 * 60
 
 # The tauceti-review engine's exit status for "I stopped because the provider is unusable, and I
 # posted nothing" (TauCetiReview `runner/review.py: PROVIDER_DOWN_EXIT`). It is a separate status
@@ -52,7 +62,7 @@ REVIEW_PROVIDER_DOWN_EXIT = 3
 # not recognise and every report wedges. Bump this together with the two pins in
 # TauCetiRoadmap/.github/workflows/progress-*.yml.
 PROGRESS = os.environ.get("TAUCETI_PROGRESS_REPO", "TauCetiProject/TauCetiProgress")
-PROGRESS_REF = os.environ.get("TAUCETI_PROGRESS_REF", "70e8970f917cd5e1e06473ffef21385c2e94db91")
+PROGRESS_REF = os.environ.get("TAUCETI_PROGRESS_REF", "ed95e5657fd1f781e717aedc7ef9e210e7c1b411")
 # A repaired tool gets a fresh error budget. Failures of an older pinned release must not
 # permanently suppress progress after an upgrade; the attempt gap still limits retries.
 # Keep the usual immutable SHA readable, and hash other refs so a branch name containing
@@ -73,9 +83,6 @@ PROGRESS_TOOL_TAIL = 20
 # message at its full length. Wide enough for a traceback's last line, which is the one that matters.
 PROGRESS_TOOL_LINE = 500
 
-# (the engine can't produce a review at all), stop retrying and ESCALATE —
-# a loud per-round warning + a tracking issue — since a PR that can never be
-# reviewed neither merges nor reaches CI's round cap, so a human must step in.
 MAX_REVIEW_CONTESTS = 10  # per-PR lifetime cap on author-contest re-reviews (no-bar: anyone may
 
 # reply, so this bounds spend; separate from the review-round budget)
@@ -85,6 +92,11 @@ MAX_REVIEW_CONTESTS_PER_RUBRIC = 3  # per-rubric cap so one noisy thread can't s
 # reviewable head (or an author contest) for twenty minutes. After that the unit returns to the shared
 # fleet queue. Fixed fleet policy rather than an operator knob: reviewers must agree on the same grace.
 REVIEW_AFFINITY_GRACE_S = 20 * 60
+
+# Build affinity (build_affinity.py): a worker on the host that already built a PR gets first refusal
+# on its next fix, fix-ci or rebase round for ten minutes, so the round starts from that worker's warm
+# Lake store. Ten minutes keeps about two thirds of the decision 210 warm-start gain at a bounded delay.
+FIX_AFFINITY_GRACE_S = 10 * 60
 
 # Review candidates are drawn by an age-weighted lottery. One hour of waiting adds one unit of weight;
 # cap at one day so old work is strongly preferred without making every worker converge deterministically
@@ -155,7 +167,9 @@ ROUND_TIMEOUT = int(os.environ.get("TAUCETI_ROUND_TIMEOUT", "21600"))  # 6 h
 # of a restarted loop can still be finishing.
 ROUND_LOCK_WAIT = int(os.environ.get("TAUCETI_ROUND_LOCK_WAIT", "120"))
 
-INTERROUND = int(os.environ.get("TAUCETI_INTERROUND", "20"))  # min gap after a PRODUCTIVE round
+# Min gap after a PRODUCTIVE round. Short: the next round's own selection, claims and admission
+# already pace the loop; decision 210 found the old 20 s cost about 50 slot-hours a day.
+INTERROUND = int(os.environ.get("TAUCETI_INTERROUND", "2"))
 
 # A managed worker's wrapper sends this to its loop driver (never to a round's process group) to
 # request a graceful restart: the loop exits at its next round boundary, or at once between rounds.
@@ -165,6 +179,7 @@ EX_DOCUMENTATION_WAIT = 79  # Progress plan/facts deployment churn, without fail
 EX_NOPROGRESS = 75  # round did NO productive work (distinct from error=1 / success=0)
 EX_ADMISSION_WAIT = 76  # Fleet capacity/API funding/queue/throughput wait, outside the round timeout
 EX_GITHUB_WAIT = 77  # GitHub quota/publication recovery pause, without failed-round backoff
+CLAIM_UNAVAILABLE_RETRY_S = 60  # pause after a claim namespace could not be read or written
 EX_CLAIM_COLLISION = 81  # Peer owns the candidate; skip or briefly reselect, never failure backoff
 REVIEW_HEAD_CHANGED_EXIT = 82  # Review command refused a superseded selection before inference
 REVIEW_PREPARATION_WAIT_EXIT = 83  # Transport/host preparation failed before any paid review
@@ -206,6 +221,10 @@ GH_TRANSIENT_TRIES = 3  # retries after a transient failure, then surface it
 
 GH_TRANSIENT_BASE = 5  # first transient-failure sleep, doubling per retry (5s, 10s, 20s)
 
+# The worker's own refusal of a read that replaces a failing state service (github_transport
+# FALLBACK_*). It carries a short Retry-After and must never read as GitHub's hourly limit.
+FALLBACK_PACING = "fallback read pacing"
+
 _GH_PRIMARY_RE = re.compile(r"(?:API )?rate limit exceeded|rate limit.*exceeded", re.I)
 
 _GH_SECONDARY_RE = re.compile(r"secondary rate limit|abuse detection", re.I)
@@ -243,6 +262,24 @@ SBCACHE_BACKSTOP_S = int(os.environ.get("TAUCETI_META_BACKSTOP", "1800"))
 
 COMMENTS_MEMO_S = 5  # in-memory window over which one survey pass coalesces its issue-comment fetches
 
+# Native source surveys list every open PR once and classify every one of them from the host-shared
+# review-state index (review_state.shared_index_root), reading only the PRs whose (updatedAt, head)
+# the index does not yet describe. One worker refreshes at a time; a peer waits at most this long for
+# the refresh lock before classifying from the index as it stands.
+REFRESH_LOCK_WAIT_S = 900
+# Consecutive failed reads that end a refresh: the source is unavailable, so stop rather than fail
+# once per PR. The next survey continues.
+REFRESH_FAILURE_LIMIT = 3
+# Ambiguous owned mergeability checks per automatic survey. Each is a Git fetch, not a review-state
+# read, so it stays small; explicit `--pr` targets are always checked.
+MERGEABILITY_CHECKS = 4
+
+# How long a native source's discussion and review-thread observation, keyed on the PR's
+# (updatedAt, head), may answer survey triage. Forgejo does not move updatedAt for comment edits or
+# deletions, so this bounds that blind spot. Such reads are `assumed`, never `fresh`; dispatch
+# re-reads the selected PR before acting on it.
+SOURCE_FACTS_TTL = int(os.environ.get("TAUCETI_SOURCE_FACTS_TTL", str(6 * 3600)))
+
 # Agents.
 OPENROUTER_MODELS = {
     "deepseek": os.environ.get("DEEPSEEK_MODEL", "deepseek/deepseek-v4-pro"),
@@ -252,6 +289,7 @@ OPENROUTER_MODELS = {
 AGENT_NAMES = {
     "codex": "Codex",
     "claude": "Claude Code",
+    "agy": "Antigravity",
     "kiro": "Kiro",
     "deepseek": "DeepSeek",
     "minimax": "MiniMax",
@@ -271,6 +309,10 @@ AUTHORING_DEFAULTS = {
     # Pin Claude authoring and reviews to an exact model, not the moving opus alias.
     # The review engine must price a new model first, so update TauCetiReview before this default.
     "claude": ("claude-opus-5-5", "high"),
+    # Pin Antigravity authoring and reviews to an exact model id on subscription quota; agy model
+    # IDs encode reasoning tiers directly and gemini-pro-orchestrator-neon rejects --effort, so
+    # default effort is None (explicit --author-effort still forwards --effort when set).
+    "agy": ("gemini-pro-orchestrator-neon", None),
     # Never use Kiro's Auto router. Operators can select another exact entitled
     # id (for example claude-opus-5) with the existing --author-model flag.
     # Kiro does not serve gpt-6-sol yet (https://kiro.dev/changelog/models/).
@@ -284,6 +326,9 @@ PI_RUN = os.environ.get("PI_RUN", os.path.expanduser("~/.claude/skills/pi/script
 # -p/--model/--permission flags are still appended. Matches PI_RUN / $TAUCETI_BUBBLE /
 # $TAUCETI_CODEX_MODEL. (Bubble rounds run claude inside the container, so this is host-mode only.)
 CLAUDE_CMD = os.environ.get("TAUCETI_CLAUDE_CMD", "claude")
+
+# $TAUCETI_AGY_CMD overrides the `agy` executable for host rounds and usage queries.
+AGY_CMD = os.environ.get("TAUCETI_AGY_CMD", "agy")
 
 
 # Task taxonomy. Every task drives a model; merge/abandon/dedup housekeeping lives in the repo's CI now.
@@ -334,4 +379,4 @@ SANDBOX_DEFAULT["progress"] = False
 SANDBOX_DEFAULT["overlap-scan"] = False  # host investigation; publication stays outside the model
 
 
-AGENTS = ["auto", "codex", "claude", "kiro", "deepseek", "minimax"]
+AGENTS = ["auto", "codex", "claude", "agy", "kiro", "deepseek", "minimax"]

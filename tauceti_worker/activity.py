@@ -23,7 +23,15 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from . import activity_attribution, activity_ci, activity_costs, activity_git, activity_summary
+from . import (
+    activity_attribution,
+    activity_ci,
+    activity_costs,
+    activity_forgejo,
+    activity_git,
+    activity_summary,
+    github_state,
+)
 from .constants import WORK_TASKS
 from .runtime_status import atomic_json, read_json
 
@@ -87,6 +95,7 @@ class Round:
         self.kind = "no-work"
         self.rc = 0
         self.observation = None
+        self.selections = 0
         os.environ["TAUCETI_ACTIVITY_ROUND_ID"] = self.id
         self.started_at = time.time()
         self.deadline = float(os.environ.get("TAUCETI_ROUND_DEADLINE", "inf"))
@@ -104,9 +113,14 @@ class Round:
     def select(self, kind):
         self.kind = kind
         self.observation = None
+        # A round that finds nothing to do in one stage selects another, for
+        # example a review that a peer owns followed by roadmap authoring. Each
+        # selection is its own receipt so the live kind follows the latest one.
+        self.selections += 1
         emit(
             "round_selected",
-            key=self.id + ":select",
+            key=f"{self.id}:select:{self.selections}",
+            selection=self.selections,
             round_id=self.id,
             worker=self.worker,
             round_type=kind,
@@ -198,6 +212,7 @@ def _connect():
       CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS round_publications(round_id TEXT,worker TEXT,scope TEXT,publication TEXT,
         PRIMARY KEY(round_id,worker,scope,publication));
+      CREATE TABLE IF NOT EXISTS round_selections(round_id TEXT PRIMARY KEY,selection INTEGER);
       CREATE TABLE IF NOT EXISTS rounds(id TEXT PRIMARY KEY,worker TEXT,scope TEXT,kind TEXT,
         started REAL,finished REAL,outcome TEXT,pid INTEGER,identity TEXT,hostname TEXT);
       DROP INDEX IF EXISTS round_finish_covering;
@@ -332,8 +347,19 @@ def _ingest(db, e):
                 (e["at"], e.get("pid"), e.get("process_identity"), e.get("hostname"), rid),
             )
         elif kind == "round_selected":
-            db.execute("UPDATE rounds SET kind=? WHERE id=?", (e["round_type"], rid))
+            # Receipts arrive in hash order, possibly across collector runs: only a
+            # round's latest selection names it, and the finish receipt's kind is final.
+            selection = e.get("selection")
+            selection = selection if type(selection) is int else 0  # receipts from before numbering
+            if db.execute(
+                """INSERT INTO round_selections SELECT id,? FROM rounds WHERE id=? AND finished IS NULL
+                   ON CONFLICT(round_id) DO UPDATE SET selection=excluded.selection
+                   WHERE excluded.selection>round_selections.selection""",
+                (selection, rid),
+            ).rowcount:
+                db.execute("UPDATE rounds SET kind=? WHERE id=?", (e["round_type"], rid))
         elif kind == "round_finished":
+            db.execute("DELETE FROM round_selections WHERE round_id=?", (rid,))
             db.execute(
                 "UPDATE rounds SET kind=?,finished=?,outcome=? WHERE id=?",
                 (e["round_type"], e["at"], e["outcome"], rid),
@@ -490,6 +516,14 @@ def _refresh_prs(db, config, now, errors):
     batches = {}
     for repo, number, worker in due:
         key = (repo, number)
+        if activity_forgejo.is_forgejo(repo):
+            # activity_forgejo observes these from Forgejo, not the GitHub state service.
+            db.execute("UPDATE report_pr_refresh SET next_at=NULL WHERE repo=? AND number=?", key)
+            continue
+        if not github_state.mirrored(repo):
+            # The state service no longer holds this repository, so it has nothing to observe.
+            db.execute("UPDATE report_pr_refresh SET next_at=NULL WHERE repo=? AND number=?", key)
+            continue
         db.execute("INSERT OR IGNORE INTO pr_observations(repo,number) VALUES (?,?)", key)
         p = db.execute("SELECT * FROM prs WHERE repo=? AND number=?", key).fetchone()
         h = db.execute("SELECT * FROM pr_observations WHERE repo=? AND number=?", key).fetchone()
@@ -727,6 +761,30 @@ def _worker_scope(db, worker):
     return machine if machine and worker.startswith("fleet-" + machine[:8] + "-") else "local"
 
 
+def _landed_touches(db, now, column=None, identity=None):
+    """Landed PRs a scope authored or did meaningful work on, with landing times."""
+    from .activity_rollup_sources import MEANINGFUL
+
+    args = [identity] if column else []
+    touches = {
+        (repo, number): landed
+        for repo, number, landed in db.execute(
+            "SELECT repo,number,landed FROM prs WHERE landed IS NOT NULL AND landed<=?"
+            + (f" AND {column}=?" if column else ""),
+            [now, *args],
+        )
+    }
+    kinds = sorted(MEANINGFUL)
+    for repo, number, landed in db.execute(
+        "SELECT o.repo,o.number,o.landed FROM pr_observations o WHERE o.landed IS NOT NULL AND o.landed<=? "
+        "AND EXISTS(SELECT 1 FROM pr_contributions c WHERE c.repo=o.repo AND c.number=o.number "
+        f"AND c.activity IN ({','.join('?' for _ in kinds)})" + (f" AND c.{column}=?)" if column else ")"),
+        [now, *kinds, *args],
+    ):
+        touches.setdefault((repo, number), landed)
+    return touches
+
+
 def _summary(db, now, column=None, identity=None):
     local_row = db.execute("SELECT value FROM meta WHERE key='local_coordination'").fetchone()
     local_buckets = json.loads(local_row[0]) if local_row else {}
@@ -754,6 +812,10 @@ def _summary(db, now, column=None, identity=None):
             }
             for kind in kinds
         }
+        for kind, row in rounds[window].items():
+            # Only present when nonzero, so older readers and summaries keep their shape.
+            if closed := int(values.get("round:" + json.dumps([kind, "closed"]), 0)):
+                row["closed"] = closed
 
     def minimum(table, field, extra=""):
         predicate = where + (" AND " if where else " WHERE ") + field + " IS NOT NULL"
@@ -771,7 +833,10 @@ def _summary(db, now, column=None, identity=None):
     since = min((row[0] for row in (first_round, first_pr) if row is not None), default=None)
     native_since = minimum("rounds", "started")
     pr_windows = {
-        window: {key: int(values.get(key, 0)) for key in ("authored", "landed", "assisted", "reviews", "fixes")}
+        window: {
+            key: int(values.get(key, 0))
+            for key in ("authored", "authored_forgejo", "landed", "landed_forgejo", "assisted", "reviews", "fixes")
+        }
         for window, values in totals.items()
     }
     interrupted_where = f"{where} {'AND' if where else 'WHERE'} outcome='interrupted-unfinished'"
@@ -798,11 +863,29 @@ def _summary(db, now, column=None, identity=None):
         )
         row["loc_basis"] = "landed_at"
         row.update(activity_summary.loc_estimate(row))
+    landed_touches = None
     for window, attribution in activity_attribution.summarize(db, now, activity_costs.COST_WINDOWS, column, identity):
         row = costs["windows"][window]
         attribution["attribution_missing_prs"] += max(
             0, row["landed_prs"] - attribution.get("attribution_authored_prs", 0)
         )
+        identities = attribution.get("attribution_prs")
+        if identities is not None:
+            if landed_touches is None:
+                landed_touches = _landed_touches(db, now, column, identity)
+            # Landed PRs this scope authored or worked on but has no attribution
+            # record for (no linked cost yet, or not yet prepared) are missing too.
+            listed = {
+                (repo, number) for state in identities.values() for repo, numbers in state.items() for number in numbers
+            }
+            seconds = WINDOWS[window]
+            missing = {repo: set(numbers) for repo, numbers in identities["missing"].items()}
+            for (repo, number), landed in landed_touches.items():
+                if (seconds is None or landed >= now - seconds) and (repo, number) not in listed:
+                    missing.setdefault(repo, set()).add(number)
+            identities["missing"] = {repo: sorted(numbers) for repo, numbers in missing.items()}
+            attribution["attribution_known_prs"] = sum(len(n) for n in identities["known"].values())
+            attribution["attribution_missing_prs"] = sum(len(n) for n in identities["missing"].values())
         row.update(attribution)
     raw_observed = minimum("prs", "observed")
     raw_checked = minimum("prs", "checked")
@@ -900,6 +983,12 @@ def prepare(config=None, *, import_history=False, history_roots=(), now=None):
                     db.execute("INSERT OR REPLACE INTO meta VALUES ('activity_cost_error',?)", (type(error).__name__,))
                     errors.append("Conversation cost preparation failed; retaining last-known budget data")
                 _refresh_prs(db, config, now, errors)
+                from .worker_manager import load_worker_specs
+
+                forgejo = next((s for s in (load_worker_specs(config) if config else []) if s.forgejo), None)
+                if machine and forgejo:
+                    activity_forgejo.refresh(db, machine, now, errors, dict(forgejo.env))
+                    activity_forgejo.measure(db, now, errors, dict(forgejo.env))
                 _bors(db, errors)
                 try:
                     activity_attribution.prepare(db, now)

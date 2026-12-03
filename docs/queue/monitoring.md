@@ -5,6 +5,15 @@ projects explicit public fields and publishes framed observations to the existin
 live-CI service. It cannot claim tasks, write statuses, pause admissions or land a
 batch. Its failure does not affect controller or repair work.
 
+The receiver publishes only the public fields it lists. It drops any other field (never storing
+or publishing it), commits the rest of the snapshot and records the dropped field paths in its
+private Operations health report (`dropped_fields`). A new published field is therefore not shown
+until it lands in the receiver (TauCetiCI `services/live-ci/src/operations-model.ts`) and is
+deployed. `tests/live_ci_contract.py` runs the receiver's validator, vendored as
+`tests/fixtures/live-ci/operations-model.ts`, on snapshots the real projection builds, and reports
+"the receiver will drop field X" for a field it does not list. The `live-ci-contract` CI job, an
+optional check, also fails when the vendored copy differs from TauCetiCI main.
+
 Deploy the live-CI reader, public scope and telemetry-only grant first. Keep the
 publisher token and state file private. Start a separate supervised process:
 
@@ -21,8 +30,9 @@ python3 -m tauceti_queue.monitoring \
   --follow --interval 10
 ```
 
-On the queue host these commands run as systemd user units from `~/TauCetiQueue` with its uv
-environment (the modules import `tauceti_tools`, so the system `python3` is not enough):
+On the queue host these commands run as systemd user units from their own release directory,
+`~/TauCetiQueue-releases/<sha>-<time>/`, with its uv environment (the modules import
+`tauceti_tools`, so the system `python3` is not enough; operations.md, "Install and update"):
 
 ```sh
 ~/TauCetiQueue/services/queue/install-monitoring.sh
@@ -30,13 +40,26 @@ environment (the modules import `tauceti_tools`, so the system `python3` is not 
 
 installs `tauceti-queue-monitoring.service` (the live publisher above),
 `tauceti-queue-task-activity.service` (the repair-phase observer below), and
-`tauceti-queue-monitoring-history.service` with its hourly timer (the history report below), then
-restarts the two long-running units. Host-specific extra arguments, such as retired workers' task
+`tauceti-queue-monitoring-history.service` with its hourly timer (the history report below), and
+`tauceti-queue-forgejo-team-sync.timer`, `tauceti-queue-claims-access.timer` and
+`tauceti-queue-forgejo-claims-access.timer` (docs/forgejo-worker.md, "Claim access for contributor
+fleets"), seeds `~/TauCetiQueue-data/forgejo-claims-removed.txt` when it is absent,
+then restarts the two long-running units. The last timer keeps the Forgejo `claims-writers` team,
+code write on TauCetiProject/tauceti-claims only, equal to every login-allowed Forgejo account
+plus the fleet accounts, minus that removal file. To see what it would change without changing
+anything, run it from the unit's release:
+
+```sh
+cd "$(systemctl --user show -p WorkingDirectory --value tauceti-queue-forgejo-claims-access.service)"
+.venv/bin/python -m tauceti_queue.forgejo_claims_access \
+  --forgejo-token-file ~/.config/tauceti-queue/forgejo-team-sync-token --dry-run
+```
+ Host-specific extra arguments, such as retired workers' task
 roots, go in `~/.config/tauceti-queue/monitoring-environment` as `TAUCETI_QUEUE_MONITORING_ARGS`
 (`services/queue/monitoring-environment.example`). Never use systemd drop-ins for these units, and
-never run them from a copied release directory: the installer refuses to run while a drop-in
-exists, and any revision other than origin/main HEAD needs a human operator's permission
-(operations.md, "Install and update").
+never point them at a hand-made directory: the installer creates their release, refuses to run
+while a drop-in exists, and any revision other than origin/main HEAD needs a human operator's
+permission (operations.md, "Install and update").
 The controller/repair services do not need to restart to start the sidecar. Live
 source updates that add the reduction journal event use the normal live deployment
 path without draining. Do not run the controller installer solely to add telemetry.
@@ -52,9 +75,28 @@ explicitly adopts the established receiver source/fence; do not use it to connec
 an unrelated queue/store. Restart epochs also advance from current milliseconds,
 so an ordinary restored old state file does not replay old process epochs.
 
+The publisher also keeps a private record of its uploads beside the state file
+(`publisher-health.json`): when a snapshot last committed, and the current streak of failed
+iterations (its start, length and last error). Thirty minutes without a committed snapshot,
+counted from the last commit and across restarts, whatever the cause (a receiver rejection such as
+`invalid_frame`, the receiver or tunnel down, an unreadable store), sends one alert through the
+queue's progress-alert Zulip configuration, which `TAUCETI_QUEUE_PROGRESS_ALERT_ZULIP_CONFIG` in
+`~/.config/tauceti-queue/monitoring-environment` names (the same file as the controller's); the
+next committed snapshot sends one recovery message. Messages wait in the record until delivered,
+retried at most every five minutes and reconciled by their marker. Unset, both go only to the
+unit's journal. A stopped publisher cannot report itself: the public manifest's queue
+`observed_at` shows how old the published queue is. In November 2026 the receiver rejected every
+snapshot for 42 hours because the publisher had started sending settings its allowlist lacked,
+and nothing said so.
+
 The live detail window retains active batches plus up to 500 terminal batches in
-ninety days, and up to 5,000 terminal inputs. Byte caps can shorten old detail;
-extraordinary active-only overflow is marked partial. Authoritative batch counts
+ninety days, and up to 5,000 terminal inputs. Only active batches' members and live inputs
+count toward the 20,000-row read limit; terminal batches join newest first while all their
+members fit, and each member carries its own input's title, author and times even when that
+input is older than the published terminal inputs. Byte caps can shorten old detail by
+dropping the oldest terminal batches whole; `retained_batch_ids` says which remain, and
+this alone does not make the snapshot partial. Extraordinary active-only overflow is
+marked partial, with the trimmed collections' `collection_complete` false. Authoritative batch counts
 remain distinct from retained member detail. The public report records its source
 scope and observation times. Worker checkpoint/outcome summaries contain only
 phase/observation/duration, approved provider/model labels and recorded cost
@@ -145,6 +187,24 @@ they are not build-only durations. No GitHub calls, source fetches or reconcilia
 are triggered. The retired Bors `/repositories/1/statistics` snapshot is historical
 and must not be presented as current queue history. Native source statistics require
 an explicit qualified public scope and are not exposed by this endpoint.
+
+`GET /statistics/landings?days=N` (N from 1 to 35, default 14) lists each pull
+request whose input recorded a landing in the last N days, as
+`[forge, number, first_approved_at, landed_at]` (`tauceti-queue.landings/v1`);
+`since` is the start of the window or of the ledger, whichever is later.
+`first_approved_at` is the earliest queue admission of any head of that pull
+request, after an all-green review, so opening-to-approval plus approval-to-land
+is its whole opening-to-land time. The statistics generator in TauCetiTools joins
+it with the forges' opening times for the health page's time-to-merge chart. It
+reads the same ledger snapshot rules as `/statistics` and makes no provider calls.
+Like `/status`, which already lists waiting inputs of every source with their
+numbers and approval times, it covers all of the controller's sources.
+
+`GET /claims/forgejo-landers` serves `~/TauCetiQueue-data/claims-forgejo-landers.json`
+(`tauceti-queue.claims-forgejo-landers/v1`) as `tauceti_queue.claims_access` last wrote it: the
+GitHub user ID of each Forgejo author the queue landed, with one landed pull request each, for
+TauCeti's `claims-access` workflow (docs/forgejo-worker.md, "Claim access for contributor
+fleets"). The server only reads the file, and answers 503 until a well-formed one exists.
 
 Live repair activity can be sampled independently of worker checkpoints with
 `python -m tauceti_queue.task_activity --root ROOT --follow` (the provided user

@@ -1,5 +1,8 @@
 """Shared Mathlib: one read-only source tree per revision, one build per key, per-round views."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import concurrent.futures
 import contextlib
 import json
@@ -398,6 +401,46 @@ class OpenFileLimitTests(unittest.TestCase):
         s.raise_open_file_limit(wanted=4096)
         expected = 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
         self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE), (expected, hard))
+
+
+class StackLimitTests(unittest.TestCase):
+    def test_queue_package_raises_the_soft_stack_limit_for_children(self):
+        import resource
+        import subprocess
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_STACK, (soft, hard))
+        low = 8 * 1024 * 1024 if hard == resource.RLIM_INFINITY else min(8 * 1024 * 1024, hard)
+        resource.setrlimit(resource.RLIMIT_STACK, (low, hard))
+        import tauceti_queue
+
+        tauceti_queue._raise_stack_limit()
+        self.assertEqual(resource.getrlimit(resource.RLIMIT_STACK), (hard, hard))
+        child = subprocess.run(["sh", "-c", "ulimit -s"], capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(child, "unlimited" if hard == resource.RLIM_INFINITY else str(hard // 1024))
+
+    def test_both_packages_size_rust_thread_stacks_for_children(self):
+        # leantar unpacks a multi-archive batch on Rust threads, which RLIMIT_STACK does not size.
+        import os
+        import subprocess
+        from unittest import mock
+
+        import tauceti_queue
+        import tauceti_worker
+
+        for package in (tauceti_queue, tauceti_worker):
+            with self.subTest(package=package.__name__), mock.patch.dict(os.environ):
+                os.environ.pop("RUST_MIN_STACK", None)
+                package._raise_stack_limit()
+                self.assertEqual(os.environ["RUST_MIN_STACK"], str(256 * 1024 * 1024))
+                child = subprocess.run(
+                    ["sh", "-c", 'printf %s "$RUST_MIN_STACK"'], capture_output=True, text=True, check=True
+                ).stdout
+                self.assertEqual(child, str(256 * 1024 * 1024))
+                # An operator's explicit setting wins.
+                os.environ["RUST_MIN_STACK"] = "1048576"
+                package._raise_stack_limit()
+                self.assertEqual(os.environ["RUST_MIN_STACK"], "1048576")
 
 
 class SignatureTests(Fixture):
@@ -965,6 +1008,28 @@ class ViewTests(Fixture):
         with s.key_lock(self.P, key, nonblocking=True):
             pass
         self.assertEqual(self.downloads, 0)
+
+    def test_eviction_during_verification_does_not_latch_integrity_stop(self):
+        key, spec, entry, *_ = self.published()
+        real_inventory = s.inventory
+
+        def evicted_mid_walk(build):
+            s._hide(self.P, key, entry)  # what _retire does before it waits for readers' leases
+            return real_inventory(build)
+
+        with patch.object(s, "inventory", side_effect=evicted_mid_walk):
+            with self.assertRaisesRegex(s.Unavailable, "evicted while it was being verified") as raised:
+                s.ready_entry(entry, key, spec)
+        self.assertNotIsInstance(raised.exception, s.IntegrityFailure)
+        self.assertFalse((self.pool / "safety-stop.json").exists())
+
+    def test_damaged_entry_still_latches_integrity_failure(self):
+        key, spec, entry, *_ = self.published()
+        victim = next(p for p in (entry / "build").rglob("*") if p.is_file())
+        os.chmod(victim.parent, 0o755)
+        victim.unlink()
+        with self.assertRaisesRegex(s.IntegrityFailure, "snapshot integrity failure"):
+            s.ready_entry(entry, key, spec)
 
     def test_mount_setup_failure_does_not_latch_integrity_stop(self):
         real_run = subprocess.run
@@ -1534,6 +1599,46 @@ class VersionCapTests(unittest.TestCase):
         newer = self.entry("k-b", "2" * 40, age=10)
         s.enforce_version_cap(self.P, "3" * 40, {"1" * 40, "2" * 40}, {})
         self.assertFalse(older.exists())
+        self.assertTrue(newer.exists())
+
+    def bump_pin(self, revision, age=0):
+        (self.pool / "bump-pins").mkdir(parents=True, exist_ok=True)
+        pin = self.pool / "bump-pins" / revision
+        pin.touch()
+        os.utime(pin, (time.time() - age,) * 2)
+
+    def test_the_newest_bump_pin_has_a_slot_of_its_own(self):
+        # After a bump lands: previous pin (unrebased PRs), current main, and the next bump PR.
+        previous, current, bump = "1" * 40, "2" * 40, "3" * 40
+        self.bump_pin(bump)
+        bump_entry = self.entry("k-bump", bump, age=900)  # least recently used of the three
+        previous_entry = self.entry("k-previous", previous, age=600)
+        current_entry = self.entry("k-current", current, age=10)
+        allowed = {previous, current, bump}
+        s.enforce_version_cap(self.P, previous, allowed, {})  # a round on the previous pin
+        s.enforce_version_cap(self.P, current, allowed, {})  # a round on main
+        self.assertTrue(all(e.exists() for e in (bump_entry, previous_entry, current_entry)))
+        s.enforce_version_cap(self.P, bump, allowed, {})  # the bump round itself
+        self.assertTrue(all(e.exists() for e in (bump_entry, previous_entry, current_entry)))
+        fourth = "4" * 40  # anything else still evicts the oldest counted version, never the bump
+        s.enforce_version_cap(self.P, fourth, allowed | {fourth}, {})
+        self.assertFalse(previous_entry.exists())
+        self.assertTrue(bump_entry.exists() and current_entry.exists())
+
+    def test_only_the_newest_recent_bump_pin_is_outside_the_cap(self):
+        older_bump, newer_bump, current = "1" * 40, "3" * 40, "2" * 40
+        self.bump_pin(older_bump, age=3600)
+        self.bump_pin(newer_bump)
+        self.bump_pin("5" * 40, age=s.BUMP_PIN_SECONDS + 1)  # expired: no slot
+        self.assertEqual(s._bump_slot(self.pool), newer_bump)
+        older = self.entry("k-older", older_bump, age=900)
+        newer = self.entry("k-newer", newer_bump, age=900)
+        self.entry("k-current", current, age=10)
+        s.enforce_version_cap(self.P, current, {older_bump, newer_bump, current}, {})
+        self.assertTrue(newer.exists())
+        self.assertTrue(older.exists())  # two counted versions: within the cap
+        s.enforce_version_cap(self.P, "4" * 40, {older_bump, newer_bump, current, "4" * 40}, {})
+        self.assertFalse(older.exists())  # a superseded bump pin is ranked like any version
         self.assertTrue(newer.exists())
 
     def test_old_layout_builds_are_evicted_before_any_current_version(self):

@@ -12,7 +12,7 @@ The script takes module names (``TauCeti.Foo.Bar``) or paths (``TauCeti/Foo/Bar.
 ``--dependents`` every module importing them transitively (from the library's ``import`` lines, one
 pass, cached in ``.tauceti-repair/imports.json``), and runs ``lake build --iofail`` on them in the
 foreground, exiting with Lake's status; no arguments builds the whole library and, when it is green, runs
-CI's audits and the changed-module lint (``repair_audit.helper_checks``, ``--no-audit`` skips them),
+staging's audits and lints (``repair_audit.helper_checks``, ``--no-audit`` skips them),
 exiting 1 on a finding. Lake runs in the offline
 ``bwrap`` sandbox of CI's required build (``repair_sandbox.sandboxed_lake``), as the worker's own builds do.
 """
@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -96,17 +97,17 @@ def imports(root: Path) -> dict[str, list[str]]:
     table = {}
     for path in [*root.glob("*.lean"), *root.glob("[!.]*/**/*.lean")]:  # every .lean outside hidden dirs
         text = path.read_text(errors="replace")
-        table[str(path.relative_to(root))[:-5].replace("/", ".")] = re.findall(r"^import +(\S+)", text, re.M)
+        pattern = r"^[ \t]*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?(\S+)"  # Lean.Parser.Module
+        table[str(path.relative_to(root))[:-5].replace("/", ".")] = re.findall(pattern, text, re.M)
     cache.write_text(json.dumps(table))
     return table
 
 
-BUILD_HEADER = '''#!/usr/bin/env python3
-"""Build only the named modules, one lake build at a time. Written by the queue's repair worker.
+BUILD_HEADER = '''"""Build only the named modules, one lake build at a time. Written by the queue's repair worker.
 
 Usage: .tauceti-repair/build [--dependents] [--no-audit] [TauCeti.Foo.Bar | TauCeti/Foo/Bar.lean ...]; no
-arguments builds the whole library and, when it is green, runs CI's audits and the changed-module
-environment lint (tauceti_queue.repair_audit; --no-audit skips them), unless the worker owns full
+arguments builds the whole library and, when it is green, runs staging's audits and full-library
+lints (tauceti_queue.repair_audit; --no-audit skips them), unless the worker owns full
 verification: that mode requires named modules and uses check-findings for diagnostics. Findings go to
 .tauceti-repair/errors.jsonl. --dependents adds the modules importing the named ones (from the library's
 import lines, cached in .tauceti-repair/imports.json: delete it after changing imports). Builds wait for
@@ -149,18 +150,44 @@ finally:
 """
 
 
+REEXEC_VARIABLE = "TAUCETI_HELPER_REEXEC"
+
+
+def interpreter_line() -> str:
+    """The ``#!`` line of a helper the worker writes for the agent: this worker's own interpreter,
+    isolated (``-I``). That is the release's ``.venv/bin/python``, named unresolved so Python finds the
+    venv beside it and its site-packages (``tauceti_tools``, which ``tauceti_queue`` imports); a
+    system ``python3`` has none of them. The agent runs on the host, where the release is readable."""
+    return f"#!{sys.executable} -I\n"
+
+
+def interpreter_guard() -> str:
+    """The helper's first statements: run as ``python3 <helper>`` (the prompts say so), it re-executes
+    itself under ``interpreter_line``'s interpreter, once (``REEXEC_VARIABLE``, dropped again at once,
+    so nothing the helper starts inherits it)."""
+    python = sys.executable
+    return (
+        "import os as _os, sys as _sys\n\n"
+        f"if _os.environ.pop({REEXEC_VARIABLE!r}, None) is None and _sys.prefix != {sys.prefix!r}:\n"
+        "    # Not the worker's interpreter, so without its venv's site-packages: run under that one.\n"
+        f"    _os.execve({python!r}, [{python!r}, '-I', __file__, *_sys.argv[1:]], "
+        f"dict(_os.environ, {REEXEC_VARIABLE}='1'))\n"
+    )
+
+
 def build_script(lock: Path | None = None, *, worker_verifies: bool = False) -> str:
     """The agent's build script: the lock helpers and ``imports`` verbatim, the lock (the worktree's own
     ``.tauceti-repair/build.lock``, or ``lock`` when several worktrees of one repair share one) and the
     main, which runs Lake through ``repair_sandbox.sandboxed_lake`` imported from this checkout of the
     package."""
-    sandbox = (
+    sandbox = interpreter_guard() + (
         f"sys.path.insert(0, {str(Path(__file__).resolve().parent.parent)!r})\n"
         "from tauceti_queue.repair_sandbox import sandboxed_lake\n\n"
     )
     where = f"LOCK = Path({str(lock)!r})\n" if lock else 'LOCK = ROOT / ".tauceti-repair" / "build.lock"\n'
     return (
-        BUILD_HEADER
+        interpreter_line()
+        + BUILD_HEADER
         + sandbox
         + "\n\n".join(inspect.getsource(f) for f in (reclaim_dead_lock, take_lock, imports))
         + "\n"
