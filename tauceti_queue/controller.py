@@ -4271,6 +4271,7 @@ class Controller:
             self._supersede_stale_pre_rebase,
             self._emergency,
             self._seal,
+            self._successor_before_dispatch,
             self._reconcile_head,
             self._discard_unverified_pre_rebase,
             self._pre_rebase,
@@ -7567,9 +7568,11 @@ class Controller:
         Only a head whose chain is submitted and validated and is waiting for (or has) its CI verdict
         qualifies: it is based on the canonical commit (rebased, or adopted from a task), has no open
         task and no claim, and its current version has a dispatched attempt that has not failed on
-        the source. Before that the head's own conflicts and build are unsettled, and a replay onto
-        it would inherit them; after a source failure its tip is about to change. The stacked pair is
-        never built here, and nothing done to the open batch is a CI verdict.
+        the source, or its tip passed its own verification and only the send is outstanding
+        (`_verified_awaiting_dispatch`, decision 330). Before that the head's own conflicts and build
+        are unsettled, and a replay onto it would inherit them; after a source failure its tip is
+        about to change. The stacked pair is never built here, and nothing done to the open batch is a
+        CI verdict.
         """
         if head is None:
             return "no head"
@@ -7589,10 +7592,41 @@ class Controller:
             or attempt["head_sha"] != head["tip"]
             or attempt["dispatch_state"] in {"prepared", "rejected"}
         ):
+            if self._verified_awaiting_dispatch(head, attempt):
+                return None
             return f"head {head['id']} v{head['version']} is not dispatched"
         if attempt["outcome"] not in (OUTCOME_PENDING, OUTCOME_PASS, OUTCOME_INFRASTRUCTURE):
             return f"head {head['id']} CI attempt {attempt['id']} is {attempt['outcome']}"
         return None
+
+    def _verified_awaiting_dispatch(self, head: dict[str, Any], attempt: dict[str, Any] | None) -> bool:
+        """The head's tip passed its own verification (`_head_tip_verified`) and only its CI request is
+        still to be sent: no attempt for the tip yet, or one prepared and not yet sent.
+
+        Such a head's chain and build are settled, so `_pre_rebase_blocked` lets the next batch be
+        replayed and prepared on its tip without waiting for the send (decision 330). The send takes
+        minutes of source and GitHub I/O (4 to 8 min per head in Dec 2026), the tip does not change at
+        it, and the next batch's preparation is the long pole of each landing cycle. A tip no worker
+        verified (an unchecked lane tip, a rebased head) still waits for its dispatch, as does a
+        rejected send and everything while `publication_enabled` is off."""
+        if not self.setting("publication_enabled") or not self._head_tip_verified(head):
+            return False
+        current = attempt is not None and attempt["head_sha"] == head["tip"]
+        return not current or attempt["dispatch_state"] == "prepared"
+
+    def _successor_before_dispatch(self, now: float) -> None:
+        """Run the next batch's pre-rebase and the preparation of its pre-rebased chain before
+        `_reconcile_head` sends the CI request of a head that `_verified_awaiting_dispatch` allows.
+
+        The send runs in the same pass and the pass waits for it, so without this the successor's
+        `prepare` task would be created, and claimed, only once the send returned. The later steps run
+        again after `_reconcile_head` as before, and find nothing more to do."""
+        head = self._head()
+        if head is None or not self._verified_awaiting_dispatch(head, self._current_attempt(head)):
+            return
+        self._discard_unverified_pre_rebase(now)
+        self._pre_rebase(now)
+        self._prepare_pre_rebased(now)
 
     def _pre_rebase_target(self) -> str | None:
         """What the oldest open batch is pre-rebased onto: the head's tip, or `main` when no head is left."""
@@ -8518,8 +8552,9 @@ class Controller:
 
         Nothing is created until `_pre_rebased_prepare_blocked` allows it. `_pre_rebase` must first
         have replayed the batch onto the head's current tip, covering the batch's tip, and that replay
-        waits for the head to be based on `main` and dispatched to CI, with no open task or claim of its
-        own (a speculative check of the head excepted, `_pre_rebase_blocked`). A worker must also have
+        waits for the head to be based on `main` and dispatched to CI (or verified with only the send
+        outstanding, `_verified_awaiting_dispatch`), with no open task or claim of its own (a
+        speculative check of the head excepted, `_pre_rebase_blocked`). A worker must also have
         verified exactly the head's tip clean (`_head_tip_verified`: the head's own task, or the
         preparation it sealed from; a CI pass alone does not count), and the head's current CI attempt
         must not have passed (`_head_landing`). So the batch is prepared while the head waits for its CI

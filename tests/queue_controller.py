@@ -3097,6 +3097,43 @@ class PreRebasedCase(ControllerCase):
         self.controller.tick()  # seals the next head
 
 
+class PreRebaseBeforeDispatch(PreRebasedCase):
+    """A head whose tip passed its own verification lets the next batch be pre-rebased and prepared
+    before its CI request is sent (decision 330)."""
+
+    def test_a_verified_heads_successor_is_prepared_before_its_ci_request_is_sent(self):
+        self.controller.set_setting("publication_enabled", False, "t")
+        batch = self.open_batch()
+        head = self.head()
+        self.assertEqual(self.controller.store.rows("ci_attempts", {"batch_id": head["id"]}), [])
+        self.assertEqual((self.row(batch)["pre_rebase_state"], self.pre_rebased_tasks()), ("", []))
+        not_dispatched = f"head {head['id']} v{head['version']} is not dispatched"
+        self.assertEqual(self.controller._pre_rebase_blocked(head), not_dispatched, "an unverified tip waits")
+        self.verify_head()
+        self.assertEqual(
+            self.controller._pre_rebase_blocked(self.head()), not_dispatched, "nothing moves with publication off"
+        )
+        self.controller.set_setting("publication_enabled", True, "t")
+        self.assertIsNone(self.controller._pre_rebase_blocked(self.head()))
+        seen = []
+        real = self.controller._reconcile_head
+
+        def reconcile(now):
+            seen.append(([t["batch_id"] for t in self.pre_rebased_tasks()], len(self.github.dispatches)))
+            return real(now)
+
+        dispatches = len(self.github.dispatches)
+        with mock.patch.object(self.controller, "_reconcile_head", side_effect=reconcile):
+            self.controller.tick()
+        self.assertEqual(seen[0], ([batch["id"]], dispatches), "the preparation exists before the send")
+        self.assertEqual(len(self.github.dispatches), dispatches + 1, "and the head is sent in the same pass")
+        self.assertEqual(self.row(batch)["pre_rebase_onto"], head["tip"])
+        claimed = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertEqual((claimed.kind, claimed.onto), ("prepare", head["tip"]))
+        self.controller.tick()
+        self.assertEqual(len(self.pre_rebased_tasks()), 1, "the later steps add nothing")
+
+
 class PreRebasedPreparation(PreRebasedCase):
     """A `prepare` task of the next batch's pre-rebased chain on the head's tip, so the head it seals as
     reaches CI with published outputs for its exact tip."""

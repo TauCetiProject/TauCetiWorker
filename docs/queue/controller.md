@@ -161,6 +161,10 @@ I/O, below):
    preparation can delay head promotion but cannot stop replenishing the two sealed batches.
    Head creation
    itself never waits for the successor threshold.
+   When the head's tip passed its own verification and its CI request is not yet sent
+   (`_verified_awaiting_dispatch`), steps 6 and 7's pre-rebase and pre-rebased preparation run here
+   too, before step 5 sends it: the send takes minutes, and the next batch's preparation should not
+   wait for it (decision 330).
 5. Head reconciliation, in the plan's order: a head under a worker's task claim is left alone;
    a head not based on the canonical commit is claimed and, when its pre-rebase (below) was made on
    exactly that commit, based there from the pre-rebased chain without a replay; otherwise replayed (`chain.replay`), a clean
@@ -311,7 +315,8 @@ pre_rebase task T`), and each open batch's status carries `background` (below).
 Pre-rebase (item 9 of "Pipeline acceleration behind the head" in the plan): once the head's chain is
 submitted and validated and waits for its CI verdict (`_pre_rebase_blocked` is None: the head is based
 on the canonical commit, has no open task and no claim, and its current version has a dispatched
-attempt that is pending, passed, or failed on infrastructure), the oldest open batch is replayed onto
+attempt that is pending, passed, or failed on infrastructure, or its tip passed its own verification
+and only the send of its CI request is outstanding, decision 330), the oldest open batch is replayed onto
 the head's tip with `chain.replay`, never earlier, since the head's unsettled conflicts and build
 would leak into the replay; `pre_rebase_enabled` turns it off. The batch stays open on its own base
 and keeps its own chain (insertion appends there); the result is recorded beside it
