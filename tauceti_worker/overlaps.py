@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 from .config import Die, NoProgress, log, max_open_prs, positive_integer
@@ -551,6 +552,7 @@ def do_scan(w, sv, c, opts, bubble):
                 provider=profile.provider,
                 quota_cfg=w.cfg,
                 cancel_event=lease.lost,
+                profile_metadata=asdict(profile),
             )
             if rc:
                 return rc
