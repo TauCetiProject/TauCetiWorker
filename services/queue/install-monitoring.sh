@@ -7,9 +7,10 @@
 # of this script, builds the release's uv environment, writes
 # ~/.config/tauceti-queue/monitoring-environment from the example when absent, installs the
 # monitoring units (the live publisher, the live repair-phase observer, the hourly history report
-# with its timer, the Forgejo contributor-fleets team sync with its timer, and the claims-access
-# attribution and dispatch with its timer) pointing at the
-# release, reloads, restarts the two long-running units and checks that they stay active and run
+# with its timer, the Forgejo contributor-fleets team sync with its timer, the claims-access
+# attribution and dispatch with its timer, and the Forgejo claims-writers access sync with its
+# timer) pointing at the release, seeds ~/TauCetiQueue-data/forgejo-claims-removed.txt from the
+# example when absent (never overwriting it), reloads, restarts the two long-running units and checks that they stay active and run
 # from the release. The controller and the repair workers are not
 # touched, and keep running from their own release directories; none of these units can change
 # queue state. Unused release directories are then removed (services/queue/release.sh).
@@ -45,9 +46,11 @@ LONG_RUNNING=(tauceti-queue-monitoring.service tauceti-queue-task-activity.servi
 UNITS=("${LONG_RUNNING[@]}" tauceti-queue-monitoring-history.service tauceti-queue-monitoring-history.timer
        tauceti-queue-forgejo-team-sync.service tauceti-queue-forgejo-team-sync.timer
        tauceti-queue-forgejo-reviewers-sync.service tauceti-queue-forgejo-reviewers-sync.timer
-       tauceti-queue-claims-access.service tauceti-queue-claims-access.timer)
+       tauceti-queue-claims-access.service tauceti-queue-claims-access.timer
+       tauceti-queue-forgejo-claims-access.service tauceti-queue-forgejo-claims-access.timer)
 TIMERS=(tauceti-queue-monitoring-history.timer tauceti-queue-forgejo-team-sync.timer
-        tauceti-queue-forgejo-reviewers-sync.timer tauceti-queue-claims-access.timer)
+        tauceti-queue-forgejo-reviewers-sync.timer tauceti-queue-claims-access.timer
+        tauceti-queue-forgejo-claims-access.timer)
 
 ARGS=("$@")
 while [ $# -gt 0 ]; do
@@ -57,7 +60,7 @@ while [ $# -gt 0 ]; do
     --checkout) CHECKOUT="$2"; shift 2 ;;
     --no-restart) RESTART=0; shift ;;
     --wait) WAIT="$2"; shift 2 ;;
-    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
     *) echo "install-monitoring.sh: unknown argument $1" >&2; exit 1 ;;
   esac
 done
@@ -107,6 +110,12 @@ fi
 for path in "$HOME/TauCetiQueue-data/monitoring/token" "$HOME/TauCetiQueue-data/queue.sqlite3"; do
   [ -e "$path" ] || die "$path is missing (docs/queue/monitoring.md)"
 done
+# The claims-writers removal list is maintained by hand: seed it once, never overwrite it.
+CLAIMS_REMOVED="$HOME/TauCetiQueue-data/forgejo-claims-removed.txt"
+if [ ! -e "$CLAIMS_REMOVED" ]; then
+  install -m 0644 services/queue/forgejo-claims-removed.txt.example "$CLAIMS_REMOVED"
+  log "wrote $CLAIMS_REMOVED from the example (docs/forgejo-worker.md)"
+fi
 
 # --- units ----------------------------------------------------------------------------------------
 mkdir -p "$UNIT_DIR"

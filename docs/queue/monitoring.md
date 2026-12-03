@@ -41,9 +41,20 @@ On the queue host these commands run as systemd user units from their own releas
 installs `tauceti-queue-monitoring.service` (the live publisher above),
 `tauceti-queue-task-activity.service` (the repair-phase observer below), and
 `tauceti-queue-monitoring-history.service` with its hourly timer (the history report below), and
-`tauceti-queue-forgejo-team-sync.timer` and `tauceti-queue-claims-access.timer` (docs/forgejo-worker.md,
-"Claim access for contributor fleets"),
-then restarts the two long-running units. Host-specific extra arguments, such as retired workers' task
+`tauceti-queue-forgejo-team-sync.timer`, `tauceti-queue-claims-access.timer` and
+`tauceti-queue-forgejo-claims-access.timer` (docs/forgejo-worker.md, "Claim access for contributor
+fleets"), seeds `~/TauCetiQueue-data/forgejo-claims-removed.txt` when it is absent,
+then restarts the two long-running units. The last timer keeps the Forgejo `claims-writers` team,
+code write on TauCetiProject/tauceti-claims only, equal to every login-allowed Forgejo account
+plus the fleet accounts, minus that removal file. To see what it would change without changing
+anything, run it from the unit's release:
+
+```sh
+cd "$(systemctl --user show -p WorkingDirectory --value tauceti-queue-forgejo-claims-access.service)"
+.venv/bin/python -m tauceti_queue.forgejo_claims_access \
+  --forgejo-token-file ~/.config/tauceti-queue/forgejo-team-sync-token --dry-run
+```
+ Host-specific extra arguments, such as retired workers' task
 roots, go in `~/.config/tauceti-queue/monitoring-environment` as `TAUCETI_QUEUE_MONITORING_ARGS`
 (`services/queue/monitoring-environment.example`). Never use systemd drop-ins for these units, and
 never point them at a hand-made directory: the installer creates their release, refuses to run
