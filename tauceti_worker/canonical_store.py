@@ -1,9 +1,11 @@
 """Store each TauCeti build output once per host, as one inode every checkout links to.
 
-The boundary is the worker's own process lifecycle: `relink()` runs before the agent starts and
-after the round's process group has been reaped (and after a worker-driven build). A `/proc` scan
-for Lake or Lean writers, an open-for-writing check and an mtime check are supplementary evidence;
-any doubt skips an output, it never publishes it.
+The boundary is the worker's own process lifecycle. Before the agent starts only the hard-link
+probe runs; `relink()` runs after the round's process group has been reaped (and after a
+worker-driven build), and the full pass, which also sweeps the private Lake store, runs between
+rounds on the idle tree (`between_rounds`, driven by `background_relink`). A `/proc` scan for Lake
+or Lean writers, an open-for-writing check and an mtime check are supplementary evidence; any
+doubt skips an output, it never publishes it.
 
 Objects live under the owned build-cache pool (`expanded_cache.root()`) in a versioned namespace:
 
@@ -24,6 +26,7 @@ this is not yet a security boundary (step 6 of the plan).
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -108,8 +111,9 @@ def object_lock(directory, name, *, exclusive=False, blocking=True, deadline=Non
 
 
 @contextlib.contextmanager
-def slot(directory, *, count, wait):
-    """Yield True while holding one of `count` host-wide relink slots, or False after `wait` s."""
+def slot(directory, *, count, wait, stop=None):
+    """Yield True while holding one of `count` host-wide relink slots, or False after `wait` s
+    (or as soon as `stop()` is true)."""
     slots = directory / "slots"
     slots.mkdir(parents=True, exist_ok=True, mode=0o700)
     deadline = time.monotonic() + wait
@@ -126,7 +130,7 @@ def slot(directory, *, count, wait):
             finally:
                 stream.close()
             return
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= deadline or (stop is not None and stop()):
             yield False
             return
         time.sleep(0.5)
@@ -229,14 +233,20 @@ def expected(directory, name, deadline=None):
     return sha, size, True
 
 
-def outputs(build):
+class Stopped(Exception):
+    """A between-rounds pass was asked to give the tree back to the next round."""
+
+
+def outputs(build, stop=None):
     """Completed module outputs as `{trace: [(path, name), ...]}`, and the setup files.
 
-    A file no trace names is not "completed" and is left alone.
+    A file no trace names is not "completed" and is left alone. `stop()` true raises `Stopped`.
     """
     lib, ir = build / "lib/lean", build / "ir"
     modules, setups = {}, []
     for base, dirs, files in os.walk(build, followlinks=False):
+        if stop is not None and stop():
+            raise Stopped
         dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(base, d))]
         for file in files:
             if file.endswith(".setup.json"):
@@ -293,7 +303,8 @@ def open_for_writing():
     """Every `(dev, ino)` some process of this user holds open for writing (Linux `/proc` only).
 
     One scan per relink pass. An fd whose flags cannot be read counts as writable. Where `fdinfo`
-    names the inode, a writable file is `(None, ino)`, busy on any device (see `_descriptor`).
+    names the inode, a writable file is `(None, ino)`, busy on any device, unless it is proven a
+    device node such as a pty (see `_descriptor`).
     """
     if not os.path.isdir("/proc/self/fd"):
         return set()
@@ -314,6 +325,31 @@ def open_for_writing():
     return found
 
 
+MFD_CLOEXEC = getattr(os, "MFD_CLOEXEC", 0x1)  # <linux/memfd.h>
+MFD_HUGETLB = getattr(os, "MFD_HUGETLB", 0x4)
+
+
+def _memfd_create(name, flags):
+    """`os.memfd_create`, or the same libc call where this Python was built without it (uv's
+    CPython 3.14.6 on some Linux hosts): without a memfd probe `_Scan` never learns the internal
+    shmem mount, and every memfd a process holds reads as a busy inode on every device."""
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, flags)
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    create = getattr(libc, "memfd_create", None)  # glibc 2.27 and later, musl 1.1.20 and later
+    if create is None:
+        raise OSError(errno.ENOSYS, "memfd_create is unavailable")
+    create.argtypes = (ctypes.c_char_p, ctypes.c_uint)
+    create.restype = ctypes.c_int
+    fd = create(name.encode(), flags)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
 class _Scan:
     """What one `/proc` scan learns once from descriptors of our own."""
 
@@ -323,11 +359,18 @@ class _Scan:
         self.internal = set()
         self.inodes = False  # Whether fdinfo names the inode and mount (Linux 5.14 and later).
         opened = []
+        # Each probe on its own: a syscall policy that refuses one must not hide the others.
         with contextlib.suppress(OSError, AttributeError):
             opened.extend(os.pipe())
-            pair = socket.socketpair()
-            opened.extend(p.detach() for p in pair)
+        with contextlib.suppress(OSError, AttributeError):
+            opened.extend(p.detach() for p in socket.socketpair())
+        with contextlib.suppress(OSError, AttributeError):
             opened.append(os.eventfd(0))
+        # A memfd lives on the kernel's internal shmem mount, which no path reaches either; a
+        # huge-page memfd on the internal hugetlbfs mount of the default page size.
+        for flags in (MFD_CLOEXEC, MFD_CLOEXEC | MFD_HUGETLB):
+            with contextlib.suppress(OSError, AttributeError):
+                opened.append(_memfd_create("tauceti-scan", flags))
         for fd in opened:
             fields = _fdinfo("/proc/self", str(fd)) or {}
             if fields.get("mnt_id", "").isdigit():
@@ -403,17 +446,21 @@ def _descriptor(process, fd, scan):
     lookups of `fd` may describe different files: stat-then-flags once charged a lock file's
     writable flags to the read-only output it replaced, deferring a relink that nothing blocked.
     The verdict rests on one `fdinfo` read, which describes one open file: its flags, mount and
-    kernel inode. A read-only fd, or one on a kernel-internal mount (pipe, socket, eventfd), is
+    kernel inode. A read-only fd, or one on a kernel-internal mount (pipe, socket, eventfd, memfd), is
     never a file a relink could share. A writable fd is pinned before and after that read (see
     `_pin`); each pin is kept unless its known `(mnt_id, ino)` differs from the read's, which
     proves it another file. A match is not proof of the same file (multi-layer overlayfs
-    without `xino` repeats kernel inodes in one mount), so every other pin counts. `(None, ino)`
-    counts too, which `Guard.busy` matches on any device, for a writer that left this fd
-    unpinned. Pins give the `(st_dev, st_ino)` the guard compares, which NFS and overlayfs may
-    report differently from the kernel inode. Every unproven outcome errs toward busy. An
-    unreadable `fdinfo` counts the file pinned before it, and kernels whose `fdinfo` names no
-    inode (before 5.14) get main's stat-first judgement. Like any snapshot, a writer moved to an
-    already-scanned fd before this fd's `fdinfo` is read is not seen.
+    without `xino` repeats kernel inodes in one mount), so every other pin counts. A proven
+    device node (a pty or other tty) is not a build output and publishes nothing: `(None, ino)`
+    is busy on any device, so `/dev/ptmx`'s small inode collides with a freshly staged ext4 file
+    that nothing has open. Any other writable file keeps `(None, ino)`: overlayfs reports one file
+    with different `st_dev` through its merged and underlying paths, so a regular file's own
+    `(st_dev, st_ino)` does not settle it. Pins give the `(st_dev, st_ino)` the guard
+    compares, which NFS and overlayfs may report differently from the kernel inode. Every
+    unproven outcome errs toward busy. An unreadable `fdinfo` counts the file pinned before it,
+    and kernels whose `fdinfo` names no inode (before 5.14) get main's stat-first judgement.
+    Like any snapshot, a writer moved to an already-scanned fd before this fd's `fdinfo` is read
+    is not seen.
     """
     path = os.path.join(process, "fd", fd)
     if not scan.inodes:
@@ -434,6 +481,17 @@ def _descriptor(process, fd, scan):
     else:
         # Only a pin whose identity is known and differs is proven to be another file.
         pins = [pin for pin in (before, _pin(path)) if pin is not None and pin[:2] in ((mount, ino), (None, None))]
+        # Proven `(mnt_id, ino)` names this fd. A device node must not publish `(None, ino)`:
+        # that key is busy on every device and matches a staged ext4 inode. A pin that could not
+        # be identified is not that device, so its exact key still counts. Anything else, below,
+        # keeps `(None, ino)`.
+        proven = [pin for pin in pins if pin[:2] == (mount, ino)]
+        if proven and all(not stat.S_ISREG(pin[2].st_mode) for pin in proven):
+            return {
+                (pin[2].st_dev, pin[2].st_ino)
+                for pin in pins
+                if pin[:2] == (None, None) and stat.S_ISREG(pin[2].st_mode)
+            }
     found = {(None, int(ino))} if ino.isdigit() and flags is not None else set()
     for pin in pins:
         if pin is not None and stat.S_ISREG(pin[2].st_mode):
@@ -597,8 +655,10 @@ class Pass:
     removed with its module trace so Lake rebuilds it; a verified file is never deleted.
     """
 
-    def __init__(self, checkout, pool, private_store, env, report, *, deadline, not_after):
+    def __init__(self, checkout, pool, private_store, env, report, *, deadline, not_after, cwd=None, stop=None):
         self.checkout = checkout
+        self.cwd = checkout if cwd is None else cwd  # Where `lean` resolves the tree's toolchain.
+        self.stop = stop
         self.pool = Path(pool)
         self.env = env
         self.directory = store(self.pool)
@@ -616,12 +676,25 @@ class Pass:
         self.helper_failed = False
         self.trace_of = {}
         self.suspect = set()  # Names whose bytes failed here: their private aliases get checked.
+        self.private_only = set()  # Private-store names with no object, left out of the work items.
+        self.suspects_checked = set()  # Suspect names whose private alias this pass re-examined.
+        self.published = set()  # Names this pass gave an object: their private aliases converge too.
         self.rejected = rejected(self.pool)  # Snapshots earlier passes proved wrong.
         for name in ("objects", "meta", "locks", "uses", "cursors", "hashes"):
             (self.directory / name).mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def count(self, key, amount=1):
         self.report[key] = self.report.get(key, 0) + amount
+
+    def stopped(self):
+        if self.stop is not None and self.stop():
+            self.report["stopped"] = True
+            return True
+        return False
+
+    def expired(self):
+        """The pass must end now: its deadline passed, or the next round wants the tree."""
+        return time.monotonic() >= self.deadline or self.stopped()
 
     def quiescent(self, path, before):
         """Unchanged since inspected, not open for writing, not modified since the boundary began."""
@@ -636,7 +709,7 @@ class Pass:
     def helper(self):
         if self.program is None and not self.helper_failed:
             try:
-                self.program = expanded_cache.native(self.checkout, dict(self.env), self.pool)
+                self.program = expanded_cache.native(self.cwd, dict(self.env), self.pool)
             except (OSError, subprocess.SubprocessError, ValueError) as error:
                 self.helper_failed = True
                 log(f"canonical store: Lake hash helper unavailable; deferring decisions ({error})")
@@ -646,7 +719,7 @@ class Pass:
         """Lake-hash `(path, name, info)` items in one helper call; unknown stays unknown."""
         self.seen.update(fingerprint(i) for _, _, i in items)
         items = [(p, n, i) for p, n, i in items if fingerprint(i) not in self.lakes]
-        if not items or time.monotonic() >= self.deadline or self.helper() is None:
+        if not items or self.expired() or self.helper() is None:
             return
         try:
             with tempfile.TemporaryDirectory(dir=self.directory, prefix="hash-") as tmp:
@@ -842,6 +915,7 @@ class Pass:
                     raise Unavailable(f"cannot publish {name}: {error}") from None
                 record(self.directory, name, sha, size, "ci")
                 self.count("published_ci")
+                self.published.add(name)
                 return "again"  # Converge `path` on the object just adopted.
             verdict = False if pool_info.st_ino == info.st_ino else self.lake(path, name, info)
             if verdict is not True:
@@ -883,6 +957,7 @@ class Pass:
             raise Unavailable(f"cannot publish {name}: {error}") from None
         record(self.directory, name, sha, size, "local")
         self.count("published_local")
+        self.published.add(name)
         return None
 
 
@@ -899,24 +974,30 @@ def relink(
     slot_wait=None,
     limit=None,
     report=None,
+    lake=None,
+    stop=None,
 ):
     """Converge `checkout/.lake/build` (and the private Lake store) on canonical objects.
 
     Bounded and resumable: at most `slots` relinks run on the host at once, a relink that cannot
     get a slot within `slot_wait` seconds is skipped, and a pass stops at `budget` seconds (or
-    after `limit` names), keeping a per-checkout cursor so the next pass continues where this one
-    stopped. Missing build directories are a no-op. Raises `Unavailable` only for link failures.
+    after `limit` names, or once `stop()` is true), keeping a per-checkout cursor so the next pass
+    continues where this one stopped. `lake` names the checkout's `.lake` when it is not inside
+    the checkout (parked between rounds); the cursor stays the checkout's. Missing build
+    directories are a no-op. Raises `Unavailable` only for link failures.
     """
     checkout = Path(checkout)
     report = {} if report is None else report
-    build = checkout / ".lake/build"
+    tree = checkout if lake is None else Path(lake)
+    build = (checkout / ".lake" if lake is None else Path(lake)) / "build"
     if not (build / "lib/lean").is_dir():
         return report
     env = os.environ if env is None else env
     budget = float(env.get("TAUCETI_RELINK_BUDGET_S", 180)) if budget is None else budget
     slots = int(env.get("TAUCETI_RELINK_SLOTS", 4)) if slots is None else slots
     slot_wait = float(env.get("TAUCETI_RELINK_SLOT_WAIT_S", 60)) if slot_wait is None else slot_wait
-    if busy := writers(checkout):
+    # A parked tree's Lake may still name the checkout (its cwd), or the tree itself.
+    if busy := sorted(set(writers(checkout)) | set(writers(tree))):
         report["skipped"] = f"Lake or Lean processes {busy} name the checkout"
         return report
     pool = expanded_cache.root(env) if pool is None else Path(pool)
@@ -924,23 +1005,42 @@ def relink(
         expanded_cache.same_filesystem(build, *([private_store] if private_store else []), pool)
     except expanded_cache.SharedLinkUnavailable as error:
         raise Unavailable(str(error)) from None
-    with slot(store(pool), count=slots, wait=slot_wait) as held:
+    with slot(store(pool), count=slots, wait=slot_wait, stop=stop) as held:
         if not held:
-            report["skipped"] = f"{slots} relinks already running on this host"
+            if stop is not None and stop():
+                report["stopped"] = True
+                report["skipped"] = "the next round needs the checkout"
+            else:
+                report["skipped"] = f"{slots} relinks already running on this host"
             return report
         started = time.monotonic()
-        work = Pass(checkout, pool, private_store, env, report, deadline=started + budget, not_after=time.time())
-        _relink(work, build, sweep_private, delete_setup, limit)
+        work = Pass(
+            checkout,
+            pool,
+            private_store,
+            env,
+            report,
+            deadline=started + budget,
+            not_after=time.time(),
+            cwd=checkout if lake is None or checkout.is_dir() else build,
+            stop=stop,
+        )
+        try:
+            _relink(work, build, sweep_private, delete_setup, limit)
+        except Stopped:
+            report["stopped"] = report["incomplete"] = True  # Stopped before converging anything.
         report["seconds"] = round(time.monotonic() - started, 3)
         return report
 
 
 def _relink(work, build, sweep_private, delete_setup, limit):
     report = work.report
-    modules, setups = outputs(build)
+    modules, setups = outputs(build, work.stopped)
     by_name = {}
     found = 0
     for trace, pairs in modules.items():
+        if work.stopped():
+            raise Stopped
         for path, name in pairs:
             found += 1
             work.trace_of[path] = trace
@@ -956,14 +1056,35 @@ def _relink(work, build, sweep_private, delete_setup, limit):
                 pass
             by_name.setdefault(name, []).append(path)
     report["outputs"] = found
+    key = hashlib.sha256(str(work.checkout.resolve()).encode()).hexdigest()[:16]
+    cursor_path = work.directory / "cursors" / (key + ".json")
+    cursor = read_json(cursor_path)
+    # Names an interrupted pass found bad but had not yet re-examined in the private store.
+    work.suspect.update(name for name in cursor.get("suspect") or () if isinstance(name, str))
     private_names = set()
     if sweep_private and work.private is not None and work.private.is_dir():
-        for entry in os.scandir(work.private):
+        for index, entry in enumerate(os.scandir(work.private)):
+            if index % 4096 == 0 and work.stopped():
+                raise Stopped
             if not expanded_cache.ARTIFACT.fullmatch(entry.name) or not entry.is_file(follow_symlinks=False):
                 continue
-            with contextlib.suppress(FileNotFoundError):
+            try:
                 if (work.objects / entry.name).stat().st_ino == entry.stat(follow_symlinks=False).st_ino:
                     continue
+            except FileNotFoundError:
+                # No object, no pool copy to adopt, and no checkout output of the name that this pass
+                # may publish: `publish` leaves Lake's private metadata alone unless its bytes were
+                # rejected or its name turns suspect (re-examined after the work items).
+                with contextlib.suppress(FileNotFoundError):
+                    info = entry.stat(follow_symlinks=False)
+                    if (
+                        entry.name not in by_name
+                        and entry.name not in work.suspect
+                        and not legacy(work.pool, entry.name).exists()
+                        and fingerprint(info) not in work.rejected
+                    ):
+                        work.private_only.add(entry.name)
+                        continue
             private_names.add(entry.name)
     elif work.private is not None:
         for name in by_name:
@@ -975,9 +1096,6 @@ def _relink(work, build, sweep_private, delete_setup, limit):
         [(name, str(path), False) for name, paths in by_name.items() for path in paths]
         + [(name, str(work.private / name), True) for name in private_names]
     )
-    key = hashlib.sha256(str(work.checkout.resolve()).encode()).hexdigest()[:16]
-    cursor_path = work.directory / "cursors" / (key + ".json")
-    cursor = read_json(cursor_path)
     after = tuple(cursor.get("after") or ("", ""))
     split = next((i for i, item in enumerate(items) if item[:2] > after), len(items))
     order = items[split:] + items[:split]
@@ -1006,7 +1124,7 @@ def _relink(work, build, sweep_private, delete_setup, limit):
             batch = order[offset : offset + BATCH]
             if limit is not None:
                 batch = batch[: max(0, limit - done)]
-            if not batch or time.monotonic() >= work.deadline:
+            if not batch or work.expired():
                 raise TimeoutError("relink budget reached")
             # Hash what this batch needs to decide new names, then converge this batch.
             fetch, names, sizes = [], set(), []
@@ -1052,7 +1170,7 @@ def _relink(work, build, sweep_private, delete_setup, limit):
                 group = batch[index:end]
                 with object_lock(work.directory, name, exclusive=True, deadline=work.deadline):
                     for _, raw, is_private in group:
-                        if time.monotonic() >= work.deadline:
+                        if work.expired():
                             raise TimeoutError("relink budget reached")
                         skipped = False
                         try:
@@ -1077,6 +1195,16 @@ def _relink(work, build, sweep_private, delete_setup, limit):
                             work.deadline = max(deadline, time.monotonic() + GRACE)
                 index += len(group)
             offset += len(batch)
+        # A private alias of a name whose checkout bytes failed may hold the same bad bytes, and
+        # one of a name published here may now converge: either alias may have been skipped
+        # (private-only) or decided before its name turned suspect or got its object.
+        for name in sorted(work.suspect | work.published):
+            if work.private is not None and (work.private / name).exists():
+                if work.expired():
+                    raise TimeoutError("relink budget reached")
+                with object_lock(work.directory, name, exclusive=True, deadline=work.deadline):
+                    work.decide(work.private / name, name, True)
+            work.suspects_checked.add(name)
     except TimeoutError:
         pass
     finally:
@@ -1086,14 +1214,19 @@ def _relink(work, build, sweep_private, delete_setup, limit):
                 {":".join(map(str, k)): v for k, v in work.lakes.items() if v is not None and k in work.seen},
             )
     work.deadline = deadline
-    complete = done >= len(order)
+    suspects = sorted(work.suspect - work.suspects_checked)
+    complete = done >= len(order) and not suspects
     report["remaining"] = len(order) - done
+    if suspects:
+        report["suspects_pending"] = len(suspects)
     state = {}
     if not complete:
         report["incomplete"] = True
         state["after"] = list(last) if last is not None else list(after)
     if slow:
         state["slow"] = sorted(slow)
+    if suspects:
+        state["suspect"] = suspects
     if state:
         expanded_cache.atomic_json(cursor_path, state)
     else:
@@ -1192,21 +1325,37 @@ def reconcile(pool, name, path, *, blocking=True, guard=None, refused=None):
         return False
 
 
+# In `.lake` from before the agent starts until a quiescent round end relinks the tree: a round
+# killed in between (or whose agent's cleanup was incomplete) leaves it, so the next one checks the
+# tree in full before its agent starts, and no between-rounds pass treats the tree as idle.
+IN_PROGRESS = ".tauceti-round-in-progress"
+
+
+def interrupted(lake) -> bool:
+    """Whether the last round on this `.lake` ended without a quiescent round-end relink."""
+    return (Path(lake) / IN_PROGRESS).exists()
+
+
+def _switched_off(env):
+    """No canonical store for this round, or an operator switch (read each time: no restart)."""
+    if env.get("TAUCETI_SHARED_ARTIFACTS", "1") == "0" or not env.get("LAKE_CACHE_DIR"):
+        return True
+    return env.get("TAUCETI_CANONICAL_RELINK", "1") == "0" or (store(expanded_cache.root(env)) / "disabled").exists()
+
+
 def boundary(checkout, env, *, phase, prefix=()):
     """Relink at a round boundary. Only a failed hard-link probe before the agent starts raises.
 
-    Everything else (I/O errors, busy checkouts, a busy host) is logged and left for the next
-    boundary: relinking is maintenance and must not discard or block a round.
+    Before the agent (`prepare`) only the probe runs: the agent needs working hard links, not a
+    converged tree, and the full pass runs between rounds (`between_rounds`). After a round that
+    did not reach a quiescent end (`IN_PROGRESS`), the full pass runs here, as before. Everything
+    else (I/O errors, busy checkouts, a busy host) is logged and left for the next boundary:
+    relinking is maintenance and must not discard or block a round.
     """
-    if env.get("TAUCETI_SHARED_ARTIFACTS", "1") == "0" or not env.get("LAKE_CACHE_DIR"):
-        return None
     checkout = Path(checkout)
-    if not (checkout / ".lake/build/lib/lean").is_dir():
+    if not (checkout / ".lake/build/lib/lean").is_dir() or _switched_off(env):
         return None
     pool = expanded_cache.root(env)
-    # Operator switches, read at every boundary: no restart needed for the file.
-    if env.get("TAUCETI_CANONICAL_RELINK", "1") == "0" or (store(pool) / "disabled").exists():
-        return None
     private_store = Path(env["LAKE_CACHE_DIR"])
     if phase == "prepare":
         try:
@@ -1218,16 +1367,82 @@ def boundary(checkout, env, *, phase, prefix=()):
             raise
         except (OSError, ValueError) as error:
             raise Unavailable(f"hard-link probe failed: {type(error).__name__}: {error}") from error
-    try:
-        report = relink(
+        marker = checkout / ".lake" / IN_PROGRESS
+        report = {}
+        if marker.exists():
+            log("canonical store (prepare): the last round on this tree was interrupted; relinking before the agent")
+            report = _logged(
+                phase,
+                lambda: relink(checkout, private_store, pool, env=env, sweep_private=True, delete_setup=True),
+            )
+        else:
+            log("canonical store (prepare): hard links verified; relinking runs between rounds")
+        try:
+            marker.touch()
+        except OSError as error:
+            log(f"canonical store (prepare): could not mark the tree in use: {error}")
+        return report or {}
+    if phase == "round-end":
+        from . import background_relink
+
+        if background_relink.will_follow(env, checkout):
+            # The agent's processes are gone; the full pass runs between rounds, so the round
+            # itself waits for nothing but this check.
+            if busy := sorted(writers(checkout)):
+                log(f"canonical store (round-end): Lake or Lean processes {busy} name the checkout; not quiescent")
+                return {"skipped": "busy"}
+            # The request first: a tree is never left with neither a request nor the mark.
+            if background_relink.request(checkout, env, deferred=True):
+                (checkout / ".lake" / IN_PROGRESS).unlink(missing_ok=True)
+                log("canonical store (round-end): quiescent; relinking runs between rounds")
+                return {"deferred": True}
+    report = _logged(
+        phase,
+        lambda: relink(
             checkout,
             private_store,
             pool,
             env=env,
-            sweep_private=phase == "prepare",
             # Lean reads setup files while compiling; delete them only at round boundaries.
-            delete_setup=phase in ("prepare", "round-end"),
-        )
+            delete_setup=phase == "round-end",
+        ),
+    )
+    if phase == "round-end" and report is not None and not report.get("skipped"):
+        (checkout / ".lake" / IN_PROGRESS).unlink(missing_ok=True)  # A quiescent end was relinked.
+    return report
+
+
+def between_rounds(checkout, lake, env, *, stop=None):
+    """The full pass on a worker's idle `.lake` (maybe parked beside its removed checkout).
+
+    The caller holds the worker's build-tree lock, so no round uses the tree; `stop()` turning
+    true (the next round wants it) ends the pass at the next file, keeping its cursor. It also
+    sweeps the private Lake store and deletes setup files once the tree has converged.
+    """
+    if _switched_off(env):
+        return None
+    budget = float(env.get("TAUCETI_BACKGROUND_RELINK_BUDGET_S", 900))
+    return _logged(
+        "between rounds",
+        lambda: relink(
+            checkout,
+            Path(env["LAKE_CACHE_DIR"]),
+            expanded_cache.root(env),
+            env=env,
+            sweep_private=True,
+            delete_setup=True,
+            budget=budget,
+            # Nobody waits for this pass, so it queues for a slot as long as it may run.
+            slot_wait=budget,
+            lake=lake,
+            stop=stop,
+        ),
+    )
+
+
+def _logged(phase, run):
+    try:
+        report = run()
     except Exception as error:  # noqa: BLE001 - maintenance; the next boundary retries
         log(f"canonical store ({phase}): relinking deferred ({type(error).__name__}: {error})")
         return None
@@ -1240,6 +1455,7 @@ def boundary(checkout, env, *, phase, prefix=()):
         f"{report.get('published_local', 0) + report.get('published_ci', 0)} published, "
         f"{report.get('invalidated_modules', 0)} stale modules removed, "
         f"{report.get('setup_removed', 0)} setup files removed"
+        f"{', stopped for the next round' if report.get('stopped') else ''}"
         f"{', incomplete' if report.get('incomplete') else ''}; {report.get('seconds', 0):.1f}s"
     )
     if report.get("integrity_failures"):

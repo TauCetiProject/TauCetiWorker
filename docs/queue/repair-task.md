@@ -337,7 +337,12 @@ repairs the next batch only on a head tip with such a pass (decision 174). With 
 tip, tree, policy_commit, tools_commit, lint_scope, sandbox, verifier_isolated, toolchain,
 outputs_published, worker_revision}`, what the checks took their pin and policy from, whether the
 whole-library lint ran, whether the build sandbox was on, and whether the checks' own scripts and
-drivers were out of candidate code's reach (`verifier_isolated`, `checks.verifier_isolated`). A `prepare` task released `prepared_clean` after a clean
+drivers were out of candidate code's reach (`verifier_isolated`, `checks.verifier_isolated`), and
+`artifact_pool` (`repair_cache.pool_identity`): `{scope: "batch", batch_id, seeds}` for the batch's
+own pool, with every online fetch into it (`seeds`: `{service, revision, packages}`, `packages` `seed`
+when the worktree's dependencies were the read-only seed packages, else `private`), or
+`{scope: "shared"}` for a task bound before decision 202. Every submission's `worker_notes` also carry
+`artifact_pool`, from which the controller records the tip's output provenance. A `prepare` task released `prepared_clean` after a clean
 streamed build with passing checks sends the same object as the release's `notes`. The worker only
 reports; the controller decides whether it counts. A `repair` task whose
 `parallel_check` diagnostic is proactive (`parallel_check_task`, the head's parallel check while
@@ -375,8 +380,9 @@ has a time budget holds because the service re-exposes the task.
    its `.lake` outputs stay warm). When this worker has a parked tree for the task's batch, it is
    moved to `task-<id>` first (`repair_cleanup.adopt`, [One tree per batch](#one-tree-per-batch)).
    Checkpoint `sources_ready`.
-3. **Artifacts.** On a warm batch tree (below) nothing is fetched: the tree's own `.lake` is the
-   warm state, the record carries `warm_tree`, and any build here or later compiles only what changed.
+3. **Artifacts.** On a warm batch tree (below) the tree's own `.lake` is the warm state, the record
+   carries `warm_tree`, only the warm revisions are fetched (below), and any build here or later
+   compiles only what changed.
    Otherwise `repair.prepare_artifacts`, exactly the experiment's recipe: `lake exe cache get`
    for Mathlib (or a shared extracted `.lake/packages` through `--seed-packages`, the experiment's
    stand-in for the shared Mathlib view), `lake cache get --service tauceti-public --repo <repository>
@@ -408,15 +414,30 @@ has a time budget holds because the service re-exposes the task.
    so never in the public cache, and a `prepare` task builds a batch whose own tips the workers may
    already have published. The controller therefore puts `warm_revs` on every `pre_rebase` and
    `prepare` task record, computed at claim time (`Controller._warm_revs`): for a `pre_rebase`, the
-   head's current tip and its previous tips (newest first, up to `REPAIR_OUTPUTS_PREVIOUS_TIPS`, from
-   `batch_tips`), then the head's base; for a `prepare` of the pre-rebased chain, the head's tips, then
+   head's current tip, then the head's base; for a `prepare` of the pre-rebased chain, the head's tip, then
    the batch's own tips (the one the pre-rebase covers first); for a `prepare` on its own base, the
-   batch's previous tips, then that base. Every kind also lists the tips of the last two landed heads
-   (`Controller._landed_tips`, see controller.md) after those batch tips and before the base. Before the agent runs, the worker fetches the repair namespace's outputs for every one
+   batch's previous tips (newest first, up to `REPAIR_OUTPUTS_PREVIOUS_TIPS`, from `batch_tips`), then
+   that base. Every kind also lists the tips the last two landed heads landed as
+   (`Controller._landed_tips`, see controller.md) after those batch tips and before the base. No
+   other batch's earlier tip is listed: it can hold outputs of members that never land, and the
+   batch's pool is the batch's own (decision 202, "Artifact pools" below). Before the agent runs, the worker fetches the repair namespace's outputs for every one
    of them, then for the task's `tip`, `onto` and `base` (`repair_publish.warm`, without repeats). All
    are tried, not only the first that answers: Lake keys outputs by input trace, so each mapping adds
    the artifacts of its own tree and a nearly identical tree's outputs serve nearly completely. A
-   revision without a mapping is skipped. For a `pre_rebase` the public walk then starts at the last warm
+   revision without a mapping is skipped. After the repair namespace, the worker asks the unaudited
+   scope (`repair.UNAUDITED_SERVICE`: the public service under `--repo <repository>-unaudited`) for
+   the warm revisions it has not restored yet, except the task's base, last and in a download view of
+   their own (Lake reuses a revision map it already holds whatever scope is asked, and the pool keeps the
+   repair and public records it got first). A staging run whose build passed but whose audits or
+   lints failed publishes its outputs there (TauCetiTools pr-build.yml,
+   `publish-unaudited-candidate-cache`), so a repair of that head restores what the failed attempt
+   built instead of rebuilding it (batch 1492's repair 1867 rebuilt about 104,000 jobs on a new
+   Mathlib after attempt 517 failed only the environment lint). Those outputs have the repair cache's
+   trust, not the public cache's: a hit is a pool seed, so that verification's attestation cannot
+   stand in for staging (`Controller._pool_problem`), and the batch stages in full, warm. A miss there
+   is normal and is not logged. The queue opens the repair while the failed run's publisher is still
+   uploading, so just before the verification build the worker asks the unaudited scope again for each
+   revision it missed (`repair.rewarm_unaudited`, recorded as `rewarm_unaudited`). For a `pre_rebase` the public walk then starts at the last warm
    revision (the head's base, a `main` commit) rather than at the head's tip. The record carries `warm_attempts`
    and `warmed_from`, and the worker logs `repair outputs warmed the tree from <shas>; no published
    mapping for <shas>`. A warm hit alone makes the artifacts available. The prompt for every task kind
@@ -436,7 +457,7 @@ has a time budget holds because the service re-exposes the task.
    synthetic root with the host's system directories bound read-only, `/tmp` a tmpfs, no home
    directory except the elan toolchains (read-only), the worktree read-only with only its `.lake`
    writable, CI's namespace flags including `--unshare-net`, and `LAKE_NO_CACHE=true`. The worker's
-   own additions are its artifact pool (`LAKE_CACHE_DIR`, writable, since Lake stores every built
+   own additions are its batch's artifact pool (`LAKE_CACHE_DIR`, writable, since Lake stores every built
    artifact there), `LAKE_CONFIG` and a shared `--seed-packages` tree (read-only), and the content
    clone's Git directory (read-only, so Lake's Git queries resolve). The arguments, `--iofail`
    included, and the exit status pass through unchanged. The worker's cache fetches (`lake cache get`,
@@ -489,6 +510,23 @@ has a time budget holds because the service re-exposes the task.
    worktree's `.lake/build` takes its full size on disk until the worktree is removed. When `bwrap`
    is missing the build fails closed; `TAUCETI_QUEUE_SANDBOX=0` runs builds unsandboxed, logging a
    warning for every build and reporting the sandbox as DISABLED in `--check`.
+   Every offline sandboxed command (the worker's builds, the agent's `lake`, `lean` and scoped
+   builds, and `TAUCETI_QUEUE_SANDBOX=0` builds too) runs with `LEAN_NUM_THREADS` set to the repair
+   Lean job cap, `TAUCETI_REPAIR_LEAN_JOBS` (default 16, `0` for none; decisions 219 and 231, option B). Lake
+   has no jobs flag: its build tasks share the Lean runtime's thread pool, so the cap is the number of
+   `lean` processes a build runs at once. Uncapped on tauchonki2's 96 cores, one build ran 55 and
+   reached 42 GB RSS plus 63 GB swap (about 0.75 to 1 GB per job). The repair slice's `memory.high`
+   there is about 52 GB for three workers, and one may be running the audit (about 33 GB) under the
+   heavy-check lock while the other two build: 8 jobs (6 to 8 GB a build) kept that 45 to 49 GB.
+   At 8 a whole-library prepare build ran at about 225 modules a minute against about 700 uncapped;
+   with the docs slot off the host and the full lint run by one worker at a time, the cap is 16.
+   A rebase task's lookahead helpers build concurrently with the serial path, so the task as a whole
+   has a budget, `TAUCETI_REPAIR_LEAN_JOB_BUDGET` (default 24, `0` for none): the serial build keeps
+   the per-build cap and the helpers share the rest, at most that many helpers at an equal share
+   each (by default 8 helpers at 1 job each, where 16 helpers at 16 could have run 256 jobs).
+   Final verification's build and the drivers' builds are capped; cache fetches and the audit and lint
+   drivers themselves are not, since `lint-env.sh` picks its shards' threads and the heavy-check lock
+   bounds those checks.
 4. **Agent.** The prompt (`repair.compose_prompt`) opens with the task's instruction verbatim, then
    says what happened in plain words (for a rebase conflict: the queue is replaying this batch onto the
    current `main` commit with git, the replay stopped at PR N's commit with conflicts in these files,
@@ -498,7 +536,10 @@ has a time budget holds because the service re-exposes the task.
    with the git refs the agent needs named once (base, target, the conflicting commit, the clean
    prefix, and for every file the owning commit: "PR N's commit `sha` modifies this file, and `main`
    has changed it since the batch's base"; for a repair the compiler, audit and lint findings with
-   their owning commits), the result the queue expects (a linear chain on `onto` with one commit per
+   their owning commits, each compiler error at its file, with its line when it has one; Lake's errors
+   for a module it could not read keep Lake's message (`bad import 'TauCeti.B'`, `no such file or
+   directory`), and a missing source names the member, or else the base's commit, that moved or
+   deleted it), the result the queue expects (a linear chain on `onto` with one commit per
    PR in the same order, each keeping its `Source-PR:` and `Accepted-Head:` trailers and its ` (#N)`
    subject suffix; the queue reads it from the worktree, validates it and runs CI itself, so there is
    nothing to push or report and `gh` is not needed; no changes introduced to the build configuration,
@@ -576,7 +617,13 @@ has a time budget holds because the service re-exposes the task.
    underscored prefix or suffix are paired as a rename), and from those the collisions (a name added
    by two or more members) and rename ripples (a name removed or renamed by one member and still
    referenced, whole word, in another member's changed files at the chain tip or in the target's
-   version of a file no member changed). Every collision and ripple is in
+   version of a file no member changed), and the base collisions (a name a member adds that the
+   chain tip also declares in a `TauCeti/` file no member adds it to while an adder's file still
+   declares it, found by one `git grep` of declaration lines matched on the name's last component and
+   confirmed by the same line scan; a failed search is recorded as `base_error` in the summary and
+   leaves the rest of the context in place; usually a
+   declaration that reached `main` after the member's PR was tested, which the duplicate-declarations
+   audit would otherwise reject only after the whole-library build). Every collision and ripple is in
    `.tauceti-repair/collisions.jsonl` with line numbers; the prompt's "Likely collisions and
    renames" section lists them with member positions, PRs and files up
    to `repair_context.SECTION_LINES` bullets and points at that file for the rest. One `git
@@ -617,7 +664,21 @@ has a time budget holds because the service re-exposes the task.
    elements, and a changed-only run that ends in a `lint-env.sh` driver failure (`LINT-ENV: FAIL` naming `driver failure`) with no finding
    naming a module (`driver_failure`), whatever the other checks found. A finding outside
    the changed modules, such as a new simp lemma breaking an unchanged declaration's simp normal
-   form, therefore surfaces in that final lint and costs another round. The sources are the TauCetiTools pin
+   form, therefore surfaces in that final lint and costs another round. Beside the changed-only lint, the
+   first round also runs the whole-library lint's docstring scan and `@[nolint]` ratchet
+   (`lint-env.sh --docscan-only` with the whole library's sealed inputs, `checks.docscan`, its log
+   `lint-env-docscan.log`; decision 292, option C), so a new docstring violation comes with the other
+   first-round findings. When it passes it saves its output (`LINT_DOCSCAN_SAVE`) in a directory only its
+   own sandboxed job can write and prints the output's SHA-256 on a `LINT-ENV-DOCSCAN-SHA256` line. The
+   worker reads that job's output through a pipe, which code in the sandbox can add to but not rewrite, and
+   takes the saved file only when exactly one digest line came and the file matches it: validation alone
+   cannot tell a scan from a copy that candidate code outliving the scan rewrote keeping every tally.
+   It copies the file to a directory made after the job ended, read-only, and the whole-library lint reads
+   that (`LINT_DOCSCAN_RESULT`, validated again against the sealed nonce) instead of scanning again
+   (`lint.docscan_reused`; `checks.docscan_not_reused` says why not). When the lint rejects the saved
+   scan, it runs again with its own scan (`checks.docscan_reuse_failed`). The scan adds under 1 GB of anonymous memory to the first round: its
+   29.5 GB peak RSS is mostly the mapped build outputs. A pin whose `lint-env.sh` lacks `--docscan-only`
+   scans in the whole-library lint as before. The sources are the TauCetiTools pin
    that `tauceti.toml` names (`[tools.tools] repo`, `ref`), and its `scripts/` the policy directory,
    both taken as staging takes them from `main` (decision 200): from the offer's `policy_commit` (the
    controller's canonical commit at the claim, `extra.policy_commit`, recorded in `audit.json`), read
@@ -628,7 +689,14 @@ has a time budget holds because the service re-exposes the task.
    pin is fetched once into
    `<root>/tauceti-tools/<ref>`, materialized with `python -m tauceti_tools materialize` and that
    policy directory into a fresh host-only directory for the check (`<root>/tauceti-tools/verifier/check-*`,
-   removed afterwards), which also holds the lint scope file. Both drivers are compiled by the
+   removed afterwards), which also holds the lint scope file and the environment lint's sealed inputs:
+   before any sandboxed command of the check runs, the pinned `lint-env.sh --prepare` writes the module
+   lists, docstring-scan source, nonce and marker there on the host, once for the whole library
+   (`lint-inputs-full`) and once for the changed modules (`lint-inputs-changed`), and makes them read-only;
+   each lint gets its directory in `LINT_ENV_INPUTS` (TauCetiTools #377, as pr-build does), so code the
+   docstring scan runs cannot shrink the `#lint` driver's scope. A pin whose `lint-env.sh` has no
+   `--prepare` lints as before, with `checks.lint_inputs_sealed` false, and a failed seal leaves the
+   checks `unavailable`. Both drivers are compiled by the
    pinned `build-lint-driver.sh` and `build-audit-driver.sh` inside the sandbox, from a root candidate
    code never wrote (`<root>/tauceti-tools/drivers/root-<key>`: a copy of the toolchain pin and the
    worker's recorded seed packages, only when they lie in a configured read-only tree), in a scratch
@@ -636,11 +704,13 @@ has a time budget holds because the service re-exposes the task.
    as regular files (reused while pin, toolchain and manifest are unchanged, and never written again).
    The checks run in the sandbox with both directories mounted read-only, and name `timeout` and the
    toolchain's `lean` by absolute path, since `lake env` puts the worktree's build directories first on
-   `PATH`. All of that is `checks.verifier_isolated` (decision 200); without read-only seed packages the
+   `PATH`. The driver build mounts no artifact pool and runs with Lake's artifact cache off
+   (`repair_audit.pool_free`): the drivers outlive the batch, and a pool is the batch's, writable by its
+   code (decision 202). All of that, with sealed lint inputs, is `checks.verifier_isolated` (decision 200); without read-only seed packages the
    drivers are built in the worktree as before and it is false (`checks.drivers_isolated`). Only the audit
    driver's phase markers stay under `.lake/tauceti-repair-audit`; the host reads them through their
    hard link in the log directory, never through that path, and a link left in the directory's place
-   is removed, not followed. The lint scripts' own scratch files under `.lake/tmp` are as writable as in
+   is removed, not followed. The lint scripts' other scratch files under `.lake/tmp` are as writable as in
    staging, which runs the same scripts. Their output is read by
    `diagnostics.parse_log`, so each finding is the diagnostic the controller would create from CI
    (`{"kind": "audit", "module", "path", "message": "duplicate-declarations: ..."}` once per TauCeti module,
@@ -688,8 +758,12 @@ the checkout then re-points the tree to the task's starting tip as for any reuse
 
 The adopted tree is warm when `lean-toolchain` and `lake-manifest.json` are unchanged between the
 commit it was parked at and every revision the task builds (its starting tip, and `onto` for a
-rebase). A warm tree fetches nothing: no Mathlib cache, no repair or public outputs, no ancestor
-walk. A miss means Lake compiles that module; it never releases the task. A tree whose toolchain or
+rebase). A warm tree fetches only the repair namespace's outputs for its warm revisions
+(`repair_publish.warm`): no Mathlib cache, no public outputs, no ancestor walk. The tree holds only
+what its earlier tasks built, and a `pre_rebase` builds nothing, so without those fetches the
+batch's `prepare` on the head's tip recompiled every module the head had changed although the head's
+tip was published (batch 1362's task 1678, 2026-11-27: about a quarter of its 20,000 compiled modules).
+A miss means Lake compiles that module; it never releases the task. A tree whose toolchain or
 dependencies changed, or a batch's first task on this worker, prepares artifacts as described above.
 `outcome.sources.batch_tree` is `warm`, `adopted` (re-prepared) or `new`.
 
@@ -719,7 +793,10 @@ ready it starts `lake build --iofail` in the worktree in the background with its
 `.tauceti-repair/build.log`, holds `.tauceti-repair/build.lock` while it runs, tails the log and
 appends each compiler error (`file:line:col: error: ...` with its continuation lines) to
 `.tauceti-repair/errors.jsonl` as it appears, as one JSON object with `module`, `file`, `line`,
-`column`, `message`, `member` (the PR whose squash commit last touched the file) and `commit`. The agent
+`column`, `message`, `member` (the PR whose squash commit last touched the file) and `commit`. Lake's
+errors for a module it could not read, which carry no line, are recorded at line 1, column 0: an
+importer's `error: TauCeti/A.lean: bad import 'TauCeti.B'`, and a missing source file (`no such file or
+directory` after the module's `Running` job line), attributed to the member that deleted it. The agent
 is launched at the first error, or when the build ends, whichever comes first, with a "Build in
 progress" section before the verification advice: the build is running in the background, its log and
 error list are at those paths and grow, modules that have already failed may be edited now, no `lake
@@ -732,6 +809,18 @@ which here means the agent edited it under the running build. The worker records
 `rerun` entry (`module`, `file`, `message`, no member) rather than a compiler error, counts it in the
 `build finished` line and the outcome's `stream_build.reruns`, leaves it out of the parallel path's
 findings, and the prompt tells the agent to rebuild the module and its dependents with the scoped build.
+With worker audits enabled, the worker also runs the checks' style lint and dot-notation lint
+(`repair_audit.source_lints`, logs `session-lint-style.log` and `session-lint-dot-notation.log`) on the
+chain as the build starts (decision 292, option D). Both read only source text, so they need no build;
+they run in the sandbox with the pinned scripts, beside the build, under neither the build lock nor the
+heavy-check lock, with the worktree's own build outputs read-only (the style lint may build Mathlib's
+`lint-style` executable in the packages, never what the streaming build writes). Their located findings
+join the error list like the checks' (`kind` `lint`, with `member`) and launch the agent if no compiler
+error has, so it sees them during its session rather than in the worker's first check run after it
+returns, and the prompt says so; a lint that fails to run is recorded (`errors`), not listed. The checks
+after a green build start only once they are done, the build counts as finished only then
+(`stream_build.source_lints` records them), a finding they reported is not listed twice, and stopping
+the build stops them. The checks still run both lints.
 When the build ends the worker appends a `build finished, exit N, M errors total` line to the error
 list, removes the lock and copies the log to `tasks/<id>/logs/stream-build.log`; the outcome records
 the build under `stream_build`. When worker verification is enabled, the agent returns after focused
@@ -785,9 +874,19 @@ with it and CI's fetch for the exact staging head finds these outputs.
 ## Repair cache publication
 
 The final build writes `.lake/outputs.jsonl` with `--rehash -o` when publication is configured.
-`lake cache stage` copies that native map and its complete artifacts; stock `lake cache put-staged`
-uploads them with an explicit repository, revision and toolchain from an isolated staging directory,
-without loading candidate workspace configuration. There is no second build scan or reconnect pass.
+`lake cache stage` copies that native map and its complete artifacts; `tauceti_queue/repair_upload.py`
+uploads them from an isolated staging directory for an explicit repository, revision and toolchain,
+without loading candidate workspace configuration. It writes what stock `lake cache put-staged` would
+(the same URLs, content types and signing, through `curl`), but only the artifacts the bucket does not
+already hold: Lake's `put-staged` has no way to skip them, and re-uploading the roughly 42,000
+artifacts of every publication cost about 1.7M R2 Class A operations a day (decision 218). An
+artifact is skipped when the host's upload record lists it (a SQLite file shared by every repair
+worker and publisher of the user, `~/.cache/tauceti-queue/repair-uploaded.sqlite3`, or
+`TAUCETI_REPAIR_UPLOAD_RECORD`; `off` disables it) from the last 7 days, or when a signed HEAD
+answers 200; everything else is uploaded. Artifact URLs end in the content hash, so a record entry
+stands only for the same bytes; a stale one (an object deleted from the bucket within 7 days) leaves
+a map naming a missing artifact, which a fetch treats as a miss. There is no second build scan or
+reconnect pass.
 The upload has a bounded timeout (`TAUCETI_REPAIR_CACHE_PUBLISH_TIMEOUT`, default 1800 s),
 and the outcome's `publish` record holds artifact count, bytes and seconds. A failure or a skip
 is logged and recorded and never fails the task. The namespace is two services the worker writes
@@ -796,7 +895,7 @@ fetches without credentials) and `tauceti-repair-upload` writes to `TAUCETI_REPA
 (the S3 endpoint of the same bucket; default the read URL), each holding `artifacts/` and `revisions/`
 laid out like the public cache. The write key, the `access-key-id:secret` pair Lake takes as
 `LAKE_CACHE_KEY`, is read from the file named by `TAUCETI_REPAIR_CACHE_KEY_FILE` and given only to the
-`lake cache put-staged` process; `LAKE_CACHE_KEY` is removed from the environment the agent inherits. Use a
+upload's `curl`, on its standard input; `LAKE_CACHE_KEY` is removed from the environment the agent inherits. Use a
 bucket of its own with an R2 token scoped to it, so the worker's key cannot write the public cache
 CI publishes to (`LAKE_CACHE_KEY` in TauCeti's `publish-lake-cache.yml`). `TAUCETI_QUEUE_PUBLISH_CACHE`
 (`1`/`0`) switches publication on or off; unset, it is on when the key file and an upload URL are
@@ -825,9 +924,9 @@ on a stop or restart), elsewhere a new session, so a stopping worker does not ta
 `tasks/<id>/logs/publish.log` and its record `tasks/<id>/logs/publish.json` (`published`, `skipped`
 or `failed`), removes the task's worktree when done, and `worker.json` reports running publications,
 counts and the last result and failure under `publish`; a failure is logged there and in the journal
-and never changes the task's outcome. Native upload runs under `nice -n 10`, so
-a concurrent repair or build on the host keeps the CPU. `lake cache put-staged` uploads every artifact
-before the revision mapping the fetcher reads, and exits without writing the mapping when an
+and never changes the task's outcome. The upload runs under `nice -n 10`, so
+a concurrent repair or build on the host keeps the CPU. The upload confirms every artifact
+before it writes the revision mapping the fetcher reads, and stops without writing the mapping when an
 artifact upload fails, so CI never sees a mapping for a partially uploaded set; a publisher killed
 mid-upload leaves no mapping, which the fetch script treats as the normal miss. `before` keeps the
 first ordering (publish in the task, before the push) and `off` publishes nothing; the read side is
@@ -920,6 +1019,15 @@ The agent's provider is chosen per task from a chain, `RunnerConfig.providers`
   profile, `ANTHROPIC_API_KEY` from the repair environment file set for this provider's agent only, in
   an isolated config dir that holds no subscription credential. The worker takes the key out of its own
   environment at start; it is never logged or recorded.
+
+The production repair workers (`tauceti-queue-repair`, `@2` and `@3` on tauchonki2) are meant to run
+on `api`; that is the intended path (Kim, 2026-11-25). `claude` and `codex` rank above it in the
+default chain only so the subscriptions can be tested when they happen to be logged in; they are
+optional. While they are logged out or expired the journal shows skip lines such as `provider claude
+skipped: no claude accessToken` and `provider codex skipped: codex token expired; refresh left to the
+operator` (or another missing or expired credential reason: `no ~/.codex/auth.json`, `claude usage HTTP
+401 (access token expired or rejected; log in again)`). Those lines are expected and are not a problem:
+do not report, file or log in again over them unless Kim asks.
 
 At the start of each run (`select_providers`) a subscription provider is eligible only if the fleet
 pacer (`tauceti_worker.quota.Quota.claude` / `.codex`, the usage endpoints read with the host's
@@ -1067,6 +1175,19 @@ The whole-library lint runs as two driver shards (`LINT_SHARDS=2`, `repair_audit
 linting every second declaration with the same verdicts; on chungus2 that took the linters phase
 from 514 s to 234 s for about 2 GB more PSS. With `TAUCETI_QUEUE_SANDBOX=0` it stays one process,
 since nothing outside bwrap's PID namespace would collect the shards after a timeout. These timing observations never authorize a pass.
+
+The checks' memory-heavy part (the audit and the lints together, then the whole-library lint) runs
+under a host-wide flock, so only one repair worker on a host runs it at a time (decision 219, option
+C: on tauchonki2 the whole-library lint peaked at about 72 GB RSS and the audit at about 33 GB, and
+three workers running them at once on the 125 GB host led systemd-oomd to kill repair units). The
+lock file is `$TAUCETI_QUEUE_HEAVY_CHECK_LOCK`, else `heavy-checks.lock` beside the task root
+(`~/TauCetiQueue-data/heavy-checks.lock` for the three tauchonki2 workers); `off` disables it. A
+worker that has to wait says so in its log (`[repair-audit] waiting for ...`, every five minutes
+while it waits, and when it takes the lock) and in `heavy-lock-wait.json` in the task's log
+directory while it waits; `checks.heavy_lock` in the verification record (and `checks-timing.json`)
+gives the lock path and the seconds waited and held. A task stopped or losing its claim while it
+waits stops waiting and runs no check (`checks.cancelled`). A lock file that cannot be opened is
+logged and recorded, and the checks then run without it rather than stop every repair.
 
 The worker tests submission Git access before inference. A verified tip whose push/submission fails
 stays in the existing `delivery_pending` checkpoint and retained ref; polling renews its claim and

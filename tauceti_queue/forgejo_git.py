@@ -20,13 +20,17 @@ from pathlib import Path
 from urllib.parse import quote
 
 from tauceti_tools.ci_candidate import RepositoryIdentity
-from tauceti_tools.forge import AmbiguousWrite, ForgeError, Incomplete
+from tauceti_tools.forge import AmbiguousWrite, ForgeError, Incomplete, RepositoryRef
 
 from .ci_requests import FrozenRequest
 from .ports import FastForwardResult
 from .task_identity import native_retained_ref
 
 SHA = re.compile(r"[0-9a-f]{40}")
+# Refs per retention push. Forgejo runs its hooks for each new ref inside the request, at about
+# 2 to 4 s per ref when slow, so one push of a 100-member candidate's refs outlived the front
+# proxy (HTTP 504) and was never applied. Each group is atomic; a retry pushes only what is absent.
+RETAIN_PUSH_REFS = 10
 
 
 class ForgejoGitSource:
@@ -70,7 +74,7 @@ class ForgejoGitSource:
             f"protocol.{self.repository.forge.url.split(':', 1)[0]}.allow=always",
         ]
 
-    def _environment(self):
+    def _environment(self, urls=()):
         env = {
             key: value
             for key, value in os.environ.items()
@@ -83,15 +87,19 @@ class ForgejoGitSource:
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL="/dev/null",
             GIT_NO_LAZY_FETCH="1",
-            GIT_CONFIG_COUNT="2",
             GIT_CONFIG_KEY_0="http.extraHeader",
             GIT_CONFIG_VALUE_0="",
-            GIT_CONFIG_KEY_1=f"http.{self.repository.clone_url}.extraHeader",
-            GIT_CONFIG_VALUE_1=f"Authorization: Basic {auth}",
         )
+        # The bearer is sent only to these repository URLs on its own forge, once per URL: Git sends
+        # every matching extraHeader, and a duplicate Authorization header can be refused.
+        urls = tuple(dict.fromkeys((self.repository.clone_url, *urls)))
+        for index, url in enumerate(urls, 1):
+            env[f"GIT_CONFIG_KEY_{index}"] = f"http.{url}.extraHeader"
+            env[f"GIT_CONFIG_VALUE_{index}"] = f"Authorization: Basic {auth}"
+        env["GIT_CONFIG_COUNT"] = str(len(urls) + 1)
         return env
 
-    def _git(self, *args, write=False, check=True):
+    def _git(self, *args, write=False, check=True, urls=()):
         process = None
 
         def stop():
@@ -112,7 +120,7 @@ class ForgejoGitSource:
         try:
             process = subprocess.Popen(
                 [*self.command, *args],
-                env=self._environment(),
+                env=self._environment(urls),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
@@ -260,6 +268,21 @@ class ForgejoGitSource:
             self._git("fetch", "--no-tags", "--no-recurse-submodules", self.repository.clone_url, *remote_specs)
             self._bound(repo)
 
+    def fetch_branch(self, repo, head_repository, branch, destination):
+        """Fetch one branch of another repository on this forge (a fork PR's head repository)."""
+        if not isinstance(head_repository, RepositoryRef) or head_repository.forge != self.repository.forge:
+            raise ValueError("a head repository must belong to the source forge")
+        if not isinstance(branch, str) or not branch or branch.startswith("-"):
+            raise ValueError("invalid head branch")
+        source, destination = self._ref("refs/heads/" + branch), self._ref(destination)
+        if not destination.startswith(("refs/tauceti-queue/", "refs/mergeability/")):
+            raise ValueError("a head branch is fetched only into the queue's or mergeability probe's own refs")
+        url = head_repository.clone_url
+        with self._lock:
+            self._bound(repo)
+            self._git("fetch", "--no-tags", "--no-recurse-submodules", url, f"+{source}:{destination}", urls=(url,))
+            self._bound(repo)
+
     def update_ref(self, repo, ref, sha):
         self.update_refs(repo, [(ref, sha)])
 
@@ -286,7 +309,9 @@ class ForgejoGitSource:
         return self._sha(self._git("rev-parse", "--verify", ref + "^{commit}").stdout.decode("ascii").strip())
 
     def update_refs(self, repo, updates):
-        """Create immutable retained refs atomically; an existing different tip is refused."""
+        """Create immutable retained refs in atomic groups of `RETAIN_PUSH_REFS`; an existing
+        different tip is refused. A failed group leaves earlier groups in place, and a retry
+        pushes only the refs still absent."""
         updates = tuple(updates)
         if not updates or len(updates) > 4096:
             raise ValueError("source retention needs bounded updates")
@@ -308,32 +333,37 @@ class ForgejoGitSource:
                     raise ForgeError("retained source ref already names another commit")
                 if current is None:
                     pending.append((ref, sha))
-            try:
-                if pending:
+        try:
+            for start in range(0, len(pending), RETAIN_PUSH_REFS):
+                group = pending[start : start + RETAIN_PUSH_REFS]
+                # The source lock is held per push, not across the groups, so admission fetches and
+                # other source reads are not held up for the whole retention. The refs are unique to
+                # their request and leased as absent; the final observation settles the full set.
+                with self._lock:
                     self._git(
                         "push",
                         "--atomic",
                         "--porcelain",
-                        *(f"--force-with-lease={ref}:" for ref, _ in pending),
+                        *(f"--force-with-lease={ref}:" for ref, _ in group),
                         self.repository.clone_url,
-                        *(f"{sha}:{ref}" for ref, sha in pending),
+                        *(f"{sha}:{ref}" for ref, sha in group),
                         write=True,
                     )
-            except AmbiguousWrite:
-                # A lost acknowledgement or another controller creating identical
-                # refs is settled only by observing the exact complete target set.
-                try:
-                    if self._remote_refs(repo, [ref for ref, _ in normalized]) == dict(normalized):
-                        return
-                except (ForgeError, ValueError):
-                    pass
-                raise
+        except AmbiguousWrite:
+            # A lost acknowledgement or another controller creating identical
+            # refs is settled only by observing the exact complete target set.
             try:
                 if self._remote_refs(repo, [ref for ref, _ in normalized]) == dict(normalized):
                     return
             except (ForgeError, ValueError):
                 pass
-            raise AmbiguousWrite("retained source refs could not be reconciled to their expected commits")
+            raise
+        try:
+            if self._remote_refs(repo, [ref for ref, _ in normalized]) == dict(normalized):
+                return
+        except (ForgeError, ValueError):
+            pass
+        raise AmbiguousWrite("retained source refs could not be reconciled to their expected commits")
 
     def retain_candidate(self, frozen):
         if (
@@ -352,7 +382,7 @@ class ForgejoGitSource:
                 or self._git("merge-base", "--is-ancestor", request.base, request.head, check=False).returncode
             ):
                 raise ValueError("candidate tree or base differs from frozen request")
-            self.update_refs(self.repository.name, frozen.retained_refs())
+        self.update_refs(self.repository.name, frozen.retained_refs())
 
     def fast_forward(self, repo, branch, expected_parent, tip):
         """Publish one descendant using an explicit lease, preserving server protection hooks."""

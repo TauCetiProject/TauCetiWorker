@@ -22,7 +22,7 @@ import sys
 import tempfile
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .config import Die
 from .constants import LEAN_ROOT
@@ -39,6 +39,35 @@ HASH_CACHE_LIMIT = 200000
 _HASH_CACHE = contextvars.ContextVar("verification_hash_cache", default=None)
 LEAN_DIR = LEAN_ROOT.replace(".", "/")
 STAGES = ("shim-expiry", "build", "axioms", "module-system", "lint")
+
+
+# The agent's shell kills a command at its budget (`BASH_MAX_TIMEOUT_MS`, one hour by default) with
+# nothing recorded. The verifier stops itself this long before that, so the agent gets an incomplete
+# receipt naming the phase it reached instead of a killed command. Outputs already built are kept.
+DEADLINE_MARGIN_S = 120.0
+# The source watch stats every tracked file and lists the tree: on a 41,000-file checkout under
+# load, about a second each time. Rerun every 2 s it kept a core 40% busy for a whole build, so
+# the next watch waits at least WATCH_DUTY times the last one's cost (at most WATCH_MAX_S): about
+# 1/WATCH_DUTY of a core. The final watch still compares everything before a result is recorded.
+WATCH_MIN_S = 2.0
+WATCH_MAX_S = 60.0
+WATCH_DUTY = 20
+# How often a running phase's log is copied to stderr and its exit and deadline are checked.
+POLL_S = 0.25
+
+
+def own_deadline(environ=None, now=None):
+    """The monotonic time this verification stops by, or None without a known budget."""
+    environ = os.environ if environ is None else environ
+    now = time.monotonic() if now is None else now
+    try:
+        if environ.get("TAUCETI_VERIFY_DEADLINE_S"):
+            return now + float(environ["TAUCETI_VERIFY_DEADLINE_S"])
+        if environ.get("BASH_MAX_TIMEOUT_MS"):
+            return now + max(60.0, float(environ["BASH_MAX_TIMEOUT_MS"]) / 1000 - DEADLINE_MARGIN_S)
+    except ValueError:
+        pass
+    return None
 
 
 class Incomplete(Exception):
@@ -343,6 +372,7 @@ class Verification:
         self.lint_modules = lint_modules
         self.requested = list(STAGES) if stage == "all" else [stage]
         self.reuse = reuse
+        self.deadline = own_deadline()  # From the start of the verification, as the shell counts.
         self.id = uuid.uuid4().hex
         self.directory = self.state / "verification" / self.id
         self.path = self.directory / "receipt.json"
@@ -366,6 +396,7 @@ class Verification:
         self.dependency_names = None
         self.mutated = False
         self.last_watch = 0.0
+        self.watch_interval = WATCH_MIN_S
         self.live_lease = None
         self.installations = Installations(
             self.state,
@@ -385,14 +416,17 @@ class Verification:
         print(message, file=sys.stderr, flush=True)
 
     def watch(self):
-        if self.watched and time.monotonic() - self.last_watch >= 2:
+        if self.watched and time.monotonic() - self.last_watch >= self.watch_interval:
+            started = time.monotonic()
+            changed = stamps(self.watched) != self.watched or source_names(self.root, self.base) != self.watch_names
             self.last_watch = time.monotonic()
-            if stamps(self.watched) != self.watched or source_names(self.root, self.base) != self.watch_names:
+            self.watch_interval = min(WATCH_MAX_S, max(WATCH_MIN_S, WATCH_DUTY * (self.last_watch - started)))
+            if changed:
                 self.mutated = True
                 raise Incomplete("verification inputs mutated during execution")
 
     def final_watch(self):
-        self.last_watch = 0
+        self.last_watch = float("-inf")  # Always, however long the last watch's backoff.
         self.watch()
         self.installations.validate()
         if stamps(self.static_stamps) != self.static_stamps or any(
@@ -427,6 +461,13 @@ class Verification:
                     )
                 )
                 while process.poll() is None:
+                    if self.deadline is not None and time.monotonic() >= self.deadline:
+                        raise Incomplete(
+                            f"{phase}: stopped at the verification deadline, before the agent's shell budget "
+                            "would kill it. Outputs already built are kept: rerun the verify to continue, or "
+                            "build the modules you changed directly (`lake build Module`).",
+                            reason="deadline",
+                        )
                     if not capture:
                         with log.open("rb") as progress:
                             progress.seek(offset)
@@ -446,7 +487,7 @@ class Verification:
                     self.watch()
                     if capture and time.time() - entry["started_at"] > 300:
                         raise Incomplete(f"{phase}: toolchain probe timed out")
-                    time.sleep(0.05)
+                    time.sleep(POLL_S)
                 entry["exit"] = process.returncode
         finally:
             try:
@@ -643,7 +684,8 @@ class Verification:
                 (baseline / "mathlib-shims.json").write_bytes(manifest)
                 # No shell pipeline: both git and tar exits are checked independently.
                 archive = self.directory / "base.tar"
-                archive.write_bytes(git(self.root, "archive", merge, LEAN_DIR))
+                paths = base_shim_paths(self.root, merge, manifest)
+                archive.write_bytes(git(self.root, "--literal-pathspecs", "archive", merge, "--", *paths))
                 self.command("shim-baseline", ["tar", "-xf", str(archive), "-C", str(baseline)])
                 args += ["--base-manifest", str(baseline / "mathlib-shims.json"), "--base-root", str(baseline)]
                 pins = git(
@@ -658,6 +700,15 @@ class Verification:
                 )
                 if not pins and self.policy != "bump":
                     args += ["--only-new"]
+                    # As in CI's ordinary-PR scope: everything outside the complete diff is the
+                    # merge base's, which passed the full scan, so the checker rescans only changed
+                    # sources and sources dropped from the base registry instead of every module.
+                    # Like CI, this assumes main passed the scan under the same checker rules.
+                    changed = selected["changed"]
+                    if checker_lines_preserve(changed) and shim_checker_scopes(script, self.root, env):
+                        listing = self.directory / "shim-changed-paths.txt"
+                        listing.write_text("".join(f"{path}\n" for path in changed))
+                        args += ["--changed-paths", str(listing)]
             return [(args, env)]
         if phase not in {"module-system", "lint"}:
             raise ValueError(f"unknown verification phase {phase}")
@@ -896,6 +947,56 @@ class Verification:
         ):
             return path
         return None
+
+
+def base_shim_paths(root: Path, merge: str, manifest: bytes) -> list[str]:
+    """The merge-base paths the shim checker reads under ``--base-root`` (literal pathspecs).
+
+    The checker opens only the base registry and the base registry's own sources there, so
+    extracting those instead of every library module gives it identical inputs. A registry it
+    cannot read falls back to the whole library: the checker then reports the registry error.
+    """
+    try:
+        entries = json.loads(manifest)
+    except ValueError:
+        return [LEAN_DIR]
+    wanted = {f"{LEAN_DIR}/mathlib-shims.json"}
+    for entry in entries if isinstance(entries, list) else [None]:
+        sources = entry.get("sources") if isinstance(entry, dict) else None
+        if not isinstance(sources, list) or not all(isinstance(source, str) for source in sources):
+            return [LEAN_DIR]
+        # The checker reads each source as ``base_root / Path(source)``; match its normal form.
+        wanted.update(PurePosixPath(source).as_posix() for source in sources)
+    # A base registry may name a source its own commit lacks; the checker reports it if it matters.
+    names = git(root, "ls-tree", "-r", "-z", "--name-only", merge, "--", LEAN_DIR).split(b"\0")
+    present = {name.decode(errors="surrogateescape") for name in names if name}
+    return sorted(wanted & present)
+
+
+def shim_checker_scopes(script: Path, root: Path, env: dict) -> bool:
+    """Whether this checkout's shim checker accepts ``--changed-paths`` (TauCetiTools #203).
+
+    Ask the checker itself, through the same interpreter and environment as the real run: older
+    standalone checkers reject the option, and any doubt keeps the full scan.
+    """
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(script), "--help"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0 and "--changed-paths" in completed.stdout
+
+
+def checker_lines_preserve(paths) -> bool:
+    """Whether the checker's ``splitlines()`` reader would read back exactly these paths."""
+    return all(path and path.splitlines() == [path] for path in paths)
 
 
 def add_parser(sub):
