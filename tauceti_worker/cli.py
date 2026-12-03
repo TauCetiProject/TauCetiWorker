@@ -199,6 +199,7 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_ACCOUNT        default for --account (require a specific Codex account)
   TAUCETI_GITHUB_ACCOUNT default for --github-account (select the GitHub login)
   TAUCETI_OVERLAP_BATCH_COMMITS  commits per scan session (default 160)
+  TAUCETI_OVERLAP_RECLAIM_DAYS   reclaim overlaps whose contributor fix PR stalled this long (default 5; 0 off)
   TAUCETI_MAX_OPEN_PRS   open PR authoring cutoff (default 32)
   CLAUDE_CONFIG_DIR      Claude config/credential source (Bubble uses a private macOS handoff)
                          (account switching, where the creds live in a file)
