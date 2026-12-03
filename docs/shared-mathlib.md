@@ -67,7 +67,9 @@ from reader leases. `ready.json` records each regular file's inode, mode, link c
 mtime and ctime; every reuse checks that inventory. Links, special files and hardlink aliases
 are rejected. A damaged published lower is preserved for evidence and writes
 `safety-stop.json`, which blocks every later round until an operator investigates, removes
-the stop file and restores the policy.
+the stop file and restores the policy. An entry that eviction renames into trash while a
+reader is checking its inventory is not damage: that round stops as unavailable and no
+safety stop is written.
 
 ## Views
 
@@ -89,17 +91,22 @@ process. Lock waits are bounded to 25 minutes, then the round stops with the rea
 
 Agents never fetch or resolve Mathlib: the agent-facing `lake` wrapper refuses
 `lake exe cache get` and `lake update` inside a view, and refuses every Lake command while
-the checkout's Mathlib pin differs from the view's. Rebase and repair rounds whose pin is
+the checkout's Mathlib pin differs from the view's. It also answers TauCeti's own
+`lake cache get` as done once the worker has installed those outputs (docs/workers.md, after
+the description of hydration). Rebase and repair rounds whose pin is
 refused prepare main's Mathlib before the agent starts, so integrating main brings the pins
 back into agreement. Verification snapshots keep the package links and copy no Mathlib
 bytes.
 
 ## Reclaiming
 
-At most two Mathlib versions exist per host. A version is a revision: its source tree and
-every build of it. Admitting a new revision first evicts old-layout builds, then versions
-outside current and previous `main` (plus recent bump pins), then the oldest; rounds holding
-an evicted version are killed and abandoned. Eviction hides the version before deleting it.
+At most two Mathlib versions exist per host, plus the newest bump pin recorded in the last
+seven days, which has a slot of its own and is never evicted by the cap. A version is a
+revision: its source tree and every build of it. Admitting a new revision first evicts
+old-layout builds, then versions outside current and previous `main` (plus recent bump pins),
+then the oldest; rounds holding an evicted version are killed and abandoned. Without the bump
+slot, the hours after a bump lands need three versions (the previous pin for unrebased PRs,
+main's, and the next bump PR's), and rounds on each would evict the others in turn. Eviction hides the version before deleting it.
 Collection reclaims trash and dead staging, entries unused for seven days (or oldest unused
 under disk pressure, keeping the free-space reserve of 10% capped at 20 GiB), and source
 trees with no builds left. Leased state is never collected.

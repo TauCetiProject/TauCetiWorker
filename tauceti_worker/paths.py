@@ -111,6 +111,20 @@ def refuse_virtualenv_data_root(root: Path | None = None, *, warn: bool = True) 
             warn_red(f"worker data {part} is inside the virtualenv {venv}; move it out of the runtime")
 
 
+# macOS's own agents, which run as the user but never hold worker files. psutil reports some failed
+# proc_pidinfo reads as RuntimeError; only these processes may be skipped when that happens.
+PLATFORM_EXECUTABLES = ("/System/", "/usr/libexec/", "/usr/bin/login")
+
+
+def platform_process(process) -> bool:
+    """Whether a psutil process runs one of macOS's own executables. Unknown is not."""
+    try:
+        exe = process.exe()
+    except Exception:  # psutil.Error, OSError or RuntimeError; psutil may not be importable here
+        return False
+    return isinstance(exe, str) and exe.startswith(PLATFORM_EXECUTABLES)
+
+
 def held_lock_files() -> set[tuple[int, int]] | None:
     """(st_dev, st_ino) of files that are locked (Linux) or open (macOS) right now, or None.
 
@@ -147,6 +161,10 @@ def held_lock_files() -> set[tuple[int, int]] | None:
             continue
         except psutil.Error:
             continue  # system agents; worker processes are always inspectable
+        except RuntimeError:  # a failed macOS proc_pidinfo read
+            if platform_process(process):
+                continue
+            return None  # an unread worker may hold the lock; unknown, not free
         for item in files:
             try:
                 info = os.stat(item.path)

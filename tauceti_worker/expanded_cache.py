@@ -113,13 +113,15 @@ def atomic_json(path, value):
     # These are disposable cache indexes, not accounting/source records. Atomic rename
     # protects readers; fsync per module would serialize tens of thousands of writes.
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
-        temporary = Path(out.name)
-        json.dump(value, out)
+    temporary = None
     try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
+            temporary = Path(out.name)
+            json.dump(value, out)
         os.replace(temporary, path)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)  # A failed write (ENOSPC) leaves no partial file.
 
 
 class LinkDeferred(Unavailable):
@@ -285,16 +287,92 @@ def entries(download, manifest=None):
             yield key, data
 
 
-def private_mapping(private, key, known):
+class Remembered:
+    """Parsed JSON files remembered between rounds by inode, size and mtime.
+
+    Preparation reads tens of thousands of small metadata files each round (this worker's private
+    mappings, the pool's `entry.json` files), and almost all are unchanged since its last round. A
+    remembered value is used only while the file's `(dev, ino, size, mtime_ns)` is exactly what it
+    was when read, so a replaced file (a new inode) or one rewritten in place (a new mtime) is read
+    again. A file modified within `RACY` seconds of being read is not remembered: a same-size
+    rewrite inside one timestamp tick would otherwise look unchanged. Stored in the private store,
+    which only this worker writes and which retention deletes as a whole, with a sha256 over its
+    rows: an index that does not match it is ignored, so a damaged index is never trusted.
+
+    `replaced_only` files (a pool `entry.json`) are only ever replaced by a rename, never rewritten,
+    and hydration moves their mtime as the pool's reuse clock: for them the mtime is left out.
+    """
+
+    RACY = 2.0
+    NAME = "tauceti-json-index.json"
+
+    def __init__(self, private):
+        self.path = Path(private) / self.NAME
+        self.rows = {}
+        self.used = {}
+        self.read_count = 0
+        try:
+            with open(self.path) as stream:
+                stored = json.load(stream)
+            rows = stored.get("rows")
+            if isinstance(rows, dict) and stored.get("sha256") == self._digest(rows):
+                self.rows = rows
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    @staticmethod
+    def _digest(rows):
+        return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def read(self, path, *, replaced_only=False):
+        key = str(path)
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            self.used.pop(key, None)
+            return {}
+        fingerprint = [info.st_dev, info.st_ino, info.st_size] + ([] if replaced_only else [info.st_mtime_ns])
+        row = self.rows.get(key)
+        if isinstance(row, list) and len(row) == 2 and row[0] == fingerprint and isinstance(row[1], dict):
+            self.used[key] = row
+            return row[1]
+        self.read_count += 1
+        value = read_json(path)
+        if (replaced_only or time.time() - info.st_mtime > self.RACY) and value:
+            self.used[key] = [fingerprint, value]
+        else:
+            self.used.pop(key, None)
+        return value
+
+    def save(self):
+        """Keep what this round used: a key nothing names any more ages out."""
+        if not self.read_count and self.used.keys() == self.rows.keys():
+            return  # Every file was remembered: the index is already right.
+        with contextlib.suppress(OSError):
+            atomic_json(self.path, dict(sha256=self._digest(self.used), rows=self.used))
+
+
+def private_mapping(private, key, known, remembered=None):
     if key not in known:
-        known[key] = read_json(private / "outputs/TauCeti" / (key + ".json"))
+        path = private / "outputs/TauCeti" / (key + ".json")
+        known[key] = read_json(path) if remembered is None else remembered.read(path)
     return known[key]
 
 
 def hydrate(
-    entry, private, input_hash, *, private_mappings=None, report=None, guard=None, refused=None, ci_outputs=None
+    entry,
+    private,
+    input_hash,
+    *,
+    private_mappings=None,
+    report=None,
+    guard=None,
+    refused=None,
+    ci_outputs=None,
+    remembered=None,
 ):
-    row = read_json(entry / "entry.json")
+    path = entry / "entry.json"
+    row = read_json(path) if remembered is None else remembered.read(path, replaced_only=True)
     names = list(dict.fromkeys(descriptions(row["data"])))
     try:
         if not all(stat.S_ISREG((entry / name).lstat().st_mode) for name in names):
@@ -304,7 +382,7 @@ def hydrate(
     desired = dict(schemaVersion=SCHEMA, service=None, data=row["data"])
     keys = input_hash if isinstance(input_hash, list) else [input_hash]
     known = {} if private_mappings is None else private_mappings
-    changed = [key for key in keys if private_mapping(private, key, known) != desired]
+    changed = [key for key in keys if private_mapping(private, key, known, remembered) != desired]
     from .canonical_store import Guard, fingerprint, rejected
 
     guard = Guard() if guard is None else guard
@@ -333,8 +411,113 @@ def hydrate(
         os.utime(entry / "entry.json", None)
 
 
+REVISION = re.compile(r"[0-9a-f]{40}")
+
+
+def foreign_inputs(download, cwd):
+    """Input hashes that only revisions on another Lean toolchain list.
+
+    The main warm-up fetches base-branch outputs under the base branch's toolchain, whose leantar
+    may write a format this checkout's cannot read (0.1.20 rejects 0.1.21 archives: "unrecognized
+    LGZ version"). Their input hashes cannot match this checkout's modules, so they stay private
+    downloads; after a rebase, Lake restores them with the matching toolchain."""
+    try:
+        own = (Path(cwd) / "lean-toolchain").read_text().strip()
+    except OSError:
+        return set()
+    paths = [p for p in (download / "revisions/TauCeti").glob("*.jsonl") if REVISION.fullmatch(p.stem)]
+    if not own or not paths:
+        return set()
+    try:
+        # One batch lookup: a revision this checkout lacks reports "missing".
+        out = subprocess.run(
+            ["git", "cat-file", "--batch"],
+            cwd=cwd,
+            input="".join(f"{p.stem}:lean-toolchain\n" for p in paths).encode(),
+            capture_output=True,
+            check=True,
+            timeout=60,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    foreign, native = set(), set()
+    for path in paths:
+        header, _, out = out.partition(b"\n")
+        parts = header.split()
+        toolchain = None
+        if len(parts) == 3:
+            size = int(parts[2])
+            toolchain, out = out[:size].decode(errors="replace").strip(), out[size + 1 :]
+        if toolchain is None:
+            continue  # A revision this checkout lacks proves neither toolchain.
+        try:
+            lines = path.read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            with contextlib.suppress(ValueError, TypeError, IndexError):
+                (native if toolchain == own else foreign).add(json.loads(line)[0])
+    return foreign - native
+
+
+SEED_PER_WALK = 2  # pool maps taken from each history walk the fetch will make
+SEED_RECENT = 4  # newest pool maps, for a revision CI published after this host last fetched
+NAMED_ARCHIVE = re.compile(r'"([0-9a-f]{16}\.ltar)"')
+
+
+def named_archives(pool, cwd, env):
+    """The archive names this round's `lake cache get` can want, or None to seed every archive.
+
+    Seeding hard-links each candidate into a throwaway download directory, and the directory's
+    removal unlinks it again. Linking the whole pool (137,924 archives on tauchonki) cost 276,000
+    metadata operations a round, serialised on XFS's per-user quota record. The fetch only reads
+    archives that the revision map it picks names: the first published revision walking back from
+    HEAD, then from the base branch (`warm_host_build_caches`). Pool maps for the nearest revisions
+    on those walks name nearly all of them; the newest pool maps cover a revision CI published since
+    this host last fetched. An archive this misses is a download Lake makes, never a wrong result.
+    None (no git history, or no pool map on either walk) keeps the old seed of everything.
+    """
+    revisions = pool / "revisions/TauCeti"
+    maps = {p.stem: p for p in revisions.glob("*.jsonl") if REVISION.fullmatch(p.stem)}
+    if not maps:
+        return None
+    max_revs = env.get("LAKE_CACHE_MAX_REVS", "100")
+    count = [] if max_revs == "0" or not max_revs.isdigit() else [f"--max-count={max_revs}"]
+    chosen = []
+    for ref in ("HEAD", "origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")):
+        try:
+            walk = subprocess.run(["git", "rev-list", *count, ref], cwd=cwd, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if walk.returncode != 0:
+            continue
+        hits = [maps[revision] for revision in walk.stdout.split() if revision in maps]
+        chosen.extend(hits[:SEED_PER_WALK])
+    if not chosen:
+        return None
+    chosen.extend(sorted(maps.values(), key=revision_mtime, reverse=True)[:SEED_RECENT])
+    names = set()
+    for path in dict.fromkeys(chosen):
+        try:
+            names.update(NAMED_ARCHIVE.findall(path.read_text()))
+        except FileNotFoundError:
+            continue  # Another preparation trimmed this revision hint.
+    return names
+
+
 def expand(
-    download, private, cwd, env, pool, report, *, manifest=None, private_mappings=None, deadline=None, ci_outputs=None
+    download,
+    private,
+    cwd,
+    env,
+    pool,
+    report,
+    *,
+    manifest=None,
+    private_mappings=None,
+    deadline=None,
+    ci_outputs=None,
+    remembered=None,
 ):
     """Expand and hydrate every selected archive, or raise: partial hydration is not a fallback.
 
@@ -342,8 +525,11 @@ def expand(
     entry this round needs, and a dead holder releases its lock. Only an explicit ``deadline``
     (tests) bounds the wait; the round's hard cap bounds it otherwise."""
     grouped = {}
+    foreign = foreign_inputs(download, cwd)
+    report["foreign_toolchain"] = len(foreign)
     for input_hash, archive in entries(download, manifest):
-        grouped.setdefault(archive, []).append(input_hash)
+        if input_hash not in foreign:
+            grouped.setdefault(archive, []).append(input_hash)
     pending = [(inputs, archive) for archive, inputs in grouped.items()]
     if not pending:
         return
@@ -369,6 +555,7 @@ def expand(
                     guard=guard,
                     refused=refused,
                     ci_outputs=ci_outputs,
+                    remembered=remembered,
                 )
                 report["hits"] += 1
 
@@ -506,6 +693,7 @@ def expand(
                         guard=guard,
                         refused=refused,
                         ci_outputs=ci_outputs,
+                        remembered=remembered,
                     )
                     report["expanded"] += 1
                     completed += 1
@@ -513,7 +701,7 @@ def expand(
         raise Unavailable(f"expanded {completed} of {len(pending)} selected archives")
 
 
-def transfer(download, private, seeded=(), *, manifest=None, private_mappings=None, guard=None):
+def transfer(download, private, seeded=(), *, manifest=None, private_mappings=None, guard=None, remembered=None):
     """Preserve downloads on unsupported toolchains, without linking mutable metadata."""
     manifest = mappings(download) if manifest is None else manifest
     known = {} if private_mappings is None else private_mappings
@@ -540,7 +728,7 @@ def transfer(download, private, seeded=(), *, manifest=None, private_mappings=No
                 shutil.copyfile(source, target)
                 continue
             key = source.stem if source.parent == download / "outputs/TauCeti" else None
-            before = private_mapping(private, key, known) if key in manifest else read_json(target)
+            before = private_mapping(private, key, known, remembered) if key in manifest else read_json(target)
             if directory == "outputs" and isinstance(before.get("data"), dict):
                 try:
                     descriptions(before["data"])
@@ -664,16 +852,23 @@ def preparation(cwd, env, *, refetch=None, report=None):
         seeded = set()
         seed_started = clock()
         try:
-            for source in (pool / "archives", private / "artifacts"):
-                for path in source.glob("*.ltar"):
-                    if path.name in seeded:
-                        continue
-                    try:
-                        if ARTIFACT.fullmatch(path.name) and not path.is_symlink():
-                            link(path, download / "artifacts" / path.name)
-                            seeded.add(path.name)
-                    except FileNotFoundError:
-                        continue  # Pool GC won the race; native Lake can fetch this file.
+            wanted = named_archives(pool, cwd, env)
+            report["seed_selection"] = "all" if wanted is None else "named"
+            sources = (pool / "archives", private / "artifacts")
+            candidates = (
+                (path for source in sources for path in source.glob("*.ltar"))
+                if wanted is None
+                else (source / name for name in sorted(wanted) for source in sources)
+            )
+            for path in candidates:
+                if path.name in seeded:
+                    continue
+                try:
+                    if ARTIFACT.fullmatch(path.name) and not path.is_symlink():
+                        link(path, download / "artifacts" / path.name)
+                        seeded.add(path.name)
+                except FileNotFoundError:
+                    continue  # Pool GC won the race, or this source lacks it; Lake can fetch it.
             # Reuse only the host-owned immutable revision maps, never agent-created metadata.
             revisions = pool / "revisions/TauCeti"
             recent = sorted(revisions.glob("*.jsonl"), key=revision_mtime, reverse=True)[:64]
@@ -700,9 +895,17 @@ def preparation(cwd, env, *, refetch=None, report=None):
                 manifest = mappings(download)
                 report["mappings"] = len(manifest)
             private_mappings = {}
+            remembered = Remembered(private)
             try:
                 with measured(report, "transfer"):
-                    transfer(download, private, seeded, manifest=manifest, private_mappings=private_mappings)
+                    transfer(
+                        download,
+                        private,
+                        seeded,
+                        manifest=manifest,
+                        private_mappings=private_mappings,
+                        remembered=remembered,
+                    )
             except Exception as error:
                 if ready:
                     raise Unavailable(f"expanded cache transfer failed: {type(error).__name__}: {error}") from error
@@ -731,6 +934,7 @@ def preparation(cwd, env, *, refetch=None, report=None):
                                 private_mappings=private_mappings,
                                 deadline=deadline,
                                 ci_outputs=ci_outputs,
+                                remembered=remembered,
                             )
                     except CorruptArchive as error:
                         # A stale local .ltar must not poison every future round. Detach
@@ -750,7 +954,14 @@ def preparation(cwd, env, *, refetch=None, report=None):
                             manifest = mappings(download)
                             report["mappings"] = len(manifest)
                         with measured(report, "transfer"):
-                            transfer(download, private, seeded, manifest=manifest, private_mappings=private_mappings)
+                            transfer(
+                                download,
+                                private,
+                                seeded,
+                                manifest=manifest,
+                                private_mappings=private_mappings,
+                                remembered=remembered,
+                            )
                         with measured(report, "expand_hydrate"):
                             expand(
                                 download,
@@ -763,6 +974,7 @@ def preparation(cwd, env, *, refetch=None, report=None):
                                 private_mappings=private_mappings,
                                 deadline=deadline,
                                 ci_outputs=ci_outputs,
+                                remembered=remembered,
                             )
                     with measured(report, "ci_disagreeing"):
                         drop_disagreeing_traces(cwd, ci_outputs, report)
@@ -772,8 +984,12 @@ def preparation(cwd, env, *, refetch=None, report=None):
                     # Partial hydration would leave Lake unpacking private copies (case b).
                     raise Unavailable(f"expanded cache preparation failed: {type(error).__name__}: {error}") from error
                 finally:
+                    remembered.save()
+                    report["json_read"] = remembered.read_count
+                    report["json_remembered"] = len(remembered.used)
                     finish(pool, private, report, started, env, warm_env)
             else:
+                remembered.save()
                 finish(pool, private, report, started, env, warm_env)
 
 

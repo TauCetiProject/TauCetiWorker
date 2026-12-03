@@ -134,6 +134,9 @@ controller uses those alone for classification and hands the rest to the repair 
 finalizer exits nonzero after it posts a failed `build` status, so once that status is bound to the
 run the finalizer's own finding is ignored: a bound `build=failure` with no other infrastructure
 finding is a source failure, repaired from the parsed findings or, when none parse, from the status.
+The exception is the finalizer's `sandboxed merge-group build did not complete`, which it posts when the
+`sandboxed-build` job produced no build-state (its runner died, or the job was cancelled or skipped
+before its report step): that status is no verdict, so it is infrastructure and retried.
 
 ## Admission: how approvals arrive
 
@@ -468,8 +471,8 @@ traceback logged. Workers push their result chain to the task's `submission_ref`
   observation feed; TauCetiReview's `runner/backend.py` reads `batch_ids`, `batches` (with `base`,
   `state` in `waiting`/`running`, `members`), `held` and `outcomes`, and requires
   `batch_ids == [b.id for b in batches]`; both hold. `work_units.py` links to
-  `https://bors.taucetiproject.org/batches/<id>` in a prompt, which the queue does not serve (text
-  in an agent prompt, not a read).
+  `https://bors.taucetiproject.org/batches/<id>` in a prompt; the queue answers that path with a
+  redirect to the batch's live view, `https://taucetiproject.org/ci/#queue?batch=<id>`.
 - The controller's `dispatch_candidate` port passes `members` as PR numbers; Bors's payload carries
   `{pr, head_sha}`. The adapter emits `{pr}` for bare numbers and `{pr, head_sha}` for mappings, and
   `pr-build.yml` only forwards the list to CI telemetry (`BORS_MEMBERS`), so CI is unaffected; for
