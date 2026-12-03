@@ -2766,7 +2766,7 @@ class Quota:
             os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip() and route == "environment"
         ):
             return None
-        if route == "environment":
+        if route == "environment" and sys.platform == "darwin":
             if problem := claude_file_store_problem(os.environ):
                 return problem
             if problem := claude_saved_api_key_problem(os.environ.get("CLAUDE_CONFIG_DIR")):

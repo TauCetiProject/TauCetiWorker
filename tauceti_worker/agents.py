@@ -1178,7 +1178,8 @@ def prompt_on_stdin(prompt: str, profile: AuthoringProfile | str) -> bool:
 def validate_host_agent_credentials(profile: AuthoringProfile | str, env: dict) -> None:
     """Recheck the selected native Claude file at launch; argv inspection remains side-effect free."""
     if (
-        _authoring_profile(profile).provider != "claude"
+        sys.platform != "darwin"
+        or _authoring_profile(profile).provider != "claude"
         or claude_usage_credentials() is None
         or env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
         or env.get("TAUCETI_CLAUDE_BILLING") == "api"
@@ -1196,8 +1197,6 @@ def validate_host_agent_credentials(profile: AuthoringProfile | str, env: dict) 
         raise NoProgress(problem)
     if problem := claude_saved_api_key_problem(env.get("CLAUDE_CONFIG_DIR")):
         raise NoProgress(problem)
-    if sys.platform != "darwin":
-        return
     directory = Path(env["CLAUDE_CONFIG_DIR"]) if env.get("CLAUDE_CONFIG_DIR") else Path.home() / ".claude"
     if problem := claude_file_credential_problem(directory / ".credentials.json", renewable=False):
         raise NoProgress(problem)
