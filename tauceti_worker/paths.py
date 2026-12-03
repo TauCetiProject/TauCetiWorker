@@ -49,17 +49,25 @@ DATA_PARTS = ("state", "checkouts", "logs", "host-repositories")
 FLEET_RUNTIMES = "worker-runtimes"
 
 
-def fleet_data_root() -> Path | None:
-    """The fixed data root of a Fleet-installed worker, or None outside Fleet.
+def fleet_dir() -> Path | None:
+    """The Fleet installation that staged this worker runtime, or None outside Fleet.
 
-    Fleet stages each worker revision as a virtualenv under <fleet>/worker-runtimes/<revision>/;
-    every revision shares <fleet>/worker-data/root, so switching revisions never moves data."""
+    Fleet stages each worker revision as a virtualenv under <fleet>/worker-runtimes/<revision>/,
+    and may delete a revision once it is no longer pinned."""
     if not INSTALLED:
         return None
     for parent in HERE.parents:
         if parent.parent.name == FLEET_RUNTIMES:
-            return parent.parent.parent / "worker-data" / "root"
+            return parent.parent.parent
     return None
+
+
+def fleet_data_root() -> Path | None:
+    """The fixed data root of a Fleet-installed worker, or None outside Fleet.
+
+    Every revision shares <fleet>/worker-data/root, so switching revisions never moves data."""
+    fleet = fleet_dir()
+    return None if fleet is None else fleet / "worker-data" / "root"
 
 
 def virtualenv_of(path: Path) -> Path | None:
@@ -103,6 +111,20 @@ def refuse_virtualenv_data_root(root: Path | None = None, *, warn: bool = True) 
             warn_red(f"worker data {part} is inside the virtualenv {venv}; move it out of the runtime")
 
 
+# macOS's own agents, which run as the user but never hold worker files. psutil reports some failed
+# proc_pidinfo reads as RuntimeError; only these processes may be skipped when that happens.
+PLATFORM_EXECUTABLES = ("/System/", "/usr/libexec/", "/usr/bin/login")
+
+
+def platform_process(process) -> bool:
+    """Whether a psutil process runs one of macOS's own executables. Unknown is not."""
+    try:
+        exe = process.exe()
+    except Exception:  # psutil.Error, OSError or RuntimeError; psutil may not be importable here
+        return False
+    return isinstance(exe, str) and exe.startswith(PLATFORM_EXECUTABLES)
+
+
 def held_lock_files() -> set[tuple[int, int]] | None:
     """(st_dev, st_ino) of files that are locked (Linux) or open (macOS) right now, or None.
 
@@ -139,6 +161,10 @@ def held_lock_files() -> set[tuple[int, int]] | None:
             continue
         except psutil.Error:
             continue  # system agents; worker processes are always inspectable
+        except RuntimeError:  # a failed macOS proc_pidinfo read
+            if platform_process(process):
+                continue
+            return None  # an unread worker may hold the lock; unknown, not free
         for item in files:
             try:
                 info = os.stat(item.path)

@@ -33,6 +33,8 @@ admission_source = "policy"
 admission_lean_root = "TauCeti"
 admission_rubrics = "correctness,reuse,scope,attribution,api-design,generality,placement,naming,documentation,proof-quality"
 # admission_extra_files = ""   # additional explicitly allowed repository paths, comma separated
+# Accounts whose Mathlib bump repairs the server pushes with the App (docs/queue/bump-push.md).
+# bump_push_logins = "tauceti-ai-for-science"
 
 # Initial runtime controls: `serve` seeds the store with these (and `publication_enabled` above)
 # only for keys the store has no value for, or whose stored value is an earlier seed from this file.

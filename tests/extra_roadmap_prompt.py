@@ -2,6 +2,9 @@
 """--extra-roadmap-prompt / extra_roadmap_prompt: validation, env propagation, prompt rendering, and worker specs,
 without GitHub or model access."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import os
 import sys
 import tempfile
@@ -71,6 +74,7 @@ try:
     os.environ["TAUCETI_RESPECT_CLAIMS"] = "false"  # no intentions-board call
     os.environ["TAUCETI_ROADMAP_SKIP"] = "Algebra"
     tc.work_units.ensure_fork = lambda: "alice/TauCeti"
+    tc.work_units.claims_repo = lambda: "alice/TauCeti"
     tc.work_units.avoid_list = lambda *_args: "none"
     tc.work_units.fetch_ref = lambda repo, dest: Path(dest).mkdir(parents=True, exist_ok=True) or True
     tc.work_units.prepare_checkout = lambda cfg, **_: True

@@ -95,6 +95,31 @@ reports whether the Bubble and Incus executables are present; the round prefligh
 checks the Bubble version and capabilities. `TAUCETI_BUBBLE` overrides the
 executable, and `TAUCETI_BUBBLE_HOME` overrides the private Bubble home.
 
+### Restricted Incus projects
+
+A user in the `incus` group is served by `incus-user` and gets a restricted
+project of their own, without the root-equivalent access `incus-admin` grants.
+Such a project accepts a disk device only when its source lies under the
+project's allowed paths (the user's home directory, for a project `incus-user`
+creates) and is reached without crossing an absolute symlink. On Linux the worker hands
+Bubble every explicit mount by its resolved host path, so the roadmap and review-engine
+checkouts, which are links into the shared repository store, arrive as the
+snapshots they point to. Container paths and read/write modes are preserved.
+Darwin host paths keep their original spelling because resolving `/tmp` or
+`/var` to `/private` paths may change what the Colima VM can access.
+
+What the worker mounts must itself sit under an allowed path: its state and
+data directories, the Python environment it is installed in,
+`TAUCETI_GITHUB_SHARED_DIR`, `TAUCETI_SHARED_REPOSITORIES_DIR` and a
+`TAUCETI_REVIEW_ENGINE_DIR` checkout. With
+`TAUCETI_VERIFY_HELPER=1`, set `TAUCETI_VERIFY_CACHE_DIR` as well, because its
+default is under `/tmp`.
+
+The worker changes no ownership or permissions for the container. Connecting
+the container to the project's bridge and mapping the host user onto the
+container's `user`, so that private files mounted from the host stay readable
+inside, are Bubble's part.
+
 ## OpenRouter agents
 
 `--agent deepseek|minimax` runs in the bubble too. The image ships
@@ -111,6 +136,37 @@ and download domains. TauCeti snapshots either the selected `KIRO_API_KEY` or
 the browser-login SQLite database into the read-only round mount; Kiro receives
 a private, writable copy inside the disposable container. Other provider
 credentials do not cross the boundary.
+
+## Antigravity (`agy`)
+
+`--agent agy` runs in Bubble too, with the same exact-model access check as
+host mode. TauCeti mounts the host Linux ELF `agy` binary read-only into the
+container and allowlists only Antigravity's three Cloud Code / Jetski
+inference endpoints (`daily-cloudcode-pa.googleapis.com`,
+`cloudcode-pa.googleapis.com`, `jetski-webchannel.googleapis.com`) with
+`--allow-domain`. Neither `oauth2.googleapis.com` nor `www.googleapis.com`,
+nor host D-Bus sockets, personal conversations, or other providers' credentials
+enter the container.
+
+On Linux, the operator's real OAuth token stays strictly in host memory: a
+host-side Unix-socket proxy terminates TLS for `CONNECT oauth2.googleapis.com:443`
+using an ephemeral per-round CA (private keys deleted from disk immediately
+after loading), validates a per-round placeholder `refresh_token`, substitutes
+the real `refresh_token` on the host, and returns only short-lived access
+tokens. It also handles strictly read-only `GET /oauth2/v2/userinfo` calls on
+`www.googleapis.com:443` for `agy`'s eligibility check while rejecting all other
+`www.googleapis.com` endpoints (including Drive uploads). On macOS and other
+non-Linux hosts (where virtio-fs cannot pass Unix sockets into the VM), the
+host keeps the same `refresh_token` and `/token` + `userinfo` policy in memory
+and serves it over a per-round file-mailbox RPC (`inbox:rw` and `outbox:ro`)
+paired with an in-container ephemeral-CA TLS bridge, deleting transient
+access-token replies immediately after delivery. Neither `refresh_token` nor
+allowlist entries for `oauth2.googleapis.com` or `www.googleapis.com` enter the
+container on any platform.
+For authoring sessions, a `PreToolUse` hook (`agy_oauth_proxy.py scrub-hook`)
+strips proxy and CA environment variables from child commands (`lake`, `curl`,
+etc.), while Bubble reviews rely on `TauCetiReview`'s kernel Landlock +
+seccomp-BPF `PreToolUse` sandbox when `TAUCETI_AGY_DISABLE_INNER_SANDBOX=1`.
 
 ## macOS Claude credentials
 

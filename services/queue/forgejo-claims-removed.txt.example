@@ -1,0 +1,11 @@
+# Forgejo accounts kept out of the claims-writers team, which grants code write on
+# TauCetiProject/tauceti-claims, the lease repository (docs/forgejo-worker.md, "Claim access for
+# contributor fleets"). tauceti_queue.forgejo_claims_access removes anyone listed here from the team
+# within ten minutes. One Forgejo login (case-insensitive) or numeric Forgejo user ID per line;
+# `#` starts a comment. Add an account here to withdraw its lease access after abuse.
+#
+# Internal service accounts that never take leases. tauceti-mirror-reader is deliberately read-only.
+tauceti-main-sync
+tauceti-mirror-reader
+tauceti-pr-smoke
+tauceti-team-sync

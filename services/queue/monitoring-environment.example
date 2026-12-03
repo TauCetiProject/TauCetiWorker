@@ -5,3 +5,8 @@
 # standard repair task roots; list here any others whose history should stay visible, such as the
 # task roots of workers retired from another host.
 #TAUCETI_QUEUE_MONITORING_ARGS=--worker-root /home/kim/TauCetiQueue-data/legacy-chungus2/repair
+
+# Zulip configuration for the publisher's alert when no snapshot has committed for 30 minutes, and
+# its recovery message (docs/queue/monitoring.md): the controller's progress-alert file, mode 0600.
+# Unset, both go only to the journal.
+#TAUCETI_QUEUE_PROGRESS_ALERT_ZULIP_CONFIG=/home/kim/.config/tauceti-queue/zulip.json

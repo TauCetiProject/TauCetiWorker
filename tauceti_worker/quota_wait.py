@@ -17,6 +17,7 @@ from .quota import (
     Quota,
     _cooldown_left,
     _finite_num,
+    claude_usage_credentials,
 )
 from .runtime_status import report_runtime
 
@@ -78,6 +79,13 @@ def observe(
             account = q._claude_account_key(oauth)
             token_fp = fp
             directories = [source / ".tauceti-quota" / "usage", q._claude_usage_fallback()]
+        elif provider == "agy":
+            if not credential_data:
+                return None
+            fp = q._agy_fp()
+            token_fp = fp
+            account = fp
+            directories = [q.cache_dir]
         else:
             auth = credential_data
             token = ((auth or {}).get("tokens") or {}).get("access_token")
@@ -123,6 +131,11 @@ def observe(
                 if cached is not None:
                     has_cache = True
                     headroom |= q._from_cached_claude(cached)[0].available
+            elif provider == "agy":
+                cached = q._cached_agy(fp)
+                if cached is not None:
+                    has_cache = True
+                    headroom |= q._agy_from_payload(*cached).available
             else:
                 cached = q._cached_codex(fp)
                 if cached is not None:
@@ -207,7 +220,8 @@ class QuotaWait:
             if self.context.get("directory") is not None:
                 quota._wait_cache_directory = self.context["directory"]
             # Cache-only macOS observations must not introduce Keychain polling.
-            if sys.platform == "darwin" and "claude" not in due and self.identities.get("claude"):
+            keychain = sys.platform == "darwin" and claude_usage_credentials() is None
+            if keychain and "claude" not in due and self.identities.get("claude"):
                 oauth = self.identities["claude"]
                 quota._claude_creds = lambda: (oauth, True)
                 quota._refresh_claude_credential = lambda **_kw: False

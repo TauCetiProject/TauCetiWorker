@@ -25,6 +25,33 @@ class RunDeleted(EvidenceUnavailable):
 
 
 @dataclass(frozen=True)
+class LateRun:
+    """An owned run of an attempt the controller had stopped waiting for (decision 304).
+
+    `owner` says whether it is the run the ledger selected as the attempt's owner; only that run can
+    carry the attempt's verified `result`, read exactly as `SourceCandidateCI.observe` reads it."""
+
+    attempt: dict
+    run: object
+    owner: bool
+    result: dict | None = None
+
+
+# Live run statuses, best first: a run already building is further along than one still queued.
+_LIVE_RANK = {"in_progress": 0, "queued": 1}
+
+
+def live_rank(run):
+    """Sort key putting the run furthest along first: in progress before queued, then the one that
+    started (or was created) earliest. `None` for a run that is not live."""
+    if run.status not in _LIVE_RANK:
+        return None
+    when = run.started_at if run.status == "in_progress" else None
+    when = when if when is not None else run.created_at
+    return (_LIVE_RANK[run.status], float("inf") if when is None else when, int(run.run_id))
+
+
+@dataclass(frozen=True)
 class SourceDispatch:
     frozen: object
     execution: object = field(repr=False)
@@ -168,34 +195,113 @@ class SourceCandidateCI:
         execution = cc.RepositoryIdentity.parse(binding["execution"])
         return self.execution.cancel(execution, run_id, request_digest=request["request_digest"], proof=proof)
 
-    def live_attempt(self, attempts, *, discover_completed=False):
+    def live_attempt(self, attempts, *, discover_completed=False, exclude_runs=frozenset()):
+        """The attempt and live owned run furthest along (`live_rank`), or `None` when none is live.
+
+        Every attempt is looked at, not only the newest: when GitHub creates runs late several
+        attempts of one tip can have live runs, and the one already building is the one to keep. Runs
+        in `exclude_runs` (being cancelled) are never returned. A run or attempt that cannot be read
+        is skipped while another verified live run is found; with none, its error is raised."""
+        live, failure = [], None
         for attempt in reversed(attempts):
             if attempt["cancelled_at"] is not None:
                 continue
             if attempt["dispatch_state"] not in {"accepted", "sending", "uncertain"}:
                 continue
-            frozen = self.ledger.load(attempt["id"])
-            known = self.ledger.owned_runs(attempt["id"])
-            for row in known:
-                run = self._status(frozen, row["run_id"])
+            try:
+                runs, error = self._live_runs(attempt, discover_completed, exclude_runs)
+            except Exception as caught:  # noqa: BLE001 - raised below unless a verified live run was found
+                runs, error = [], caught
+            live.extend((attempt, run) for run in runs)
+            failure = failure or error
+        if not live:
+            if failure is not None:
+                raise failure
+            return None
+        # `live` is newest attempt first; `min` keeps the first of equal ranks.
+        return min(live, key=lambda pair: live_rank(pair[1]))
+
+    def _live_runs(self, attempt, discover_completed, exclude_runs):
+        """The attempt's live owned runs not in `exclude_runs`, and the first error reading any run."""
+        frozen = self.ledger.load(attempt["id"])
+        failure = None
+
+        def live(rows):
+            nonlocal failure
+            found = []
+            for row in rows:
+                if row["run_id"] in exclude_runs:
+                    continue
+                try:
+                    run = self._status(frozen, row["run_id"])
+                except Exception as error:  # noqa: BLE001 - one unreadable run hides no other
+                    failure = failure or error
+                    continue
                 if run is not None and run.status in {"queued", "in_progress"}:
-                    return attempt, run
-            # Completed owned attempts need no historical full-repository scan
-            # on every automatic retry. An explicit operator retry additionally
-            # discovers late duplicates; background cleanup is a separate gate.
-            if known and not discover_completed:
+                    found.append(run)
+            return found
+
+        known = self.ledger.owned_runs(attempt["id"])
+        found = live(known)
+        if found:
+            return found, failure
+        # Completed owned attempts need no historical full-repository scan
+        # on every automatic retry. An explicit operator retry additionally
+        # discovers late duplicates; background cleanup is a separate gate.
+        if known and not discover_completed:
+            return [], failure
+        # A complete listing with no owner and nothing live does not block
+        # a resend: nothing is running that a new dispatch would duplicate.
+        if self._discover(frozen):
+            raise EvidenceUnavailable("source dispatch ownership cannot be completely reconciled")
+        # A duplicate event can produce several valid runs. A completed
+        # selected owner does not authorize cancelling another live run.
+        return live(self.ledger.owned_runs(attempt["id"])), failure
+
+    def late_runs(self, attempts):
+        """Every owned run GitHub has created for `attempts`, attempts the controller closed or set
+        aside before their runs appeared (decision 304).
+
+        Ownership is established exactly as for a current attempt: discovery records a run only with
+        a verified request receipt or result artifact for the attempt's frozen request (`_discover`,
+        `RequestLedger.record_owned_run`), and a run whose title merely matches is never returned. A
+        completed owner run carries its verified result, read through `observe`. An attempt whose runs
+        cannot be read is left out of this scan; nothing here grants a landing."""
+        found = []
+        for attempt in attempts:
+            try:
+                frozen = self.ledger.load(attempt["id"])
+                # Every scan lists again: GitHub can create another run for the same dispatch later.
+                # An incomplete listing still leaves the runs already proven ours to act on.
+                self._discover(frozen)
+                owner = self.ledger.owner_run(attempt["id"])
+                runs = []
+                for row in self.ledger.owned_runs(attempt["id"]):
+                    run = self._status(frozen, row["run_id"])
+                    if run is None:
+                        continue
+                    result = None
+                    if row["run_id"] == owner and run.status == "completed":
+                        observation = self.observe(attempt["id"])
+                        if observation.run.run_id != owner:
+                            continue
+                        run, result = observation.run, observation.result
+                    runs.append(LateRun(attempt, run, row["run_id"] == owner, result))
+            except (EvidenceUnavailable, ValueError, OSError):
                 continue
-            # A complete listing with no owner and nothing live does not block
-            # a resend: nothing is running that a new dispatch would duplicate.
-            if self._discover(frozen):
-                raise EvidenceUnavailable("source dispatch ownership cannot be completely reconciled")
-            # A duplicate event can produce several valid runs. A completed
-            # selected owner does not authorize cancelling another live run.
-            for row in self.ledger.owned_runs(attempt["id"]):
-                run = self._status(frozen, row["run_id"])
-                if run is not None and run.status in {"queued", "in_progress"}:
-                    return attempt, run
-        return None
+            found.extend(runs)
+        return found
+
+    def late_pass_matches(self, attempt_id, head, members):
+        """Whether the attempt's frozen request is exactly `head` as it stands: the same batch, version,
+        tip and base, and the same accepted members. A late pass is adopted only then."""
+        request = self.ledger.load(attempt_id).request
+        return (request.batch_id, request.batch_version, request.head, request.base) == (
+            head["id"],
+            head["version"],
+            head["tip"],
+            head["base"],
+        ) and request.accepted_members == self.accepted(members)
 
     def verify_promotion(self, attempt_id, members, source):
         frozen = self.ledger.load(attempt_id)

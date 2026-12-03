@@ -19,9 +19,12 @@ def admission_reason(worker: str, *, env=None, now=None) -> str | None:
     path = env.get("TAUCETI_FLEET_ADMISSION_FILE")
     if not path:
         return None
-    now = time.time() if now is None else now
     try:
         policy = json.loads(Path(path).read_text())
+        # Sample the clock after the read: under disk or CPU contention the read
+        # can stall for seconds while the controller rewrites the policy, and an
+        # earlier sample makes the fresh expiry look like a future clock.
+        now = time.time() if now is None else now
         if not isinstance(policy, dict):
             raise ValueError("invalid policy")
         expires = policy["expires_at"]
@@ -49,19 +52,21 @@ def admission_reason(worker: str, *, env=None, now=None) -> str | None:
 _CURRENT_UNIT = None
 
 
-def roadmap_focus(worker: str, *, env=None, now=None) -> list[str]:
+def roadmap_focus(worker: str, *, env=None, now=None, draw=True) -> list[str]:
     """Read optional, live roadmap steering for this slot. Admission remains independent.
 
     Older controllers have no focus field; malformed or stale steering falls back
     to ordinary selection. It must never pause reviews, repairs, or admissions.
+    `draw=False` answers whether the slot may be focused at all: the fractional slot
+    counts without its per-round draw.
     """
     env = os.environ if env is None else env
     path = env.get("TAUCETI_FLEET_ADMISSION_FILE")
     if not path:
         return []
-    now = time.time() if now is None else now
     try:
         policy = json.loads(Path(path).read_text())
+        now = time.time() if now is None else now  # after the read, as in admission_reason
         expires = policy["expires_at"]
         focus = policy.get("roadmap_focus", {})
         areas = focus.get("areas", [])
@@ -79,7 +84,7 @@ def roadmap_focus(worker: str, *, env=None, now=None) -> list[str]:
                 worker == focus.get("fractional_worker")
                 and type(fractional_percent) is int
                 and 0 < fractional_percent < 100
-                and random.randrange(100) < fractional_percent
+                and (not draw or random.randrange(100) < fractional_percent)
             ):
                 return sorted(set(areas))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):

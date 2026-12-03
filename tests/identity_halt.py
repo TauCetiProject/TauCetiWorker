@@ -4,6 +4,9 @@
 All GitHub calls hit a temporary fake gh executable; no real credentials or network are used.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import io
 import json
@@ -331,7 +334,7 @@ class IdentityHaltTests(unittest.TestCase):
             timeout=60,
         )
         self.assertEqual(repeat.returncode, 0, repeat.stderr)
-        self.assertIn(f"no halt file at {record}", repeat.stdout)
+        self.assertIn(f"no halt file at {record.resolve()}", repeat.stdout)
         self.assertTrue(other.exists())
 
     def test_workers_clear_halt_ignores_another_configurations_status(self):

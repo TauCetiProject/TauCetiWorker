@@ -101,6 +101,13 @@ git pull
 docker compose up -d --build
 ```
 
+This is also how a deployment picks up a moved agent client pin. The
+Dockerfile installs fixed versions of Claude Code, Codex and Kiro at build time
+and disables Claude Code's automatic updater. When a pin moves on main (for
+example, a Claude Code release that a new model requires), run both commands
+above to rebuild the image and recreate the containers; `docker compose restart`
+alone does not pick up a new image or client pin.
+
 To erase credentials, checkouts, caches, logs, and worker state:
 
 ```bash
