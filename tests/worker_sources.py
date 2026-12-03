@@ -71,6 +71,32 @@ class Sources(unittest.TestCase):
             with self.assertRaises(OSError):
                 load_source()
 
+    def test_native_branch_leases_use_the_shared_lease_repository(self):
+        from tauceti_tools import claims
+
+        from tauceti_worker.source_claims import lease
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        self.source.api.repository.side_effect = lambda ref: {"id": 11, "full_name": ref.name}
+        with patch("tauceti_tools.claims.ForgejoGitClaim") as claim, patch.dict(os.environ):
+            os.environ.pop("TAUCETI_FORGEJO_CLAIM_REPO", None)
+            lease(self.source, self.cfg, "branch/5")
+            self.assertEqual(claim.call_args.args[0], self.identity, "other content repositories lease in themselves")
+            tauceti = RepositoryIdentity(RepositoryRef(self.repo.forge, "TauCetiProject/TauCeti"), 1)
+            self.source.identity = tauceti
+            lease(self.source, self.cfg, "branch/5")
+        shared = RepositoryIdentity(RepositoryRef(self.repo.forge, "TauCetiProject/tauceti-claims"), 11)
+        self.assertEqual(claim.call_args.args[0], shared, "as the review engine's leases")
+        self.assertEqual(claim.call_args.kwargs["source"], tauceti, "the key stays qualified by the PR's repository")
+        self.assertEqual(claim.call_args.kwargs["legacy"], tauceti, "old clients' leases in TauCeti are still read")
+        self.assertEqual(claim.call_args.kwargs["cache_base"], self.cfg.state / "claims")
+        claims._lease_repository_ids.clear()
+        self.source.api.repository.side_effect = OSError("unreachable")
+        unavailable = lease(self.source, self.cfg, "branch/5")
+        self.assertEqual(unavailable.acquire(), 2, "an unreachable lease repository is an unavailable lease")
+        self.assertIn("lease repository unavailable", unavailable.last_error)
+
     def test_native_author_claim_uses_shared_github_namespace_resolution(self):
         from tauceti_worker.source_claims import main
 
