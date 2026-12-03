@@ -366,21 +366,51 @@ class IdentityHaltTests(unittest.TestCase):
         self.assertTrue(records["a"].exists())
         self.assertFalse(records["b"].exists())
 
-    def test_loop_stops_without_backoff(self):
+    def run_loop(self, rounds):
         args = cli.build_parser().parse_args(["work", "--agent", "claude", "--claude-billing", "api", "--loop"])
         states = []
         with (
-            patch.dict(os.environ, {"TAUCETI_USE_BUDGET": "0", "TAUCETI_GITHUB_STATE_URL": "https://fixture.invalid"}),
+            patch.dict(
+                os.environ,
+                {
+                    "TAUCETI_USE_BUDGET": "0",
+                    "TAUCETI_GITHUB_STATE_URL": "https://fixture.invalid",
+                    "TAUCETI_WORKER_ID": "w1",
+                },
+            ),
             patch.object(loop, "api_mode", return_value=True),
             patch.object(loop, "github_budget", return_value={}),
-            patch.object(loop, "run_round_subprocess", return_value=EX_HALTED) as rounds,
+            patch.object(loop, "run_round_subprocess", side_effect=rounds) as child,
             patch.object(loop, "report_runtime", side_effect=lambda state=None, **_: states.append(state)),
             patch.object(loop.time, "sleep") as pause,
         ):
-            self.assertEqual(loop.cmd_loop(args, SimpleNamespace(wid="w1"), only=["fix"], agent="claude"), EX_HALTED)
-        rounds.assert_called_once()
-        pause.assert_not_called()
+            rc = loop.cmd_loop(args, SimpleNamespace(wid="w1"), only=["fix"], agent="claude")
+        return rc, child.call_count, pause.called, states
+
+    def record_halt(self):
+        self.halt.parent.mkdir(parents=True, exist_ok=True)
+        self.halt.write_text(json.dumps({"reason": "github:identity-mismatch", "detail": "bob", "at": "then"}))
+
+    def test_loop_stops_without_backoff(self):
+        def halted(_argv):
+            self.record_halt()
+            return EX_HALTED
+
+        rc, rounds, paused, states = self.run_loop(halted)
+        self.assertEqual((rc, rounds, paused), (EX_HALTED, 1, False))
         self.assertNotIn("backoff", states)
+
+    def test_loop_treats_an_unrecorded_status_84_as_a_failed_round(self):
+        answers = iter((EX_HALTED, None))
+
+        def round_child(_argv):
+            if next(answers) is None:
+                self.record_halt()
+            return EX_HALTED
+
+        rc, rounds, paused, states = self.run_loop(round_child)
+        self.assertEqual((rc, rounds, paused), (EX_HALTED, 2, True))
+        self.assertIn("backoff", states)
 
     def test_manager_leaves_a_halted_worker_stopped(self):
         config, state, runtime = self.root / "workers.toml", self.root / "workers", self.root / "run"

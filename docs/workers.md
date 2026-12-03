@@ -427,7 +427,9 @@ the time to `state/<worker-id>/halt.json`:
 ```
 
 It exits with status 84. Its loop ends without backoff or another round, and
-the manager leaves it stopped under every `restart` policy. The status record
+the manager leaves it stopped under every `restart` policy. A round that exits
+84 without that file (an agent or the review engine can use the status too) is
+an ordinary failed round. The status record
 carries `state = "halted"`, `halt_reason` (the reason above) and
 `failure_reason` (the description); `workers status` shows the worker as
 `halted` with that reason. While the file exists, `tauceti work` for that

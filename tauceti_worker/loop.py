@@ -33,6 +33,7 @@ from .constants import (
 from .fleet_capacity import admission_reason as fleet_admission_reason
 from .github import github_budget
 from .github_state import enabled as github_state_enabled
+from .identity import halt_file
 from .quota import Provider, Quota, _hours, _unavail_reason, claude_usage_credentials, quota_line
 from .quota_wait import QuotaWait
 from .round import run_round_subprocess
@@ -316,9 +317,14 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
             finally:
                 drain["in_round"] = False
             if rc == EX_HALTED:
-                # The round recorded why in halt.json; another round would ask the forge the same question.
-                log("round halted on a forge identity — stopping the loop")
-                return EX_HALTED
+                record = halt_file()
+                if record is not None and record.exists():
+                    # Another round would ask the forge the same question.
+                    log("round halted on a forge identity — stopping the loop")
+                    return EX_HALTED
+                # A round's agent or review engine can exit with this status too; only a record halts.
+                log(f"round exited {rc} without a halt record; treating it as a failed round")
+                rc = 1
             if drain["requested"]:
                 log(f"round finished (rc={rc}); restart requested, exiting at the round boundary")
                 raise _LoopDrained
