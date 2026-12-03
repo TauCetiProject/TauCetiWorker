@@ -446,6 +446,8 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_PACE_CLAUDE`, `TAUCETI_PACE_CODEX`, `TAUCETI_PACE_AGY` | _(unset)_ | Pacing curve for `--pace-claude` / `--pace-codex` / `--pace-agy`; unset or empty = that provider follows `TAUCETI_PACE`. |
 | `TAUCETI_STREAM` | — | `1` is the same as `--stream`. |
 | `TAUCETI_VERIFY_IMMUTABLE_INSTALLATIONS` | unset | JSON mapping of absolute resolved installation paths to publisher provenance tokens. Only validated read-only installations use compact cached identities; writable inputs retain full validation. See [verification](verification.md). |
+| `TAUCETI_VERIFY_LAZY_BUILD` | unset | `1` is the same as `tauceti verify --lazy-build`: fetch only the cache map and build the changed modules and their importers. See [verification](verification.md#lazy-build). |
+| `TAUCETI_VERIFY_LAZY_IDLE_S` | `1800` | Seconds of silent build log after which a lazy build is stopped as incomplete (`stalled`); `0` never. |
 | `TAUCETI_VERIFY_HELPER` | `0` | V0 dispatch remains the default. Set `1` only for an opt-in natural canary; helper CLI and receipts are available independently. Dispatch changes preserve running helpers and recovery jobs. |
 | `TAUCETI_VERIFY_CACHE_DIR` | actual host identity under `/tmp` | Shared immutable-installation identity cache; no verification admission limit. Bubble mounts it automatically. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude config/credential source (account switching; Bubble uses a private transient handoff on macOS). |
