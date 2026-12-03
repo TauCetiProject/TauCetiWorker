@@ -17,10 +17,11 @@ import time
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from tauceti_tools.forge import ForgeError
 
-from . import peer_claims, provider_pause
+from . import forge_lease_backoff, peer_claims, provider_pause
 from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
@@ -228,6 +229,19 @@ def _apply_build_affinity(w, sv, opts) -> None:
                 f"  {stage}: deferring {len(deferred)} PR(s) to the workers that built them "
                 f"(first refusal for {build_affinity.FIX_AFFINITY_GRACE_S // 60}m)"
             )
+
+
+def _native_forge() -> str | None:
+    """The host name of the native forge the round is working on, None on GitHub."""
+    from .worker_sources import current
+
+    source = current()
+    if source is None:
+        return None
+    try:
+        return urlsplit(source.repository.forge.url).hostname or None
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
 def _claim_scope(w) -> str:
@@ -948,6 +962,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
 
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
     review_pause = None  # the last pause state logged this round, so it is logged once
+    lease_backoff_logged = False  # likewise for a forge's review lease back-off
     for stage, c in cascade(
         sv,
         stages,
@@ -990,6 +1005,19 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             claim_collision = True
             declined.append((stage, c.pr))
             continue
+        if stage == "review" and not opts.dry_run and (forge := _native_forge()):
+            # A lease timeout on this forge pauses its reviews host-wide (forge_lease_backoff): skip
+            # them before the claim read below, which is itself a Git request to the overloaded forge.
+            # Counted as a collision, so the round goes on to other work or a short nap.
+            held = forge_lease_backoff.remaining(forge)
+            if held:
+                if not lease_backoff_logged:
+                    log(
+                        f"  review: {forge} review leases backing off host-wide, {held:.0f}s left; selecting other work"
+                    )
+                    lease_backoff_logged = True
+                claim_collision = True
+                continue
         if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
             # Settle a host-wide pause before the claim read below: that read is a GitHub Git
             # request, and a paused host would otherwise make one per review candidate per round.
@@ -2238,6 +2266,13 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
         if rc == REVIEW_PREPARATION_WAIT_EXIT:
             # A fetch/host outage is not a defect in the selected PR. Refresh
             # discovery on the next ordinary attempt, including a changed head.
+            forge = _native_forge()
+            if forge and forge_lease_backoff.claim_unavailable(logf):
+                pause = forge_lease_backoff.failed(forge, github_started)
+                if pause:
+                    log(
+                        f"  review #{pr}: {forge} review lease unavailable; host holds its {forge} reviews for {pause:.0f}s"
+                    )
             from .github_state import MAX_RETRY_AFTER
             from .state_repair import retry_key
 
@@ -2249,6 +2284,9 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
         if rc == 0:
             # Both changed and unchanged success prove the review is published.
             w.counters.write(errkey, 0)
+            if forge := _native_forge():
+                # The engine takes its lease before any outcome it exits 0 on.
+                forge_lease_backoff.succeeded(forge, github_started)
             clear_review_failure(w.cfg.state, pr)
             try:
                 result = json.loads(result_file.read_text())
