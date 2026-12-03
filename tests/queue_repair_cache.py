@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Idle retention preserves future cache hits and excludes live or ambiguous owners."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import sqlite3
@@ -14,6 +17,191 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tauceti_queue import repair_cache as cache
+
+
+class BatchPools(unittest.TestCase):
+    """Decision 202 a: every batch builds from a pool of its own, which collection removes once it is finished."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.shared = base / "shared"
+        self.worker = base / "repair"
+        self.database = base / "queue.db"
+        self.store = sqlite3.connect(self.database)
+        self.addCleanup(self.store.close)
+        self.store.execute("CREATE TABLE claims (task_id INTEGER, released_at REAL, expires_at REAL)")
+        self.store.execute("CREATE TABLE batches (id INTEGER PRIMARY KEY, state TEXT)")
+        self.store.commit()
+        self.environ = patch.dict(os.environ, {"TAUCETI_QUEUE_CACHE_ROOT": str(self.shared)})
+        self.environ.start()
+        self.addCleanup(self.environ.stop)
+
+    def batch(self, batch_id, state):
+        self.store.execute("INSERT OR REPLACE INTO batches VALUES (?, ?)", (batch_id, state))
+        self.store.commit()
+
+    def env(self, pool_root):
+        from tauceti_queue import repair
+
+        return repair.lake_env(self.worker, base_env={}, cache_root=pool_root)
+
+    def test_batches_never_share_a_pool(self):
+        first = cache.task_cache(self.worker, 1, 5)
+        second = cache.task_cache(self.worker, 2, 6)
+        again = cache.task_cache(self.worker, 3, 5)
+        self.assertNotEqual(first, second)
+        self.assertEqual(first, again)
+        self.assertEqual(cache.pool_batch(first), "5")
+        self.assertEqual(cache.pool_batch(second), "6")
+        self.assertNotEqual(self.env(first)["LAKE_CACHE_DIR"], self.env(second)["LAKE_CACHE_DIR"])
+        # The Mathlib cache is written by sandboxed fetches too, so it is the batch's as well.
+        self.assertTrue(self.env(first)["MATHLIB_CACHE_DIR"].startswith(str(first)))
+        # The binding is fixed: a later lookup without the batch returns it.
+        self.assertEqual(cache.task_cache(self.worker, 1), first)
+
+    def test_a_new_binding_needs_a_batch(self):
+        with self.assertRaisesRegex(ValueError, "no batch"):
+            cache.task_cache(self.worker, 1)
+        with self.assertRaisesRegex(ValueError, "batch ID"):
+            cache.task_cache(self.worker, 1, "b1")
+
+    def test_without_a_configured_root_the_batch_pool_is_under_the_worker(self):
+        with patch.dict(os.environ, {"TAUCETI_QUEUE_CACHE_ROOT": ""}):
+            self.assertEqual(cache.task_cache(self.worker, 1, 5), self.worker.absolute() / "batches/5")
+
+    def test_another_batchs_marker_is_refused(self):
+        root = cache.batch_pool(self.shared, 5)
+        root.mkdir(parents=True)
+        (root / cache.BATCH_MARKER).write_text(json.dumps({"batch_id": "6"}))
+        with self.assertRaisesRegex(ValueError, "another batch"):
+            cache.task_cache(self.worker, 1, 5)
+
+    def test_seed_ledger_and_pool_identity(self):
+        root = cache.task_cache(self.worker, 1, 5)
+        env = self.env(root)
+        self.assertEqual(cache.pool_identity(env), {"scope": "batch", "batch_id": "5", "seeds": []})
+        cache.record_seed(env, "tauceti-repair", "a" * 40, packages="seed")
+        cache.record_seed(env, "tauceti-repair", "b" * 40, packages="private")
+        cache.record_seed(env, "tauceti-repair", "a" * 40, packages="seed")
+        cache.record_seed(env, "mathlib", "", packages="private")
+        cache.record_seed(env, "tauceti-repair", "not-a-revision", packages="seed")
+        self.assertEqual(
+            cache.pool_identity(env)["seeds"],
+            [
+                {"service": "tauceti-repair", "revision": "a" * 40, "packages": "seed"},
+                {"service": "tauceti-repair", "revision": "b" * 40, "packages": "private"},
+                {"service": "mathlib", "revision": "", "packages": "private"},
+            ],
+        )
+        # The ledger is beside the pool, which the sandbox binds, not inside it.
+        self.assertFalse((root / cache.SEEDS).is_relative_to(Path(env["LAKE_CACHE_DIR"])))
+        shared = {"LAKE_CACHE_DIR": str(self.shared / "lake-cache")}
+        self.assertEqual(cache.pool_identity(shared), {"scope": "shared"})
+        cache.record_seed(shared, "tauceti-repair", "a" * 40, packages="seed")
+        self.assertFalse((self.shared / cache.SEEDS).exists())
+        self.assertEqual(cache.pool_identity({}), {"scope": "none"})
+
+    def test_a_linked_ledger_is_not_followed(self):
+        root = cache.task_cache(self.worker, 1, 5)
+        outside = Path(self.temp.name) / "outside"
+        outside.write_text("")
+        (root / cache.SEEDS).symlink_to(outside)
+        with self.assertRaises(OSError):
+            cache.record_seed(self.env(root), "tauceti-repair", "a" * 40, packages="seed")
+        self.assertEqual(cache.pool_identity(self.env(root))["scope"], "unknown")
+
+    def worktree(self, seeded):
+        from tauceti_queue import repair, repair_sandbox
+
+        tree = Path(self.temp.name) / ("seeded" if seeded else "private")
+        (tree / ".lake").mkdir(parents=True)
+        if seeded:
+            seed = Path(self.temp.name) / "seed/packages"
+            seed.mkdir(parents=True)
+            with patch.dict(os.environ, {repair_sandbox.READ_ONLY_VARIABLE: str(seed.parent)}):
+                repair.link_shared_packages(tree, seed)
+        return tree
+
+    def test_a_fetch_is_recorded_by_what_it_could_run_not_by_what_it_printed(self):
+        from tauceti_queue import repair, repair_sandbox
+
+        root = cache.task_cache(self.worker, 1, 5)
+        env = self.env(root)
+        public = {"service": repair.CACHE_SERVICE, "revision": "a" * 40, "mapping_found": True}
+        missing = {
+            "service": "tauceti-repair",
+            "revision": "b" * 40,
+            "mapping_found": False,
+            "reason": "tauceti-repair: no published cache mapping for bbbbbbbbbbbb",
+        }
+        found = {"service": "tauceti-repair", "revision": "c" * 40, "mapping_found": True}
+        failed = {"service": "tauceti-repair", "revision": "d" * 40, "mapping_found": False, "reason": "exited 124"}
+        # With the read-only seed only Lake runs: a repair fetch that found nothing restored nothing.
+        seeded = self.worktree(seeded=True)
+        with patch.dict(os.environ, {repair_sandbox.READ_ONLY_VARIABLE: str(Path(self.temp.name) / "seed")}):
+            for fetch in (public, missing, found, failed):
+                repair._note_seed(env, fetch, seeded)
+        self.assertEqual(
+            [(s["revision"], s["packages"]) for s in cache.pool_identity(env)["seeds"]],
+            [("c" * 40, "seed"), ("d" * 40, "seed")],
+        )
+        # With candidate-writable packages the fetch ran code candidate code may have written, which could
+        # fetch anything and print "not found": every fetch is recorded, public ones too.
+        private = self.worktree(seeded=False)
+        for fetch in (public, missing):
+            repair._note_seed(env, fetch, private)
+        repair.note_mathlib_fetch(env, private)
+        self.assertEqual(
+            [(s["revision"], s["packages"]) for s in cache.pool_identity(env)["seeds"][2:]],
+            [("a" * 40, "private"), ("b" * 40, "private"), ("", "private")],
+        )
+
+    def test_collection_removes_a_finished_batchs_pool_only(self):
+        landed = cache.task_cache(self.worker, 1, 5)
+        open_ = cache.task_cache(self.worker, 2, 6)
+        unknown = cache.task_cache(self.worker, 3, 7)
+        for root in (landed, open_, unknown):
+            (root / "lake-cache/artifacts").mkdir(parents=True)
+        self.batch(5, "landed")
+        self.batch(6, "open")
+        results = {r["root"]: r for r in cache.collect(self.database, [self.shared], apply=True)}
+        self.assertEqual(results[str(landed)]["state"], "removed")
+        self.assertEqual(sorted(p.name for p in landed.iterdir()), [cache.BATCH_MARKER, "cache-users", "cache.lock"])
+        again = {r["root"]: r for r in cache.collect(self.database, [self.shared], apply=True)}
+        self.assertEqual(again[str(landed)]["state"], "absent")
+        self.assertEqual(results[str(open_)]["state"], "collected")
+        self.assertTrue(open_.is_dir())
+        self.assertEqual(results[str(unknown)]["state"], "unknown")
+        self.assertTrue(unknown.is_dir())
+
+    def test_a_bound_running_task_keeps_its_finished_batchs_pool(self):
+        root = cache.task_cache(self.worker, 1, 5)
+        (root / "lake-cache").mkdir()
+        (self.worker / "worktrees/task-1").mkdir(parents=True)
+        self.batch(5, "removed")
+        result = next(r for r in cache.collect(self.database, [self.shared], apply=True) if r.get("batch_id") == 5)
+        self.assertEqual(result["state"], "busy")
+        self.assertTrue(root.is_dir())
+        with cache.cache_lease(root):
+            (self.worker / "worktrees/task-1").rmdir()
+            result = next(r for r in cache.collect(self.database, [self.shared], apply=True) if r.get("batch_id") == 5)
+            self.assertEqual(result["state"], "busy")
+        result = next(r for r in cache.collect(self.database, [self.shared], apply=True) if r.get("batch_id") == 5)
+        self.assertEqual(result["state"], "removed")
+        self.assertFalse((root / "lake-cache").exists())
+        self.assertEqual(cache.pool_batch(root), "5", "the marker stays with the lock")
+
+    def test_the_verifier_drivers_build_without_any_pool(self):
+        from tauceti_queue import repair_audit
+
+        env = self.env(cache.task_cache(self.worker, 1, 5))
+        clean = repair_audit.pool_free(env)
+        self.assertNotIn("LAKE_CACHE_DIR", clean)
+        self.assertNotIn("LAKE_RESTORE_ARTIFACTS", clean)
+        self.assertEqual(clean["LAKE_ARTIFACT_CACHE"], "false")
+        self.assertEqual(clean["LAKE_CONFIG"], env["LAKE_CONFIG"])
 
 
 class Retention(unittest.TestCase):
@@ -139,6 +327,70 @@ class Retention(unittest.TestCase):
         self.assertEqual(self.collect()["snapshots_retained"], 1)
         self.assertTrue(path.exists())
 
+    def publish(self, outputs_jsonl, *, upload_rc=0):
+        """Run the native publisher on a stage holding `outputs_jsonl`, the upload stubbed, and write
+        its record where the background publisher writes it."""
+        from tauceti_queue import repair_publish
+
+        stage = Path(self.temp.name) / "stage"
+        stage.mkdir()
+        (stage / "outputs.jsonl").write_text(outputs_jsonl)
+        logdir = self.root / "tasks/7/logs/publications" / ("a" * 40)
+        logdir.mkdir(parents=True)
+        key = Path(self.temp.name) / "key"
+        key.write_text("id:secret")
+        settings = repair_publish.Settings(url="https://repair.invalid", key_file=key, upload_record="off")
+        put = {"rc": upload_rc, "seconds": 0.1, "timed_out": False, "log": "x"}
+        spec = {
+            "settings": settings.to_json(),
+            "frozen": {
+                "path": str(stage),
+                "artifacts": 1,
+                "bytes": 10,
+                "outputs_check": {},
+                "toolchain": "leanprover/lean4:v4.37.0-rc1",
+            },
+            "revision": "a" * 40,
+            "repository": "TauCetiProject/TauCeti",
+            "logdir": str(logdir),
+        }
+        with patch.object(repair_publish.repair_upload, "upload", return_value=put):
+            record = repair_publish.publish_frozen(spec)
+        (logdir / "publish.json").write_text(json.dumps(record))
+        self.assertFalse(stage.exists())
+        return record, logdir
+
+    def test_a_published_build_stays_in_the_pool_after_its_task_ends(self):
+        # Batch 1361 (27 Nov 2026): a preparation built and published the batch's outputs, ended without
+        # submitting, and the collection before the next task kept only the fetched base maps.
+        built = self.artifact(1, "olean")
+        self.output(1, {"o": [built.name]})
+        base = self.artifact(2)
+        # Two fetched base maps, older than the publication, as the task fetched them before it built.
+        self.snapshot(2, [[f"{2:016x}", base.name]], age=3600)
+        self.snapshot(3, [[f"{2:016x}", base.name], [f"{3:016x}", base.name]], age=3600)
+        record, logdir = self.publish("\n".join(map(json.dumps, ["2026-03-17", [f"{1:016x}", f"{9:016x}.ltar"]])))
+        self.assertTrue(record["published"])
+        self.assertTrue(record["local_snapshot"])
+        self.assertTrue((logdir / "repair-outputs.jsonl").is_file())
+        self.collect()
+        self.assertTrue(built.exists(), "the published build's own outputs were collected")
+        self.assertTrue((self.pool / f"outputs/TauCeti/{1:016x}.json").exists())
+
+    def test_an_invalid_published_map_is_not_kept_as_a_snapshot(self):
+        record, logdir = self.publish('"2026-03-17"\n["not a hash", "x"]\n')
+        self.assertTrue(record["published"])
+        self.assertFalse(record["local_snapshot"])
+        self.assertFalse((logdir / "repair-outputs.jsonl").exists())
+        self.assertEqual(self.collect()["state"], "collected")
+
+    def test_a_failed_upload_keeps_no_local_snapshot(self):
+        record, logdir = self.publish(
+            "\n".join(map(json.dumps, ["2026-03-17", [f"{1:016x}", f"{9:016x}.ltar"]])), upload_rc=1
+        )
+        self.assertFalse(record["published"])
+        self.assertFalse((logdir / "repair-outputs.jsonl").exists())
+
     def test_failed_publication_is_not_a_reusable_snapshot(self):
         path = self.artifact(1)
         self.write(
@@ -232,14 +484,15 @@ class Retention(unittest.TestCase):
         shared = self.root.parent / "shared"
         other = self.root.parent / "other-worker"
         with patch.dict(os.environ, {"TAUCETI_QUEUE_CACHE_ROOT": str(shared)}):
-            first = cache.task_cache(self.root, 1)
-            second = cache.task_cache(other, 2)
+            first = cache.task_cache(self.root, 1, 7)
+            second = cache.task_cache(other, 2, 7)
         self.assertEqual(first, second)
+        self.assertEqual(first, shared.absolute() / "batches/7")
         left = repair.lake_env(self.root, base_env={}, cache_root=first)
         right = repair.lake_env(other, base_env={}, cache_root=second)
         self.assertEqual(left["LAKE_CACHE_DIR"], right["LAKE_CACHE_DIR"])
         self.assertNotEqual(left["LAKE_CONFIG"], right["LAKE_CONFIG"])
-        self.assertEqual(set(cache.participants(shared)), {shared, self.root, other})
+        self.assertEqual(set(cache.participants(first)), {first, self.root, other})
 
     def test_existing_attempt_keeps_private_pool_across_configuration_changes(self):
         (self.root / "worktrees/task-1").mkdir(parents=True)
@@ -284,6 +537,26 @@ class Retention(unittest.TestCase):
         (logs / "repair-outputs.jsonl").write_text(
             "\n".join(map(json.dumps, ["2026-03-17", [f"{1:016x}", payload.name]]))
         )
+        (other / "tasks/7/cache-root.json").write_text(json.dumps({"root": str(self.root)}))
+        self.assertEqual(self.collect()["snapshots_retained"], 1)
+        self.assertTrue(payload.exists())
+
+    def test_another_pools_publications_take_no_snapshot_slot(self):
+        # A worker serves several batches: its tasks for another pool must not crowd this pool's maps out.
+        other = self.root.parent / "other"
+        cache.register(self.root, other)
+        payload = self.artifact(1)
+        self.snapshot(1, [[f"{1:016x}", payload.name]], age=3600)
+        for task in (8, 9):
+            logs = other / f"tasks/{task}/logs"
+            logs.mkdir(parents=True)
+            (logs / "publish.json").write_text(json.dumps({"published": True, "revision": f"{task:040x}"}))
+            (logs / "repair-outputs.jsonl").write_text(
+                "\n".join(map(json.dumps, ["2026-03-17", [f"{task:016x}", f"{task:016x}.ltar"]]))
+            )
+            (other / f"tasks/{task}/cache-root.json").write_text(
+                json.dumps({"root": str(self.root.parent / "elsewhere")})
+            )
         self.assertEqual(self.collect()["snapshots_retained"], 1)
         self.assertTrue(payload.exists())
 

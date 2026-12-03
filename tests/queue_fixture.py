@@ -6,6 +6,9 @@ a controllable clock and no inference. The tests are named after the acceptance 
 `docs/redesign/specs/ai-merge-queue.md`; the mapping is in `docs/queue/controller.md`.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import io
 import json
 import sys
@@ -726,7 +729,13 @@ class ProgressAlertNotifier(unittest.TestCase):
         self.assertIn("ops", urllib.parse.unquote(calls[0][1]))
         posted = urllib.parse.parse_qs(calls[1][2].decode())
         self.assertEqual(
-            posted, {"type": ["stream"], "to": ["ops"], "topic": ["fleet health"], "content": ["hello m1"]}
+            posted,
+            {
+                "type": ["stream"],
+                "to": ["ops"],
+                "topic": ["fleet health"],
+                "content": [":robot: Claude says: hello m1"],
+            },
         )
         from tauceti_worker import audit_alerts
 
@@ -981,7 +990,7 @@ DRIVER_FAILURE = {
 
 
 class StallSignature(unittest.TestCase):
-    """The failure signature and the agent's conclusion (`tauceti_queue/repair_stall.py`)."""
+    """The failure signature (`tauceti_queue/repair_stall.py`)."""
 
     def test_identical_failures_share_a_signature_whatever_varies_between_runs(self):
         first = {
@@ -1011,15 +1020,6 @@ class StallSignature(unittest.TestCase):
             repair_stall.signature(tip, [dict(first, message="unused variable `x`")]),
             "another message",
         )
-
-    def test_the_conclusion_keeps_why_the_agent_cannot_progress(self):
-        text = repair_stall.conclusion(TASK_1415_CONCLUSION)
-        self.assertIn("a human has to do", text)
-        self.assertIn("No content change in the PRs will fix this failure", text)
-        self.assertNotIn("Focused checks", text)
-        self.assertLessEqual(len(text), repair_stall.CONCLUSION_LIMIT)
-        self.assertEqual(repair_stall.conclusion("Fixed the import.\n\nAll checks pass."), "Fixed the import.")
-        self.assertEqual(repair_stall.conclusion(None), "")
 
     def test_the_backoff_doubles_up_to_its_maximum(self):
         self.assertEqual(
@@ -1075,14 +1075,14 @@ class StalledRepair(QueueFixture):
         self.assertEqual((entry["state"], entry["result"]), ("done", "journal-only"))
         content = json.loads(entry["payload"])["content"]
         self.assertIn("repair-stalled", content)
-        self.assertIn("a human has to do", content)
         self.assertIn("driver failure", content)
+        self.assertNotIn("a human has to do", content, "the alert reports the stall, not the agent's message")
         status = self.controller.status()
         alerts = [a for a in status["alerts"] if a.startswith("repair stalled")]
         self.assertEqual(len(alerts), 1, status["alerts"])
         self.assertIn(f"task {task.task_id}", alerts[0])
         self.assertIn("AEDT", alerts[0])
-        self.assertIn("agent: ", alerts[0])
+        self.assertNotIn("agent: ", alerts[0])
         self.assertFalse(any("unclaimed for" in a for a in status["alerts"]), "backed off on purpose")
         self.assertEqual(status["head"]["repair_stall"]["checkpoints"], 3)
         # Backed off: the same code is not offered the task for 30 minutes, then 60, ...
@@ -1178,7 +1178,7 @@ class StalledRepair(QueueFixture):
             self.checkpoint()
         self.tick()
         self.assertEqual(len(target.messages), 1)
-        self.assertIn("The agent's own conclusion", target.messages[0])
+        self.assertNotIn("The agent's own conclusion", target.messages[0])
         self.assertEqual(self.notifier.messages, [], "never the escalation direct messages")
 
     def test_turning_the_head_alert_off_clears_an_active_one(self):
@@ -4477,6 +4477,135 @@ class EmergencyLane(QueueFixture):
         self.tick()
         live = self.controller._emergency_batch()
         self.assertEqual([m["number"] for m in self.members(live)], [103])
+
+    def persistent_empty_allocations(self, number, reason_prefix):
+        """Three passes of a persistent probe failure allocate twice (the allocation and its one
+        immediate retry), then the request backs off: one journal entry, one alert, the reason in status."""
+        self.tick(3)
+        self.assertEqual(
+            [b["state"] for b in self.emergency_batches()], ["removed", "removed"], "no batch per pass any more"
+        )
+        row = self.controller.input_for(PROJECT, number)
+        self.assertEqual((row["state"], row["urgent"]), ("waiting", 2), "the request is kept")
+        status = self.controller.status()
+        [queued] = status["emergency"]["queued"]
+        retry = queued["retry"]
+        self.assertEqual(retry["failures"], 2)
+        self.assertTrue(retry["reason"].startswith(reason_prefix), retry)
+        self.assertEqual(retry["next_at"], self.clock() + 15)
+        self.assertEqual(len([a for a in status["alerts"] if f"emergency request #{number}" in a]), 1)
+        self.assertEqual(len(self.journal("emergency-backoff")), 1)
+        self.assertEqual(self.controller.store.count("outbox", {"kind": "progress-alert"}), 1)
+        # The backoff doubles; still one alert and one journal entry for the streak.
+        self.clock.advance(15)
+        self.tick(3)
+        self.assertEqual(len(self.emergency_batches()), 3)
+        retry = self.controller.status()["emergency"]["queued"][0]["retry"]
+        self.assertEqual((retry["failures"], retry["next_at"]), (3, self.clock() + 30))
+        self.clock.advance(30)
+        self.tick()
+        self.assertEqual(len(self.emergency_batches()), 4)
+        self.assertEqual(len(self.journal("emergency-backoff")), 1)
+        self.assertEqual(self.controller.store.count("outbox", {"kind": "progress-alert"}), 1)
+        self.assertEqual(len([e for e in self.journal("emergency-ended") if e["cause"] == "empty-allocation"]), 4)
+
+    def test_a_persistent_fetch_failure_backs_off_and_clears_once_inserted(self):
+        self.approve(101, {"A.lean": "a\n"})
+        self.tick()
+        self.approve(102, {"B.lean": "b\n"})
+        self.emergency(102)
+        with patch.object(self.controller, "_fetch_head", return_value=False):
+            self.persistent_empty_allocations(102, "error: accepted head")
+        # Capped at a few minutes.
+        for _ in range(8):
+            self.controller._record_emergency_retry(self.controller.input_for(PROJECT, 102), "test", self.clock())
+        retry = self.controller.status()["emergency"]["queued"][0]["retry"]
+        self.assertEqual(retry["next_at"], self.clock() + 300)
+        self.clock.advance(300)
+        self.tick()
+        live = self.controller._emergency_batch()
+        self.assertEqual([m["number"] for m in self.members(live)], [102])
+        evidence = json.loads(self.controller.input_for(PROJECT, 102)["evidence"])
+        self.assertNotIn("retry", evidence["emergency"])
+        self.assertEqual(len(self.journal("emergency-backoff-cleared")), 1)
+        self.assertFalse(any("emergency request #102" in a for a in self.controller.status()["alerts"]))
+
+    def test_a_persistent_insertion_check_refusal_backs_off(self):
+        self.approve(101, {"A.lean": "a\n"})
+        self.tick()
+        self.approve(102, {"B.lean": "b\n"})
+        self.emergency(102)
+        admission = types.SimpleNamespace(
+            is_current=lambda number, head: True,
+            insertion_check=lambda number, head: "unavailable: read failed",
+            withdraw=lambda number, head: None,
+            policy=types.SimpleNamespace(revision="policy"),
+            state=types.SimpleNamespace(summary=lambda: {}),
+        )
+        with patch.object(self.controller, "admission", admission):
+            self.persistent_empty_allocations(102, "admission-recheck")
+
+    def test_an_unhandled_probe_error_after_allocation_backs_off(self):
+        self.approve(101, {"A.lean": "a\n"})
+        self.tick()
+        self.approve(102, {"B.lean": "b\n"})
+        self.emergency(102)
+        with patch.object(self.controller, "_probe", side_effect=RuntimeError("probe crashed")):
+            for _ in range(5):
+                try:
+                    self.tick()
+                except RuntimeError:
+                    pass
+        # Allocation 1 crashes; the next pass ends it and allocates again (2), which crashes; the next
+        # ends that one and backs off; the remaining passes allocate nothing.
+        self.assertEqual(len(self.emergency_batches()), 2)
+        retry = self.controller.status()["emergency"]["queued"][0]["retry"]
+        self.assertEqual((retry["failures"], retry["reason"]), (2, "no member after the allocation"))
+        self.assertEqual(len(self.journal("emergency-backoff")), 1)
+
+    def test_a_persistent_singleton_replay_error_backs_off_and_serves_a_younger_request(self):
+        head, successor = self.running_head_with_successor()
+        self.approve(104, {"D.lean": "d\n"})
+        self.emergency(103)
+        self.emergency(104)
+        fetch = self.controller._fetch_head
+        with patch.object(
+            self.controller, "_fetch_head", side_effect=lambda number, sha: number != 103 and fetch(number, sha)
+        ):
+            self.tick(2)
+            self.assertEqual(len(self.journal("emergency-build-error")), 2, "one immediate retry")
+            self.tick(3)
+            self.assertEqual(len(self.journal("emergency-build-error")), 2, "then it backs off")
+            status = self.controller.status()
+            served = status["emergency"]["batch"]
+            self.assertEqual(served["number"], 104, "the younger request is served meanwhile")
+            [queued] = status["emergency"]["queued"]
+            self.assertEqual(queued["number"], 103)
+            self.assertTrue(queued["retry"]["reason"].startswith("emergency-build-error:"), queued)
+            self.assertEqual(self.controller.input_for(PROJECT, 103)["batch_id"], successor["id"])
+            self.assertEqual(len(self.journal("emergency-backoff")), 1)
+
+    def test_an_emergency_request_waits_for_admission_without_allocating(self):
+        self.approve(101, {"A.lean": "a\n"})
+        self.tick()
+        self.approve(102, {"B.lean": "b\n"})
+        self.emergency(102)
+        current = {"value": False}
+        admission = types.SimpleNamespace(
+            is_current=lambda number, head: current["value"] or number != 102,
+            insertion_check=lambda number, head: None,
+            withdraw=lambda number, head: None,
+            policy=types.SimpleNamespace(revision="policy"),
+            state=types.SimpleNamespace(summary=lambda: {}),
+        )
+        with patch.object(self.controller, "admission", admission):
+            reasons = self.tick(3)
+            self.assertEqual(self.emergency_batches(), [])
+            self.assertIn("emergency request #102 waits for admission to evaluate it", reasons)
+            current["value"] = True
+            self.tick()
+        live = self.controller._emergency_batch()
+        self.assertEqual([m["number"] for m in self.members(live)], [102])
 
     def test_crash_after_allocation_and_a_probe_refusal(self):
         self.approve(101, {"A.lean": "a\n"})

@@ -3,6 +3,9 @@
 write with real git repositories, and the round wiring. No forge or model access. The fixture is the
 example in docs/target-lists.md."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import fcntl
 import importlib

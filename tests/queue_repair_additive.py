@@ -9,6 +9,9 @@ block open is refused. ``resolve`` reads the three versions from a repository.
 
 from __future__ import annotations
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import subprocess
 import sys
 import tempfile
@@ -50,6 +53,11 @@ def union(ours: str, base: str, theirs: str) -> tuple[str, list[str]]:
 
 
 class Accepted(unittest.TestCase):
+    def test_every_lean_import_form_is_an_import_line(self):
+        for line in ("import A", "public import A", "meta import A", "public meta import A", "import all A"):
+            self.assertTrue(ra.IMPORT.match(line), line)
+        self.assertFalse(ra.IMPORT.match("import the other theory."))
+
     def test_imports_are_unioned_deduplicated_and_kept_sorted(self):
         ours = HEADER.replace("import Mathlib.C\n", "import Mathlib.B\nimport Mathlib.C\n")
         theirs = HEADER.replace("import Mathlib.C\n", "import Mathlib.Ab\nimport Mathlib.B\nimport Mathlib.C\n")

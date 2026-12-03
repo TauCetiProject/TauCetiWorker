@@ -6,8 +6,11 @@ them (Forgejo PRs and self-tested GitHub PRs) were never built on a recent main.
 canonical commit, without pushing anything (TauCetiTools `docs/main-integration.md`):
 
 - **Candidates** are the members of open, unsealed, non-emergency, non-lane batches whose input has
-  no result younger than `main_integration_fresh_seconds` (GitHub sources only, for now). They are
-  ordered by batch (the next to seal first), then by the cheap static check (`stale_check.py`:
+  no result younger than `main_integration_fresh_seconds`, from GitHub and from Forgejo. A Forgejo
+  member's head is retained on GitHub at admission, and its dispatch names `source` `forgejo`, so
+  the build never reads the same-numbered GitHub PR. A head whose Forgejo PR build is in flight
+  (`forgejo_pr_build.py`) waits for it: both report the head's one `main-integration` status. They
+  are ordered by batch (the next to seal first), then by the cheap static check (`stale_check.py`:
   flagged first), then by the age of their base (oldest first). At most
   `main_integration_max_in_flight` builds are outstanding; CI itself runs one only on idle Fleet PR
   capacity, and otherwise reports it deferred. After a deferral nothing new is asked for
@@ -36,7 +39,8 @@ import secrets
 import time
 from typing import Any
 
-from . import chain, ports, stale_check
+from . import chain, forgejo_pr_build, ports, stale_check
+from .mixed_identity import SourceNumber
 from .store import dumps, loads
 
 PENDING, DEFERRED, SUCCESS, FAILURE, ERROR, EXPIRED = "pending", "deferred", "success", "failure", "error", "expired"
@@ -105,7 +109,6 @@ def _candidates(ctl) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any
                 row is None
                 or row["state"] != "inserted"
                 or row["batch_id"] != batch["id"]
-                or row["source_identity"]
                 or row["head_sha"] != member["accepted_head"]
             ):
                 continue
@@ -143,7 +146,10 @@ def _observe(ctl, now: float) -> None:
         if record.get("state") != PENDING:
             continue
         status = statuses.get(fresh["head_sha"])
-        if _answers(status, record):
+        trusted = (
+            set(ctl.setting("forgejo_pr_build_status_creators")) if isinstance(fresh["number"], SourceNumber) else None
+        )
+        if _answers(status, record, trusted):
             _settle(ctl, fresh, record, status, now)
         elif now - record.get("dispatched_at", now) > timeout:
             record.update(state=EXPIRED, observed_at=now, expired=record.get("expired", 0) + 1)
@@ -152,12 +158,19 @@ def _observe(ctl, now: float) -> None:
                 ctl.store.journal(now, "main-integration-expired", fresh["batch_id"], number=fresh["number"])
 
 
-def _answers(status: ports.Status | None, record: dict[str, Any]) -> bool:
-    """The status is this request's: it names the main asked for and was posted after the dispatch."""
+def _answers(status: ports.Status | None, record: dict[str, Any], trusted: set[str] | None = None) -> bool:
+    """The status is this request's: it names the main asked for and was posted after the dispatch.
+
+    With `trusted` (a Forgejo member's request), a verdict counts only from those accounts, and a
+    deferral also from the workflow's own token, which the picker posts it with."""
     if status is None or status.state not in (SUCCESS, FAILURE, ERROR):
         return False
     if not status.description.startswith(f"B={record.get('main', '')[:12]}"):
         return False
+    if trusted is not None:
+        deferral = status.state == ERROR and "deferred" in status.description
+        if status.creator not in trusted and not (deferral and status.creator == "github-actions"):
+            return False
     # A run already counted (the first red result, read again while its confirmation is queued)
     # never answers a later request.
     if status.target_url and status.target_url in record.get("runs", []):
@@ -230,8 +243,18 @@ def _edited(batch: dict[str, Any], member: dict[str, Any]) -> bool:
     return member["provenance"] != "clean" or (isinstance(edits, dict) and member["source_pr"] in edits)
 
 
-def _remove(ctl, batch, member, row, record, now: float) -> None:
-    """Replay the batch without `member`'s commit and send the PR back to its worker or author."""
+def replay_without(ctl, batch, member, now: float, reason: str, apply) -> str:
+    """Rebuild an unsealed batch without `member`'s commit, as one new version.
+
+    The replay runs with the controller lock let go (the caller holds it); afterwards the batch is read
+    again, and nothing changes unless it is still the same open, unsealed, unclaimed version with the
+    member unedited. Then, in one transaction, the member is marked removed with `reason`, the other
+    members get dense positions and their replayed commits, the batch gets the new version and tip
+    (recorded and retained), its open tasks are superseded, its pre-rebase is discarded, and
+    `apply(version, tip)` makes the caller's own changes. Returns `removed`, `moved` (the batch
+    changed, sealed or was claimed meanwhile: nothing changed) or `conflict: <why>` (the rest of the
+    batch does not replay cleanly without the member: nothing changed). Shared by the main-integration
+    take-out and `Controller.withdraw_by_command`."""
     chain_id = f"main-integration-{batch['id']}-{secrets.token_hex(4)}"
     result = None
     error = None
@@ -249,6 +272,7 @@ def _remove(ctl, batch, member, row, record, now: float) -> None:
     finally:
         chain.delete_chain_ref(ctl.clone, chain_id)
     current = ctl.store.row("batches", {"id": batch["id"]})
+    owner = ctl.store.row("inputs", {"id": member["input_id"]})
     if (
         current is None
         or current["version"] != batch["version"]
@@ -256,19 +280,18 @@ def _remove(ctl, batch, member, row, record, now: float) -> None:
         or current["state"] != "open"
         or ctl._active_claims(batch["id"])
         or _edited(current, ctl.store.row("members", {"id": member["id"]}) or member)
+        # An emergency request can take the input into its own batch without changing this one.
+        or owner is None
+        or owner["state"] != "inserted"
+        or owner["batch_id"] != batch["id"]
     ):
-        return  # the batch moved, sealed or was claimed meanwhile: the next pass decides again
+        return "moved"
     if error is not None or result is None or result.status != chain.CLEAN:
-        why = error or f"replay conflicts at {getattr(result.conflict, 'source_pr', '?')}"
-        record["acted"] = "conflict"
-        with ctl.store.transaction():
-            _save(ctl, row, record)
-            ctl.store.journal(now, "main-integration-kept", batch["id"], number=row["number"], why=why[:300])
-        return
+        return "conflict: " + (error or f"replay conflicts at {getattr(result.conflict, 'source_pr', '?')}")
     shas = {record_.source_pr: record_.sha for record_ in result.commits}
     version = batch["version"] + 1
     with ctl.store.transaction():
-        ctl.store.update("members", {"id": member["id"]}, removed=1, removed_reason=REASON)
+        ctl.store.update("members", {"id": member["id"]}, removed=1, removed_reason=reason)
         # Positions stay dense, so the next insertion's `len(members)` position follows the chain.
         for position, other in enumerate(ctl._members(batch["id"])):
             changes = {"position": position}
@@ -279,9 +302,25 @@ def _remove(ctl, batch, member, row, record, now: float) -> None:
         ctl._record_tip(batch["id"], version, result.tip, now)
         ctl._retain(ctl.batch_ref(batch["id"], version), result.tip)
         for task in ctl.store.rows("tasks", {"batch_id": batch["id"], "state": "open"}):
-            ctl.store.update("tasks", {"id": task["id"]}, state="superseded", resolved_at=now, resolution=REASON)
+            ctl.store.update("tasks", {"id": task["id"]}, state="superseded", resolved_at=now, resolution=reason)
         ctl._set_pre_rebase(batch, "", now)
-        ctl._discard_pre_rebase(REASON, now, ctl.store.row("batches", {"id": batch["id"]}) or batch)
+        ctl._discard_pre_rebase(reason, now, ctl.store.row("batches", {"id": batch["id"]}) or batch)
+        # A waiting input that conflicted with this batch may have conflicted with the member just
+        # taken out; the batch keeps its base, so forget those conflicts and let it probe again.
+        for state in ("waiting", "reserved"):
+            for row in ctl.store.rows("inputs", {"repository": ctl.repository, "state": state}):
+                conflicts = loads(row["probe_conflicts"], {})
+                if str(batch["id"]) in conflicts:
+                    conflicts.pop(str(batch["id"]))
+                    ctl.store.update("inputs", {"id": row["id"]}, probe_conflicts=dumps(conflicts))
+        apply(version, result.tip)
+    return "removed"
+
+
+def _remove(ctl, batch, member, row, record, now: float) -> None:
+    """Replay the batch without `member`'s commit and send the PR back to its worker or author."""
+
+    def apply(version, tip):
         record["acted"] = "removed"
         _save(ctl, row, record)
         ctl.store.update("inputs", {"id": row["id"]}, state="cancelled", reason=REASON)
@@ -297,10 +336,22 @@ def _remove(ctl, batch, member, row, record, now: float) -> None:
             main=record.get("main"),
             url=record.get("url"),
             version=version,
-            tip=result.tip,
+            tip=tip,
         )
         if ctl.setting("publication_enabled"):
             _hand_back(ctl, member, row, record)
+
+    outcome = replay_without(ctl, batch, member, now, REASON, apply)
+    if outcome == "moved":
+        return  # the batch moved, sealed or was claimed meanwhile: the next pass decides again
+    if outcome.startswith("conflict: "):
+        record["acted"] = "conflict"
+        with ctl.store.transaction():
+            _save(ctl, row, record)
+            ctl.store.journal(
+                now, "main-integration-kept", batch["id"], number=row["number"], why=outcome[len("conflict: ") :][:300]
+            )
+        return
     ctl._refresh_snapshot()
 
 
@@ -361,7 +412,12 @@ def _dispatch(ctl, candidates, now: float) -> None:
     if budget <= 0 or not main:
         return
     fresh = ctl.setting("main_integration_fresh_seconds")
-    due = [(batch, member, row) for batch, member, row in candidates if _due(record_of(row), now, fresh)]
+    building = forgejo_pr_build.building_heads(ctl)
+    due = [
+        (batch, member, row)
+        for batch, member, row in candidates
+        if _due(record_of(row), now, fresh) and row["head_sha"] not in building and _on_github(ctl, row)
+    ]
     if not due:
         return
     _check(ctl, due, main, now)
@@ -385,7 +441,11 @@ def _dispatch(ctl, candidates, now: float) -> None:
         try:
             with ctl._lock.unlocked():
                 ctl.execution.dispatch_main_integration(
-                    ctl.repository, pr=int(row["number"]), head_sha=row["head_sha"], main_sha=main
+                    ctl.repository,
+                    pr=int(row["number"]),
+                    head_sha=row["head_sha"],
+                    main_sha=main,
+                    **({"source": "forgejo"} if isinstance(row["number"], SourceNumber) else {}),
                 )
         except Exception as error:  # noqa: BLE001 - the next pass tries again
             ctl._reasons.append(f"main-integration dispatch of {row['number']} not accepted: {error}")
@@ -399,6 +459,15 @@ def _dispatch(ctl, candidates, now: float) -> None:
             ctl.store.journal(
                 now, "main-integration-dispatched", batch["id"], number=row["number"], head=row["head_sha"], main=main
             )
+
+
+def _on_github(ctl, row: dict[str, Any]) -> bool:
+    """A Forgejo member's head is on GitHub only once admission's push of it is done; a GitHub
+    member's head is its PR's own."""
+    if not isinstance(row["number"], SourceNumber):
+        return True
+    entry = ctl.store.row("outbox", {"key": f"retain:{row['retained_ref']}:{row['head_sha']}"})
+    return entry is not None and entry["state"] == "done"
 
 
 def _check(ctl, due, main: str, now: float) -> None:
