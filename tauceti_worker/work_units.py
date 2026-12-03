@@ -1006,16 +1006,16 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             claim_collision = True
             declined.append((stage, c.pr))
             continue
-        if stage == "review" and not opts.dry_run and (forge := _native_forge()):
-            # A lease timeout on this forge pauses its reviews host-wide, a peer may be probing the
+        if (stage == "review" or stage in BRANCH_LEASE_STAGES) and not opts.dry_run and (forge := _native_forge()):
+            # A lease timeout on this forge pauses its leases host-wide, a peer may be probing the
             # forge after a pause, and the host runs only a few lease attempts on it at once
-            # (forge_lease_backoff): skip them before the claim read below, which is itself a Git
-            # request to the forge. Counted as a collision, so the round goes on to other work or a
-            # short nap.
+            # (forge_lease_backoff). Reviews and branch-writing work both lease on the forge: skip
+            # them before the claim read and fresh PR reads below, which are themselves requests to
+            # the forge. Counted as a collision, so the round goes on to other work or a short nap.
             held = forge_lease_backoff.blocked(forge)
             if held:
                 if not lease_backoff_logged:
-                    log(f"  review: {held}; selecting other work")
+                    log(f"  {stage}: {held}; selecting other work")
                     lease_backoff_logged = True
                 claim_collision = True
                 continue
@@ -1068,6 +1068,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             areas = [label[8:] for label in p.labels if label.startswith("roadmap/")] if p else []
             log(f"Global PR work: trying {stage} #{c.pr} ({', '.join(areas) or 'shared maintenance'})")
         collisions_before = getattr(getattr(w, "claims", None), "collisions", 0)
+        deferrals_before = getattr(getattr(w, "claims", None), "lease_deferrals", 0)
         w.review_claimed_by_peer = False
         w.review_lease_deferred = False
         try:
@@ -1092,7 +1093,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         if rc is None and not opts.dry_run and (collided or w.review_claimed_by_peer):
             # Spare every other worker on the host the fresh reads that found this collision.
             peer_claims.note(_claim_scope(w), stage, c.pr, c.head)
-        claim_collision |= collided or getattr(w, "review_lease_deferred", False)
+        deferred = getattr(getattr(w, "claims", None), "lease_deferrals", 0) > deferrals_before
+        claim_collision |= collided or deferred or getattr(w, "review_lease_deferred", False)
         if rc is not None:
             return rc  # performed (or dry-run); else (None) claimed-elsewhere → try next candidate
         declined.append((stage, c.pr))
@@ -1165,6 +1167,9 @@ PROGRESS_GUARDED = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap"}
 # Stages whose agent edits the checkout. `review` and `progress` do not, and a bubble round works
 # inside the container, so the host checkout would say nothing about it either way.
 FILE_CHANGE_STAGES = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap"}
+# Stages that take a branch lease on the PR's own repository before any agent runs. Roadmap
+# authoring leases in the shared GitHub claim namespace instead, on every source.
+BRANCH_LEASE_STAGES = FILE_CHANGE_STAGES - {"roadmap"}
 # Stages whose pushes the worker labels `self-tested` itself; automatic bumps use bump_attestation.
 SELF_TESTED_STAGES = {"rebase", "fix", "fix-ci", "lint-repair", "roadmap"}
 _MAX_CHANGED_FILES = 25
