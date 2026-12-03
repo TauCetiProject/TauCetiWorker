@@ -711,7 +711,7 @@ the streak, at most `dispatch_timeout_max_seconds` (default 2700, so 600, 1200, 
 `_dispatch_timeout`). It applies to closing an attempt with no run, and to settling a cancel intent
 by age. While the timeout is extended, a source-candidate attempt that closed with no run is
 re-dispatched no sooner than the extended timeout after it closed (on top of the usual
-infrastructure backoff), since the search below adopts a late run meanwhile, and the head's reasons
+infrastructure backoff or the automatic backoff, whichever applies), since the search below adopts a late run meanwhile, and the head's reasons
 say `GitHub is creating runs late`.
 
 Keeping one build. Every `late_run_scan_seconds` (default 300; 0 turns this off) while the head has
@@ -732,7 +732,10 @@ place of the current attempt's. A better late run is adopted (`_adopt_late_run`,
 its row and on the current attempt's, which becomes `superseded` with a `readopted-over:` detail so
 that it is never the current attempt again; newer closed attempts are set aside as for a re-adoption.
 Every other queued or in-progress run of those attempts, and the replaced current attempt's run, is
-then cancelled (`_cancel_late_run`, journaled `ci-cancelled` with `late: true`). The current attempt
+then cancelled (`_cancel_late_runs`, journaled `ci-cancelled` with `late: true`); an attempt is
+recorded as cancelled only once all its live runs were, so the next search retries a failed cancel,
+and nothing is cancelled or adopted while publication is disabled. Every search lists the attempts'
+runs again, since GitHub can create a second run for one dispatch later. The current attempt
 keeps its place while it is a verified pass or source failure: no late run is adopted over it, and
 live late runs of the same tip are cancelled. With no current attempt to keep (the newest attempt
 closed), live late runs are left to the re-adoption before the next dispatch.

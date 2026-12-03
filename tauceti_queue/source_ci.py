@@ -200,37 +200,42 @@ class SourceCandidateCI:
 
         Every attempt is looked at, not only the newest: when GitHub creates runs late several
         attempts of one tip can have live runs, and the one already building is the one to keep."""
-        live = []
+        live, failure = [], None
         for attempt in reversed(attempts):
             if attempt["cancelled_at"] is not None:
                 continue
             if attempt["dispatch_state"] not in {"accepted", "sending", "uncertain"}:
                 continue
-            frozen = self.ledger.load(attempt["id"])
-            known = self.ledger.owned_runs(attempt["id"])
-            found = [run for run in (self._status(frozen, row["run_id"]) for row in known) if run is not None]
-            if any(run.status in {"queued", "in_progress"} for run in found):
-                live.extend((attempt, run) for run in found if run.status in {"queued", "in_progress"})
-                continue
-            # Completed owned attempts need no historical full-repository scan
-            # on every automatic retry. An explicit operator retry additionally
-            # discovers late duplicates; background cleanup is a separate gate.
-            if known and not discover_completed:
-                continue
-            # A complete listing with no owner and nothing live does not block
-            # a resend: nothing is running that a new dispatch would duplicate.
-            if self._discover(frozen):
-                raise EvidenceUnavailable("source dispatch ownership cannot be completely reconciled")
-            # A duplicate event can produce several valid runs. A completed
-            # selected owner does not authorize cancelling another live run.
-            for row in self.ledger.owned_runs(attempt["id"]):
-                run = self._status(frozen, row["run_id"])
-                if run is not None and run.status in {"queued", "in_progress"}:
-                    live.append((attempt, run))
+            try:
+                live.extend((attempt, run) for run in self._live_runs(attempt, discover_completed))
+            except Exception as error:  # noqa: BLE001 - raised below unless a verified live run was found
+                failure = failure or error
         if not live:
+            if failure is not None:
+                raise failure
             return None
-        # `attempts` are oldest first and `live` newest first; `min` keeps the first of equal ranks.
+        # `live` is newest attempt first; `min` keeps the first of equal ranks.
         return min(live, key=lambda pair: live_rank(pair[1]))
+
+    def _live_runs(self, attempt, discover_completed):
+        frozen = self.ledger.load(attempt["id"])
+        known = self.ledger.owned_runs(attempt["id"])
+        found = [run for run in (self._status(frozen, row["run_id"]) for row in known) if run is not None]
+        if any(run.status in {"queued", "in_progress"} for run in found):
+            return [run for run in found if run.status in {"queued", "in_progress"}]
+        # Completed owned attempts need no historical full-repository scan
+        # on every automatic retry. An explicit operator retry additionally
+        # discovers late duplicates; background cleanup is a separate gate.
+        if known and not discover_completed:
+            return []
+        # A complete listing with no owner and nothing live does not block
+        # a resend: nothing is running that a new dispatch would duplicate.
+        if self._discover(frozen):
+            raise EvidenceUnavailable("source dispatch ownership cannot be completely reconciled")
+        # A duplicate event can produce several valid runs. A completed
+        # selected owner does not authorize cancelling another live run.
+        runs = (self._status(frozen, row["run_id"]) for row in self.ledger.owned_runs(attempt["id"]))
+        return [run for run in runs if run is not None and run.status in {"queued", "in_progress"}]
 
     def late_runs(self, attempts):
         """Every owned run GitHub has created for `attempts`, attempts the controller closed or set
@@ -240,13 +245,14 @@ class SourceCandidateCI:
         a verified request receipt or result artifact for the attempt's frozen request (`_discover`,
         `RequestLedger.record_owned_run`), and a run whose title merely matches is never returned. A
         completed owner run carries its verified result, read through `observe`. An attempt whose runs
-        cannot be listed completely or read is left out of this scan; nothing here grants a landing."""
+        cannot be read is left out of this scan; nothing here grants a landing."""
         found = []
         for attempt in attempts:
             try:
                 frozen = self.ledger.load(attempt["id"])
-                if not self.ledger.owned_runs(attempt["id"]) and self._discover(frozen):
-                    continue  # an incomplete listing: the next scan looks again
+                # Every scan lists again: GitHub can create another run for the same dispatch later.
+                # An incomplete listing still leaves the runs already proven ours to act on.
+                self._discover(frozen)
                 owner = self.ledger.owner_run(attempt["id"])
                 runs = []
                 for row in self.ledger.owned_runs(attempt["id"]):
