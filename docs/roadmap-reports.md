@@ -86,5 +86,9 @@ rounds have no Bubble mode, so a Bubble round with a Forgejo source is not offer
 issue. The job board harvests such comments from the
 library's members and contributors and marks the resulting jobs as unreviewed, since no
 review stands behind them. With the setting unset or empty, nothing is posted and the
-prompt says nothing. Repair rounds are never offered the issue: they always have a pull request to carry the
-report.
+prompt says nothing. A repair round uses the issue in one case only: on GitHub, when its
+workspace's `gh` can comment but cannot edit the PR description (the fallback
+`agents.description_command` describes), it posts the section and marker there with the
+same command and links that comment in its reply on the finding's thread, since the review
+and the board read reports only from the description or the collecting issue. Forgejo
+lets the PR's poster edit the description, so a Forgejo repair round is not offered it.

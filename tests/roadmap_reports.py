@@ -455,6 +455,42 @@ class Wiring(unittest.TestCase):
             self.assertIn(words, outcome)
             self.assertNotIn("gh api repos/TauCetiProject/TauCetiRoadmap", outcome)
 
+    def test_a_repair_that_cannot_edit_the_description_reports_on_the_collecting_issue(self):
+        staged = (Path("/srv/state/refs/roadmap"), "c" * 40)
+        base = tc.work_units.repair_roadmap_text(staged, True)
+        self.assertEqual(tc.work_units.repair_roadmap_text(staged, True, None), base)
+        routed = tc.work_units.repair_roadmap_text(staged, True, "roadmap-reports")
+        added = routed[len(base) :]
+        self.assertTrue(routed.startswith(base))
+        self.assertLess(len(added.split()), 47)
+        self.assertIn("If your workspace cannot edit the description", added)
+        self.assertIn(tc.work_units.collecting_issue_command("roadmap-reports", None), added)  # one command
+        self.assertNotIn("blocked", added)
+        outcome = tc.agents.fill_prompt(
+            REPO / "prompts" / "pr-outcome.md",
+            PR=5,
+            HEAD="b" * 40,
+            ROADMAP_CHECKOUT=routed,
+            CLOSE_AUTHORITY="",
+            DESCRIPTION_COMMAND=tc.agents.description_command(5),
+        )
+        self.assertIn("give the corrected text there", outcome)
+        self.assertIn(added, outcome)
+        # No checkout means no marker, so nothing to route; Forgejo lets the poster edit the description.
+        self.assertEqual(
+            tc.work_units.repair_roadmap_text(None, True, "roadmap-reports"),
+            tc.work_units.repair_roadmap_text(None, True),
+        )
+        forgejo = types.SimpleNamespace(
+            repo="TauCetiProject/TauCeti", repository=types.SimpleNamespace(forge=types.SimpleNamespace(kind="forgejo"))
+        )
+        with patch.object(tc.worker_sources, "current", lambda: forgejo):
+            self.assertEqual(
+                tc.work_units.repair_roadmap_text(staged, False, "roadmap-reports"),
+                tc.work_units.repair_roadmap_text(staged, False),
+            )
+            self.assertEqual(tc.agents.description_command(5), "")
+
     def test_the_checker_is_staged_for_bubble(self):
         tmp = Path(tempfile.mkdtemp(prefix="roadmap-report-bubble-"))
         cfg = types.SimpleNamespace(state=tmp / "state", home=tmp / "home", wid="w", logdir=tmp / "logs")
