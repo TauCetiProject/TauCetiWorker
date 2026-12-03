@@ -766,6 +766,15 @@ with each refused probe up to 1 hour. One worker at a time probes when it
 ends, and the first review the provider serves lifts it, so reviews resume
 by themselves after a refill. Deleting the file lifts the pause at once.
 
+When a review on Forgejo cannot take its Git lease (the engine exits 83 with
+"review source claim unavailable", typically a lease that timed out on an
+overloaded forge), the host likewise pauses that forge's reviews for every
+worker (`forge-lease-backoff/<forge host>.json` in the budget directory) and
+keeps doing other work, including GitHub reviews. The pause lasts 3 to 5
+minutes, doubling with each later timeout up to 15 minutes. A review launched
+after the pause began that publishes lifts it, and an old or implausible record
+is ignored, so the pause always ends by itself. Deleting the file lifts it at once.
+
 Use `tauceti budget --json` for scripts. To recover a missing cost or correct a
 settlement, use `tauceti budget --reconcile INVOCATION --cost USD --note TEXT`;
 the correction is appended to history. A cold model runs one calibration

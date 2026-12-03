@@ -271,6 +271,7 @@ RUN_STDLIB=(
   review_diagnostics.py
   review_provider_down.py
   review_credit_pause.py
+  forge_lease_backoff.py
   review_outcomes.py
   review_runtime.py
   review_app.py
