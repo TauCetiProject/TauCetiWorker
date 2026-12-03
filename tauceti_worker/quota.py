@@ -715,7 +715,15 @@ def _agy_bucket_reading(window: str, bucket: object, now: float) -> Reading:
             norm["percent"] = round((1.0 - float(rem)) * 100.0, 6)
     if "reset_time" in bucket:
         norm["resets_at"] = bucket["reset_time"]
-    state, detail, used, resets = _claude_record_state(norm, now, _WINDOW_S[window])
+    window_s = _WINDOW_S[window]
+    state, detail, used, resets = _claude_record_state(norm, now, window_s)
+    if state == STATE_ACTIVE and used == 0 and resets is not None and resets >= now + window_s - CLAUDE_RESET_SKEW_S:
+        # Antigravity keeps an unopened 100%-remaining window's reset_time sliding at
+        # ~now + window_s instead of returning null. Under default 60:40 pacing (0% budget at 0%
+        # elapsed), pacing it as active holds the window at `at-budget` (`used 0% = 0%`) forever.
+        # Treat a full bucket whose reset is still a full window away as idle so startup-spend
+        # policy governs first use cleanly (permitting 60:40, still blocking explicit zero plateaus).
+        return Reading(window, STATE_IDLE, used, None, None, source)
     if detail and state == STATE_MALFORMED:
         detail = f"{detail} ({source})"
     return Reading(window, state, used, resets, detail, source)

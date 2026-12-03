@@ -673,6 +673,28 @@ class BranchLeases(Base):
         self.assertTrue(self.hinted(source, "rebase"), "for every branch-writing stage")
         self.assertTrue(backoff.blocked(FORGE), "reviews on the forge wait too")
 
+    def test_an_unplaceable_lease_pauses_like_a_timeout_and_says_why(self):
+        from tauceti_tools.claims import UnavailableLease
+
+        from tauceti_worker.config import SourceUnavailable
+
+        claims, _source = self.claims()
+        repository = types.SimpleNamespace(name="org/repo", clone_url=f"https://{FORGE}/org/repo.git")
+        lines = []
+        with (
+            patch(
+                "tauceti_worker.source_claims.lease",
+                return_value=UnavailableLease("Forgejo lease repository unavailable: down"),
+            ),
+            patch("tauceti_tools.forge.RepositoryRef", return_value=repository),
+            patch("tauceti_worker.source_claims.log", side_effect=lines.append),
+            self.assertRaises(SourceUnavailable),
+        ):
+            claims.begin_branch_work(self.PR, HEAD, "feature", "org", "repo")
+        self.assertEqual(backoff._holders(FORGE, time.time()), [])
+        self.assertGreater(backoff.remaining(FORGE), 170, "an unreadable lease repository pauses the forge's leases")
+        self.assertTrue(any("lease repository unavailable" in line for line in lines), lines)
+
     def test_a_failing_acquire_frees_its_slot_without_pausing(self):
         self.begin(OSError("boom"))
         self.assertIsInstance(self.outcomes[0], OSError)

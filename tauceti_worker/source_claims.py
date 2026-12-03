@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import time
 
-from tauceti_tools.claims import ForgejoGitClaim
+from tauceti_tools.claims import forgejo_lease
 
 from . import forge_lease_backoff, peer_claims
 from .config import SourceUnavailable, log
@@ -24,12 +24,14 @@ def _forge_host(source) -> str | None:
 
 
 def lease(source, cfg, resource, *, ttl=CLAIM_TTL_S):
-    return ForgejoGitClaim(
+    """The native lease on `resource`, in the source's shared lease repository (TauCetiTools
+    `forgejo_lease`: TauCetiProject/tauceti-claims for TauCeti, as the review engine's leases).
+    A lease repository that cannot be resolved gives a lease whose every command is unavailable."""
+    return forgejo_lease(
         source.identity,
         resource,
         cfg.wid + "-" + os.environ.get("TAUCETI_SOURCE_CLAIM_NONCE", str(os.getpid())),
         ttl,
-        source=source.identity,
         client=source.api,
         token=source.api._token,
         credential_origin=source.repository.forge,
@@ -98,6 +100,9 @@ class SourceClaims(Claims):
             # collision hint's lifetime instead of each paying the same slow lease attempt; the
             # lease may even have been pushed before the timeout, so the PR may well be held.
             peer_claims.note(peer_claims.scope_of(self.source), "branch", pr, head)
+            why = getattr(self.lease, "last_error", None)
+            if why:
+                log(f"branch #{pr}: {why}")
             raise SourceUnavailable("Forgejo branch claim unavailable before starting repair")
         self.held = (f"branch/{pr}", self.source.repository.key)
         self.start_heartbeat(f"branch/{pr}", self.source.repo)
