@@ -930,35 +930,46 @@ class Retention(unittest.TestCase):
         self.assertFalse((self.cfg.state / "recovery-cleanup").exists())
 
     def test_review_scratch_collection_takes_one_process_inventory(self):
-        parent = self.cfg.state / "review-work"
+        other = SimpleNamespace(state=self.cfg.state.parent / "other-worker")
         stopped = live_use.process_owner() | dict(pid=99999999)
-        for name in ("review-a", "review-b", "review-c", "review-busy"):
-            (parent / name).mkdir(parents=True)
-            atomic_json(parent / name / "owner.json", dict(process=stopped))
-        (parent / "review-live").mkdir()
-        atomic_json(parent / "review-live/owner.json", dict(process=live_use.process_owner()))
-        busy = str((parent / "review-busy").resolve())
+        for cfg, name in ((self.cfg, "review-a"), (self.cfg, "review-busy"), (other, "review-b"), (other, "review-c")):
+            (cfg.state / "review-work" / name).mkdir(parents=True)
+            atomic_json(cfg.state / "review-work" / name / "owner.json", dict(process=stopped))
+        live = self.cfg.state / "review-work/review-live"
+        live.mkdir()
+        atomic_json(live / "owner.json", dict(process=live_use.process_owner()))
+        busy = str((self.cfg.state / "review-work/review-busy").resolve())
         inventory = [("4242", None, "4242", [busy + "/Input.lean"])]
         with patch.object(live_use, "process_references", return_value=inventory) as scan:
-            report = retention.fresh_report()
-            references = retention.ProcessReferences()
-            retention.collect_review_scratch(self.cfg, report, references=references)
-            retention.collect_review_scratch(self.cfg, report, references=references)
+            retention.collect_review_scratches([self.cfg, other], retention.fresh_report())
         self.assertEqual(scan.call_count, 1)
-        self.assertEqual(sorted(path.name for path in parent.iterdir()), ["review-busy", "review-live"])
+        self.assertEqual(
+            sorted(p.name for p in (self.cfg.state / "review-work").iterdir()), ["review-busy", "review-live"]
+        )
+        self.assertEqual(list((other.state / "review-work").iterdir()), [])
+        # No deletion candidate, no inventory at all.
+        with patch.object(live_use, "process_references", return_value=inventory) as scan:
+            retention.collect_review_scratches([other], retention.fresh_report())
+        scan.assert_not_called()
         # An unavailable inventory protects every candidate.
         with patch.object(live_use, "process_references", return_value=None):
             retention.collect_review_scratch(self.cfg, retention.fresh_report())
-        self.assertTrue((parent / "review-busy").exists())
-        # A stale inventory is retaken rather than trusted.
-        with (
-            patch.object(live_use, "process_references", side_effect=[inventory, []]) as scan,
-            patch.object(retention.time, "monotonic", side_effect=[0, 0, 100, 100]),
-        ):
+        self.assertTrue((self.cfg.state / "review-work/review-busy").exists())
+
+    def test_review_scratch_inventory_postdates_selection_and_expires(self):
+        with patch.object(live_use, "process_references", side_effect=[[], [], []]) as scan:
             references = retention.ProcessReferences(max_age=30)
-            self.assertTrue(references.users(parent / "review-busy"))
-            self.assertFalse(references.users(parent / "review-busy"))
-        self.assertEqual(scan.call_count, 2)
+            with patch.object(retention.time, "monotonic", return_value=100):
+                references.users(self.cfg.state)
+            self.assertEqual(scan.call_count, 1)
+            # An inventory taken at or before the directory was selected is not evidence for it.
+            with patch.object(retention.time, "monotonic", return_value=110):
+                references.users(self.cfg.state, after=105)
+                references.users(self.cfg.state, after=105)
+            self.assertEqual(scan.call_count, 2)
+            with patch.object(retention.time, "monotonic", return_value=200):
+                references.users(self.cfg.state)
+            self.assertEqual(scan.call_count, 3)
 
     def test_requests_preserve_new_demand_while_debouncing_service_start(self):
         directory = activity.root()
