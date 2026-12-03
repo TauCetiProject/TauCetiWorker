@@ -1006,15 +1006,15 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             declined.append((stage, c.pr))
             continue
         if stage == "review" and not opts.dry_run and (forge := _native_forge()):
-            # A lease timeout on this forge pauses its reviews host-wide (forge_lease_backoff): skip
-            # them before the claim read below, which is itself a Git request to the overloaded forge.
-            # Counted as a collision, so the round goes on to other work or a short nap.
-            held = forge_lease_backoff.remaining(forge)
+            # A lease timeout on this forge pauses its reviews host-wide, a peer may be probing the
+            # forge after a pause, and the host runs only a few lease attempts on it at once
+            # (forge_lease_backoff): skip them before the claim read below, which is itself a Git
+            # request to the forge. Counted as a collision, so the round goes on to other work or a
+            # short nap.
+            held = forge_lease_backoff.blocked(forge)
             if held:
                 if not lease_backoff_logged:
-                    log(
-                        f"  review: {forge} review leases backing off host-wide, {held:.0f}s left; selecting other work"
-                    )
+                    log(f"  review: {held}; selecting other work")
                     lease_backoff_logged = True
                 claim_collision = True
                 continue
@@ -1068,6 +1068,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             log(f"Global PR work: trying {stage} #{c.pr} ({', '.join(areas) or 'shared maintenance'})")
         collisions_before = getattr(getattr(w, "claims", None), "collisions", 0)
         w.review_claimed_by_peer = False
+        w.review_lease_deferred = False
         try:
             try:
                 rc = dispatch(stage, w, sv, c, opts)
@@ -1090,7 +1091,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         if rc is None and not opts.dry_run and (collided or w.review_claimed_by_peer):
             # Spare every other worker on the host the fresh reads that found this collision.
             peer_claims.note(_claim_scope(w), stage, c.pr, c.head)
-        claim_collision |= collided
+        claim_collision |= collided or getattr(w, "review_lease_deferred", False)
         if rc is not None:
             return rc  # performed (or dry-run); else (None) claimed-elsewhere → try next candidate
         declined.append((stage, c.pr))
@@ -2204,7 +2205,17 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             if review_app.routes(repository, pr):
                 app_env = review_app.engine_overrides()
                 log(f"  review #{pr}: publishing as {app_env[review_app.LOGIN_ENV]}")
-            with review_workspace(w.cfg) as scratch:
+            forge = _native_forge()
+            ticket, why = forge_lease_backoff.admit(forge) if forge else (None, "")
+            if why:
+                # Every lease slot on this forge is busy, a peer is probing it, or its pause began
+                # since selection: like a pause seen at selection, other work comes first.
+                log(f"  review #{pr}: {why}; selecting other work")
+                w.review_lease_deferred = True
+                return None
+            if ticket and ticket.probe:
+                log(f"  review #{pr}: probing {forge} review leases after a host-wide pause")
+            with forge_lease_backoff.watching(ticket, logf), review_workspace(w.cfg) as scratch:
                 rc = run_to_logfile(
                     [
                         *runtime.command(),
