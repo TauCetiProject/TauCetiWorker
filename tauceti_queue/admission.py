@@ -384,8 +384,15 @@ class AdmissionPoller:
                 self.state.dirty(row["number"], head=row["head_sha"], urgent=True)
 
     def is_current(self, number, head):
+        """Did admission evaluate this head, under a signer listing that still stands? Past the
+        listing's age limit an approval is kept but joins no batch until the team is listed again."""
         work = self.state.get(number)
-        return bool(work and work["head_sha"] == head and work["generation"] == work["evaluated_generation"])
+        return bool(
+            work
+            and work["head_sha"] == head
+            and work["generation"] == work["evaluated_generation"]
+            and self.policy.signers.listed()
+        )
 
     def insertion_check(self, number, head):
         """None when the PR's admission inputs still match those admission evaluated for `head`, else
@@ -406,6 +413,8 @@ class AdmissionPoller:
         work = self.state.get(number)
         if not work or work["head_sha"] != head or work["generation"] != work["evaluated_generation"]:
             return "not evaluated at this head"
+        if not self.policy.signers.listed():
+            return f"scoreboard signers {self.policy.signers.label} not listed within the age limit"
         held = self._insertion_held.get(number)
         if held and held[:2] == (head, work["evaluated_version"]) and self.clock() < held[2]:
             # The last read disagreed with this very evaluation: wait before reading again, so a
@@ -626,6 +635,7 @@ class AdmissionPoller:
             configure_polling(
                 clock=self.clock, refresh_seconds=self.controller.setting("approval_poll_interval_seconds")
             )
+        self.policy.signers.digest()  # refreshes a listing that is due, whether or not a PR is read this pass
         summary = {
             "at": self.clock(),
             "reason": reason,

@@ -9,7 +9,9 @@ Either may end in ` since <instant>` (ISO-8601 with its offset): the rule begins
 last edited before that instant counts whoever posted it.
 A listing that fails, or names nobody, raises `RequestDeferred`, which leaves the PR pending: reading
 it as "no signed scoreboard" would withdraw every queued approval. A failed refresh keeps the last
-good set for `max_stale_seconds`. The team is asked at most once a minute, whatever the answer.
+good set for `max_stale_seconds`; past that nothing is decided by it, and an approval already
+recorded waits (`listed`) rather than being withdrawn. The team is asked at most once a minute,
+whatever the answer.
 """
 
 from __future__ import annotations
@@ -155,10 +157,16 @@ class Signers:
             self._value, self._fetched_at = logins | self._extra, now
             return self._value
 
+    def listed(self):
+        """Is the last listing young enough to decide by? Asks nothing, so the controller may call
+        it under its lock; `current` and `digest` do the asking."""
+        return self._unchecked or (self._value is not None and self._clock() - self._fetched_at < self._max_stale)
+
     def digest(self):
         """Names the current listing, refreshing it when due: a membership change re-evaluates every
         PR whether or not one is being evaluated, and a restart under unchanged membership none. An
-        unlistable team keeps the name of its last listing."""
+        unlistable team keeps the name of its last listing, so its return re-evaluates nothing;
+        meanwhile `listed` says the approvals made under that name are not to be acted on."""
         if self._unchecked:
             return "unchecked"
         try:

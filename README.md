@@ -236,9 +236,9 @@ the forge answers and is not remembered as "not a member".
 A reviewer's worker counts signers' scoreboards only, so an outsider's board does
 not mark a head reviewed. Where the shared survey names the author of the board it
 reports and that account signs, nothing more is read. Otherwise the worker reads
-the PR's comments and the host remembers the answer for that board, so each is
-read once; a survey pass makes at most 100 such reads and judges the remaining
-PRs on a later pass.
+the PR's comments and the host remembers the answer for that board until the PR
+changes, asking again after six to twelve hours in any case; a survey pass makes
+at most 100 such reads and judges the remaining PRs on a later pass.
 
 ## Configure a round
 

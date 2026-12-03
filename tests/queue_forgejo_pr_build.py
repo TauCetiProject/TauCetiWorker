@@ -21,6 +21,7 @@ from tauceti_queue import forgejo_pr_build  # noqa: E402
 from tauceti_queue.mixed_native import MixedNativeSource  # noqa: E402
 from tauceti_queue.mixed_sources import AdmissionInputs, NativePoller  # noqa: E402
 from tauceti_queue.ports import Status  # noqa: E402
+from tauceti_queue.signers import Signers  # noqa: E402
 from tauceti_queue.store import loads  # noqa: E402
 
 
@@ -28,6 +29,7 @@ class Unapproved:
     """Reviews never admit here: these tests are about the PR build, not the queue."""
 
     revision = "fixture-policy"
+    signers = Signers.unchecked()
 
     def evaluate(self, snapshot):
         from tauceti_queue.store import dumps

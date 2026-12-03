@@ -25,7 +25,6 @@ from .constants import (
     COMMENTS_MEMO_S,
     SBCACHE_BACKSTOP_S,
     SBCACHE_TTL,
-    SIGNED_BOARD_KEPT_S,
     SIGNED_BOARD_READS_PER_PASS,
     SIGNED_BOARD_RECHECK_S,
     SOURCE_FACTS_TTL,
@@ -423,24 +422,24 @@ class ReviewState:
         return Meta(data, provenance)
 
     def _signed_from_facts(self, pr: int, facts: dict, signers) -> Meta:
-        """The newest signers' scoreboard of a PR whose survey facts report a board.
+        """The newest counted scoreboard of a PR whose survey facts report a board.
 
         The facts reduce every account's boards. Where they name the board's author and that
         account signs, the board is the answer. Otherwise the PR's comments say whether the newest
-        signed board reads the same as that one, differently, or does not exist, and the host
-        keeps the answer so that each is read once. "The same" holds for as long as the facts
-        report this board and the signers are these. The other two also end when the PR changes:
-        a signer's new board may read exactly like the outsider's the facts already showed. They
-        are asked again after SIGNED_BOARD_RECHECK_S regardless, since deleting the older signed
-        board moves no clock.
+        counted board reads the same as that one, differently, or does not exist, and the host
+        keeps the answer so that each is read once. Every answer holds only while the facts report
+        this board, the signers are these and the PR has not changed: a signer's new board may read
+        exactly like the outsider's the facts already showed. Each is asked again after
+        SIGNED_BOARD_RECHECK_S regardless, since deleting a board moves no clock, and the signed
+        copy of a board may be deleted while an outsider's identical one stays.
         """
         meta = facts["meta"]
         author = facts.get("meta_author")
         if isinstance(author, str) and author.lower() in signers:
             return self._meta(meta, "fresh")
         board = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()[:16]
-        same = ["signed-board", getattr(self.gh, "repo", ""), pr, board, self._signed_by(signers)]
         clock = self._observed.get(pr, "")
+        key = ["signed-board", getattr(self.gh, "repo", ""), pr, board, self._signed_by(signers), clock]
         # Spread the rechecks: the answers of a host's first passes were all kept within minutes.
         recheck = SIGNED_BOARD_RECHECK_S * (1 + pr % 97 / 97) if clock else SBCACHE_TTL
 
@@ -450,19 +449,12 @@ class ReviewState:
                 raise _Unread
             found = scoreboard(_signed(comments, signers))
             if found is not None and compact_meta(found) == meta:
-                shared_read(same, lambda: True, ttl=SIGNED_BOARD_KEPT_S, immutable=True)
                 return {"same": True}
             return {"meta": found}
 
         try:
             with read_context(cache_only=True):
-                shared_read(same, settle, ttl=SIGNED_BOARD_KEPT_S, immutable=True)
-            return self._meta(meta, "fresh")
-        except CacheOnlyMiss:
-            pass
-        try:
-            with read_context(cache_only=True):
-                answer = shared_read([*same, clock], settle, ttl=recheck, immutable=True)
+                answer = shared_read(key, settle, ttl=recheck, immutable=True)
         except CacheOnlyMiss:
             if self._budget is not None:
                 self._budget.deferred.add(pr)
@@ -472,7 +464,7 @@ class ReviewState:
                 if self._signed_reads >= SIGNED_BOARD_READS_PER_PASS:
                     raise _Deferred from None
                 self._signed_reads += 1
-            answer = shared_read([*same, clock], settle, ttl=recheck, immutable=True)
+            answer = shared_read(key, settle, ttl=recheck, immutable=True)
         if answer.get("same"):
             return self._meta(meta, "fresh")
         if answer["meta"] is None:

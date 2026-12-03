@@ -365,6 +365,38 @@ class SurveyBoards(unittest.TestCase):
             self.assertEqual(state.gh_meta(1).provenance, "missing")
         self.assertEqual(self.reads.count(1), 2)
 
+    def test_a_kept_match_ends_when_the_signed_board_is_gone(self):
+        import time
+
+        both = [self.board(1, "reviewer"), self.board(2, "outsider")]
+        self.comments = {1: list(both)}
+        state = self.worker()
+        self.survey(state, named=True)  # the facts name the outsider, whose board reads the same
+        self.assertEqual(state.ledger_clean_head(1), self.HEAD)
+        # Deleted with the PR's clock moved: another worker on the host asks again.
+        self.comments[1] = both[1:]
+        self.changed[1] = "t1"
+        state = self.worker("two")
+        self.survey(state, named=True)
+        self.assertEqual(state.gh_meta(1).provenance, "missing")
+        self.assertNotEqual(state.ledger_clean_head(1), self.HEAD)
+        self.assertEqual(self.reads, [1, 1])
+        # Deleted with no clock moved: the kept match is asked again once the recheck is due.
+        self.comments[1], self.changed[1] = list(both), "t2"
+        self.survey(state, named=True)
+        self.assertEqual(state.gh_meta(1).provenance, "fresh")
+        self.comments[1] = both[1:]
+        state = self.worker("three")
+        self.survey(state, named=True)
+        self.assertEqual(state.gh_meta(1).provenance, "fresh")
+        self.assertEqual(self.reads, [1, 1, 1])
+        later = time.time() + 2 * self.review_state.SIGNED_BOARD_RECHECK_S + 60
+        with mock.patch("time.time", lambda: later):
+            state = self.worker("four")
+            self.survey(state, named=True)
+            self.assertEqual(state.gh_meta(1).provenance, "missing")
+        self.assertEqual(self.reads, [1, 1, 1, 1])
+
     def test_a_pass_reads_a_bounded_number_and_later_passes_catch_up(self):
         self.comments = {pr: [self.board(1, "reviewer")] for pr in range(1, 6)}
         state = self.worker()
