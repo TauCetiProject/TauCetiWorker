@@ -1789,10 +1789,12 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
     lines.extend(_status_field("pacing", [pacing], width))
 
     # Worth stating rather than leaving implicit: this worker rotates the operator's credentials.
-    if spec.get("auto_refresh"):
-        whose = {"claude": "Claude access token", "codex": "Codex access token"}.get(
-            agent, "Claude and Codex access tokens"
-        )
+    whose = {
+        "auto": "Claude and Codex access tokens",
+        "claude": "Claude access token",
+        "codex": "Codex access token",
+    }.get(agent)
+    if spec.get("auto_refresh") and whose:
         lines.extend(_status_field("credential", [f"renews its own {whose} (--auto-refresh)"], width))
 
     if "roadmap" in phases:

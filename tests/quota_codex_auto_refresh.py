@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO))
 import tauceti_worker as tc  # noqa: E402
 from tauceti_worker import oauth  # noqa: E402
 from tauceti_worker.quota import CODEX_REFRESH_SKEW_S, CODEX_RT_PLACEHOLDER  # noqa: E402
+from tauceti_worker.worker_manager import _worker_configuration_lines  # noqa: E402
 
 fails = 0
 DAY = 86400
@@ -596,6 +597,19 @@ try:
     check("...and stays a hard block with the existing error", (prov.available, prov.error), (False, EXPIRED))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
+
+# 9) The manager's status names only the tokens the worker's agent can renew: agy, Kiro and
+#    OpenRouter agents never reach the pacer that renews them.
+for agent, want in (
+    ("auto", ["  credential:renews its own Claude and Codex access tokens (--auto-refresh)"]),
+    ("claude", ["  credential:renews its own Claude access token (--auto-refresh)"]),
+    ("codex", ["  credential:renews its own Codex access token (--auto-refresh)"]),
+    ("agy", []),
+    ("kiro", []),
+    ("deepseek", []),
+):
+    lines = _worker_configuration_lines({"spec": {"agent": agent, "auto_refresh": True}}, 120)
+    check(f"the credential line of an {agent!r} worker", [line for line in lines if "credential:" in line], want)
 
 print("FAIL" if fails else "PASS")
 sys.exit(1 if fails else 0)
