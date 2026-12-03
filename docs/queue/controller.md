@@ -63,10 +63,20 @@ removed). A failing head goes to repair however often it fails; the queue never 
 evicts a member on its own (see [`escalation.md`](escalation.md)). An ordinary member an adopted repair reduces to an empty commit
 is withdrawn at adoption with reason `empty-commit` (`_withdraw_member`; see
 [`reject-empty-commits.md`](reject-empty-commits.md)).
-A member is never withdrawn by its author or reviewers: `unapprove`, `cancel`, a closing or
-relabelling event on a member PR are journaled (`member-event-ignored`, `withdrawal-refused`) and
-change nothing, except that a `labeled`/`unlabeled` event for one of the `no_repair_labels` updates
-the member's `no_repair` flag (journal `no-repair`).
+A member of a sealed batch, the head or an emergency batch is never withdrawn by its author or
+reviewers: `unapprove`, `cancel`, a closing or relabelling event on a member PR are journaled
+(`member-event-ignored`, `withdrawal-refused`) and change nothing, except that a `labeled`/`unlabeled`
+event for one of the `no_repair_labels` updates the member's `no_repair` flag (journal `no-repair`).
+The exception (decision 263): a person's `r-` or `cancel` comment goes through `withdraw_by_command`,
+which takes a member out of an open, unsealed batch that no task has claimed and whose member is
+unedited. The batch is rebuilt without it as one new version, exactly as the main-integration take-out
+rebuilds one (`main_integration.replay_without`); the member is marked `removed` with the input's
+reason (`unapproved` or `cancelled`), the input is cancelled, the approval withdrawn, the membership
+label removed and `withdrawn` journaled with the batch, version and tip. When it cannot (sealed, head,
+emergency, claimed, edited, the batch moved during the replay, or the rest of the batch no longer
+replays cleanly) it is refused with `member` and the reason (`why`, also in the `withdrawal-refused`
+journal entry). Machine callers of `unapprove`/`cancel` (eligibility, mixed sources, the review App's
+`r- sha=`) never take a member out.
 
 The one withdrawal of a member is the opt-out's: when an adopted chain has reduced a `no_repair`
 member to an empty commit (and the PR is not simply already on `main`), the member is marked
@@ -163,6 +173,8 @@ I/O, below):
 6. Pre-rebase (below): supersede stale `pre_rebase` tasks; once the head's chain is submitted and
    waits for its verdict, replay the oldest open batch onto the head's tip, creating a `pre_rebase`
    task for a conflict only once the batch is prepared (below).
+   Then, once that batch is sealed with a pre-rebase on the head's tip, replay the batch behind it
+   onto that pre-rebased chain (below, "Pre-rebase behind the next batch").
 7. Background preparation (below): supersede `prepare` tasks whose batch sealed or changed;
    otherwise create the `prepare` tasks that are due, whatever the head is doing, except on a batch
    whose `pre_rebase` task a worker holds.
@@ -377,6 +389,40 @@ tip, rather than onto `main` first and again as the head. While `pre_rebase_enab
   same pass. An older claim runs to the end, as before: the batch is then on `main`, and its
   pre-rebase carries only the head's own conflicts.
 
+Pre-rebase behind the next batch (decision 294, setting `pre_rebase_overlap_enabled`, default true):
+each landing cycle runs, in order, the next batch's preparation of its pre-rebased chain (the longest
+step), and only once that batch seals, the pre-rebase of the batch behind onto it. A conflict there is a
+`pre_rebase` task of 10 to 45 minutes on the critical path, and when it outlasts the head's staging
+run no preparation starts (`head N passed CI and is landing`) and the batch is staged unprepared, as
+1485 was on 2 December. So `_pre_rebase_behind_next` replays the second staging batch onto the next
+batch's pre-rebased chain as soon as the next batch is sealed (its preparation's verification
+snapshot seals it) and its own pre-rebase is usable and up to date (on `_pre_rebase_target`,
+covering its tip; `_pre_rebase_overlap`). It is the same step as the next batch's (`_replay_pre_rebase`): a
+usable earlier result is carried forward by replay, a clean replay is recorded as `clean`, and a
+conflict becomes a `pre_rebase` task whose `onto` is the next batch's pre-rebased tip, retained as
+`refs/tauceti-queue/batches/<next>/pre-rebased/<tip>` (published, listed in the claim's retained refs
+and republished with the live batches' refs) and whose conflict diagnostic carries `behind_next`, the
+next batch's id. The worker treats it like any `pre_rebase` task: textual conflicts only, no build
+(decision 153, S1), so nothing acts on another batch's failures. While this applies the batch behind
+gets no own-base preparation, as the next batch gets none while it is pre-rebased onto the head's tip,
+and in `claim_task` its `pre_rebase` ranks with the next batch's background work (`pre-rebase-first`).
+When the next batch's preparation is adopted with edits its pre-rebased tip moves and the result is
+carried onto the new tip by replay; an unclaimed task onto the old tip is superseded and recreated,
+and a claimed one is preserved (`_preserve_behind_next`, `pre-rebase-preserved` with `behind_next`)
+while the overlap still holds, and its adopted result is carried the same way. The controller records
+each such pre-rebase (`state:behind_next:<batch>`, the batch ahead and the tip). Once the dependency
+goes (the batch ahead leaves, loses or redoes its own pre-rebase after a head rebuild, failure or move,
+an emergency or control-lane head goes ahead, or the setting is turned off), `_retire_behind_next`
+discards the pre-rebase and supersedes its tasks, claimed and preserved ones included (resolution
+`behind-next-gone`, journal `pre-rebase-discarded` with that reason, counter
+`pre_rebase_behind_next_discarded`), so nothing is carried from a chain that was thrown away and the
+batch is pre-rebased or prepared afresh by the ordinary rules. When the
+next batch seals from its pre-rebase unchanged, its tip is exactly what the batch behind was replayed
+onto, so `_pre_rebase_next` finds that pre-rebase up to date and the preparation of the pre-rebased
+chain starts as soon as the new head is dispatched; otherwise it is carried onto the head's tip by
+replay, and the record is dropped. Journal entries (`pre-rebased`, `pre-rebase-conflict`) carry
+`behind_next`, and the batch's status `pre_rebase.behind_next` names the batch it is on.
+
 Preparing the pre-rebased chain (item 16 of "Five improvements from the first production repair" in
 the plan), on by default again since decision 174 (`prepare_pre_rebased` true; it was off from
 decision 153's S1 until then): a clean replay produces a tip nobody has built, so `_prepare_pre_rebased` creates a
@@ -426,8 +472,39 @@ pre-rebase unchanged and discarded with the mark. `_attestation_problem` says wh
 in for staging's checks, or nothing when it would: it must name exactly the tip and its tree, the
 sandbox on, a verifier out of candidate code's reach (`verifier_isolated`), the whole-library lint, and a policy commit whose `tauceti.toml` and
 `scripts/` are `main`'s now, with the exact tools commit from the repository (and, for a SHA pin,
-the commit) `main` pins. Status
+the commit) `main` pins. Its build must also have restored from the batch's own artifact pool
+(decision 202, `_pool_problem`): `artifact_pool.scope` is `batch` with this batch's ID; every fetch
+in `artifact_pool.seeds` ran with the read-only seed packages (`packages: "seed"`), since a fetch with
+candidate-writable packages loads configurations and Mathlib's cache executable that candidate code
+may have written, which could fetch anything into the pool; and every repair-cache revision seeded
+into it both lands with the tip or already has (the tip, one of its ancestors, one of the batch's
+own `batch_tips`, or the tip a `landed` batch landed as) and has clean provenance itself. Another
+batch's unlanded tip (a head's earlier tip, a landed batch's superseded one) can hold outputs of
+members that never land. Provenance is the `output_provenance` table (`_record_provenance`): when a
+submission or clean release of a tip carries an `artifact_pool` that passes the same rule, the tip's
+published outputs may seed a later batch's pool. A tip built before decision 202, from the pool
+every batch shared, has none, so the rule holds by induction from the first clean pools. Status
 shows it as `head.attestation_problem` and `pre_rebase.attestation_problem`.
+
+Unchecked control-file lane tips (decision 299 C, `_unchecked_lane_tip`): the one exception to the
+known-good rule. A control-file lane head changes only control files and is never repaired, and its
+parallel check loses the race to its own short staging run, so under decision 174 the batch after a
+lane landing was always staged unprepared (1443, 1452, 1463, 1472 and 1485 in November and December).
+So while the head is an active lane's batch on `main`, every active member a control-file change (a
+lane batch staged as an ordinary one while the lane was off may have taken others), and CI has not
+failed its tip on the source, the next batch's pre-rebased chain is prepared on that tip as if it were known-good (`_head_tip_preparable`
+in `_pre_rebased_prepare_blocked`, `_pre_rebase_target_verified` and `_discard_unverified_pre_rebase`).
+Nothing else changes: no early staging or attested landing on a lane head, and when CI fails the lane
+tip, `_discard_unverified_pre_rebase` discards the preparation (`head-failed`) as for any head. The
+lane tip is recorded (`state:unchecked_lane_tips`) while work rests on it; if the lane batch then
+stops qualifying without landing (an emergency evicts it, it is rebuilt or removed, or the lane is
+turned off), that work is discarded too (`lane-not-landed`), a preserved preparation claim on it stops
+being current, and `_seal_from_pre_rebase` never adopts verification work whose parent tip failed CI or is
+such a lane tip (`pre-rebase-unused` with `parent-not-good`), even before the cleanup has run. Such a
+preparation is visible: journal `prepare-on-unchecked-lane-tip` (`task_id`, `lane_head`, `onto`) when
+its task is created, `unchecked_lane_tip` (the lane head's id) on its `pre-rebase-prepared` or
+`prepared` entry, counter `prepares_on_unchecked_lane_tip`, and `pre_rebase.unchecked_lane_tip` in the
+open batch's status while it is prepared or preparing there. Every other head still needs a verified tip.
 
 The attested landing (decision 200, setting `attested_landing_enabled`, default false) acts on it:
 a head's dispatch, and the next batch's early run (`_early_staging`), is sent with event
@@ -549,9 +626,10 @@ The list also names the published tips of the most recently landed heads. A land
 the repair cache, but the `main` commit it lands as reaches the public cache only once main's own CI
 has built it, which takes hours when the landing adds more commits than that CI walks back. The next
 head is based on that `main` commit, whose tree equals the landed tip's except for CI files, so
-between the head's own previous tips and its `base_sha` the controller appends the `batch_tips` of
-the last `REPAIR_OUTPUTS_LANDED_HEADS` (two) batches in state `landed`, newest batch first and each
-batch's tips newest first, at most four per batch (`Controller._landed_tips`), without repeats.
+between the head's own previous tips and its `base_sha` the controller appends the tips the last
+`REPAIR_OUTPUTS_LANDED_HEADS` (two) batches in state `landed` landed as, newest batch first
+(`Controller._landed_tips`), without repeats. A landed batch's earlier tips are not listed: they can
+hold outputs of members that never landed (decision 202).
 Every task's `warm_revs` (`Controller._warm_revs`) names the same tips after the batch tips it lists
 and before the base.
 
@@ -691,11 +769,21 @@ intents, ends a dead emergency batch E (`empty-allocation`: no member after a cr
 probe failure, retried; `emptied`: no active member; `inert`: a member from a disabled source), and,
 when no E is live, builds one for the oldest request: a waiting input is probed (`_probe`) into a
 new open batch on `main` with `batches.urgent = 2` (`conflicts-with-main`, `missing-source`,
-`missing-source-in-flight` and `source-ci-scope` refuse the request; `probe-error`, `batch-moved` and
-`admission-pending` keep it for the next pass); an input inserted in an open batch B is replayed onto
+`missing-source-in-flight` and `source-ci-scope` refuse the request; any other probe outcome that
+inserts nothing, such as `probe-error`, `batch-moved` or `admission-recheck`, keeps it); an input inserted in an open batch B is replayed onto
 `main` without the lock with the same checks and then, in one transaction, inserted into a new E
 whose ownership of the input (`inputs.batch_id`) replaces B's (the prospective singleton; a refusal
-leaves it in B). A request whose PR is in the running head waits for that head to land, unless
+leaves it in B). A waiting input admission has not evaluated at its accepted head gets no allocation
+until it has (its probe would end `admission-pending`). A request whose batch failed to build (an
+empty allocation that kept it, including one left by a crash or an unhandled error, or a singleton
+replay error) is tried again on the next pass once; each further failure in a row for the same
+accepted head backs off exponentially, 15 s doubling up to 300 s (`evidence.emergency.retry`:
+`failures`, `reason`, `since`, `last_at`, `next_at`, written in the transaction that ends the
+allocation), so a persistent failure (a fetch that keeps failing, an insertion check that keeps
+holding) does not allocate a batch every pass. The second in a row journals
+`emergency-backoff` and raises one progress alert for the streak; a status alert stays while it
+lasts, and a built batch ends it (`emergency-backoff-cleared`). Meanwhile a younger request may be
+served. A request whose PR is in the running head waits for that head to land, unless
 eviction (below) displaces it. One E is live at a time; later requests queue behind it, first in
 first out. E is never evicted. With `emergency_evict` off E waits for the running head to land
 (`emergency-waits`).
@@ -843,6 +931,11 @@ and reported in status:
 | `admission_evidence_mode` | `off` | `shadow` keeps admission evidence from webhooks and compares its verdict with each full read (`admission_evidence.py`); `events` also evaluates from one GraphQL read and ignores status deliveries that change nothing |
 | `admission_local_merge_base` | false | merge base from the local clone (complete, unique merge base) instead of the compare API; compare answers otherwise |
 | `admission_insertion_check` | false | re-read a GitHub PR's admission inputs before its head joins a batch; hold the insertion and evaluate again unless they match the evaluated digest |
+| `withdrawal_comment_enabled` | false | when the review policy withdraws a person's `bors r+`, post one comment per head saying why: the scoreboard, its missing rows and its rows that are not green (the review App's and admission's own approvals stay silent) |
+| `status_notices_enabled` | false | keep one status comment per approved head, upserted by its `status:<source PR>:<input id>` marker and rendered when the outbox publishes it (`notices.status_body`): a person's approval starts it, otherwise insertion does; a push while the PR is a member, landing, leaving a batch and withdrawal while waiting edit it. Inputs that never had one stay silent |
+| `command_replies_enabled` | false | reply to a refused `bors r+` (`notices.approve_refusal`: member, head moved, closed, draft, base branch, blocking label, head unavailable) and to every `bors r-`/`bors cancel` (`notices.withdraw_reply`) |
+| `forgejo_commands_enabled` | false | run `gerat`/`bors` commands from Forgejo comments (`NativePoller._enqueue_queue_commands`, `queue_command` outbox entries keyed by comment) through `commands.run_comment` with `mixed_sources.ForgejoCommandPort`: the commenter's Forgejo permission by account ID |
+| `status_notice_url` | `https://ci-data.taucetiproject.org/queue/pr/{number}` | the progress link those comments carry |
 | `membership_label` | `bors-staging` | label added to member PRs at insertion |
 | `repaired_label` | `repaired-in-queue` | label added to a landed member whose commit the queue modified (one with an edit summary), created in the repository on first use; empty disables it |
 | `insertion_probe_budget_seconds` | 20 | wall-clock budget of one tick's insertion probes; the rest wait for the next tick, which follows at once |
@@ -862,6 +955,7 @@ and reported in status:
 | `emergency_enabled` | false | accept emergency requests (`bors emergency`, `POST /admin/emergency`); off refuses them `disabled`, and a request already accepted keeps running |
 | `emergency_evict` | false | the emergency batch takes the head from a running ordinary head unless it is about to land or publishing its final oleans (`_evict`); off, it waits for the running head to land |
 | `control_lane_enabled` | false | with mixed sources admitted under GitHub primary, stage GitHub PRs whose own diff leaves the native path policy in the control-file lane batch, sealed next after the emergency batch and never repaired ([mixed-sources.md](mixed-sources.md), "The control-file lane"); off stages a live lane batch as an ordinary one |
+| `sprint_label` | empty | sprint mode: only waiting inputs whose PR carries this label (case-insensitive, `inputs.labels`) enter batches; setting it dissolves every open batch but the emergency batch and a head it evicted, returning members to waiting with their approvals (`_dissolve_open_batches`); the head is untouched ([operations.md](operations.md), "Sprint mode") |
 | `no_repair_labels` | `["dont-repair-in-queue"]` | labels (case-insensitive) by which an author opts a PR out of agent edits; such a member is only ever emptied and withdrawn as `problem-anticipated` |
 | `main_integration_enabled` | false | the main-integration backfill (below): build queued members of unsealed batches on the current canonical commit while PR CI is idle |
 | `main_integration_take_out` | true | take a member whose main-integration build failed twice out of its unsealed batch; false only records results |
@@ -871,6 +965,13 @@ and reported in status:
 | `main_integration_timeout_seconds` | 10800 | a build with no result after this long expires and is asked again (three times on the same head) |
 | `main_integration_deferred_retry_seconds` | 600 | after CI defers a build for lack of idle capacity, how long the backfill asks for nothing new (then it probes with one build) |
 | `main_integration_checks_per_pass` | 20 | static stale checks (`stale_check.py`) a pass runs to order candidates |
+| `forgejo_pr_build_enabled` | false | the PR builds of Forgejo PR heads (below): run TauCeti's pr-build for each new or updated Forgejo PR head that is not self-tested and post the result on Forgejo as `build` |
+| `forgejo_pr_build_interval_seconds` | 120 | time between passes; each reads every outstanding build's status in one GraphQL query |
+| `forgejo_pr_build_max_in_flight` | 16 | heads being pushed to GitHub or built at once; at most 50, so one GraphQL query reads them all |
+| `forgejo_pr_build_timeout_seconds` | 21600 | a build with no result after this long is asked again |
+| `forgejo_pr_build_retry_seconds` | 600 | the wait before a head whose build gave no verdict (an error, a deferral, a timeout) is asked again |
+| `forgejo_pr_build_status_creators` | `["tauceti-live-ci"]` | the GitHub accounts whose `main-integration` status is a verdict |
+| `forgejo_admission_requires_build` | false | admit an unlabelled Forgejo head only once its PR build (below) is green, as GitHub admission waits for `build`; a `self-tested` head needs none |
 
 ## Main-integration backfill
 
@@ -883,8 +984,10 @@ TauCetiTools `docs/main-integration.md`), and reads the `main-integration` commi
 outstanding head in one GraphQL query per pass (`main_integration_statuses`).
 
 - **Candidates:** members of open, unsealed, non-emergency, non-lane batches that are not the head,
-  from GitHub (Forgejo members later), whose input has no result younger than
-  `main_integration_fresh_seconds`. Order: a red result awaiting confirmation first, then the next
+  from GitHub and Forgejo, whose input has no result younger than
+  `main_integration_fresh_seconds`. A Forgejo member is dispatched with `source` `forgejo`, and
+  waits while its head's Forgejo PR build is pending (both report the one `main-integration`
+  status on the head). Order: a red result awaiting confirmation first, then the next
   batch to seal, then members the static check flags (or has not checked), then the oldest base.
   CI runs a build only on idle Fleet PR capacity and otherwise reports it deferred. After a
   deferral nothing new is asked for `main_integration_deferred_retry_seconds`; then one build at a
@@ -902,6 +1005,41 @@ outstanding head in one GraphQL query per pass (`main_integration_statuses`).
   meanwhile (decision 174's verification snapshot seals at the start of its preparation), an edited
   member or a replay that conflicts keeps the member (journal `main-integration-kept`); the batch's
   own verification and the head's repair deal with it as before.
+
+## Forgejo PR builds
+
+`tauceti_queue/forgejo_pr_build.py` (decision 215), one step of the pass after the
+main-integration backfill, off until `forgejo_pr_build_enabled` and inert unless Forgejo is in
+`admit` mode with publication on. On GitHub, `pull_request_target` runs pr-build for every PR push;
+nothing fires for a Forgejo PR, so the queue starts the same build and copies its result back.
+
+- **Heads:** the native poller records every listed Forgejo PR at its current head
+  (`pr_builds`). A draft, a PR on another base, or a `self-tested` PR without `full-lint` or
+  `lint-repair` is skipped, as GitHub's pr-build skips it; the labels are read again at each
+  listing, so a label change before the build starts is honoured. A head a push or a close
+  overtakes before its build starts is `superseded`.
+- **Build:** the oldest wanted heads, up to `forgejo_pr_build_max_in_flight`, are fetched from
+  Forgejo (with the controller lock let go, a few a pass; a head that cannot be fetched waits and
+  the others go on) and retained on GitHub under the queue's input ref; once that push is done, each is
+  dispatched as a main-integration build of the head merged onto the current canonical commit with
+  `source` `forgejo` (no GitHub lookup by the colliding number) and `priority` `pr` (the Fleet PR
+  class, like any PR build). A `pending` `build` is posted on the Forgejo head at dispatch.
+- **Results:** one GraphQL read per pass of every outstanding head's `main-integration` status. A
+  verdict answers only if it was posted after the dispatch, is not a run already counted, and was
+  posted by an account in `forgejo_pr_build_status_creators`. It may name another main than the one
+  asked for: the backfill's build of the same head shares the context, and is as good a PR build. A
+  picker deferral (posted with the workflow token) only asks again, and only for the main asked for. Green and red are posted on Forgejo as
+  `build` with the run's description and URL. An error is asked once more, and a deferral or a
+  timeout asked again, up to three dispatches; then the head's `build` is `error`.
+- **Posting:** the `source_status` outbox entry posts as the queue's Forgejo publisher
+  (`MixedNativeSource.post_source_status`: context `build` only, a GitHub run URL only). Only the
+  newest intent for a head is posted, so a retried `pending` never lands after the result. No
+  Forgejo token reaches Actions: the build reads the head from GitHub.
+- **Admission:** with `forgejo_admission_requires_build`, `MixedNativePolicy` admits an unlabelled
+  head only when its newest `build` from the publisher (`MixedNativeSource._statuses`, the only
+  status it reads, and only while the setting is on) is `success`. Posting a verdict asks the
+  native poller to evaluate the PR again, since a status does not move Forgejo's update time.
+  Landing still requires the exact candidate CI.
 
 ## Ports
 
@@ -1028,7 +1166,8 @@ repairs), `no_repair_withdrawals`, `problem_anticipated_needs_rebase`,
 `head_cycle_seconds` (first dispatch to landing); `insertion_passes`; `max_passes_waited`;
 `emergency` (`enabled`; `batch`, null or the live emergency batch: `batch_id`, `stage` (`waiting` or
 `head`), `waiting_for`, and the request's `number`, `state`, `actor`, `requested_at`, `surface`,
-`reason`; `queued`, the requests behind it; `cancel_intents`, the open intents with `attempt_id`,
+`reason`, and `retry`, null or its empty-allocation backoff (`failures`, `reason`, `since`, `last_at`,
+`next_at`); `queued`, the requests behind it; `cancel_intents`, the open intents with `attempt_id`,
 `batch_id`, `reason`, `at`, and after a failure `tries` and `retry_at`). Every batch summary
 carries `emergency` (`urgent == 2`) and `lane` (`control` for the control-file lane batch, else
 empty); `waiting.control` counts the waiting control-file inputs, and each waiting input carries

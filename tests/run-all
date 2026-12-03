@@ -92,6 +92,9 @@ RUN_STDLIB=(
   queue_install_releases.py
   queue_repair_cache.py
   queue_repair_outputs.py
+  queue_repair_upload.py
+  queue_operator_seed.py
+  queue_repair_stream_publish.py
   queue_claude_stdin.py
   expanded_cache.py
   canonical_store.py
@@ -140,6 +143,7 @@ RUN_STDLIB=(
   github_failure_reason.py
   github_ratelimit.py
   github_shared_transport.py
+  github_fallback_pacing.py
   github_cli_metadata.py
   github_throughput.py
   github_state.py
@@ -159,6 +163,7 @@ RUN_STDLIB=(
   isolate_home_macos.py
   isolate_home_paths.py
   legacy_data_root.py
+  agy.py
   kiro.py
   local_verification_scope.py
   local_axioms.py
@@ -179,9 +184,12 @@ RUN_STDLIB=(
   pace_per_provider.py
   pr_targeting.py
   preflight_review_lake.py
+  gh_min_version.py
+  workflow_scope.py
   prices.py
   progress_tool_failure_log.py
   progress_generation_retry.py
+  progress_host_lock.py
   progress_publication.py
   process_cleanup.py
   prompt_wrapper_paths.py
@@ -196,9 +204,12 @@ RUN_STDLIB=(
   queue_commands.py
   queue_github_adapter.py
   queue_main_integration.py
+  queue_forgejo_pr_build.py
   queue_feeds.py
   queue_landing_receipts.py
   queue_server.py
+  queue_bump_push.py
+  bump_push_routing.py
   queue_eligibility.py
   queue_diagnostics.py
   queue_controller.py
@@ -209,6 +220,8 @@ RUN_STDLIB=(
   queue_ci_requests.py
   queue_forgejo_git.py
   queue_forgejo_team_sync.py
+  queue_forgejo_claims_access.py
+  queue_claims_access.py
   queue_forgejo_source.py
   queue_ci_execution.py
   queue_workflow_token.py
@@ -232,6 +245,7 @@ RUN_STDLIB=(
   queue_monitoring_history.py
   queue_admission_planning.py
   queue_fixture.py
+  queue_safepoint.py
   queue_store.py
   queue_statistics.py
   queue_admission_state.py
@@ -258,6 +272,8 @@ RUN_STDLIB=(
   review_source_cache.py
   review_diagnostics.py
   review_provider_down.py
+  review_credit_pause.py
+  forge_lease_backoff.py
   review_outcomes.py
   review_runtime.py
   review_app.py
@@ -265,6 +281,7 @@ RUN_STDLIB=(
   synchronous_state_repair.py
   source_mergeability.py
   review_scheduling.py
+  build_affinity.py
   review_state_freshness.py
   review_throttles.py
   roadmap_backpressure.py
@@ -283,6 +300,7 @@ RUN_STDLIB=(
   security_audit_pool.py
   security_audit_watchdog.py
   security_audit_evidence.py
+  snapshot_tags.py
   shared_build_caches.py
   shared_repositories.py
   source_argument.py
@@ -304,7 +322,10 @@ RUN_STDLIB=(
   worker_scopes.py
   workflow_backstop.py
   live_use.py
+  live_ci_contract.py
   round_worktrees.py
+  direct_run_isolation.py
+  background_relink.py
   checkout_without_pull_ref.py
 )
 # special-cased python tests (handled explicitly in run_one)
@@ -346,6 +367,7 @@ unclassified=()
 for f in tests/*.py tests/*.sh; do
   base=$(basename "$f")
   [ "$base" = "run-all" ] && continue
+  [[ "$base" == _* ]] && continue  # shared helpers such as _isolated_state.py, not test modules
   [[ "${known[*]}" == *" $base "* ]] || unclassified+=("$base")
 done
 if ((${#unclassified[@]})); then
@@ -401,12 +423,15 @@ run_one() {
   d="$RUN_ROOT/${t%.*}"
   mkdir -p "$d/activity"
   [ -e "$RUN_ROOT/stop" ] && exit 0
-  export TAUCETI_ACTIVITY_DIR="$d/activity"
-  export TAUCETI_FLEET_EVENTS="$d/activity/worker-events.jsonl"
-  export TAUCETI_SHARED_MATHLIB_ROOT="$d/activity/mathlib-builds"
-  export TAUCETI_BUILD_CACHE_ROOT="$d/activity/builds"
-  export TAUCETI_REVIEW_MATHLIB_CACHE="$d/activity/review-sources"
-  export TAUCETI_VERIFY_STORAGE_DIR="$d/activity/verification-storage"
+  # tests/_isolated_state.py owns the list of redirected paths; every Python module also applies it
+  # itself on import, so a direct run is isolated too. The exports cover the bash tests.
+  export TAUCETI_TEST_STATE_ROOT="$d"
+  local exports
+  if ! exports="$("$PY" tests/_isolated_state.py --exports 2>&1)"; then
+    echo "$exports" >"$d/output"; echo 1 >"$d/rc"; echo "  [FAIL] $t (state isolation)"
+    return 1
+  fi
+  eval "$exports"
   start=$SECONDS
   case "$t" in
     parity_selectors.py) "$PY" tests/parity_selectors.py tests/fixtures/pr_selectors.json >"$d/output" 2>&1 ;;

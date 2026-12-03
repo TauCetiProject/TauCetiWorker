@@ -11,9 +11,10 @@ from dataclasses import asdict, dataclass
 
 from tauceti_tools.forge import Incomplete, RepositoryRef
 
+from . import peer_claims
 from .constants import MERGEABILITY_CHECKS, REFRESH_FAILURE_LIMIT, REFRESH_LOCK_WAIT_S
 from .source_identity import SourceActor, maintains_author
-from .survey import PRInfo, Survey, bucket_status_labels, own_branch, roadmap_open_count
+from .survey import PRInfo, Survey, bucket_status_labels, has_priority_label, own_branch, priority_labels, roadmap_open_count
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -233,31 +234,40 @@ def _tended(result):
     return [p for p in _nondraft(result) if result.owns(p) and not _labels(p) & (_PAUSED | {"bors-staging"})]
 
 
-def index_order(result, counters, stages, pending):
+def index_order(result, counters, stages, pending, scope=""):
     """The PRs whose review state could make them fix or review work, with the stages they could be.
 
-    The filters are classify_survey's own (draft, pause labels, ownership, pending publication, a
-    recent unchanged review), so no PR it could not select is read. Automatic Mathlib bumps first,
-    then owned PRs, then everyone else's.
+    The filters are classify_survey's own (draft, pause labels, ownership, pending publication), so
+    no PR it could not select is read. A head recently found unchanged (`scope` names the host's
+    shared records) can only become a contest re-review, so it is read as `contest`: its scoreboard
+    and contest thread, each once per change of the PR. Automatic Mathlib bumps first, then owned
+    PRs, then everyone else's.
     """
     from .survey import _unchanged_review_recent
 
-    reviewable = (
-        {
-            p.number
+    candidates = (
+        [
+            p
             for p in _nondraft(result)
-            if not _labels(p) & {"hold", "wip", "human", "on-hold"}
-            and (p.number, p.head_oid) not in pending
-            and not _unchanged_review_recent(counters, p.number, p.head_oid)
-        }
+            if not _labels(p) & {"hold", "wip", "human", "on-hold"} and (p.number, p.head_oid) not in pending
+        ]
         if "review" in stages
-        else set()
+        else []
     )
+    published = {p.number for p in candidates if _unchanged_review_recent(counters, p.number, p.head_oid, scope)}
+    reviewable = {p.number for p in candidates} - published
     owned = {p.number for p in _tended(result)} if "fix" in stages else set()
     entries = [
-        (p, frozenset(({"fix"} if p.number in owned else set()) | ({"review"} if p.number in reviewable else set())))
+        (
+            p,
+            frozenset(
+                ({"fix"} if p.number in owned else set())
+                | ({"review"} if p.number in reviewable else set())
+                | ({"contest"} if p.number in published else set())
+            ),
+        )
         for p in _nondraft(result)
-        if p.number in owned | reviewable
+        if p.number in owned | reviewable | published
     ]
     entries.sort(key=lambda entry: (not entry[0].automatic_bump, entry[0].number not in owned))
     return entries
@@ -266,8 +276,10 @@ def index_order(result, counters, stages, pending):
 def _wants_thread(rs, p, stages):
     """classify_survey reads the contest thread of a cleanly reviewed head, and of an owned head
     with blocking findings. Call only when the PR's scoreboard is current, so no remote read."""
-    return ("review" in stages and rs.ledger_clean_head(p.number) == p.head_oid) or (
-        "fix" in stages and rs.ledger_blocking(p.number, p.head_oid)
+    return (
+        "contest" in stages
+        or ("review" in stages and rs.ledger_clean_head(p.number) == p.head_oid)
+        or ("fix" in stages and rs.ledger_blocking(p.number, p.head_oid))
     )
 
 
@@ -290,7 +302,12 @@ def refresh_index(rs, entries):
         return 0, 0
     # Classification reads the whole index, so refresh order matters only when a refresh ends
     # early. Random order keeps a few PRs that persistently fail to read from ending every refresh.
+    # Priority-labelled PRs go first, so a refresh cut short never defers their reviews; their
+    # failures do not count towards ending the refresh, or a few persistently failing priority
+    # PRs would end every refresh before any other PR was read.
     random.shuffle(stale)
+    labels = priority_labels()
+    stale.sort(key=lambda entry: not has_priority_label(entry[0], labels))
     reads = failures = 0
     with rs.refresh_lock(REFRESH_LOCK_WAIT_S) as held:
         if not held:
@@ -304,7 +321,10 @@ def refresh_index(rs, entries):
                 reads += 1
                 rs.newest_contest_reply(p.number)
                 failed = p.number in rs.thread_failures
-            failures = failures + 1 if failed else 0
+            if not failed:
+                failures = 0
+            elif not has_priority_label(p, labels):
+                failures += 1
             if failures >= REFRESH_FAILURE_LIMIT:
                 return reads, len(stale) - index - 1
     return reads, 0
@@ -339,6 +359,12 @@ def worker_survey(
             if numbers
             else [pr for pr in result.open_prs if result.covers(pr)]
         )
+    from . import forgejo_builds
+
+    # Forgejo PR CI (decision 215): the queue's trusted `build`, when this worker knows its publisher.
+    with_ci = forgejo_builds.enabled() and source.repository.forge.kind == "forgejo"
+    if with_ci and deep and set(stages) & {"review", "fix-ci"}:
+        result.open_prs = forgejo_builds.apply(cfg.state, source, result.open_prs)
     rs.observe(result.open_prs)
     from contextlib import nullcontext
     from dataclasses import replace
@@ -356,7 +382,8 @@ def worker_survey(
         ambiguous = [pr for pr in (_tended(result) if resolve else ()) if pr.mergeable == "UNKNOWN"]
         random.shuffle(ambiguous)
         for pr in ambiguous if numbers else ambiguous[:MERGEABILITY_CHECKS]:
-            resolved[pr.number] = resolver(source, cfg.state, pr.number, pr.head_oid)
+            # Advisory: the workers on this host share one answer per head (`source_mergeability`).
+            resolved[pr.number] = resolver(source, cfg.state, pr.number, pr.head_oid, shared=True)
             if resolved[pr.number] == "CONFLICTING" and not numbers:
                 break
         result.open_prs = [
@@ -364,7 +391,7 @@ def worker_survey(
         ]
         if deep and callable(getattr(type(rs), "cache_only", None)):
             result.detail_reads, result.detail_deferred = refresh_index(
-                rs, index_order(result, counters, stages, pending)
+                rs, index_order(result, counters, stages, pending, peer_claims.scope_of(source))
             )
             classify_context = rs.cache_only()
         else:
@@ -376,9 +403,10 @@ def worker_survey(
                 rs,
                 counters,
                 result,
-                enabled=set(stages) & {"review", "fix", "rebase"},
+                enabled=set(stages)
+                & ({"review", "fix", "rebase", "fix-ci"} if with_ci else {"review", "fix", "rebase"}),
                 deep=deep,
-                review_without_ci=True,
+                review_without_ci=not with_ci,
                 supports_external_repair=False,
                 pending=pending,
             )

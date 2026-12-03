@@ -76,6 +76,7 @@ from tauceti_queue import (
     repair,
     repair_additive,
     repair_audit,
+    repair_cache,
     repair_context,
     repair_lookahead,
     repair_numproj,
@@ -137,6 +138,8 @@ DELIVERY_STATES = ("delivery_pending", "pushed", "submitted")
 RELEASED_AGENT_STATUSES = ("inference_unavailable", "artifacts_unavailable", "agent_launch_failed")
 
 PROVIDERS = repair.PROVIDERS  # claude | codex | api, as the chain names them
+# ``api`` is the intended production provider; the subscriptions rank first only so they can be tested
+# when logged in, and their "skipped" lines while logged out are expected (docs/queue/repair-task.md).
 DEFAULT_PROVIDERS = ("claude", "codex", "api")
 SUBSCRIPTION_PROVIDERS = ("claude", "codex")  # paced by the fleet's quota reader; ``api`` is not
 # Checkpoint states before the agent has run: an error there is released as ``artifacts_unavailable``.
@@ -1474,12 +1477,16 @@ def latest_checks(tip: str, outcome: dict) -> dict | None:
     return parallel.get("checks") if parallel.get("verified_tip") == tip else None
 
 
-def attestation(clone: Path, tip: str, checks: dict | None, publish: dict | None = None) -> dict | None:
+def attestation(
+    clone: Path, tip: str, checks: dict | None, publish: dict | None = None, pool: dict | None = None
+) -> dict | None:
     """What the worker states about its passing verification of exactly ``tip`` (decision 200): the tip
     and its tree, the policy commit whose TauCetiTools pin and policy files the checks used, the tools
-    commit, the lint scope, whether the build sandbox was on, the tip's toolchain and whether its
-    outputs were published for that revision. None unless every check passed. The controller decides
-    whether it counts (`Controller._attestation_problem`); this only reports."""
+    commit, the lint scope, whether the build sandbox was on, the tip's toolchain, whether its
+    outputs were published for that revision, and the artifact pool the build restored from
+    (``repair_cache.pool_identity``: the batch's own, and the repair-cache revisions seeded into it;
+    decision 202). None unless every check passed. The controller decides whether it counts
+    (`Controller._attestation_problem`); this only reports."""
     if not isinstance(checks, dict) or checks.get("status") != "passed":
         return None
     try:
@@ -1500,6 +1507,7 @@ def attestation(clone: Path, tip: str, checks: dict | None, publish: dict | None
         # Whether the checks' scripts, scope files and drivers were outside every candidate-writable
         # directory and mounted read-only (`repair_audit.check`).
         "verifier_isolated": checks.get("verifier_isolated") is True,
+        "artifact_pool": pool if isinstance(pool, dict) else {"scope": "unknown"},
         "worker_revision": STARTUP_REVISION,
     }
 
@@ -1540,6 +1548,9 @@ def admission_verification(task: Task, tip: str, outcome: dict, stream_findings:
 
 
 ARTIFACT_ANCESTORS = 50  # first-parent ancestors of the build revision asked for a published cache mapping
+# The session-start style and dot-notation lints (``repair_audit.source_lints``): 70 to 160 s and 20 to 35 s
+# in the checks on tauchonki2. A lint past this is stopped; the checks after the session run it again.
+SOURCE_LINT_TIMEOUT_SECONDS = 900
 
 
 def pre_rebased(task: Task) -> dict | None:
@@ -2509,7 +2520,7 @@ def run_task(
         os.environ[repair_sandbox.BACKGROUND_VARIABLE] = "1"
     else:
         os.environ.pop(repair_sandbox.BACKGROUND_VARIABLE, None)
-    cache_root = task_cache(cfg.root, task.task_id)
+    cache_root = task_cache(cfg.root, task.task_id, task.batch_id)
     cache_cleanup = before_task(cache_root)
     if cache_cleanup["state"] != "busy":
         log(f"repair cache retention: {json.dumps(cache_cleanup, sort_keys=True)}")
@@ -2770,6 +2781,7 @@ def resolve_one(
                 fetch_env,
                 1800,
             )
+            repair.note_mathlib_fetch(env_lake, worktree)
     # Projection-only conflicts after `main` renamed numeric projections resolve without the agent
     # (`repair_numproj`); any other outcome leaves the agent the conflict as before, or what is left.
     prepass = (
@@ -3342,7 +3354,7 @@ def _run_task(
             verify_admin(task.repository)
         from tauceti_queue.repair_cache import task_cache
 
-        env_lake = repair.lake_env(cfg.root, cache_root=task_cache(cfg.root, task.task_id))
+        env_lake = repair.lake_env(cfg.root, cache_root=task_cache(cfg.root, task.task_id, task.batch_id))
         repair_publish.configure(env_lake, cfg.publish)
         if not resuming:
             try:
@@ -3361,10 +3373,12 @@ def _run_task(
                 raise
             from tauceti_queue import repair_cleanup
 
-            parked_at = repair_cleanup.adopt(cfg.clone, cfg.root, task.batch_id, worktree)
+            parked_at = repair_cleanup.adopt(
+                cfg.clone, cfg.root, task.batch_id, worktree, cache_root=Path(env_lake["LAKE_CACHE_DIR"]).parent
+            )
             outcome["sources"]["worktree_reused"] = checkout_worktree(cfg.clone, start_tip, worktree)
             # The batch's tree from an earlier task on this worker: its `.lake` is the warm state, so
-            # nothing is fetched and Lake compiles only what changed since.
+            # only the warm revisions' repair outputs are fetched and Lake compiles what changed since.
             warm = warm_tree(worktree, task, parked_at, start_tip)
             outcome["sources"]["batch_tree"] = "warm" if warm else "adopted" if parked_at else "new"
             if parked_at is not None or outcome["sources"]["worktree_reused"]:
@@ -3409,10 +3423,21 @@ def _run_task(
                 )
             if artifacts.get("warm_attempts"):
                 warmed = artifacts.get("warmed_from") or []
-                missing = [a["revision"][:12] for a in artifacts["warm_attempts"] if not a["mapping_found"]]
+
+                def label(attempt: dict) -> str:
+                    unaudited = attempt.get("service") == repair.UNAUDITED_SERVICE
+                    return attempt["revision"][:12] + (" (unaudited)" if unaudited else "")
+
+                # A miss in the unaudited scope is the normal case (only a failed staging attempt publishes there).
+                missing = [
+                    label(a)
+                    for a in artifacts["warm_attempts"]
+                    if not a["mapping_found"] and a.get("service") != repair.UNAUDITED_SERVICE
+                ]
+                found = [label(a) for a in artifacts["warm_attempts"] if a["mapping_found"]]
                 log(
                     f"task {task.task_id}: repair outputs warmed the tree from "
-                    + (", ".join(r[:12] for r in warmed) if warmed else "no revision")
+                    + (", ".join(found) if warmed else "no revision")
                     + (f"; no published mapping for {', '.join(missing)}" if missing else "")
                 )
             if artifacts["cache_revision"]:
@@ -3536,6 +3561,18 @@ def _run_task(
                 )
                 if cfg.worker_audits
                 else None,
+                # The checks' style and dot-notation lints need no build: run them as the build starts, so
+                # the agent sees their findings in the error list (decision 292, option D).
+                source_lints=functools.partial(
+                    repair_audit.source_lints,
+                    worktree,
+                    env_lake,
+                    tools_root=tools_root,
+                    logdir=logdir,
+                    timeout=SOURCE_LINT_TIMEOUT_SECONDS,
+                )
+                if cfg.worker_audits
+                else None,
             )
             if not stream.wait_for_agent(cancel):
                 return cancelled("cancelled while the build streamed")
@@ -3561,7 +3598,13 @@ def _run_task(
                     )
                 where = "the head's tip" if pre_rebased(task) is not None else "its base"
                 log(f"task {task.task_id}: the open batch builds on {where}; nothing to prepare")
-                attested = attestation(cfg.clone, task.tip, stream.audit_record, outcome.get("publish"))
+                attested = attestation(
+                    cfg.clone,
+                    task.tip,
+                    stream.audit_record,
+                    outcome.get("publish"),
+                    repair_cache.pool_identity(env_lake),
+                )
                 released = release_task(
                     cfg,
                     client,
@@ -3861,6 +3904,24 @@ def _run_task(
                 outcome["verification_skipped"] = "pre_rebase: conflicts only"
             elif cfg.worker_audits and (not artifacts_cold or continuation) and not verified:
                 outcome.pop("repair_checkpoint", None)
+                # The failed staging attempt's outputs may have reached the unaudited scope since the task began.
+                rewarmed = repair.rewarm_unaudited(
+                    worktree,
+                    outcome.get("artifacts") or state.record.get("artifacts"),
+                    env_lake,
+                    logdir,
+                    repository=task.repository,
+                    lake=tuple(cfg.lake),
+                )
+                if rewarmed:
+                    outcome["rewarm_unaudited"] = [
+                        {k: fetch.get(k) for k in ("revision", "mapping_found", "rc", "seconds")} for fetch in rewarmed
+                    ]
+                    hits = [fetch["revision"][:12] for fetch in rewarmed if fetch["mapping_found"]]
+                    if hits:
+                        log(
+                            f"task {task.task_id}: restored the unaudited outputs of {', '.join(hits)} before verifying"
+                        )
                 # Compile the final chain, capture its native output map and run every check.
                 state.write("verifying", attempt=attempt, tip=tip)
                 verification = repair_audit.verify(
@@ -3872,7 +3933,11 @@ def _run_task(
                     lake=tuple(cfg.lake),
                     timeout=cfg.build_timeout,
                     audits=True,
+                    cancel=cancel,
                 )
+                if cancel.is_set():
+                    # Stopped or the claim lost, perhaps while waiting for the host's heavy-check lock.
+                    return cancelled("cancelled while verifying")
                 outcome.setdefault("verification", []).append(
                     {k: v for k, v in verification.items() if k != "diagnostics"}
                     | {"tip": tip, "findings": len(verification["diagnostics"])}
@@ -3999,7 +4064,17 @@ def _run_task(
             # Whether this exact tip passed the worker's own verification: the controller verifies and
             # repairs the next batch only on a head tip with such a pass (decision 174).
             notes["local_verification"] = {"tip": tip, "checks_passed": verified_unchanged(tip, outcome)}
-            attested = attestation(cfg.clone, tip, latest_checks(tip, outcome), outcome.get("publish"))
+            # The pool the tip's outputs were built from, whatever the verification found: the controller
+            # lets a later batch's pool be seeded with this tip's published outputs only when it qualifies
+            # (decision 202, `Controller._record_provenance`).
+            notes["artifact_pool"] = repair_cache.pool_identity(env_lake)
+            attested = attestation(
+                cfg.clone,
+                tip,
+                latest_checks(tip, outcome),
+                outcome.get("publish"),
+                repair_cache.pool_identity(env_lake),
+            )
             if attested is not None and verified_unchanged(tip, outcome):
                 notes["attestation"] = attested
             verification_note = admission_verification(
@@ -4326,9 +4401,14 @@ def retry_deliveries(cfg: RunnerConfig, client: TaskClient, *, stop: Stop | None
                     from tauceti_queue.repair_cleanup import worktree_lease
 
                     worktree = cfg.root / "worktrees" / f"task-{task.task_id}"
-                    with cache_lease(task_cache(cfg.root, task.task_id)), worktree_lease(cfg.root, task.task_id):
+                    with (
+                        cache_lease(task_cache(cfg.root, task.task_id, task.batch_id)),
+                        worktree_lease(cfg.root, task.task_id),
+                    ):
                         if worktree.is_dir():
-                            env = repair.lake_env(cfg.root, cache_root=task_cache(cfg.root, task.task_id))
+                            env = repair.lake_env(
+                                cfg.root, cache_root=task_cache(cfg.root, task.task_id, task.batch_id)
+                            )
                             publication = repair_publish.start_early(worktree, env)
                             if publication is not None:
                                 outcome["publish"] = publication
@@ -4441,6 +4521,52 @@ def write_heartbeat(cfg: RunnerConfig, summary: dict, state: str, **fields) -> N
             summary["publish"] = publications
     with contextlib.suppress(Exception):
         atomic_json(heartbeat_path(cfg), summary, durable=False)
+
+
+def claim_hold_path(cfg: RunnerConfig) -> Path:
+    return cfg.root / "claim-hold.json"
+
+
+def claim_hold_lock_path(cfg: RunnerConfig) -> Path:
+    return cfg.root / "claim-hold.lock"
+
+
+def active_claim_hold(cfg: RunnerConfig) -> dict | None:
+    """The hold ``install-repair.sh --when-idle`` places on new claims before restarting the worker.
+
+    The installer holds an exclusive flock on ``<root>/claim-hold.lock`` for as long as the hold
+    lasts and names a ``token`` in ``<root>/claim-hold.json``. While the lock is taken the worker
+    claims nothing and echoes the token in ``worker.json`` (state ``held``), which tells the
+    installer the worker has passed its last claim. The lock ends with the installer's process
+    however it ends, so a killed installer leaves no hold behind. A lock file that exists but cannot
+    be probed holds, as does a hold whose token cannot be read yet (``token`` None).
+    """
+    import fcntl
+
+    try:
+        fd = os.open(claim_hold_lock_path(cfg), os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"token": None}
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass  # an installer holds it
+        except OSError:
+            return {"token": None}
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return None
+    finally:
+        os.close(fd)
+    try:
+        hold = json.loads(claim_hold_path(cfg).read_text())
+    except (OSError, ValueError):
+        return {"token": None}
+    token = hold.get("token") if isinstance(hold, dict) else None
+    return {"token": token if isinstance(token, str) else None}
 
 
 def provider_attempts_of(outcome: dict) -> list[dict]:
@@ -4582,6 +4708,9 @@ def serve(
         # The code this process was started from (its release's baked revision), for the installer's
         # check and the operator; read once, so it never follows later changes on disk.
         "revision": STARTUP_REVISION,
+        # The lock this worker probes for the installer's hold on new claims (active_claim_hold);
+        # its presence tells the installer the running worker honours one.
+        "claim_hold": str(claim_hold_lock_path(cfg)),
         "started_at": time.time(),
         "tasks": 0,
         "outcomes": {},
@@ -4656,6 +4785,16 @@ def serve(
             settled = retry_releases(cfg, client, stop=stop)
             if settled:
                 summary["releases_settled"] = summary.get("releases_settled", 0) + len(settled)
+            # Checked last before the claim, in this one thread: once worker.json echoes a hold's
+            # token, no claim follows until the hold is gone.
+            hold = active_claim_hold(cfg)
+            if hold is not None:
+                if summary.get("hold") != hold.get("token") or summary.get("state") != "held":
+                    log(f"holding new claims for the installer (token {hold.get('token')})")
+                write_heartbeat(cfg, summary, "held", hold=hold.get("token"))
+                stop.wait(cfg.poll_seconds)
+                continue
+            summary.pop("hold", None)
             write_heartbeat(cfg, summary, "claiming")
             outcome = claim_and_run(cfg, client, admin, stop=stop)
         except (Die, NoProgress) as error:

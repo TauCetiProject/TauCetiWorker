@@ -1,5 +1,8 @@
 """One explicitly scoped foreign repair; no live reads, pushes, or paid agents."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import copy
 import importlib
 import json
@@ -428,7 +431,9 @@ def test_declined_foreign_claim_lifecycle_before_next_candidate():
             live, _, gh = fixture()
             counters = survey_mod.Counters(SimpleNamespace(state=Path(directory)))
             cleanups, events, children = [], [], []
-            claims = round_mod.Claims(SimpleNamespace(), SimpleNamespace(add_cleanup=cleanups.append))
+            claims = round_mod.Claims(
+                SimpleNamespace(state=Path(tempfile.mkdtemp())), SimpleNamespace(add_cleanup=cleanups.append)
+            )
 
             def command(cmd, *, claims=claims, refusal=refusal, live=live, events=events, **kwargs):
                 operation, key = cmd[1:3]
