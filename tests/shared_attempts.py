@@ -205,7 +205,12 @@ class SharedAttemptsTests(unittest.TestCase):
         environment.pop(_isolated_state.ROOT_VARIABLE)
         code = "import os, _isolated_state; print(os.environ.get('TAUCETI_SHARED_ATTEMPTS_DIR', 'unset'))"
         result = subprocess.run(
-            [sys.executable, "-c", code], cwd=REPO / "tests", env=environment, capture_output=True, text=True, timeout=60
+            [sys.executable, "-c", code],
+            cwd=REPO / "tests",
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
         self.assertEqual(result.stdout.strip(), "unset", result.stderr)
         self.assertIn("TAUCETI_SHARED_ATTEMPTS_DIR", _isolated_state.UNSET)
