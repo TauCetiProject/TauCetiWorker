@@ -71,6 +71,37 @@ class Sources(unittest.TestCase):
             with self.assertRaises(OSError):
                 load_source()
 
+    def test_native_branch_leases_follow_the_configured_lease_repository(self):
+        from tauceti_tools import claims
+        from tauceti_tools.forge import Incomplete
+
+        from tauceti_worker.config import SourceUnavailable
+        from tauceti_worker.source_claims import lease
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        self.source.api.repository.side_effect = lambda ref: {"id": 11, "full_name": ref.name}
+        with patch("tauceti_worker.source_claims.ForgejoGitClaim") as claim:
+            with patch.dict(os.environ, {"TAUCETI_FORGEJO_CLAIM_REPO": ""}):
+                lease(self.source, self.cfg, "branch/5")
+            self.assertEqual(claim.call_args.args[0], self.identity, "unset keeps the lease in the PR's repository")
+            with patch.dict(os.environ, {"TAUCETI_FORGEJO_CLAIM_REPO": "one/claims"}):
+                lease(self.source, self.cfg, "branch/5")
+            self.assertEqual(
+                claim.call_args.args[0], RepositoryIdentity(RepositoryRef(self.repo.forge, "one/claims"), 11)
+            )
+            self.assertEqual(
+                claim.call_args.kwargs["source"], self.identity, "the key stays qualified by the PR's repository"
+            )
+            claims._lease_repository_ids.clear()
+            self.source.api.repository.side_effect = Incomplete("down")
+            with (
+                patch.dict(os.environ, {"TAUCETI_FORGEJO_CLAIM_REPO": "one/claims"}),
+                self.assertRaises(SourceUnavailable),
+            ):
+                lease(self.source, self.cfg, "branch/5")
+            self.assertEqual(claim.call_count, 2, "an unreadable lease repository never falls back")
+
     def test_native_author_claim_uses_shared_github_namespace_resolution(self):
         from tauceti_worker.source_claims import main
 

@@ -793,6 +793,12 @@ host hint, so the host's other workers skip that PR for 10 minutes instead of
 each trying it, as they already do after finding a PR held by a peer. A failed
 renewal of a held Forgejo lease is retried after 30 s, 60 s, 120 s and then
 every 240 s until one succeeds; GitHub renewals keep retrying every 30 s.
+
+`TAUCETI_FORGEJO_CLAIM_REPO=owner/name` moves every Forgejo lease, review and
+branch, into a small repository on the same Forgejo instead of the PR's own
+repository, so a lease push no longer receives the content repository's whole
+ref advertisement. Lease keys are unchanged, and unset keeps today's behaviour.
+Every fleet working on a source must use the same value.
 GitHub branch leases never take a slot.
 
 Use `tauceti budget --json` for scripts. To recover a missing cost or correct a

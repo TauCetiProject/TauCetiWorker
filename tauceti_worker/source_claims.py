@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import time
 
-from tauceti_tools.claims import ForgejoGitClaim
+from tauceti_tools.claims import ForgejoGitClaim, forgejo_lease_repository
 
 from . import forge_lease_backoff, peer_claims
 from .config import SourceUnavailable, log
@@ -24,8 +24,16 @@ def _forge_host(source) -> str | None:
 
 
 def lease(source, cfg, resource, *, ttl=CLAIM_TTL_S):
+    """The native lease on `resource`, held in TAUCETI_FORGEJO_CLAIM_REPO when that names a lease
+    repository (as the review engine's leases are), otherwise in the PR's own repository."""
+    from tauceti_tools.forge import ForgeError, Incomplete
+
+    try:
+        repository = forgejo_lease_repository(source.identity, source.api)
+    except (ForgeError, Incomplete, ValueError):
+        raise SourceUnavailable("Forgejo lease repository unavailable") from None
     return ForgejoGitClaim(
-        source.identity,
+        repository,
         resource,
         cfg.wid + "-" + os.environ.get("TAUCETI_SOURCE_CLAIM_NONCE", str(os.getpid())),
         ttl,
