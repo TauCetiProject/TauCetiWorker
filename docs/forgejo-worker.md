@@ -88,14 +88,49 @@ selected native account. Unsupported commands report their missing contract.
 
 ### Claim access for contributor fleets
 
-Native claims are refs under `refs/tauceti-claims/` in the content repository itself, and a
-worker that cannot push them defers its native reviews and repairs (`SourceUnavailable`). So
-every fleet account needs code write on TauCetiProject/TauCeti. Our own accounts have it
-directly. Contributors get it from the `contributor-fleets` team, which grants code write on
-that repository only (issues and pull requests stay read-only). `main`, `tauceti-ci/**` and
-`migration/github/**` stay protected against it.
+Native review and branch leases are refs under `refs/tauceti-claims/` in
+TauCetiProject/tauceti-claims on Forgejo, a small repository that holds no code and has Actions
+turned off (TauCeti decision 308). A worker that cannot push there defers its native reviews and
+repairs (`SourceUnavailable`), so every account that leases needs code write on it. Any active
+Forgejo account is welcome: the `claims-writers` team grants code write on that one repository and
+nothing else, and its members are every Forgejo account whose login is allowed, plus our fleet
+accounts, minus a removal list that maintainers keep.
 
-Nobody edits that team by hand. On the queue host, `tauceti-queue-forgejo-team-sync.timer` runs
+Nobody edits `claims-writers` by hand. On the queue host,
+`tauceti-queue-forgejo-claims-access.timer` runs `python -m tauceti_queue.forgejo_claims_access`
+every ten minutes. It creates the team if it is missing, adds the lease repository to it, and
+makes its members exactly that set, removing anyone else, which is how the removal list takes
+effect. Before changing any member it checks the team: its repositories must be exactly
+TauCetiProject/tauceti-claims, it must not include all repositories, and no unit may be above read
+except code, which must be write. If the team holds any other repository (TauCeti, say), broader
+units or no code write, it changes nothing, logs an ERROR naming the problem and exits nonzero. It
+refuses outright to act on TauCetiProject/TauCeti or on the `Owners` and `contributor-fleets`
+teams, whatever its arguments say, so it never changes any other team and never grants anything
+on TauCeti. It removes unwanted members before it adds the repository or any member, so neither
+step can extend an excluded account's access. An empty or failed user
+listing also changes nothing. Each run also logs an ERROR line while the lease repository has
+Actions enabled, because native leases refuse such a repository until an owner turns Actions off.
+Run it with `--dry-run` to see what it would change.
+
+The removal list is `~/TauCetiQueue-data/forgejo-claims-removed.txt`: one Forgejo login
+(case-insensitive) or numeric Forgejo user ID per line, with `#` comments. The installer seeds it,
+only when absent, with the internal service accounts that never lease (`tauceti-main-sync`,
+`tauceti-mirror-reader`, which is deliberately read-only, `tauceti-pr-smoke` and
+`tauceti-team-sync`); after that it is edited by hand and never overwritten.
+
+This is an accepted risk: any Forgejo user can delete or squat another client's lease. The impact
+is limited to duplicated or briefly blocked work, for at most the lease lifetime (1800 seconds),
+and the repository holds no code and runs no Actions. The responses to abuse are adding the
+account to the removal list and, if that is not enough, running the sync with
+`--rule merged-prs`, which narrows the team to the fleet accounts and the Forgejo accounts whose
+GitHub sign-in ID appears in `~/TauCetiQueue-data/claims-forgejo-landers.json` (below), and with
+`--github-user LOGIN` also the direct collaborators of the GitHub claim repository, still minus the
+removal list.
+
+The `contributor-fleets` team still grants contributors code write on TauCetiProject/TauCeti, for
+pushing their pull request branches there (issues and pull requests stay read-only, and `main`,
+`tauceti-ci/**` and `migration/github/**` stay protected against it), but lease access no longer
+depends on it. Nobody edits that team by hand either. On the queue host, `tauceti-queue-forgejo-team-sync.timer` runs
 `python -m tauceti_queue.forgejo_team_sync` every ten minutes, which makes the team's members
 exactly the Forgejo accounts whose GitHub sign-in belongs to a direct collaborator of
 `TauCetiProject/tauceti-claims`: the people TauCeti's `claims-access` workflow admitted to
@@ -119,14 +154,17 @@ a contributor's first landing, on either forge, is followed by an invitation usu
 hour (a workflow run takes up to about twenty minutes), and once their worker accepts it, by the
 Forgejo team within ten minutes more.
 
-`services/queue/install-monitoring.sh` installs both timers; the endpoint is part of the queue
+`services/queue/install-monitoring.sh` installs these three timers; the endpoint is part of the queue
 server, which `services/queue/install.sh` updates. They read Forgejo with
 `~/.config/tauceti-queue/forgejo-team-sync-token`, a token of the dedicated site-admin account
 `tauceti-team-sync` limited to the `read:admin` and `write:organization` scopes (pull requests
-are read anonymously). The team sync reads GitHub with `gh auth token --user
+are read anonymously). That is why lease access is a team rather than repository collaborators:
+the token cannot read or change collaborators, and giving a site administrator's token
+`write:repository` would let it write every repository, TauCeti included. The team sync reads GitHub with `gh auth token --user
 tauceti-ai-for-science`; the dispatch uses the queue App's credentials with a token limited to
-`actions: write`. See their logs with `journalctl --user -u tauceti-queue-forgejo-team-sync`
-and `journalctl --user -u tauceti-queue-claims-access`.
+`actions: write`. See their logs with `journalctl --user -u tauceti-queue-forgejo-team-sync`,
+`journalctl --user -u tauceti-queue-forgejo-claims-access` and
+`journalctl --user -u tauceti-queue-claims-access`.
 
 ## Scheduling and recovery
 
