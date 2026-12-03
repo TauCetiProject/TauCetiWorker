@@ -15,8 +15,8 @@ and other forges are never affected.
 The pause lasts about BASE_S (jittered by JITTER, so the host's workers do not all return at once). A
 timeout from a review launched after the previous pause ended doubles it, up to CAP_S. A timeout from
 a review launched before that (one already in flight when the pause began) changes nothing. A review
-launched after the pause began that publishes clears the record, so reviews resume at the base
-interval. A record whose pause ended FORGET_S ago is ignored, so a later timeout starts at the base
+launched after the pause began that publishes ends the pause, and the next one starts at the base
+interval again; timeouts from reviews launched before that success still change nothing. A record whose pause ended FORGET_S ago is ignored, so a later timeout starts at the base
 again, and a record dated implausibly far ahead (a corrupt file or a clock step) is ignored too. The
 record therefore always expires by itself.
 
@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import math
 import random
 import re
 import time
@@ -71,10 +72,11 @@ def _read(path: Path, now: float) -> dict | None:
     if not isinstance(value, dict):
         return None
     for field in ("until", "interval", "since"):
-        if not isinstance(value.get(field), (int, float)) or isinstance(value.get(field), bool):
+        number = value.get(field)
+        if not isinstance(number, (int, float)) or isinstance(number, bool) or not math.isfinite(number):
             return None
-    until = value["until"]
-    if until > now + CAP_S + 60 or value["since"] > now + 60 or now - until >= FORGET_S:
+    until, since, interval = value["until"], value["since"], value["interval"]
+    if not 0 <= interval <= CAP_S or since > until or until > now + CAP_S + 60 or now - until >= FORGET_S:
         return None
     return value
 
@@ -99,7 +101,8 @@ def failed(forge: str, launched: float, *, now: float | None = None) -> float:
             if record and launched < record["until"]:
                 # Launched before the current pause ended, so it says nothing the pause does not.
                 return max(record["until"] - now, 0.0)
-            interval = min(record["interval"] * 2, CAP_S) if record else BASE_S
+            # A cleared record (interval 0) keeps its cutoff for older failures and starts at the base.
+            interval = min(record["interval"] * 2, CAP_S) if record and record["interval"] else BASE_S
             pause = min(interval * random.uniform(1 - JITTER, 1 + JITTER), CAP_S)
             atomic_json(path, {"since": now, "until": now + pause, "interval": interval}, durable=False)
             return pause
@@ -109,20 +112,20 @@ def failed(forge: str, launched: float, *, now: float | None = None) -> float:
 
 def succeeded(forge: str, launched: float, *, now: float | None = None) -> None:
     """A review launched at `launched` took its lease on `forge` and published. A review launched
-    after the latest pause began proves leases work again, so the record is cleared; one that was
-    already running when the pause began proves nothing about now."""
+    after the latest pause began proves leases work again, so the pause ends now and the next one
+    starts at the base. The record stays, with the pause ending now, so a timeout from a review
+    launched before then still changes nothing. A review that was already running when the pause
+    began proves nothing about now."""
     now = time.time() if now is None else now
     try:
         with _locked(forge) as path:
-            try:
-                value = json.loads(path.read_text())
-            except FileNotFoundError:
-                return
-            except ValueError:
-                value = None  # malformed: cleared below
-            since = value.get("since") if isinstance(value, dict) else None
-            if not isinstance(since, (int, float)) or launched >= since or _read(path, now) is None:
-                path.unlink(missing_ok=True)
+            record = _read(path, now)
+            if record is None:
+                path.unlink(missing_ok=True)  # malformed or stale: never worth keeping
+            elif launched >= record["since"] and (record["interval"] or record["until"] > now):
+                atomic_json(
+                    path, {"since": record["since"], "until": min(record["until"], now), "interval": 0}, durable=False
+                )
     except OSError:
         pass
 

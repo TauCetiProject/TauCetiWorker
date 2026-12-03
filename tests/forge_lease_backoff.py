@@ -111,7 +111,10 @@ class Record(Base):
         self.assertGreater(backoff.remaining(FORGE, now=now + 10), 0)
         backoff.succeeded(FORGE, now + 5, now=now + 60)
         self.assertEqual(backoff.remaining(FORGE, now=now + 60), 0)
-        self.assertFalse(backoff._path(FORGE).exists())
+        # A timeout from a review launched before that success, reported after it, changes nothing.
+        backoff.failed(FORGE, now - 20, now=now + 61)
+        backoff.failed(FORGE, now + 40, now=now + 70)
+        self.assertEqual(backoff.remaining(FORGE, now=now + 70), 0)
         # The next timeout starts at the base again.
         backoff.failed(FORGE, now + 100, now=now + 120)
         self.assertEqual(json.loads(backoff._path(FORGE).read_text())["interval"], backoff.BASE_S)
@@ -134,6 +137,11 @@ class Record(Base):
             json.dumps({"since": now + 3600, "until": now + 300, "interval": 240}),
             json.dumps({"since": now, "until": "later", "interval": 240}),
             json.dumps({"since": now, "until": True, "interval": 240}),
+            '{"since": 10000, "until": NaN, "interval": 240}',
+            '{"since": 10000, "until": 10240, "interval": NaN}',
+            '{"since": -Infinity, "until": 10240, "interval": 240}',
+            json.dumps({"since": now, "until": now + 240, "interval": -1}),
+            json.dumps({"since": now, "until": now + 240, "interval": 100_000}),
             json.dumps([1, 2]),
             "not json",
         ):
