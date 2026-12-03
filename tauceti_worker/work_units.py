@@ -1254,12 +1254,15 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
 
 def note_spent_budgets(w: Worker, sv: Survey, opts: RoundOpts) -> None:
     """Leave a `budget-spent` record for each repair candidate the survey suppressed with its
-    attempts used up, within the round's `--pr` scope and not under `--dry-run`."""
+    attempts used up, within the round's `--pr` scope and not under `--dry-run`. A candidate held
+    back because its attempt count could not be read has not spent anything and is not recorded."""
     if incidents.directory() is None or opts.dry_run:
         return
     targets = frozenset(getattr(opts, "prs", ()) or ())
     for stage in incidents.STAGES:
         for c in sv.kind(stage).suppressed:
+            if c.budget_unread:
+                continue
             repository, repository_id = _incident_source(w, c)
             if (not targets or c.pr in targets) and not incidents.declined(stage, c.pr, c.head, repository):
                 detail = f"{c.reason}; {c.attempts}/{c.budget} attempts used"
@@ -1277,7 +1280,7 @@ def _incident_source(w, c) -> tuple:
     )
 
 
-def _record_declined(stage: str, w: Worker, sv: Survey, c: Candidate) -> Path | None:
+def _record_declined(stage: str, w: Worker, sv: Survey, c: Candidate, run: dict | None) -> Path | None:
     # An automatic bump is retried without an attempt budget, so no round on it is its last word.
     if (
         stage not in incidents.STAGES
@@ -1286,7 +1289,7 @@ def _record_declined(stage: str, w: Worker, sv: Survey, c: Candidate) -> Path | 
         or any(p.number == c.pr and getattr(p, "automatic_bump", False) for p in sv.open_prs)
     ):
         return None
-    run = take_last_agent_run() or {}
+    run = run or {}
     repository, repository_id = _incident_source(w, c)
     return incidents.record_declined(
         stage,
@@ -2121,8 +2124,9 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         try:
             rc = _run_github_stage(stage, fn, w, sv, c, opts, bubble)
         finally:
+            last_run = take_last_agent_run()
             if codex_default is not None:
-                note_codex_round_rejection(w.cfg, codex_default, opts.authoring_profile)
+                note_codex_round_rejection(w.cfg, codex_default, opts.authoring_profile, last_run)
     if c.pr and stage in FILE_CHANGE_STAGES:
         pre = c.progress
         if pre is not None:
@@ -2179,7 +2183,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             f"{stage}{tgt}: the agent finished but nothing landed on GitHub (no push, new PR, or "
             f"comment or closure). No durable PR outcome was confirmed. Transcript: {w.cfg.logdir}"
         )
-        if recorded := _record_declined(stage, w, sv, c):
+        if recorded := _record_declined(stage, w, sv, c, last_run):
             reason += f"; the agent's final message is recorded at {recorded}"
         if not bubble and _candidate_checkout_unchanged(w.cfg, c):
             log(reason + "; checkout unchanged — selecting another candidate")

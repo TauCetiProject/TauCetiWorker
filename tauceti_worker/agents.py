@@ -381,13 +381,15 @@ def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, 
     )
 
 
-def note_codex_round_rejection(cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile) -> None:
+def note_codex_round_rejection(
+    cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile, run: dict | None
+) -> None:
     """Cache a model miss that the authoring round itself hit, so the next round takes the fallback.
 
     The probe runs the host's `codex`; a Bubble round runs the sandbox image's, which can reject a
-    model the host CLI accepts. ``profile`` is the unresolved default, ``selected`` what the round ran.
+    model the host CLI accepts. ``profile`` is the unresolved default, ``selected`` what the round ran,
+    and ``run`` the round's ``take_last_agent_run()`` record.
     """
-    run = take_last_agent_run()
     if not run or run.get("provider") != "codex" or not run.get("rc") or run.get("saw_work"):
         return
     details = _codex_payload_details(run.get("terminal_failure"))

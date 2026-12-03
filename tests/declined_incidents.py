@@ -72,7 +72,7 @@ RAW = [pr(1, conflicting=True), pr(2, build="FAILURE"), pr(3, build="SUCCESS"), 
 SPENT = {"fix-4-head-4": tc.MAX_FIX_ATTEMPTS}
 
 
-def classify(repository=None):
+def classify(repository=None, counters=None):
     reviews = SimpleNamespace(
         observe=lambda _prs: None,
         gh_meta=lambda number: Meta({"head_sha": f"head-{number}" if number > 2 else ""}, "fresh"),
@@ -84,7 +84,7 @@ def classify(repository=None):
             SimpleNamespace(wid="test", state=Path("/nonexistent")),
             SimpleNamespace(open_prs=lambda: RAW, repository=repository),
             reviews,
-            SimpleNamespace(read=lambda name: SPENT.get(name, 0)),
+            counters or SimpleNamespace(read=lambda name: SPENT.get(name, 0)),
             stages=["rebase", "fix", "fix-ci"],
         )
     return {
@@ -198,6 +198,20 @@ def test_survey(root):
         for stage, number in (("rebase", 1), ("fix-ci", 2), ("fix", 3), ("fix", 4)):
             incidents.record_declined(stage, number, f"head-{number}", message="declined")
         check("records alone change no selection", classify()[0], everything)
+        spent = classify(counters=SimpleNamespace(read=lambda name: tc.MAX_REBASE_ATTEMPTS * (name == "rebase-pr-1")))
+        rebase = spent[1].rebaseable.suppressed
+        check("a spent rebase count is suppressed as spent", [(c.pr, c.budget_unread) for c in rebase], [(1, False)])
+
+        def unreadable(*_args, **_kwargs):
+            raise survey_mod.RebaseBudgetUnavailable("rebase checkpoint is unreadable")
+
+        unread = classify(counters=SimpleNamespace(read=lambda name: 0, observe_rebase_progress=unreadable))
+        rebase = unread[1].rebaseable.suppressed
+        check(
+            "an unreadable rebase checkpoint is suppressed as unread, not spent",
+            [(c.pr, c.budget_unread) for c in rebase],
+            [(1, True)],
+        )
     with settings(root, hold=True):
         got, sv = classify()
         check(
@@ -231,10 +245,17 @@ def test_round(root, tmp):
         message = f"#{c.pr} is covered.\nSubsumed-by: #41"
         if c.pr == 12:
             message = f"#{c.pr} needs #43.\n" + "x" * 4100 + "\nSubsumed-by: #42"
-        agents._LAST_AGENT_RUN = {"final_text": message[:4000], "last_message": message, "transcript": "/t.log"}
+        agents._LAST_AGENT_RUN = {
+            "provider": "codex",
+            "rc": 0,
+            "saw_work": True,
+            "final_text": message[:4000],
+            "last_message": message,
+            "transcript": "/t.log",
+        }
         return 0
 
-    def round_over(prs, *, dry_run=False, bump=False):
+    def round_over(prs, *, dry_run=False, bump=False, codex=False):
         sv = tc.Survey(worker_id="test")
         sv.open_prs = [SimpleNamespace(number=n, automatic_bump=bump, labels=[]) for n in prs]
         sv.needs_fix.actionable = [tc.Candidate(n, f"head-{n}", "blocking review at head") for n in prs]
@@ -254,13 +275,18 @@ def test_round(root, tmp):
             patch("tauceti_worker.github_transport.observed_budget", return_value={}),
             patch("tauceti_worker.claude_api.api_mode", return_value=False),
             patch("tauceti_worker.claude_api.api_context", side_effect=lambda *_a, **_k: contextlib.nullcontext()),
+            contextlib.ExitStack() as stack,
             contextlib.suppress(tc.NoProgress),
         ):
+            agent = "claude"
+            if codex:
+                agent = "codex"
+                profile = tc.AuthoringProfile("codex", "sol", "high", "default", "default", fallback_model="luna")
+                stack.enter_context(patch.object(work_units, "_effective_authoring_profile", return_value=profile))
+                stack.enter_context(patch.object(work_units, "resolve_codex_model_access", return_value=profile))
             work_units.run_round(
                 worker,
-                tc.RoundOpts(
-                    only=["fix", "fix-ci"], agent="claude", work_model="claude", sandbox_host=True, dry_run=dry_run
-                ),
+                tc.RoundOpts(only=["fix", "fix-ci"], agent=agent, work_model=agent, sandbox_host=True, dry_run=dry_run),
             )
         return list(launched)
 
@@ -287,6 +313,13 @@ def test_round(root, tmp):
             "a message longer than the run record's final_text still yields its closing Subsumed-by line",
             (long["subsumed_by"], long["mentions"]),
             ([42], [43]),
+        )
+        check("a default Codex round still runs", round_over([15], codex=True), [15])
+        value = load(root / "declined-fix-15.json")
+        check(
+            "…and its record keeps the final message, its Subsumed-by line and the transcript",
+            (value["summary"], value["subsumed_by"], value["transcript"]),
+            ("#15 is covered.\nSubsumed-by: #41", [41], "/t.log"),
         )
         check("without the hold the head is taken again", round_over([11]), [11])
         check("…and the record counts it", load(root / "declined-fix-11.json")["count"], 2)
@@ -456,10 +489,12 @@ def test_multi_source_budgets(root):
     """A source whose only repair candidates have spent budgets still leaves its records."""
     from tauceti_worker import multi_source
 
-    def round_over(**options):
+    def round_over(unread=False, **options):
         sv = tc.Survey(worker_id="test")
         sv.rebaseable.suppressed = [
-            tc.Candidate(7, "head-7", "conflicting", attempts=3, budget=3, source_repository=FORGEJO)
+            tc.Candidate(
+                7, "head-7", "conflicting", attempts=3, budget=3, budget_unread=unread, source_repository=FORGEJO
+            )
         ]
         worker = SimpleNamespace(gh=SimpleNamespace(repository=FORGEJO, repo=tc.TAUCETI))
         options = {"dry_run": False, **options}
@@ -479,6 +514,11 @@ def test_multi_source_budgets(root):
     with settings(root):
         check("a dry run writes nothing", (round_over(dry_run=True), name.exists()), ("no work", False))
         check("nor does a round scoped to another PR", (round_over(prs=[8]), name.exists()), ("no work", False))
+        check(
+            "an attempt count that could not be read is not recorded as spent",
+            (round_over(unread=True), name.exists()),
+            ("no work", False),
+        )
         check("an unscoped round records the spent budget", (round_over(), load(name)["head"]), ("no work", "head-7"))
 
 
