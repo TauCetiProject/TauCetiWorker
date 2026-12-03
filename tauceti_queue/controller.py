@@ -34,7 +34,17 @@ from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from typing import Any
 
-from . import admission_planning, chain, declaration_names, escalation, main_integration, repair_stall, stuck_heads
+from . import (
+    admission_planning,
+    chain,
+    declaration_names,
+    escalation,
+    forgejo_pr_build,
+    main_integration,
+    notices,
+    repair_stall,
+    stuck_heads,
+)
 from .eligibility import KEEP as BLOCKING_LABELS
 from .mixed_identity import SourceNumber
 from .ports import (
@@ -75,6 +85,9 @@ LOG_GRACE_SECONDS = 600  # publication grace for a completed run's bound verdict
 # installation token), so this costs at most one call a minute.
 SOURCE_PHASES_INTERVAL_SECONDS = 60
 DISPATCH_EVENT = "tauceti-bors-staging"
+# The seed service name a worker records for a fetch from the unaudited scope (`repair.UNAUDITED_SERVICE`):
+# outputs a failed staging run built, which never give an attestation's artifact pool clean provenance.
+UNAUDITED_SEED_SERVICE = "tauceti-unaudited"
 # How many of a batch's previous tips a CI dispatch names in `repair_outputs_revs`.
 REPAIR_OUTPUTS_PREVIOUS_TIPS = 4
 # How many of the most recently landed heads lend their published tips as fetch candidates.
@@ -86,6 +99,13 @@ BASE_CACHE_ANCESTORS = 20
 # `batches.urgent` of an emergency batch, which dispatches without waiting for a published base: it
 # is the means of publishing `main` again after an out-of-queue push.
 URGENT_EMERGENCY = 2
+# An emergency request whose allocation ends empty without a refusal (`_build_emergency`) is retried on
+# the next pass once; each further consecutive empty allocation for the same accepted head waits
+# `EMERGENCY_RETRY_BASE_SECONDS * 2**(n - 2)` seconds, at most `EMERGENCY_RETRY_CAP_SECONDS`, before
+# the next allocation (`evidence.emergency.retry`), so a persistent probe failure is not reallocated
+# every pass.
+EMERGENCY_RETRY_BASE_SECONDS = 15
+EMERGENCY_RETRY_CAP_SECONDS = 300
 # `batches.lane` of the control-file lane batch (`_lane_batch`): GitHub PRs whose own diff leaves the
 # native path policy, staged ahead of the ordinary open batches while `control_lane_enabled` is on.
 LANE_CONTROL = "control"
@@ -94,6 +114,12 @@ CONTROL_EVIDENCE = "control_files"
 # `inputs.last_probe` of a GitHub input the lane could not classify yet (its head is unavailable).
 CONTROL_UNCLASSIFIED = "control-lane: waits for its head to be classified"
 MERGED_TITLE_PREFIX = "[Merged by Bors] - "  # what bors-ng writes when it closes a squash-landed member
+# Approvals whose status comment starts at approval (a person's `bors` or `gerat` command); an
+# approval by review policy gets its first status comment when it enters staging.
+HUMAN_NOTICE_KINDS = frozenset({"issue_comment", "pull_request_review"})
+# The inputs whose status comment is still followed (`_sweep_status_notices`), and how often the sweep runs.
+STATUS_OPEN = "status_notice_open"
+STATUS_SWEEP_SECONDS = 300
 COMMENT_MARKER = "tauceti-queue"
 
 # Settings an operator can change at runtime (`set_setting`), with their initial values. The type of
@@ -112,6 +138,20 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "main_integration_timeout_seconds": 3 * 3600,
     "main_integration_deferred_retry_seconds": 600,
     "main_integration_checks_per_pass": 20,
+    # PR builds of Forgejo PR heads (`forgejo_pr_build.py`, decision 215): the queue dispatches
+    # TauCeti's pr-build for each new or updated Forgejo PR head that is not self-tested and copies
+    # the result to Forgejo as the `build` status. Off by default; the runtime switch.
+    "forgejo_pr_build_enabled": False,
+    # One pass (one GraphQL read of every outstanding build's status) at most this often.
+    "forgejo_pr_build_interval_seconds": 120,
+    "forgejo_pr_build_max_in_flight": 16,
+    "forgejo_pr_build_timeout_seconds": 6 * 3600,
+    "forgejo_pr_build_retry_seconds": 600,
+    # The GitHub accounts whose `main-integration` status is a verdict (the CI status App).
+    "forgejo_pr_build_status_creators": ["tauceti-live-ci"],
+    # Admit an unlabelled Forgejo head only once the queue's PR build of it is green, as GitHub
+    # admission waits for `build`. A `self-tested` head is admitted without one. Off by default.
+    "forgejo_admission_requires_build": False,
     "insertion_age_window": 16,
     "open_batch_limit": 2,
     # Freeze oldest unsealed batches at this size until two active batches are sealed in total.
@@ -162,6 +202,22 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # admission inputs (one GraphQL call) and hold the insertion unless they still match what
     # admission evaluated. False keeps today's local check only.
     "admission_insertion_check": False,
+    # Decision 243: when the review policy withdraws a human approval, say why on the PR, once per
+    # head (`AdmissionPoller._withdrawal_comment`). False withdraws silently, as before.
+    "withdrawal_comment_enabled": False,
+    # Decision 263 (b): one status comment per approved head, posted when a person approves it or
+    # when it enters staging, and edited in place as it moves (`notices.status_body`). Off until
+    # the wording is approved.
+    "status_notices_enabled": False,
+    # Decision 263 (a): reply to a refused `bors r+` and to every `bors r-`/`bors cancel`
+    # (`notices.approve_refusal`, `notices.withdraw_reply`). Off until the wording is approved.
+    "command_replies_enabled": False,
+    # The live progress link the notices and replies carry; `{number}` is the PR number and
+    # `{forge}` is `github` or `forgejo` (without `{forge}`, a Forgejo link gets `?forge=forgejo`).
+    # Decision 263: read `gerat`/`bors` commands on Forgejo PRs (the comment feed) and run them as
+    # GitHub's are run, with the commenter's Forgejo repository permission. False ignores them.
+    "forgejo_commands_enabled": False,
+    "status_notice_url": "https://ci-data.taucetiproject.org/queue/pr/{number}",
     "membership_label": "bors-staging",
     # Added to a landed member whose commit the queue modified (one with an edit summary in its landing
     # comment); created in the repository on first use. Empty disables it.
@@ -187,6 +243,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # tip is known-good; otherwise they happen once the batch is the head, on `main`. While this is
     # on, the next batch is never rebased onto `main` unless the head has failed CI (`_successor_rebase_held`).
     "pre_rebase_enabled": True,
+    # Decision 294: while the next batch is prepared on the head's tip, pre-rebase the batch behind it
+    # onto the next batch's pre-rebased chain (`_pre_rebase_behind_next`), so its conflicts are
+    # resolved off the critical path and its own preparation starts as soon as the next batch seals.
+    # Off: the batch behind waits until the next batch is the head, as before.
+    "pre_rebase_overlap_enabled": True,
     # A claimed `rebase_conflict` task onto `main` of the next batch younger than this is superseded
     # when its pre-rebase onto the head's tip can start (`_take_over_rebase`); an unclaimed one always
     # is. An older claim runs to the end. 0: only an unclaimed one is taken over.
@@ -276,6 +337,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # in its own batch, which becomes the head ahead of every ordinary open batch, and is never repaired.
     # Off: every lane rule is off and a live lane batch is staged as an ordinary open batch.
     "control_lane_enabled": False,
+    # Sprint mode (docs/queue/operations.md, "Sprint mode"): while non-empty, only waiting inputs whose
+    # PR carries this label (case-insensitive, `inputs.labels`) enter batches, the control-file lane's
+    # included; every other approved input keeps its approval and waits. Setting a label dissolves
+    # every open batch but the emergency batch and a head it evicted (`_dissolve_open_batches`); the
+    # head is never touched, and the emergency lane works as usual.
+    # Empty: normal batching.
+    "sprint_label": "",
 }
 
 # The actor of the values `seed_setting` writes from the configuration file's `[settings]`.
@@ -380,6 +448,10 @@ OUTCOME_PASS = "pass"
 OUTCOME_SOURCE_FAILURE = "source-failure"
 OUTCOME_INFRASTRUCTURE = "infrastructure"
 OUTCOME_SUPERSEDED = "superseded"
+# `ci_attempts.outcome_detail` prefix of a closed attempt that a re-adoption of an older attempt of the
+# same tip set aside (`_readopt_live_run`): it keeps its outcome, so the retry count stands, but is no
+# longer the head's current attempt (`_current_attempt`), so the re-adopted run's result is observed.
+READOPTED_OVER = "readopted-over:"
 # `ci_attempts.early`: 0 an ordinary head attempt; 1 the trusted run of an open batch's prepared tip,
 # sent before it is the head (`_early_staging`); 2 such a run the batch adopted when it sealed as that tip.
 EARLY_PENDING = 1
@@ -873,6 +945,8 @@ class Controller:
                     raise ControllerError("bad-setting-value", f"{key} must be a list of strings")
             elif not isinstance(value, type(expected)):
                 raise ControllerError("bad-setting-value", f"{key} must be a {type(expected).__name__}")
+            if key == "sprint_label" and value != value.strip():
+                raise ControllerError("bad-setting-value", f"{key} must be a label name without surrounding spaces")
             if key == "admission_evidence_mode":
                 from .admission_evidence import MODES
 
@@ -885,18 +959,27 @@ class Controller:
                 if record is None or (record["actor"] == SEED_ACTOR and actor != SEED_ACTOR):
                     self.store.set_setting(key, value, actor, now)
                 return self.effective_settings()
+            dissolved: list[int] = []
             with self.store.transaction():
                 self.store.set_setting(key, value, actor, now)
                 self.store.journal(now, "setting", key=key, value=value, actor=actor)
+                if key == "sprint_label" and value:
+                    # One transaction: the sprint never starts with the open batches still in place.
+                    dissolved = self._dissolve_open_batches(actor, now)
+                    self.store.journal(now, "sprint-started", label=value, actor=actor, dissolved=dissolved)
                 if key == "publication_enabled" and value and not previous:
                     self._republish_retained_refs(now)
                 if (
-                    key == "forgejo_admission_enabled"
-                    and value
+                    (key == "forgejo_admission_enabled" and value or key == "forgejo_admission_requires_build")
                     and self.mixed is not None
                     and self.mixed.poller is not None
                 ):
+                    # Unaccepted Forgejo work was judged under the old rules: judge it again.
                     self.mixed.poller.admission_changed()
+            for batch_id in dissolved:
+                self._cancel_superseded_runs(batch_id, now, reason="batch removed (sprint-evicted)")
+            if key == "sprint_label" and value:
+                self._request_label_refresh()
             self._wake.set()
             self._refresh_snapshot()
             return self.effective_settings()
@@ -919,6 +1002,9 @@ class Controller:
 
     def _set_state(self, key: str, value: Any) -> None:
         self.store.set_setting(f"state:{key}", value, "controller", self.clock())
+
+    def _clear_state(self, key: str) -> None:
+        self.store.execute("DELETE FROM settings WHERE key=?", (f"state:{key}",))
 
     def _count(self, counter: str, by: int = 1) -> None:
         counters = self._state("counters", {})
@@ -980,6 +1066,13 @@ class Controller:
             wanted = [(self.batch_ref(batch["id"], batch["version"]), batch["tip"])]
             for member in self._members(batch["id"]):
                 wanted.append((self.input_ref(member["number"], member["accepted_head"]), member["accepted_head"]))
+            for task in self.store.rows(
+                "tasks", {"batch_id": batch["id"], "state": TASK_OPEN, "kind": TASK_PRE_REBASE}
+            ):
+                # The next batch's pre-rebased chain a pre-rebase behind it is made onto, which its worker fetches.
+                ahead = self._behind_next_of(task)
+                if ahead is not None:
+                    wanted.append((self.pre_rebased_ref(ahead, task["onto"]), task["onto"]))
             for task in self.store.rows(
                 "tasks", {"batch_id": batch["id"], "state": TASK_OPEN, "kind": TASK_REBASE_CONFLICT}
             ):
@@ -1256,6 +1349,7 @@ class Controller:
             if not self._fetch_head(pr, head_sha):
                 return {"accepted": False, "reason": "head-unavailable", "input": None}
             no_repair = self._carries_no_repair(getattr(pull, "labels", None))
+            labels = sorted({str(label).lower() for label in getattr(pull, "labels", None) or ()})
             ref = self.input_ref(pr, head_sha)
             with self.store.transaction():
                 if existing is not None and existing["state"] in (INPUT_WAITING, INPUT_RESERVED):
@@ -1263,6 +1357,7 @@ class Controller:
                     self.store.update(
                         "inputs", {"id": existing["id"]}, state=INPUT_CANCELLED, reason="superseded-by-new-approval"
                     )
+                    self._status_notice(existing, "withdrawn")
                 self._retain(ref, head_sha)
                 input_id = self.store.insert(
                     "inputs",
@@ -1280,6 +1375,7 @@ class Controller:
                     approved_at=approved_at if approved_at is not None else now,
                     retained_ref=ref,
                     no_repair=int(no_repair),
+                    labels=dumps(labels),
                 )
                 if self.admission is not None and (evidence or {}).get("kind") != "admission_policy":
                     self.admission.accept_manual(pr, head_sha)
@@ -1294,6 +1390,8 @@ class Controller:
                 )
                 if no_repair:
                     self._count("no_repair_opt_outs")
+                if (evidence or {}).get("kind") in HUMAN_NOTICE_KINDS:
+                    self._status_notice({"id": input_id, "number": pr}, "approved")
             self._wake.set()
             self._refresh_snapshot()
             return {"accepted": True, "reason": "approved", "input": self.store.row("inputs", {"id": input_id})}
@@ -1455,14 +1553,74 @@ class Controller:
         )
 
     def unapprove(self, repo: str, pr: int, actor: str = "", *, head_sha: str = "") -> dict[str, Any]:
-        """`bors r-`: a waiting input is withdrawn; a batch member is not (membership is fixed)."""
+        """Withdraw a waiting input; a batch member is not withdrawn here. A person's `bors r-` comes
+        through `withdraw_by_command`, which can also take a member out of an unsealed batch."""
         return self._withdraw(repo, pr, "unapproved", actor, head_sha=head_sha)
 
     def cancel(self, repo: str, pr: int, actor: str = "", *, head_sha: str = "") -> dict[str, Any]:
         """`bors cancel`: the same as `unapprove`; the head is never cancelled."""
         return self._withdraw(repo, pr, "cancelled", actor, head_sha=head_sha)
 
-    def _withdraw(self, repo: str, pr: int, reason: str, actor: str, *, head_sha: str = "") -> dict[str, Any]:
+    def withdraw_by_command(
+        self, repo: str, pr: int, actor: str = "", *, kind: str = "unapprove", head_sha: str = ""
+    ) -> dict[str, Any]:
+        """A person's `r-` or `cancel` (`commands.run_comment`; decision 263 Q3): as `unapprove` or
+        `cancel`, and a member of an open, unsealed, unclaimed batch also leaves that batch, rebuilt
+        without it as the main-integration take-out rebuilds one (`main_integration.replay_without`).
+        A member of the head, a sealed or emergency batch, or one being prepared stays (`member`, with
+        `why`: `sealed`, `claimed`, `edited`, `emergency`, `moved` or `conflict: ...`)."""
+        reason = "cancelled" if kind == "cancel" else "unapproved"
+        return self._withdraw(repo, pr, reason, actor, head_sha=head_sha, remove_member=True)
+
+    def _remove_member_by_command(self, current: dict[str, Any], reason: str, actor: str, now: float) -> str:
+        """Take an inserted input out of its batch for `withdraw_by_command`; `removed` or why not."""
+        from .main_integration import _edited, replay_without
+
+        batch = self.store.row("batches", {"id": current["batch_id"]})
+        member = next(
+            (m for m in self._members(current["batch_id"]) if m["input_id"] == current["id"] and not m["withdrawn"]),
+            None,
+        )
+        if batch is None or member is None:
+            return "moved"
+        if batch["state"] != BATCH_OPEN or batch["sealed"]:
+            return "sealed"
+        if batch["urgent"] == URGENT_EMERGENCY or self._displaced(batch, member):
+            return "emergency"
+        if self._active_claims(batch["id"]):
+            return "claimed"
+        if _edited(batch, member):
+            return "edited"
+
+        def apply(version, tip):
+            self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
+            if self.admission is not None:
+                self.admission.withdraw(current["number"], current["head_sha"])
+            self.store.journal(
+                now,
+                "withdrawn",
+                batch["id"],
+                number=current["number"],
+                reason=reason,
+                actor=actor,
+                member_id=member["id"],
+                version=version,
+                tip=tip,
+            )
+            label = self.setting("membership_label")
+            if label and self.setting("publication_enabled"):
+                self._enqueue(
+                    "labels",
+                    f"withdrawn-labels:{current['id']}",
+                    {"number": current["number"], "add": [], "remove": [label], "input_id": current["id"]},
+                )
+            self._status_notice(current, "withdrawn")
+
+        return replay_without(self, batch, member, now, reason, apply)
+
+    def _withdraw(
+        self, repo: str, pr: int, reason: str, actor: str, *, head_sha: str = "", remove_member: bool = False
+    ) -> dict[str, Any]:
         with self._lock:
             self._check_repo(repo)
             pr = self._source_number(repo, pr)
@@ -1479,19 +1637,43 @@ class Controller:
                     if current is not None and current["state"] in (INPUT_WAITING, INPUT_RESERVED):
                         self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
                         self.store.journal(now, "withdrawn", number=pr, reason=reason, actor=actor)
+                        self._status_notice(current, "withdrawn")
                         self._refresh_snapshot()
-                        return {"withdrawn": True, "reason": reason}
+                        return {"withdrawn": True, "reason": reason, "head": current["head_sha"]}
             if current is None or current["state"] in (INPUT_LANDED, INPUT_CANCELLED):
                 self._drop_missing_source(current, reason, now)
                 return {"withdrawn": False, "reason": "not-waiting"}
             if current["state"] == INPUT_INSERTED:
-                self.store.journal(now, "withdrawal-refused", number=pr, reason=reason, actor=actor)
-                return {"withdrawn": False, "reason": "member"}
+                why = self._remove_member_by_command(current, reason, actor, now) if remove_member else "sealed"
+                if why == "removed":
+                    self._refresh_snapshot()
+                    return {
+                        "withdrawn": True,
+                        "reason": reason,
+                        "head": current["head_sha"],
+                        "batch_id": current["batch_id"],
+                    }
+                self.store.journal(
+                    now,
+                    "withdrawal-refused",
+                    number=pr,
+                    reason=reason,
+                    actor=actor,
+                    **({"why": why[:200]} if remove_member else {}),
+                )
+                return {
+                    "withdrawn": False,
+                    "reason": "member",
+                    "batch_id": current["batch_id"],
+                    "head": current["head_sha"],
+                    "why": why,
+                }
             with self.store.transaction():
                 self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
                 self.store.journal(now, "withdrawn", number=pr, reason=reason, actor=actor)
+                self._status_notice(current, "withdrawn")
             self._refresh_snapshot()
-            return {"withdrawn": True, "reason": reason}
+            return {"withdrawn": True, "reason": reason, "head": current["head_sha"]}
 
     def _drop_missing_source(self, current: dict[str, Any] | None, reason: str, now: float) -> None:
         """A withdrawal of a PR its `missing-source` refusal left cancelled: the refusal is no longer the
@@ -1514,6 +1696,76 @@ class Controller:
             self.store.update("inputs", {"id": current["id"]}, priority=priority)
             self._refresh_snapshot()
             return {"changed": True, "priority": priority}
+
+    def record_seeded_outputs(
+        self,
+        batch_id: int,
+        revision: str,
+        operator: str,
+        *,
+        toolchain: str = "",
+        artifacts: int = 0,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """An operator published a verified build's outputs to the repair cache under `revision` for batch
+        `batch_id` (`tauceti-queue seed-outputs`, decision 298): list `revision` for the batch's repair
+        tasks (`_warm_revs`) and CI dispatches (`_repair_outputs_revs`). The seed is recorded with who
+        made it and journaled. Seeded outputs never give an attestation's pool clean provenance
+        (`_pool_problem`): they were built outside any worker's batch pool."""
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+            return {"seeded": False, "reason": "revision must be a full commit SHA"}
+        if not operator:
+            return {"seeded": False, "reason": "the operator is unknown"}
+        with self._lock:
+            batch = self.store.row("batches", {"id": batch_id})
+            if batch is None or batch.get("repository", self.repository) != self.repository:
+                return {"seeded": False, "reason": f"no batch {batch_id}"}
+            if batch["state"] in (BATCH_LANDED, BATCH_REMOVED):
+                return {"seeded": False, "reason": f"batch {batch_id} is {batch['state']}"}
+            # A revision a worker published (its own outputs, possibly with clean provenance) or a batch
+            # reached is never replaced by an operator's: seed only the operator's own commit.
+            if self.store.row("output_provenance", {"tip": revision}) is not None or self.store.row(
+                "batch_tips", {"tip": revision}
+            ):
+                return {"seeded": False, "reason": f"{revision[:12]} is a batch's tip or a worker's published revision"}
+            now = self.clock()
+            existing = self.store.row("seeded_outputs", {"batch_id": batch_id, "revision": revision})
+            with self.store.transaction():
+                if existing is None:
+                    self.store.insert(
+                        "seeded_outputs",
+                        batch_id=batch_id,
+                        revision=revision,
+                        operator=operator,
+                        toolchain=str(toolchain)[:200],
+                        artifacts=int(artifacts),
+                        note=str(note)[:2000],
+                        recorded_at=now,
+                    )
+                self.store.journal(
+                    now,
+                    "outputs-seeded",
+                    batch_id,
+                    revision=revision,
+                    actor=operator,
+                    artifacts=int(artifacts),
+                    repeated=existing is not None,
+                )
+            self._wake.set()
+            return {
+                "seeded": True,
+                "batch_id": batch_id,
+                "revision": revision,
+                "operator": operator,
+                "repeated": existing is not None,
+            }
+
+    def _seeded_revs(self, batch_id: int) -> list[str]:
+        """The revisions operators seeded for batch `batch_id`, newest first (`record_seeded_outputs`)."""
+        return [
+            row["revision"]
+            for row in self.store.rows("seeded_outputs", {"batch_id": batch_id}, order="recorded_at DESC, id DESC")
+        ]
 
     def mark_urgent(self, repo: str, pr: int, actor: str) -> dict[str, Any]:
         """The operator's urgent lane: the PR is drawn next and its batch seals as soon as the head lands."""
@@ -1735,12 +1987,23 @@ class Controller:
         if current is None:
             return
         if action in ("labeled", "unlabeled"):
+            if isinstance(pull.get("labels"), list):
+                self.observe_labels(
+                    number,
+                    [label.get("name") if isinstance(label, dict) else label for label in pull["labels"]],
+                )
             self._blocking_label_event(current, payload, now)
             if self._no_repair_event(current, payload, now):
                 return
         if current["state"] == INPUT_INSERTED:
             # Scenario 21: closing, relabelling, re-reviewing a member changes nothing; the content lands.
             self.store.journal(now, "member-event-ignored", number=number, action=action, batch_id=current["batch_id"])
+            moved = (pull.get("head") or {}).get("sha")
+            if action == "synchronize" and moved and self._status_notices_on():
+                # A push does not land with the batch: say so on the status comment (and stop saying
+                # so if the branch is pushed back to the accepted head).
+                self._set_state(f"member_head_moved:{current['id']}", None if moved == current["head_sha"] else moved)
+                self._status_notice(current, f"moved:{moved}:{now}")
             return
         if current["state"] == INPUT_CANCELLED and current["reason"] in ("missing-source", MISSING_SOURCE_RECHECK):
             # A refusal `_recheck_missing_sources` would re-admit no longer stands for the PR as it is.
@@ -1756,14 +2019,17 @@ class Controller:
             reason = "merged-externally" if pull.get("merged") else "closed"
             self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
             self.store.journal(now, "withdrawn", number=number, reason=reason)
+            self._status_notice(current, "withdrawn")
         elif action == "synchronize":
             new_head = (pull.get("head") or {}).get("sha")
             if new_head and new_head != current["head_sha"]:
                 self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason="head-changed")
                 self.store.journal(now, "withdrawn", number=number, reason="head-changed", head=new_head)
+                self._status_notice(current, "withdrawn")
         elif action == "converted_to_draft":
             self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason="draft")
             self.store.journal(now, "withdrawn", number=number, reason="draft")
+            self._status_notice(current, "withdrawn")
 
     def _blocking_label_event(self, current: dict[str, Any], payload: dict[str, Any], now: float) -> None:
         """A `labeled`/`unlabeled` delivery refreshes a live input's `blocked_labels`: from the delivery's
@@ -2177,12 +2443,23 @@ class Controller:
         successor = self._open_batch()
         if successor is None:
             return None
+        # The batch behind the next one, when it is pre-rebased onto the next batch's pre-rebased chain
+        # (decision 294): that pre-rebase is on the critical path too, after the next head's own work.
+        overlap = self._pre_rebase_overlap()
+        behind = overlap[1] if overlap is not None and overlap[0]["id"] == successor["id"] else None
         pre_rebase = next(
             (
                 pair
                 for pair in unheld
                 if pair[1]["id"] == successor["id"]
                 and (pair[0]["kind"] == TASK_PRE_REBASE or self._pre_rebased_prepare(pair[0]))
+            ),
+            None,
+        ) or next(
+            (
+                pair
+                for pair in unheld
+                if behind is not None and pair[1]["id"] == behind["id"] and pair[0]["kind"] == TASK_PRE_REBASE
             ),
             None,
         )
@@ -2192,7 +2469,7 @@ class Controller:
             claim
             for claim in background
             if claim["operation"] == f"task:{TASK_PREPARE}"
-            and claim["batch_id"] != successor["id"]
+            and claim["batch_id"] not in (successor["id"], pre_rebase[1]["id"])
             and (self.store.row("tasks", {"id": claim["task_id"]}) or {}).get("pre_rebase_source") is None
         ]
         if not preparations:
@@ -2203,7 +2480,7 @@ class Controller:
         self.store.journal(
             now,
             "pre-rebase-first",
-            successor["id"],
+            pre_rebase[1]["id"],
             task_id=pre_rebase[0]["id"],
             superseded_batch=newest["batch_id"],
             superseded_task=newest["task_id"],
@@ -2552,6 +2829,27 @@ class Controller:
                     for m in edited_no_repair
                 ]
                 return reject("no-repair-edited", violations)
+            if (
+                self.mixed is not None
+                and self.mixed.mode == "admit"
+                and self._candidate_coordinator(batch_id=batch["id"]) is not None
+                and not self.mixed.supports_candidate(task["onto"], tip_sha)
+            ):
+                # Source-candidate CI would pass this chain and promotion would then refuse it
+                # (`MixedCandidateCI.verify_promotion`), holding the head: refuse it here instead.
+                self._count("chain_validation_failures")
+                violations = [
+                    chain.Violation(
+                        "source-ci-scope",
+                        "the chain changes files outside the native path policy, which a batch with a "
+                        "Forgejo member cannot land: leave control files (`.github/`, the lakefile, "
+                        "scripts and other files outside the project's sources) as the members have them",
+                    )
+                ]
+                self.store.journal(
+                    now, "chain-invalid", batch["id"], task_id=task_id, violations=[v.to_dict() for v in violations]
+                )
+                return reject("invalid-chain", violations)
             knowledge = next(
                 (d for d in loads(task["diagnostics"], []) if d.get("kind") == "admission_predictions"), {}
             )
@@ -2802,6 +3100,7 @@ class Controller:
                 attestation=self._notes_attestation(worker_notes, tip_sha),
                 **prepared,
             )
+            self._record_provenance(worker_notes, tip_sha, batch["id"], now)
             self._record_tip(batch["id"], version, tip_sha, now)
             self.store.update(
                 "tasks",
@@ -3155,8 +3454,12 @@ class Controller:
                 refs.insert(2, self.batch_ref(ahead["id"], ahead["version"]))
         if task["kind"] == TASK_PRE_REBASE:
             ahead = self._head()
+            behind_next = self._behind_next_of(task)
             if ahead is not None and ahead["tip"] == task["onto"]:
                 refs.insert(1, self.batch_ref(ahead["id"], ahead["version"]))  # where `onto` is fetched from
+            elif behind_next is not None:
+                # Made onto the next batch's pre-rebased chain (`_pre_rebase_behind_next`), retained there.
+                refs.insert(1, self.pre_rebased_ref(behind_next, task["onto"]))
         if task["kind"] == TASK_REBASE_CONFLICT:
             for diagnostic in loads(task["diagnostics"], []):
                 if isinstance(diagnostic, dict) and diagnostic.get("kind") == "pre_rebased_chain":
@@ -3398,11 +3701,45 @@ class Controller:
             return None
         return batch
 
+    def _sprint_inputs(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """`rows` restricted, while sprint mode is on (`sprint_label`), to inputs whose PR carries the
+        sprint label; the others keep their approval and wait."""
+        label = self.setting("sprint_label").lower()
+        if not label:
+            return rows
+        return [row for row in rows if label in loads(row["labels"], [])]
+
+    def observe_labels(self, number: Any, labels: Sequence[Any]) -> None:
+        """Record a PR's current labels (from a discovery listing or a label event) on its live
+        input, as `inputs.labels`, which sprint mode reads (also for a member, should it be returned)."""
+        from .mixed_identity import source_record
+
+        names = dumps(sorted({str(label).lower() for label in labels}))
+        where = {
+            "repository": self.repository,
+            "state": [INPUT_WAITING, INPUT_RESERVED, INPUT_INSERTED],
+            "number": int(number),
+            "source_identity": source_record(number),
+        }
+        with self._lock:
+            for row in self.store.rows("inputs", where):
+                if row["labels"] != names:
+                    self.store.update("inputs", {"id": row["id"]}, labels=names)
+                    if self.setting("sprint_label"):
+                        self._wake.set()
+
+    def _request_label_refresh(self) -> None:
+        """Ask the GitHub and Forgejo discovery listings to run now, so `inputs.labels` is current."""
+        for poller in (self.admission, getattr(self.mixed, "poller", None)):
+            request = getattr(poller, "request_discovery", None)
+            if request is not None:
+                request()
+
     def _ordinary_waiting(self) -> list[dict[str, Any]]:
         """`_waiting` without the inputs the active lane takes, which ordinary insertion never probes: a
         GitHub input enters an ordinary batch only once it is classified as not a control-file change
         (one approved while the tick ran is classified in the next)."""
-        rows = [row for row in self._waiting() if not self._label_blocked(row)]
+        rows = self._sprint_inputs([row for row in self._waiting() if not self._label_blocked(row)])
         if not self.setting("forgejo_placement_enabled"):
             rows = [row for row in rows if not isinstance(row["number"], SourceNumber)]
         if not self._control_lane_active():
@@ -3471,7 +3808,9 @@ class Controller:
             return
         self._classify_control_inputs(now)
         canonical = self._canonical
-        rows = [row for row in self._waiting() if self._control_input(row) and not self._label_blocked(row)]
+        rows = self._sprint_inputs(
+            [row for row in self._waiting() if self._control_input(row) and not self._label_blocked(row)]
+        )
         if canonical is None or not rows:
             return
         lane = self._lane_batch()
@@ -3599,8 +3938,9 @@ class Controller:
     def _current_attempt(self, head: dict[str, Any]) -> dict[str, Any] | None:
         rows = self.store.query(
             "SELECT * FROM ci_attempts WHERE batch_id=? AND batch_version=? AND early!=? "
-            "AND NOT (dispatch_state='rejected' AND outcome='superseded') ORDER BY id DESC LIMIT 1",
-            (head["id"], head["version"], EARLY_PENDING),
+            "AND NOT (dispatch_state='rejected' AND outcome='superseded') "
+            "AND substr(outcome_detail, 1, ?) != ? ORDER BY id DESC LIMIT 1",
+            (head["id"], head["version"], EARLY_PENDING, len(READOPTED_OVER), READOPTED_OVER),
         )
         return rows[0] if rows else None
 
@@ -3631,6 +3971,8 @@ class Controller:
             add(tip)
         add(head["base"])
         add(self._canonical)
+        for seeded in self._seeded_revs(head["id"]):  # an operator's verified build (decision 298)
+            add(seeded)
         return revs
 
     def _previous_tips(self, batch: dict[str, Any], version: int | None = None) -> list[str]:
@@ -3648,8 +3990,7 @@ class Controller:
         return tips
 
     def _landed_tips(self, exclude: int | None = None) -> list[str]:
-        """The published tips of the last `REPAIR_OUTPUTS_LANDED_HEADS` landed batches, newest batch
-        first and each batch's tips newest first (at most `REPAIR_OUTPUTS_PREVIOUS_TIPS` per batch),
+        """The tips the last `REPAIR_OUTPUTS_LANDED_HEADS` landed batches landed as, newest batch first,
         without repeats and without batch `exclude`.
 
         A landed head's tip is published to the repair cache by the worker that verified it, but the
@@ -3663,23 +4004,20 @@ class Controller:
             order="landed_at DESC, id DESC",
             limit=REPAIR_OUTPUTS_LANDED_HEADS + (exclude is not None),
         )
+        # Only the tip each batch landed as: its earlier tips can hold outputs of members that never
+        # landed, which another batch's pool must not be seeded with (decision 202, `_pool_problem`).
         for batch in [b for b in landed if b["id"] != exclude][:REPAIR_OUTPUTS_LANDED_HEADS]:
-            own: list[str] = []
-            for row in self.store.rows("batch_tips", {"batch_id": batch["id"]}, order="version DESC"):
-                if len(own) >= REPAIR_OUTPUTS_PREVIOUS_TIPS:
-                    break
-                if row["tip"] and row["tip"] not in own:
-                    own.append(row["tip"])
-            tips.extend(tip for tip in own if tip not in tips)
+            if batch["tip"] and batch["tip"] not in tips:
+                tips.append(batch["tip"])
         return tips
 
     def _warm_revs(self, task: dict[str, Any], batch: dict[str, Any]) -> list[str]:
         """The revisions whose published repair outputs the worker restores before the agent runs.
 
         A `pre_rebase` task builds on the head's tip, which is never in the public cache: the head's
-        current tip (the task's `onto` first should the head have moved since), its previous tips
-        (newest first, at most `REPAIR_OUTPUTS_PREVIOUS_TIPS`), then the head's base. A `prepare` task
-        of the pre-rebased chain builds there too: the head's tips, then the batch's own tips (the one
+        current tip (the task's `onto` first should the head have moved since), then the head's base.
+        Never another batch's earlier tips (decision 202). A `prepare` task
+        of the pre-rebased chain builds there too: the head's tip, then the batch's own tips (the one
         the pre-rebase covers, then the earlier ones). A `prepare` task on the batch's own base: the
         batch's previous tips, then that base. A `repair` or `rebase_conflict` task on the head: the
         head's current tip, its previous tips, then its base and the canonical commit. Every kind also
@@ -3694,13 +4032,13 @@ class Controller:
                 revs.append(sha)
 
         def head_tips() -> dict[str, Any] | None:
+            # Only the head's current tip, which this batch builds on and so lands with: its earlier tips
+            # can hold outputs of members it no longer has (decision 202, `_pool_problem`).
             add(task["onto"])
             ahead = self._head()
             if ahead is None or ahead["id"] == batch["id"]:
                 return None
             add(ahead["tip"])
-            for tip in self._previous_tips(ahead):
-                add(tip)
             return ahead
 
         def landed() -> None:
@@ -3736,6 +4074,10 @@ class Controller:
             landed()
             add(task["base"])
             add(self._canonical)
+        # Every kind: the outputs an operator seeded for this batch from a verified build (decision 298),
+        # last, since the batch's own tips are nearer to what the task builds.
+        for seeded in self._seeded_revs(batch["id"]):
+            add(seeded)
         return revs
 
     def _create_open_batch(self, base: str, now: float) -> dict[str, Any]:
@@ -3877,6 +4219,7 @@ class Controller:
         self._notify_stuck_heads(now)
         self._settle_repair_stalls(now)
         self._watch_head_progress(now)
+        self._sweep_status_notices(now)
         if self.mixed is not None and self.mixed.mode == "admit" and self.setting("publication_enabled"):
             sync_key = f"mixed-sync:startup:{self.mixed.generation}:{self.revision}"
             self._enqueue("mixed-sync", sync_key, {})
@@ -3904,6 +4247,7 @@ class Controller:
         offer()
         # Before sealing, so a member it takes out never reaches the next head (decision 175 B).
         main_integration.run(self, now)
+        forgejo_pr_build.run(self, now)
         for step in (
             self._supersede_stale_pre_rebase,
             self._emergency,
@@ -4340,6 +4684,7 @@ class Controller:
                 self.store.update(
                     "batches", {"id": batch["id"]}, verified_tip=tip, attestation=self._notes_attestation(notes, tip)
                 )
+            self._record_provenance(notes, tip, batch["id"], now)
             if check:
                 self._count("parallel_checks_clean" if verified else "parallel_checks_unverified")
                 self.store.journal(
@@ -4624,6 +4969,15 @@ class Controller:
                 )
                 self._release_claim(claim, "blocked-label", now)
             return False
+        if batch["urgent"] != URGENT_EMERGENCY and not self._sprint_inputs([fresh]):
+            # Sprint mode began, or the sprint label went, while the probe ran: it waits, unplaced. The
+            # emergency batch is exempt: an emergency request lands whatever its labels.
+            with self.store.transaction():
+                self.store.update(
+                    "inputs", {"id": row["id"]}, state=INPUT_WAITING, batch_id=None, last_probe="sprint-label"
+                )
+                self._release_claim(claim, "sprint-label", now)
+            return False
         if failure is not None:
             with self.store.transaction():
                 self.store.update(
@@ -4886,9 +5240,10 @@ class Controller:
             if self.setting("publication_enabled") and self.setting("membership_label"):
                 self._enqueue(
                     "labels",
-                    f"member-label:{batch['id']}:{row['number']}",
+                    f"member-label:{batch['id']}:{row['number']}:{row['id']}",
                     {"number": row["number"], "add": [self.setting("membership_label")], "remove": []},
                 )
+            self._status_notice(row, f"inserted:{batch['id']}")
             if self.setting("admission_insertion_check") and not isinstance(row["number"], SourceNumber):
                 self._count("insertion_checks_passed")
             self.store.journal(
@@ -5472,8 +5827,11 @@ class Controller:
         batch = self._emergency_batch()
         if batch is not None:
             if batch["state"] == BATCH_OPEN and not self._members(batch["id"]):
-                # A crash after allocation, or a probe that did not insert: the request is retried.
-                self._end_emergency(batch, "empty-allocation", now, keep_request=True)
+                # A crash after allocation, or an error the probe did not handle: the request is kept
+                # and retried, backing off if this keeps happening.
+                self._end_emergency(
+                    batch, "empty-allocation", now, keep_request=True, retry_reason="no member after the allocation"
+                )
                 batch = None
             elif not self._active_members(batch):
                 self._end_emergency(batch, "emptied", now)
@@ -5481,6 +5839,10 @@ class Controller:
             elif batch["state"] == BATCH_OPEN and (self._mixed_inert_batch(batch) or self._inert_ci_batch(batch)):
                 self._end_emergency(batch, "inert", now)
                 batch = None
+            elif (input_id := self._emergency_input(batch)) is not None:
+                # A built batch ends its request's empty-allocation streak, also after a crash between
+                # the insertion and the clearing that follows it.
+                self._clear_emergency_retry(input_id, now)
         if batch is None:
             batch = self._pick_emergency(now)
         if batch is None or batch["state"] != BATCH_OPEN:
@@ -5513,7 +5875,22 @@ class Controller:
                 continue  # held with every Forgejo input while placement is paused; the request is kept
             if row["state"] == INPUT_WAITING and self._label_blocked(row):
                 continue  # held while a blocking label stays; the request is kept
+            retry = self._emergency_retry(row)
+            if retry is not None and now < retry["next_at"]:
+                # Only a request whose batch failed to build has a streak: a waiting input's empty
+                # allocation, or an inserted input's singleton replay error. Its PR stays where it is
+                # (waiting, or in its open batch) and a younger request may be served meanwhile.
+                self._reasons.append(
+                    f"emergency request #{row['number']} backs off after {retry['failures']} failed attempts "
+                    f"({retry['reason']}); next at {repair_stall.clock(retry['next_at'])}"
+                )
+                continue
             if row["state"] == INPUT_WAITING:
+                if self.admission is not None and not self.admission.is_current(row["number"], row["head_sha"]):
+                    # Its probe would end `admission-pending`: no batch is allocated until admission
+                    # has evaluated the accepted head.
+                    self._reasons.append(f"emergency request #{row['number']} waits for admission to evaluate it")
+                    continue
                 return self._build_emergency(row, now)
             owner = self.store.row("batches", {"id": row["batch_id"]}) if row["batch_id"] is not None else None
             if owner is None or owner["state"] not in (BATCH_OPEN, BATCH_HEAD):
@@ -5535,8 +5912,8 @@ class Controller:
 
         `_probe` runs unlocked; no transaction is held across it. Its refusals refuse the request
         (`conflicts-with-main` and `missing-source` also cancel the input, as for any probe); a
-        transient failure (`probe-error`, `batch-moved`, `admission-pending`) ends the allocation and
-        keeps the request for the next pass."""
+        transient failure (`probe-error`, `batch-moved`, `admission-recheck`) ends the allocation and
+        keeps the request, which backs off if it keeps failing (`_record_emergency_retry`)."""
         canonical = self._canonical
         if canonical is None:
             return None
@@ -5553,6 +5930,7 @@ class Controller:
         if current is None or current["state"] not in (BATCH_OPEN, BATCH_HEAD):
             return None  # cancelled while the probe ran
         if inserted:
+            self._clear_emergency_retry(row["id"], now)
             return current
         fresh = self.store.row("inputs", {"id": row["id"]}) or row
         refused = None
@@ -5565,8 +5943,92 @@ class Controller:
         if refused is not None:
             self._end_emergency(current, "empty-allocation", now, refused=refused)
         else:
-            self._end_emergency(current, "empty-allocation", now, keep_request=True)
+            reason = str(fresh["last_probe"] or "") or "the probe inserted nothing"
+            self._end_emergency(current, "empty-allocation", now, keep_request=True, retry_reason=reason)
         return None
+
+    def _emergency_retry(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """The request's empty-allocation streak (`evidence.emergency.retry`) for its accepted head, or
+        None: no streak, or one recorded for an earlier head."""
+        record = loads(row["evidence"], {}).get("emergency") or {}
+        retry = record.get("retry")
+        if not isinstance(retry, dict) or retry.get("head_sha") != row["head_sha"]:
+            return None
+        return retry
+
+    def _record_emergency_retry(self, row: dict[str, Any], reason: str, now: float) -> None:
+        """Count a failed attempt to build the request's emergency batch (an empty allocation without a
+        refusal, a singleton replay error) and set when the next one may start.
+
+        The first retries on the next pass (a transient failure clears then); from the second in a row
+        for the same accepted head the request backs off exponentially, and the streak raises one
+        journal entry and one progress alert, not one per attempt. Joins the caller's transaction."""
+        fresh = self.store.row("inputs", {"id": row["id"]})
+        if fresh is None or not self._emergency_requested(fresh):
+            return
+        previous = self._emergency_retry(fresh) or {}
+        failures = int(previous.get("failures") or 0) + 1
+        delay = (
+            0 if failures < 2 else min(EMERGENCY_RETRY_CAP_SECONDS, EMERGENCY_RETRY_BASE_SECONDS * 2 ** (failures - 2))
+        )
+        reason = reason[:200]
+        retry = {
+            "head_sha": fresh["head_sha"],
+            "failures": failures,
+            "since": previous.get("since", now),
+            "last_at": now,
+            "next_at": now + delay,
+            "reason": reason,
+            "alerted_at": previous.get("alerted_at"),
+        }
+        evidence = loads(fresh["evidence"], {})
+        with self.store.transaction():
+            if failures >= 2 and retry["alerted_at"] is None:
+                retry["alerted_at"] = now
+                self.store.journal(
+                    now, "emergency-backoff", None, number=fresh["number"], failures=failures, reason=reason
+                )
+                self._count("emergency_backoffs")
+                marker = (
+                    "tauceti-queue-"
+                    + hashlib.sha256(
+                        f"emergency-backoff:{fresh['id']}:{fresh['head_sha']}:{retry['since']}".encode()
+                    ).hexdigest()[:24]
+                )
+                lines = [
+                    f"**Tau Ceti merge queue: emergency request #{fresh['number']} backs off**",
+                    "",
+                    f"Why: {escalation.quote(f'{failures} attempts in a row to build its batch failed: {reason}', 500)}",
+                    "What the queue did: kept the request and retries with exponential backoff "
+                    f"(at most {EMERGENCY_RETRY_CAP_SECONDS} s); one alert for this streak.",
+                ]
+                if self.public_url:
+                    lines += ["", f"Status: {self.public_url.rstrip('/')}/status"]
+                lines += ["", f"Alert ID: {marker}"]
+                self._enqueue(
+                    "progress-alert",
+                    f"progress-alert:emergency-backoff:{fresh['id']}:{fresh['head_sha']}:{retry['since']}",
+                    {"marker": marker, "content": "\n".join(lines)},
+                )
+            evidence["emergency"]["retry"] = retry
+            self.store.update("inputs", {"id": fresh["id"]}, evidence=dumps(evidence))
+
+    def _clear_emergency_retry(self, input_id: int, now: float) -> None:
+        """The request's allocation inserted its member: its empty-allocation streak is over."""
+        row = self.store.row("inputs", {"id": input_id})
+        if row is None:
+            return
+        evidence = loads(row["evidence"], {})
+        record = evidence.get("emergency")
+        if not isinstance(record, dict) or "retry" not in record:
+            return
+        retry = record.pop("retry")
+        with self.store.transaction():
+            self.store.update("inputs", {"id": input_id}, evidence=dumps(evidence))
+            if isinstance(retry, dict) and retry.get("alerted_at") is not None:
+                self.store.journal(
+                    now, "emergency-backoff-cleared", None, number=row["number"], failures=retry.get("failures")
+                )
 
     def _emergency_singleton(self, row: dict[str, Any], owner: dict[str, Any], now: float) -> dict[str, Any] | None:
         """Build the emergency batch for a PR inserted in open batch `owner` (the prospective singleton).
@@ -5579,6 +6041,7 @@ class Controller:
             return None  # refused, or something moved while the replay ran; the next pass tries again
         with self.store.transaction():
             batch = self._insert_singleton(row, owner, built, now)
+        self._clear_emergency_retry(row["id"], now)
         return self.store.row("batches", {"id": batch["id"]})
 
     def _singleton_chain(self, row: dict[str, Any], owner: dict[str, Any], now: float) -> dict[str, Any] | None:
@@ -5606,7 +6069,9 @@ class Controller:
         finally:
             chain.delete_chain_ref(self.clone, chain_id)
         if failure is not None:
-            self.store.journal(now, "emergency-build-error", owner["id"], number=row["number"], error=str(failure))
+            with self.store.transaction():
+                self.store.journal(now, "emergency-build-error", owner["id"], number=row["number"], error=str(failure))
+                self._record_emergency_retry(row, f"emergency-build-error: {failure}", now)
             self._reasons.append(f"emergency batch for #{row['number']} could not be built: {failure}")
             return None
         assert result is not None
@@ -5967,6 +6432,7 @@ class Controller:
         now: float,
         *,
         keep_request: bool = False,
+        retry_reason: str | None = None,
         refused: str | None = None,
         actor: str | None = None,
     ) -> None:
@@ -5974,8 +6440,8 @@ class Controller:
 
         In one transaction: its members leave it (`_return_members`, so `_emergency_exit`: back to a
         live displaced slot, else waiting at the original age); an input its own probe holds reserved
-        waits again; the request is cleared unless `keep_request` (a transient `empty-allocation`, retried
-        next pass); its open tasks are superseded and its claims released; pre-rebases onto its tips are
+        waits again; the request is cleared unless `keep_request` (an `empty-allocation` without a refusal,
+        retried; with `retry_reason` it counts towards the request's backoff, `_record_emergency_retry`); its open tasks are superseded and its claims released; pre-rebases onto its tips are
         discarded; it is removed; and a durable cancel intent is written for every unsettled attempt of
         it at any version (`_write_cancel_intents`). The intents are then settled at once."""
         input_id = self._emergency_input(batch)
@@ -5994,6 +6460,8 @@ class Controller:
                     row = self.store.row("inputs", {"id": row["id"]}) or row
                 if not keep_request and self._emergency_requested(row):
                     self._clear_emergency_request(row)
+                elif retry_reason is not None and self._emergency_requested(row):
+                    self._record_emergency_retry(row, retry_reason, now)
             for stale in self.store.rows("tasks", {"batch_id": batch["id"], "state": TASK_OPEN}):
                 self.store.update(
                     "tasks", {"id": stale["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution="emergency-ended"
@@ -6279,6 +6747,7 @@ class Controller:
                 **self._public_pull_identity(row["number"]),
                 "state": row["state"],
                 **{key: record.get(key) for key in ("actor", "requested_at", "surface", "reason")},
+                "retry": self._emergency_retry_status(row),
             }
 
         batch = self._emergency_batch()
@@ -6312,6 +6781,31 @@ class Controller:
                 {"attempt_id": attempt_id, **intent} for attempt_id, intent in self._cancel_intents().items()
             ],
         }
+
+    def _emergency_retry_status(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """`status.emergency`'s view of a request's empty-allocation streak, or None."""
+        retry = self._emergency_retry(row)
+        if retry is None:
+            return None
+        return {key: retry.get(key) for key in ("failures", "reason", "since", "last_at", "next_at")}
+
+    def _emergency_alerts(self, now: float) -> list[str]:
+        """One status alert per emergency request backing off after repeated empty allocations."""
+        alerts = []
+        for row in self._flagged_inputs():
+            retry = self._emergency_retry(row)
+            if retry is None or retry.get("alerted_at") is None:
+                continue
+            alerts.append(
+                f"emergency request #{row['number']}: {retry['failures']} failed attempts in a row to build its batch since "
+                f"{repair_stall.clock(retry['since'])} ({retry['reason']}); "
+                + (
+                    f"next allocation at {repair_stall.clock(retry['next_at'])}"
+                    if now < retry["next_at"]
+                    else "next allocation on the next pass"
+                )
+            )
+        return alerts
 
     # --- sealing -----------------------------------------------------------------------------------
 
@@ -6762,6 +7256,10 @@ class Controller:
                         f"open batch {batch['id']}: no rebase onto main; it is pre-rebased onto the head's tip"
                     )
                     continue
+            if index == 1 and self._overlap_onto(batch) is not None:
+                # Pre-rebased onto the next batch's pre-rebased chain instead (`_pre_rebase_behind_next`),
+                # as the next batch is onto the head's tip: an own-base pass would rewrite the chain under it.
+                continue
             if index == 1 and behind and self.setting("pre_rebase_enabled") and self._handoff_window(head):
                 # R2 (decision 153): in the handoff window this batch is about to become the next batch,
                 # whose rebase onto `main` R1 holds; started now, it would block its pre-rebase (465, 477
@@ -7107,11 +7605,13 @@ class Controller:
             return None
         return dumps(note)
 
-    def _attestation_problem(self, stored: str | None, tip: str) -> str | None:
+    def _attestation_problem(self, stored: str | None, tip: str, batch_id: int | None) -> str | None:
         """Why the stored attestation does not let the worker's verification of `tip` stand in for staging's
         checks (decision 200); None when it does. It must be of exactly `tip` and its tree, have run every
-        check with the whole-library lint inside the build sandbox, and have taken its TauCetiTools pin and
-        policy files from a commit whose `tauceti.toml` and `scripts/` are `main`'s now."""
+        check with the whole-library lint inside the build sandbox, have taken its TauCetiTools pin and
+        policy files from a commit whose `tauceti.toml` and `scripts/` are `main`'s now, and have built from
+        batch `batch_id`'s own artifact pool seeded only with outputs that land with it (decision 202,
+        `_pool_problem`)."""
         note = loads(stored, None) if stored else None
         if not isinstance(note, dict) or note.get("schema") != ATTESTATION_SCHEMA:
             return "no attestation"
@@ -7147,6 +7647,71 @@ class Controller:
         exact = re.fullmatch(re.escape(repo) + r"@([0-9a-f]{40})", commit)
         if exact is None or (ref != "main" and exact[1] != ref):
             return "the verification used another TauCetiTools"
+        return self._pool_problem(note.get("artifact_pool"), tip, batch_id)
+
+    def _record_provenance(self, worker_notes: Any, tip: str, batch_id: int, now: float) -> None:
+        """Remember that the outputs a worker built for `tip` came from batch `batch_id`'s own pool seeded only
+        with outputs of clean provenance (`_pool_problem`, judged now), so a later batch's pool may be seeded
+        with `tip`'s published outputs. The submission's (or clean release's) `artifact_pool` says which pool;
+        without one, or from a pool that does not qualify, nothing is recorded and `tip` never may be."""
+        notes = worker_notes
+        if isinstance(notes, str):
+            try:
+                notes = loads(notes, {})
+            except ValueError:
+                return
+        if not isinstance(notes, dict):
+            return
+        pool = notes.get("artifact_pool")
+        if pool is None and isinstance(notes.get("attestation"), dict):
+            pool = notes["attestation"].get("artifact_pool")
+        if self._pool_problem(pool, tip, batch_id) is None:
+            self.store.execute(
+                "INSERT OR IGNORE INTO output_provenance (tip, batch_id, recorded_at) VALUES (?, ?, ?)",
+                (tip, batch_id, now),
+            )
+
+    def _pool_problem(self, pool: Any, tip: str, batch_id: int | None) -> str | None:
+        """Why the artifact pool an attestation's build restored from could hold outputs another batch's code
+        wrote (decision 202); None when it could not. The pool must be the batch's own, every fetch into it
+        must have run with the read-only seed packages (otherwise it loaded configurations and executables
+        candidate code may have written, which could fetch or print anything), and every repair-cache
+        revision seeded into it must both land with `tip` or already have landed (an ancestor of `tip`, one
+        of the batch's own tips, or the final tip of a landed batch) and have clean provenance itself
+        (`output_provenance`, `_record_provenance`): its outputs were built the same way. Another batch's
+        unlanded tip may carry outputs of members that never land; a tip built before decision 202, from
+        the pool every batch shared, may carry anything."""
+        if not isinstance(pool, dict) or pool.get("scope") != "batch":
+            return "the verification restored from an artifact pool shared across batches"
+        if batch_id is None or str(pool.get("batch_id")) != str(batch_id):
+            return "the verification restored from another batch's artifact pool"
+        seeds = pool.get("seeds")
+        if not isinstance(seeds, list):
+            return "the attestation does not list its artifact pool's seeds"
+        for seed in seeds:
+            revision = seed.get("revision") if isinstance(seed, dict) else None
+            if not isinstance(revision, str) or not re.fullmatch(r"(?:[0-9a-f]{40})?", revision):
+                return "the attestation lists an invalid artifact pool seed"
+            if seed.get("packages") != "seed":
+                return "a fetch into the artifact pool ran with candidate-writable packages"
+            if seed.get("service") == UNAUDITED_SEED_SERVICE:
+                # Built by CI from candidate code whose audits or lints failed: never clean provenance, even
+                # when a worker's own outputs for the same revision are (`output_provenance` is by tip only).
+                return f"the artifact pool was seeded with {str(revision)[:12]}'s unaudited staging outputs"
+            if not revision:
+                continue  # Mathlib's own cache fetch, with the read-only seed: nothing of any batch's
+            if self.store.row("seeded_outputs", {"revision": revision}) is not None:
+                # Built outside every worker's batch pool, by an operator: never clean provenance (decision 298).
+                return f"the artifact pool was seeded with {revision[:12]}'s operator-seeded outputs"
+            if self.store.row("output_provenance", {"tip": revision}) is None:
+                return f"the artifact pool was seeded with {revision[:12]}'s outputs, whose own pool is not known clean"
+            if revision == tip or self.store.row("batch_tips", {"batch_id": batch_id, "tip": revision}) is not None:
+                continue
+            if self.store.row("batches", {"repository": self.repository, "tip": revision, "state": BATCH_LANDED}):
+                continue
+            if chain._git(self.clone, "merge-base", "--is-ancestor", revision, tip).returncode == 0:
+                continue
+            return f"the artifact pool was seeded with {revision[:12]}'s outputs, which do not land with this tip"
         return None
 
     def _head_tip_verified(self, head: dict[str, Any] | None) -> bool:
@@ -7160,6 +7725,68 @@ class Controller:
         if head is None or not head["verified_tip"] or head["verified_tip"] != head["tip"]:
             return False
         return not self._tip_failed(head["tip"])
+
+    def _unchecked_lane_tip(self, head: dict[str, Any] | None) -> bool:
+        """Decision 299 C: the head is a control-file lane batch whose tip no worker has verified, which
+        the next batch may still be prepared on. A lane batch changes only control files and is never
+        repaired, and its local check loses the race to its own short staging run, so under decision
+        174 the batch after a lane landing was always staged unprepared. The exception covers exactly
+        that: an active lane's head on `main` whose tip CI has not failed on the source. When CI fails
+        it, `_discard_unverified_pre_rebase` discards the preparation (`head-failed`) as for any head."""
+        return (
+            head is not None
+            and head["lane"] == LANE_CONTROL
+            and head["urgent"] != URGENT_EMERGENCY
+            and self._control_lane_active()
+            and head["base"] == self._canonical
+            and not self._head_tip_verified(head)
+            and not self._tip_failed(head["tip"])
+            # Every member a control-file change that is never repaired: a lane batch staged as an
+            # ordinary one while the lane was off may have taken ordinary members.
+            and bool(members := self._active_members(head))
+            and all(self._control_input(self.store.row("inputs", {"id": m["input_id"]}) or {}) for m in members)
+        )
+
+    def _lane_dependency_broken(self, onto: str | None) -> bool:
+        """Work prepared on an unchecked lane tip `onto` (recorded in `state:unchecked_lane_tips`) whose
+        lane batch neither landed (its CI passed) nor is still the head with that tip under the
+        exception: an emergency evicted it, it was rebuilt or removed, or the lane was turned off.
+        Such work rests on a tip nobody verified and that will not land as it is."""
+        lane_id = (self._state("unchecked_lane_tips") or {}).get(onto or "")
+        if lane_id is None:
+            return False
+        lane = self.store.row("batches", {"id": lane_id})
+        if lane is not None and lane["state"] == BATCH_LANDED:
+            return False
+        head = self._head()
+        if head is not None and head["id"] == lane_id and head["tip"] == onto:
+            return not (self._unchecked_lane_tip(head) or self._head_tip_verified(head))
+        return True
+
+    def _prune_unchecked_lane_tips(self) -> None:
+        """Forget recorded lane tips no open batch's pre-rebase or open task is on any more."""
+        recorded = self._state("unchecked_lane_tips") or {}
+        if not recorded:
+            return
+        used = {b["pre_rebase_onto"] for b in self._open_batches()} | {
+            t["onto"] for t in self.store.rows("tasks", {"state": TASK_OPEN, "kind": TASK_PREPARE})
+        }
+        kept = {tip: lane for tip, lane in recorded.items() if tip in used}
+        if kept != recorded:
+            self._set_state("unchecked_lane_tips", kept)
+
+    def _head_tip_preparable(self, head: dict[str, Any] | None) -> bool:
+        """The next batch may be verified and repaired on the head's tip: it is known-good
+        (`_head_tip_verified`, decision 174), or it is an unchecked control-file lane tip
+        (`_unchecked_lane_tip`, decision 299 C)."""
+        return self._head_tip_verified(head) or self._unchecked_lane_tip(head)
+
+    def _unchecked_lane_onto(self, onto: str | None) -> int | None:
+        """The lane head's id when `onto` is the current head's tip and that tip is an unchecked lane tip."""
+        head = self._head()
+        if head is None or not onto or head["tip"] != onto or not self._unchecked_lane_tip(head):
+            return None
+        return head["id"]
 
     def _tip_failed(self, tip: str | None) -> bool:
         """CI ever failed `tip` on the source, at any version of any batch."""
@@ -7179,7 +7806,7 @@ class Controller:
     def _pre_rebase_target_verified(self) -> bool:
         """`_head_tip_verified` for `_pre_rebase_target`: `main` once no head is left (it landed)."""
         head = self._head()
-        return head is None or self._head_tip_verified(head)
+        return head is None or self._head_tip_preparable(head)
 
     def _pre_rebase_verification_work(self, batch: dict[str, Any]) -> bool:
         """The batch's stored pre-rebase carries edits a preparation of the pre-rebased chain made
@@ -7211,11 +7838,13 @@ class Controller:
                 continue
             if self._tip_failed(onto):
                 reason = "head-failed"
+            elif self._lane_dependency_broken(onto):
+                reason = "lane-not-landed"
             elif head is None or self.store.row("batch_tips", {"batch_id": head["id"], "tip": onto}) is None:
                 continue  # landed, or another batch's tip (an emergency or lane head went ahead): kept
             elif onto != head["tip"]:
                 reason = "head-moved"
-            elif not self._head_tip_verified(head):
+            elif not self._head_tip_preparable(head):
                 reason = "head-unverified"
             else:
                 continue
@@ -7240,6 +7869,7 @@ class Controller:
                     head_tip=head["tip"] if head is not None else None,
                     chain_kept=not edited,
                 )
+        self._prune_unchecked_lane_tips()
 
     def _open_pre_rebase_task(self, batch: dict[str, Any]) -> dict[str, Any] | None:
         return self.store.row(
@@ -7253,7 +7883,7 @@ class Controller:
             task["state"] == TASK_OPEN
             and batch["state"] == BATCH_OPEN
             and chain.is_ancestor(self.clone, task["tip"], batch["tip"])
-            and task["onto"] in (self._pre_rebase_target(), self._preserved_onto(task))
+            and task["onto"] in (self._pre_rebase_target(), self._preserved_onto(task), self._overlap_onto(batch))
         )
 
     def _set_pre_rebase(
@@ -7323,6 +7953,8 @@ class Controller:
         tasks; the next pass replays from scratch. In normal operation only the first open batch has a
         pre-rebase, onto the head; a pre-rebase onto another batch's tip (the emergency lane) is kept."""
         tips = {row["tip"] for row in self.store.rows("batch_tips", {"batch_id": reshaped["id"]})} | {reshaped["tip"]}
+        if reshaped.get("pre_rebase_tip"):
+            tips.add(reshaped["pre_rebase_tip"])  # what the batch behind it is pre-rebased onto (decision 294)
         for batch in self._open_batches():
             if not batch["pre_rebase_state"] and self._open_pre_rebase_task(batch) is None:
                 continue
@@ -7338,11 +7970,12 @@ class Controller:
     def _supersede_stale_pre_rebase(self, now: float) -> None:
         """Supersede (releasing its claims) a `pre_rebase` task whose `onto` is no longer the head's tip,
         or whose batch has moved on; the replay is redone by `_pre_rebase` when the head allows it."""
+        self._retire_behind_next(now)
         for task in self.store.rows("tasks", {"state": TASK_OPEN, "kind": TASK_PRE_REBASE}):
             batch = self.store.row("batches", {"id": task["batch_id"]})
             if batch is None or batch["state"] != BATCH_OPEN or self._pre_rebase_task_current(task, batch):
                 continue
-            if self._preserve_across_head_round(task, batch, now):
+            if self._preserve_across_head_round(task, batch, now) or self._preserve_behind_next(task, batch, now):
                 continue
             with self.store.transaction():
                 self._supersede_pre_rebase_tasks(batch["id"], "head-moved", now)
@@ -7380,8 +8013,17 @@ class Controller:
         When that does not apply cleanly, or there is none, the batch's own chain is replayed onto the
         head's tip; a conflict becomes a `pre_rebase` task with the conflict evidence and the predicted
         cross-batch ripples. `_seal_from_pre_rebase` uses the result when the head lands.
+
+        Then the batch behind it is pre-rebased onto that batch's own pre-rebased chain
+        (`_pre_rebase_behind_next`), so its conflicts are resolved while the next batch is prepared
+        rather than after it seals.
         """
         self._supersede_stale_pre_rebase(now)
+        self._pre_rebase_next(now)
+        self._pre_rebase_behind_next(now)
+
+    def _pre_rebase_next(self, now: float) -> None:
+        """`_pre_rebase` for the oldest open batch, onto the head's tip."""
         batch = self._open_batch()
         if batch is None or not self._members(batch["id"]):
             return
@@ -7400,7 +8042,20 @@ class Controller:
         if blocked is not None:
             return
         assert head is not None
-        onto = head["tip"]
+        self._replay_pre_rebase(batch, head["tip"], head, now)
+
+    def _replay_pre_rebase(
+        self, batch: dict[str, Any], onto: str, ahead: dict[str, Any], now: float, *, behind_next: bool = False
+    ) -> None:
+        """Bring `batch`'s pre-rebase onto `onto`, the tip of `ahead` (the head, or with `behind_next`
+        the next batch's pre-rebased chain, given as its `base` and `tip`): carry a usable one forward,
+        else replay the batch's own chain, and hand a conflict to a `pre_rebase` task."""
+        tagged = {"behind_next": ahead["id"]} if behind_next else {}
+        if behind_next:
+            # What `_retire_behind_next` checks the dependency against; a later write onto the head's
+            # tip (another `onto`) makes the record stale.
+            self._set_state(f"behind_next:{batch['id']}", {"ahead": ahead["id"], "onto": onto})
+        where = "the next batch's pre-rebased tip" if behind_next else "the head's tip"
         own_prepare = self._open_own_base_prepare(batch)
         if own_prepare and not self._active_claims(batch["id"], task_id=own_prepare["id"]):
             self._supersede_prepare(batch["id"], "pre-rebase", now, own_base_only=True)
@@ -7440,14 +8095,14 @@ class Controller:
                 self._set_pre_rebase(
                     batch, batch["pre_rebase_state"], now, tip=tip, onto=onto, source=batch["tip"], edits=edits
                 )
-                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=tip, carried=True)
+                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=tip, carried=True, **tagged)
             return
         assert result is not None
         if result.status == chain.CLEAN:
             with self.store.transaction():
                 self._set_pre_rebase(batch, PRE_REBASE_CLEAN, now, tip=result.tip, onto=onto, source=batch["tip"])
                 self._count("pre_rebases")
-                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=result.tip, carried=False)
+                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=result.tip, carried=False, **tagged)
             return
         conflict = result.conflict
         diagnostics = [
@@ -7458,14 +8113,17 @@ class Controller:
                 "paths": list(conflict.conflict_paths) if conflict else [],
                 "onto": onto,
                 "message": (
-                    f"replaying the open batch onto the head's tip {onto[:12]} conflicts at "
+                    f"replaying the open batch onto {where} {onto[:12]} conflicts at "
                     f"{conflict.source_pr if conflict else '?'}"
                 ),
                 "pending": [r.source_pr for r in result.commits if r.status == chain.PENDING],
                 "clean_prefix_tip": result.tip,
                 "landed_on_base": result.landed_on_base,
+                # The next batch whose pre-rebased chain `onto` is (`_pre_rebase_behind_next`), which
+                # `_preserve_behind_next` follows; absent for a pre-rebase onto the head's tip.
+                **tagged,
             },
-            self._cross_batch(head, batch),
+            self._cross_batch(ahead, batch),
         ]
         with self.store.transaction():
             self._set_pre_rebase(batch, PRE_REBASE_CONFLICT, now, onto=onto, source=batch["tip"])
@@ -7477,6 +8135,7 @@ class Controller:
                 source_pr=conflict.source_pr if conflict else None,
                 landed_on_base=result.landed_on_base,
                 waits_for_prepare=waiting,
+                **tagged,
             )
         if waiting is not None:
             # The agent resolves the conflict on the prepared chain: a preparation adopted later would
@@ -7486,8 +8145,180 @@ class Controller:
         prepared = self._prepare_outcome(batch)
         if prepared is not None:
             diagnostics.append(prepared)
+        if behind_next:
+            # The worker fetches `onto` from GitHub; the next batch's preparation published only the tip it
+            # was created for, and an adopted preparation's tip only under its submission ref.
+            self._retain(self.pre_rebased_ref(ahead["id"], onto), onto)
         self._create_task(batch, TASK_PRE_REBASE, onto, diagnostics, now)
-        self._reasons.append(f"open batch {batch['id']} needs an agent to resolve its pre-rebase onto the head")
+        target = f"next batch {ahead['id']}'s pre-rebased chain" if behind_next else "the head"
+        self._reasons.append(f"open batch {batch['id']} needs an agent to resolve its pre-rebase onto {target}")
+
+    def _pre_rebase_overlap(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """`(next, behind)`: the next batch and the batch behind it, when the batch behind is pre-rebased
+        onto the next batch's pre-rebased chain (`_pre_rebase_behind_next`), else None.
+
+        That holds while `pre_rebase_enabled` and `pre_rebase_overlap_enabled` are on, the next batch is
+        sealed (its membership, and so the chain the batch behind sits on, no longer grows) and its own
+        pre-rebase is usable and up to date: on `_pre_rebase_target`, covering its tip. That is when
+        the next batch's preparation of its pre-rebased chain runs, which takes the longest step of
+        each landing cycle, so the conflicts of the batch behind are resolved meanwhile rather than
+        once the next batch seals. Emergency and control-lane batches are never either batch."""
+        if not self.setting("pre_rebase_enabled") or not self.setting("pre_rebase_overlap_enabled"):
+            return None
+        staging = self._staging_batches()
+        if len(staging) < 2:
+            return None
+        ahead, batch = staging[0], staging[1]
+        if (
+            not ahead["sealed"]
+            or ahead["pre_rebase_state"] not in PRE_REBASE_USABLE
+            or not ahead["pre_rebase_tip"]
+            or ahead["pre_rebase_onto"] != self._pre_rebase_target()
+            or ahead["pre_rebase_source"] != ahead["tip"]
+        ):
+            return None
+        return ahead, batch
+
+    def _overlap_onto(self, batch: dict[str, Any]) -> str | None:
+        """The next batch's pre-rebased tip when `batch` is the batch behind it (`_pre_rebase_overlap`)."""
+        overlap = self._pre_rebase_overlap()
+        if overlap is None or overlap[1]["id"] != batch["id"]:
+            return None
+        return overlap[0]["pre_rebase_tip"]
+
+    def _pre_rebase_behind_next(self, now: float) -> None:
+        """Pre-rebase the batch behind the next batch onto the next batch's pre-rebased chain.
+
+        Without it, that batch's conflicts with the head and the next batch are resolved only once
+        the next batch seals, after its preparation: a `pre_rebase` task of 10 to 45 minutes on the
+        critical path of every landing cycle, and when it outlasts the head's staging run no
+        preparation starts and the batch is staged unprepared (decision 294). Started while the next
+        batch is prepared, the resolution is ready when it seals, so its preparation can start at once.
+
+        Conflict resolution only, as for the next batch (decision 153, S1): the task runs no build,
+        so nothing acts on another batch's failures. When the next batch's chain changes (its
+        preparation is adopted with edits) the result is carried onto the new tip by replay, like a
+        pre-rebase onto a head whose tip moved; once the next batch is the head, `_pre_rebase_next`
+        carries it onto the head's tip, which is the same commit when the head sealed from its
+        pre-rebase unchanged. A claimed task whose `onto` stopped being current is kept
+        (`_preserve_behind_next`) and its result carried the same way."""
+        overlap = self._pre_rebase_overlap()
+        if overlap is None:
+            return
+        ahead, batch = overlap
+        if not self._members(batch["id"]):
+            return
+        if self._preserved_tasks(batch):
+            self._note_reason(f"open batch {batch['id']} waits for claimed pre-rebase work")
+            return
+        if self._retained_tasks(batch):
+            return
+        rebase = self._open_rebase_task(batch)
+        if rebase is not None and not self._take_over_rebase(batch, rebase, now):
+            self._note_reason(f"open batch {batch['id']} waits for its rebase onto main")
+            return
+        onto = ahead["pre_rebase_tip"]
+        chain_ahead = dict(ahead, base=ahead["pre_rebase_onto"], tip=onto)
+        self._replay_pre_rebase(batch, onto, chain_ahead, now, behind_next=True)
+
+    @staticmethod
+    def _behind_next_of(task: dict[str, Any]) -> int | None:
+        """The batch ahead whose pre-rebased chain a `pre_rebase` task was made onto
+        (`_pre_rebase_behind_next`), or None for one made onto the head's tip."""
+        for diagnostic in loads(task["diagnostics"], []):
+            if isinstance(diagnostic, dict) and diagnostic.get("kind") == "conflict":
+                ahead = diagnostic.get("behind_next")
+                return int(ahead) if isinstance(ahead, int) else None
+        return None
+
+    def _retire_behind_next(self, now: float) -> None:
+        """Discard the pre-rebase of a batch made onto the next batch's pre-rebased chain
+        (`_pre_rebase_behind_next`) once that dependency no longer holds: the batch ahead left, lost or
+        redid its own pre-rebase (a head rebuild, failure or move discarded it), an emergency or
+        control-lane head went ahead, or `pre_rebase_overlap_enabled` was turned off. Its result,
+        its open `pre_rebase` tasks made behind the next batch (claimed or preserved ones included,
+        with their claims and preservation) and its record go, so nothing is carried from a chain
+        that was thrown away, and the batch is pre-rebased or prepared afresh by the ordinary rules.
+        While the overlap still holds (the chain ahead merely moved) nothing is discarded. Once the
+        batch ahead is the head and this batch the next one, `_pre_rebase_next` takes over: the
+        record is dropped and the pre-rebase kept, carried onto the head's tip as any other."""
+        overlap = self._pre_rebase_overlap()
+        head = self._head()
+        for row in self.store.query("SELECT key, value FROM settings WHERE key LIKE 'state:behind_next:%'"):
+            batch_id = int(row["key"].rsplit(":", 1)[1])
+            record = loads(row["value"], {}) or {}
+            ahead_id = record.get("ahead")
+            batch = self.store.row("batches", {"id": batch_id})
+            tasks = [
+                task
+                for task in self.store.rows(
+                    "tasks", {"batch_id": batch_id, "state": TASK_OPEN, "kind": TASK_PRE_REBASE}
+                )
+                if self._behind_next_of(task) is not None
+            ]
+            if batch is None or batch["state"] != BATCH_OPEN:
+                self._clear_state(f"behind_next:{batch_id}")
+                continue
+            if batch["pre_rebase_onto"] != record.get("onto") and not tasks:
+                self._clear_state(f"behind_next:{batch_id}")  # redone onto another target since
+                continue
+            if overlap is not None and overlap[0]["id"] == ahead_id and overlap[1]["id"] == batch_id:
+                continue  # still behind the next batch
+            if head is not None and head["id"] == ahead_id and (self._open_batch() or {}).get("id") == batch_id:
+                if not tasks:
+                    self._clear_state(f"behind_next:{batch_id}")
+                continue  # the batch ahead sealed: `_pre_rebase_next` carries it onto the head's tip
+            with self.store.transaction():
+                preserved = self._state("emergency_preserved") or {}
+                for task in tasks:
+                    self.store.update(
+                        "tasks",
+                        {"id": task["id"]},
+                        state=TASK_SUPERSEDED,
+                        resolved_at=now,
+                        resolution="behind-next-gone",
+                    )
+                    for claim in self._active_claims(batch_id, task_id=task["id"]):
+                        self._release_claim(claim, "superseded", now)
+                    preserved.pop(str(task["id"]), None)
+                self._set_state("emergency_preserved", preserved)
+                if batch["pre_rebase_onto"] == record.get("onto") or batch["pre_rebase_state"] == PRE_REBASE_CONFLICT:
+                    self._set_pre_rebase(batch, "", now)
+                self._clear_state(f"behind_next:{batch_id}")
+                self._count("pre_rebase_behind_next_discarded")
+                self.store.journal(
+                    now,
+                    "pre-rebase-discarded",
+                    batch_id,
+                    reason="behind-next-gone",
+                    behind_next=ahead_id,
+                    tasks_superseded=len(tasks),
+                )
+
+    def _preserve_behind_next(self, task: dict[str, Any], batch: dict[str, Any], now: float) -> bool:
+        """Keep a claimed `pre_rebase` task made onto the pre-rebased chain of the batch ahead
+        (`_pre_rebase_behind_next`) when that chain moves (the batch ahead's preparation is adopted
+        with edits, or it seals as a replay), as `_preserve_across_head_round` keeps one across a head
+        round: its owner may still submit onto that tip, and the next pass carries the adopted result
+        onto the new target by replay. The batch ahead must still be live (open or the head) and the
+        task's chain a prefix of the batch's. True when preserved."""
+        ahead_id = self._behind_next_of(task)
+        if (
+            ahead_id is None
+            or not self._active_claims(batch["id"], task_id=task["id"])
+            or not chain.is_ancestor(self.clone, task["tip"], batch["tip"])
+        ):
+            return False
+        overlap = self._pre_rebase_overlap()
+        if overlap is None or overlap[0]["id"] != ahead_id or overlap[1]["id"] != batch["id"]:
+            return False  # the dependency went away: `_retire_behind_next` discards the work
+        preserved = self._state("emergency_preserved") or {}
+        preserved[str(task["id"])] = task["onto"]
+        self._set_state("emergency_preserved", preserved)
+        self.store.journal(
+            now, "pre-rebase-preserved", batch["id"], task_id=task["id"], onto=task["onto"], behind_next=ahead_id
+        )
+        return True
 
     def _take_over_rebase(self, batch: dict[str, Any], task: dict[str, Any], now: float) -> bool:
         """R3 (decision 153): supersede the next batch's open `rebase_conflict` task onto `main` so its
@@ -7576,6 +8407,7 @@ class Controller:
             and bool(batch["pre_rebase_tip"])
             and batch["pre_rebase_onto"] == task["onto"]
             and not self._tip_failed(task["onto"])
+            and not self._lane_dependency_broken(task["onto"])
             and (
                 task["onto"] == self._preserved_onto(task)
                 or (task["onto"] == self._pre_rebase_target() and self._pre_rebase_target_verified())
@@ -7586,7 +8418,8 @@ class Controller:
     def _supersede_stale_pre_rebased_prepare(self, now: float) -> None:
         """Supersede (releasing its claims) a preparation of a pre-rebased chain that no longer
         describes its open batch: the head's tip changed (a repair round, a rebase of the head), or the
-        pre-rebase was redone, discarded or hit a conflict. A sealed batch's is superseded by `_seal`."""
+        pre-rebase was redone, discarded or hit a conflict. Once the batch becomes the head, `_make_head`
+        supersedes its preparation instead."""
         for task in self.store.rows("tasks", {"state": TASK_OPEN, "kind": TASK_PREPARE}):
             if not self._pre_rebased_prepare(task):
                 continue
@@ -7611,10 +8444,10 @@ class Controller:
 
         The chain must be a usable pre-rebase that is up to date (on the head's tip, covering the
         batch's tip) and not yet prepared, on a head `_pre_rebase_blocked` allows (its tip moves only
-        after a failed CI round), for a batch that own-base preparation applies to and that is prepared
-        at its current version (`_pre_rebase_waits_for_prepare`: a later own-base preparation would
-        rewrite the chain under it). No other background task of the batch may be open, and a
-        preparation of the same chain that was adopted, released clean or failed is not repeated."""
+        after a failed CI round), for a batch with no open own-base preparation
+        (`_pre_rebase_waits_for_prepare`: that preparation would rewrite the chain under it). No other
+        background task of the batch may be open, and a preparation of the same chain that was
+        adopted, released clean or failed is not repeated."""
         if not self.setting("prepare_pre_rebased") or not self.setting("prepare_open_batches"):
             return "prepare_pre_rebased is off"
         if self._preserved_tasks(batch):
@@ -7629,7 +8462,7 @@ class Controller:
         blocked = self._pre_rebase_blocked(head)
         if blocked is not None:
             return blocked
-        if not self._head_tip_verified(head):
+        if not self._head_tip_preparable(head):
             assert head is not None
             return f"head {head['id']}'s tip {head['tip'][:12]} has not passed its own verification"
         assert head is not None
@@ -7663,13 +8496,38 @@ class Controller:
     def _prepare_pre_rebased(self, now: float) -> None:
         """Create a `prepare` task for the oldest open batch's pre-rebased chain on the head's tip.
 
-        The worker builds that chain warm from the outputs published for the head's tip, repairs what
-        fails in place, runs the audits, submits, and publishes the outputs of the tip it submitted;
-        `_adopt_prepared_pre_rebase` records the result as the batch's pre-rebase, prepared on that
-        tip. A head that lands as that tip seals with the chain unchanged, so its CI round fetches the
-        published outputs for its exact tip. The task is a background task like any other (one claim
-        per batch, `repair_concurrency - 1` in total), superseded when the head's tip changes, and
-        sealing never waits for it."""
+        Nothing is created until `_pre_rebased_prepare_blocked` allows it. `_pre_rebase` must first
+        have replayed the batch onto the head's current tip, covering the batch's tip, and that replay
+        waits for the head to be based on `main` and dispatched to CI, with no open task or claim of its
+        own (a speculative check of the head excepted, `_pre_rebase_blocked`). A worker must also have
+        verified exactly the head's tip clean (`_head_tip_verified`: the head's own task, or the
+        preparation it sealed from; a CI pass alone does not count), and the head's current CI attempt
+        must not have passed (`_head_landing`). So the batch is prepared while the head waits for its CI
+        verdict, never earlier, and the head lands without waiting for it. Other conditions there keep
+        it from competing with the batch's other background work or repeating a settled preparation.
+        Creating the task seals the batch's membership.
+
+        The worker builds the chain warm, using the outputs published for the head's tip when there
+        are any, repairs what fails in place, runs the audits, and either submits the repaired tip,
+        which `_adopt_prepared_pre_rebase` records as the batch's pre-rebase prepared on the head's
+        tip, or releases the chain clean and unchanged (`_settle_pre_rebased_release` marks it
+        prepared). It publishes the outputs of the tip it verified. When the head lands as exactly the
+        tip the chain was prepared on and the chain still covers the batch's tip, the batch seals as
+        that tip without a replay (`_seal_from_pre_rebase`), so its CI round can reuse those outputs
+        (or adopt the run `_early_staging` sent); otherwise the chain is carried onto `main` by replay.
+
+        The task is background work (`_choose_task`): one claim per batch and at most
+        `repair_concurrency - 1` claims on open batches. It starts while fewer than
+        `background_start_limit` claims are live, or else takes the slot of a later batch's newest
+        own-base preparation, and it ranks with `pre_rebase` ahead of those preparations. It is
+        superseded when it stops describing the batch (`_pre_rebased_prepare_current`): the head's tip
+        moves or is no longer known-good, CI fails that tip on the source, or the pre-rebase is
+        redone, discarded or hits a conflict so that it no longer extends the task's chain. Sealing
+        does wait for it once it is claimed: a preparation still claimed when the head lands is
+        preserved (`_preserve_successor_tasks`), and the batch stays open while that claim is live
+        (`_seal_blocked`), until the owner submits or releases or the claim expires. An unclaimed one
+        is not newly claimed while the head's current CI attempt has passed (`_claimable_tasks`), and
+        `_make_head` supersedes it when the batch becomes the head."""
         self._supersede_stale_pre_rebased_prepare(now)
         if self._state("inference_hold"):
             return
@@ -7682,14 +8540,32 @@ class Controller:
         self._retain(self.pre_rebased_ref(batch["id"], tip), tip)
         head = self._head()
         diagnostics = [self._cross_batch(head, batch)] if head is not None else []
+        lane = self._unchecked_lane_onto(batch["pre_rebase_onto"])
         with self.store.transaction():
-            self._create_task(
+            task_id = self._create_task(
                 batch, TASK_PREPARE, batch["pre_rebase_onto"], diagnostics, now, pre_rebased=(tip, batch["tip"])
             )
+            if lane is not None:
+                # Decision 299 C: visible in the journal, counters and status, since it is the one
+                # preparation decision 174 would not have started; recorded so the work is dropped if
+                # the lane batch then does not land as that tip (`_lane_dependency_broken`).
+                self._set_state(
+                    "unchecked_lane_tips",
+                    {**(self._state("unchecked_lane_tips") or {}), batch["pre_rebase_onto"]: lane},
+                )
+                self._count("prepares_on_unchecked_lane_tip")
+                self.store.journal(
+                    now,
+                    "prepare-on-unchecked-lane-tip",
+                    batch["id"],
+                    task_id=task_id,
+                    lane_head=lane,
+                    onto=batch["pre_rebase_onto"],
+                )
             if not batch["sealed"]:
                 # Decision 174, step 3: the verification is a frozen snapshot of the batch. Sealing its
                 # membership now lets the run finish on exactly what the next head will be, and sends
-                # later arrivals to the following batch, so the head seals only what was verified.
+                # later arrivals to the following batch, so no member joins after the snapshot.
                 self.store.update("batches", {"id": batch["id"]}, sealed=1, sealed_at=now)
                 self._count("successors_sealed_for_verification")
                 self.store.journal(
@@ -7723,9 +8599,17 @@ class Controller:
                     pre_rebase_verified=task["tip"],
                     pre_rebase_attestation=self._notes_attestation(notes, task["tip"]),
                 )
+                self._record_provenance(notes, task["tip"], batch["id"], now)
             self._count("pre_rebased_prepares_clean")
             self.store.journal(
-                now, "prepared", task["batch_id"], task_id=task["id"], tip=task["tip"], clean=True, pre_rebased=True
+                now,
+                "prepared",
+                task["batch_id"],
+                task_id=task["id"],
+                tip=task["tip"],
+                clean=True,
+                pre_rebased=True,
+                **({"unchecked_lane_tip": lane} if (lane := self._unchecked_lane_onto(task["onto"])) else {}),
             )
         elif reason in PREPARE_FAILED_REASONS:
             self.store.update("tasks", {"id": task["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution="failed")
@@ -7775,6 +8659,7 @@ class Controller:
                 verified=self._locally_verified(worker_notes, tip_sha),
                 attestation=self._notes_attestation(worker_notes, tip_sha),
             )
+            self._record_provenance(worker_notes, tip_sha, batch["id"], now)
             self.store.update(
                 "tasks",
                 {"id": task["id"]},
@@ -7804,6 +8689,7 @@ class Controller:
                 onto=task["onto"],
                 tip=tip_sha,
                 provenance=provenance,
+                **({"unchecked_lane_tip": lane} if (lane := self._unchecked_lane_onto(task["onto"])) else {}),
             )
         self.report_inference(claim["worker"], True)
         self._wake.set()
@@ -7889,6 +8775,14 @@ class Controller:
         """
         onto = head["pre_rebase_onto"]
         if head["pre_rebase_state"] not in PRE_REBASE_USABLE or not onto:
+            return False
+        if (self._tip_failed(onto) or self._lane_dependency_broken(onto)) and (
+            head["pre_rebase_prepared"] or head["pre_rebase_verified"] or self._pre_rebase_verification_work(head)
+        ):
+            # Verification work made on a tip CI failed, or on an unchecked lane tip that did not land:
+            # never adopted, even when the cleanup (`_discard_unverified_pre_rebase`) has not run yet. A
+            # conflicts-only pre-rebase is carried as before.
+            self._pre_rebase_unused(head, canonical, "parent-not-good", now)
             return False
         tip = head["pre_rebase_tip"]
         source = head["pre_rebase_source"]
@@ -8035,7 +8929,7 @@ class Controller:
         of this tip and base has already failed; `staging` otherwise, which is also the fallback."""
         if not self.setting("attested_landing_enabled") or self._candidate_coordinator(batch_id=batch["id"]):
             return DISPATCH_STAGING
-        if self._attestation_problem(stored, tip) is not None:
+        if self._attestation_problem(stored, tip, batch["id"]) is not None:
             return DISPATCH_STAGING
         if not self._policy_unchanged(base):
             # The base (the head's tip, for an early run) changes `tauceti.toml` or `scripts/`: once it lands
@@ -8074,7 +8968,7 @@ class Controller:
         if attempt.get("dispatch_kind") != DISPATCH_ATTESTED:
             return True
         stored = batch["pre_rebase_attestation"] if attempt.get("early") == EARLY_PENDING else batch["attestation"]
-        return self._attestation_problem(stored, attempt["head_sha"]) is None
+        return self._attestation_problem(stored, attempt["head_sha"], batch["id"]) is None
 
     def _early_staging(self, now: float) -> None:
         """Send the trusted run of the next batch's prepared tip while the head is still staging.
@@ -8488,6 +9382,39 @@ class Controller:
                 "landed_on_base": result.landed_on_base,
             }
 
+    def _dissolve_batch(self, batch: dict[str, Any], reason: str, actor: str, now: float) -> int:
+        """Remove a live batch, returning its members to waiting at their original age with their
+        approvals kept: open tasks superseded, claims released, pre-rebases discarded. Called inside
+        the caller's transaction and lock; the caller cancels the batch's runs afterwards
+        (`_cancel_superseded_runs`). Returns how many members went back to waiting."""
+        members = self._members(batch["id"])
+        for stale in self.store.rows("tasks", {"batch_id": batch["id"], "state": TASK_OPEN}):
+            self.store.update("tasks", {"id": stale["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution=reason)
+        for claim in self._active_claims(batch["id"]):
+            self._release_claim(claim, "superseded", now)
+        self._set_pre_rebase(batch, "", now)
+        self._return_members(batch, members, reason, now)
+        self.store.journal(now, reason, batch["id"], actor=actor, state=batch["state"], members=len(members))
+        self._discard_pre_rebase(reason, now, batch)
+        self.store.update("batches", {"id": batch["id"]}, state=BATCH_REMOVED)
+        self.store.journal(now, "batch-removed", batch["id"], reason=reason)
+        self._clear_admission_state(batch["id"])
+        return sum(1 for member in members if not member["withdrawn"])
+
+    def _dissolve_open_batches(self, actor: str, now: float) -> list[int]:
+        """Sprint mode switched on (`sprint_label`): dissolve every open batch except the emergency
+        batch and a head the emergency batch evicted (`_eviction`, which becomes the head again), so
+        only sprint-labelled inputs form the next batches. The head is never touched. Called inside
+        the caller's transaction; the caller cancels the returned batches' runs after it."""
+        batches = [
+            batch
+            for batch in self.store.rows("batches", {"repository": self.repository, "state": BATCH_OPEN}, order="id")
+            if batch["urgent"] != URGENT_EMERGENCY and not self._eviction(batch)
+        ]
+        for batch in batches:
+            self._dissolve_batch(batch, "sprint-evicted", actor, now)
+        return [batch["id"] for batch in batches]
+
     def evict_native(self, repo: str, actor: str, *, withdraw: Sequence[int] = ()) -> dict[str, Any]:
         """Operator: break apart every live batch (the head and the open batches) that holds a Forgejo
         member or a GitHub PR named in `withdraw`, for when the Forgejo source cannot be used.
@@ -8524,27 +9451,7 @@ class Controller:
             # no insertion can place a returned input into a batch being removed or re-place a named PR.
             with self.store.transaction():
                 for batch in affected:
-                    members = self._members(batch["id"])
-                    for stale in self.store.rows("tasks", {"batch_id": batch["id"], "state": TASK_OPEN}):
-                        self.store.update(
-                            "tasks",
-                            {"id": stale["id"]},
-                            state=TASK_SUPERSEDED,
-                            resolved_at=now,
-                            resolution="native-evicted",
-                        )
-                    for claim in self._active_claims(batch["id"]):
-                        self._release_claim(claim, "superseded", now)
-                    self._set_pre_rebase(batch, "", now)
-                    self._return_members(batch, members, "native-evicted", now)
-                    returned += sum(1 for member in members if not member["withdrawn"])
-                    self.store.journal(
-                        now, "native-evicted", batch["id"], actor=actor, state=batch["state"], members=len(members)
-                    )
-                    self._discard_pre_rebase("native-evicted", now, batch)
-                    self.store.update("batches", {"id": batch["id"]}, state=BATCH_REMOVED)
-                    self.store.journal(now, "batch-removed", batch["id"], reason="native-evicted")
-                    self._clear_admission_state(batch["id"])
+                    returned += self._dissolve_batch(batch, "native-evicted", actor, now)
                 withdrawn = {
                     number: self._withdraw(repo, number, "cancelled", actor)["withdrawn"] for number in sorted(named)
                 }
@@ -8833,12 +9740,24 @@ class Controller:
                 return True
             # A late live run belongs to a previously sent attempt, including its
             # existing candidate ref. Newer rejected receipts must not hide it.
-            for rejected in attempts:
-                if rejected["id"] > attempt["id"] and rejected["dispatch_state"] == "rejected":
-                    match = {"id": rejected["id"]}
+            for newer in attempts:
+                if newer["id"] <= attempt["id"]:
+                    continue
+                if newer["dispatch_state"] == "rejected":
+                    match = {"id": newer["id"]}
                     if candidate_ci is not None:
-                        match.update(dispatch_state="rejected", outcome=rejected["outcome"])
+                        match.update(dispatch_state="rejected", outcome=newer["outcome"])
                     self.store.update("ci_attempts", match, outcome=OUTCOME_SUPERSEDED)
+                elif newer["outcome"] != OUTCOME_PENDING and not newer["outcome_detail"].startswith(READOPTED_OVER):
+                    # A newer sent attempt that already closed (an infrastructure failure whose own run
+                    # never appeared) would otherwise stay the current attempt, and the re-adopted run
+                    # would never be observed. Set it aside without changing its outcome.
+                    self.store.update(
+                        "ci_attempts",
+                        {key: newer[key] for key in ("id", "outcome", "outcome_detail")},
+                        outcome_detail=f"{READOPTED_OVER} attempt {attempt['id']} re-adopted run {run.run_id}; "
+                        f"{newer['outcome_detail']}",
+                    )
             self._count("ci_readoptions")
             self.store.journal(
                 now,
@@ -10099,8 +11018,8 @@ class Controller:
     ) -> None:
         """After a checkpoint: when the task's last `repair_stall_checkpoints` checkpoints share one
         failure signature (`repair_stall.signature`: the tip and the normalized findings), the task is
-        stalled. The first time, journal it and raise one progress alert quoting the agent's own
-        conclusion; each further identical checkpoint lengthens the backoff before the next claim. A
+        stalled. The first time, journal it and raise one progress alert naming the task, its tip and its
+        findings; each further identical checkpoint lengthens the backoff before the next claim. A
         checkpoint with another signature is progress and ends the stall."""
         limit = int(self.setting("repair_stall_checkpoints"))
         stalls = self._repair_stalls()
@@ -10126,7 +11045,6 @@ class Controller:
         tools_seen = list(
             dict.fromkeys(str(n["tools_revision"])[:120] for n in reversed(run_notes) if n.get("tools_revision"))
         )
-        conclusion = repair_stall.conclusion(notes.get("agent_conclusion"))
         findings = notes.get("repair_checkpoint") or []
         if current is not None and (current.get("signature") != latest or not limit):
             self._end_repair_stall(task, batch, current, now, "a checkpoint with other findings or another tip")
@@ -10153,7 +11071,6 @@ class Controller:
                 "revisions": revisions,
                 "tools": tools_seen[-20:],
                 "findings": repair_stall.describe_findings(findings),
-                "conclusion": conclusion,
             }
             stalls[key] = current
             self._set_state("repair_stalls", stalls)
@@ -10175,7 +11092,7 @@ class Controller:
                 key=f"repair-stalled:{task['id']}:{latest}:{now}",
                 counted=False,
                 channel="progress-alert",
-                extra={"task_id": task["id"], "tip": tip, "signature": latest, "conclusion": conclusion},
+                extra={"task_id": task["id"], "tip": tip, "signature": latest},
             )
             return
         current["checkpoints"] = run
@@ -10188,8 +11105,6 @@ class Controller:
         current["retry_at"] = now + delay
         current["revisions"] = list(dict.fromkeys([*current.get("revisions", []), *revisions]))
         current["tools"] = list(dict.fromkeys([*current.get("tools", []), *tools_seen]))[-20:]
-        if conclusion:
-            current["conclusion"] = conclusion
         stalls[key] = current
         self._set_state("repair_stalls", stalls)
         self.store.journal(
@@ -10268,7 +11183,6 @@ class Controller:
             "revisions": [],
             "tools": [],
             "findings": [f"{reason}: {message}"],
-            "conclusion": "",
         }
         stalls[key] = current
         self._set_state("repair_stalls", stalls)
@@ -10421,7 +11335,6 @@ class Controller:
                     key=f"head-no-progress:{head['id']}:{state['since']}",
                     counted=False,
                     channel="progress-alert",
-                    extra={"conclusion": (stall or {}).get("conclusion") or ""},
                 )
             return
         with self.store.transaction():
@@ -10473,8 +11386,6 @@ class Controller:
                 f"retained tip {stall['tip'][:12]} with the same findings {stall['checkpoints']} times since "
                 f"{repair_stall.clock(stall['since'])}; claimable again"
             )
-            if stall.get("conclusion"):
-                line += f"; agent: {stall['conclusion']}"
             alerts.append(line)
         state = self._state("head_progress")
         if state and state.get("alerted_at"):
@@ -10533,8 +11444,6 @@ class Controller:
         ]
         if record.get("lines"):
             lines += ["", "```text", *(escalation.quote(line, 300) for line in record["lines"]), "```"]
-        if record.get("conclusion"):
-            lines += ["", f"The agent's own conclusion: {escalation.quote(record['conclusion'], 1000)}"]
         if self.public_url:
             lines += ["", f"Status: {self.public_url.rstrip('/')}/status"]
         lines += ["", f"Alert ID: {marker}"]
@@ -10820,6 +11729,7 @@ class Controller:
             f"rejected-close:{batch['id']}:{number}",
             {"number": number, "rejected": True, "head_sha": member["accepted_head"], "input_id": member["input_id"]},
         )
+        self._status_notice({"id": member["input_id"], "number": number}, "removed")
 
     def _withdraw_member(
         self,
@@ -10879,6 +11789,7 @@ class Controller:
         if not self.setting("publication_enabled"):
             return
         number = member["number"]
+        self._status_notice({"id": member["input_id"], "number": number}, "removed")
         marker = f"<!-- {COMMENT_MARKER} withdrawn:{self._source_pr(number)}:{member['input_id']} -->"
         if reason == EMPTY_COMMIT:
             # The PR stays open at its accepted head: hand that head to its worker.
@@ -11011,6 +11922,7 @@ class Controller:
             {"number": number, "body": body + "\n\n" + marker, "marker": marker},
         )
         self._enqueue("close_pr", f"landed-close:{batch['id']}:{number}", {"number": number})
+        self._status_notice({"id": member["input_id"], "number": number}, "landed")
 
     def _landed_outside_queue(self, member: dict[str, Any]) -> bool:
         """Whether the member's landed commit is the empty one carrying the landing note: its PR was
@@ -11451,6 +12363,133 @@ class Controller:
 
     # --- outbox ------------------------------------------------------------------------------------
 
+    def _status_notice(self, row: dict[str, Any], event: str) -> None:
+        """Have the input's status comment (decision 263 (b)) published again after `event`.
+
+        The comment is rendered when the outbox performs the entry, from the store as it is then, so
+        entries keyed by event may run late or out of order without showing an older state. A
+        person's approval starts the comment; otherwise it starts when the head enters staging, and
+        a withdrawal or removal of an input that never had one posts nothing."""
+        if not self._status_notices_on():
+            return
+        input_id = row["id"]
+        if event in ("withdrawn", "removed", "landed") or event.startswith("moved:"):
+            if self.store.row("outbox", {"key": f"status-notice:{input_id}:started"}) is None:
+                return
+        else:
+            if self.store.row("outbox", {"key": f"status-notice:{input_id}:started"}) is None:
+                self._set_state(STATUS_OPEN, sorted({*self._state(STATUS_OPEN, []), input_id}))
+            self._enqueue("status_notice", f"status-notice:{input_id}:started", {"input_id": input_id})
+        self._enqueue("status_notice", f"status-notice:{input_id}:{event}", {"input_id": input_id})
+
+    def _sweep_status_notices(self, now: float) -> None:
+        """Every STATUS_SWEEP_SECONDS, publish again each live status comment whose state has changed
+        by a path no hook covers (a successor becoming the head, a member returned to waiting, a
+        cancellation by conflict or a missing source). A comment whose input has reached a final state
+        is published once more and then no longer followed."""
+        if not self._status_notices_on():
+            return
+        if now - self._state("status_notice_swept_at", 0) < STATUS_SWEEP_SECONDS:
+            return
+        self._set_state("status_notice_swept_at", now)
+        signatures = self._state("status_notice_signatures", {})
+        still = []
+        for input_id in self._state(STATUS_OPEN, []):
+            row = self.store.row("inputs", {"id": input_id})
+            if row is None:
+                signatures.pop(str(input_id), None)
+                continue
+            signature = self._status_signature(row)
+            if signatures.get(str(input_id)) != signature:
+                digest = hashlib.sha256(signature.encode()).hexdigest()[:16]
+                self._enqueue("status_notice", f"status-notice:{input_id}:sweep:{digest}", {"input_id": input_id})
+                signatures[str(input_id)] = signature
+            if row["state"] in (INPUT_LANDED, INPUT_CANCELLED):
+                signatures.pop(str(input_id), None)
+            else:
+                still.append(input_id)
+        self._set_state(STATUS_OPEN, still)
+        self._set_state("status_notice_signatures", signatures)
+
+    def _status_signature(self, row: dict[str, Any]) -> str:
+        """What the status comment's text depends on, besides the input's own row."""
+        parts: list[Any] = [row["state"], row["reason"], row["batch_id"]]
+        batch = self.store.row("batches", {"id": row["batch_id"]}) if row["batch_id"] else None
+        if batch is not None and row["state"] == INPUT_INSERTED:
+            parts += [batch["state"], *self._batches_ahead(batch)[0]]
+            parts.append(self._state(f"member_head_moved:{row['id']}"))
+        return dumps(parts)
+
+    def _status_notices_on(self) -> bool:
+        return bool(self.setting("status_notices_enabled") and self.setting("publication_enabled"))
+
+    def _status_notice_rendering(self, input_id: int) -> tuple[Any, str, str] | None:
+        """`(number, body, marker)` for an input's status comment, or None when notices are off."""
+        if not self._status_notices_on():
+            return None
+        row = self.store.row("inputs", {"id": input_id})
+        if row is None:
+            return None
+        number = row["number"]
+        evidence = loads(row["evidence"], {})
+        human = evidence.get("kind") in HUMAN_NOTICE_KINDS
+        forge = "forgejo" if isinstance(number, SourceNumber) else "github"
+        view: dict[str, Any] = {
+            "url": notices.progress_url(self.setting("status_notice_url"), number, forge=forge),
+            "input": {
+                "head": row["head_sha"],
+                "state": row["state"],
+                "reason": row["reason"],
+                "actor": evidence.get("actor_login") if human else None,
+                "command": evidence.get("command") if human else None,
+                "human": human,
+            },
+            "final": None,
+        }
+        # The membership that acts for the input: an emergency return leaves a withdrawn slot behind.
+        memberships = self.store.rows("members", {"input_id": input_id}, order="id DESC")
+        member = next((m for m in memberships if not m["removed"] and not m["withdrawn"]), None) or next(
+            iter(memberships), None
+        )
+        batch = self.store.row("batches", {"id": member["batch_id"]}) if member else None
+        if batch is not None:
+            size = len([m for m in self._members(batch["id"]) if not m["withdrawn"]])
+            view["batch"] = {"id": batch["id"], "lane": batch["lane"], "size": size, "state": batch["state"]}
+        if row["state"] == INPUT_LANDED:
+            view["final"] = "landed"
+            view["landed_sha"] = row["landed_sha"] or (member or {}).get("commit_sha")
+        elif (
+            row["state"] == INPUT_CANCELLED
+            and member is not None
+            and member["removed"]
+            and member["removed_reason"] == row["reason"]
+            and row["reason"] in ("unapproved", "cancelled")
+        ):
+            # Taken out of an unsealed batch by `r-` or `cancel` (`withdraw_by_command`).
+            view["left_batch"] = member["batch_id"]
+        elif row["state"] == INPUT_CANCELLED and member is not None:
+            view["final"] = "removed"
+        elif row["state"] == INPUT_INSERTED and batch is not None:
+            view["ahead"], view["head_batch_id"] = self._batches_ahead(batch)
+            view["moved_head"] = self._state(f"member_head_moved:{input_id}")
+        marker = notices.STATUS_MARKER.format(source_pr=self._source_pr(number), input_id=input_id)
+        return number, notices.status_body(view), marker
+
+    def _batches_ahead(self, batch: dict[str, Any]) -> tuple[list[int], int | None]:
+        """The batches expected to be tested before `batch`, in order, and the head's id: the head,
+        then (for an ordinary batch) the control-file lane batch and the older open batches. Emergency
+        batches can still overtake; the notice says "expected"."""
+        head = self._head()
+        if batch["state"] == BATCH_HEAD:
+            return [], batch["id"]
+        ahead = [head["id"]] if head is not None else []
+        if batch["lane"] != LANE_CONTROL:
+            opened = self._open_batches(include_inert=True)
+            lane = [b["id"] for b in opened if b["lane"] == LANE_CONTROL and b["id"] != batch["id"]]
+            older = [b["id"] for b in opened if b["lane"] != LANE_CONTROL and b["id"] < batch["id"]]
+            ahead += lane + older
+        return ahead, head["id"] if head is not None else None
+
     def _enqueue(self, kind: str, key: str, payload: dict[str, Any]) -> None:
         now = self.clock()
         if self.store.row("outbox", {"key": key}) is not None:
@@ -11605,6 +12644,17 @@ class Controller:
         if kind == "retain_ref":
             self.source.update_ref(repo, payload["ref"], payload["sha"])
             return "retained"
+        if kind == "source_status":
+            if not isinstance(payload.get("number"), SourceNumber):
+                raise ControllerError("source-status", "source statuses are posted on Forgejo only")
+            return forgejo_pr_build.perform(self, repo, payload)
+        if kind == "status_notice":
+            with self._lock:
+                rendered = self._status_notice_rendering(payload["input_id"])
+            if rendered is None:
+                return "status-notice: off or input gone"
+            number, body, marker = rendered
+            return "status-notice " + str(self.source.post_comment(repo, number, body, marker))
         if kind == "comment":
             return "comment " + str(
                 self.source.post_comment(repo, payload["number"], payload["body"], payload["marker"])
@@ -11638,6 +12688,74 @@ class Controller:
             self._ensure_labels(repo, payload.get("ensure", []))
             self.source.set_labels(repo, payload["number"], payload.get("add", []), payload.get("remove", []))
             return "labels"
+        if kind == "queue_command":
+            # A Forgejo comment's `gerat`/`bors` commands (`NativePoller._enqueue_queue_commands`),
+            # run as a GitHub comment is run, with the commenter's Forgejo permission.
+            from . import commands
+            from .mixed_sources import ForgejoCommandPort
+
+            if not isinstance(payload["number"], SourceNumber):
+                raise ControllerError("queue-command", "comment commands are read from Forgejo only")
+            if not self.setting("forgejo_commands_enabled"):
+                return "forgejo-commands-disabled"
+            port = ForgejoCommandPort(
+                self.source,
+                self.mixed.native,
+                self.mixed.profile.forgejo.repository.name,
+                payload["author_login"],
+                payload["author_id"],
+            )
+            # Once-only effects. A newer command on the same PR that has already run supersedes this
+            # one (an older entry retried after a newer one ran must not undo it). The reads are made
+            # before anything happens, so a transient failure there retries cleanly; once effects
+            # start, the entry is marked started and is never run again, even if a reply fails.
+            order = payload["order"]
+            performed = self.store.get_setting(payload["performed_key"], [0, 0])
+            if order < performed:
+                return "superseded"
+            started_key = f"state:queue_command_started:{payload['comment_id']}"
+            if self.store.get_setting(started_key, False):
+                return "already-run"
+            port.prepare(repo, int(payload["number"]))
+            with self._lock:
+                self.store.set_setting(started_key, True, "native queue policy", self.clock())
+                if order > self.store.get_setting(payload["performed_key"], [0, 0]):
+                    self.store.set_setting(payload["performed_key"], order, "native queue policy", self.clock())
+            context = commands.CommentContext(
+                repo=repo,
+                pr_number=int(payload["number"]),
+                actor_login=payload["author_login"],
+                actor_id=payload["author_id"],
+                body=payload["body"],
+                created_at=payload["created_at"],
+                comment_id=payload["comment_id"],
+                comment_url=payload["comment_url"],
+            )
+            return f"queue-command: {len(commands.run_comment(self, port, context))} replies"
+        if kind == "self_tested_request":
+            # A Forgejo PR author's `self-tested` or `-self-tested` comment (`NativePoller`), applied
+            # as GitHub's labels-from-comments workflow applies it: only from the PR's current author,
+            # and a request only while the PR is open.
+            from tauceti_tools.self_tested import LABEL
+
+            if not isinstance(payload["number"], SourceNumber):
+                raise ControllerError("self-tested-request", "comment requests are read from Forgejo only")
+            if payload["order"] < self.store.get_setting(payload["newest_key"], [0, 0]):
+                return "superseded"  # a newer request on this PR decides
+            pull = self.source.fetch_pr(repo, payload["number"])
+            if getattr(pull, "author_id", None) != payload["author_id"]:
+                return "not-author"
+            if payload["add"]:
+                if pull.state != "open":
+                    return "not-open"
+                if LABEL in pull.labels:
+                    return "already-labelled"
+                self.source.set_labels(repo, payload["number"], [LABEL], [])
+                return "self-tested"
+            if LABEL not in pull.labels:
+                return "already-unlabelled"
+            self.source.set_labels(repo, payload["number"], [], [LABEL])
+            return "-self-tested"
         if kind == "close_pr":
             pull = self.source.fetch_pr(repo, payload["number"])
             if pull.state == "closed":
@@ -11966,6 +13084,7 @@ class Controller:
                     f"CI infrastructure backoff since {backoff['since']:.0f}: {backoff['retries']} automatic retries"
                 )
             alerts.extend(self._progress_alerts(now))
+            alerts.extend(self._emergency_alerts(now))
             loop_termination = {
                 "infrastructure_backoff": backoff or None,
                 "repair_stalls": list(self._repair_stalls().values()),
@@ -12230,8 +13349,15 @@ class Controller:
             "source": batch["pre_rebase_source"],
             "at": batch["pre_rebase_at"],
             "current": bool(batch["pre_rebase_onto"])
-            and batch["pre_rebase_onto"] == target
+            and batch["pre_rebase_onto"] in (target, self._overlap_onto(batch))
             and batch["pre_rebase_source"] == batch["tip"],
+            # The next batch whose pre-rebased chain this batch is pre-rebased onto (decision 294); None
+            # when it is the next batch, pre-rebased onto the head's tip.
+            "behind_next": overlap[0]["id"]
+            if (overlap := self._pre_rebase_overlap()) is not None
+            and overlap[1]["id"] == batch["id"]
+            and batch["pre_rebase_onto"] == overlap[0]["pre_rebase_tip"]
+            else None,
             "edited": sorted(loads(batch["pre_rebase_edits"], {})),
             "task_id": None if task is None else task["id"],
             "preparation": preparation,
@@ -12240,10 +13366,15 @@ class Controller:
             "prepare_claimed": preparing is not None
             and bool(self._active_claims(batch["id"], task_id=preparing["id"])),
             "prepare_blocked": None if preparing is not None or prepared else self._pre_rebased_prepare_blocked(batch),
+            # Decision 299 C: the control-file lane head whose unchecked tip this pre-rebase sits on, when
+            # its preparation runs or ran there; None otherwise.
+            "unchecked_lane_tip": self._unchecked_lane_onto(batch["pre_rebase_onto"])
+            if preparing is not None or prepared
+            else None,
             # Decision 200: why the worker's verification of the prepared tip would not stand in for
             # staging's checks; None when it would. Only for a verified tip.
             "attestation_problem": self._attestation_problem(
-                batch["pre_rebase_attestation"], batch["pre_rebase_verified"]
+                batch["pre_rebase_attestation"], batch["pre_rebase_verified"], batch["id"]
             )
             if batch["pre_rebase_verified"] and batch["pre_rebase_verified"] == batch["pre_rebase_tip"]
             else None,
@@ -12315,7 +13446,7 @@ class Controller:
         # Decision 200: why the worker's verification of the head's tip would not stand in for staging's
         # checks; None when it would (only for a verified tip).
         info["attestation_problem"] = (
-            self._attestation_problem(head["attestation"], head["tip"]) if info["tip_verified"] else None
+            self._attestation_problem(head["attestation"], head["tip"], head["id"]) if info["tip_verified"] else None
         )
         task = self._open_task(head)
         info["task"] = None if task is None else self._task_status(task)

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Native source transport exercises the common persistent self-tested worker flow."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import json
 import multiprocessing
@@ -10,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -357,10 +361,11 @@ class NativeSelfTested(unittest.TestCase):
             discovery_inventory(self.source)
             self.assertEqual(prune.call_count, 2)
 
-    def test_native_roadmap_receipt_through_persistent_label(self):
+    def verified_roadmap_round(self):
+        """A roadmap round that published `roadmap/x` with a matching complete receipt."""
         from types import SimpleNamespace
 
-        from tauceti_worker import self_tested_label, verification
+        from tauceti_worker import verification
 
         root, state = self.fixture.clone / "content", self.fixture.clone / "verification-state"
         (root / "TauCeti").mkdir(parents=True)
@@ -410,6 +415,11 @@ class NativeSelfTested(unittest.TestCase):
         candidate = SimpleNamespace(
             pr=None, progress=dict(published_branches={"roadmap/x": head}, published_owner="team")
         )
+        return worker, candidate, head, project
+
+    def label_round(self, worker, candidate, project):
+        from tauceti_worker import self_tested_label
+
         with (
             patch.dict(os.environ, TAUCETI_SELF_TESTED="1", TAUCETI_SOURCE_GH_CONF=str(project)),
             patch("tauceti_worker.worker_sources.canonical_mathematics_source", return_value=True),
@@ -417,8 +427,45 @@ class NativeSelfTested(unittest.TestCase):
             os.environ.pop("TAUCETI_CONF", None)
             result = self_tested_label.label_round_pushes(worker, candidate, "roadmap", time.time() - 5)
             self.assertNotIn("TAUCETI_CONF", os.environ)
+        return result
+
+    def test_native_roadmap_receipt_through_persistent_label(self):
+        worker, candidate, head, project = self.verified_roadmap_round()
+        result = self.label_round(worker, candidate, project)
         self.assertEqual(result, [(1, f"labelled {head[:12]}: persistent self-tested label applied")])
         self.source.add_label.assert_called_once_with(1, "self-tested")
+
+    def test_a_refused_native_label_edit_becomes_the_authors_comment_request(self):
+        # A contributor fleet's account has no write on Forgejo's pull-requests unit, so the label edit
+        # returns 403; the PR's author then asks the queue with a standalone `self-tested` comment.
+        from tauceti_worker.source_identity import SourceActor
+
+        worker, candidate, head, project = self.verified_roadmap_round()
+        self.source.add_label = Mock(side_effect=ForgeError("Forgejo POST returned HTTP 403", status=403))
+        author = SourceActor.from_native(self.source.repository.forge, dict(id=7, login="reviewer"))
+        self.source.authenticated_actor = Mock(return_value=author)
+        self.fixture.api.request = Mock(return_value=dict(id=99))
+        self.source.issue_comments = Mock(return_value=[])
+        requested = [(1, "requested: label edit refused, so a `self-tested` comment asks the queue to apply it")]
+        self.assertEqual(self.label_round(worker, candidate, project), requested)
+        self.fixture.api.request.assert_called_once_with(
+            "POST", f"repos/{self.source.repo}/issues/1/comments", {"body": "self-tested"}
+        )
+        # Once refused, later rounds go straight to the request, and a pending one is not repeated.
+        self.source.issue_comments = Mock(
+            return_value=[dict(user=dict(id=7), body="self-tested", created_at=datetime.now(UTC).isoformat())]
+        )
+        self.assertEqual(self.label_round(worker, candidate, project), requested)
+        self.source.add_label.assert_called_once()
+        self.fixture.api.request.assert_called_once()
+        # Another author's PR gets neither an edit nor a comment.
+        self.live["user"] = dict(id=8, login="someone")
+        self.fixture.api.request.reset_mock()
+        self.assertEqual(
+            self.label_round(worker, candidate, project),
+            [(1, "not labelled: label edit refused and this account is not the PR author")],
+        )
+        self.fixture.api.request.assert_not_called()
 
     def test_native_checkout_separates_local_branch_from_remote_pr_branch(self):
         from tauceti_worker.source_cli import checkout
@@ -461,7 +508,13 @@ class CanonicalSource(unittest.TestCase):
                 source = SimpleNamespace(repository=repository, identity=RepositoryIdentity(repository, native_id))
                 with patch("tauceti_worker.worker_sources.current", return_value=source):
                     self.assertEqual(enabled() == "", eligible)
-                    self.assertEqual(bool(self_tested_guidance("ordinary")), eligible)
+                    guidance = self_tested_guidance("ordinary")
+                    self.assertEqual(bool(guidance), eligible)
+                    # Forgejo has no triage permission to check: try the edit, and on 403 ask by comment.
+                    if eligible:
+                        self.assertIn("HTTP 403", guidance)
+                        self.assertIn("--body self-tested", guidance)
+                        self.assertNotIn(".permissions.triage", guidance)
                     self.assertFalse(self_tested_guidance("full-lint"))
 
 

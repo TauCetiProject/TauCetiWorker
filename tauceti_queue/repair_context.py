@@ -14,7 +14,9 @@ members still use. ``compute`` derives that once, from the text of each member's
   environment; a ``private`` declaration is skipped, an anonymous ``instance`` has no name;
 - ``.tauceti-repair/collisions.jsonl``: every collision (a name added by two or more members) and
   rename ripple (a name removed or renamed by one member and still referenced, whole-word, in another
-  member's changed files at the chain tip or in the target's version of a file no member changed);
+  member's changed files at the chain tip or in the target's version of a file no member changed),
+  and every base collision (a name a member adds that the chain tip also declares in a file no member
+  adds it to, usually one that reached ``main`` after the member's PR was tested);
 - a prompt section, "Likely collisions and renames", listing the collisions and ripples with member
   positions and files, capped at ``SECTION_LINES`` bullets with the files named for the rest.
 
@@ -53,6 +55,11 @@ DECLARATION = re.compile(
     + MODIFIERS
     + r")(?P<kind>theorem|lemma|def|abbrev|instance|structure|class(?:\s+inductive)?|inductive|axiom|alias)\s+"
     r"(?:\(\s*priority\s*:=[^)]*\)\s*)?(?P<name>[^\s:(\[{⦃⟨⟪|,]+)"
+)
+# `DECLARATION`'s keywords as a POSIX extended expression, for `git grep` to find candidate lines.
+DECLARATION_LINE = (
+    r"^\s*(@\[[^]]*\]\s*)*((private|protected|noncomputable|unsafe|partial|nonrec|scoped|local)\s+)*"
+    r"(theorem|lemma|def|abbrev|instance|structure|class|inductive|axiom|alias)\s"
 )
 NAMESPACE = re.compile(r"^\s*namespace\s+(\S+)")
 SECTION = re.compile(r"^\s*(?:noncomputable\s+)?section(?:\s+\S+)?\s*$")
@@ -357,6 +364,87 @@ def collisions(members: list[MemberContext]) -> list[dict]:
     ]
 
 
+def _tree_declarations(clone: Path, tree: str, paths: list[str]) -> dict[str, dict[str, str]]:
+    """``declarations`` of each of the tree's ``paths`` (a path the tree lacks maps to nothing)."""
+    out = git(clone, "ls-tree", "-z", tree, "--", *paths)
+    blobs: dict[str, str] = {}
+    for entry in out.split("\0"):
+        meta, _, path = entry.partition("\t")
+        parts = meta.split()
+        if len(parts) == 3 and parts[1] == "blob":
+            blobs[path] = parts[2]
+    names = _blob_declarations(clone, sorted(set(blobs.values())))
+    return {path: names.get(blob, {}) for path, blob in blobs.items()}
+
+
+def base_collisions(
+    clone: Path, members: list[MemberContext], tip: str, pool: concurrent.futures.Executor
+) -> list[dict]:
+    """Names a member adds that the chain tip also declares in a file no member adds them to: usually a
+    declaration that reached ``main`` (or the head) after the member's PR was tested, which the
+    duplicate-declarations audit rejects only once the whole library has built. Each: ``{"kind":
+    "base_collision", "name", "added_by": [{position, pr, file}], "declared_in": [file]}`` in chain order
+    of the first adder. Candidate files are the tip's library (``TauCeti/``) files with a declaration line
+    whose name ends in the name's last component; their declarations are then read with their namespaces,
+    and a name counts only while an adder's file still declares it at the tip (a later member may have
+    moved or removed it). Like the rest of this module it is approximate: anonymous instances, generated
+    names and a declaration line starting with a comment are not seen. A failed ``git`` raises."""
+    adders: dict[str, list[tuple[MemberContext, str]]] = {}
+    for member in members:
+        for name, path in member.added.items():
+            adders.setdefault(name, []).append((member, path))
+    if not adders:
+        return []
+    # The last component finds the declaration however a file writes it (`b`, `Foo.b`, `_root_.Foo.b`);
+    # `declarations` then checks the full name in the candidate files.
+    by_last: dict[str, set[str]] = {}
+    for name in adders:
+        by_last.setdefault(UNIVERSES.sub("", name).rsplit(".", 1)[-1], set()).add(name)
+    # One regular-expression `git grep` for every declaration line in the tree: about 2 s over TauCeti's
+    # 52,000 modules (the whole step 4 to 9 s for 100 to 190 members), where a whole-word search for
+    # thousands of names took over a minute.
+    # Only the library: the duplicate-declarations audit sees its modules, not scripts or examples.
+    argv = ["git", "-C", str(clone), "grep", "-I", "--null", "-E", DECLARATION_LINE, tip, "--", "TauCeti/*.lean"]
+    result = subprocess.run(argv, text=True, capture_output=True, check=False)
+    if result.returncode not in (0, 1):  # 1 is "no line matched"
+        raise RuntimeError(f"git grep failed ({result.returncode}): {result.stderr.strip()}")
+    out = result.stdout
+    candidates: dict[str, set[str]] = {}  # name -> files with a declaration line ending in its last component
+    for line in out.splitlines():
+        where, _, text = line.partition("\0")
+        match = DECLARATION.match(text)
+        if not match:
+            continue
+        path = where[len(tip) + 1 :] if where.startswith(tip + ":") else where
+        last = UNIVERSES.sub("", match.group("name")).rstrip(".").rsplit(".", 1)[-1]
+        for name in by_last.get(last, ()):
+            if all(path != added for _, added in adders[name]):
+                candidates.setdefault(name, set()).add(path)
+    if not candidates:
+        return []
+    paths = sorted(
+        {path for files in candidates.values() for path in files}
+        | {added for name in candidates for _, added in adders[name]}
+    )
+    shards = _shards(paths, 8)
+    declared: dict[str, dict[str, str]] = {}
+    for found in pool.map(lambda shard: _tree_declarations(clone, tip, shard), shards):
+        declared.update(found)
+    records = []
+    for name in sorted(candidates, key=lambda n: (adders[n][0][0].position, n)):
+        files = sorted(path for path in candidates[name] if name in declared.get(path, {}))
+        if files and any(name in declared.get(added, {}) for _, added in adders[name]):
+            records.append(
+                {
+                    "kind": "base_collision",
+                    "name": name,
+                    "added_by": [_who(member, path) for member, path in adders[name]],
+                    "declared_in": files,
+                }
+            )
+    return records
+
+
 def _grep(clone: Path, tree: str, names: list[str]) -> list[tuple[str, int, str]]:
     """``(path, line, text)`` for every whole-word occurrence of any of the names in the tree's ``.lean``
     files."""
@@ -485,6 +573,18 @@ def collision_line(record: dict) -> str:
     return f"- `{record['name']}` is added by " + _join([_member_text(w) for w in record["added_by"]])
 
 
+def base_collision_line(record: dict) -> str:
+    files = _join([f"`{path}`" for path in record["declared_in"][:REFERENCES_SHOWN]])
+    more = len(record["declared_in"]) - REFERENCES_SHOWN
+    if more > 0:
+        files += f" and {more} more file{'s' if more > 1 else ''}"
+    return (
+        f"- `{record['name']}` is added by "
+        + _join([_member_text(w) for w in record["added_by"]])
+        + f" and already declared in {files} at the chain tip"
+    )
+
+
 def ripple_line(record: dict) -> str:
     removers = [
         _member_text(who, f"renamed to `{who['renamed_to']}`" if who.get("renamed_to") else None)
@@ -509,9 +609,11 @@ class RepairContext:
     ripples: list[dict]
     seconds: float
     error: str | None = None
+    base_collisions: list[dict] = dataclasses.field(default_factory=list)
+    base_error: str | None = None  # the base-collision scan failed; the rest of the context stands
 
     def records(self) -> list[dict]:
-        return [*self.collisions, *self.ripples]
+        return [*self.collisions, *self.base_collisions, *self.ripples]
 
     def summary(self) -> dict:
         """What the outcome record keeps: counts and timing, and the error when the context is missing."""
@@ -522,11 +624,14 @@ class RepairContext:
             "removed": sum(len(m.removed) for m in self.members),
             "renamed": sum(len(m.renamed) for m in self.members),
             "collisions": len(self.collisions),
+            "base_collisions": len(self.base_collisions),
             "ripples": len(self.ripples),
             "seconds": round(self.seconds, 3),
         }
         if self.error:
             summary["error"] = self.error
+        if self.base_error:
+            summary["base_error"] = self.base_error
         return summary
 
     def prompt_lines(self) -> list[str]:
@@ -553,22 +658,38 @@ class RepairContext:
                 f"`{LISTINGS_DIR}/{FILES_FILE}` lists file ownership and `{LISTINGS_DIR}/{COLLISIONS_FILE}` lists "
                 "predicted collisions and ripples. The worker's audits remain the checks."
             )
-        if not self.collisions and not self.ripples:
-            lines.append(
-                "No declaration name is added by two members and no removed name is still referenced, as far as the "
-                "text shows."
-            )
+        if not self.collisions and not self.base_collisions and not self.ripples:
+            if self.base_error:
+                lines.append(
+                    "No declaration name is added by two members and no removed name is still referenced, as far as "
+                    "the text shows; the search for added names already declared elsewhere failed."
+                )
+            else:
+                lines.append(
+                    "No declaration name is added by two members or already declared elsewhere, and no removed name "
+                    "is still referenced, as far as the text shows."
+                )
             return lines
         parts = []
         if self.collisions:
             n = len(self.collisions)
             parts.append(f"{n} name{'s are' if n > 1 else ' is'} added by two or more members")
+        if self.base_collisions:
+            n = len(self.base_collisions)
+            parts.append(
+                f"{n} added name{'s are' if n > 1 else ' is'} already declared in another file at the chain tip "
+                "(the duplicate-declarations audit would reject each)"
+            )
         if self.ripples:
             n = len(self.ripples)
             parts.append(f"{n} removed or renamed name{'s are' if n > 1 else ' is'} still referenced elsewhere")
         lines.append(" and ".join(parts) + ":")
         lines.append("")
-        bullets = [collision_line(r) for r in self.collisions] + [ripple_line(r) for r in self.ripples]
+        bullets = (
+            [collision_line(r) for r in self.collisions]
+            + [base_collision_line(r) for r in self.base_collisions]
+            + [ripple_line(r) for r in self.ripples]
+        )
         lines += bullets[:SECTION_LINES]
         if len(bullets) > SECTION_LINES:
             lines.append(f"- and {len(bullets) - SECTION_LINES} more in `{LISTINGS_DIR}/{COLLISIONS_FILE}`")
@@ -744,8 +865,21 @@ def compute(
                 clone, chain, pool, jobs, declaration_names=declaration_names, edited_prs=edited_prs
             )
             found_collisions = collisions(members)
+            found_base: list[dict] = []
+            base_error = None
+            try:
+                found_base = base_collisions(clone, members, chain[-1].sha, pool) if chain else []
+            except Exception as error:  # the collisions and ripples stand without it
+                base_error = f"{type(error).__name__}: {error}"
             found_ripples = ripples(clone, members, chain[-1].sha, target, pool) if chain else []
-        context = RepairContext(members, found_collisions, found_ripples, time.monotonic() - started)
+        context = RepairContext(
+            members,
+            found_collisions,
+            found_ripples,
+            time.monotonic() - started,
+            base_collisions=found_base,
+            base_error=base_error,
+        )
         write_files(context, worktree)
     except Exception as error:  # the repair runs without this context as it did before
         return RepairContext([], [], [], time.monotonic() - started, error=f"{type(error).__name__}: {error}")

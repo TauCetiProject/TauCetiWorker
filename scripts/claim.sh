@@ -58,7 +58,8 @@ g() { git -C "$GITDIR" "$@"; }
 
 empty_tree() { g hash-object -t tree -w /dev/null; }
 
-# remote_oid REF — current oid of REF on origin, or "" if absent.
+# remote_oid REF — current oid of REF on origin, or "" if absent. Fails (pipefail) when origin
+# cannot be read: an unreachable or refusing GitHub must never read as "nobody holds it".
 remote_oid() { g ls-remote origin "$1" 2>/dev/null | awk 'NR==1{print $1}'; }
 
 # lease_json OID — the JSON lease stored in the orphan commit OID (fetched on demand).
@@ -90,7 +91,7 @@ push_cas() {
     # Concurrent creates can be rejected as "reference already exists". Read
     # the actual lease instead of treating every unfamiliar Git error as an
     # outage: a live peer means ordinary contention, so select other work.
-    cur=$(remote_oid "$1")
+    cur=$(remote_oid "$1") || cur=""
     if [[ -n "$cur" ]]; then
         js=$(lease_json "$cur" "$1")
         owner=$(jq -r '.owner | select(type == "string")' <<<"$js" 2>/dev/null)
@@ -106,9 +107,17 @@ push_delete() { g push --force-with-lease="$1:$2" origin ":$1" >/dev/null 2>&1; 
 cmd_acquire() {
     local key="$1" ttl="${2:-$DEFAULT_TTL}" ref cur js owner exp n
     ref=$(ref_of "$key"); n=$(now); ensure_repo
-    cur=$(remote_oid "$ref")
+    cur=$(remote_oid "$ref") || return 2
     if [[ -n "$cur" ]]; then
-        js=$(lease_json "$cur" "$ref"); owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null)
+        js=$(lease_json "$cur" "$ref")
+        if ! g cat-file -e "$cur" 2>/dev/null; then
+            # Unfetchable: a holder that renewed since ls-remote (the ref moved: a live peer), or
+            # an unreadable origin (unknown, never "expired").
+            local now_oid; now_oid=$(remote_oid "$ref") || return 2
+            [[ "$now_oid" != "$cur" && -n "$now_oid" ]] && return 1
+            return 2
+        fi
+        owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null)
         exp=$(jq -r '.expires_at // 0' <<<"$js" 2>/dev/null)
         if [[ "$owner" != "$WID" && "$exp" =~ ^[0-9]+$ && "$exp" -gt "$n" ]]; then
             return 1   # someone else holds a live lease
@@ -124,7 +133,8 @@ cmd_acquire() {
 cmd_renew() {
     local key="$1" ttl="${2:-$DEFAULT_TTL}" ref cur js owner n
     ref=$(ref_of "$key"); n=$(now); ensure_repo
-    cur=$(remote_oid "$ref"); [[ -z "$cur" ]] && return 1
+    cur=$(remote_oid "$ref") || return 2   # unreadable is not lost: the heartbeat retries
+    [[ -z "$cur" ]] && return 1
     js=$(lease_json "$cur" "$ref"); owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null)
     [[ "$owner" == "$WID" ]] || return 1   # lost / taken over
     local oid; oid=$(build_oid "$(payload "$key" "$((n+ttl))")")

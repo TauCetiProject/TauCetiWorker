@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Cross-forge routing, independent outages, identities and budgets."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import io
 import json
@@ -67,6 +70,32 @@ class Sources(unittest.TestCase):
             os.environ["TAUCETI_FORGEJO_TOKEN_FILE"] = str(link)
             with self.assertRaises(OSError):
                 load_source()
+
+    def test_native_branch_leases_use_the_shared_lease_repository(self):
+        from tauceti_tools import claims
+
+        from tauceti_worker.source_claims import lease
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        self.source.api.repository.side_effect = lambda ref: {"id": 11, "full_name": ref.name}
+        with patch("tauceti_tools.claims.ForgejoGitClaim") as claim, patch.dict(os.environ):
+            os.environ.pop("TAUCETI_FORGEJO_CLAIM_REPO", None)
+            lease(self.source, self.cfg, "branch/5")
+            self.assertEqual(claim.call_args.args[0], self.identity, "other content repositories lease in themselves")
+            tauceti = RepositoryIdentity(RepositoryRef(self.repo.forge, "TauCetiProject/TauCeti"), 1)
+            self.source.identity = tauceti
+            lease(self.source, self.cfg, "branch/5")
+        shared = RepositoryIdentity(RepositoryRef(self.repo.forge, "TauCetiProject/tauceti-claims"), 11)
+        self.assertEqual(claim.call_args.args[0], shared, "as the review engine's leases")
+        self.assertEqual(claim.call_args.kwargs["source"], tauceti, "the key stays qualified by the PR's repository")
+        self.assertEqual(claim.call_args.kwargs["legacy"], tauceti, "old clients' leases in TauCeti are still read")
+        self.assertEqual(claim.call_args.kwargs["cache_base"], self.cfg.state / "claims")
+        claims._lease_repository_ids.clear()
+        self.source.api.repository.side_effect = OSError("unreachable")
+        unavailable = lease(self.source, self.cfg, "branch/5")
+        self.assertEqual(unavailable.acquire(), 2, "an unreachable lease repository is an unavailable lease")
+        self.assertIn("lease repository unavailable", unavailable.last_error)
 
     def test_native_author_claim_uses_shared_github_namespace_resolution(self):
         from tauceti_worker.source_claims import main
@@ -591,7 +620,7 @@ ci="one/project"
                 numbers=(),
                 count_all_roadmaps=True,
             )
-        proof.assert_called_once_with(source, cfg.state, 1, "a" * 40)
+        proof.assert_called_once_with(source, cfg.state, 1, "a" * 40, shared=True)
 
     def test_authoring_has_no_pull_request_for_the_native_source_to_authorize(self):
         worker = self.native_worker()
@@ -837,6 +866,79 @@ ci="one/project"
         self.assertEqual(execute.call_count, 2)
         self.assertEqual(execute.call_args.args[1].only, ["review"])
 
+    def outage_round(self, *, github=None, forgejo=None, new_pr_forge="github"):
+        """Run one multi-source round over fake observations; return the executed (source, stage)."""
+        import contextlib
+
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts
+
+        observations = []
+        if github is not None:
+            observations.append(
+                ("github", SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project")), github)
+            )
+        if forgejo is not None:
+            observations.append(("forgejo", SimpleNamespace(cfg=self.cfg, gh=self.source), forgejo))
+        executed = []
+
+        def execute(worker, opts, prepared_survey):
+            executed.append((next(name for name, w, _ in observations if w is worker), opts.only))
+            return 0
+
+        options = RoundOpts(
+            only=["fix", "review", "roadmap"], agent="auto", work_model="auto", sandbox_host=True, dry_run=True
+        )
+        with (
+            patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": new_pr_forge}),
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+            patch("tauceti_worker.work_units.run_round", side_effect=execute),
+        ):
+            return run_round(None, options, use_fleet_focus=False), executed
+
+    def forgejo_without_refs(self):
+        # The observed outage: the native inventory lists PRs whose head SHA is empty.
+        return self.native_survey([self.row(head="")])
+
+    def github_with_fix(self):
+        survey = Survey(worker_id="test")
+        survey.kind("fix").actionable.append(Candidate(1, "a" * 40))
+        return survey
+
+    def test_mixed_worker_continues_github_work_through_a_forgejo_outage(self):
+        down = self.forgejo_without_refs()
+        self.assertTrue(down.github_failed)
+        self.assertEqual(down.dependency_wait["dependency"], "source-forge")
+        self.assertEqual(self.outage_round(github=self.github_with_fix(), forgejo=down), (0, [("github", ["fix"])]))
+
+    def test_mixed_worker_continues_forgejo_work_through_a_github_outage(self):
+        down = Survey(worker_id="test", github_failed=True)
+        down.errors.append("GitHub discovery unavailable (Die)")
+        native = Survey(worker_id="test")
+        native.reviewable.actionable.append(Candidate(2, "b" * 40))
+        result = self.outage_round(github=down, forgejo=native, new_pr_forge="forgejo")
+        self.assertEqual(result, (0, [("forgejo", ["review"])]))
+
+    def test_partial_inventory_waits_instead_of_authoring(self):
+        # Open Forgejo PRs' targets are unknown, so new GitHub authoring could duplicate them.
+        from tauceti_worker.config import SharedStateUnavailable
+
+        with self.assertRaises(SharedStateUnavailable) as raised:
+            self.outage_round(github=Survey(worker_id="test"), forgejo=self.forgejo_without_refs())
+        self.assertEqual(raised.exception.dependency, "source-forge")
+
+    def test_single_source_outage_still_waits(self):
+        from tauceti_worker.config import NoProgress, SharedStateUnavailable
+
+        with self.assertRaises(SharedStateUnavailable) as raised:
+            self.outage_round(forgejo=self.forgejo_without_refs(), new_pr_forge="forgejo")
+        self.assertEqual(raised.exception.dependency, "source-forge")
+        self.assertIn("inventory_projection", str(raised.exception))
+        down = Survey(worker_id="test", github_failed=True)
+        with self.assertRaisesRegex(NoProgress, "all selected source surveys are unavailable"):
+            self.outage_round(github=down)
+
     def test_rereviews_on_either_source_come_before_any_fix(self):
         import contextlib
 
@@ -862,6 +964,32 @@ ci="one/project"
             self.assertEqual(run_round(None, options), 0)
         tiers = [(call.args[1].only, call.args[1].landing_tier) for call in execute.call_args_list]
         self.assertEqual(tiers, [(["review"], 1), (["fix"], 2), (["review"], 3)])
+
+    def test_a_contributors_forgejo_first_review_comes_before_forgejo_fixes(self):
+        # Regression: a Forgejo first review of another author's PR was offered only after every
+        # Forgejo fix. The fleet always has a fix left, so contributors' PRs were never reviewed.
+        import contextlib
+
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts
+
+        observations = self.observations([], [])
+        forgejo = observations[1][2]
+        forgejo.needs_fix.actionable.append(Candidate(1, "a" * 40))
+        forgejo.reviewable.actionable.append(Candidate(2, "b" * 40, native_review=True))
+        for _, worker, _ in observations:
+            worker.cfg = self.cfg
+        options = RoundOpts(only=["fix", "review"], agent="auto", work_model="auto", sandbox_host=True, dry_run=True)
+        with (
+            patch.dict(os.environ, {"TAUCETI_PREFER_FORGE": "forgejo"}),
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+            patch("tauceti_worker.work_units.run_round", return_value=0) as execute,
+        ):
+            self.assertEqual(run_round(None, options), 0)
+        selected = execute.call_args.args[1]
+        self.assertIs(execute.call_args.args[0], observations[1][1])
+        self.assertEqual((selected.only, selected.landing_tier), (["review"], 1))
 
     def test_a_forge_preference_walks_that_forges_landing_tiers_first(self):
         import contextlib
@@ -1116,6 +1244,217 @@ ci="one/project"
                 ("github", ["review"], 3),
             ],
         )
+
+    def test_priority_reviews_lead_on_either_forge_and_wait_out_a_publication_backoff(self):
+        import contextlib
+
+        from tauceti_worker.config import ClaimCollision
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts
+
+        def walk(backoff):
+            observations = self.observations([], [])
+            github, forgejo = observations[0][2], observations[1][2]
+            github.rebaseable.actionable.append(Candidate(1, "a" * 40))
+            github.reviewable.actionable.append(Candidate(2, "b" * 40, priority=True))
+            github.reviewable.actionable.append(Candidate(3, "c" * 40, rereview=True))
+            github.needs_fix.actionable.append(Candidate(2, "b" * 40))
+            forgejo.reviewable.actionable.append(Candidate(4, "d" * 40, rereview=True))
+            forgejo.reviewable.actionable.append(Candidate(5, "e" * 40, priority=True))
+            for _, worker, _ in observations:
+                worker.cfg = self.cfg
+            options = RoundOpts(
+                only=["rebase", "fix", "review"], agent="auto", work_model="auto", sandbox_host=True, dry_run=True
+            )
+            with (
+                patch("tauceti_worker.multi_source.collect", return_value=observations),
+                patch("tauceti_worker.multi_source.random.shuffle"),
+                patch("tauceti_worker.github_transport.publication_backoff", return_value=backoff),
+                patch("tauceti_worker.review_app.publication_backoff", return_value=0.0),
+                patch("tauceti_worker.review_app.routes", return_value=False),
+                patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+                patch("tauceti_worker.work_units.run_round", side_effect=ClaimCollision("x")) as execute,
+            ):
+                for name in ("TAUCETI_PREFER_FORGE", "TAUCETI_REVIEW_FIRST"):
+                    os.environ.pop(name, None)
+                with self.assertRaises(ClaimCollision):
+                    run_round(None, options)
+            return [
+                (
+                    "github" if call.args[0] is observations[0][1] else "forgejo",
+                    call.args[1].only,
+                    call.args[1].landing_tier,
+                    sorted(c.pr for c in call.kwargs["prepared_survey"].reviewable.actionable),
+                )
+                for call in execute.call_args_list
+            ]
+
+        # Priority reviews on both forges come first; the priority PR's fix keeps its tier.
+        self.assertEqual(
+            [step[:3] for step in walk(0.0)],
+            [
+                ("github", ["review"], 0),
+                ("forgejo", ["review"], 0),
+                ("github", ["rebase", "review"], 1),
+                ("forgejo", ["review"], 1),
+                ("github", ["fix"], 2),
+            ],
+        )
+        # While the account's publication backs off, GitHub's priority review waits like any other
+        # GitHub review, Forgejo's keeps its lead, and the waiting priority review is offered first.
+        backing_off = walk(600.0)
+        self.assertEqual(
+            [step[:3] for step in backing_off],
+            [
+                ("forgejo", ["review"], 0),
+                ("github", ["rebase"], 1),
+                ("forgejo", ["review"], 1),
+                ("github", ["fix"], 2),
+                ("github", ["review"], 0),
+                ("github", ["review"], 1),
+            ],
+        )
+        self.assertEqual(backing_off[-2][3], [2, 3])  # the waiting reviews; tier 0 selects #2
+
+    def test_a_bump_repair_on_either_forge_precedes_every_priority_review(self):
+        import contextlib
+
+        from tauceti_worker.config import ClaimCollision
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts
+
+        observations = self.observations([], [])
+        github, forgejo = observations[0][2], observations[1][2]
+        github.rebaseable.actionable.append(Candidate(1, "a" * 40))  # an automatic bump's rebase
+        github.reviewable.actionable.append(Candidate(1, "a" * 40))  # and its review
+        forgejo.reviewable.actionable.append(Candidate(2, "b" * 40, priority=True))
+        for _, worker, _ in observations:
+            worker.cfg = self.cfg
+        options = RoundOpts(only=["rebase", "review"], agent="auto", work_model="auto", sandbox_host=True, dry_run=True)
+        for order in (observations, observations[::-1]):  # whichever source the shuffle puts first
+            with (
+                patch("tauceti_worker.multi_source.collect", return_value=list(order)),
+                patch("tauceti_worker.multi_source.random.shuffle"),
+                patch("tauceti_worker.survey.bump_prs", side_effect=lambda sv: {1} if sv is github else set()),
+                patch("tauceti_worker.github_transport.publication_backoff", return_value=0.0),
+                patch("tauceti_worker.review_app.publication_backoff", return_value=0.0),
+                patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+                patch("tauceti_worker.work_units.run_round", side_effect=ClaimCollision("x")) as execute,
+            ):
+                with self.assertRaises(ClaimCollision):
+                    run_round(None, options)
+            steps = [
+                ("github" if call.args[0] is observations[0][1] else "forgejo", call.args[1].only)
+                for call in execute.call_args_list
+            ]
+            self.assertEqual(steps[0], ("github", ["rebase"]))
+            self.assertEqual(sorted(steps[1:]), [("forgejo", ["review"]), ("github", ["review"])])
+
+    def test_a_focus_slot_takes_priority_reviews_outside_its_area_first(self):
+        import contextlib
+
+        from tauceti_worker.config import ClaimCollision
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts
+
+        def walk(claimable):
+            focused, everywhere = self.observations([], []), self.observations([], [])
+            focused[0][2].needs_fix.actionable.append(Candidate(1, "a" * 40))
+            everywhere[0][2].needs_fix.actionable.append(Candidate(3, "c" * 40))
+            everywhere[1][2].reviewable.actionable.append(Candidate(2, "b" * 40, priority=True))
+            for _, worker, _ in focused + everywhere:
+                worker.cfg = self.cfg
+            options = RoundOpts(
+                only=["fix", "review"], agent="auto", work_model="auto", sandbox_host=True, dry_run=True
+            )
+            surveys = []
+
+            def collect(w, opts, *, use_fleet_focus=True, display=False):
+                surveys.append(use_fleet_focus)
+                return everywhere if not use_fleet_focus else focused
+
+            def execute(worker, selected, prepared_survey):
+                if prepared_survey.reviewable.actionable and not claimable:
+                    raise ClaimCollision("x")
+                return 0
+
+            with (
+                patch.dict(os.environ, {"TAUCETI_PRIORITY_LABELS": "grh"}),
+                patch("tauceti_worker.multi_source._focus_slot", return_value=True),
+                patch("tauceti_worker.multi_source.collect", side_effect=collect),
+                patch("tauceti_worker.multi_source.random.shuffle"),
+                patch("tauceti_worker.github_transport.publication_backoff", return_value=0.0),
+                patch("tauceti_worker.review_app.publication_backoff", return_value=0.0),
+                patch("tauceti_worker.account_pressure.count_account", return_value={"github": 0, "forgejo": 0}),
+                patch("tauceti_worker.account_pressure.report"),
+                patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+                patch("tauceti_worker.work_units.run_round", side_effect=execute) as ran,
+            ):
+                self.assertEqual(run_round(None, options), 0)
+            return (
+                surveys,
+                [
+                    (call.args[1].only, call.args[1].landing_tier, call.kwargs["prepared_survey"])
+                    for call in ran.call_args_list
+                ],
+                focused,
+                everywhere,
+            )
+
+        surveys, calls, focused, everywhere = walk(True)
+        # The unfocused pass offers only the leading tier: the priority review, not the global fix.
+        self.assertEqual(surveys, [False])
+        self.assertEqual([(only, tier) for only, tier, _ in calls], [(["review"], 0)])
+        self.assertIs(calls[0][2], everywhere[1][2])
+        # Nothing claimable there: the round goes on to the focus area's own work.
+        surveys, calls, focused, everywhere = walk(False)
+        self.assertEqual(surveys, [False, True])
+        self.assertEqual([(only, tier) for only, tier, _ in calls], [(["review"], 0), (["fix"], 2)])
+        self.assertIs(calls[1][2], focused[0][2])
+
+    def test_the_fractional_focus_slot_counts_as_focused_without_its_draw(self):
+        import time
+
+        from tauceti_worker.fleet_capacity import roadmap_focus
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        policy = Path(directory.name) / "admission.json"
+        policy.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "expires_at": time.time() + 20,
+                    "workers": [],
+                    "roadmap_focus": {
+                        "areas": ["PDE"],
+                        "workers": [],
+                        "fractional_worker": "w7",
+                        "fractional_percent": 1,
+                    },
+                }
+            )
+        )
+        env = {"TAUCETI_FLEET_ADMISSION_FILE": str(policy)}
+        with patch("tauceti_worker.fleet_capacity.random.randrange", return_value=99):
+            self.assertEqual(roadmap_focus("w7", env=env), [])
+            self.assertEqual(roadmap_focus("w7", env=env, draw=False), ["PDE"])
+        self.assertEqual(roadmap_focus("w8", env=env, draw=False), [])
+
+    def test_priority_labels_are_comma_separated_and_case_insensitive(self):
+        from tauceti_worker.survey import has_priority_label, priority_labels
+
+        pr = PRInfo.from_json({"number": 1, "headRefOid": "a" * 40, "labels": [{"name": "High Priority"}]})
+        for value, expected in (
+            ("high priority, grh", True),
+            ("GRH,,high", False),
+            ("", False),
+            (" , ", False),
+        ):
+            with patch.dict(os.environ, {"TAUCETI_PRIORITY_LABELS": value}):
+                self.assertEqual(has_priority_label(pr), expected, value)
+        with patch.dict(os.environ, {"TAUCETI_PRIORITY_LABELS": " GRH , high priority "}):
+            self.assertEqual(priority_labels(), frozenset({"grh", "high priority"}))
 
     def test_publication_backoff_reads_the_accounts_rejection_window(self):
         import json
@@ -1646,7 +1985,7 @@ ci="one/project"
             count_all_roadmaps=True,
         )
         self.assertEqual([candidate.pr for candidate in result.reviewable.suppressed], [1])
-        self.assertEqual(result.review_stuck, [])
+        self.assertEqual(result.review_capped, [])
 
     def test_shared_preparation_failure_does_not_consume_inference_error_allowance(self):
         from tauceti_worker.config import NoProgress

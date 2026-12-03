@@ -112,10 +112,11 @@ private Forgejo token-file configuration. Source changes wait for the worker's
 current round to finish; other workers retain their running processes and settings.
 
 A both-source worker offers existing PR work by closeness to landing across both
-forges. A first review of the worker's own Forgejo PR (one its account authored,
-not an adopted author's) counts as close to landing as a re-review: both kinds are
-drawn together in one age-weighted random order, ahead of fixes, so neither starves
-the other. Set `prefer_forge = "github"` (or `"forgejo"`, or `--prefer-forge` for
+forges. Every review of a Forgejo PR, whoever authored it, counts as close to
+landing as a re-review, including a first review and a retry at a head whose
+review errored. All of them are drawn in one age-weighted random order, ahead of
+fixes, so neither kind starves the other. (Forgejo always has a fix left, so a
+Forgejo review offered after the fixes would never run.) Set `prefer_forge = "github"` (or `"forgejo"`, or `--prefer-forge` for
 `tauceti work`) to offer that forge's rebases, re-reviews, fixes and first reviews
 before any of the other forge's. Automatic bumps still come first and overlap work
 last on either forge, and the worker falls back to the other forge when its
@@ -129,6 +130,23 @@ inside each step, and the worker falls back to the normal landing order (rebases
 rest) when no review is claimable. A few review-first workers keep approvals flowing into
 the queue while the rest of the pool works through long conflict rebases.
 
+Set `TAUCETI_PRIORITY_LABELS` in a worker's environment to a comma-separated list of labels
+(case-insensitive, for example `grh`) to have every worker review PRs carrying one of them before
+any other PR work, on either forge. On a fleet host, `tauceti-fleet workers HOST --env
+TAUCETI_PRIORITY_LABELS=grh` sets it for every worker and `--unset-env TAUCETI_PRIORITY_LABELS`
+switches it off; empty means off. Label names may contain spaces. Those reviews share the
+automatic bumps' lead (a bump's rebase or repair on either forge still comes first), skip the
+previous reviewer's first-refusal window and the review throttles, and on Forgejo their review
+state is refreshed first. A roadmap focus slot first looks across every area for that leading
+work (bump work and priority reviews) and returns to its focus area when none is claimable.
+Everything else that
+guards a review still applies: the build must be green, one worker claims each head, an
+unchanged head is not reviewed again, a review that errors backs off, and contest replies are
+still answered. Only reviews move: fixes, CI repairs and rebases of a priority PR keep their
+usual place, so the fleet does not race other agents pushing to it. Labels are read with each
+round's survey (GitHub's shared state takes label changes from webhooks), so a newly labelled
+PR is picked up by the next worker to start a round.
+
 Each host remembers which heads of a PR review sent back for a fix. Once review has
 sent back 6 earlier heads of a PR on a host and asks for changes again, the next worker
 there that confirms the fix on the live PR closes the PR instead of fixing it, if the
@@ -138,11 +156,19 @@ PR the fleet fixes, such as a contributor's, stays open, and the host stops offe
 fix rounds. The count is per host, so a PR fixed on several hosts can take more rounds
 before it closes.
 
+A review that errors without completing a review (the engine cannot produce one) is
+retried with a back-off: an hour after the first error, doubling after each further one.
+After 6 errors on a host, the next worker there closes the PR if the fleet maintains it,
+with a comment that quotes the allow-listed failure categories, keeps the branch and
+offers the `keep` label. Any other PR just gets no more review rounds from that host. A
+completed review resets the count. No tracking issue is filed.
+
 While GitHub is rejecting the account's comments and the host's publication pacer is
 backing off, a both-source worker offers GitHub reviews after all its other work,
 including review-first workers. A review started then would finish its model work and
 then wait, holding its slot, until GitHub accepted its comments again. Automatic bump
 reviews keep their lead, and the review is still offered when nothing else is claimable.
+Priority-labelled reviews wait too, and come first among the waiting reviews.
 
 ## Locally verified publications
 
@@ -154,9 +180,15 @@ Pin changes, infrastructure changes and full-lint/lint-repair requests do not
 qualify. This is the same eligibility check for GitHub and Forgejo.
 
 Both forges use the same add-label flow through their source adapters; no picker
-or separate status publication is required. Provision the `self-tested`
-repository label on Forgejo before enabling this route. This rollout does not
-change publisher grants.
+or separate status publication is required. On Forgejo a contributor fleet's
+account (the `contributor-fleets` team) has no write on the pull-requests unit,
+so Forgejo refuses its label edit with HTTP 403. The worker then asks instead,
+as on GitHub: if its account is the PR's author it posts a standalone
+`self-tested` comment, and the queue's publisher applies the label (see
+docs/queue/mixed-sources.md). After one refusal the worker goes straight to the
+comment, and it does not post again while its own request is under an hour old.
+Agents get the same instruction. This route does not change any
+team's permissions.
 
 The label is a persistent author declaration. Keep it through fix/rebase pushes
 after successful verification; remove it when verification fails or is
@@ -321,7 +353,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | --- | --- | --- | --- |
 | `id` | string | required | `[a-z0-9-]+`, at most 40 characters; namespaces the worker's state, checkout, review store, and logs |
 | `enabled` | bool | `true` | Desired running state. `false` stops the worker without forgetting it |
-| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `kiro`, `deepseek`, or `minimax` |
+| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax` |
 | `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token |
 | `max_open_prs` | positive integer | `32` | Open-PR cutoff for roadmap authoring. CLI `--max-open-prs` and `TAUCETI_MAX_OPEN_PRS` also configure it. Science-account workers use `128`. |
 | `github_state_url` | string | public Tau Ceti mirror | Shared GitHub state service. Clients use its newest available data, with direct fallback on unavailable coverage or transport. See [service operations](../services/github-state/README.md). |
@@ -341,9 +373,9 @@ other top-level key is an error, as is any unrecognized field inside a
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
-| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, or Kiro. Requires an explicit `agent` |
+| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, or Kiro. Requires an explicit `agent` |
 | `pace` | string | unset | Pacing curve as `time%:budget%` points, for example `0:10,50:70,90:90`; rejected by `apply --check` if malformed |
-| `pace_claude`, `pace_codex` | string | unset | Pacing curve for that provider's windows only, in the form `pace` takes and checked the same way. A provider without one follows `pace`; meant for an `auto` worker whose two subscriptions should be spent at different rates |
+| `pace_claude`, `pace_codex`, `pace_agy` | string | unset | Pacing curve for that provider's windows only, in the form `pace` takes and checked the same way. A provider without one follows `pace` |
 | `stream` | bool | `false` | Keep the agent transcript in the console log instead of a separate file |
 | `isolate_home` | bool | `false` | Force credential isolation for the id `default`; every other id already enables it |
 | `restart` | string | `"always"` | `always` after any exit, `on-failure` after a nonzero exit, or `never`; explicit restart and re-enable still work |
@@ -472,7 +504,11 @@ Full-project verification and Lake's build-input invalidation remain enabled.
 Each preparation decodes the fresh download mappings once and reuses them through transfer
 and expansion. Private metadata is checked again on the next preparation; there is no
 persistent readiness marker. Hydration writes only changed mappings and missing artifacts.
-Archive seeding skips duplicates, and an archive removed concurrently by pool collection
+Archive seeding links only the archives named by a few pooled revision maps: the nearest
+two on each history walk the fetch makes (from `HEAD` and from the base branch) and the four
+newest. Without git history or any such map it links every pool archive, as before. Lake
+still selects the revision; an archive the hints miss is a download, never a wrong output.
+Seeding skips duplicates, and an archive removed concurrently by pool collection
 is an individual cache miss for Lake to fetch. Native fetch arguments and Mathlib snapshot
 keys/inventory checks are unchanged.
 
@@ -484,6 +520,15 @@ preparation therefore removes each such module's trace (and its `.hash` sidecars
 restores CI's outputs by hard link. Modules CI has not published are the agent's own work and
 are left alone. The receipt counts `ci_disagreeing_traces`, `ci_disagreeing_removed` and
 `ci_disagreeing_skipped` (deferred because a file was busy).
+
+Agents do not fetch TauCeti's cache themselves. Run with the worker's private `LAKE_CACHE_DIR`,
+`lake cache get` would rewrite every mapping preparation expanded back to its archive, Lake would
+unpack a private copy of each module it then builds, and the next preparation would rewrite the
+mappings again. Once preparation has fetched for the checkout and current main, the agent gets
+`TAUCETI_PR_CACHE_INSTALLED=1`, and its `lake` wrapper (`scripts/lake-guard.py`) answers
+`lake cache get` as done without running Lake. A round whose workspace the worker could not load
+(left to the agent to repair) gets no marker, and the agent's own fetch runs as before. Outputs a
+rebase needs from a main commit newer than preparation's are built locally.
 
 #### Waiting for a matching TauCeti cache
 
@@ -540,17 +585,60 @@ The pool defaults to `~/.cache/tauceti/builds` under the login user's home. Conf
 cache overrides are preserved. Only directories carrying a valid TauCeti ownership record
 are collected; an arbitrary nonempty directory is never adopted or deleted.
 
-Every round works in its own linked worktree (a host opts out with `TAUCETI_ROUND_WORKTREES=0` in
+Every round works in a linked worktree (a host opts out with `TAUCETI_ROUND_WORKTREES=0` in
 its `workers.toml` `env` table) of one bare host clone,
 `<state>/host-repositories/TauCeti.git` (override with `TAUCETI_HOST_REPOSITORIES`). The worktree
-sits at the worker's usual checkout path, detached at `origin/main`; the host clone is fetched at
-most once a minute under `host-repositories/TauCeti.lock`. At round end the worktree is removed
-with anything unpushed in it; its `.lake` waits beside it as `checkout.lake-between-rounds`. A
-crashed round's worktree is removed by the next round on the host once its worker's round lock is
-free. On its first round each worker deletes its old permanent checkout. Shared Git config that could run code for every
+sits at the worker's usual checkout path, detached at `origin/main`. Each worker keeps its worktree
+(one per host clone it uses) across rounds. Under `host-repositories/TauCeti.lock` a round only
+fetches the host clone (at most once a minute), repairs its config and, on a worker's first round,
+adds the worktree. Outside the lock it then resets its own worktree, trusting nothing the last round
+left. The worktree's `.git` and its registration in the host clone must name each other. Git state
+a killed round left goes (a stale `index.lock`, a rebase, merge, cherry-pick or bisect in progress,
+a merge autostash, a sparse-checkout file). Every nested `.git` goes. So does every file whose
+inode changed after the last reset (by ctime, which cannot be set back; each reset's time is kept
+in `<state>/worktree-resets.json`). Then a forced detached checkout of `origin/main` writes only
+the files that differ, and every untracked or ignored file except `.lake` is deleted. An index
+that marks files skip-worktree or assume-unchanged, or a tree with no reset on record, is rebuilt
+from `origin/main` instead, writing every file. Sparse-checkout settings in the shared config are
+cleared with the other unsafe keys. A `.lake` that is not a real directory is removed, never
+followed. A worktree that cannot be reset is removed and added afresh under the lock; if Git
+cannot find its registration, the directory is deleted and the registration pruned. Anything unpushed is
+discarded by the worker's next reset. The log line `worktrees: reset` or `worktrees: added` gives
+the host lock wait and the total preparation time. On its first round each worker deletes its old
+permanent checkout. Shared Git config that could run code for every
 round (hooks, fsmonitor, filters, aliases, credential and URL rewrites, includes) is cleared at each
-round. Turning the flag off again is safe: the next round finds a worktree of a clone it does not
-manage, removes it, and clones an ordinary checkout as before.
+round. A retired worker's worktree is deleted with its other state by retention, and the next round
+on the host prunes Git's record of it; that includes its per-source checkouts
+(`<state>/sources/<id>/checkout`), whose caches retention now also evicts under storage pressure.
+Set `TAUCETI_PERSISTENT_WORKTREES` the same way for every worker of a host: a worker with it off
+removes other workers' idle worktrees as crashed ones (their next round adds them again).
+
+`TAUCETI_PERSISTENT_WORKTREES=0` returns to a fresh worktree per round: the worktree is removed at
+round end with anything unpushed in it, its `.lake` waits beside it as
+`checkout.lake-between-rounds`, and a crashed round's worktree is removed by the next round on the
+host once its worker's round lock is free. Turning `TAUCETI_ROUND_WORKTREES` off again is safe: the
+next round finds a worktree of a clone it does not manage, removes it, and clones an ordinary
+checkout as before.
+
+Each TauCeti build output is stored once per host as a canonical object that every checkout hard
+links. Before the agent starts, a round only checks that hard links work in the agent's namespace;
+if they do not, the agent is not started, because Lake would silently copy. After the agent exits,
+the round only confirms that no Lake or Lean process still names the checkout and leaves the
+relinking to the between-rounds pass. Where no such pass will follow (it is turned off, or the
+round did not take the build-tree lock), the round relinks what its agent built itself
+(`TAUCETI_RELINK_BUDGET_S`, default 180 s). The full pass,
+which also sweeps the worker's private Lake store and deletes setup files, runs between rounds in a
+child of the worker's loop, on the `.lake` the round left (in place, or parked beside a removed per-round worktree). It
+runs at `nice` 10 for at most `TAUCETI_BACKGROUND_RELINK_BUDGET_S` (default 900 s) and resumes from
+its cursor next time. It holds `<state>/build-tree.lock` while it works. The next round takes that
+lock before it prepares any checkout: it asks the pass to stop at its next file, and kills it after
+20 s. Retention takes the same lock before deleting the worker's caches.
+`TAUCETI_BACKGROUND_RELINK=0` turns the between-rounds pass off, leaving only the round-end pass.
+It runs only on Linux. A round marks its tree in use (`.lake/.tauceti-round-in-progress`) before
+its agent starts, and its round-end pass clears the mark once the agent's processes are gone. A
+round that is killed, or whose agent's cleanup is incomplete, leaves the mark: no between-rounds
+pass touches that tree, and the next round runs the full pass before its agent, as rounds did
+before.
 
 The collector measures allocated bytes across shared and worker-private caches, counting
 hard-linked inodes once. Its eviction target defaults to 25% of filesystem capacity;
@@ -564,6 +652,30 @@ build tree warm, and has a 12-hour per-worker cooldown. Live build artifacts are
 a target larger than the reclaimable data does not trigger a fleet-wide cache wipe.
 Mathlib's own `cache clean` runs at most daily in the private archive store, removing stale links
 for dependency trees no longer in use so those archives cannot be perpetually re-promoted.
+
+### Capping each worker's Lake store
+
+Lake never evicts from its artifact store, and a worker's store is private (it is not safe to
+share: Lake rewrites `outputs/` mappings in place, and other workers must not restore a PR's
+outputs another worker's agent built). Most of a store is hard links into the host's build pool,
+which cost nothing, but the rest grows: outputs Lake copied because a hard link could not cross the
+shared-Mathlib overlay, what agents built, and pool artifacts the pool has since evicted, which the
+store's links keep on disk. On a host whose disk is shared with other work, set a cap:
+
+```json
+{"cap_gib": 12}
+```
+
+in `lake-store.json` in the workers state directory (`~/.local/state/tauceti/workers/` on Linux),
+or `TAUCETI_LAKE_STORE_CAP_GIB` in the environment, which overrides the file; `0` or `off` means no
+cap, the default. At a round boundary, at most every 30 minutes, retention measures the bytes of
+inodes whose every link lies in the worker's default store (what deleting it would free), in a walk
+bounded to 60 seconds. Past the cap, it deletes the store as the pressure path does, keeping the
+warm build tree; the next preparation links the pool's artifacts back in. The result is recorded in
+`<worker state>/lake-store-size.json`. `lake-store` and `round-storage` are reserved worker ids,
+so these policy files are never listed as workers. An operator-supplied `LAKE_CACHE_DIR` is never
+measured or deleted. The cap bounds the store between rounds, not within one: a cold worker's first
+round can still write several GiB before the next boundary.
 
 Below 5% free space, new rounds enter `waiting-storage`, without consuming repair attempts
 or escalating failure backoff. Existing rounds continue; admission resumes automatically above
@@ -650,9 +762,9 @@ entry with `enabled = true`.
 | `--extra-roadmap-prompt TEXT` | `extra_roadmap_prompt` |
 | `--source PATH_OR_URL` | `source`; also requires `roadmap` in `--only` and a non-empty `--roadmap-only` |
 | `--author-model MODEL` | `author_model` |
-| `--author-effort EFFORT` | `author_effort`; Codex, Claude, or Kiro only |
+| `--author-effort EFFORT` | `author_effort`; Codex, Claude, Antigravity, or Kiro only |
 | `--pace CURVE` | `pace` |
-| `--pace-claude CURVE`, `--pace-codex CURVE` | `pace_claude`, `pace_codex` |
+| `--pace-claude CURVE`, `--pace-codex CURVE`, `--pace-agy CURVE` | `pace_claude`, `pace_codex`, `pace_agy` |
 | `--stream` | `stream` |
 | `--isolate-home` | `isolate_home`; useful when the id is `default` |
 
@@ -896,7 +1008,14 @@ and for at most 15 minutes, unless the systemd timer installed by `workers
 service install` already collects that data root. The collector expires logs
 and verification runs older than three days, idle checkouts, and shared build
 pools, and deletes the data roots of earlier installations once no worker or
-round holds their locks. It also deletes, for every worker and at every round
+round holds their locks. Sizing the shared build pools means stating every file
+in them and in every worker's build trees, so the collector does that at most
+every 12 hours, or at once when free space nears its target or the pools may
+have reached their cap; runs in between estimate the pools' size from that
+inventory and the disk's growth since, and keep any expired pool entry that a
+checkout still links until the next full inventory. With the systemd service
+installed, rounds start it at most every 20 minutes, and every 5 minutes while
+disk headroom is low. It also deletes, for every worker and at every round
 start, the recovery records, retained checkouts, cleanup queues, verification
 checkpoints and continuation state that older releases kept: rounds are
 all-or-nothing, so this legacy data is deleted, never migrated.

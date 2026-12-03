@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -22,7 +23,7 @@ from .config import (
 from .constants import ALLOWED_TASKS, KIND_BY_NAME, KIND_KEYS, TAUCETI
 from .github import GitHub
 from .paths import entry_cmd
-from .quota import Quota, _read_json_file, quota_line
+from .quota import Provider, Quota, _read_json_file, quota_line
 from .review_state import ReviewState
 from .survey import Candidate, Counters, Survey, survey
 from .worker_manager import (
@@ -258,7 +259,7 @@ def _dashboard_app(cfg, loader=None):
     from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static
     from textual.widgets.option_list import Option
 
-    MODELS = ["auto", "codex", "claude", "kiro", "deepseek", "minimax"]
+    MODELS = ["auto", "codex", "claude", "agy", "kiro", "deepseek", "minimax"]
 
     class WorkGrid(DataTable):
         # Never take focus: the App owns ↑/↓/←/→ (move + expand/collapse). If the table grabbed focus
@@ -270,6 +271,11 @@ def _dashboard_app(cfg, loader=None):
         gh = GitHub()
         sv = dashboard_survey(cfg, gh)
         _, q = Quota(cfg).choose(None)
+        if shutil.which("agy"):
+            try:
+                q["agy"] = Quota(cfg).agy()
+            except Exception as e:
+                q["agy"] = Provider("agy", False, None, error=str(e))
         areas = roadmap_areas(gh)  # [] on failure; the area picker falls back to free text
         return sv, q, areas
 

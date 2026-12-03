@@ -43,6 +43,36 @@ an edited comment. Evidence neither shows is rechecked
 `forgejo_recheck_seconds` (default 6 hours) after a PR's last evaluation. The
 runtime setting `forgejo_recent_listing` (default true) turns the recent
 listings and the comment feed off.
+In `admit` mode the comment feed also carries `self-tested` requests, read as
+TauCeti's GitHub `labels-from-comments` workflow reads them: a standalone,
+unindented `self-tested` or `-self-tested` line, the last one winning, in a
+comment created since the feed's last position and never edited (the feed shows
+only the current body, so an edited comment is not a request; repost instead),
+and never in a review scoreboard. Each such comment becomes one
+`self_tested_request` outbox entry, keyed by the comment, which applies or
+removes the label as the queue's publisher only if the commenter is the PR's
+current author, and adds it only while the PR is open. The queue records each
+commenter's newest request per PR, so an older entry performed later (a retry,
+or a comment the feed found late) reports `superseded` and changes nothing. This is how a contributor fleet, whose account cannot edit
+Forgejo labels, declares local verification.
+With `forgejo_commands_enabled` on (default off, decision 263), the comment feed also carries
+queue commands: a comment created since the feed's last position, never edited, not a
+scoreboard and not from the queue's own account (`publisher_id`), with a `gerat ...` or
+`bors ...` line as `commands.parse` reads it on GitHub. Each becomes one `queue_command`
+outbox entry keyed by the comment, so a comment read again or edited later never runs twice.
+The entry reads the live PR and the commenter's permission before any effect, so a failed read
+retries cleanly; once effects start it is marked started and never runs again, even if its reply
+fails. An entry older than a command on the same PR that has already run reports `superseded`
+and does nothing, so a retry can never undo a newer command.
+Performing it runs the comment through `commands.run_comment` exactly as a GitHub comment is
+run, with the same replies. The permission is the commenter's Forgejo repository permission,
+read by the account ID the comment carries (`ForgejoSourceAdapter.repository_permission`), never
+by a GitHub login of the same name: `write`, `admin` or `owner` may approve, unapprove and set
+priority, and `admin` or `owner` counts as a repository admin (emergency requests, and the
+merge base recorded with an admin approval). An approval made this way is a person's approval
+(`issue_comment` evidence) like one made on GitHub. It still cannot carry a Forgejo PR outside
+the native path policy into a batch: such a PR waits, as before, with
+`require GitHub primary and a GitHub-only batch`; open those changes on GitHub.
 Because mixed
 landing freezes a contribution at admission, an approved Forgejo input is read
 once more just before it joins a batch: unless the PR still shows the listed
