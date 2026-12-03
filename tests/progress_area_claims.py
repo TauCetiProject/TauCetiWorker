@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""A progress round holds `progress` while it chooses and `progress-report/<roadmap>` while it writes."""
+
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tauceti_worker import work_units as wu
+
+NEW = "b" * 40
+FACTS = {"docs_sha": NEW, "to_sha": NEW, "declarations": []}
+
+
+def plan_for(area):
+    return {"roadmap": area, "from_sha": "c" * 40, "to_sha": NEW, "prs": [1]}
+
+
+class Scripted:
+    """claim.sh with its verdicts scripted: `calls` is every (subcommand, key)."""
+
+    def __init__(self, verdicts=None, listing=""):
+        self.verdicts, self.listing, self.calls = dict(verdicts or {}), listing, []
+
+    def __call__(self, argv, **kwargs):
+        sub, key = argv[1], argv[2] if len(argv) > 2 else ""
+        if argv[0] != wu.CLAIM_SH:
+            return subprocess.CompletedProcess(argv, 0)  # the roadmap clone's fetch
+        self.calls.append((sub, key))
+        if sub == "list":
+            return subprocess.CompletedProcess(argv, 0, self.listing, "")
+        return subprocess.CompletedProcess(argv, self.verdicts.get((sub, key), 0))
+
+
+class ExchangeTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {"CLAIM_REPO": "fixture/claims"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def choosing(self, **kwargs):
+        script = Scripted(**kwargs)
+        run = patch.object(wu.subprocess, "run", side_effect=script)
+        run.start()
+        self.addCleanup(run.stop)
+        claim = wu._ProgressClaim()
+        self.assertEqual(claim.acquire("progress"), 0)
+        script.calls.clear()
+        return claim, script
+
+    def test_the_roadmaps_lease_is_taken_before_progress_is_released(self):
+        claim, script = self.choosing()
+        self.assertEqual(claim.narrow("Alpha"), 0)
+        self.assertEqual(script.calls, [("acquire", "progress-report/Alpha"), ("release", "progress")])
+        self.assertEqual(claim.narrow("Alpha"), 0)  # a replan that names the same roadmap
+        self.assertEqual(len(script.calls), 2)
+        claim.release()
+        self.assertEqual(script.calls[-1], ("release", "progress-report/Alpha"))
+
+    def test_a_replan_that_names_another_roadmap_moves_the_lease(self):
+        claim, script = self.choosing()
+        claim.narrow("Alpha")
+        self.assertEqual(claim.narrow("Beta"), 0)
+        self.assertEqual(script.calls[-2:], [("acquire", "progress-report/Beta"), ("release", "progress-report/Alpha")])
+
+    def test_a_roadmap_held_elsewhere_or_unregistrable_keeps_the_lease_as_it_was(self):
+        for verdict in (1, 2):
+            claim, script = self.choosing(verdicts={("acquire", "progress-report/Alpha"): verdict})
+            self.assertFalse(wu._progress_narrow_claim(claim, "Alpha"))
+            self.assertEqual(script.calls, [("acquire", "progress-report/Alpha")])
+            self.assertEqual(claim.key, "progress")
+
+    def test_a_name_that_is_no_claim_key_is_written_under_progress(self):
+        claim, script = self.choosing()
+        self.assertTrue(wu._progress_narrow_claim(claim, "../Alpha"))
+        self.assertEqual((script.calls, claim.key), ([], "progress"))
+
+    def test_the_round_releases_whichever_lease_it_ended_with(self):
+        script = Scripted()
+
+        def inner(w, opts, claim):
+            claim.narrow("Alpha")
+            return 7
+
+        with patch.object(wu.subprocess, "run", side_effect=script), patch.object(wu, "_do_progress_inner", inner):
+            self.assertEqual(wu._do_progress_claimed(None, None), 7)
+        self.assertEqual(
+            script.calls,
+            [
+                ("acquire", "progress"),
+                ("acquire", "progress-report/Alpha"),
+                ("release", "progress"),
+                ("release", "progress-report/Alpha"),
+            ],
+        )
+
+
+class PlanTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for name, value in (
+            ("TAUCETI_PROGRESS_HOST_DIR", str(root / "progress-host")),
+            ("CLAIM_REPO", "fixture/claims"),
+        ):
+            env = patch.dict(os.environ, {name: value})
+            env.start()
+            self.addCleanup(env.stop)
+        self.roadmap, self.work = root / "progress/roadmap", root / "progress/work"
+        (self.roadmap / ".git").mkdir(parents=True)
+        self.work.mkdir(parents=True)
+        values = {}
+        self.worker = SimpleNamespace(
+            cfg=SimpleNamespace(state=root, logdir=root / "logs", checkout=root / "code"),
+            counters=SimpleNamespace(
+                read=lambda key: values.get(key, 0),
+                write=lambda key, value: values.__setitem__(key, value),
+                incr=lambda key: values.__setitem__(key, values.get(key, 0) + 1),
+            ),
+        )
+        self.stages = []
+
+    def run_tool(self, stage, *args, capture=False, docs_cache=None):
+        self.stages.append((stage, args))
+        out = Path(args[args.index("--out") + 1])
+        if stage == "plan":
+            skipped = [a.split("=", 1)[1] for a in args if a.startswith("--skip-area=")]
+            out.write_text(json.dumps(plan_for(next(a for a in ("Alpha", "Beta") if a not in skipped))))
+        else:
+            out.write_text(json.dumps(FACTS))
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    def prepare(self, **kwargs):
+        script = Scripted(**kwargs)
+        with patch.object(wu.subprocess, "run", side_effect=script):
+            claim = wu._ProgressClaim()
+            claim.acquire("progress")
+            result = wu._prepare_progress(self.worker, self.run_tool, self.roadmap, self.work, claim)
+        return result, claim, script
+
+    def test_roadmaps_being_written_are_set_aside_and_the_plans_choice_is_claimed_before_facts(self):
+        live, old = 2**40, 5
+        listing = "".join(
+            f"{key}\t{json.dumps({'owner': 'peer', 'expires_at': expires})}\n"
+            for key, expires in (("progress-report/Alpha", live), ("progress-report/Gamma", old), ("branch/7", live))
+        )
+        result, claim, script = self.prepare(listing=listing)
+        self.assertIsNotNone(result)
+        stage, args = self.stages[0]
+        self.assertEqual([a for a in args if a.startswith("--skip-area")], ["--skip-area=Alpha"])
+        self.assertEqual([stage for stage, _ in self.stages], ["plan", "facts"])
+        self.assertEqual(claim.key, "progress-report/Beta")
+        self.assertEqual(
+            script.calls.index(("release", "progress")), script.calls.index(("acquire", "progress-report/Beta")) + 1
+        )
+
+    def test_a_roadmap_taken_since_the_listing_ends_the_round_before_facts(self):
+        result, claim, script = self.prepare(verdicts={("acquire", "progress-report/Alpha"): 1})
+        self.assertIsNone(result)
+        self.assertEqual([stage for stage, _ in self.stages], ["plan"])
+        self.assertEqual(claim.key, "progress")
+
+    def test_without_a_claim_the_plan_is_as_before(self):
+        with patch.object(wu.subprocess, "run", side_effect=Scripted()):
+            self.assertIsNotNone(wu._prepare_progress(self.worker, self.run_tool, self.roadmap, self.work))
+        self.assertFalse([a for a in self.stages[0][1] if a.startswith("--skip-area")])
+
+
+class NamespaceTests(unittest.TestCase):
+    """`claim.sh list [--full] [prefix]` and the listing a round reads, on a real bare repository."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        remote = root / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        self.env = {
+            **os.environ,
+            "CLAIM_REPO": "alice/tauceti-claims",
+            "CLAIM_GITDIR_BASE": str(root / "scratch"),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.file://{remote}.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/alice/tauceti-claims",
+            "TAUCETI_WORKER_ID": "worker-B",
+        }
+        for key, ttl in (
+            ("progress", 600),
+            ("progress-report/Alpha", 600),
+            ("progress-report/Beta", -5),
+            ("progress-reports/Gamma", 600),
+            ("branch/7", 600),
+        ):
+            self.assertEqual(self.claim("acquire", key, str(ttl)).returncode, 0, key)
+
+    def claim(self, *args):
+        return subprocess.run([wu.CLAIM_SH, *args], env=self.env, capture_output=True, text=True)
+
+    def test_list_takes_a_prefix(self):
+        listed = self.claim("list", "--full", "progress-report")
+        self.assertEqual(
+            sorted(line.split("\t")[0] for line in listed.stdout.splitlines()),
+            ["progress-report/Alpha", "progress-report/Beta"],
+            listed.stderr,
+        )
+        self.assertEqual(len(self.claim("list").stdout.splitlines()), 5)
+        refused = self.claim("list", "../x")
+        self.assertTrue(refused.returncode and not refused.stdout)
+
+    def test_a_key_under_progress_cannot_exist_beside_it(self):
+        self.assertNotEqual(self.claim("acquire", "progress/Alpha", "600").returncode, 0)
+
+    def test_the_round_reads_unexpired_report_leases_other_than_its_own(self):
+        with patch.dict(os.environ, self.env):
+            claim = wu._ProgressClaim()
+            self.assertEqual(claim.written_elsewhere(), ["Alpha"])
+            claim.key = "progress-report/Alpha"
+            self.assertEqual(claim.written_elsewhere(), [])
+        with patch.dict(os.environ, {**self.env, "GIT_CONFIG_KEY_0": "url.file:///absent.git.insteadOf"}):
+            self.assertEqual(wu._ProgressClaim().written_elsewhere(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3147,10 +3147,11 @@ def do_progress(w, sv, c, opts, bubble) -> int | None:
     — merged PR descriptions reaching the model — is bounded by the merge gate, which only ever admits
     two markdown files in one directory.
     """
-    # ONE global claim, not one per area: the decision itself (which roadmap is busiest) is global, so
+    # ONE global claim while choosing: the decision itself (which roadmap is busiest) is global, so
     # two workers must not be choosing at the same moment. `claim.sh` takes arbitrary keys, so this uses
     # a bare `progress` key rather than Claims.begin_branch_work, which is branch-shaped and also sets
-    # push-arbiter env this kind has no use for.
+    # push-arbiter env this kind has no use for. Once `plan` has named a roadmap the round exchanges
+    # it for `progress-report/<roadmap>` (_ProgressClaim), and `plan` is told the roadmaps so held.
     #
     # This is [COOP] dedup only, and deliberately so: the guarantees that actually hold are GitHub-side
     # — `plan` refuses an area with an open progress PR, and the branch name is a pure function of the
@@ -3196,26 +3197,89 @@ def _progress_host_lock() -> int | None:
     return fd
 
 
+# A report is written under `progress-report/<roadmap>`. The namespace is git refs, where `progress`
+# and `progress/<roadmap>` cannot both exist.
+PROGRESS_REPORT_CLAIMS = "progress-report"
+_PROGRESS_AREA_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # scripts/claim.sh require_key, without `/`
+
+
+class _ProgressClaim:
+    """The one lease a progress round holds: `progress` while `plan` chooses a roadmap, then
+    `progress-report/<roadmap>`, so the next worker can choose while this one writes."""
+
+    def __init__(self):
+        self.env = {**os.environ, "CLAIM_REPO": claims_repo()}
+        self.key = None
+
+    def _run(self, *args, **kwargs):
+        return subprocess.run([CLAIM_SH, *args], capture_output=True, env=self.env, **kwargs)
+
+    def acquire(self, key: str) -> int:
+        rc = self._run("acquire", key, str(CLAIM_TTL_S)).returncode
+        if rc == 0:
+            self.key = key
+        return rc
+
+    def release(self) -> None:
+        if self.key:
+            self._run("release", self.key)
+            self.key = None
+
+    def narrow(self, area: str) -> int:
+        """Exchange the held lease for `area`'s, taking the new one first. claim.sh's verdict: on 0 the
+        old lease is released; otherwise it is kept. A name that is no claim key keeps the held lease."""
+        key = f"{PROGRESS_REPORT_CLAIMS}/{area}"
+        if key == self.key or not _PROGRESS_AREA_KEY.fullmatch(area):
+            return 0
+        old = self.key
+        rc = self.acquire(key)
+        if rc == 0 and old:
+            self._run("release", old)
+        return rc
+
+    def written_elsewhere(self) -> list[str]:
+        """The roadmaps other workers hold an unexpired report lease on; none when the listing fails."""
+        try:
+            listing = self._run("list", "--full", PROGRESS_REPORT_CLAIMS, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if listing.returncode or not isinstance(listing.stdout, str):
+            return []
+        areas, now = set(), time.time()
+        for line in listing.stdout.splitlines():
+            key, _, lease = line.partition("\t")
+            try:
+                expires = json.loads(lease).get("expires_at")
+            except (ValueError, AttributeError):
+                continue
+            if (
+                key != self.key
+                and key.startswith(PROGRESS_REPORT_CLAIMS + "/")
+                and type(expires) is int
+                and expires > now
+            ):
+                areas.add(key[len(PROGRESS_REPORT_CLAIMS) + 1 :])
+        return sorted(areas)
+
+
 def _do_progress_claimed(w, opts) -> int | None:
-    claim_env = {**os.environ, "CLAIM_REPO": claims_repo()}
-    rc_claim = subprocess.run(
-        [CLAIM_SH, "acquire", "progress", str(CLAIM_TTL_S)], capture_output=True, env=claim_env
-    ).returncode
+    claim = _ProgressClaim()
+    rc_claim = claim.acquire("progress")
     if rc_claim == 1:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
         return None
     if rc_claim != 0:
         # Not bounded like the other claimed work: skipping a progress report stops nothing else.
         log(
-            f"progress: claim acquire errored (rc={rc_claim}) against {claim_env['CLAIM_REPO']} — skipping. "
+            f"progress: claim acquire errored (rc={rc_claim}) against {claim.env['CLAIM_REPO']} — skipping. "
             f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole fleet can "
             f"push to> to pick the namespace yourself."
         )
         return None
     try:
-        return _do_progress_inner(w, opts)
+        return _do_progress_inner(w, opts, claim)
     finally:
-        subprocess.run([CLAIM_SH, "release", "progress"], capture_output=True, env=claim_env)
+        claim.release()
 
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -3357,7 +3421,7 @@ def _progress_documentation_wait(w, reason, *, recovery=False):
     raise DocumentationUnavailable(f"waiting-documentation: {reason}", retry_at=retry_at)
 
 
-def _prepare_progress(w, run_tool, roadmap_dir, work):
+def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
     """Retry only free mechanical work. Keep the last coherent artifacts until replacement succeeds."""
     from . import progress_publication as publication
 
@@ -3418,6 +3482,7 @@ def _prepare_progress(w, run_tool, roadmap_dir, work):
                         str(progress_host_dir() / "label-cache.json"),
                         "--out",
                         str(plan_file),
+                        *(f"--skip-area={area}" for area in (claim.written_elsewhere() if claim else ())),
                     ),
                 ),
                 ("facts", ("--plan", str(plan_file), "--code-dir", str(w.cfg.checkout), "--out", str(facts_file))),
@@ -3461,6 +3526,8 @@ def _prepare_progress(w, run_tool, roadmap_dir, work):
                         w.counters.write("progress-docs-waits", 0)
                         w.counters.write("progress-docs-retry-at", 0)
                         _progress_mechanical_delay(w, PROGRESS_ATTEMPT_GAP)
+                        return None
+                    if not _progress_narrow_claim(claim, plan["roadmap"]):
                         return None
             else:
                 try:
@@ -3513,7 +3580,19 @@ def _install_progress_body(source, target):
         Path(name).unlink(missing_ok=True)
 
 
-def _do_progress_inner(w, opts) -> int | None:
+def _progress_narrow_claim(claim, area) -> bool:
+    """Whether the round may go on with `area`: its report lease is this round's, or there is no claim."""
+    if claim is None:
+        return True
+    rc = claim.narrow(area)
+    if rc == 1:
+        log(f"progress: another worker is writing {area}'s report — skipping (COOP dedup)")
+    elif rc:
+        log(f"progress: claim acquire errored (rc={rc}) for {area}'s report — skipping")
+    return rc == 0
+
+
+def _do_progress_inner(w, opts, claim=None) -> int | None:
     from . import progress_publication as publication
 
     retained = publication.retained(w.cfg)
@@ -3622,10 +3701,16 @@ def _do_progress_inner(w, opts) -> int | None:
         return proc
 
     if retained:
+        try:
+            area = json.loads(plan_file.read_text())["roadmap"]
+        except (OSError, ValueError, KeyError, TypeError):
+            area = None
+        if isinstance(area, str) and not _progress_narrow_claim(claim, area):
+            return None
         log("progress: resuming prepared report publication with retained prose and window")
         return _apply_prepared_progress(w, run_tool, roadmap_dir, work, retained)
 
-    prepared = _prepare_progress(w, run_tool, roadmap_dir, work)
+    prepared = _prepare_progress(w, run_tool, roadmap_dir, work, claim)
     if prepared is None:
         return None
     new_plan, new_facts = prepared
