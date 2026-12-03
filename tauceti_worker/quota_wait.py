@@ -79,6 +79,13 @@ def observe(
             account = q._claude_account_key(oauth)
             token_fp = fp
             directories = [source / ".tauceti-quota" / "usage", q._claude_usage_fallback()]
+        elif provider == "agy":
+            if not credential_data:
+                return None
+            fp = q._agy_fp()
+            token_fp = fp
+            account = fp
+            directories = [q.cache_dir]
         else:
             auth = credential_data
             token = ((auth or {}).get("tokens") or {}).get("access_token")
@@ -124,6 +131,11 @@ def observe(
                 if cached is not None:
                     has_cache = True
                     headroom |= q._from_cached_claude(cached)[0].available
+            elif provider == "agy":
+                cached = q._cached_agy(fp)
+                if cached is not None:
+                    has_cache = True
+                    headroom |= q._agy_from_payload(*cached).available
             else:
                 cached = q._cached_codex(fp)
                 if cached is not None:

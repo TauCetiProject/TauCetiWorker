@@ -689,14 +689,34 @@ def _legacy_entries(pool):
     return [e for e in entries.iterdir() if KEY.fullmatch(e.name) and e.is_dir() and not e.is_symlink()]
 
 
+def _bump_slot(pool):
+    """The newest recent bump pin, which holds a version slot of its own, or None.
+
+    Right after a bump lands, open PRs still use the previous pin and main uses the new one; the
+    next bump PR then needs a third Mathlib. Counted against VERSION_CAP, those three evict each
+    other in turn, killing every round on the loser, so no bump round can finish. The newest bump
+    pin therefore sits outside the cap and is never evicted by it: a host holds at most current
+    main, previous main and the next main."""
+    newest = None
+    with contextlib.suppress(OSError):
+        for path in (Path(pool) / "bump-pins").iterdir():
+            with contextlib.suppress(OSError):
+                age = path.stat().st_mtime
+                if time.time() - age < BUMP_PIN_SECONDS and (newest is None or age > newest[0]):
+                    newest = (age, path.name)
+    return newest and newest[1]
+
+
 def _excess(P, pool, keep):
-    others = {r: t for r, t in _versions(P).items() if r != keep}
+    slot = _bump_slot(pool)
+    others = {r: t for r, t in _versions(P).items() if r not in (keep, slot)}
     legacy = _legacy_entries(pool)
-    return len(others) + len(legacy) + 1 - VERSION_CAP, others, legacy
+    return len(others) + len(legacy) + (keep != slot) - VERSION_CAP, others, legacy
 
 
 def enforce_version_cap(P, keep, allowed, env, *, pool=None):
-    """Hold at most VERSION_CAP versions, counting ``keep``, the revision about to be used.
+    """Hold at most VERSION_CAP versions, counting ``keep``, the revision about to be used, plus
+    the newest recent bump pin (``_bump_slot``).
 
     Legacy-layout builds go first, then versions outside ``allowed``, then the oldest. A round
     holding an evicted version is killed and abandoned: keeping a third Mathlib is never the
@@ -1270,10 +1290,27 @@ def inventory(build):
     return result
 
 
-def ready_entry(entry, key, spec):
-    """Called with a lease. Preserve a damaged published lower for investigation."""
-    if not entry.exists():
+def _same_file(path, identity):
+    """Whether ``path`` still names the file whose (st_dev, st_ino) is ``identity``."""
+    try:
+        info = path.stat()
+    except OSError:
         return False
+    return (info.st_dev, info.st_ino) == identity
+
+
+def ready_entry(entry, key, spec):
+    """Called with a lease. Preserve a damaged published lower for investigation.
+
+    Eviction hides an entry by renaming it into trash before it waits for readers' leases
+    (``_retire``), so a reader verifying the inventory at that moment sees files vanish. That is
+    an eviction, not damage: if ``entry`` no longer names the directory the check started on, the
+    round stops with Unavailable instead of writing a safety stop."""
+    try:
+        info = entry.stat()
+    except OSError:
+        return False
+    identity = (info.st_dev, info.st_ino)
     ready = read_json(entry / "ready.json")
     try:
         valid = (
@@ -1286,10 +1323,14 @@ def ready_entry(entry, key, spec):
             and inventory(entry / "build") == ready["inventory"]
         )
     except (OSError, Unavailable) as error:
+        if not _same_file(entry, identity):
+            raise Unavailable(f"shared Mathlib {key[:12]} was evicted while it was being verified") from error
         raise IntegrityFailure(
             f"snapshot integrity failure for {key}: {error}; lower retained for inspection"
         ) from error
     if not valid:
+        if not _same_file(entry, identity):
+            raise Unavailable(f"shared Mathlib {key[:12]} was evicted while it was being verified")
         raise IntegrityFailure(f"snapshot integrity failure for {key}; lower retained for inspection")
     return True
 

@@ -1061,7 +1061,19 @@ def main(argv=None):
     with ExitStack() as stack:
         identity = stack.enter_context(PublisherIdentity(args.state_file)) if args.state_file else None
         publisher = SnapshotPublisher(identity) if identity else None
-        return run(args, stop, facts, opener, publisher)
+        publication_health = None
+        if publisher is not None:
+            from .escalation import progress_notifier_from_environment
+
+            try:
+                notifier = progress_notifier_from_environment()
+            except (OSError, ValueError) as error:
+                print(f"queue monitoring: publication alerts go to the journal only ({error})", file=sys.stderr)
+                notifier = None
+            publication_health = PublicationHealth(
+                args.state_file.with_name(args.state_file.stem + "-health.json"), notifier
+            )
+        return run(args, stop, facts, opener, publisher, publication_health)
 
 
 def read_status(url, *, timeout=3):
@@ -1083,7 +1095,141 @@ def read_status(url, *, timeout=3):
         return {}
 
 
-def run(args, stop, facts, opener, publisher):
+# Publication without a committed snapshot for this long is an incident (decision log, 29 Nov 2026:
+# the receiver rejected every snapshot for 42 hours and nobody was told).
+PUBLICATION_ALERT_SECONDS = 30 * 60
+
+
+class PublicationHealth:
+    """The publisher's own record of its uploads, and one alert per publication outage.
+
+    `path` keeps the last committed snapshot's time and the current streak of failed iterations
+    (its start, length and last error), so a restart or a crash loop does not reset it. When no
+    snapshot has committed for `threshold` seconds (counted from the last commit, or from the
+    streak's start when none is recorded) an incident opens and one alert is sent through `notifier`
+    (the queue's progress-alert Zulip configuration, `TAUCETI_QUEUE_PROGRESS_ALERT_ZULIP_CONFIG`);
+    the next commit sends one recovery message. Without a notifier both go only to the journal.
+
+    Messages are queued in the record before they are sent and leave it only once delivered, so a
+    lost response is reconciled by its marker rather than repeated, and an undelivered recovery
+    never blocks the next incident's alert. Delivery is retried at most every `retry` seconds, so a
+    Zulip outage cannot slow publication down to its request timeouts.
+    """
+
+    def __init__(self, path, notifier, *, threshold=PUBLICATION_ALERT_SECONDS, retry=300, clock=time.time):
+        self.path = Path(path)
+        self.notifier = notifier
+        self.threshold = threshold
+        self.retry = retry
+        self.clock = clock
+        self.next_delivery = 0
+        self.state = self._load()
+
+    def _load(self):
+        try:
+            state = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {}
+        number = (int, float)
+        valid = (
+            isinstance(state, dict)
+            and all(isinstance(state.get(k, 0), number) for k in ("last_commit_at", "failing_since", "incident"))
+            and type(state.get("failures", 0)) is int
+            and isinstance(state.get("last_error", ""), (str, type(None)))
+            and isinstance(state.get("outbox", []), list)
+            and all(
+                isinstance(m, dict) and isinstance(m.get("marker"), str) and isinstance(m.get("content"), str)
+                for m in state.get("outbox", [])
+            )
+        )
+        return state if valid else {}
+
+    def _save(self):
+        # The record is advisory: losing a write must never stop publication.
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        try:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(encode(self.state))
+            os.replace(temporary, self.path)
+        except OSError as error:
+            print(f"queue monitoring: publication record not saved ({type(error).__name__})", file=sys.stderr)
+
+    def _queue(self, kind, incident, content):
+        marker = f"tauceti-queue-publication-{kind}-{int(incident)}"
+        content += f"\n\nAlert ID: {marker}"
+        print("queue monitoring: " + content.replace("\n", " "), file=sys.stderr, flush=True)
+        if self.notifier is not None:
+            self.state.setdefault("outbox", []).append({"marker": marker, "content": content})
+            self.next_delivery = 0
+
+    def _deliver(self, now):
+        outbox = self.state.get("outbox", [])
+        if not outbox or now < self.next_delivery:
+            return
+        try:
+            while outbox:
+                self.notifier.send(outbox[0]["marker"], outbox[0]["content"], reconcile=True)
+                outbox.pop(0)
+        except Exception as error:  # noqa: BLE001 - a notifier fault must never stop publication
+            self.next_delivery = now + self.retry
+            print(f"queue monitoring: alert delivery failed ({type(error).__name__}); retrying", file=sys.stderr)
+        if not outbox:
+            self.state.pop("outbox", None)
+
+    def record(self, succeeded, detail=None):
+        """Account for one iteration; returns the record (for tests)."""
+        now, state = self.clock(), self.state
+        if succeeded:
+            incident = state.pop("incident", None)
+            if incident is not None:
+                self._queue(
+                    "recovered",
+                    incident,
+                    "**Tau Ceti merge queue: public queue publication recovered**\n\n"
+                    f"A snapshot committed again after {round((now - incident) / 60)} min without one.",
+                )
+            for key in ("failing_since", "failures", "last_error"):
+                state.pop(key, None)
+            state["last_commit_at"] = now
+        else:
+            state.setdefault("failing_since", now)
+            state["failures"] = state.get("failures", 0) + 1
+            state["last_error"] = detail
+            last = state.get("last_commit_at")
+            since = state["failing_since"] if last is None else last
+            if "incident" not in state and now - since >= self.threshold:
+                state["incident"] = since
+                text = (
+                    "**Tau Ceti merge queue: public queue publication is failing**\n\n"
+                    f"No snapshot has committed for {round((now - since) / 60)} min "
+                    f"({state['failures']} failed attempts in a row; last error: {detail}). "
+                    + (
+                        f"The last commit was at {datetime.fromtimestamp(last, UTC):%Y-%m-%d %H:%M} UTC. "
+                        if last
+                        else ""
+                    )
+                    + "The public queue page is stale until this is fixed. "
+                    "On the queue host: `journalctl --user -u tauceti-queue-monitoring`."
+                )
+                self._queue("failing", since, text)
+        self._save()
+        self._deliver(now)
+        self._save()
+        return state
+
+
+def record_publication(health, succeeded, detail=None):
+    """Account for one iteration in the advisory publication record; never fails publication."""
+    if health is None:
+        return
+    try:
+        health.record(succeeded, detail)
+    except Exception as error:  # noqa: BLE001 - the record is advisory
+        print(f"queue monitoring: publication record failed ({type(error).__name__})", file=sys.stderr)
+
+
+def run(args, stop, facts, opener, publisher, health=None):
     task_observations = TaskObservations()
     retry_seconds = args.interval
     while not stop.is_set():
@@ -1161,8 +1307,12 @@ def run(args, stop, facts, opener, publisher):
                 if isinstance(error, PublicationRejected) and 400 <= error.status < 500 and error.status != 429
                 else min(60, retry_seconds * 2),
             )
+            record_publication(health, False, detail)
             if not args.follow:
                 return 1
+        else:
+            if args.publish_url:
+                record_publication(health, True)
         # Successful upload time is part of the sampling interval. Slow work
         # may overrun freely; yield before another sample instead of catching up
         # in a hot loop. Failures retain their full post-request retry backoff.

@@ -20,6 +20,13 @@
 #   TAUCETI_CLAIM_KEY    optional claim key to verify/renew before pushing
 #   TAUCETI_CLAIM_REPO   repository containing that claim (default: claim.sh's normal selection)
 #   TAUCETI_CLAIM_SH     path to claim.sh (default: alongside this script)
+#
+# Routed bump pushes (tauceti_worker/bump_push.py, docs/queue/bump-push.md). When the account cannot
+# push an automatic Mathlib bump's branch, the worker also exports TAUCETI_PUSH_SERVICE (the queue
+# service URL), TAUCETI_PUSH_STAGING and TAUCETI_PUSH_STAGING_REPOSITORY (this account's own fork),
+# TAUCETI_PUSH_PR and TAUCETI_PUSH_REPOSITORY. The commit is then staged on the fork at
+# tauceti-bump-push/<pr> and the service fast-forwards the bump branch with its App, from exactly
+# TAUCETI_PUSH_EXPECT, after its own checks. The exit codes keep their meaning.
 set -uo pipefail
 
 # 77 means permission refusal; 78 is stale-head rejection; 79 is server policy;
@@ -80,14 +87,7 @@ if ! git rev-parse --verify "$PENDING" >/dev/null 2>&1; then
     git update-ref "$PENDING" "$ATTEMPT" "" || infra_die "cannot retain pending publication"
 fi
 git update-ref "$ATTEMPT_REF" "$ATTEMPT" || infra_die "cannot retain push attempt"
-if git -c push.followTags=false push --porcelain --force-with-lease="$REF:$EXPECT" "$REMOTE" "$OID:$DEST" >"$PUSH_STATUS"; then
-    cat "$PUSH_STATUS"
-    CHANGED=0
-    while IFS=$'\t' read -r flag destination _summary; do
-        if [[ "$destination" == "$OID:$DEST" ]]; then
-            case "$flag" in ' '|+|'*') CHANGED=1 ;; esac
-        fi
-    done <"$PUSH_STATUS"
+published() {
     # Local publication evidence: checkout preparation treats commits reachable from
     # refs/tauceti/published/* as published, so pushed work is not mistaken for unfinished source.
     if { [[ "$CHANGED" == 0 ]] || git update-ref "refs/tauceti/published/scope/$SCOPE/${REF#refs/heads/}" "$OID" 2>/dev/null; } &&
@@ -98,6 +98,57 @@ if git -c push.followTags=false push --porcelain --force-with-lease="$REF:$EXPEC
         "$TAUCETI_FLEET_PYTHON" -I "$TAUCETI_FLEET_EMITTER" pushed 2>/dev/null || true
     fi
     exit 0
+}
+refused() {
+    # A definite refusal: nothing reached the destination, so this attempt is not pending.
+    git update-ref "$REJECTED_REF" "$ATTEMPT" 2>/dev/null || true
+    git update-ref -d "$PENDING" "$ATTEMPT" 2>/dev/null || true
+    echo "git-safe-push: $2" >&2; exit "$1"
+}
+if [[ -n "${TAUCETI_PUSH_SERVICE:-}" ]]; then
+    PR="${TAUCETI_PUSH_PR:-}"
+    STAGING="${TAUCETI_PUSH_STAGING:-}"
+    STAGING_REPOSITORY="${TAUCETI_PUSH_STAGING_REPOSITORY:-}"
+    REPOSITORY="${TAUCETI_PUSH_REPOSITORY:-}"
+    BRANCH="${REF#refs/heads/}"
+    NAME='^[A-Za-z0-9._/-]+$'
+    [[ "$PR" =~ ^[1-9][0-9]*$ && -n "$STAGING" && "$STAGING_REPOSITORY" =~ $NAME && "$REPOSITORY" =~ $NAME && "$BRANCH" =~ $NAME && "$EXPECT" =~ ^[0-9a-f]{40}$ ]] \
+        || infra_die "the bump push service needs a pull request, a staging fork, a branch and an expected head"
+    SOURCE_REF="tauceti-bump-push/$PR"
+    # The fork is this account's own; the staging branch only carries the commit to the service.
+    git -c push.followTags=false push --quiet --force "$STAGING" "$OID:refs/heads/$SOURCE_REF" >&2 \
+        || infra_die "cannot stage ${OID:0:12} on $STAGING_REPOSITORY"
+    TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+    [[ -n "$TOKEN" ]] || TOKEN="$(gh auth token 2>/dev/null)" || true
+    [[ -n "$TOKEN" ]] || infra_die "no GitHub token to authenticate to the bump push service"
+    RESPONSE="$(mktemp)" || infra_die "cannot record the service response"
+    trap 'rm -f "$PUSH_STATUS" "$RESPONSE"' EXIT
+    BODY="$(printf '{"repository":"%s","pr":%s,"ref":"%s","expected":"%s","tip":"%s","source_repository":"%s","source_ref":"%s"}' \
+        "$REPOSITORY" "$PR" "$BRANCH" "$EXPECT" "$OID" "$STAGING_REPOSITORY" "$SOURCE_REF")"
+    echo "git-safe-push: asking ${TAUCETI_PUSH_SERVICE%/} to advance $BRANCH ${EXPECT:0:12}..${OID:0:12}" >&2
+    # The token reaches curl through its configuration on stdin, never the command line.
+    HTTP="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -sS --max-time 900 -K - \
+        -H 'Content-Type: application/json' --data-binary "$BODY" -o "$RESPONSE" -w '%{http_code}' \
+        "${TAUCETI_PUSH_SERVICE%/}/bump-push")" || HTTP="${HTTP:-000}"
+    DETAIL="$(head -c 2000 "$RESPONSE" 2>/dev/null)"
+    case "$HTTP" in
+        200) echo "$DETAIL" >&2; CHANGED=1; published ;;
+        409) refused 78 "stale destination ($DETAIL); re-integrate before another push" ;;
+        400|403|404|422) refused 79 "the bump push service refused this push: $DETAIL" ;;
+        401) refused 77 "the bump push service did not accept this account's token: $DETAIL" ;;
+    esac
+    echo "git-safe-push: bump push service answered HTTP $HTTP ($DETAIL); reconcile before replay" >&2
+    exit 1
+fi
+if git -c push.followTags=false push --porcelain --force-with-lease="$REF:$EXPECT" "$REMOTE" "$OID:$DEST" >"$PUSH_STATUS"; then
+    cat "$PUSH_STATUS"
+    CHANGED=0
+    while IFS=$'\t' read -r flag destination _summary; do
+        if [[ "$destination" == "$OID:$DEST" ]]; then
+            case "$flag" in ' '|+|'*') CHANGED=1 ;; esac
+        fi
+    done <"$PUSH_STATUS"
+    published
 fi
 cat "$PUSH_STATUS"
 while IFS=$'\t' read -r flag destination summary; do
@@ -110,7 +161,13 @@ while IFS=$'\t' read -r flag destination summary; do
             '[remote rejected]'*)
                 git update-ref "$REJECTED_REF" "$ATTEMPT" 2>/dev/null || true
                 git update-ref -d "$PENDING" "$ATTEMPT" 2>/dev/null || true
-                echo "git-safe-push: server policy rejected this push" >&2; exit 79 ;;
+                echo "git-safe-push: server policy rejected this push" >&2
+                # GitHub refuses workflow-file changes from a credential without the workflow scope.
+                if grep -qiE 'workflow.*scope|scope.*workflow' <<<"$summary"; then
+                    echo "git-safe-push: the push credential lacks GitHub's workflow scope; the operator must run:" >&2
+                    echo "    gh auth refresh --hostname github.com --scopes workflow" >&2
+                fi
+                exit 79 ;;
         esac
     fi
 done <"$PUSH_STATUS"

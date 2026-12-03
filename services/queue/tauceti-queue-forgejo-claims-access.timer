@@ -1,0 +1,13 @@
+# Every ten minutes, run tauceti-queue-forgejo-claims-access.service (docs/forgejo-worker.md).
+
+[Unit]
+Description=Keep Forgejo write on the Tau Ceti lease repository every ten minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+RandomizedDelaySec=30
+Unit=tauceti-queue-forgejo-claims-access.service
+
+[Install]
+WantedBy=timers.target
