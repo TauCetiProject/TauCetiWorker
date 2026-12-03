@@ -921,34 +921,54 @@ class GlobalMaintenance(unittest.TestCase):
                     self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="rebase"))
                 mutation.assert_not_called()
 
-    def test_spent_rebase_closure_requires_a_held_claim(self):
+    def closure_route(self, route):
+        from tauceti_worker.constants import MAX_REVIEW_ERRORS
+
+        if route == "rebase":
+            sv, c, _ = self.rebase_fixture()
+            return lambda: work._close_spent_pr(self.w, sv, c, stage="rebase")
+        sv, c, _ = self.spent_fixture()
+        if route == "fix cap":
+            return lambda: work._close_capped_pr(self.w, sv, c)
+        self.w.cfg.logdir = self.w.cfg.state
+        self.counter_values["review-err-10"] = MAX_REVIEW_ERRORS
+        self.w.rs.gh_meta = lambda *a, **k: SimpleNamespace(data={}, provenance="fresh")
+        self.w.rs.ledger_clean_head = lambda pr: ""
+        return lambda: work._close_review_capped_pr(self.w, sv, work.Candidate(10, HEAD))
+
+    def test_every_closure_requires_a_held_claim(self):
         from tauceti_worker import claim_outage
         from tauceti_worker.round import Claims
 
+        counters = self.w.counters
         # A claim error defers within the outage wait, then proceeds unclaimed; neither closes.
-        for wait in ("600", "0"):
-            with self.subTest(wait=wait):
-                (self.w.cfg.state / claim_outage.STATE_FILE).unlink(missing_ok=True)
-                sv, c, _ = self.rebase_fixture()
-                self.w.claims = Claims(self.w.cfg, SimpleNamespace(add_cleanup=Mock()))
-                with (
-                    patch.dict(os.environ, {"TAUCETI_CLAIM_UNREACHABLE_WAIT_S": wait}),
-                    patch("tauceti_worker.round.claims_repo", return_value="org/claims"),
-                    patch("tauceti_worker.round.subprocess.run", return_value=SimpleNamespace(returncode=2)),
-                    patch.object(work, "gh_run") as mutation,
-                ):
-                    if wait == "0":
-                        self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="rebase"))
-                    else:
-                        with self.assertRaises(GitHubUnavailable):
-                            work._close_spent_pr(self.w, sv, c, stage="rebase")
-                self.assertIsNone(self.w.claims.held)
+        for route in ("rebase", "fix cap", "review cap"):
+            for wait in ("600", "0"):
+                with self.subTest(route=route, wait=wait):
+                    self.w.counters = counters
+                    (self.w.cfg.state / claim_outage.STATE_FILE).unlink(missing_ok=True)
+                    close = self.closure_route(route)
+                    self.w.claims = Claims(self.w.cfg, SimpleNamespace(add_cleanup=Mock()))
+                    with (
+                        patch.dict(os.environ, {"TAUCETI_CLAIM_UNREACHABLE_WAIT_S": wait}),
+                        patch("tauceti_worker.round.claims_repo", return_value="org/claims"),
+                        patch("tauceti_worker.round.subprocess.run", return_value=SimpleNamespace(returncode=2)),
+                        patch.object(work, "gh_run") as mutation,
+                    ):
+                        if wait == "0":
+                            self.assertIsNone(close())
+                        else:
+                            with self.assertRaises(GitHubUnavailable):
+                                close()
+                    self.assertIsNone(self.w.claims.held)
+                    mutation.assert_not_called()
+            with self.subTest(route=route, lost=True):
+                self.w.counters = counters
+                close = self.closure_route(route)
+                self.w.claims.lost.set()
+                with patch.object(work, "gh_run") as mutation:
+                    self.assertIsNone(close())
                 mutation.assert_not_called()
-        sv, c, _ = self.rebase_fixture()
-        self.w.claims.lost.set()
-        with patch.object(work, "gh_run") as mutation:
-            self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="rebase"))
-        mutation.assert_not_called()
 
     def test_spent_rebase_closure_rechecks_the_budget_after_claim_and_reads(self):
         from dataclasses import replace
