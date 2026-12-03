@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """TAUCETI_OWN_BRANCHES narrows maintenance and the open-PR count to matching head branches."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import importlib
 import os
 import sys

@@ -255,8 +255,8 @@ def _file_review_candidate(sv, counters, p, c) -> None:
         reason = f"review errored {c.attempts} times without completing a review"
         sv.review_capped.append(p.number)
         # The fleet's own PRs close at the cap (a model-free unit, dispatch -> _close_review_capped_pr);
-        # anyone else's just get no more review rounds from this host.
-        if owns_pr(sv, p) and counters.read(review_cap_close_key(p.number)) <= time.time():
+        # anyone else's, or one outside TAUCETI_OWN_BRANCHES, just get no more review rounds from this host.
+        if owns_pr(sv, p) and own_branch(p) and counters.read(review_cap_close_key(p.number)) <= time.time():
             sv.reviewable.actionable.append(replace(c, reason=reason, close_at_review_cap=True))
             return
     else:

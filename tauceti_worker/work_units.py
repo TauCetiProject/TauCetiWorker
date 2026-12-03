@@ -129,6 +129,7 @@ from .survey import (
     bust_progress_cache,
     cascade,
     fix_disposition,
+    own_branch,
     owns_author,
     owns_pr,
     prioritize_review_candidates,
@@ -2748,7 +2749,12 @@ def _do_fixlike(
                 "existing branch lease and starting-head CAS. A new head ends this authorization.\n"
             )
     # Every PR repair runs unattended: repair, answer the finding, or close owned work.
-    may_close = not foreign and not getattr(p, "automatic_bump", False) and owns_pr(sv, p, casefold_legacy=True)
+    may_close = (
+        not foreign
+        and not getattr(p, "automatic_bump", False)
+        and owns_pr(sv, p, casefold_legacy=True)
+        and own_branch(p)
+    )
     prompt += "\n" + fill_prompt(
         HERE / "prompts" / "pr-outcome.md",
         PR=pr,
@@ -3041,7 +3047,7 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix") -> int 
     from .github_transport import read_context
 
     p = next((p for p in sv.open_prs if p.number == c.pr), None)
-    if not p or not owns_pr(sv, p) or p.automatic_bump or c.foreign_repair_base:
+    if not p or not owns_pr(sv, p) or not own_branch(p) or p.automatic_bump or c.foreign_repair_base:
         return None
     if not w.claims.begin_branch_work(c.pr, c.head, p.head_ref, p.head_owner, p.head_repo):
         return None
