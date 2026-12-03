@@ -649,6 +649,9 @@ class DurableRanges(PoolFixture):
                 (self.shas[2], self.shas[3:5], "blocked"),
             ],
         )
+        # blocked.json names the block's remaining commits from the cursor, never the attested one.
+        blocked = json.loads((self.state / "blocked.json").read_text())
+        self.assertEqual((blocked["from_sha"], blocked["to_sha"]), (self.shas[1], self.shas[2]))
 
     def test_a_passed_range_the_cursor_entered_is_inspected_again_for_its_rest(self):
         p = pool.Pool(self.state, parallel=3)
@@ -931,6 +934,20 @@ class Uninspectable(PoolFixture):
         self.assertEqual(self.round(lambda b, a: self.verdict(b)), 0)
         self.assertFalse((self.state / "blocked.json").exists())
         self.assertEqual(self.cursor, self.shas[-1])
+
+    def test_below_the_threshold_an_uninspectable_next_commit_still_holds(self):
+        # A planning block found ahead is lost with a restart, and the few commits left after the
+        # cursor are below the admission threshold: the next commit is still checked and reported.
+        self.cursor = self.shas[self.executable - 1]
+        with self.assertRaises(NoProgress):
+            self.round(lambda b, a: self.verdict(b), min_commits=6)
+        self.assertEqual(self.calls, [])
+        blocked = json.loads((self.state / "blocked.json").read_text())
+        self.assertEqual(
+            (blocked["from_sha"], blocked["to_sha"], blocked["outcome"]),
+            (self.cursor, self.shas[self.executable], "uninspectable"),
+        )
+        pool.notify_block.assert_called()
 
     round = WorkerRounds.round
 
