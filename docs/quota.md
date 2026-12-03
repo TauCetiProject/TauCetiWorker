@@ -305,7 +305,10 @@ five-hour and a weekly limit. The pacer reads the group of the authoring model
 (`--author-model`, `TAUCETI_AUTHORING_AGY_MODEL`, or the default) and the group
 of the review model (`TAUCETI_REVIEW_AGY_MODEL`, or the default). When the two
 models sit in different groups, both groups must have room, because the pacer
-decides before the round knows whether it will author or review. A quota
+decides before the round knows whether it will author or review. Unopened
+Antigravity buckets report `remaining_fraction: 1` with `reset_time` a full
+window away rather than `null`, which Tau Ceti treats as an idle window
+(subject to the curve's opening policy, matching Claude). A quota
 refusal from agy (Google's `RESOURCE_EXHAUSTED`, or "quota exceeded") is not
 charged to the PR and starts the same bounded model-refusal retry as Claude's
 and Codex's.

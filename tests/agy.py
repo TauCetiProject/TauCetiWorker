@@ -474,6 +474,49 @@ with tempfile.TemporaryDirectory() as d:
         malf = q.agy(refresh=True)
         check("missing group fails closed", not malf.available and malf.error)
 
+        # Unopened full buckets report remaining_fraction=1 and reset_time=~now+window_s; under default
+        # 60:40 pacing (0% budget at 0% elapsed), they must read as idle rather than at-budget forever.
+        payload_file.write_text(
+            json.dumps(
+                sample_usage_payload(gemini_rem=(0.99, 1.0), claude_rem=(1.0, 1.0), age_session=-2, age_weekly=86400)
+            )
+        )
+        unopened = q.agy(refresh=True)
+        check(
+            "unopened full 5h bucket reads idle and permits launch under default 60:40",
+            unopened.available
+            and any(w.name == "session" and w.status == tc.STATE_IDLE for w in unopened.windows)
+            and any(w.name == "weekly" and w.status == "under-pace" for w in unopened.windows),
+            str([(w.name, w.status) for w in unopened.windows]),
+        )
+        with patch.dict(os.environ, {"TAUCETI_PACE_AGY": "0:0,90:0,100:95"}):
+            blocked_idle = q.agy(refresh=True)
+            check(
+                "unopened full bucket still honors zero-spend startup plateau",
+                not blocked_idle.available and any(w.status == "idle-blocked" for w in blocked_idle.windows),
+                str([(w.name, w.status) for w in blocked_idle.windows]),
+            )
+        payload_file.write_text(
+            json.dumps(sample_usage_payload(gemini_rem=(0.98, 0.99), age_session=0, age_weekly=86400))
+        )
+        spent_at_open = q.agy(refresh=True)
+        check(
+            "non-zero spend at 0% elapsed is still over-pace, not idle",
+            not spent_at_open.available
+            and any(w.name == "session" and w.status == "over-pace" for w in spent_at_open.windows),
+            str([(w.name, w.status) for w in spent_at_open.windows]),
+        )
+        payload_file.write_text(
+            json.dumps(sample_usage_payload(gemini_rem=(0.98, 1.0), age_session=-600, age_weekly=86400))
+        )
+        too_far = q.agy(refresh=True)
+        check(
+            "full bucket with implausibly distant reset still fails closed",
+            not too_far.available
+            and any(w.name == "session" and w.status == tc.STATE_MALFORMED for w in too_far.windows),
+            str([(w.name, w.status) for w in too_far.windows]),
+        )
+
         # The pacer reads the quota group of the model the worker will actually use (decision 248,
         # finding 7): an authoring model from --author-model or the review model, not only the default.
         payload_file.write_text(json.dumps(sample_usage_payload(gemini_rem=(0.98, 0.98), claude_rem=(0.0, 0.90))))
