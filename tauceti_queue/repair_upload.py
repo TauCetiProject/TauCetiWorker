@@ -302,6 +302,34 @@ class Curl:
         return final
 
 
+def put_missing(curl: Curl, record: UploadRecord | None, items: list[tuple[str, Path]]) -> dict:
+    """Upload the artifacts ``items`` (``(url, file)``, at most ``CHUNK``) the bucket lacks: a signed HEAD
+    for each, then a PUT for each the HEAD did not find and the host record has not meanwhile seen
+    uploaded. Returns the counts ``recorded`` (skipped by the record after the HEAD), ``present``,
+    ``uploaded`` and ``failed`` (URL: HTTP status, None where curl failed the transfer). Both answers
+    are added to the record."""
+    sent: dict = {"recorded": 0, "present": 0, "uploaded": 0, "failed": {}}
+    heads = curl.transfer("head", [(url, None) for url, _ in items])
+    present = [url for url, _ in items if heads.get(url) == 200]
+    if record is not None:
+        record.add(present)
+    sent["present"] = len(present)
+    missing = [(url, path) for url, path in items if heads.get(url) != 200]
+    if record is not None and missing:  # another publisher may have uploaded them meanwhile
+        again = record.known([url for url, _ in missing])
+        sent["recorded"] = len(again)
+        missing = [(url, path) for url, path in missing if url not in again]
+    if not missing:
+        return sent
+    puts = curl.transfer("put", missing, ARTIFACT_TYPE)
+    done = [url for url, _ in missing if puts.get(url) in (200, 201)]
+    if record is not None:
+        record.add(done)
+    sent["uploaded"] = len(done)
+    sent["failed"] = {url: puts.get(url) for url, _ in missing if puts.get(url) not in (200, 201)}
+    return sent
+
+
 def upload(
     stage: Path,
     *,
@@ -339,29 +367,14 @@ def upload(
             log(f"upload record {record_path} unavailable ({record.error}); checking every artifact")
         recorded = record.known(list(urls.values())) if record is not None else set()
         curl = Curl(key, env, log, deadline=started + timeout, prefix=prefix)
-        unknown = [(h, urls[h]) for h in hashes if urls[h] not in recorded]
+        unknown = [(urls[h], stage / f"{h}.ltar") for h in hashes if urls[h] not in recorded]
         result.update(artifacts=len(hashes), recorded=len(recorded), present=0, uploaded=0)
         failed: dict[str, int | None] = {}
         for start in range(0, len(unknown), CHUNK):
-            chunk = unknown[start : start + CHUNK]
-            heads = curl.transfer("head", [(url, None) for _, url in chunk])
-            present = [url for _, url in chunk if heads.get(url) == 200]
-            if record is not None:
-                record.add(present)
-            result["present"] += len(present)
-            missing = [(h, url) for h, url in chunk if heads.get(url) != 200]
-            if record is not None and missing:  # another publisher may have uploaded them meanwhile
-                again = record.known([url for _, url in missing])
-                result["recorded"] += len(again)
-                missing = [(h, url) for h, url in missing if url not in again]
-            if not missing:
-                continue
-            puts = curl.transfer("put", [(url, stage / f"{h}.ltar") for h, url in missing], ARTIFACT_TYPE)
-            done = [url for _, url in missing if puts.get(url) in (200, 201)]
-            if record is not None:
-                record.add(done)
-            result["uploaded"] += len(done)
-            failed.update((url, puts.get(url)) for _, url in missing if puts.get(url) not in (200, 201))
+            sent = put_missing(curl, record, unknown[start : start + CHUNK])
+            for count in ("recorded", "present", "uploaded"):
+                result[count] += sent[count]
+            failed.update(sent["failed"])
         log(
             f"{len(hashes)} artifacts: {result['recorded']} in the host record, {result['present']} found by HEAD, "
             f"{result['uploaded']} uploaded, {len(failed)} failed"

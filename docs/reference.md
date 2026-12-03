@@ -12,7 +12,7 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--only TASKS` | Restrict the round to a comma list of `rebase,bump,progress,fix-ci,fix,review,roadmap,lint-repair` (default: the whole cascade). |
 | `--skip TASKS` | Drop a comma list of tasks from the cascade. Combines with `--only` by subtraction. |
 | `--pr N[,N...]` | Work only on these pull requests (comma list or repeated flag; a leading `#` is accepted). A filter over what the round would already have done: it can never make a PR actionable that the survey passed over, and never bypasses branch claims, attempt budgets or a peer's in-progress review. Intersects with `--only`; `progress` and `roadmap` name no existing PR, so a targeted round drops them rather than falling through to unrelated work, and it makes no GitHub writes about PRs you did not name. When none of the named PRs are actionable the round reports why for each one and exits without progress. An empty or unreadable value (`--pr ""`, `--pr ,,`) is an error rather than silently no targeting. |
-| `--agent AGENT` | `auto` (default), `codex`, `claude`, `kiro`, `deepseek`, or `minimax`. Kiro and OpenRouter providers are explicit-only and unpaced. |
+| `--agent AGENT` | `auto` (default), `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax`. `agy` is explicit-only and subscription-paced; Kiro and OpenRouter providers are explicit-only and unpaced. |
 | `--author-model MODEL` | Exact authoring model for an explicit provider (CLI > provider environment > committed default). |
 | `--author-effort EFFORT` | Authoring reasoning effort for an explicit Codex, Claude, or Kiro provider. |
 | `--account EMAIL_OR_ID` | Require the Codex credential to be this account (email, or the workspace UUID `tauceti doctor` prints) and refuse to run otherwise. Checks only; never switches. Needs an explicit `--agent codex`. |
@@ -20,18 +20,18 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--bubble` | Run code and review agents inside the Bubble sandbox instead of directly on the host. The outer survey and coordination, plus all progress-report rounds, remain on the host. |
 | `--host` | Deprecated no-op: the host is now the default. It only warns; pass `--bubble` for the sandbox. |
 | `--stream` | Stream the agent's log to the terminal instead of a file under `logs/`. |
-| `--roadmap-only AREA` | The single roadmap area for roadmap rounds (empty = all areas), or an [umbrella](umbrellas.md): a set of areas named by `umbrellas/NAME.toml` in the roadmap repository. An umbrella round authors in one member area drawn by weight and maintains pull requests in every member; an area of the same name wins. |
-| `--roadmap-skip AREA[,AREA...]` | Roadmap areas to exclude from selection (`--roadmap-only` wins on overlap; an umbrella loses the skipped members). |
+| `--roadmap-only AREA` | The single roadmap area for roadmap rounds (empty = all areas), or an [umbrella](umbrellas.md): a set of areas named by `umbrellas/NAME.toml` in the roadmap repository. An umbrella round authors in one member area drawn by weight and maintains pull requests in every member; an area of the same name wins. A name that is neither is refused at startup, with the closest names suggested. |
+| `--roadmap-skip AREA[,AREA...]` | Roadmap areas to exclude from selection (`--roadmap-only` wins on overlap; an umbrella loses the skipped members). An entry that names no area draws a warning at startup. |
 | `--roadmap-targets FILE` | Author only from an operator [target list](target-lists.md): each roadmap round takes one open item whose prerequisites have landed, claims it, and assigns it to the agent; with nothing eligible the round authors nothing. `--roadmap-only` and `--roadmap-skip` narrow the areas it draws from (an umbrella to its members that are roadmap areas now). Re-read every round; an empty value means no list. |
 | `--extra-roadmap-prompt TEXT` | Operator guidance rendered into the roadmap prompt as its own section, steering the choice of target within the designated roadmap (and of area under `--roadmap-only ""`; an unpinned worker still draws its area at random first). It cannot override `--roadmap-skip`, others' claims, or the repository's rules; other phases ignore it. At most 4096 characters, not blank. |
 | `--source PATH_OR_URL` | Supplementary local Git repository directory or Git repository URL (checked-out/default `HEAD`) for authoring a PR. A shallow snapshot is stored in worker state, refreshed on later rounds, and mounted read-only in Bubble mode. Requires the roadmap phase to be enabled and one specific `--roadmap-only AREA` (an umbrella is refused); other enabled phases ignore it, and the roadmap and review quality remain authoritative. |
 | `--roadmap-extra-identities LOGIN[,LOGIN...]` | Extra GitHub logins, beyond your `gh auth` identity, whose claimed intentions the worker treats as its own (won't avoid). |
 | `--ignore-claims` | Don't avoid targets others have claimed on the intentions board (claim-respect is on by default). |
 | `--auto-refresh` | Renew this worker's Claude access token when it expires, instead of reporting Claude unavailable until a human runs `claude` again. Off by default, and only safe when nothing else uses the same credential file — the refresh token is single-use, so the rotation logs out an interactive `claude`, a second refresher, or a copy of the credential elsewhere. See [quota and pacing](quota.md). |
-| `--ignore-quota` | Ignore soft pacing for an explicit `--agent codex\|claude`; unreadable usage and provider hard limits still stop the round. Kiro and OpenRouter agents do not use the subscription pacer. |
+| `--ignore-quota` | Ignore soft pacing for an explicit `--agent codex\|claude\|agy`; unreadable usage and provider hard limits still stop the round. Kiro and OpenRouter agents do not use the subscription pacer. |
 | `--quota-cmd CMD` | External pacer, run as `<cmd> <agent>`: first stdout token = model to run, empty output or nonzero exit = wait. |
 | `--pace T:B[,T:B...]` | Pacing curve as `time%:budget%` points (e.g. `0:10,50:70,90:90`): usage must remain below the interpolated budget; time 0/100 default to 0/100. Default is `60:40`; `0:0,100:100` gives the plain `used% < elapsed%` rule. |
-| `--pace-claude T:B[,T:B...]`, `--pace-codex T:B[,T:B...]` | Pacing curve for that provider's session and weekly windows only, in the form `--pace` takes. A provider without one follows `--pace`, so an `auto` worker can spend two subscriptions on two curves. A provider's own curve, from its flag or its variable, applies whatever `--pace` says; an empty value returns the provider to `--pace`. |
+| `--pace-claude T:B[,T:B...]`, `--pace-codex T:B[,T:B...]`, `--pace-agy T:B[,T:B...]` | Pacing curve for that provider's session and weekly windows only, in the form `--pace` takes. A provider without one follows `--pace`. A provider's own curve, from its flag or its variable, applies whatever `--pace` says; an empty value returns the provider to `--pace`. |
 | `--worker-id ID` | Run an independent worker under this name; any id but `default` also isolates its credential directories (`$HOME` on Linux; provider-specific Claude, Codex, and Kiro directories on macOS). |
 | `--isolate-home` | Force that per-worker isolation even for the `default` id (a distinct id already implies it). |
 | `--dry-run` | Survey and print the picker's decision; act on nothing. |
@@ -332,8 +332,9 @@ separate proxy are outside this accounting. The current science fleet runs on th
 The log rotates at 64 MiB and retains one previous file.
 
 When the state service fails (any reason except a coverage gap), the host records a two-minute
-fallback window in `state/github-shared/fallback.json`. A read-only direct `gh` command started in
-that window, including any quota waits it then makes, draws from a host-wide token bucket per
+fallback window in `state/github-shared/fallback.json`. A read-only `gh` command that replaces a
+service read which just failed, started in that window, including any quota waits it then makes,
+draws from a host-wide token bucket per
 account and quota bucket under `state/github-shared/fallback-pacing/`. It allows a burst of 20
 requests, then refills at `TAUCETI_GH_FALLBACK_SHARE` of the account's remaining quota, less 200
 kept for writes, spread over the time left before the reset. Concurrent readers reserve successive
@@ -341,8 +342,15 @@ refills instead of racing for one token; requests and GraphQL points beyond one 
 such as pagination, are debited after the command. While the remaining quota is within the 200
 kept back, readers wait for the reset without reserving. A caller that would fail fast on quota
 waits at most 60 seconds (never past `TAUCETI_GH_PROXY_WAIT`), optional reads not at all, then
-records a quota pause. Quota and cooldowns are checked again after each pacing wait. Writes,
-quota probes and reads served by the service are not paced.
+fails with `gh: fallback read pacing (...); Retry-After: N`, N at most 61 seconds. That is a local
+wait, never GitHub's hourly limit: `gh_run` retries the read in place a few times, and a stage that
+still gives up pauses for N seconds without charging the PR. Quota and cooldowns are checked again
+after each pacing wait. Writes, quota probes, reads served by the service, and reads that never
+asked it (fresh and direct checks, the review engine's and agents' own `gh` calls) are not paced.
+
+The worker also shares answers about its credential across the host for an hour: the review
+engine's plain `gh api user` (for a pinned, verified credential) and the OAuth scope check
+(`gh api --include user`). A reissued token is a new credential and asks again.
 
 A command is not sent while a quota bucket it spends is known to be exhausted. Commands other than
 `gh api` are classified in advance: `gh pr`, `gh issue` and `gh repo` spend GraphQL, `gh pr diff`
@@ -428,13 +436,14 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
 | `TAUCETI_ROADMAP_REPORT_LABEL` | _(unset)_ | Label of the open library issue, on the round's own forge (GitHub or Forgejo), that collects [roadmap reports](roadmap-reports.md) from authoring rounds that open no PR. A short plain name (letters, digits, `.`, `_`, `:`, `-`; at most 50 characters); unset, empty or anything else, the prompt does not mention it and nothing is posted. |
+| `TAUCETI_FORGE_LEASE_SLOTS` | `4` | Most review lease attempts the host runs at once on a native forge (Forgejo); each holds its slot only until the review engine reports the lease outcome. Anything but a positive integer means the default. GitHub reviews are not limited. See the README, "review lease" back-off. |
 | `TAUCETI_CLAIM_UNREACHABLE_WAIT_S` | `600` | Seconds a worker defers claimed work while its claim namespace is unreachable before running it unclaimed; `0` never waits. |
 | `TAUCETI_PR` | _(unset)_ | Comma-separated pull request numbers for `--pr`. |
 | `TAUCETI_QUOTA_CMD` | — | Default for `--quota-cmd`. |
 | `TAUCETI_AUTO_REFRESH` | _(unset)_ | `1` is the same as `--auto-refresh`. |
 | `TAUCETI_CLAUDE_USAGE_CREDENTIALS` | _(unset)_ | A second Claude login, as a config directory or a credentials file, that the pacer reads usage with. For workers whose agents run on a `claude setup-token` token; see [quota](quota.md#agents-on-a-setup-token-a-separate-usage-login). |
 | `TAUCETI_PACE` | _(unset)_ | Pacing curve for `--pace` (`time%:budget%` points); unset = `60:40`. |
-| `TAUCETI_PACE_CLAUDE`, `TAUCETI_PACE_CODEX` | _(unset)_ | Pacing curve for `--pace-claude` / `--pace-codex`; unset or empty = that provider follows `TAUCETI_PACE`. |
+| `TAUCETI_PACE_CLAUDE`, `TAUCETI_PACE_CODEX`, `TAUCETI_PACE_AGY` | _(unset)_ | Pacing curve for `--pace-claude` / `--pace-codex` / `--pace-agy`; unset or empty = that provider follows `TAUCETI_PACE`. |
 | `TAUCETI_STREAM` | — | `1` is the same as `--stream`. |
 | `TAUCETI_VERIFY_IMMUTABLE_INSTALLATIONS` | unset | JSON mapping of absolute resolved installation paths to publisher provenance tokens. Only validated read-only installations use compact cached identities; writable inputs retain full validation. See [verification](verification.md). |
 | `TAUCETI_VERIFY_HELPER` | `0` | V0 dispatch remains the default. Set `1` only for an opt-in natural canary; helper CLI and receipts are available independently. Dispatch changes preserve running helpers and recovery jobs. |
@@ -444,10 +453,14 @@ Most variables are tuning knobs with sane defaults.
 | `MATHLIB_CACHE_DIR` | `<worker state>/.cache/mathlib` | Where this worker downloads Mathlib artifacts. Private, because `lake exe cache get` takes no lock; finished files are exchanged with the machine pool by hardlink before each round. |
 | `TAUCETI_MATHLIB_POOL` | `$XDG_CACHE_HOME/mathlib`, else login user's `~/.cache/mathlib` | The pool those hardlinks go to and come from. |
 | `LAKE_CACHE_DIR` | `<worker state>/.cache/lake` | Lake's own build-output cache. Per-worker: unlike a toolchain install it is written throughout a build. |
+| `TAUCETI_LAKE_STORE_CAP_GIB` | unset (no cap) | Cap on the bytes a worker's default `LAKE_CACHE_DIR` holds alone; overrides `cap_gib` in `<workers state>/lake-store.json`. See [workers](workers.md), "Capping each worker's Lake store". |
 | `LAKE_CACHE_MAX_REVS` | `100` | Maximum revision history searched for published TauCeti artifacts; `0` searches all history. Host coding rounds warm both their selected branch and current main, and wait rather than start when the revision found has different dependencies (see [workers](workers.md), "Waiting for a matching TauCeti cache"). |
 | `LAKE_ARTIFACT_CACHE` | `1` | Keep local build outputs in Lake's artifact store so later rounds can reuse them. |
 | `LAKE_RESTORE_ARTIFACTS` | `1` | Copy artifact-store hits into the build directory for TauCeti's post-build audits. |
 | `TAUCETI_CLAUDE_CMD` | `claude` | The `claude` executable for host rounds; split as a shell word list, the usual flags appended. |
+| `TAUCETI_AGY_CMD` | `agy` | The `agy` executable for host rounds and usage queries; split as a shell word list, the usual flags appended. |
+| `TAUCETI_AGY_HOME` | login user's `$HOME` | Antigravity config/credential source home (preserves access across isolated worker homes; checked file-first for `.gemini/antigravity-cli/antigravity-oauth-token`). |
+| `TAUCETI_AGY_LINUX_BIN` | resolved `agy` binary | Override path to a Linux ELF `agy` binary mounted read-only into Bubble when the host CLI is not directly usable inside Linux containers. |
 | `TAUCETI_INHERIT_CLAUDE_CONFIG` | _(unset)_ | `1` gives an isolated worker your own `CLAUDE.md`, `settings.json`, and skills instead of its own. Off by default: a round should not depend on whose config dir it ran from, and personal instructions can contradict the task prompt. |
 | `TAUCETI_AUTHORING_CODEX_MODEL` / `TAUCETI_AUTHORING_CODEX_EFFORT` | `gpt-6.1-sol` (Luna fallback) / `high` | Codex authoring profile. An explicit model disables automatic fallback; unrelated host configuration remains available. |
 | `TAUCETI_AUTHORING_CLAUDE_MODEL` / `TAUCETI_AUTHORING_CLAUDE_EFFORT` | `claude-opus-5-5` / `high` | Claude authoring profile; the default is an exact model rather than the moving `opus` alias. |

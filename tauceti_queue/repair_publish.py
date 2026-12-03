@@ -181,13 +181,27 @@ def preferred(settings: Settings, task) -> tuple[tuple[str, str], ...]:
 def warm(settings: Settings, task) -> tuple[tuple[str, str], ...]:
     """The (service, revision) fetches that all run before the public cache, every one with a mapping
     restoring its outputs: the controller's ``warm_revs`` (the task's nearby revisions: a head
-    task's tips, or a ``pre_rebase`` or ``prepare`` task's), then ``preferred``'s, without repeats; empty when the task names none or the
-    namespace is not configured."""
+    task's tips, or a ``pre_rebase`` or ``prepare`` task's), then ``preferred``'s, without repeats; empty when the task names none.
+
+    The repair namespace (when configured) comes first. Then the same revisions, except the task's
+    base, from the unaudited scope (``repair.UNAUDITED_SERVICE``), where a staging run whose build
+    passed but whose audits or lints failed publishes what it built (TauCetiTools pr-build.yml,
+    publish-unaudited-candidate-cache): a repair of such a head restores the outputs of the
+    attempt that failed instead of rebuilding them. A hit there is a pool seed like a repair-cache
+    one (``repair._note_seed``), so the verification's attestation does not count for an attested
+    landing (``Controller._pool_problem``) and the batch stages in full, warm."""
     revisions = list(getattr(task, "warm_revs", None) or ())
-    if not settings.url or not revisions:
+    if not revisions:
         return ()
-    ordered = dict.fromkeys([*revisions, *(revision for _, revision in preferred(settings, task))])
-    return tuple((settings.service, revision) for revision in ordered if revision)
+    fetches: list[tuple[str, str]] = []
+    if settings.url:
+        ordered = dict.fromkeys([*revisions, *(revision for _, revision in preferred(settings, task))])
+        fetches.extend((settings.service, revision) for revision in ordered if revision)
+    base = getattr(task, "base", None)
+    fetches.extend(
+        (repair.UNAUDITED_SERVICE, revision) for revision in dict.fromkeys(revisions) if revision and revision != base
+    )
+    return tuple(fetches)
 
 
 def validate_native_stage(stage: Path) -> None:

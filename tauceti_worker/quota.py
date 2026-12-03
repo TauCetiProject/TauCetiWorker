@@ -27,7 +27,7 @@ from uuid import uuid4
 
 from . import oauth as credential_refresh
 from .config import Config, log
-from .constants import ALLOWED_TASKS, POLL, SANDBOX_DEFAULT
+from .constants import AGY_CMD, ALLOWED_TASKS, AUTHORING_DEFAULTS, POLL, SANDBOX_DEFAULT
 from .github import GitHubError
 
 
@@ -45,7 +45,7 @@ SESSION_WINDOW_S = 5 * 3600
 
 WEEK_WINDOW_S = 7 * 24 * 3600
 
-QUOTA_TTL = {"codex": 600, "claude": 3600}
+QUOTA_TTL = {"codex": 600, "claude": 3600, "agy": 600}
 
 # Poll Claude's usage endpoint independently of model requests. A loop's request to refresh means
 # "refresh if older than this", shared across workers, rather than once per round.
@@ -96,11 +96,11 @@ CLAUDE_QUOTA_DIRNAME = ".tauceti-quota"
 # in the window, while still permitting the whole quota before the window rolls.
 # The older default, the identity line used% < elapsed%, is still one spec away: `--pace 0:0,100:100`.
 #
-# $TAUCETI_PACE_CLAUDE / $TAUCETI_PACE_CODEX (--pace-claude / --pace-codex) give one provider's windows
-# a curve of their own; a provider without one paces on $TAUCETI_PACE.
+# $TAUCETI_PACE_CLAUDE / $TAUCETI_PACE_CODEX / $TAUCETI_PACE_AGY (--pace-claude / --pace-codex /
+# --pace-agy) give one provider's windows a curve of their own; a provider without one paces on $TAUCETI_PACE.
 _DEFAULT_PACE = [(0.0, 0.0), (60.0, 40.0), (100.0, 100.0)]
 
-PACE_PROVIDERS = ("claude", "codex")
+PACE_PROVIDERS = ("claude", "codex", "agy")
 
 _PACE_CACHE: dict[str, list[tuple[float, float]]] = {}
 
@@ -620,20 +620,97 @@ def _claude_readings(payload: dict, now: float | None = None) -> list[Reading]:
     return [_claude_window_reading(payload, w, now) for w in ("session", "weekly")]
 
 
+def _readings_valid_until(readings: list[Reading], observed_at: float, ttl: float) -> float | None:
+    """Share well-formed active/idle observations until TTL or an original active reset."""
+    if any(r.state not in (STATE_ACTIVE, STATE_IDLE) for r in readings):
+        return None
+    return min(
+        [
+            observed_at + ttl,
+            *[r.resets_at for r in readings if r.state == STATE_ACTIVE and r.resets_at is not None],
+        ]
+    )
+
+
 def _claude_valid_until(readings: list[Reading], observed_at: float) -> float | None:
     """Share well-formed active/idle observations until TTL or an original active reset.
 
     Classify at the fetch time, including on cache reads: an old active window
     must never become a fresh idle observation just because its reset passed.
     """
-    if any(r.state not in (STATE_ACTIVE, STATE_IDLE) for r in readings):
-        return None
-    return min(
-        [
-            observed_at + QUOTA_TTL["claude"],
-            *[r.resets_at for r in readings if r.state == STATE_ACTIVE and r.resets_at is not None],
+    return _readings_valid_until(readings, observed_at, QUOTA_TTL["claude"])
+
+
+def _agy_quota_group(model: str | None) -> str:
+    """Select the Antigravity quota group covering `model`."""
+    m = (model or AUTHORING_DEFAULTS["agy"][0]).strip().lower()
+    return "Claude and GPT models" if m.startswith(("claude-", "gpt-")) else "Gemini Models"
+
+
+def _agy_bucket_reading(window: str, bucket: object, now: float) -> Reading:
+    source = "command.data.groups"
+    if bucket is _ABSENT_REC:
+        return Reading(window, STATE_ABSENT, detail="limit missing from agy usage response", source=source)
+    if not isinstance(bucket, dict):
+        return Reading(window, STATE_MALFORMED, detail=f"bucket is not an object ({source})", source=source)
+    norm: dict[str, object] = {}
+    if "remaining_fraction" in bucket:
+        rem = bucket["remaining_fraction"]
+        if rem is None:
+            norm["percent"] = None
+        elif not _finite_num(rem) or rem < 0 or rem > 1:
+            return Reading(window, STATE_MALFORMED, detail=f"remaining_fraction out of range ({source})", source=source)
+        else:
+            norm["percent"] = round((1.0 - float(rem)) * 100.0, 6)
+    if "reset_time" in bucket:
+        norm["resets_at"] = bucket["reset_time"]
+    state, detail, used, resets = _claude_record_state(norm, now, _WINDOW_S[window])
+    if detail and state == STATE_MALFORMED:
+        detail = f"{detail} ({source})"
+    return Reading(window, state, used, resets, detail, source)
+
+
+def _agy_readings(payload: object, group_name: str, now: float | None = None) -> list[Reading]:
+    """Read session (`5h`) and weekly (`weekly`) quota buckets for `group_name` from `agy -p /usage`."""
+    now = time.time() if now is None else now
+    source = "command.data.groups"
+    if not isinstance(payload, dict):
+        return [
+            Reading(w, STATE_MALFORMED, detail=f"agy usage response is not an object ({source})", source=source)
+            for w in ("session", "weekly")
         ]
-    )
+    cmd = payload.get("command")
+    data = cmd.get("data") if isinstance(cmd, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return [
+            Reading(w, STATE_ABSENT, detail="groups missing from agy usage response", source=source)
+            for w in ("session", "weekly")
+        ]
+    group = next((g for g in groups if isinstance(g, dict) and g.get("name") == group_name), None)
+    if group is None:
+        return [
+            Reading(w, STATE_ABSENT, detail=f"{group_name} group missing from agy usage response", source=source)
+            for w in ("session", "weekly")
+        ]
+    buckets = group.get("buckets")
+    if not isinstance(buckets, list):
+        return [
+            Reading(w, STATE_MALFORMED, detail=f"buckets is not a list ({source})", source=source)
+            for w in ("session", "weekly")
+        ]
+    by_window: dict[str, object] = {}
+    for bucket in buckets:
+        if not isinstance(bucket, dict):
+            continue
+        win = {"5h": "session", "weekly": "weekly"}.get(str(bucket.get("window") or ""))
+        if win and win not in by_window:
+            by_window[win] = bucket
+    return [_agy_bucket_reading(w, by_window.get(w, _ABSENT_REC), now) for w in ("session", "weekly")]
+
+
+def _agy_valid_until(readings: list[Reading], observed_at: float) -> float | None:
+    return _readings_valid_until(readings, observed_at, QUOTA_TTL["agy"])
 
 
 def _codex_clocks(w: object) -> tuple[float, float] | None:
@@ -678,14 +755,14 @@ def _codex_valid_until(payload: dict, observed_at: float) -> float | None:
     return min(resets) if resets else None
 
 
-def _window_from_reading(r: Reading, now: float | None = None) -> Window:
+def _window_from_reading(r: Reading, now: float | None = None, provider: str = "claude") -> Window:
     """Pace active data at its observation time; idle supplies no invented clock."""
     if r.state == STATE_ACTIVE:
         window_s = _WINDOW_S[r.window]
         elapsed = (window_s - (r.resets_at - (time.time() if now is None else now))) / window_s * 100
-        return _classify_window(r.window, r.used, elapsed, r.resets_at, False, "claude")
+        return _classify_window(r.window, r.used, elapsed, r.resets_at, False, provider)
     if r.state == STATE_IDLE:
-        blocked = _idle_spend_block(pace_curve("claude"))
+        blocked = _idle_spend_block(pace_curve(provider))
         return Window(
             r.window,
             None,
@@ -1195,6 +1272,21 @@ def mirror_creds(cfg: Config) -> None:
             rt_key="refresh_token",
             rt_placeholder=CODEX_RT_PLACEHOLDER,
         )
+    iso_agy = cfg.home / ".gemini" / "antigravity-cli"
+    src_agy = _read_marker(iso_agy / ".tauceti-creds-source")
+    if src_agy:
+        sd = _read_json_file(Path(src_agy) / "antigravity-oauth-token")
+        stok = _as_dict(_as_dict(sd).get("token")).get("access_token")
+        if isinstance(stok, str) and stok:
+            dst = iso_agy / "antigravity-oauth-token"
+            dd = _read_json_file(dst) or {}
+            dtok = _as_dict(dd.get("token")).get("access_token")
+            if dtok != stok or dd.get("id_token_email") != sd.get("id_token_email"):
+                dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                try:
+                    _write_json_atomic(dst, sd)
+                except OSError:
+                    pass
 
 
 def _jwt_claims(token: str | None) -> dict:
@@ -1419,6 +1511,8 @@ class Quota:
             if provider == "claude":
                 oauth, _ = self._claude_creds()
                 token = (oauth or {}).get("accessToken")
+            elif provider == "agy":
+                return self._agy_fp()
             else:
                 token = ((self._codex_creds() or {}).get("tokens") or {}).get("access_token")
             return self._fingerprint(token)
@@ -1439,6 +1533,25 @@ class Quota:
                 if sys.platform == "darwin" and usage is None
                 else _as_dict(reader(usage or source / ".credentials.json")).get("claudeAiOauth")
             )
+        elif provider == "agy":
+            source = self._agy_creds_source()
+            value = {"source": str(source)}
+            inst = source / "installation_id"
+            state = source / "jetski_state.pbtxt"
+            tok = source / "antigravity-oauth-token"
+            if _safe_exists(inst):
+                try:
+                    value["installation_id"] = inst.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+            if _safe_exists(state):
+                value["has_state"] = True
+            if _safe_exists(tok):
+                value["has_oauth_token"] = True
+                tok_data = _as_dict(reader(tok))
+                email = tok_data.get("id_token_email")
+                if isinstance(email, str) and email:
+                    value["id_token_email"] = email
         else:
             source = self._codex_creds_source()
             value = reader(source / "auth.json")
@@ -1518,6 +1631,8 @@ class Quota:
             if _finite_num(at) and at <= time.time() and isinstance(payload, dict):
                 if provider == "claude":
                     previous, _ = self._from_cached_claude((payload, at))
+                elif provider == "agy":
+                    previous = self._agy_from_payload(payload, at)
                 else:
                     previous = self._codex_from_payload(payload, at)
                 exhausted = [
@@ -2597,6 +2712,203 @@ class Quota:
         blocked = [t for t in soon if t]
         return min(blocked) if blocked else None
 
+    # --- agy (Antigravity subscription CLI) ---------------------------------------------------------
+
+    @staticmethod
+    def _agy_target_model(model: str | None = None) -> str:
+        return (model or os.environ.get("TAUCETI_AUTHORING_AGY_MODEL") or "").strip() or AUTHORING_DEFAULTS["agy"][0]
+
+    @classmethod
+    def _agy_target_models(cls, model: str | None = None) -> list[str]:
+        """The models whose quota groups an agy worker spends, authoring model first.
+
+        An agy worker authors with its authoring model (`--author-model`, which the CLI exports as
+        TAUCETI_AUTHORING_AGY_MODEL, or the default) and reviews with TAUCETI_REVIEW_AGY_MODEL (or the
+        default). When the two sit in different groups ("Gemini Models" and "Claude and GPT models")
+        both must have room, because the pacer runs before the round knows which it will do."""
+        if model:
+            return [model.strip()]
+        authoring = cls._agy_target_model()
+        review = (os.environ.get("TAUCETI_REVIEW_AGY_MODEL") or "").strip() or AUTHORING_DEFAULTS["agy"][0]
+        return [authoring] if _agy_quota_group(review) == _agy_quota_group(authoring) else [authoring, review]
+
+    @staticmethod
+    def _agy_source_home() -> Path:
+        configured = (os.environ.get("TAUCETI_AGY_HOME") or "").strip()
+        return Path(configured) if configured else Path(os.environ.get("HOME", os.path.expanduser("~")))
+
+    def _agy_creds_source(self) -> Path:
+        return self._agy_source_home() / ".gemini" / "antigravity-cli"
+
+    def _agy_fp(self) -> str | None:
+        src = self._agy_creds_source()
+        inst = src / "installation_id"
+        part = None
+        if _safe_exists(inst):
+            try:
+                part = inst.read_text(encoding="utf-8", errors="replace").strip() or None
+            except OSError:
+                part = None
+        tok_part = None
+        tok_data = _as_dict(_read_json_file(src / "antigravity-oauth-token"))
+        email = tok_data.get("id_token_email")
+        if isinstance(email, str) and email:
+            tok_part = email
+        else:
+            access_tok = _as_dict(tok_data.get("token")).get("access_token")
+            if isinstance(access_tok, str) and access_tok:
+                tok_part = self._fingerprint(access_tok)
+        return self._fingerprint(part, tok_part, str(src))
+
+    def _cached_agy(self, fp: str | None) -> tuple[dict, float] | None:
+        entry = self._cached_entry("agy", fp)
+        payload = None if entry is None else entry.get("payload")
+        at = None if entry is None else entry.get("fetched_at")
+        if not isinstance(payload, dict) or not _finite_num(at):
+            return None
+        readings = [
+            r for t in self._agy_target_models() for r in _agy_readings(payload, _agy_quota_group(t), float(at))
+        ]
+        valid_until = _agy_valid_until(readings, float(at))
+        if valid_until is None or time.time() >= valid_until:
+            return None
+        return payload, float(at)
+
+    def _agy_provider(self, readings: list[Reading], model: str, *, now: float | None = None) -> Provider:
+        wins = [_window_from_reading(r, now, "agy") for r in readings]
+        err = None
+        if wins and all(w.status == STATE_ABSENT for w in wins):
+            err = "agy usage response schema unsupported (no session or weekly record)"
+        avail = bool(wins) and all(w.status in (STATUS_UNDER_PACE, STATE_IDLE) for w in wins)
+        return Provider("agy", avail, model if avail else None, wins, err, self._next_eligible(wins, now, "agy"))
+
+    def _agy_from_payload(self, payload: dict, now: float | None = None, *, model: str | None = None) -> Provider:
+        now = time.time() if now is None else now
+        verdicts = [
+            self._agy_provider(_agy_readings(payload, _agy_quota_group(t), now), t, now=now)
+            for t in self._agy_target_models(model)
+        ]
+        blocked = [p for p in verdicts if not p.available]
+        if not blocked:
+            return verdicts[0]
+        if len(blocked) == 1:
+            return blocked[0]
+        # Both groups are blocked: work resumes only once both have room. Keep every group's windows,
+        # so an exhausted group still reads as a hard block when the other is only over pace.
+        frees = [p.next_eligible for p in blocked]
+        return replace(
+            blocked[0],
+            windows=[w for p in blocked for w in p.windows],
+            error=next((p.error for p in blocked if p.error), None),
+            next_eligible=max(frees) if all(frees) else None,
+        )
+
+    def agy(self, *, refresh: bool = False, model: str | None = None) -> Provider:
+        result = self._agy_pass(refresh=refresh, model=model)
+        return self._with_model_refusal("agy", result)
+
+    def _agy_pass(self, *, refresh: bool = False, model: str | None = None) -> Provider:
+        target = model
+        fp = self._agy_fp()
+        self._wait_identities = getattr(self, "_wait_identities", {}) | {"agy": fp}
+        self._usage_token_fps = getattr(self, "_usage_token_fps", {})
+        self._usage_token_fps["agy"] = fp
+        # A credential rejection stands until a successful probe or a different credential (new fp)
+        # clears it: neither a cached reading nor a later telemetry outage may revive old headroom.
+        refusal = self._auth_refusal_path("agy", fp)
+        rejected = _read_json_file(refusal)
+        if isinstance(rejected, dict) and rejected.get("code") == 401:
+            refused = Provider(
+                "agy", False, None, error="agy authentication required (credential rejected; sign in with `agy`)"
+            )
+            if not refresh or self._cooldown("agy", fp)[0] or getattr(self, "_cache_only", False):
+                return refused
+        cached = self._cached_agy(fp)
+        left, cooled_by = self._cooldown("agy", fp)
+        if cached is not None and (left or not refresh):
+            return replace(self._agy_from_payload(cached[0], cached[1], model=target), rate_limited=cooled_by == 429)
+        if left:
+            return self._cooling_provider("agy", left, cooled_by, fp)
+        if getattr(self, "_cache_only", False):
+            raise LocalUsageUnavailable
+        self._usage_attempted = getattr(self, "_usage_attempted", set()) | {"agy"}
+        from .agents import agy_process_env
+
+        env = agy_process_env(dict(os.environ))
+        raw_cmd = os.environ.get("TAUCETI_AGY_CMD")
+        base = shlex.split(raw_cmd if raw_cmd is not None else AGY_CMD) or ["agy"]
+        observed_at = time.time()
+        try:
+            r = subprocess.run(
+                [*base, "-p", "/usage", "--output-format", "json"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=30,
+            )
+        except FileNotFoundError:
+            return Provider("agy", False, None, error="agy CLI is not on PATH")
+        except (subprocess.TimeoutExpired, OSError) as e:
+            self._start_cooldown("agy", fp, 0, None)
+            still = self._cached_agy(fp)
+            if still is not None:
+                return self._agy_from_payload(still[0], still[1], model=target)
+            return self._telemetry_failure(
+                "agy",
+                fp,
+                f"agy usage probe failed: {e}",
+                retry_after=self._cooldown("agy", fp)[0],
+            )
+        payload = None
+        if r.stdout and r.stdout.strip().startswith("{"):
+            try:
+                payload = json.loads(r.stdout)
+            except ValueError:
+                payload = None
+        status_ok = isinstance(payload, dict) and str(payload.get("status") or "").upper() == "SUCCESS"
+        if r.returncode != 0 or not isinstance(payload, dict) or not status_ok:
+            detail = (
+                (payload.get("error") if isinstance(payload, dict) else None)
+                or r.stderr.strip()
+                or r.stdout.strip()
+                or f"agy /usage exit {r.returncode}"
+            )
+            detail = str(detail).splitlines()[-1][:240]
+            low = detail.lower()
+            if any(
+                tok in low for tok in ("not logged in", "/login", "unauthorized", "401", "authentication", "sign in")
+            ):
+                try:
+                    refusal.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    _write_json_atomic(refusal, {"code": 401})
+                    self._raw_path("agy", fp).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return Provider("agy", False, None, error=f"agy authentication required ({detail})")
+            code = 429 if ("429" in low or "rate limit" in low or "too many requests" in low) else 503
+            self._start_cooldown("agy", fp, code, None)
+            retry_after = self._cooldown("agy", fp)[0] or None
+            still = self._cached_agy(fp)
+            if still is not None:
+                return replace(self._agy_from_payload(still[0], still[1], model=target), rate_limited=code == 429)
+            return self._telemetry_failure(
+                "agy", fp, f"agy usage unavailable ({detail})", code=code, retry_after=retry_after
+            )
+        self._clear_cooldown("agy", fp)
+        try:
+            refusal.unlink(missing_ok=True)
+        except OSError:
+            pass
+        readings = [
+            r for t in self._agy_target_models(target) for r in _agy_readings(payload, _agy_quota_group(t), observed_at)
+        ]
+        valid_until = _agy_valid_until(readings, observed_at)
+        if valid_until is not None:
+            self._store_raw("agy", payload, fp, valid_until, observed_at)
+        return self._agy_from_payload(payload, observed_at, model=target)
+
     # --- selection ---------------------------------------------------------
     def choose(
         self,
@@ -2609,10 +2921,10 @@ class Quota:
         previous: dict | None = None,
         refresh_providers: set[str] | None = None,
     ) -> tuple[str | None, dict]:
-        """Return (agent_to_run_now or None, {codex: Provider, claude: Provider}).
+        """Return (agent_to_run_now or None, {codex: Provider, claude: Provider[, agy: Provider]}).
 
-        forced in {codex, claude}: only that provider counts. None/'auto': codex preferred, opus
-        fallback. Kiro and OpenRouter agents bypass this entirely (handled by the caller).
+        forced in {codex, claude, agy}: only that provider counts. None/'auto': codex preferred,
+        opus fallback (agy stays explicit-only). Kiro and OpenRouter agents bypass this entirely.
 
         `renew` is passed through to Quota.claude: a caller that is about to act on the answer may
         renew an expiring access token, an inspection command may not.
@@ -2625,7 +2937,7 @@ class Quota:
         """
         snap = {}
         for provider in ("codex", "claude") if forced in (None, "auto") else (forced,):
-            if provider not in ("codex", "claude"):
+            if provider not in ("codex", "claude", "agy"):
                 continue
             if inspect is not None and provider not in inspect:
                 # A wait starts with blocked verdicts only. Reusing a restriction
@@ -2645,11 +2957,12 @@ class Quota:
                 elif hasattr(self, "_wait_cache_directory"):
                     self._claude_usage_directory = self._wait_cache_directory
             try:
-                snap[provider] = (
-                    self.codex(refresh=force)
-                    if provider == "codex"
-                    else self.claude(refresh=force, renew=renew and not self._cache_only)
-                )
+                if provider == "codex":
+                    snap[provider] = self.codex(refresh=force)
+                elif provider == "agy":
+                    snap[provider] = self.agy(refresh=force)
+                else:
+                    snap[provider] = self.claude(refresh=force, renew=renew and not self._cache_only)
             except LocalUsageUnavailable:
                 snap[provider] = Provider(
                     provider, False, None, error="local usage unavailable; awaiting scheduled refresh"
@@ -2658,10 +2971,13 @@ class Quota:
                 self._cache_only = False
         codex_ok = snap.get("codex") and snap["codex"].available
         opus_ok = snap.get("claude") and snap["claude"].available
+        agy_ok = snap.get("agy") and snap["agy"].available
         if forced == "codex":
             return ("codex" if codex_ok else None), snap
         if forced == "claude":
             return ("claude" if opus_ok else None), snap
+        if forced == "agy":
+            return ("agy" if agy_ok else None), snap
         if codex_ok:
             return "codex", snap
         if opus_ok:
@@ -2746,7 +3062,7 @@ def quota_line(snap: dict, *, markup: bool = True) -> str:
     """One-line quota summary from a {provider: Provider} snapshot. `markup=False` for any destination
     that is not a Rich console: log(), an on-disk log, a runtime-status detail."""
     parts = []
-    for name in ("codex", "claude"):
+    for name in ("codex", "claude", "agy"):
         prov = snap.get(name)
         if prov is None:
             continue

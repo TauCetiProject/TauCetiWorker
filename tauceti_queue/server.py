@@ -27,6 +27,8 @@ same process. Routes:
     POST /admin/urgent                                caller's repository-admin permission
     POST /admin/emergency                             `{"repo", "pr", "reason"}`: an emergency request
     POST /admin/emergency-cancel                      `{"repo", "pr"}`: its withdrawal
+    POST /admin/seed-outputs                          `{"batch_id", "revision", "toolchain", "artifacts", "note"}`:
+                                                      list an operator's published verified build for a batch
     POST /admin/revoke-identity                       `{"login": ...}`: forget the cached identity
                                                       and admin answers for a login
     POST /bump-push                                   a listed worker's Mathlib bump repair, pushed to
@@ -723,6 +725,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/admin/import-bors":
             self._admin_import_bors()
             return
+        if path == "/admin/seed-outputs":
+            self._admin_seed_outputs()
+            return
         if path == "/admin/reconcile-approvals":
             self._admin_reconcile_approvals()
             return
@@ -1199,6 +1204,41 @@ class Handler(BaseHTTPRequestHandler):
             self._call(lambda: controller.cancel_emergency(repo, pr, identity[0], surface="endpoint"))
         else:
             self._call(lambda: controller.request_emergency(repo, pr, identity[0], surface="endpoint", reason=reason))
+
+    def _admin_seed_outputs(self) -> None:
+        """`POST /admin/seed-outputs`: an admin's verified build published under `revision`, listed for batch
+        `batch_id` (`tauceti-queue seed-outputs`, `Controller.record_seeded_outputs`). The seed is recorded
+        under the authenticated login."""
+        identity, body = self._authenticated_json()
+        if identity is None or body is None:
+            return
+        batch_id = body.get("batch_id")
+        revision = body.get("revision")
+        artifacts = body.get("artifacts", 0)
+        if (
+            not isinstance(batch_id, int)
+            or isinstance(batch_id, bool)
+            or batch_id <= 0
+            or not isinstance(revision, str)
+            or not isinstance(artifacts, int)
+            or isinstance(artifacts, bool)
+            or not isinstance(body.get("toolchain", ""), str)
+            or not isinstance(body.get("note", ""), str)
+        ):
+            self._error(400, "`batch_id` must be a positive integer, `revision` a SHA, `artifacts` an integer")
+            return
+        if not self._admin(identity[0]):
+            return
+        self._call(
+            lambda: self.server.controller.record_seeded_outputs(
+                batch_id,
+                revision,
+                identity[0],
+                toolchain=body.get("toolchain", ""),
+                artifacts=artifacts,
+                note=body.get("note", ""),
+            )
+        )
 
     def _admin_import_bors(self) -> None:
         """Bors's state at the cutover: `{"observation": feed, "candidates": journal | [journals], "dry_run", "release_head"}`."""

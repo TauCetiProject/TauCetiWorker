@@ -75,6 +75,7 @@ _WORKER_KEYS = {
     "pace",
     "pace_claude",
     "pace_codex",
+    "pace_agy",
     "stream",
     "isolate_home",
     "restart",
@@ -172,6 +173,11 @@ def rotate_log(path: Path, limit: int = MANAGER_LOG_BYTES) -> None:
             os.close(fd)
     except OSError:
         pass  # a missing or unmovable log never prevents running the manager
+
+
+# Per-host policy files kept in the workers state directory beside each `<worker id>.json`
+# status file: `retention.LAKE_STORE_POLICY` and `round_storage.policy_path()`.
+HOST_POLICY_IDS = frozenset({"lake-store", "round-storage"})
 
 
 def workers_state_dir() -> Path:
@@ -357,6 +363,7 @@ class WorkerSpec:
     pace: str | None = None
     pace_claude: str | None = None
     pace_codex: str | None = None
+    pace_agy: str | None = None
     stream: bool = False
     isolate_home: bool = False
     restart: str = "always"
@@ -375,6 +382,8 @@ class WorkerSpec:
         assert wid is not None
         if not wid or len(wid) > 40 or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in wid):
             raise WorkersError(f"workers[{index}].id must match [a-z0-9-]+ and be at most 40 characters")
+        if wid in HOST_POLICY_IDS:
+            raise WorkersError(f"workers[{index}].id {wid!r} is reserved: {wid}.json is a host policy file")
         enabled = _boolean(raw.get("enabled", True), f"workers[{index}].enabled")
         agent = _string(raw.get("agent", "auto"), f"workers[{index}].agent")
         if agent not in AGENTS:
@@ -438,6 +447,7 @@ class WorkerSpec:
             pace=_pace(raw.get("pace"), f"workers[{index}].pace"),
             pace_claude=_pace(raw.get("pace_claude"), f"workers[{index}].pace_claude"),
             pace_codex=_pace(raw.get("pace_codex"), f"workers[{index}].pace_codex"),
+            pace_agy=_pace(raw.get("pace_agy"), f"workers[{index}].pace_agy"),
             stream=_boolean(raw.get("stream", False), f"workers[{index}].stream"),
             isolate_home=_boolean(raw.get("isolate_home", False), f"workers[{index}].isolate_home"),
             restart=restart,
@@ -540,6 +550,7 @@ class WorkerSpec:
             "pace",
             "pace_claude",
             "pace_codex",
+            "pace_agy",
         ):
             item = getattr(self, name)
             if item is not None:
@@ -608,6 +619,7 @@ class WorkerSpec:
             (self.pace, "--pace"),
             (self.pace_claude, "--pace-claude"),
             (self.pace_codex, "--pace-codex"),
+            (self.pace_agy, "--pace-agy"),
         ):
             if field is not None:
                 argv += [flag, field]
@@ -719,6 +731,15 @@ def status_path(worker_id: str, state_dir: Path | None = None) -> Path:
     return (state_dir or workers_state_dir()) / f"{worker_id}.json"
 
 
+def status_ids(state_dir: Path | None = None) -> set[str]:
+    """Worker ids with a status file; the host policy files beside them are not workers."""
+    try:
+        paths = (state_dir or workers_state_dir()).glob("*.json")
+        return {path.stem for path in paths} - HOST_POLICY_IDS
+    except OSError:
+        return set()
+
+
 def runner_socket(worker_id: str, runtime_dir: Path | None = None) -> Path:
     return (runtime_dir or workers_runtime_dir()) / f"w-{worker_id}.sock"
 
@@ -782,10 +803,7 @@ def worker_snapshots(specs: list[WorkerSpec] | None = None, config: Path | None 
     wanted = {spec.id: spec for spec in specs}
     ids = set(wanted)
     state = workers_state_dir()
-    try:
-        ids.update(path.stem for path in state.glob("*.json"))
-    except OSError:
-        pass
+    ids.update(status_ids(state))
     snapshots: list[dict] = []
     for wid in sorted(ids):
         spec = wanted.get(wid)
@@ -1328,10 +1346,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                             fingerprint = spec.fingerprint() if spec else "removed"
                             unreported_exit(wid, fingerprint)
                 known_ids = set(wanted)
-                try:
-                    known_ids.update(path.stem for path in state_dir.glob("*.json"))
-                except OSError:
-                    pass
+                known_ids.update(status_ids(state_dir))
                 scopes.cleanup_unknown(known_ids)
                 for wid in sorted(known_ids):
                     # Reconciliation can outlast the control client's deadline on
@@ -2573,7 +2588,7 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument("--extra-roadmap-prompt", help="extra guidance for roadmap rounds, appended to the agent's prompt")
     add.add_argument("--source", help="source repository; requires roadmap in --only and one pinned roadmap area")
     add.add_argument("--author-model", help="exact authoring model; needs an explicit --agent")
-    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/kiro agent")
+    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/agy/kiro agent")
     add.add_argument("--pace", help="soft pacing curve as time%%:budget%% points, e.g. 0:10,50:70,90:90")
     for provider in PACE_PROVIDERS:
         add.add_argument(f"--pace-{provider}", help=f"soft pacing curve for {provider}'s windows only")
@@ -2690,6 +2705,7 @@ def cmd_workers(args) -> int:
                     "pace",
                     "pace_claude",
                     "pace_codex",
+                    "pace_agy",
                 ):
                     value = getattr(args, key, None)
                     if value is not None:

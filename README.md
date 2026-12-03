@@ -47,8 +47,13 @@ merged. See [the claim namespace](docs/reference.md#the-claim-namespace).
 
 ## Quickstart
 
-You need `gh`, `git`, `uv`, and `jq`. Log `gh` in as the account the worker should
-act as, with the `workflow` scope, and log in to each subscription agent you want to use:
+You need `gh` 2.82.1 or newer, `git`, `uv`, and `jq`. Install `gh` from
+[GitHub's own packages](https://github.com/cli/cli#installation): Ubuntu's and
+Debian's are older, and on those `gh pr edit` fails on GitHub's retired Projects
+(classic) API, so rounds cannot update their PRs. `tauceti doctor` reports the
+version, and rounds that edit PRs refuse to start on an older one. Log `gh` in as
+the account the worker should act as, with the `workflow` scope, and log in to each
+subscription agent you want to use:
 
 ```bash
 gh auth login --scopes workflow
@@ -534,6 +539,7 @@ rather than wandering onto other work.
 | `auto` (default) | Codex (`gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-5`, high) fallback | subscription, paced |
 | `codex` | `gpt-6.1-sol`, high effort; Luna fallback if Sol is unavailable | subscription, paced |
 | `claude` | `claude-opus-5-5`, high effort | subscription, paced |
+| `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; model IDs carry effort tiers; explicit-only) | subscription, paced (`agy -p /usage`) |
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
 | `deepseek` | `deepseek/deepseek-v4-pro` via OpenRouter + [`pi`](https://github.com/badlogic/pi-mono) | pay-per-token (`OPENROUTER_API_KEY`) |
 | `minimax` | `minimax/minimax-m3` via OpenRouter + `pi` | pay-per-token (`OPENROUTER_API_KEY`) |
@@ -696,15 +702,15 @@ current usage and why a provider is waiting.
 | _(default)_ | The curve `60:40`: 40% of the quota by 60% of the window, then a ramp to the full quota by the reset. Holds a reserve for work that arrives late in a window |
 | `--pace 0:10,50:70,90:90` | Use a different piecewise-linear `time%:budget%` curve: 10% allowed immediately, ramping to 70% by halfway and 90% at 90% of the window, interpolated between points. Usage must remain strictly below the current budget. Budgets ≥ 100 mean no soft cap; a window at 100% used still backs off |
 | `--pace 0:0,100:100` | Spend at clock rate: the plain `used% < elapsed%` rule, which was the default before |
-| `--pace-codex 0:0,100:100` | Give one provider's windows a curve of their own (`--pace-claude` likewise); the other keeps `--pace`. For an `auto` worker whose two subscriptions should be spent at different rates |
-| `--ignore-quota` | Ignore pacing and transient usage-telemetry outages for an explicit `--agent codex` or `--agent claude`; known hard limits still apply |
+| `--pace-codex 0:0,100:100` | Give one provider's windows a curve of their own (`--pace-claude`, `--pace-agy` likewise); the others keep `--pace`. For an `auto` or explicit worker whose subscriptions should be spent at different rates |
+| `--ignore-quota` | Ignore pacing and transient usage-telemetry outages for an explicit `--agent codex`, `claude`, or `agy`; known hard limits still apply |
 | `--quota-cmd CMD` | Your own pacer, run as `<cmd> <agent>`: the first stdout token is the model to run; empty output means wait |
 
-`TAUCETI_PACE`, `TAUCETI_PACE_CLAUDE`, `TAUCETI_PACE_CODEX` and
-`TAUCETI_QUOTA_CMD` set the corresponding controls by default. Each pacing flag
-overrides only its matching variable: an inherited provider curve still beats
-`--pace`. Use `--pace-claude=` or `--pace-codex=` to return that provider to the
-global curve. Status displays the effective curves. After a Claude
+`TAUCETI_PACE`, `TAUCETI_PACE_CLAUDE`, `TAUCETI_PACE_CODEX`,
+`TAUCETI_PACE_AGY` and `TAUCETI_QUOTA_CMD` set the corresponding controls by
+default. Each pacing flag overrides only its matching variable: an inherited
+provider curve still beats `--pace`. Use `--pace-claude=`, `--pace-codex=`, or
+`--pace-agy=` to return that provider to the global curve. Status displays the effective curves. After a Claude
 window resets, `tauceti` may make one small request to start its usage clock,
 but only after it has found work and confirmed the other window has room.
 [The quota notes](docs/quota.md) cover credential sources, the macOS Keychain,
@@ -764,6 +770,24 @@ directory) and keeps doing other work. The pause lasts 5 minutes, doubling
 with each refused probe up to 1 hour. One worker at a time probes when it
 ends, and the first review the provider serves lifts it, so reviews resume
 by themselves after a refill. Deleting the file lifts the pause at once.
+
+When a review on Forgejo cannot take its Git lease (the engine exits 83 with
+"review source claim unavailable", typically a lease that timed out on an
+overloaded forge), the host likewise pauses that forge's reviews for every
+worker (`forge-lease-backoff/<forge host>.json` in the budget directory) and
+keeps doing other work, including GitHub reviews. The pause lasts 3 to 5
+minutes, doubling with each later timeout up to 15 minutes. When it runs out,
+one worker probes with the next lease while the others wait: the probe's lease
+lifts the pause for every worker, and its failure starts the pause again,
+doubled. A review launched after the pause began that takes its lease lifts it
+too, and an old or implausible record is ignored, so the pause always ends by
+itself. Deleting the file lifts it at once. Outside a pause the host runs at
+most `TAUCETI_FORGE_LEASE_SLOTS` (default 4) lease attempts on the forge at
+once (`forge-lease-backoff/<forge host>.slots.json`); a review holds its slot
+only until the engine reports its lease taken or refused, and a worker that
+finds every slot busy does other work meanwhile. A slot or probe whose process
+has exited, or that is older than 5 minutes, is free again. GitHub reviews
+never take a slot.
 
 Use `tauceti budget --json` for scripts. To recover a missing cost or correct a
 settlement, use `tauceti budget --reconcile INVOCATION --cost USD --note TEXT`;

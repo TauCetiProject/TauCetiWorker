@@ -59,6 +59,7 @@ check("unknown is never missing", not github.workflow_scope_missing())
 
 # --- preflight ------------------------------------------------------------------------------------
 tc.cli._have = lambda tool: True
+tc.cli.gh_too_old = lambda: None  # the other host check; tests/gh_min_version.py pins it
 CFG = object()
 
 

@@ -1045,6 +1045,36 @@ class SourceController(unittest.TestCase):
         self.assertEqual(self.store.row("ci_attempts", {"id": attempt["id"]})["outcome"], "superseded")
         self.assertEqual(self.store.count("journal", {"kind": "run-readopted"}), 0)
 
+    def test_readopted_older_attempt_is_observed_and_lands_without_a_new_dispatch(self):
+        # GitHub accepts two dispatches but creates neither run within the dispatch timeout, so both
+        # attempts close as infrastructure failures. The first attempt's run then appears late and is
+        # re-adopted; its verified pass must land the head although a newer attempt exists.
+        first = self.start()
+        self.clock.advance(700)
+        self.controller.tick()
+        self.assertEqual(self.store.row("ci_attempts", {"id": first["id"]})["outcome"], "infrastructure")
+        self.clock.advance(3600)
+        self.controller.tick()
+        self.assertEqual(len(self.execution.dispatches), 2)
+        second = self.store.rows("ci_attempts", order="id")[1]
+        self.clock.advance(700)
+        self.controller.tick()
+        self.assertEqual(self.store.row("ci_attempts", {"id": second["id"]})["outcome"], "infrastructure")
+        frozen = self.ledger.load(first["id"])
+        self.execution.add(frozen)
+        self.clock.advance(3600)
+        self.controller.tick()
+        self.assertEqual(self.store.count("journal", {"kind": "run-readopted"}), 1)
+        self.assertEqual(self.store.row("ci_attempts", {"id": first["id"]})["outcome"], "pending")
+        self.assertEqual(self.controller._current_attempt(self.controller._head())["id"], first["id"])
+        self.execution.add(frozen, classification="passed")
+        self.clock.advance(60)
+        self.controller.tick()
+        self.assertEqual(len(self.execution.dispatches), 2)
+        self.assertEqual(self.store.count("journal", {"kind": "run-readopted"}), 1)
+        self.assertEqual(self.repo.main_sha(), frozen.request.head)
+        self.assertEqual(self.store.rows("batches")[0]["state"], "landed")
+
     def test_retry_reports_changed_head_during_unlocked_liveness_check(self):
         attempt = self.start()
         frozen = self.ledger.load(attempt["id"])

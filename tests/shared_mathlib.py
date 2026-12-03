@@ -1601,6 +1601,46 @@ class VersionCapTests(unittest.TestCase):
         self.assertFalse(older.exists())
         self.assertTrue(newer.exists())
 
+    def bump_pin(self, revision, age=0):
+        (self.pool / "bump-pins").mkdir(parents=True, exist_ok=True)
+        pin = self.pool / "bump-pins" / revision
+        pin.touch()
+        os.utime(pin, (time.time() - age,) * 2)
+
+    def test_the_newest_bump_pin_has_a_slot_of_its_own(self):
+        # After a bump lands: previous pin (unrebased PRs), current main, and the next bump PR.
+        previous, current, bump = "1" * 40, "2" * 40, "3" * 40
+        self.bump_pin(bump)
+        bump_entry = self.entry("k-bump", bump, age=900)  # least recently used of the three
+        previous_entry = self.entry("k-previous", previous, age=600)
+        current_entry = self.entry("k-current", current, age=10)
+        allowed = {previous, current, bump}
+        s.enforce_version_cap(self.P, previous, allowed, {})  # a round on the previous pin
+        s.enforce_version_cap(self.P, current, allowed, {})  # a round on main
+        self.assertTrue(all(e.exists() for e in (bump_entry, previous_entry, current_entry)))
+        s.enforce_version_cap(self.P, bump, allowed, {})  # the bump round itself
+        self.assertTrue(all(e.exists() for e in (bump_entry, previous_entry, current_entry)))
+        fourth = "4" * 40  # anything else still evicts the oldest counted version, never the bump
+        s.enforce_version_cap(self.P, fourth, allowed | {fourth}, {})
+        self.assertFalse(previous_entry.exists())
+        self.assertTrue(bump_entry.exists() and current_entry.exists())
+
+    def test_only_the_newest_recent_bump_pin_is_outside_the_cap(self):
+        older_bump, newer_bump, current = "1" * 40, "3" * 40, "2" * 40
+        self.bump_pin(older_bump, age=3600)
+        self.bump_pin(newer_bump)
+        self.bump_pin("5" * 40, age=s.BUMP_PIN_SECONDS + 1)  # expired: no slot
+        self.assertEqual(s._bump_slot(self.pool), newer_bump)
+        older = self.entry("k-older", older_bump, age=900)
+        newer = self.entry("k-newer", newer_bump, age=900)
+        self.entry("k-current", current, age=10)
+        s.enforce_version_cap(self.P, current, {older_bump, newer_bump, current}, {})
+        self.assertTrue(newer.exists())
+        self.assertTrue(older.exists())  # two counted versions: within the cap
+        s.enforce_version_cap(self.P, "4" * 40, {older_bump, newer_bump, current, "4" * 40}, {})
+        self.assertFalse(older.exists())  # a superseded bump pin is ranked like any version
+        self.assertTrue(newer.exists())
+
     def test_old_layout_builds_are_evicted_before_any_current_version(self):
         legacy = self.pool / "entries" / ("9" * 64)
         (legacy / "build").mkdir(parents=True)

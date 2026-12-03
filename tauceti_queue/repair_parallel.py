@@ -63,6 +63,7 @@ from tauceti_queue import (
     repair_publish,
     repair_sandbox,
     repair_stream,
+    repair_stream_publish,
     repair_tools,
 )
 from tauceti_queue.repair import ChainCommit, PromptContext, git
@@ -72,7 +73,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 GROUP_HEADING = "## Your part of the repair"
 API_KEY_ENV = "TAUCETI_QUEUE_GROUP_API_KEY"  # the api provider's key, handed to the child in its environment only
 FIXUP_SUBJECT = re.compile(r"^(fixup|squash)! (.+)$")
-IMPORT_LINE = re.compile(r"^\s*import\s+([A-Za-z_][\w'.]*)", re.M)
+# Lean's import command: `public`? `meta`? `import` `all`? Module (Lean.Parser.Module).
+IMPORT_LINE = re.compile(r"^[ \t]*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([A-Za-z_][\w'.]*)", re.M)
 # Agent statuses that mean the provider, not the group, is the problem; with no group repaired they
 # release the task under the same name (``repair_task.RELEASED_AGENT_STATUSES``).
 PROVIDER_STATUSES = ("inference_unavailable", "artifacts_unavailable", "agent_launch_failed")
@@ -929,16 +931,22 @@ def repair_groups(
                         group.status, group.detail = "fixups_not_applied", "the folded chain did not validate"
                 record["groups"] = [group.summary() for group in groups]
             elif not cancel.is_set():
-                # CI's offline bwrap sandbox, as every build the worker runs (``repair_sandbox``).
-                build = repair.run_logged(
-                    repair_sandbox.sandboxed_lake(
-                        [*cfg.lake, "build", *repair_publish.build_flags(worktree)], worktree, env_lake
-                    ),
-                    worktree,
-                    logdir / "verify-build.log",
-                    env_lake,
-                    cfg.build_timeout,
-                )
+                # CI's offline bwrap sandbox, as every build the worker runs (``repair_sandbox``), uploading
+                # each module's archive as the build writes it (``repair_stream_publish``).
+                stream = repair_stream_publish.start_for(worktree, env_lake, logdir)
+                try:
+                    build = repair.run_logged(
+                        repair_sandbox.sandboxed_lake(
+                            [*cfg.lake, "build", *repair_publish.build_flags(worktree)], worktree, env_lake
+                        ),
+                        worktree,
+                        logdir / "verify-build.log",
+                        env_lake,
+                        cfg.build_timeout,
+                    )
+                finally:
+                    if stream is not None:
+                        record["stream_publication"] = stream.stop()
                 if build["rc"] == 0 and getattr(cfg, "worker_audits", False) and task.kind == "repair":
                     # Staging's audits and lints over the green build, still under the lock.
                     checks = repair_audit.check(

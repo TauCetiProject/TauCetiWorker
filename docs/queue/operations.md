@@ -1065,6 +1065,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `prepare_quiet_seconds` | `600` | integer, at least 0 |
 | `pre_rebase_enabled` | `true` | `true` or `false` |
 | `pre_rebase_takeover_seconds` | `1200` | non-negative integer |
+| `pre_rebase_overlap_enabled` | `true` | `true` or `false`; pre-rebase the batch behind the next one onto the next batch's pre-rebased chain while that is prepared ([controller.md](controller.md), "Pre-rebase behind the next batch") |
 | `prepare_pre_rebased` | `true` | `true` or `false` |
 | `parallel_check_enabled` | `false` | `true` or `false` |
 | `early_staging_enabled` | `false` | `true` or `false` |
@@ -1530,6 +1531,21 @@ are marked incomplete; missing telemetry never changes the checker verdict. Phas
 records survive worktree collection, so further checker optimization can be guided by
 measurements rather than inferred from one combined duration.
 
+### Seed the repair cache from an operator's build
+
+`tauceti-queue seed-outputs BUILD --batch N` publishes an operator's verified build (for example a
+Mathlib bump lead's complete build of the fixed tree) to the repair cache under its commit and lists that
+commit for batch N, so the batch's repair tasks and staging runs restore it (decision 298). It refuses,
+publishing nothing, unless BUILD is a committed checkout (at `--revision` when given) with a
+platform-independent layout, `lake build --no-build` passes there, the checkout is unchanged after
+Lake writes the output map into a private cache, and every output and archive matches its trace or name
+(`repair_outputs.damaged`). The upload is the repair publication's (`repair_upload.upload`, with the
+`TAUCETI_REPAIR_CACHE_*` settings of the repair units), and the service records the seed under the
+authenticated admin's login (`POST /admin/seed-outputs`, table `seeded_outputs`, journal
+`outputs-seeded`). `--dry-run` checks and stages only. Each run writes `seed.json` and its logs to a new
+directory under `~/TauCetiQueue-data/seeds/`. Seeded outputs never count toward an attestation: the
+controller refuses any verification pool that restored a seeded revision (`_pool_problem`).
+
 ### Overlap repair publication with verification
 
 With the default `TAUCETI_REPAIR_PUBLISH=after`, a green whole-library build freezes its
@@ -1554,6 +1570,20 @@ crashed publishers' snapshots. Cache retention follows successful early manifest
 The upload receives the key only in its own environment. There is no staging polling,
 waiter or cross-service coordination. This gives uploads a head start; it does not
 guarantee a hit if publication remains slower than verification and staging setup.
+
+### Stream archives during the build
+
+The whole-library builds that write an output map (worker verification, the streaming first build and
+the parallel repair's final build) also upload each module's archive while they run
+(`repair_stream_publish`). Lake packs a module's `<hash>.ltar` into the batch pool as soon as the module
+is built, and one background thread uploads every archive written since the build started: a private
+copy, hashed with Lake's own hash, sent only when the hash is its name, through the host's upload
+record, a HEAD and a PUT, as publication does. Publication after the build then finds those archives in
+the record and sends little more than the map. Archives are inert until a map names them, and the map
+is still published only after a green build whose outputs all match their traces, so restores are
+unchanged. The stream never fails or delays the build: one chunk in flight, the publisher's niceness,
+errors logged to `tasks/<id>/logs/stream-publish.log`, and it gives up after five failed passes in a
+row. `TAUCETI_REPAIR_STREAM_PUBLISH=off` turns it off.
 
 The [mixed-source queue configuration](mixed-sources.md) adds an explicit,
 default-disabled Forgejo input to the existing queue. It documents observation,

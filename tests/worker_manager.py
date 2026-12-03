@@ -29,6 +29,7 @@ for key in (
     "TAUCETI_PACE",
     "TAUCETI_PACE_CLAUDE",
     "TAUCETI_PACE_CODEX",
+    "TAUCETI_PACE_AGY",
 ):
     os.environ.pop(key, None)
 os.environ["XDG_CONFIG_HOME"] = str(root / "config")
@@ -375,6 +376,23 @@ try:
     assert desired_snapshot["actual_spec_hash"] == "old"
     assert desired_snapshot["spec"] == desired_spec.as_dict()
 
+    # Host policy files share the state directory but are not workers, and their names are reserved.
+    from tauceti_worker import retention, round_storage
+
+    assert {Path(retention.LAKE_STORE_POLICY).stem, round_storage.policy_path().stem} == wm.HOST_POLICY_IDS
+    (wm.workers_state_dir() / retention.LAKE_STORE_POLICY).write_text('{"cap_gib": 12}')
+    round_storage.policy_path().write_text('{"mode": "off"}')
+    assert "snapshot" in wm.status_ids() and not wm.HOST_POLICY_IDS & wm.status_ids()
+    assert not wm.HOST_POLICY_IDS & {row["id"] for row in wm.worker_snapshots([desired_spec])}
+    for name in wm.HOST_POLICY_IDS:
+        try:
+            wm.WorkerSpec.from_dict({"id": name}, 0)
+            raise AssertionError(f"{name}, a host policy file name, should be rejected as a worker id")
+        except wm.WorkersError:
+            pass
+    for name in wm.HOST_POLICY_IDS:
+        (wm.workers_state_dir() / f"{name}.json").unlink()
+
     # Human status is a scan-friendly block, with URLs and provider quota details on separate lines.
     legacy_log = root / "legacy-worker.log"
     legacy_log.write_text(
@@ -452,7 +470,7 @@ worker1 — waiting for quota
   phases:   rebase, review, fix-ci, fix, bump, progress, roadmap, lint-repair,
             overlap-scan, overlap-fix
   agent:    auto · host sandbox
-  pacing:   normal · configured curves: claude 60:40, codex 60:40
+  pacing:   normal · configured curves: claude 60:40, codex 60:40, agy 60:40
   roadmap:  auto (random each round)
   activity: —
   quota:    codex ~ (weekly ahead, 84% left)
@@ -471,7 +489,7 @@ worker2 — running
 worker3 — backing off
   phases:   roadmap, fix, fix-ci
   agent:    claude · bubble sandbox
-  pacing:   normal · configured curves: claude 0:100, codex 50%@1h
+  pacing:   normal · configured curves: claude 0:100, codex 50%@1h, agy 50%@1h
   roadmap:  RepresentationTheory
             skip: Algebra
             also treat as self: maintainer

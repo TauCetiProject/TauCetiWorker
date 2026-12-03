@@ -93,6 +93,8 @@ RUN_STDLIB=(
   queue_repair_cache.py
   queue_repair_outputs.py
   queue_repair_upload.py
+  queue_operator_seed.py
+  queue_repair_stream_publish.py
   queue_claude_stdin.py
   expanded_cache.py
   canonical_store.py
@@ -161,6 +163,7 @@ RUN_STDLIB=(
   isolate_home_macos.py
   isolate_home_paths.py
   legacy_data_root.py
+  agy.py
   kiro.py
   local_verification_scope.py
   local_axioms.py
@@ -180,6 +183,7 @@ RUN_STDLIB=(
   pace_per_provider.py
   pr_targeting.py
   preflight_review_lake.py
+  gh_min_version.py
   workflow_scope.py
   prices.py
   progress_tool_failure_log.py
@@ -267,6 +271,7 @@ RUN_STDLIB=(
   review_diagnostics.py
   review_provider_down.py
   review_credit_pause.py
+  forge_lease_backoff.py
   review_outcomes.py
   review_runtime.py
   review_app.py
