@@ -673,10 +673,40 @@ class BranchLeases(Base):
         self.assertTrue(self.hinted(source, "rebase"), "for every branch-writing stage")
         self.assertTrue(backoff.blocked(FORGE), "reviews on the forge wait too")
 
-    def test_a_failing_acquire_frees_its_slot(self):
+    def test_a_failing_acquire_frees_its_slot_without_pausing(self):
         self.begin(OSError("boom"))
         self.assertIsInstance(self.outcomes[0], OSError)
         self.assertEqual(backoff._holders(FORGE, time.time()), [])
+        self.assertEqual(backoff.remaining(FORGE), 0, "a local failure says nothing about the forge")
+
+    def test_a_lease_that_cannot_be_built_frees_its_slot(self):
+        claims, _source = self.claims()
+        repository = types.SimpleNamespace(name="org/repo", clone_url=f"https://{FORGE}/org/repo.git")
+        with (
+            patch("tauceti_worker.source_claims.lease", side_effect=RuntimeError("jq missing")),
+            patch("tauceti_tools.forge.RepositoryRef", return_value=repository),
+            self.assertRaises(RuntimeError),
+        ):
+            claims.begin_branch_work(self.PR, HEAD, "feature", "org", "repo")
+        self.assertEqual(backoff._holders(FORGE, time.time()), [])
+        self.assertEqual(backoff.remaining(FORGE), 0)
+
+    def test_a_settlement_that_could_not_be_written_is_retried_when_the_round_ends(self):
+        real = backoff.atomic_json
+        failures = [OSError("disk"), OSError("disk")]
+
+        def flaky(path, value, **kwargs):
+            if path.name.endswith(".slots.json") and "holders" in value and not value["holders"] and failures:
+                raise failures.pop()
+            return real(path, value, **kwargs)
+
+        with patch.object(backoff, "atomic_json", side_effect=flaky):
+            self.begin(0)
+        self.assertEqual(self.outcomes, [True])
+        self.assertEqual(len(backoff._holders(FORGE, time.time())), 1, "both immediate settlements failed")
+        for cleanup in self.cleanups:
+            cleanup()
+        self.assertEqual(backoff._holders(FORGE, time.time()), [], "the round's cleanup frees the slot")
 
     def test_a_branch_lease_probes_after_a_pause_and_its_success_ends_it(self):
         backoff.failed(FORGE, time.time() - 1)

@@ -73,14 +73,23 @@ class SourceClaims(Claims):
             return False
         if ticket and ticket.probe:
             log(f"branch #{pr}: probing {forge} leases after a host-wide pause")
-        self.lease = lease(self.source, self.cfg, f"branch/{pr}")
-        self.lease_started = time.time()
         result = None
         try:
+            self.lease = lease(self.source, self.cfg, f"branch/{pr}")
+            self.lease_started = time.time()
             result = self.lease.acquire()
         finally:
             if ticket:
-                ticket.settle("leased" if result == 0 else "none" if result == 1 else "failed")
+                # An exception (a lease that could not even be built or run) says nothing about the
+                # forge: it frees the slot and hands any probe on without pausing.
+                outcome = "leased" if result == 0 else "none" if result in (1, None) else "failed"
+                # A settlement whose write failed keeps the slot until HOLD_S or process exit, and
+                # this process goes on to run the agent: retry now, and again when the round ends.
+                ticket.settle(outcome)
+                if not ticket.settled:
+                    ticket.settle(outcome)
+                if not ticket.settled:
+                    self.ctx.add_cleanup(lambda: ticket.settle(outcome))
         if result == 1:
             self.collisions += 1
             return False

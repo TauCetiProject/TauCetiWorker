@@ -273,6 +273,11 @@ class Ticket:
     _settled: bool = False
     _guard: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False)
 
+    @property
+    def settled(self) -> bool:
+        """Whether the outcome is recorded and the slot (and any probe) freed."""
+        return self._settled
+
     def settle(self, outcome: str, *, now: float | None = None) -> float:
         """`outcome` is "leased", "failed" (the lease was unavailable) or "none" (no lease outcome:
         a peer held it, the engine stopped first, or the outcome is unknown). Records the outcome,
