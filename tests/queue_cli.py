@@ -10,6 +10,9 @@ real process: `serve` in fallback mode answering /status, /healthz and /settings
 admin writes, verified by `status --expect-revision`, then stopped cleanly by SIGTERM.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import io
 import json
@@ -542,7 +545,7 @@ class SettingsCommand(Base):
             elif isinstance(initial, int):
                 raw, expected = str(initial + 1), initial + 1
             else:
-                raw, expected = f"{initial}-x", f"{initial}-x"
+                raw = expected = f"{initial}-x" if initial else "x"  # "-x" would read as an option
             fetch = mock.Mock(return_value={"settings": {key: expected}})
             with self.subTest(key=key), captured():
                 args = parser.parse_args(["settings", "--url", "http://q", "set", key, raw, "--token", "t"])

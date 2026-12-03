@@ -118,6 +118,9 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
 
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(DRAIN_SIGNAL, request_drain)
+    from . import background_relink
+
+    relinking = None  # The between-rounds relink child, if one is running.
     try:
         while True:
             if drain["requested"]:
@@ -230,8 +233,11 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
             minimum = 1 if mirrored else GH_MIN_BUDGET
             low = {k: v for k, v in (gb or {}).items() if k in buckets and v[0] < minimum}
             if low:
+                from .github_transport import reset_jitter
+
                 reset = max(v[1] for v in low.values())
-                nap = max(POLL, min(reset - int(time.time()) + 5, 3600))
+                # Every loop on the account waits for the same reset; spread their relaunches.
+                nap = max(POLL, min(reset - int(time.time()) + 5 + int(reset_jitter()), 3600))
                 detail = ", ".join(f"{k}={gb[k][0]}" for k in low)
                 log(
                     f"github: REST budget low ({detail} remaining < {minimum}) — "
@@ -311,6 +317,9 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
             if drain["requested"]:
                 log(f"round finished (rc={rc}); restart requested, exiting at the round boundary")
                 raise _LoopDrained
+            # Off the next round's critical path: that round stops it before touching a checkout.
+            if getattr(cfg, "state", None) is not None:
+                relinking = background_relink.start(cfg.state, relinking)
             if rc == EX_CLAIM_COLLISION:
                 streak = 0
                 collision_streak += 1
@@ -430,6 +439,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
         log("loop interrupted — stopping")
         return 130
     finally:
+        background_relink.finish(relinking)
         report_runtime("stopping", detail="loop stopping", phase=None, target=None, next_action_at=None)
         signal.signal(signal.SIGTERM, previous_sigterm)
         signal.signal(DRAIN_SIGNAL, previous_drain)
@@ -572,7 +582,7 @@ def resolve_work_model(
         return agent
     if ignore_quota and not quota_cmd and agent == "auto":
         raise SystemExit(
-            "--ignore-quota needs an explicit paced --agent (codex/claude); 'auto' can't choose without the pacer"
+            "--ignore-quota needs an explicit paced --agent (codex/claude/agy); 'auto' can't choose without the pacer"
         )
     # The round is deciding what it will actually launch, so the token it hands the agent must be live.
     chosen, snap = choose_model(cfg, agent, quota_cmd, refresh=fresh, renew=True)

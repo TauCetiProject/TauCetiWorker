@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import audit_evidence as evidence
-from . import audit_watchdog
+from . import audit_watchdog, snapshot_tags
 from . import security_audit as sa
 from .audit_alerts import notify_block, save
 from .audit_evidence import NotJudged, Unreadable
@@ -33,6 +33,7 @@ from .config import Die, NoProgress, log
 RETRY_SECONDS = 60
 ADMIN_TTL = 300
 POLL_SECONDS = 300
+SNAPSHOT_MIN_SECONDS = 120
 LOOKAHEAD = 8
 RANGES = "ranges.json"
 
@@ -103,6 +104,10 @@ class Pool:
         self.holding: str | None = None  # Cursor of a block awaiting human review, logged once.
         # The latest (cursor, pending) a pass observed, or the error that prevented it: the watchdog's input.
         self.observation: tuple[str, int] | BaseException = NoProgress("security-audit pool: not yet observed")
+        # The cursor and time of the last `main-*` snapshot tag check (`snapshots`).
+        self.snapshot_cursor: str | None = None
+        self.snapshot_at = 0.0
+        self.snapshot_wait_until = 0.0
 
     # Persistence -----------------------------------------------------------
     def persist(self) -> None:
@@ -530,6 +535,28 @@ class Pool:
                 (self.work / "blocked.json").write_text(sa.serialize(failure))
         return cursor
 
+    def snapshots(self, cursor: str) -> None:
+        """Tag nightly-verified commits the cursor now covers (`snapshot_tags`).
+
+        Checked when the cursor has moved and at least SNAPSHOT_MIN_SECONDS have passed, or every
+        `snapshot_tags.INTERVAL`, which catches a nightly finishing behind a cursor already past it.
+        Best effort: a failure is logged and retried an hour later, and never holds the audit."""
+        now = time.time()
+        if now - self.snapshot_at < (
+            SNAPSHOT_MIN_SECONDS if cursor != self.snapshot_cursor else snapshot_tags.INTERVAL
+        ):
+            return
+        if now < self.snapshot_wait_until:
+            return
+        self.snapshot_cursor, self.snapshot_at = cursor, now
+        # Not `self.github`: its rate-limit backoff is the audit's, and tagging must never defer
+        # admin checks or cursor updates. A failure waits on its own clock instead.
+        try:
+            snapshot_tags.run(self.work, self.repo)
+        except Exception as exc:  # noqa: BLE001 - tagging must never stop the audit.
+            self.snapshot_wait_until = now + snapshot_tags.BACKOFF
+            log(f"security-audit pool: snapshot tags not checked, retrying in an hour: {exc}")
+
     # Loop ------------------------------------------------------------------
     def step(self, executor) -> bool:
         """One control pass. A binding block at the cursor holds advancement, never the pool."""
@@ -557,6 +584,7 @@ class Pool:
             self.holding = None
         cursor = self.advance(cursor)
         self.observation = (cursor, len(sa.validate_history(self.repo, cursor, main)))
+        self.snapshots(cursor)
         self.refill(cursor, main)
         if self.slots:
             pending = len(sa.validate_history(self.repo, cursor, main))

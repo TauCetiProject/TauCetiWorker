@@ -11,6 +11,9 @@ dead credential must stay charged and stay loud), and the refund hands the count
 round rather than letting the loop march on. Exit 0 = every case agrees; 1 = a mismatch.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import sys
 import tempfile
 from pathlib import Path
@@ -205,6 +208,38 @@ for refusal in ("provider credit balance exhausted", "provider subscription limi
         except NoProgress:
             pass
         check("a later genuine 529 still gets its refund", w.counters.read(KEYS[0]), 0)
+
+# --- rounds with no PR ----------------------------------------------------------------------------
+# A roadmap round has no attempt counter, but an agent that never ran still did nothing rather than
+# failed: on 30 Nov 2026 every roadmap round on tauchonki was recorded as `failed` on the credit refusal.
+for refusal in ("provider credit balance exhausted", "provider returned 529"):
+    agents._LAST_AGENT_FAILURE = refusal
+    raised = None
+    try:
+        wu._agent_never_ran("roadmap", 1)
+    except NoProgress as e:
+        raised = str(e)
+    check(f"roadmap {refusal} is no-progress", bool(raised and refusal in raised), True)
+    check(f"roadmap {refusal} is consumed", agents._LAST_AGENT_FAILURE, None)
+
+# A local admission wait is not reclassified: it keeps its typed wait, as check_result would raise.
+ctx = SimpleNamespace(blocked_reason="waiting for budget funding", wait_state="waiting-budget", launched=False)
+saved, tc.claude_api.CURRENT_CONTEXT = tc.claude_api.CURRENT_CONTEXT, ctx
+agents._LAST_AGENT_FAILURE = "local API admission unavailable: waiting for budget funding"
+try:
+    wu._agent_never_ran("roadmap", 75)
+    kind = None
+except Exception as e:  # noqa: BLE001 - the test inspects the type
+    kind = type(e).__name__
+finally:
+    tc.claude_api.CURRENT_CONTEXT = saved
+check("roadmap admission wait stays a typed wait", kind, "AdmissionUnavailable")
+
+agents._LAST_AGENT_FAILURE = None
+check("roadmap agent failure stays a failure", wu._agent_never_ran("roadmap", 1), 1)
+agents._LAST_AGENT_FAILURE = "provider credit balance exhausted"
+check("roadmap success is untouched", wu._agent_never_ran("roadmap", 0), 0)
+check("roadmap success leaves the record", agents._LAST_AGENT_FAILURE, "provider credit balance exhausted")
 
 agents._LAST_AGENT_FAILURE = None
 print("\nFAIL" if fails else "\nall infra-failure budget checks passed")

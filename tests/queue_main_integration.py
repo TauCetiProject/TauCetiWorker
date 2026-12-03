@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """The main-integration backfill (decision 175 B): dispatch, results, confirmation, take-out before seal."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import dataclasses
 import json
 import subprocess
@@ -271,6 +274,12 @@ class StaticCheck(unittest.TestCase):
         missing = stale_check.StaleCheck(self.root).check("f" * 40, main)
         self.assertTrue(missing["flagged"])
         self.assertIn("unknown", missing)
+
+
+class ImportLines(unittest.TestCase):
+    def test_every_lean_import_form_names_its_module(self):
+        for line in ("import A.B", "public import A.B", "meta import A.B", "public meta import A.B", "import all A.B"):
+            self.assertEqual(stale_check.IMPORT.match(line)[1], "A.B", line)
 
 
 if __name__ == "__main__":
