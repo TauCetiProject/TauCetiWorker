@@ -5841,6 +5841,7 @@ class Controller:
         """The tick's emergency step: settle cancel intents, end a dead emergency batch, build one for
         the oldest request when none is live, and report what an open one waits for."""
         self._settle_cancel_intents(now)
+        self._settle_late_cancels(now)
         self._prune_preserved()
         self._prune_evicted()
         batch = self._emergency_batch()
@@ -9323,7 +9324,11 @@ class Controller:
             attempt
             for attempt in self._tip_attempts(head)
             if (incumbent is None or attempt["id"] != incumbent["id"])
-            and attempt["outcome"] in (OUTCOME_INFRASTRUCTURE, OUTCOME_SUPERSEDED)
+            and (
+                attempt["outcome"] == OUTCOME_SUPERSEDED
+                or attempt["outcome"] == OUTCOME_INFRASTRUCTURE
+                and self._no_run_closure(attempt["outcome_detail"])
+            )
             and attempt["cancelled_at"] is None
             and not self._cancelling(attempt)
             and attempt["dispatch_state"] in ("accepted", "sending", "uncertain")
@@ -9343,6 +9348,8 @@ class Controller:
         if not found or not self._source_head_current(head) or not self.setting("publication_enabled"):
             return False
         now = self.clock()
+        cancelling = self._late_cancel_runs()
+        found = [late for late in found if late.run.run_id not in cancelling]
         current = self._current_attempt(head)
         if current is not None and current["outcome"] == OUTCOME_SUPERSEDED:
             return False  # an operator retry or a supersession is under way; the next dispatch decides
@@ -9387,14 +9394,7 @@ class Controller:
             losers.append(LateRun(self.store.row("ci_attempts", {"id": incumbent["id"]}) or incumbent, run, True))
         self._cancel_late_runs(
             head,
-            [
-                late
-                for late in losers
-                if late.run.status in ("queued", "in_progress")
-                and late.run.run_id != kept_run
-                # A second run of the kept attempt's own request is never cancelled here.
-                and late.attempt["id"] != kept_attempt
-            ],
+            [late for late in losers if late.run.status in ("queued", "in_progress") and late.run.run_id != kept_run],
             kept_attempt,
             now,
         )
@@ -9418,8 +9418,8 @@ class Controller:
         The run is the ledger's owner of a closed attempt with a verified result artifact for that
         attempt's frozen request, read as for a current attempt (`SourceCandidateCI.late_runs`). Its
         attempt closed as an infrastructure failure because no run appeared in time
-        (`_no_run_closure`), and was never cancelled, superseded by an operator or set aside by a
-        supersession. The attempt and its frozen request are exactly the head as it
+        (`_no_run_closure`; a `readopted-over:` set-aside keeps that), was never cancelled and is not
+        `superseded`. The attempt and its frozen request are exactly the head as it
         stands: batch, version, tip, base and accepted members. The head's base is still `main` as
         last read. Adoption only makes the attempt current again: its result is then observed,
         promoted and re-verified (`verify_promotion`, fresh approval) by the ordinary path."""
@@ -9532,81 +9532,115 @@ class Controller:
             over=None if incumbent is None else incumbent["id"],
         )
 
+    def _late_cancel_runs(self) -> set[str]:
+        """The runs with an open late-run cancel (`late_cancel:<run>` under `state:`)."""
+        rows = self.store.query("SELECT key FROM settings WHERE key LIKE 'state:late_cancel:%'")
+        return {row["key"].rsplit(":", 1)[1] for row in rows}
+
     def _cancel_late_runs(self, head: dict[str, Any], losers: list, kept_attempt: int, now: float) -> None:
         """Cancel live owned runs GitHub created late for closed attempts, while another build of the
-        same tip is kept. Each run's ownership row is the authority (`SourceCandidateCI.cancel_run`);
-        a run created `ZOMBIE_RUN_AGE_SECONDS` ago or more, or of unknown age, is left alone. Every
-        request is journaled `ci-cancelled` (`late: true`). An attempt is recorded as cancelled only
-        once every one of its live runs was cancelled; until then the next scan looks again and
-        retries what failed. Nothing is sent while publication is disabled."""
-        by_attempt: dict[int, list] = {}
-        for late in losers:
-            by_attempt.setdefault(late.attempt["id"], []).append(late)
+        same tip is kept.
+
+        Each run's ownership row is the authority (`SourceCandidateCI.cancel_run`); a run created
+        `ZOMBIE_RUN_AGE_SECONDS` ago or more, or of unknown age, is left alone. Before the request is
+        sent the run gets a durable `late_cancel:<run>` record, which `_settle_late_cancels` retries
+        with the outbox's backoff, whatever happens to the head meanwhile, until GitHub accepts the
+        cancel or reports the run completed. The attempt itself is not marked cancelled, so later
+        searches still find any further run GitHub creates for it; a run with an open record is never
+        adopted or re-adopted. Nothing is sent while publication is disabled."""
         reason = f"late duplicate of the build kept by attempt {kept_attempt}"
-        for attempt_id, runs in by_attempt.items():
-            attempt = runs[0].attempt
-            runs.sort(key=lambda late: not late.owner)
-            cancelled, complete = [], True
-            for late in runs:
-                run = late.run
-                if run.created_at is None or now - run.created_at >= ZOMBIE_RUN_AGE_SECONDS:
-                    complete = False
-                    continue
-                row = self.store.row("ci_attempts", {"id": attempt_id})
-                if (
-                    not self.setting("publication_enabled")
-                    or row is None
-                    or row["outcome"] == OUTCOME_PENDING
-                    or row["request_id"] != attempt["request_id"]
-                    or row["cancelled_at"] is not None
-                ):
-                    complete = False
-                    break  # publication stopped, or the attempt moved since the scan
-                candidate_ci = self._candidate_coordinator(attempt_id=attempt_id)
-                try:
-                    with self._lock.unlocked():
-                        result = candidate_ci.cancel_run(run.run_id)
-                    error = None
-                except Exception as caught:  # noqa: BLE001 - the next scan retries it
-                    result, error = f"failed: {str(caught)[:200]}", caught
-                with self.store.transaction():
-                    if error is None:
-                        cancelled.append((run, result))
-                        self._count("ci_runs_cancelled")
-                        self._count("ci_late_runs_cancelled")
-                    else:
-                        complete = False
-                    self.store.journal(
-                        now,
-                        "ci-cancelled",
-                        head["id"],
-                        attempt_id=attempt_id,
-                        run_id=run.run_id,
-                        superseded_by=kept_attempt,
-                        reason=reason,
-                        late=True,
-                        result=result,
-                    )
-                if error is not None:
-                    self.log.warning("head %s: cancelling late CI run %s failed: %s", head["id"], run.run_id, error)
-            if not complete or not cancelled:
+        open_runs = self._late_cancel_runs()
+        for late in losers:
+            run, attempt = late.run, late.attempt
+            if run.created_at is None or now - run.created_at >= ZOMBIE_RUN_AGE_SECONDS:
                 continue
-            row = self.store.row("ci_attempts", {"id": attempt_id})
-            if row is None or row["outcome"] == OUTCOME_PENDING or row["cancelled_at"] is not None:
-                continue
-            run, result = next(((r, x) for r, x in cancelled if r.run_id == row["run_id"]), cancelled[0])
+            if run.run_id in open_runs:
+                continue  # already being cancelled
+            row = self.store.row("ci_attempts", {"id": attempt["id"]})
+            if (
+                not self.setting("publication_enabled")
+                or row is None
+                or row["request_id"] != attempt["request_id"]
+                or run.run_id == row["run_id"]
+                and row["outcome"] == OUTCOME_PENDING
+                or row["outcome"] == OUTCOME_PENDING
+                and row["id"] != kept_attempt
+            ):
+                continue  # publication stopped, or the run or its attempt is current again
+            intent = {
+                "attempt_id": attempt["id"],
+                "batch_id": head["id"],
+                "kept": kept_attempt,
+                "reason": reason,
+                "created_at": run.created_at,
+                "at": now,
+                "tries": 0,
+            }
             with self.store.transaction():
-                self.store.update(
-                    "ci_attempts",
-                    {"id": attempt_id, "outcome": row["outcome"], "cancelled_at": None},
-                    run_id=row["run_id"] or run.run_id,
-                    run_status=row["run_status"] if row["run_id"] else run.status,
-                    run_created_at=row["run_created_at"] if row["run_id"] else run.created_at,
-                    cancelled_at=now,
-                    cancelled_by=kept_attempt,
-                    cancel_reason=reason,
-                    cancel_result=result,
+                self._set_state(f"late_cancel:{run.run_id}", intent)
+            open_runs.add(run.run_id)
+            self._send_late_cancel(run.run_id, intent, now)
+
+    def _send_late_cancel(self, run_id: str, intent: dict[str, Any], now: float) -> None:
+        """One cancel request for a late run's open record: settled (dropped) when GitHub accepts it or
+        reports the run completed, else backed off. Given up only once the run is
+        `ZOMBIE_RUN_AGE_SECONDS` old. Journals `ci-cancelled` (`late: true`) for the first try and
+        for the outcome."""
+        key = f"late_cancel:{run_id}"
+        try:
+            candidate_ci = self._candidate_coordinator(attempt_id=intent["attempt_id"])
+            if candidate_ci is None:
+                raise ControllerError("no-coordinator", "the late run's CI coordinator is not enabled")
+            with self._lock.unlocked():
+                result = candidate_ci.cancel_run(run_id)
+            error = None
+        except Exception as caught:  # noqa: BLE001 - retried with backoff
+            result, error = f"failed: {str(caught)[:200]}", caught
+        now = max(now, self.clock())
+        expired = now - intent["created_at"] >= ZOMBIE_RUN_AGE_SECONDS
+        with self.store.transaction():
+            if self._state(key) is None:
+                return  # settled meanwhile
+            if error is None or expired:
+                self.store.execute("DELETE FROM settings WHERE key=?", (f"state:{key}",))
+                if error is None:
+                    self._count("ci_runs_cancelled")
+                    self._count("ci_late_runs_cancelled")
+            else:
+                tries = int(intent.get("tries", 0)) + 1
+                backoff = min(
+                    int(self.setting("outbox_retry_seconds")) * (2 ** min(20, tries - 1)),
+                    int(self.setting("outbox_retry_max_seconds")),
                 )
+                retry_at = max(now + backoff, self._error_retry_at(error))
+                self._set_state(key, dict(intent, tries=tries, retry_at=retry_at))
+            if error is None or expired or not intent.get("tries"):
+                self.store.journal(
+                    now,
+                    "ci-cancelled",
+                    intent["batch_id"],
+                    attempt_id=intent["attempt_id"],
+                    run_id=run_id,
+                    superseded_by=intent["kept"],
+                    reason=intent["reason"],
+                    late=True,
+                    result=result if not expired or error is None else f"gave-up: {result}",
+                )
+        if error is not None:
+            self.log.warning("cancelling late CI run %s failed: %s", run_id, error)
+
+    def _settle_late_cancels(self, now: float) -> None:
+        """Retry every open late-run cancel that is due (`_cancel_late_runs`), while publication is
+        enabled. Blocks nothing."""
+        if not self.setting("publication_enabled"):
+            return
+        for row in self.store.query(
+            "SELECT key, value FROM settings WHERE key LIKE 'state:late_cancel:%' ORDER BY key"
+        ):
+            intent = loads(row["value"], {})
+            if not intent or intent.get("retry_at", 0) > now:
+                continue
+            self._send_late_cancel(row["key"].rsplit(":", 1)[1], intent, now)
 
     def _ci(self, head: dict[str, Any], now: float) -> None:
         attempt = self._current_attempt(head)
@@ -10047,7 +10081,9 @@ class Controller:
         candidate_ci = self._candidate_coordinator(batch_id=head["id"])
         if candidate_ci is not None:
             with self._lock.unlocked():
-                live = candidate_ci.live_attempt(attempts, discover_completed=True)
+                live = candidate_ci.live_attempt(
+                    attempts, discover_completed=True, exclude_runs=self._late_cancel_runs()
+                )
             if not self._source_head_current(head):
                 raise ControllerError("head-changed", "source head changed during live CI discovery")
             return None if live is None else live[1]
@@ -10089,7 +10125,7 @@ class Controller:
             qualified = None
             if candidate_ci is not None:
                 with self._lock.unlocked():
-                    qualified = candidate_ci.live_attempt(attempts)
+                    qualified = candidate_ci.live_attempt(attempts, exclude_runs=self._late_cancel_runs())
                 if not self._source_head_current(head):
                     return True
             run = (

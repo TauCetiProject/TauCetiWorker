@@ -1189,7 +1189,12 @@ class SourceController(unittest.TestCase):
         self.assertEqual(self.controller._current_attempt(self.controller._head())["id"], first["id"])
         self.assertEqual(self.attempt(third)["outcome"], "superseded")
         self.assertEqual(self.execution.cancelled, ["222"])
-        self.assertEqual(self.attempt(second)["cancel_result"], "cancelled")
+        self.assertEqual(self.open_late_cancels(), [])
+        cancelled = [json.loads(row["detail"]) for row in self.store.rows("journal", {"kind": "ci-cancelled"})]
+        self.assertIn(
+            {"run_id": "222", "late": True, "result": "cancelled"},
+            [{key: entry.get(key) for key in ("run_id", "late", "result")} for entry in cancelled],
+        )
         self.assertEqual(self.attempt(second)["outcome"], "infrastructure")  # the retry count stands
         # The superseded third attempt's run appears late too, queued: it is cancelled as well.
         self.execution.add(self.ledger.load(third["id"]), "333", status="queued", created_at=self.clock())
@@ -1409,11 +1414,11 @@ class SourceController(unittest.TestCase):
         self.clock.advance(300)
         self.controller.tick()
         self.assertEqual(self.execution.cancelled, ["111"])
-        self.assertIsNone(self.attempt(first)["cancelled_at"])  # not every live run is cancelled yet
+        self.assertEqual(self.open_late_cancels(), ["112"])  # a durable record retries it
         self.clock.advance(300)
         self.controller.tick()
         self.assertEqual(sorted(self.execution.cancelled), ["111", "112"])
-        self.assertIsNotNone(self.attempt(first)["cancelled_at"])
+        self.assertEqual(self.open_late_cancels(), [])
         self.assertEqual(self.attempt(second)["outcome"], "pending")
 
     def test_each_scan_discovers_runs_created_after_an_earlier_one(self):
@@ -1487,6 +1492,87 @@ class SourceController(unittest.TestCase):
         self.clock.advance(700)
         self.controller.tick()
         self.assertEqual(len(self.execution.dispatches), 2)
+
+    def open_late_cancels(self):
+        return sorted(self.controller._late_cancel_runs())
+
+    def test_failed_late_cancel_is_retried_after_the_head_lands(self):
+        first = self.start()
+        self.close_unowned(first)
+        second = self.redispatch()
+        self.incumbent_in_progress(second)
+        self.clock.advance(60)
+        self.controller.tick()
+        self.execution.cancel_failures = 1
+        frozen = self.ledger.load(first["id"])
+        self.execution.add(frozen, "101", classification="passed", created_at=self.clock())
+        self.clock.advance(300)
+        self.controller.tick()
+        self.controller.tick()
+        self.assertEqual(self.store.rows("batches")[0]["state"], "landed")
+        self.clock.advance(120)
+        self.controller.tick()
+        self.assertIn("202", self.execution.cancelled)
+        self.assertEqual(self.open_late_cancels(), [])
+
+    def test_a_later_run_of_an_attempt_whose_run_was_cancelled_is_cancelled_too(self):
+        first = self.start()
+        self.close_unowned(first)
+        second = self.redispatch()
+        self.incumbent_in_progress(second)
+        frozen = self.ledger.load(first["id"])
+        self.execution.add(frozen, "111", status="queued", created_at=self.clock())
+        self.clock.advance(300)
+        self.controller.tick()
+        self.assertEqual(self.execution.cancelled, ["111"])
+        self.execution.add(frozen, "112", status="queued", created_at=self.clock())
+        self.clock.advance(300)
+        self.controller.tick()
+        self.assertEqual(self.execution.cancelled, ["111", "112"])
+        self.assertEqual(self.attempt(second)["outcome"], "pending")
+
+    def test_adopting_a_late_owner_cancels_its_own_duplicate(self):
+        first, second = self.two_closed_attempts()
+        third = self.redispatch()
+        frozen = self.ledger.load(first["id"])
+        now = self.clock()
+        self.execution.add(frozen, "111", created_at=now - 900, started_at=now - 600)
+        self.execution.add(frozen, "112", status="queued", created_at=now - 300)  # a duplicate event's run
+        self.clock.advance(300)
+        self.controller.tick()
+        self.assertEqual(self.attempt(first)["run_id"], "111")
+        self.assertEqual(self.attempt(first)["outcome"], "pending")
+        self.assertEqual(self.attempt(third)["outcome"], "superseded")
+        self.assertEqual(self.execution.cancelled, ["112"])
+
+    def test_live_attempt_uses_a_live_owner_beside_an_unreadable_duplicate(self):
+        first = self.start()
+        frozen = self.ledger.load(first["id"])
+        self.execution.add(frozen, "111", status="queued", created_at=self.clock())
+        self.execution.add(frozen, "112", status="queued", created_at=self.clock())
+        self.ci.observe(first["id"])
+        self.ci._discover(frozen)
+        self.execution.deleted_runs.add("112")
+        status = self.execution.status
+
+        def unreadable(frozen, run_id):
+            if run_id == "112":
+                raise EvidenceUnavailable("execution evidence transport failed")
+            return status(frozen, run_id)
+
+        self.execution.status = unreadable
+        attempt, run = self.ci.live_attempt([self.attempt(first)])
+        self.assertEqual((attempt["id"], run.run_id), (first["id"], "111"))
+
+    def test_late_pass_of_a_set_aside_attempt_may_count(self):
+        # A closed attempt set aside when an older attempt's late run was re-adopted closed only because
+        # its own run was late; its verified pass may still count.
+        first, late, head, members = self.late_pass_candidate()
+        detail = self.attempt(first)["outcome_detail"]
+        self.store.update(
+            "ci_attempts", {"id": first["id"]}, outcome_detail=f"readopted-over: attempt 0 re-adopted run 9; {detail}"
+        )
+        self.assertTrue(self.controller._late_pass_counts(head, self.ci, late, members))
 
     def test_retry_reports_changed_head_during_unlocked_liveness_check(self):
         attempt = self.start()

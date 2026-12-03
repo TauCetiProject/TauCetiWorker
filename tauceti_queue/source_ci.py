@@ -195,11 +195,13 @@ class SourceCandidateCI:
         execution = cc.RepositoryIdentity.parse(binding["execution"])
         return self.execution.cancel(execution, run_id, request_digest=request["request_digest"], proof=proof)
 
-    def live_attempt(self, attempts, *, discover_completed=False):
+    def live_attempt(self, attempts, *, discover_completed=False, exclude_runs=frozenset()):
         """The attempt and live owned run furthest along (`live_rank`), or `None` when none is live.
 
         Every attempt is looked at, not only the newest: when GitHub creates runs late several
-        attempts of one tip can have live runs, and the one already building is the one to keep."""
+        attempts of one tip can have live runs, and the one already building is the one to keep. Runs
+        in `exclude_runs` (being cancelled) are never returned. A run or attempt that cannot be read
+        is skipped while another verified live run is found; with none, its error is raised."""
         live, failure = [], None
         for attempt in reversed(attempts):
             if attempt["cancelled_at"] is not None:
@@ -207,9 +209,11 @@ class SourceCandidateCI:
             if attempt["dispatch_state"] not in {"accepted", "sending", "uncertain"}:
                 continue
             try:
-                live.extend((attempt, run) for run in self._live_runs(attempt, discover_completed))
-            except Exception as error:  # noqa: BLE001 - raised below unless a verified live run was found
-                failure = failure or error
+                runs, error = self._live_runs(attempt, discover_completed, exclude_runs)
+            except Exception as caught:  # noqa: BLE001 - raised below unless a verified live run was found
+                runs, error = [], caught
+            live.extend((attempt, run) for run in runs)
+            failure = failure or error
         if not live:
             if failure is not None:
                 raise failure
@@ -217,25 +221,42 @@ class SourceCandidateCI:
         # `live` is newest attempt first; `min` keeps the first of equal ranks.
         return min(live, key=lambda pair: live_rank(pair[1]))
 
-    def _live_runs(self, attempt, discover_completed):
+    def _live_runs(self, attempt, discover_completed, exclude_runs):
+        """The attempt's live owned runs not in `exclude_runs`, and the first error reading any run."""
         frozen = self.ledger.load(attempt["id"])
+        failure = None
+
+        def live(rows):
+            nonlocal failure
+            found = []
+            for row in rows:
+                if row["run_id"] in exclude_runs:
+                    continue
+                try:
+                    run = self._status(frozen, row["run_id"])
+                except Exception as error:  # noqa: BLE001 - one unreadable run hides no other
+                    failure = failure or error
+                    continue
+                if run is not None and run.status in {"queued", "in_progress"}:
+                    found.append(run)
+            return found
+
         known = self.ledger.owned_runs(attempt["id"])
-        found = [run for run in (self._status(frozen, row["run_id"]) for row in known) if run is not None]
-        if any(run.status in {"queued", "in_progress"} for run in found):
-            return [run for run in found if run.status in {"queued", "in_progress"}]
+        found = live(known)
+        if found:
+            return found, failure
         # Completed owned attempts need no historical full-repository scan
         # on every automatic retry. An explicit operator retry additionally
         # discovers late duplicates; background cleanup is a separate gate.
         if known and not discover_completed:
-            return []
+            return [], failure
         # A complete listing with no owner and nothing live does not block
         # a resend: nothing is running that a new dispatch would duplicate.
         if self._discover(frozen):
             raise EvidenceUnavailable("source dispatch ownership cannot be completely reconciled")
         # A duplicate event can produce several valid runs. A completed
         # selected owner does not authorize cancelling another live run.
-        runs = (self._status(frozen, row["run_id"]) for row in self.ledger.owned_runs(attempt["id"]))
-        return [run for run in runs if run is not None and run.status in {"queued", "in_progress"}]
+        return live(self.ledger.owned_runs(attempt["id"])), failure
 
     def late_runs(self, attempts):
         """Every owned run GitHub has created for `attempts`, attempts the controller closed or set

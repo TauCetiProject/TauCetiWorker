@@ -715,8 +715,8 @@ infrastructure backoff or the automatic backoff, whichever applies), since the s
 say `GitHub is creating runs late`.
 
 Keeping one build. Every `late_run_scan_seconds` (default 300; 0 turns this off) while the head has
-closed attempts at its current version, tip and base (an infrastructure failure, or superseded),
-sent in the last four hours, not cancelled and with no open cancel intent,
+closed attempts at its current version, tip and base (closed because no run appeared in time, or
+superseded), sent in the last four hours, not cancelled and with no open cancel intent,
 `_reconcile_late_runs` lists their owned runs (`SourceCandidateCI.late_runs`) after the current
 attempt has been observed. Of those runs and the current attempt's, the one furthest along is kept:
 
@@ -731,11 +731,15 @@ place of the current attempt's. A better late run is adopted (`_adopt_late_run`,
 `late-run-adopted`): its attempt becomes pending again, bound to that run, with compare-and-set on
 its row and on the current attempt's, which becomes `superseded` with a `readopted-over:` detail so
 that it is never the current attempt again; newer closed attempts are set aside as for a re-adoption.
-Every other queued or in-progress run of those attempts, and the replaced current attempt's run, is
-then cancelled (`_cancel_late_runs`, journaled `ci-cancelled` with `late: true`); an attempt is
-recorded as cancelled only once all its live runs were, so the next search retries a failed cancel,
-and nothing is cancelled or adopted while publication is disabled. Every search lists the attempts'
-runs again, since GitHub can create a second run for one dispatch later. The current attempt
+Every other queued or in-progress run of those attempts (including a second run of the kept
+attempt's own request), and the replaced current attempt's run, is then cancelled
+(`_cancel_late_runs`, journaled `ci-cancelled` with `late: true`). Before each request the run gets
+a durable `late_cancel:<run>` record, which `_settle_late_cancels` retries every tick with the
+outbox's backoff, whatever happens to the head meanwhile, until GitHub accepts the cancel or reports
+the run completed (given up once the run is 24 hours old). A run with an open record is never
+adopted or re-adopted. The attempt itself is not marked cancelled, so every later search, which
+lists the attempts' runs again, still finds a further run GitHub creates for the same dispatch.
+Nothing is cancelled or adopted while publication is disabled. The current attempt
 keeps its place while it is a verified pass or source failure: no late run is adopted over it, and
 live late runs of the same tip are cancelled. With no current attempt to keep (the newest attempt
 closed), live late runs are left to the re-adoption before the next dispatch.
@@ -763,8 +767,11 @@ need. `_late_pass_counts` admits a late completed run only when all of these hol
   classification, or a run that is not the attempt's owner never counts.
 - **Closed only because the run was late.** The attempt's outcome is `infrastructure` because its
   dispatch produced no run in time (`unowned-run:` or `no-run:`, `_no_run_closure`), it was never
-  cancelled and has no cancel intent, and its `request_id` is the one scanned. An attempt an
-  operator's `retry_ci` superseded, or one a supersession set aside, is never adopted for its pass.
+  cancelled and has no cancel intent, and its `request_id` is the one scanned. Such an attempt
+  stays eligible after a re-adoption of another attempt set it aside (`readopted-over:`), since that
+  changes nothing about its request or why it closed. An attempt whose outcome is `superseded` (an
+  operator's `retry_ci`, a newer dispatch, or replaced here by a run further along) is never
+  adopted for its pass.
 - **Unchanged since dispatch.** The attempt row and its frozen request (which the result artifact
   is bound to, and which `RequestLedger.load` cross-checks against the row) both name the head's
   current batch, version, tip and base, and the frozen accepted members equal the head's current
