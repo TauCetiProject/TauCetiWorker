@@ -17,7 +17,11 @@ whole-library build advice. When the build is green and the worker gave it an ``
 (``repair_audit.check``), staging's audits and lints run before the lock is
 released, and their findings are appended to the error list like compiler errors (``kind`` ``audit`` or
 ``lint``, ``module``, ``file``, ``message``, ``member``, ``commit``). The lock is ``repair_tools``'s, the one the agent's build script takes, and
-the build runs in ``repair_sandbox``'s offline sandbox like every build of the worker.
+the build runs in ``repair_sandbox``'s offline sandbox like every build of the worker. With a
+``source_lints`` callable (``repair_audit.source_lints``) the worker also runs the checks' style and
+dot-notation lints, which need no build, as the build starts, and appends their findings the same way
+(decision 292, option D): the agent sees them in the error list during its session instead of in the
+worker's first check run after it returns. The build is finished only once they are done.
 
 Lake from v4.37.0-rc1 (https://github.com/leanprover/lean4/pull/16457) fails a module whose source
 file changed while Lean compiled it, which here means the agent edited it under the running build.
@@ -236,8 +240,13 @@ class StreamingBuild:
         timeout: float | None = None,
         copy_log_to: Path | None = None,
         audit=None,
+        source_lints=None,
     ) -> None:
         self.worktree = worktree
+        # Called once as the build starts, beside it; ``repair_audit.source_lints``'s record.
+        self.source_lints = source_lints
+        self.source_lint_record: dict | None = None
+        self._source_lint_thread: threading.Thread | None = None
         # Called once a green build ends, holding the lock, with ``cancel`` the event `stop` sets (which ends
         # a wait for the host's heavy-check lock); ``repair_audit.check``'s record.
         self.audit = audit
@@ -273,8 +282,10 @@ class StreamingBuild:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.errors_path.write_text("")
         repair_tools.take_lock(self.lock_path, log=lambda *a, **k: None)
+        from tauceti_queue import repair_stream_publish
         from tauceti_queue.repair_publish import build_flags
 
+        self._archive_stream = None
         argv = [*self.lake, "build", *build_flags(self.worktree)]
         self.started_at = time.monotonic()
         with self.log_path.open("wb") as handle:
@@ -292,6 +303,13 @@ class StreamingBuild:
                 handle.write(f"{error}\n".encode())
                 self._end(127)
                 return self
+        # Upload each module's archive as the build writes it (repair_stream_publish); stopped in `_end`.
+        self._archive_stream = repair_stream_publish.start_for(self.worktree, self.env)
+        if self.source_lints is not None:
+            self._source_lint_thread = threading.Thread(
+                target=self._run_source_lints, name="repair-stream-source-lints", daemon=True
+            )
+            self._source_lint_thread.start()
         self._thread = threading.Thread(target=self._tail, name="repair-stream-build", daemon=True)
         self._thread.start()
         return self
@@ -315,6 +333,9 @@ class StreamingBuild:
                 process.kill()
         if self._thread is not None:
             self._thread.join(timeout)
+        if self._source_lint_thread is not None:
+            # ``_stop`` cancels them (their sandboxes are killed), so this join is short.
+            self._source_lint_thread.join()
         if not self.finished.is_set():
             self._end(process.returncode if process is not None and process.returncode is not None else -1)
 
@@ -337,6 +358,7 @@ class StreamingBuild:
             "reruns": [e["module"] or e["file"] for e in self.reruns],
             "findings": len(self.findings),
             "audit": self.audit_record,
+            **({"source_lints": self.source_lint_record} if self.source_lints is not None else {}),
             "rc": self.rc,
             "timed_out": self.timed_out,
             "finished": self.finished.is_set(),
@@ -371,6 +393,14 @@ class StreamingBuild:
                 "after a green build it runs the assigned audits and lints and appends their findings to the same list."
                 if self.audit is not None
                 else "Full audits and lint run in staging."
+            )
+            + (
+                " As the build started, the worker also ran the style lint and the dot-notation lint on this chain "
+                "(they need no build); their findings are in the same list with `kind` `lint`, and the worker's "
+                "checks after your session run them again. Fix a finding in a module the build has already "
+                "passed, or once the lock is free, and check it with the scoped build."
+                if self.source_lints is not None
+                else ""
             ),
             "",
             f"An entry with `kind` `{RERUN}` is not a compile error: Lake did not build that module because its file "
@@ -447,11 +477,15 @@ class StreamingBuild:
                 and process.wait() == 0
                 and not self.errors
             ):
+                if self._source_lint_thread is not None:
+                    self._source_lint_thread.join()  # the checks run the same lints: never two at once
                 self._run_audit()
         finally:
             os.close(fd)
             if process.poll() is None:
                 process.wait()
+            if self._source_lint_thread is not None:
+                self._source_lint_thread.join()  # their findings belong to the build's record
             self._end(124 if self.timed_out else process.returncode)
 
     def _record(self, errors: list[dict]) -> None:
@@ -469,18 +503,37 @@ class StreamingBuild:
         self.ready.set()
 
     def _run_audit(self) -> None:
-        from tauceti_queue import repair_audit
-
         try:
             record = self.audit(cancel=self._stop)
         except Exception as error:  # the build's own record must still be finished
             self.audit_record = {"status": "unavailable", "reason": f"{type(error).__name__}: {error}"}
             return
-        found = list(record.get("diagnostics") or [])
         self.audit_record = {k: v for k, v in record.items() if k != "diagnostics"}
+        self._add_findings(list(record.get("diagnostics") or []))
+
+    def _run_source_lints(self) -> None:
+        try:
+            record = self.source_lints(cancel=self._stop)
+        except Exception as error:  # the build goes on without them; the checks run them again
+            self.source_lint_record = {"status": "unavailable", "reason": f"{type(error).__name__}: {error}"}
+            return
+        self.source_lint_record = {k: v for k, v in record.items() if k != "diagnostics"}
+        self._add_findings(list(record.get("diagnostics") or []))
+
+    def _add_findings(self, found: list[dict]) -> None:
+        """Append check findings to the error list, leaving out one already there: the checks after a green
+        build run the session-start lints again, and an unfixed finding would be listed twice."""
+        from tauceti_queue import repair_audit
+
         with self._lock:
+            if self.finished.is_set():
+                return  # the build's record is closed (a stopped task); nothing is appended after its end line
+            seen = {(f.get("kind"), f.get("module"), f.get("message")) for f in self.findings}
+            found = [f for f in found if (f.get("kind"), f.get("module"), f.get("message")) not in seen]
             repair_audit.append_errors(self.directory, found, owner=self._owner)
             self.findings += found
+        if found:
+            self.ready.set()  # something to fix: launch the agent now if no compiler error has yet
 
     def _owner(self, path: str) -> dict:
         """The member whose squash commit last touched ``path``: ``member`` (``owner/repo#N``) and ``commit``."""
@@ -518,6 +571,10 @@ class StreamingBuild:
         return record
 
     def _end(self, rc: int | None) -> None:
+        stream = getattr(self, "_archive_stream", None)
+        if stream is not None:
+            self._archive_stream = None
+            self.stream_publication = stream.stop(wait=0)
         with self._lock:
             if self.finished.is_set():
                 return
@@ -570,9 +627,11 @@ def start_build(
     timeout: float | None = None,
     copy_log_to: Path | None = None,
     audit=None,
+    source_lints=None,
 ) -> StreamingBuild:
     """Start the streaming build; the caller waits with ``wait_for_agent`` and ends it with ``stop``.
-    ``audit`` (no arguments, returning ``repair_audit.check``'s record) runs after a green build."""
+    ``audit`` (no arguments, returning ``repair_audit.check``'s record) runs after a green build, and
+    ``source_lints`` (no arguments, returning ``repair_audit.source_lints``'s record) as it starts."""
     return StreamingBuild(
         worktree,
         directory,
@@ -583,4 +642,5 @@ def start_build(
         timeout=timeout,
         copy_log_to=copy_log_to,
         audit=audit,
+        source_lints=source_lints,
     ).start()

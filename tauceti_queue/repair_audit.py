@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -71,6 +72,22 @@ LINT_SHARDS = "2"
 # LINT_ENV_INPUTS reads them from there instead of generating them under the candidate-writable
 # ``$TMPDIR`` (``.lake/tmp`` in the sandbox), where code the docstring scan runs could shrink them.
 LINT_PREPARE_OPTION = "--prepare"
+# ``lint-env.sh --docscan-only`` (decision 292, option C) runs only the whole-library lint's docstring
+# scan and ``@[nolint]`` ratchet, and with LINT_DOCSCAN_SAVE writes the scan's output to a file when it
+# passes; a whole-library run given that file, sealed, in LINT_DOCSCAN_RESULT validates it again and
+# reads it instead of scanning. The first stage runs it when its own lint is the changed-only one, so a
+# docstring finding comes with the other first-stage findings and the second stage does not spend the
+# scan's minutes (78 s on tauchonki2). A pin without the option runs the scan in the second stage.
+# Validation cannot authenticate the saved file (candidate code the scan started can outlive it and
+# rewrite the file keeping every tally), so the worker reads the scan's stdout through a pipe, takes the
+# file only when its SHA-256 equals the one digest line there, and copies it to a directory the scan's
+# job never saw. A lint that rejects the copy (``DOCSCAN_REJECTED``) runs again with its own scan.
+DOCSCAN_OPTION = "--docscan-only"
+DOCSCAN_DIR = "docscan"  # under the check's verifier directory, writable only by the scan's own job
+DOCSCAN_SEALED_DIR = "docscan-sealed"  # made after that job ended, for the copy the lint reads
+DOCSCAN_FILE = "docscan.txt"
+DOCSCAN_DIGEST = re.compile(r"^LINT-ENV-DOCSCAN-SHA256 ([0-9a-f]{64})$", re.M)
+DOCSCAN_REJECTED = "driver failure: the saved docstring scan was rejected"
 MODULE_PATH = re.compile(r"^TauCeti(/[A-Za-z_][A-Za-z0-9_']*)+\.lean$")
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -296,13 +313,18 @@ def _sandboxed(
     ro_binds: tuple[Path, ...] = (),
     rw_binds: tuple[Path, ...] = (),
     cap_jobs: bool = True,
+    pipe_output: bool = False,
+    read_only_root_build: bool = False,
+    cancel=None,
 ) -> dict:
     """``argv`` in the build sandbox with ``extra`` set inside it; output to ``log``. ``ro_binds`` and
     ``rw_binds`` are host directories outside the worktree made visible inside it, read-only or writable,
     at the same paths (the verifier's own directories). Builds keep the repair Lean job cap; the audit
     and lint drivers pass ``cap_jobs=False`` (decision 219, option B): ``lint-env.sh`` picks its shards'
     threads itself (16 unless ``LEAN_NUM_THREADS`` says otherwise), and the heavy-check lock, not the
-    cap, bounds those checks' memory."""
+    cap, bounds those checks' memory. With ``pipe_output`` the output reaches the log through a pipe and
+    ``output`` is what came through it: code in the sandbox can add to a pipe, never rewrite it, while the
+    log file's descriptor would let it truncate the log."""
     extra = {k: str(v) for k, v in (extra or {}).items()}
     run_env = {**env, **extra}
     wrapped = repair_sandbox.sandboxed_lake(
@@ -316,9 +338,11 @@ def _sandboxed(
         ]
         binds += [arg for path in rw_binds for arg in ("--bind", str(Path(path).resolve()), str(Path(path).resolve()))]
         wrapped[at:at] = binds
-    if read_only_build and not repair_sandbox.disabled():
+    if (read_only_build or read_only_root_build) and not repair_sandbox.disabled():
+        # ``read_only_root_build``: only the worktree's own build outputs, leaving the packages' writable.
         boundary = wrapped.index("--")
-        for build in [worktree / ".lake/build", *worktree.glob(".lake/packages/*/.lake/build")]:
+        packages = [] if not read_only_build else list(worktree.glob(".lake/packages/*/.lake/build"))
+        for build in [worktree / ".lake/build", *packages]:
             if build.is_dir():
                 wrapped[boundary:boundary] = ["--ro-bind", str(build.resolve()), str(build.resolve())]
                 boundary += 3
@@ -330,13 +354,31 @@ def _sandboxed(
         handle.write(f"$ {' '.join(str(a) for a in argv)}\n".encode())
         handle.flush()
         start = handle.tell()
+        captured = bytearray()
         try:
             with subprocess.Popen(
-                wrapped, cwd=worktree, env=run_env, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True
+                wrapped,
+                cwd=worktree,
+                env=run_env,
+                stdout=subprocess.PIPE if pipe_output else handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
             ) as proc:
+                pump = None
+                if pipe_output:
+
+                    def copy() -> None:
+                        for chunk in iter(lambda: proc.stdout.read1(1 << 16), b""):
+                            captured.extend(chunk)
+                            handle.write(chunk)
+
+                    pump = threading.Thread(target=copy, name="sandboxed-output", daemon=True)
+                    pump.start()
                 try:
                     while True:
                         peak = max(peak, process_tree_rss(proc.pid))
+                        if cancel is not None and cancel.is_set():
+                            raise subprocess.TimeoutExpired(wrapped, 0)  # stopped: killed below like a timeout
                         if timeout is not None and time.monotonic() - started >= timeout:
                             raise subprocess.TimeoutExpired(wrapped, timeout)
                         try:
@@ -349,14 +391,19 @@ def _sandboxed(
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
+                    if pump is not None:
+                        pump.join(30)  # the sandbox's end closes the pipe; unsandboxed, a stray child may not
         except subprocess.TimeoutExpired:
             rc = 124
         except OSError as error:
             handle.write(f"{error}\n".encode())
             rc = 127
-    with log.open("rb") as handle:
-        handle.seek(start)
-        output = handle.read().decode("utf-8", errors="replace")
+    if pipe_output:
+        output = bytes(captured).decode("utf-8", errors="replace")
+    else:
+        with log.open("rb") as handle:
+            handle.seek(start)
+            output = handle.read().decode("utf-8", errors="replace")
     return {
         "rc": rc,
         "sampled_peak_rss_bytes": peak,
@@ -684,6 +731,121 @@ def remove_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def pinned_scripts(worktree: Path, tools_root: Path, verifier: Path, record: dict) -> tuple[Path, str]:
+    """The pinned TauCetiTools scripts with the policy files, materialized into ``verifier/scripts``, and
+    the pin's exact commit; ``record`` gets the pin, the policy commit and the timings. The pin and policy
+    files come from the task's policy commit (`main`), as staging takes them, when the controller named
+    one; otherwise, and when it cannot be read, from the worktree. Raises ``Unavailable``."""
+    setup_started = time.monotonic()
+    source = worktree
+    policy_commit = (read_settings(worktree) or {}).get("policy_commit")
+    if policy_commit:
+        try:
+            source = policy_tree(worktree, policy_commit, tools_root)
+            record["policy_commit"] = policy_commit
+        except Unavailable as error:
+            record["policy_error"] = str(error)
+    try:
+        repo, ref = tools_pin(source)
+        record["tools"] = f"{repo}@{ref}"
+        checkout = tools_checkout(tools_root, repo, ref)
+        ref = checkout.name  # the exact commit, which keys the compiled drivers
+        record["tools_commit"] = f"{repo}@{ref}"
+        record["tools_seconds"] = round(time.monotonic() - setup_started, 3)
+        materialize_started = time.monotonic()
+        scripts = materialize(checkout, source, verifier / "scripts")
+    finally:
+        if source != worktree:
+            shutil.rmtree(source, ignore_errors=True)
+    record["materialize_seconds"] = round(time.monotonic() - materialize_started, 3)
+    return scripts, ref
+
+
+def source_lint_jobs(worktree: Path, scripts: Path) -> list[tuple]:
+    """The style lint and the dot-notation lint, as `_check`'s jobs: both read only the source text (and
+    Mathlib's), so they need no build of the candidate. The style lint may build Mathlib's lint-style
+    executable, so its build outputs stay writable."""
+    project = {"TAUCETI_PROJECT_ROOT": worktree, "TAUCETI_TRUSTED_SCRIPTS": scripts, "LINT_CHANGED_ONLY": "0"}
+    dot_notation = [
+        "python3",
+        scripts / "lint-dot-notation.py",
+        "--baseline",
+        scripts / "lint-dot-notation-baseline.txt",
+    ]
+    dot_notation += ["--mathlib-root", ".lake/packages/mathlib/Mathlib", "--source-root", "TauCeti"]
+    return [
+        ("style_lint", "lint", ["bash", scripts / "lint-style.sh"], project, "lint-style.log", False),
+        ("dot_notation", "lint", dot_notation, None, "lint-dot-notation.log", False),
+    ]
+
+
+SESSION_LOG_PREFIX = "session-"  # the session-start lints' logs, beside the checks' own
+
+
+def source_lints(
+    worktree: Path, env: dict, *, tools_root: Path, logdir: Path, timeout: float | None = None, cancel=None
+) -> dict:
+    """The style and dot-notation lints of the checks, run on the chain as the agent's session starts
+    (decision 292, option D), so the agent sees their findings while the build streams rather than after
+    its first check run. They need no build, take no lock (the streaming build holds the build lock, and
+    the heavy-check lock is for the import-heavy checks) and run in the sandbox with the checks' pinned
+    scripts. The record has ``check``'s shape: ``status`` (``passed``, ``failed`` with ``diagnostics``,
+    or ``unavailable`` with ``reason``) and one entry per lint. The checks still run both lints.
+
+    Only located findings (a module named) are ``diagnostics``: a lint that failed to run while the build
+    streams is no source finding (``errors`` counts them), and the checks run it again. The worktree's own
+    build outputs are read-only to both: the style lint may build Mathlib's lint-style executable in the
+    packages, but never touches what the streaming build writes. ``cancel`` (an event) stops them."""
+    started = time.monotonic()
+    record: dict = {"status": "passed", "diagnostics": []}
+    verifier_root = tools_root / VERIFIER_DIR
+    try:
+        verifier_root.mkdir(parents=True, exist_ok=True)
+        verifier = Path(tempfile.mkdtemp(prefix="source-lints-", dir=verifier_root))
+    except OSError as error:
+        return record | {"status": "unavailable", "reason": str(error)}
+    try:
+        try:
+            scripts, _ = pinned_scripts(worktree, tools_root, verifier, record)
+        except (Unavailable, OSError, subprocess.SubprocessError) as error:
+            record.update(status="unavailable", reason=str(error), seconds=round(time.monotonic() - started, 1))
+            return record
+        jobs = source_lint_jobs(worktree, scripts)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = [
+                pool.submit(
+                    _sandboxed,
+                    argv,
+                    worktree,
+                    env,
+                    extra,
+                    logdir / (SESSION_LOG_PREFIX + log),
+                    timeout,
+                    read_only_root_build=True,
+                    ro_binds=(verifier,),
+                    cap_jobs=True,
+                    cancel=cancel,
+                )
+                for _, _, argv, extra, log, read_only in jobs
+            ]
+            runs = {job[0]: future.result() for job, future in zip(jobs, futures, strict=True)}
+        for name, kind, _, _, log, _ in jobs:
+            found = findings_of(kind, log.removesuffix(".log"), runs[name])
+            located = [f for f in found if f.get("module")]
+            record[name] = {k: v for k, v in runs[name].items() if k != "output"} | {"findings": len(located)}
+            if len(located) < len(found):
+                record[name]["errors"] = len(found) - len(located)
+            record["diagnostics"] += located
+    except (repair_sandbox.SandboxUnavailable, OSError) as error:
+        record.update(status="unavailable", reason=str(error), seconds=round(time.monotonic() - started, 1))
+        return record
+    finally:
+        remove_tree(verifier)
+    record["status"] = "failed" if record["diagnostics"] else "passed"
+    record["seconds"] = round(time.monotonic() - started, 1)
+    return record
+
+
 def changed_modules(worktree: Path, base: str) -> list[str]:
     """``lint-scope.sh``'s module list: the TauCeti modules changed between ``base`` and HEAD (no rename
     detection, deletions left out)."""
@@ -777,32 +939,9 @@ def _check(
     if work.is_symlink():
         work.unlink()
     work.mkdir(parents=True, exist_ok=True)
-    setup_started = time.monotonic()
     record["sandbox"] = not repair_sandbox.disabled(env)
     try:
-        # The pin and policy files come from the task's policy commit (`main`), as staging takes them,
-        # when the controller named one; otherwise, and when it cannot be read, from the worktree.
-        source = worktree
-        policy_commit = (read_settings(worktree) or {}).get("policy_commit")
-        if policy_commit:
-            try:
-                source = policy_tree(worktree, policy_commit, tools_root)
-                record["policy_commit"] = policy_commit
-            except Unavailable as error:
-                record["policy_error"] = str(error)
-        try:
-            repo, ref = tools_pin(source)
-            record["tools"] = f"{repo}@{ref}"
-            checkout = tools_checkout(tools_root, repo, ref)
-            ref = checkout.name  # the exact commit, which keys the compiled drivers
-            record["tools_commit"] = f"{repo}@{ref}"
-            record["tools_seconds"] = round(time.monotonic() - setup_started, 3)
-            materialize_started = time.monotonic()
-            scripts = materialize(checkout, source, verifier / "scripts")
-        finally:
-            if source != worktree:
-                shutil.rmtree(source, ignore_errors=True)
-        record["materialize_seconds"] = round(time.monotonic() - materialize_started, 3)
+        scripts, ref = pinned_scripts(worktree, tools_root, verifier, record)
         # The first lint covers the changed modules (staging's PR preflight scope). It misses findings
         # in unchanged declarations, such as a new simp lemma breaking an old one's simp normal form,
         # so a round that finds nothing ends with the whole-library lint below.
@@ -886,15 +1025,7 @@ def _check(
         lint_env.pop("LINT_ENV_INPUTS", None)
         if changed_inputs is not None:
             lint_env["LINT_ENV_INPUTS"] = changed_inputs
-    dot_notation = [
-        "python3",
-        scripts / "lint-dot-notation.py",
-        "--baseline",
-        scripts / "lint-dot-notation-baseline.txt",
-    ]
-    dot_notation += ["--mathlib-root", ".lake/packages/mathlib/Mathlib", "--source-root", "TauCeti"]
-    # (record key, finding kind, argv, sandbox environment, log, build outputs read-only). The
-    # style lint may build Mathlib's lint-style executable, so its build outputs stay writable.
+    # (record key, finding kind, argv, sandbox environment, log, build outputs read-only).
     jobs = [
         (
             "audit",
@@ -913,13 +1044,27 @@ def _check(
             "module-system.log",
             True,
         ),
-        ("style_lint", "lint", ["bash", scripts / "lint-style.sh"], project, "lint-style.log", False),
-        ("dot_notation", "lint", dot_notation, None, "lint-dot-notation.log", False),
+        *source_lint_jobs(worktree, scripts),
     ]
+    # The whole-library docstring scan joins the first stage when that stage's lint is the changed-only
+    # one (with the whole-library lint there, its own scan already runs in it). Measured on chungus2 over
+    # TauCeti main (2 Dec 2026, 53,511 modules): 29.5 GB peak RSS, of which under 1 GB is anonymous memory;
+    # the rest is the mapped build outputs: page cache, shared with every check that maps the same files and
+    # reclaimable. So it adds about 1 GB of committed memory to the stage, which stays below the
+    # whole-library lint's peak.
+    docscan_dir = None
+    if (
+        scope_file is not None
+        and full_inputs is not None
+        and DOCSCAN_OPTION in (scripts / "lint-env.sh").read_text(errors="replace")
+    ):
+        docscan_dir = verifier / DOCSCAN_DIR
+        docscan_dir.mkdir()
+    docscan_reused = False
     # The audit and the lints together, then the whole-library lint: one worker on the host at a time.
     try:
         with heavy_lock(env, record, logdir, cancel):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs) + 1) as pool:
                 futures = [
                     pool.submit(
                         _sandboxed,
@@ -935,13 +1080,33 @@ def _check(
                     )
                     for _, _, argv, extra, log, read_only in jobs
                 ]
+                docscan_future = None
+                if docscan_dir is not None:
+                    docscan_future = pool.submit(
+                        _sandboxed,
+                        ["bash", scripts / "lint-env.sh", DOCSCAN_OPTION],
+                        worktree,
+                        env,
+                        {**full_lint_env, "LINT_DOCSCAN_SAVE": docscan_dir / DOCSCAN_FILE},
+                        logdir / "lint-env-docscan.log",
+                        timeout,
+                        read_only_build=True,
+                        ro_binds=(verifier, drivers),
+                        rw_binds=(docscan_dir,),
+                        cap_jobs=False,
+                        pipe_output=True,
+                    )
                 runs = {job[0]: future.result() for job, future in zip(jobs, futures, strict=True)}
+                if docscan_future is not None:
+                    runs["docscan"] = docscan_future.result()
             # Read the markers through the host-only hard link in the log directory, never through the path under
             # `.lake`: candidate code could have replaced that with a link to any host file meanwhile.
             record["audit_phases"] = audit_phases(phase_record, runs["audit"])
             with contextlib.suppress(OSError):
                 shutil.copyfile(phase_record, logdir / "audit-phases.tsv")
             found = {name: findings_of(kind, log.removesuffix(".log"), runs[name]) for name, kind, _, _, log, _ in jobs}
+            if "docscan" in runs:
+                found["docscan"] = findings_of("lint", "lint-env", runs["docscan"])
             scope = "full"
             if modules is not None:
                 scope = "changed"
@@ -954,11 +1119,14 @@ def _check(
                     }
                     if driver_failed:
                         record["changed_lint"]["skipped"] = "driver_failure"
+                    reuse, refused = sealed_docscan(verifier, runs.get("docscan"))
+                    if refused:
+                        record["docscan_not_reused"] = refused
                     runs["lint"] = _sandboxed(
                         ["bash", scripts / "lint-env.sh"],
                         worktree,
                         env,
-                        full_lint_env,
+                        {**full_lint_env, **reuse},
                         logdir / "lint-env.log",
                         timeout,
                         read_only_build=True,
@@ -966,16 +1134,41 @@ def _check(
                         cap_jobs=False,
                     )
                     found["lint"] = findings_of("lint", "lint-env", runs["lint"])
+                    docscan_reused = bool(reuse)
+                    if reuse and docscan_rejected(runs["lint"], found["lint"]):
+                        # The saved scan did not validate: scan again rather than report a check of our own.
+                        record["docscan_reuse_failed"] = {k: v for k, v in runs["lint"].items() if k != "output"}
+                        runs["lint"] = _sandboxed(
+                            ["bash", scripts / "lint-env.sh"],
+                            worktree,
+                            env,
+                            full_lint_env,
+                            logdir / "lint-env.log",
+                            timeout,
+                            read_only_build=True,
+                            ro_binds=(verifier, drivers),
+                            cap_jobs=False,
+                        )
+                        found["lint"] = findings_of("lint", "lint-env", runs["lint"])
+                        docscan_reused = False
                     scope = "full"
     except Cancelled as error:  # raised only while waiting, before any check started
         record.update(
             status="unavailable", reason=str(error), cancelled=True, seconds=round(time.monotonic() - started, 1)
         )
         return record
-    for name, *_ in jobs:
+    if "docscan" in runs:
+        # A docstring finding in a changed module is in both lints' reports: keep the environment lint's.
+        known = {(f.get("linter"), f.get("declaration")) for f in found["lint"] if f.get("declaration")}
+        found["docscan"] = [
+            f for f in found["docscan"] if not f.get("declaration") or (f.get("linter"), f["declaration"]) not in known
+        ]
+    for name in [job[0] for job in jobs] + (["docscan"] if "docscan" in runs else []):
         record[name] = {k: v for k, v in runs[name].items() if k != "output"} | {"findings": len(found[name])}
         record["diagnostics"] += found[name]
     record["lint"]["scope"] = scope
+    if "docscan" in runs:
+        record["lint"]["docscan_reused"] = docscan_reused
     # The scripts, scope files, sealed lint inputs and drivers lived outside the worktree and were mounted
     # read-only into every check (decision 200); without the sandbox nothing kept the candidate's code away
     # from them.
@@ -992,6 +1185,42 @@ def _check(
             json.dumps({k: v for k, v in record.items() if k != "diagnostics"}, indent=2) + "\n"
         )
     return record
+
+
+def sealed_docscan(verifier: Path, run: dict | None) -> tuple[dict, str | None]:
+    """``({"LINT_DOCSCAN_RESULT": file}, None)`` for the whole-library lint when the first stage's docstring
+    scan passed and its saved output matches the one digest line its piped output printed: ``file`` is a
+    read-only copy in a directory made now, after the scan's job (the only one that could write the save)
+    ended. Else ``({}, reason)``, and ``reason`` None when there was no scan to reuse."""
+    if run is None:
+        return {}, None
+    if run["rc"] != 0:
+        return {}, "scan_failed"
+    digests = DOCSCAN_DIGEST.findall(run.get("output") or "")
+    if len(digests) != 1:
+        return {}, f"digest_lines:{len(digests)}"
+    try:
+        fd = os.open(verifier / DOCSCAN_DIR / DOCSCAN_FILE, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return {}, "unreadable"
+    if hashlib.sha256(data).hexdigest() != digests[0]:
+        return {}, "digest_mismatch"
+    sealed = verifier / DOCSCAN_SEALED_DIR
+    try:
+        sealed.mkdir()
+        (sealed / DOCSCAN_FILE).write_bytes(data)
+        os.chmod(sealed / DOCSCAN_FILE, 0o444)
+        os.chmod(sealed, 0o555)
+    except OSError:
+        return {}, "unwritable"
+    return {"LINT_DOCSCAN_RESULT": sealed / DOCSCAN_FILE}, None
+
+
+def docscan_rejected(run: dict, findings: list[dict]) -> bool:
+    """Whether a whole-library lint given a saved docstring scan failed on that scan, not on the library."""
+    return run["rc"] != 0 and any(DOCSCAN_REJECTED in line for line in run["output"].splitlines())
 
 
 def audit_phases(path: Path, run: dict) -> list[dict]:
@@ -1070,11 +1299,19 @@ def verify(
     lock = lock or worktree / repair_tools.TOOLS_DIR / repair_tools.LOCK_DIR
     repair_tools.take_lock(lock, log=lambda *a, **k: None)
     try:
+        from tauceti_queue import repair_stream_publish
         from tauceti_queue.repair_publish import build_flags
 
-        build = _sandboxed(
-            [*lake, "build", *build_flags(worktree)], worktree, env, None, logdir / "verify-build.log", timeout
-        )
+        # Upload each module's archive as the build writes it, so publication after the build has only
+        # the map and the last archives left (repair_stream_publish).
+        stream = repair_stream_publish.start_for(worktree, env, logdir)
+        try:
+            build = _sandboxed(
+                [*lake, "build", *build_flags(worktree)], worktree, env, None, logdir / "verify-build.log", timeout
+            )
+        finally:
+            if stream is not None:
+                record["stream_publication"] = stream.stop()
         record["build"] = {k: v for k, v in build.items() if k != "output"}
         if build["rc"] != 0:
             found = [d for d in diagnostics.parse_log(build["output"].splitlines()) if d["kind"] == "compiler"]

@@ -835,6 +835,7 @@ class Canonical(unittest.TestCase):
 
         writable = "flags:\t0100002\nmnt_id:\t{}\nino:\t{}\n"
         self.assertEqual(fd(f"flags:\t0100000\nmnt_id:\t{mount}\nino:\t{ino}\n"), set())  # Read-only.
+        # A regular file stays busy on any device: overlayfs shows one file with two `st_dev`s.
         self.assertEqual(fd(writable.format(mount, ino)), {(dev, ino), (None, ino)})
         self.assertEqual(fd(writable.format("14", ino)), set())  # Pipes and sockets never count.
         # The original false positive: read-only output O (inode 5) before the read, writable lock
@@ -848,11 +849,13 @@ class Canonical(unittest.TestCase):
         with pins((mount, 42, 10, 42), (mount, 42, 20, 42)):
             found = fd(writable.format(mount, 42))
         self.assertTrue(busy(found, (10, 42)))
+        self.assertTrue(busy(found, (20, 42)))
         # NFS without 64-bit inode numbers: the kernel inode is not the reported `st_ino`, and the
         # pin supplies the reported one.
         kernel = (1 << 32) + 3
         with pins((mount, kernel, 10, 3), None):
             found = fd(writable.format(mount, kernel))
+        self.assertIn((None, kernel), found)  # Remapped inode: the device is not settled.
         self.assertTrue(busy(found, (10, 3)))
         # Out of descriptors: a pin is a plain stat of unknown identity, which still counts.
         with pins((None, None, 10, 3), None):
@@ -873,6 +876,145 @@ class Canonical(unittest.TestCase):
         self.assertEqual(fd("flags:\t0100002\n"), {(dev, ino)})
         (process / "fdinfo/7").unlink()
         self.assertEqual(canonical._descriptor(str(process), "7", scan), {(dev, ino)})
+
+    def test_the_memfd_mount_is_learned_even_when_another_probe_is_refused(self):
+        if not hasattr(os, "memfd_create"):
+            self.skipTest("os.memfd_create unavailable")
+        with patch.object(os, "eventfd", side_effect=PermissionError("fixture syscall policy")):
+            scan = canonical._Scan()
+        mem = os.memfd_create("probe")
+        self.addCleanup(os.close, mem)
+        fields = canonical._fdinfo(f"/proc/{os.getpid()}", str(mem))
+        if not fields.get("mnt_id", "").isdigit():
+            self.skipTest("fdinfo names no mount")
+        self.assertIn(fields["mnt_id"], scan.internal)
+
+    def test_a_python_without_memfd_create_still_learns_the_memfd_mount(self):
+        # uv's CPython 3.14.6 is built without `os.memfd_create` on some Linux hosts. The scan's own
+        # memfd probe then never ran, and any memfd a process held read as busy on every device.
+        native = getattr(os, "memfd_create", None)
+        if native is not None:
+            os.close(native("probe", 0))  # The kernel has memfds: the fallback must make one too.
+            del os.memfd_create
+            self.addCleanup(setattr, os, "memfd_create", native)
+        try:
+            mem = canonical._memfd_create("desktop", 0)
+        except OSError as error:
+            if native is not None:
+                raise
+            self.skipTest(f"no memfd_create in this libc or kernel: {error}")
+        self.addCleanup(os.close, mem)
+        scan = canonical._Scan()
+        fields = canonical._fdinfo(f"/proc/{os.getpid()}", str(mem))
+        if not fields.get("mnt_id", "").isdigit():
+            self.skipTest("fdinfo names no mount on this kernel")
+        self.assertIn(fields["mnt_id"], scan.internal)
+        self.assertEqual(canonical._descriptor(f"/proc/{os.getpid()}", str(mem), scan), set())
+
+    def test_a_pty_or_other_devices_inode_does_not_defer_a_staged_output(self):
+        # ext4 hands a new output a small inode. The writer scan used to publish that kernel
+        # inode as `(None, ino)`, busy on every device, so tmux's `/dev/ptmx` or a desktop memfd
+        # deferred the output ("in use or changed") and the agent never started. A pty is proven
+        # a device node; a memfd is on the kernel's internal shmem mount, like a pipe.
+        output = self.root / "Basic.olean"
+        output.write_bytes(b"staged")
+        dev, ino = output.stat().st_dev, output.stat().st_ino
+        try:
+            master, slave = os.openpty()
+        except FileNotFoundError:
+            # Only where the system has no pty multiplexer at all: TauCetiFleet's native CI guest
+            # (`native_runner.py`) builds a minimal /dev with no /dev/ptmx or devpts mount. Any
+            # other failure to open a pty still fails the test.
+            if os.path.lexists("/dev/ptmx"):
+                raise
+            self.skipTest("no /dev/ptmx on this system (TauCetiFleet's native runner mounts no devpts)")
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        mem = canonical._memfd_create("desktop", 0)  # also where this Python lacks os.memfd_create
+        self.addCleanup(os.close, mem)
+        scan = canonical._Scan()
+        self.assertTrue(scan.inodes)  # The false positive is the fdinfo-inode path.
+
+        def colliding(found, foreign):
+            return canonical.Guard(writable=found).busy(SimpleNamespace(st_dev=dev, st_ino=foreign))
+
+        # Live fds: a fake entry is unnecessary when `/proc/self/fd` already points at the pty
+        # and the memfd. Force the collision the guard would see if the staged inode matched.
+        saw_pty = False
+        for fd in (master, slave):
+            fields = canonical._fdinfo(f"/proc/{os.getpid()}", str(fd))
+            flags = int(fields["flags"], 8)
+            if not flags & (os.O_WRONLY | os.O_RDWR) or fields["mnt_id"] in scan.internal:
+                continue
+            info = os.fstat(fd)
+            self.assertFalse(stat.S_ISREG(info.st_mode))
+            self.assertNotEqual(info.st_dev, dev)
+            found = canonical._descriptor(f"/proc/{os.getpid()}", str(fd), scan)
+            self.assertNotIn((None, info.st_ino), found)
+            self.assertFalse(colliding(found, info.st_ino))
+            saw_pty = True
+        self.assertTrue(saw_pty)
+
+        info = os.fstat(mem)
+        fields = canonical._fdinfo(f"/proc/{os.getpid()}", str(mem))
+        self.assertTrue(int(fields["flags"], 8) & (os.O_WRONLY | os.O_RDWR))
+        self.assertIn(fields["mnt_id"], scan.internal)
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertNotEqual(info.st_dev, dev)
+        found = canonical._descriptor(f"/proc/{os.getpid()}", str(mem), scan)
+        self.assertEqual(found, set())
+        self.assertFalse(colliding(found, info.st_ino))
+
+        # The same collision, injected: the fd entry points at the pty, and its proven pin
+        # reuses the staged output's inode number on another device.
+        process = self.root / "proc-pty"
+        (process / "fd").mkdir(parents=True)
+        (process / "fdinfo").mkdir()
+        (process / "fd/7").symlink_to(os.ttyname(slave))
+        mount = next(str(n) for n in range(1, 100) if str(n) not in scan.internal)
+        writable = f"flags:\t0100002\nmnt_id:\t{mount}\nino:\t{ino}\n"
+
+        def pinned(mode, device):
+            stat_result = SimpleNamespace(st_dev=device, st_ino=ino, st_mode=mode)
+            return patch.object(canonical, "_pin", return_value=(mount, str(ino), stat_result))
+
+        def describe():
+            (process / "fdinfo/7").write_text(writable)
+            return canonical._descriptor(str(process), "7", scan)
+
+        with pinned(stat.S_IFCHR, dev + 1):
+            found = describe()
+        self.assertNotIn((None, ino), found)
+        self.assertFalse(canonical.Guard(writable=found).busy(output.stat()))
+        # A device fd reused into a regular file we could not pin still defers that file.
+        unknown = (None, None, SimpleNamespace(st_dev=dev, st_ino=ino, st_mode=stat.S_IFREG))
+        with patch.object(
+            canonical,
+            "_pin",
+            side_effect=[(mount, str(ino), SimpleNamespace(st_dev=dev + 1, st_ino=ino, st_mode=stat.S_IFCHR)), unknown],
+        ):
+            found = describe()
+        self.assertNotIn((None, ino), found)
+        self.assertTrue(canonical.Guard(writable=found).busy(output.stat()))
+        # A proven regular file elsewhere keeps the wildcard: an overlayfs file has one `st_dev`
+        # through its merged path and another through the layer it lives on.
+        with pinned(stat.S_IFREG, dev + 1):
+            found = describe()
+        self.assertEqual(found, {(dev + 1, ino), (None, ino)})
+        self.assertTrue(canonical.Guard(writable=found).busy(output.stat()))
+        # No proven device: stay cautious, including for the staged output.
+        with patch.object(canonical, "_pin", return_value=None):
+            found = describe()
+        self.assertEqual(found, {(None, ino)})
+        self.assertTrue(canonical.Guard(writable=found).busy(output.stat()))
+
+        writer = os.open(output, os.O_RDWR)
+        self.addCleanup(os.close, writer)
+        found = canonical._descriptor(f"/proc/{os.getpid()}", str(writer), scan)
+        guard = canonical.Guard(writable=found)
+        self.assertTrue(guard.busy(output.stat()))
+        self.assertFalse(guard.link(output, output.lstat(), self.root / "spread", recent_ok=True))
+        self.assertFalse((self.root / "spread").exists())
 
     def test_a_writer_handed_to_an_already_scanned_descriptor_stays_busy(self):
         output = self.root / "A.olean"

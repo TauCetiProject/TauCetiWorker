@@ -5,7 +5,7 @@ edited (for example `lake build TauCeti.Topology.CompactOpen`). It builds that m
 imports, usually in seconds. A full `lake build --iofail` or verification call also rebuilds every
 importer and takes several minutes, so do not use one to check an edit. When you change a
 statement, name or instance other modules use, also build the modules that import it
-(`grep -rl "import TauCeti.Topology.CompactOpen" TauCeti`).
+(`grep -rlE "import (all )?TauCeti.Topology.CompactOpen" TauCeti`).
 
 After your last source edit, run the shared local verification once, synchronously. It is
 required before any push, however small the edit, and targeted builds never replace it:

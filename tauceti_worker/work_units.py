@@ -17,14 +17,16 @@ import time
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from tauceti_tools.forge import ForgeError
 
-from . import peer_claims, provider_pause
+from . import forge_lease_backoff, peer_claims, provider_pause
 from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
     BuildCacheWait,
+    _agy_review_model,
     _claude_review_model,
     _codex_review_model_override,
     _kiro_review_model,
@@ -47,6 +49,7 @@ from .agents import (
     run_to_logfile,
     scope_policy,
     take_last_agent_infra_failure,
+    validate_agy_model_access,
     validate_kiro_model_access,
     wrapper_bin,
 )
@@ -151,7 +154,7 @@ from .targets import (
     render_assignment,
     target_markers,
 )
-from .umbrellas import UmbrellaRound, umbrella_prompt, umbrella_scope
+from .umbrellas import UmbrellaRound, umbrella_prompt, umbrella_scope, unknown_roadmap
 from .worker_sources import pull_url as source_pull_url
 from .worker_sources import repository_url as source_repository_url
 
@@ -233,6 +236,19 @@ def _apply_build_affinity(w, sv, opts) -> None:
                 f"  {stage}: deferring {len(deferred)} PR(s) to the workers that built them "
                 f"(first refusal for {build_affinity.FIX_AFFINITY_GRACE_S // 60}m)"
             )
+
+
+def _native_forge() -> str | None:
+    """The host name of the native forge the round is working on, None on GitHub."""
+    from .worker_sources import current
+
+    source = current()
+    if source is None:
+        return None
+    try:
+        return urlsplit(source.repository.forge.url).hostname or None
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
 def _claim_scope(w) -> str:
@@ -656,6 +672,10 @@ def round_scope(w, opts, use_fleet_focus=True, *, display=False):
         # An umbrella is an explicit choice like a pinned area, so it takes no fleet focus either:
         # the scope stays its name, and its member areas widen the survey (Survey.covers).
         w.umbrella = umbrella_round(w, opts, scope, display=display)
+        # A misspelled area must stop the round before its survey: authoring would guess the area
+        # meant while backpressure counted the misspelling and found nothing (issue 1164).
+        if w.umbrella is None and not display and (problem := unknown_roadmap(w.gh, scope)):
+            raise Die(problem)
         # A target list names its own areas, so its worker takes no fleet focus.
         if use_fleet_focus and scope in (None, "auto") and roadmap_targets() is None:
             from .fleet_capacity import roadmap_focus
@@ -949,6 +969,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
 
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
     review_pause = None  # the last pause state logged this round, so it is logged once
+    lease_backoff_logged = False  # likewise for a forge's review lease back-off
     for stage, c in cascade(
         sv,
         stages,
@@ -991,6 +1012,19 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             claim_collision = True
             declined.append((stage, c.pr))
             continue
+        if (stage == "review" or stage in BRANCH_LEASE_STAGES) and not opts.dry_run and (forge := _native_forge()):
+            # A lease timeout on this forge pauses its leases host-wide, a peer may be probing the
+            # forge after a pause, and the host runs only a few lease attempts on it at once
+            # (forge_lease_backoff). Reviews and branch-writing work both lease on the forge: skip
+            # them before the claim read and fresh PR reads below, which are themselves requests to
+            # the forge. Counted as a collision, so the round goes on to other work or a short nap.
+            held = forge_lease_backoff.blocked(forge)
+            if held:
+                if not lease_backoff_logged:
+                    log(f"  {stage}: {held}; selecting other work")
+                    lease_backoff_logged = True
+                claim_collision = True
+                continue
         if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
             # Settle a host-wide pause before the claim read below: that read is a GitHub Git
             # request, and a paused host would otherwise make one per review candidate per round.
@@ -1040,7 +1074,9 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             areas = [label[8:] for label in p.labels if label.startswith("roadmap/")] if p else []
             log(f"Global PR work: trying {stage} #{c.pr} ({', '.join(areas) or 'shared maintenance'})")
         collisions_before = getattr(getattr(w, "claims", None), "collisions", 0)
+        deferrals_before = getattr(getattr(w, "claims", None), "lease_deferrals", 0)
         w.review_claimed_by_peer = False
+        w.review_lease_deferred = False
         try:
             try:
                 rc = dispatch(stage, w, sv, c, opts)
@@ -1063,7 +1099,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         if rc is None and not opts.dry_run and (collided or w.review_claimed_by_peer):
             # Spare every other worker on the host the fresh reads that found this collision.
             peer_claims.note(_claim_scope(w), stage, c.pr, c.head)
-        claim_collision |= collided
+        deferred = getattr(getattr(w, "claims", None), "lease_deferrals", 0) > deferrals_before
+        claim_collision |= collided or deferred or getattr(w, "review_lease_deferred", False)
         if rc is not None:
             return rc  # performed (or dry-run); else (None) claimed-elsewhere → try next candidate
         declined.append((stage, c.pr))
@@ -1136,6 +1173,9 @@ PROGRESS_GUARDED = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap"}
 # Stages whose agent edits the checkout. `review` and `progress` do not, and a bubble round works
 # inside the container, so the host checkout would say nothing about it either way.
 FILE_CHANGE_STAGES = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap"}
+# Stages that take a branch lease on the PR's own repository before any agent runs. Roadmap
+# authoring leases in the shared GitHub claim namespace instead, on every source.
+BRANCH_LEASE_STAGES = FILE_CHANGE_STAGES - {"roadmap"}
 # Stages whose pushes the worker labels `self-tested` itself; automatic bumps use bump_attestation.
 SELF_TESTED_STAGES = {"rebase", "fix", "fix-ci", "lint-repair", "roadmap"}
 _MAX_CHANGED_FILES = 25
@@ -1403,7 +1443,7 @@ def _host_agent_binary(stage: str, model: str) -> str | None:
     if stage == "review":
         if model in OPENROUTER_MODELS:
             return "pi"
-        return {"codex": "codex", "claude": "claude", "kiro": "kiro-cli"}.get(model)
+        return {"codex": "codex", "claude": "claude", "agy": "agy", "kiro": "kiro-cli"}.get(model)
     argv, _ = host_agent_argv("", model)
     return argv[0] if argv else None
 
@@ -1707,9 +1747,15 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
             w.counters.write(key, min(value, w.counters.read(key)))
         event = blocking_event_since(started) or {}
         retry_at = event.get("reset")
-        if isinstance(retry_at, (int, float)) and event.get("resource") not in ("secondary", "publication"):
+        if isinstance(retry_at, (int, float)) and event.get("resource") not in ("secondary", "publication", "fallback"):
             # Each worker paused on this account's quota sees the same reset; spread their retries.
             retry_at += reset_jitter()
+        if event.get("resource") == "fallback":
+            raise GitHubUnavailable(
+                f"{stage}: direct GitHub reads paced while the state service fails; retrying shortly, "
+                "not charged to the PR",
+                retry_at=retry_at,
+            )
         raise GitHubUnavailable(
             f"{stage}: GitHub API exhausted — waiting for reset, not charged to the PR", retry_at=retry_at
         )
@@ -1875,8 +1921,12 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     kiro_probe_profile = profile
     if stage == "review" and opts.work_model == "kiro":
         kiro_probe_profile = resolve_authoring_profile("kiro", cli_model=_kiro_review_model("kiro"))
+    agy_probe_profile = profile
+    if stage == "review" and opts.work_model == "agy":
+        agy_probe_profile = resolve_authoring_profile("agy", cli_model=_agy_review_model("agy"))
     needs_codex_probe = bool(profile and profile.provider == "codex" and profile.fallback_model)
     needs_kiro_probe = bool(kiro_probe_profile and kiro_probe_profile.provider == "kiro")
+    needs_agy_probe = bool(agy_probe_profile and agy_probe_profile.provider == "agy")
     # Preflight the host agent binary. A host round shells out to `codex`/`claude`/`pi`; if that binary
     # has slipped off the worker's PATH (an npm reinstall relocating codex is the case that bit us), the
     # review engine rejects `--reviewer codex` and do_review counts it as a PER-PR review error — so a
@@ -1885,7 +1935,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     # would hit the identical failure, so it must not be charged to any single PR's error budget.
     # A default Codex authoring round also makes its read-only entitlement probe on the host before
     # entering Bubble, against the same mirrored subscription credential. Explicit Codex pins bypass it.
-    if not bubble or needs_codex_probe or needs_kiro_probe:
+    if not bubble or needs_codex_probe or needs_kiro_probe or needs_agy_probe:
         binname = (
             "codex"
             if needs_codex_probe
@@ -1936,6 +1986,10 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         # the exact pin before entering either backend; Kiro Auto is never a
         # fallback for an account that lacks Sol/Opus access.
         checked = validate_kiro_model_access(w.cfg, kiro_probe_profile)
+        if stage != "review":
+            opts.authoring_profile = checked
+    if needs_agy_probe:
+        checked = validate_agy_model_access(w.cfg, agy_probe_profile)
         if stage != "review":
             opts.authoring_profile = checked
     from . import shared_mathlib
@@ -2149,6 +2203,11 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             cm = _codex_review_model_override(reviewers)  # operator override; else the engine default
             claude_model = _claude_review_model(reviewers)
             km = _kiro_review_model(reviewers)
+            am = _agy_review_model(reviewers)
+            if am:
+                from . import agents as _agents
+
+                _agents._ensure_isolated_agy_auth(w.cfg.home)
             from .retention import review_workspace
 
             # A share of GitHub reviews publishes as the review App, a second GitHub identity with
@@ -2158,7 +2217,17 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             if review_app.routes(repository, pr):
                 app_env = review_app.engine_overrides()
                 log(f"  review #{pr}: publishing as {app_env[review_app.LOGIN_ENV]}")
-            with review_workspace(w.cfg) as scratch:
+            forge = _native_forge()
+            ticket, why = forge_lease_backoff.admit(forge) if forge else (None, "")
+            if why:
+                # Every lease slot on this forge is busy, a peer is probing it, or its pause began
+                # since selection: like a pause seen at selection, other work comes first.
+                log(f"  review #{pr}: {why}; selecting other work")
+                w.review_lease_deferred = True
+                return None
+            if ticket and ticket.probe:
+                log(f"  review #{pr}: probing {forge} review leases after a host-wide pause")
+            with forge_lease_backoff.watching(ticket, logf), review_workspace(w.cfg) as scratch:
                 rc = run_to_logfile(
                     [
                         *runtime.command(),
@@ -2180,6 +2249,7 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                         head,
                         *(["--claude-model", claude_model] if claude_model else []),
                         *(["--codex-model", cm] if cm else []),
+                        *(["--agy-model", am] if am else []),
                         *(["--kiro-model", km] if km else []),
                         *(["--submitted-by", review_publisher()] if app_env else []),
                     ],
@@ -2219,6 +2289,13 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
         if rc == REVIEW_PREPARATION_WAIT_EXIT:
             # A fetch/host outage is not a defect in the selected PR. Refresh
             # discovery on the next ordinary attempt, including a changed head.
+            forge = _native_forge()
+            if forge and forge_lease_backoff.claim_unavailable(logf):
+                pause = forge_lease_backoff.failed(forge, github_started)
+                if pause:
+                    log(
+                        f"  review #{pr}: {forge} review lease unavailable; host holds its {forge} reviews for {pause:.0f}s"
+                    )
             from .github_state import MAX_RETRY_AFTER
             from .state_repair import retry_key
 
@@ -2230,6 +2307,9 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
         if rc == 0:
             # Both changed and unchanged success prove the review is published.
             w.counters.write(errkey, 0)
+            if forge := _native_forge():
+                # The engine takes its lease before any outcome it exits 0 on.
+                forge_lease_backoff.succeeded(forge, github_started)
             clear_review_failure(w.cfg.state, pr)
             try:
                 result = json.loads(result_file.read_text())
@@ -3132,6 +3212,7 @@ def _do_progress_claimed(w, opts) -> int | None:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
         return None
     if rc_claim != 0:
+        # Not bounded like the other claimed work: skipping a progress report stops nothing else.
         log(
             f"progress: claim acquire errored (rc={rc_claim}) against {claim_env['CLAIM_REPO']} — skipping. "
             f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole fleet can "
@@ -3870,19 +3951,15 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
                 log(f"target {name} is claimed by another worker — trying the next")
                 continue
             if rc != 0 and claims is not None:
-                # Authoring is the most expensive work a worker does; never start it unclaimed.
+                # Authoring is the most expensive work a worker does: wait for the claim namespace,
+                # but only for the bounded time, so a long outage cannot stop the worker.
+                from . import claim_outage
                 from .config import GitHubUnavailable
-                from .constants import CLAIM_UNAVAILABLE_RETRY_S
 
-                log(
-                    f"claim acquire author/{name} errored (rc={rc}) against {claims_repo()} — deferring. "
-                    f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole "
-                    f"fleet can push to> to pick the namespace yourself."
-                )
-                raise GitHubUnavailable(
-                    f"roadmap: claim namespace {claims_repo()} unavailable",
-                    retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
-                )
+                repo = claims_repo()
+                retry_at = claim_outage.defer_or_proceed(w.cfg.state, f"author/{name}", f"roadmap {name}", repo)
+                if retry_at is not None:
+                    raise GitHubUnavailable(f"roadmap: claim namespace {repo} unavailable", retry_at=retry_at)
             log(f"→ ROADMAP target: {name} ({len(offered)} eligible in {path.name})")
             return live, item
     except (GitHubError, SourceUnavailable) as e:
