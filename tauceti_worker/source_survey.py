@@ -14,7 +14,15 @@ from tauceti_tools.forge import Incomplete, RepositoryRef
 from . import peer_claims
 from .constants import MERGEABILITY_CHECKS, REFRESH_FAILURE_LIMIT, REFRESH_LOCK_WAIT_S
 from .source_identity import SourceActor, maintains_author
-from .survey import PRInfo, Survey, bucket_status_labels, has_priority_label, own_branch, priority_labels, roadmap_open_count
+from .survey import (
+    PRInfo,
+    Survey,
+    bucket_status_labels,
+    has_priority_label,
+    own_branch,
+    priority_labels,
+    roadmap_open_count,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
