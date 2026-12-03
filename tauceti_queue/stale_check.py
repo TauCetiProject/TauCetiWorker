@@ -31,7 +31,7 @@ DECLARATION = re.compile(
     r"(?:theorem|lemma|def|abbrev|instance|structure|class|inductive|opaque|axiom)\s+([^\s:({\[]+)"
 )
 IDENTIFIER = re.compile(r"[A-Za-z_À-ɏͰ-Ͽ][\w'.!?₀-ₜÀ-Ͽ]*")
-IMPORT = re.compile(r"^\s*(?:public\s+)?(?:meta\s+)?import\s+(\S+)")
+IMPORT = re.compile(r"^\s*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?(\S+)")
 NAME = re.compile(r"^[A-Za-z_][\w'.]*$")
 PINS = ("lake-manifest.json", "lean-toolchain")
 # A diff larger than this is not read: the check reports `unknown` (which ranks as flagged).

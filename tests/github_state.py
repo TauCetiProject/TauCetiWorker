@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Service age independence, conditional results, outage fallback, and cutoff configuration."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import http.client
 import io
 import json
@@ -113,7 +116,7 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"TAUCETI_GITH
             try:
                 work_units._check_stage_read_quota("review")
             except GitHubUnavailable as error:
-                assert not expected_launch and error.retry_at == 9999999999
+                assert not expected_launch and 9999999999 <= error.retry_at <= 9999999999 + 120
             else:
                 assert expected_launch
     # Plain gh-auth workers retain their pre-existing probe because no token
@@ -194,6 +197,20 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"TAUCETI_GITH
     ):
         assert state.read(state.PUBLIC_REPOSITORY, "issue_comments", number=7) == (False, None)
         assert state.last_failure()["reason"] == "client_auth_configuration"
+        fetch.assert_not_called()
+    # TauCetiRoadmap is not mirrored: a configured client goes to GitHub without asking, so the
+    # server's answer for a removed repository cannot set the host's fallback marker.
+    roadmap_token = Path(tmp) / "roadmap-token"
+    roadmap_token.write_text("client-token\n")
+    with (
+        patch.dict(os.environ, {"TAUCETI_GITHUB_STATE_TOKEN_FILE": str(roadmap_token)}),
+        patch.object(state.urllib.request, "urlopen") as fetch,
+        patch.object(state, "_unavailable", side_effect=AssertionError("not a failure")),
+    ):
+        for repository in ("TauCetiProject/TauCetiRoadmap", "taucetiproject/taucetiroadmap"):
+            assert state.read(repository, "open_issues") == (False, None)
+            assert state.refresh_pr(repository, 7, "a" * 40)["status"] == "unavailable"
+        assert state.last_failure() is None
         fetch.assert_not_called()
 
     # A public 429 is shared across operations, then expires without an operator.

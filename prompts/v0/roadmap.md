@@ -32,7 +32,7 @@ Once you have settled on a target, derive a short stable id for it and claim it 
   ```
   "__BIN__/claim.sh" acquire "author/<target-roadmap>/<slug>"
   ```
-  Exit `0` = it's yours, proceed. Exit `1` = another agent already holds it — pick a DIFFERENT target and claim that instead. Exit `2` = the claim could not be registered; proceed anyway. (This cooperative claim uses the worker's configured claim namespace, shared with other workers or in your fork. If it cannot be reached, exit 2 remains fail-open; the open-PR scan above, intentions claims, and duplicate sweeper remain the backstops.)
+  Exit `0` = it's yours, proceed. Exit `1` = another agent already holds it — pick a DIFFERENT target and claim that instead. Exit `2` = the claim could not be registered (the worker's claim namespace, shared with other workers or in your fork, is unreachable); stop without building or opening a PR and say so in one line. Every other worker on this host is likely seeing the same error at the same moment, and an unclaimed target is how several of them would author it at once; the worker retries later.
 - **Record it in the PR body** (required — the PR will be rejected without it): include the exact line
   ```
   <!--tauceti-target:v1 {"focus":"<target-roadmap>","id":"<slug>"}-->

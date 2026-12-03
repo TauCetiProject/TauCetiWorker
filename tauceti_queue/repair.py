@@ -152,6 +152,8 @@ DIAGNOSTIC_KINDS = {
     "environment_linter": "lint",
 }
 LOCATION = re.compile(r"^(?P<path>\S+?\.lean):(?P<line>\d+):(?P<column>\d+):?\s*(?P<rest>.*)$", re.S)
+# Lake's errors for a module it could not read, which name no line (``diagnostics.parse_log``).
+UNLOCATED_REASONS = ("bad_import", "missing_source")
 
 
 def findings_from_diagnostics(entries: list | dict | None) -> dict:
@@ -215,17 +217,22 @@ def findings_from_diagnostics(entries: list | dict | None) -> dict:
             continue
         family = DIAGNOSTIC_KINDS.get(kind)
         if family == "compiler":
-            entry = {"path": module, "line": raw.get("line", 0), "column": raw.get("column", 0), "message": message}
-            located = LOCATION.match(message)
-            if located and (
-                not module or located.group("path").endswith(module) or module.endswith(located.group("path"))
-            ):
+            # ``diagnostics.parse_log`` names the module (``TauCeti.A.B``) and the file (``path``): the
+            # prompt names the file, which is what ownership and the agent's edits are keyed on.
+            path = str(raw.get("path") or "")
+            path = path if path.endswith(".lean") else module
+            line = raw.get("line", raw.get("line_number", 0))
+            entry = {"path": path, "line": line, "column": raw.get("column", 0), "message": message}
+            located = LOCATION.match(message.removeprefix("error: "))
+            if located and (not path or located.group("path").endswith(path) or path.endswith(located.group("path"))):
                 entry.update(
-                    path=module or located.group("path"),
+                    path=path or located.group("path"),
                     line=int(located.group("line")),
                     column=int(located.group("column")),
-                    message=located.group("rest").strip(),
+                    message=re.sub(r"^error:\s*", "", located.group("rest").strip()),
                 )
+            if raw.get("reason") in UNLOCATED_REASONS:
+                entry["reason"] = raw["reason"]
             if entry not in findings["compiler_errors"]:
                 findings["compiler_errors"].append(entry)
             if module and module not in findings["failed_modules"]:
@@ -989,6 +996,13 @@ def parse_lake_build_log(text: str) -> dict:
 
 
 MAPPING_MISSING = "outputs not found for revision"  # lake's message for a revision the service has no mapping for
+# The unaudited scope: the public service under `--repo <repository>-unaudited`, where a staging run whose
+# build passed but whose audits or lints failed publishes the outputs it built (TauCetiTools pr-build.yml,
+# publish-unaudited-candidate-cache). Candidate code built them in CI's sandbox and no audit passed on them,
+# so they have the repair cache's trust, not the public cache's: a fetch from here is a pool seed
+# (`_note_seed`), never exempt like a public one.
+UNAUDITED_SERVICE = "tauceti-unaudited"
+UNAUDITED_SUFFIX = "-unaudited"
 
 
 def _fetch_mapping(
@@ -1013,7 +1027,11 @@ def _fetch_mapping(
     public = service == CACHE_SERVICE
     log = logdir / (f"cache-get-{revision[:12]}.log" if public else f"cache-get-{service}-{revision[:12]}.log")
     offset = log.stat().st_size if log.exists() else 0
-    argv = [*lake, "cache", "get", "--service", service, "--repo", repository, f"--rev={revision}"]
+    if service == UNAUDITED_SERVICE:
+        lake_service, scope = CACHE_SERVICE, repository + UNAUDITED_SUFFIX
+    else:
+        lake_service, scope = service, repository
+    argv = [*lake, "cache", "get", "--service", lake_service, "--repo", scope, f"--rev={revision}"]
     if mappings_only:
         argv.append("--mappings-only")
     fetch = run_logged(
@@ -1039,6 +1057,31 @@ def _fetch_mapping(
     if fetch["reason"] and not public:
         fetch["reason"] = f"{service}: {fetch['reason']}"
     return fetch
+
+
+def _note_seed(env: dict, fetch: dict, worktree: Path) -> None:
+    """Record an online fetch in the batch pool's seed ledger (``repair_cache.record_seed``).
+
+    With candidate-writable packages every fetch is recorded, the public one included, since the fetch
+    loaded code candidate code may have written, which could fetch anything and print anything. With the
+    read-only seed only Lake itself runs and its output is the worker's to read: a repair-cache fetch is
+    recorded unless it found no mapping; a public one is not, since only trusted CI writes that cache."""
+    from tauceti_queue.repair_cache import record_seed, seeded_packages
+
+    packages = "seed" if seeded_packages(worktree, env) else "private"
+    if packages == "seed":
+        missing = not fetch.get("mapping_found") and "no published cache mapping" in str(fetch.get("reason"))
+        if fetch.get("service") == CACHE_SERVICE or missing:
+            return
+    record_seed(env, str(fetch["service"]), str(fetch["revision"]), packages=packages)
+
+
+def note_mathlib_fetch(env: dict, worktree: Path) -> None:
+    """Record Mathlib's ``lake exe cache get`` in the seed ledger: it runs the cache executable from the
+    worktree's packages, which candidate code may have rebuilt."""
+    from tauceti_queue.repair_cache import record_seed, seeded_packages
+
+    record_seed(env, "mathlib", "", packages="seed" if seeded_packages(worktree, env) else "private")
 
 
 def first_parent_ancestors(worktree: Path, revision: str, count: int) -> list[str]:
@@ -1090,6 +1133,73 @@ def _skipped_summary(attempts: list[dict], base: str) -> list[str]:
     return reasons
 
 
+def _warm_fetches(
+    worktree: Path,
+    warm: tuple[tuple[str, str], ...],
+    env: dict,
+    fetch_env: dict,
+    logdir: Path,
+    *,
+    repository: str,
+    lake: tuple[str, ...],
+) -> list[dict]:
+    """Every ``(service, revision)`` of ``warm``, without repeats, each restoring its outputs when it has a mapping."""
+    attempts: list[dict] = []
+    for service, revision in dict.fromkeys((service, revision) for service, revision in warm if revision):
+        fetch = _fetch_mapping(
+            worktree,
+            revision,
+            fetch_env,
+            logdir,
+            repository=repository,
+            lake=lake,
+            mappings_only=False,
+            service=service,
+        )
+        fetch["distance"] = None
+        attempts.append(fetch)
+        _note_seed(env, fetch, worktree)
+    return attempts
+
+
+def rewarm_unaudited(
+    worktree: Path,
+    artifacts: dict | None,
+    env: dict,
+    logdir: Path,
+    *,
+    repository: str,
+    lake: tuple[str, ...],
+) -> list[dict]:
+    """Ask the unaudited scope again for the warm revisions it had no outputs for when the task began.
+
+    The queue opens a repair as soon as staging reports its failure, while that run's publisher is
+    still uploading what it built (TauCetiTools pr-build.yml, publish-unaudited-candidate-cache), so
+    the task's first lookup usually misses. Asked again just before the verification build, which
+    starts long after, the same revision restores the failed attempt's outputs into the pool and the
+    build compiles only what the agent changed. Returns the fetches made (none when nothing missed).
+    """
+    missed = [
+        str(attempt["revision"])
+        for attempt in (artifacts or {}).get("warm_attempts") or ()
+        if attempt.get("service") == UNAUDITED_SERVICE and not attempt.get("mapping_found") and attempt.get("revision")
+    ]
+    if not missed:
+        return []
+    from tauceti_queue.repair_cache import downloads
+
+    with downloads(env) as fetch_env:
+        return _warm_fetches(
+            worktree,
+            tuple((UNAUDITED_SERVICE, revision) for revision in dict.fromkeys(missed)),
+            env,
+            fetch_env,
+            logdir,
+            repository=repository,
+            lake=lake,
+        )
+
+
 def prepare_artifacts(
     worktree: Path,
     base: str,
@@ -1137,16 +1247,33 @@ def prepare_artifacts(
     the agent edits, and rebase tasks build the resulting chain after replay.
 
     ``fetch=False`` is a batch tree a previous task built with the same toolchain and dependencies
-    (``repair_cleanup.adopt``): nothing is fetched, the tree's own ``.lake`` is the warm state and
-    Lake compiles what changed (``warm_tree``).
+    (``repair_cleanup.adopt``): the tree's own ``.lake`` is the warm state and Lake compiles what
+    changed (``warm_tree``), so there is no Mathlib cache, ``preferred`` or public fetch. The ``warm``
+    fetches still run: the tree holds only what its earlier tasks built, and a ``pre_rebase`` builds
+    nothing, so without them a ``prepare`` on the head's tip recompiles every module the head changed
+    although the head's tip is published (batch 1362, 2026-11-27). A warm miss only means Lake
+    compiles that module.
     """
     record: dict = {}
     seconds = 0.0
     reasons: list[str] = []
+    unmapped: str | None = None  # why no revision's mapping was restored, unless the unaudited scope has one
     from tauceti_queue.repair_cache import downloads
 
+    # The unaudited scope's fetches run last, in a download view of their own: Lake reads a revision map it
+    # already holds locally whatever the scope asked, so in a shared view a later repair or public lookup of
+    # the same revision would restore the unaudited map under a trusted service's name; and the pool keeps
+    # the records it already has for an input, so the repair and public records restored first win.
+    unaudited = tuple(item for item in warm if item[0] == UNAUDITED_SERVICE)
+    warm = tuple(item for item in warm if item[0] != UNAUDITED_SERVICE)
     if not fetch:
         record.update(warm_tree=True, cache_revision=None, cache_attempts=[], warm_attempts=[], warmed_from=[])
+        if warm:
+            with downloads(env) as fetch_env:
+                warm_attempts = _warm_fetches(worktree, warm, env, fetch_env, logdir, repository=repository, lake=lake)
+            record["warm_attempts"] = warm_attempts
+            record["warmed_from"] = [fetch["revision"] for fetch in warm_attempts if fetch["mapping_found"]]
+            seconds += sum(fetch["seconds"] for fetch in warm_attempts)
     else:
         with downloads(env) as fetch_env:
             if mathlib_cache:
@@ -1158,24 +1285,12 @@ def prepare_artifacts(
                     1800,
                 )
                 record["mathlib_cache"] = deps
+                note_mathlib_fetch(env, worktree)
                 seconds += deps["seconds"]
                 if deps["rc"] != 0:
                     reasons.append(f"lake exe cache get exited {deps['rc']}")
-            warm_attempts: list[dict] = []
-            for service, revision in dict.fromkeys((service, revision) for service, revision in warm if revision):
-                fetch = _fetch_mapping(
-                    worktree,
-                    revision,
-                    fetch_env,
-                    logdir,
-                    repository=repository,
-                    lake=lake,
-                    mappings_only=False,
-                    service=service,
-                )
-                fetch["distance"] = None
-                warm_attempts.append(fetch)
-                seconds += fetch["seconds"]
+            warm_attempts = _warm_fetches(worktree, warm, env, fetch_env, logdir, repository=repository, lake=lake)
+            seconds += sum(fetch["seconds"] for fetch in warm_attempts)
             warmed = [fetch for fetch in warm_attempts if fetch["mapping_found"]]
             record["warm_attempts"] = warm_attempts
             record["warmed_from"] = [fetch["revision"] for fetch in warmed]
@@ -1203,6 +1318,7 @@ def prepare_artifacts(
                 fetch["distance"] = distance
                 attempts.append(fetch)
                 seconds += fetch["seconds"]
+                _note_seed(env, fetch, worktree)
                 if fetch["mapping_found"]:
                     break
             found = attempts[-1] if attempts[-1]["mapping_found"] else None
@@ -1215,14 +1331,30 @@ def prepare_artifacts(
             record["cache_service"] = found["service"] if found else None
             record["cache_skipped"] = _skipped_summary(attempts, base)
             if found is None:
-                reasons.append("; ".join(record["cache_skipped"]))
+                unmapped = "; ".join(record["cache_skipped"])
             if candidate:
                 own = _fetch_mapping(
                     worktree, candidate, fetch_env, logdir, repository=repository, lake=lake, mappings_only=True
                 )
                 own["published"] = own["mapping_found"]
+                _note_seed(env, own, worktree)
                 record["candidate_outputs_published"] = own
                 seconds += own["seconds"]
+    if unaudited:
+        restored = set(record.get("warmed_from") or ()) | {record.get("cache_revision")}
+        pending = tuple(item for item in unaudited if item[1] not in restored)
+        if pending:
+            with downloads(env) as fetch_env:
+                extra = _warm_fetches(worktree, pending, env, fetch_env, logdir, repository=repository, lake=lake)
+            seconds += sum(attempt["seconds"] for attempt in extra)
+            hits = [attempt for attempt in extra if attempt["mapping_found"]]
+            record["warm_attempts"] = [*(record.get("warm_attempts") or ()), *extra]
+            record["warmed_from"] = [*(record.get("warmed_from") or ()), *(attempt["revision"] for attempt in hits)]
+            if fetch and record.get("cache_revision") is None and hits:
+                record.update(cache_revision=hits[0]["revision"], cache_distance=None, cache_service=hits[0]["service"])
+                unmapped = None
+    if unmapped is not None:
+        reasons.append(unmapped)
     if build and not reasons:
         built = run_logged(
             repair_sandbox.sandboxed_lake([*lake, "build", "--iofail"], worktree, env),
@@ -1437,8 +1569,7 @@ def member_records(
     return records
 
 
-CHECK_SCRIPT = '''#!/usr/bin/env python3
-"""Check the repaired chain in this worktree: prints the first problem, or `ok`.
+CHECK_SCRIPT = '''"""Check the repaired chain in this worktree: prints the first problem, or `ok`.
 
 Written by the queue's repair worker; it verifies what the queue's own validation will: a linear
 chain on the target commit, one commit per recorded member in the recorded order, the `Source-PR:`
@@ -1446,7 +1577,7 @@ and `Accepted-Head:` trailers and the ` (#N)` subject suffix kept, every origina
 as a prefix of the new one, no rebase in progress and a clean working tree; then what staging's
 member review-size policy will: each member's commit against its parent within the caps.
 """
-import json
+{guard}import json
 import re
 import subprocess
 import sys
@@ -1569,7 +1700,9 @@ print("ok")
 
 
 def check_script(target: str, repository: str) -> str:
-    return CHECK_SCRIPT.format(target=target, repository=repository)
+    return repair_tools.interpreter_line() + CHECK_SCRIPT.format(
+        target=target, repository=repository, guard=repair_tools.interpreter_guard()
+    )
 
 
 def resolving(context: PromptContext) -> bool:
@@ -1635,6 +1768,57 @@ def _owner_text(owners: list[int], chain: list[ChainCommit]) -> str:
     if len(named) == 1:
         return f"{named[0]} modifies this file"
     return " and ".join(named) + " modify this file"
+
+
+def _removal(clone: Path, parent: str, sha: str, path: str) -> str | None:
+    """How ``sha`` removed ``path`` against ``parent``: ``moved this file to `new` `` or ``deleted this
+    file``, or None when it did not remove it."""
+    out = git(clone, "diff-tree", "-r", "-M", "--name-status", "--no-commit-id", parent, sha, check=False)
+    for row in out.splitlines():
+        fields = row.split("\t")
+        if len(fields) == 3 and fields[0].startswith("R") and fields[1] == path:
+            return f"moved this file to `{fields[2]}`"
+        if len(fields) == 2 and fields[0] == "D" and fields[1] == path:
+            return "deleted this file"
+    return None
+
+
+def _missing_text(clone: Path, chain: list[ChainCommit], path: str) -> str:
+    """Who removed a module Lake found no source for: the last commit of the batch that moved or deleted
+    it, or else the commit of the batch's base that did, with the ownership text as a fallback."""
+    owners = owners_of(clone, chain, path)
+    for commit in reversed(chain):
+        if commit.pr is None or commit.pr not in owners:
+            continue
+        removal = _removal(clone, commit.parent, commit.sha, path)
+        if removal:
+            return f"PR #{commit.pr}'s commit `{commit.sha[:12]}` {removal}"
+    text = _owner_text(owners, chain)
+    if not chain:
+        return text
+    base = chain[0].parent
+    found = git(clone, "log", "-1", "--diff-filter=D", "--format=%H%x00%s", base, "--", path, check=False).strip()
+    if "\x00" not in found:
+        return text
+    sha, subject = found.split("\x00", 1)
+    removal = _removal(clone, f"{sha}^", sha, path) if sha else None
+    if removal:
+        return f"{text}; the base's commit `{sha[:12]}` ({subject[:120]}) {removal}, below this batch"
+    return text
+
+
+def compiler_error_line(clone: Path, chain: list[ChainCommit], error: dict) -> str:
+    """The prompt's line for a compiler error: its file, with the line and column when it has one, and
+    who modifies the file, or for a missing source who moved or deleted it."""
+    path = str(error.get("path") or "")
+    file = path if path.endswith(".lean") else module_to_path(path)
+    line = int(error.get("line") or 0)
+    where = f"{path}:{line}:{error.get('column', 0)}" if line else path
+    if error.get("reason") == "missing_source":
+        owner = _missing_text(clone, chain, file)
+    else:
+        owner = _owner_text(owners_of(clone, chain, file), chain)
+    return f"- `{where}` ({owner})"
 
 
 def _inline_listing(context: PromptContext, chain: list[ChainCommit], landed: dict[int, str | None]) -> list[str]:
@@ -2202,12 +2386,8 @@ def compose_prompt(context: PromptContext, findings: dict, chain: list[ChainComm
         lines.append("Compiler errors:")
         lines.append("")
         for error in findings["compiler_errors"]:
-            path = error.get("path") or ""
-            if path:
-                owners = owners_of(clone, chain, path)
-                lines.append(
-                    f"- `{path}:{error.get('line', 0)}:{error.get('column', 0)}` ({_owner_text(owners, chain)})"
-                )
+            if error.get("path"):
+                lines.append(compiler_error_line(clone, chain, error))
             else:
                 lines.append("- Build/verification diagnostic (no file path):")
             for text in str(error.get("message", "")).splitlines():
@@ -2467,6 +2647,8 @@ def isolation_env(
     from tauceti_queue import repair_agent_tools, repair_sandbox
 
     changes[repair_sandbox.HIDDEN_VARIABLE] = os.pathsep.join(str(p) for p in repair_sandbox.credential_paths())
+    # The worker's Lean job cap, so the agent's builds take the same one (0: uncapped).
+    changes[repair_sandbox.LEAN_JOBS_VARIABLE] = str(repair_sandbox.lean_jobs() or 0)
     changes.update(repair_agent_tools.agent_environment(root))
     changes["OPENAI_API_KEY"] = None
     if provider == "api":
