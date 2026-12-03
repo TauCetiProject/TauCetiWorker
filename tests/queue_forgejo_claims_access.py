@@ -187,11 +187,11 @@ class Sync(unittest.TestCase):
         output = quietly(sync, args(self.workspace), self.fake)
         self.assertEqual(
             self.fake.writes,
-            [
+            [("DELETE", f"{BASE}/teams/3/members/gone"), ("DELETE", f"{BASE}/teams/3/members/mallory")]
+            + [
                 ("PUT", f"{BASE}/teams/3/members/{name}")
                 for name in ["alice"] + [f"filler{i}" for i in range(55, 60)] + ["tauceti-ai-for-science"]
-            ]
-            + [("DELETE", f"{BASE}/teams/3/members/gone"), ("DELETE", f"{BASE}/teams/3/members/mallory")],
+            ],
         )
         self.assertIn("62 members of claims-writers; 7 added, 2 removed", output)
         self.assertNotIn("Actions", output)
@@ -255,7 +255,7 @@ class Sync(unittest.TestCase):
     def test_adds_a_missing_repository(self):
         self.fake.team_repos = []
         quietly(sync, args(self.workspace), self.fake)
-        self.assertEqual(self.fake.writes[0], ("PUT", f"{BASE}/teams/3/repos/TauCetiProject/tauceti-claims"))
+        self.assertIn(("PUT", f"{BASE}/teams/3/repos/TauCetiProject/tauceti-claims"), self.fake.writes)
 
     def test_guard_refuses_a_team_that_grants_more(self):
         cases = {
@@ -264,6 +264,7 @@ class Sync(unittest.TestCase):
             "grants write on repo.pulls": dict(teams=[team(units_map={"repo.code": "write", "repo.pulls": "write"})]),
             "grants admin on repo.code": dict(teams=[team(units_map={"repo.code": "admin"})]),
             "its permission is owner": dict(teams=[team(permission="owner")]),
+            "does not grant write on repo.code": dict(teams=[team(units_map={"repo.code": "read"})]),
         }
         for reason, overrides in cases.items():
             fake = Fake(self.fake.users, self.fake.members, **overrides)
@@ -275,6 +276,46 @@ class Sync(unittest.TestCase):
         with self.assertRaises(Refused):
             quietly(sync, args(self.workspace), fake)
         self.assertEqual(fake.writes, [])
+
+    def test_never_the_content_repository_or_another_team(self):
+        for overrides, reason in (
+            (dict(repository="TauCeti"), "never grants anything on it"),
+            (dict(team="Contributor-Fleets"), "never changes it"),
+            (dict(team="Owners"), "never changes it"),
+        ):
+            self.fake.teams = [{"id": 2, "name": "contributor-fleets"}]
+            with self.assertRaisesRegex(Refused, reason):
+                quietly(sync, SimpleNamespace(**vars(args(self.workspace)) | overrides), self.fake)
+            self.assertEqual(self.fake.writes, [], overrides)
+
+    def test_unwanted_members_are_removed_before_the_repository_is_added(self):
+        self.fake.team_repos = []
+        quietly(sync, args(self.workspace), self.fake)
+        attach = self.fake.writes.index(("PUT", f"{BASE}/teams/3/repos/TauCetiProject/tauceti-claims"))
+        self.assertEqual({method for method, _ in self.fake.writes[:attach]}, {"DELETE"})
+        self.assertEqual({method for method, _ in self.fake.writes[attach + 1 :]}, {"PUT"})
+
+    def test_a_failed_listing_of_members_does_not_add_the_repository(self):
+        self.fake.team_repos = []
+
+        def get(method, url, token, scheme="token", body=None):
+            if "/members?" in url:
+                raise OSError("unavailable")
+            return self.fake(method, url, token, scheme, body)
+
+        with self.assertRaises(OSError):
+            quietly(sync, args(self.workspace), get)
+        self.assertEqual(self.fake.writes, [])
+
+    def test_a_failing_addition_does_not_hold_back_removals(self):
+        def get(method, url, token, scheme="token", body=None):
+            if method == "PUT" and url.endswith("/members/alice"):
+                raise OSError("unavailable")
+            return self.fake(method, url, token, scheme, body)
+
+        with self.assertRaises(OSError):
+            quietly(sync, args(self.workspace), get)
+        self.assertIn(("DELETE", f"{BASE}/teams/3/members/mallory"), self.fake.writes)
 
     def test_empty_user_listing_changes_nothing(self):
         self.fake.users = []

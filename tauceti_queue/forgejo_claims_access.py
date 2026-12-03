@@ -40,6 +40,9 @@ DATA = Path.home() / "TauCetiQueue-data"
 CODE_UNIT = "repo.code"
 TEAM_UNITS = {CODE_UNIT: "write"}
 LOW_ACCESS = {"none", "read"}
+# Never the lease repository or the lease team, whatever the arguments say.
+PROTECTED_REPOSITORIES = {"taucetiproject/tauceti"}
+PROTECTED_TEAMS = {"owners", "contributor-fleets"}
 TEAM_DESCRIPTION = (
     "Every login-allowed Forgejo account: code write on TauCetiProject/tauceti-claims only, for "
     "refs/tauceti-claims/* leases. Kept by tauceti_queue.forgejo_claims_access; do not edit by hand."
@@ -117,13 +120,16 @@ def plan(users, members, fleet_accounts, removed, github_ids=None, source_id=1):
 def team_problems(team, repositories, full_name):
     """What makes this team grant more than code write on `full_name`, other than its missing repository."""
     problems = []
+    units = team.get("units_map")
+    if not isinstance(units, dict) or units.get(CODE_UNIT) != TEAM_UNITS[CODE_UNIT]:
+        problems.append(f"it does not grant write on {CODE_UNIT}, so its members cannot lease")
     if team.get("includes_all_repositories"):
         problems.append("it includes all repositories")
     if team.get("can_create_org_repo"):
         problems.append("it may create organization repositories")
     if team.get("permission") not in LOW_ACCESS | {"write"}:
         problems.append(f"its permission is {team.get('permission')}")
-    for unit, access in sorted((team.get("units_map") or {}).items()):
+    for unit, access in sorted((units if isinstance(units, dict) else {}).items()):
         allowed = LOW_ACCESS | ({TEAM_UNITS[unit]} if unit in TEAM_UNITS else set())
         if access not in allowed:
             problems.append(f"it grants {access} on {unit}")
@@ -146,6 +152,10 @@ def sync(args, get=request):
     api = f"{base}/api/v1"
     full_name = f"{args.org}/{args.repository}"
     token = args.forgejo_token
+    if full_name.lower() in PROTECTED_REPOSITORIES:
+        raise Refused(f"{full_name} is not a lease repository; this sync never grants anything on it")
+    if args.team.lower() in PROTECTED_TEAMS:
+        raise Refused(f"{args.team} is not this sync's team; it never changes it")
     users = forgejo_pages(base, "admin/users", token, get)
     if not users:
         raise Refused("Forgejo listed no users")
@@ -186,26 +196,31 @@ def sync(args, get=request):
         problems = team_problems(team, team_repositories, full_name)
         if problems:
             raise Refused(f"team {args.team} grants more than code write on {full_name}: {'; '.join(problems)}")
-    if not any(repo["full_name"].lower() == full_name.lower() for repo in team_repositories):
-        if args.dry_run:
-            log(f"would add repository {full_name} to {args.team}")
-        else:
-            get("PUT", f"{api}/teams/{team['id']}/repos/{quote(args.org)}/{quote(args.repository)}", token)
-            log(f"added repository {full_name} to {args.team}")
-
     members = forgejo_pages(base, f"teams/{team['id']}/members", token, get) if team else []
     add, remove = plan(users, members, args.fleet_account, removed, github_ids, args.github_source_id)
     known = {user["login"].lower() for user in users}
     for login in [login for login in add if login.lower() not in known]:
         log(f"fleet account {login} is not a Forgejo user; not adding it")
         add.remove(login)
-    for verb, method, logins in (("add", "PUT", add), ("remove", "DELETE", remove)):
+
+    def change(verb, method, logins):
         for login in logins:
             if args.dry_run:
                 log(f"would {verb} {login} ({args.team})")
                 continue
             get(method, f"{api}/teams/{team['id']}/members/{quote(login)}", token)
             log(f"{verb} {login} ({args.team})")
+
+    # Revocations first: neither attaching the repository nor a failing addition may keep an
+    # unwanted member's access.
+    change("remove", "DELETE", remove)
+    if not any(repo["full_name"].lower() == full_name.lower() for repo in team_repositories):
+        if args.dry_run:
+            log(f"would add repository {full_name} to {args.team}")
+        else:
+            get("PUT", f"{api}/teams/{team['id']}/repos/{quote(args.org)}/{quote(args.repository)}", token)
+            log(f"added repository {full_name} to {args.team}")
+    change("add", "PUT", add)
     log(f"{len(members) + len(add) - len(remove)} members of {args.team}; {len(add)} added, {len(remove)} removed")
 
 

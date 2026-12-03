@@ -102,9 +102,12 @@ every ten minutes. It creates the team if it is missing, adds the lease reposito
 makes its members exactly that set, removing anyone else, which is how the removal list takes
 effect. Before changing any member it checks the team: its repositories must be exactly
 TauCetiProject/tauceti-claims, it must not include all repositories, and no unit may be above read
-except code, which is write. If the team holds any other repository (TauCeti, say) or broader
-units, it changes nothing, logs an ERROR naming the problem and exits nonzero. It never changes
-any other team and never grants anything on TauCetiProject/TauCeti. An empty or failed user
+except code, which must be write. If the team holds any other repository (TauCeti, say), broader
+units or no code write, it changes nothing, logs an ERROR naming the problem and exits nonzero. It
+refuses outright to act on TauCetiProject/TauCeti or on the `Owners` and `contributor-fleets`
+teams, whatever its arguments say, so it never changes any other team and never grants anything
+on TauCeti. It removes unwanted members before it adds the repository or any member, so neither
+step can extend an excluded account's access. An empty or failed user
 listing also changes nothing. Each run also logs an ERROR line while the lease repository has
 Actions enabled, because native leases refuse such a repository until an owner turns Actions off.
 Run it with `--dry-run` to see what it would change.
