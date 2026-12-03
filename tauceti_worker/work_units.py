@@ -3462,7 +3462,6 @@ def _prepare_progress(w, run_tool, roadmap_dir, work):
     table = w.cfg.state / "progress/table.json"
     if threshold:
         choice = ["--strategy", "threshold", "--table", str(table)]
-        choice += ["--label-cache", str(w.cfg.state / "progress/labels.json")]
     else:
         choice = ["--min-prs", "25"]
     # One argument each: an area name is operator text and must not read as a flag.

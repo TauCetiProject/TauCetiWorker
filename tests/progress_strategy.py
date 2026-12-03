@@ -2,6 +2,9 @@
 """progress_strategy, progress_max_open and progress_skip: unset is today's plan and due check;
 `threshold` polls `plan` on its own timer under the account's open-report limit."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import io
 import json
@@ -169,8 +172,8 @@ class ProgressStrategyTests(unittest.TestCase):
                 "25",
             ],
         )
-        self.assertEqual(self.plans[0][8], "--out")
-        self.assertEqual(len(self.plans[0]), 10)
+        self.assertEqual(self.plans[0][8:10], ["--label-cache", str(wu.progress_host_dir() / "label-cache.json")])
+        self.assertEqual((self.plans[0][10], len(self.plans[0])), ("--out", 12))
         self.assertEqual(self.due(), (True, "due: cadence elapsed", 1))
         self.assertEqual(self.round(), 0)
         self.assertEqual(self.listings, 0, "the open-report limit belongs to the threshold strategy")
@@ -200,7 +203,8 @@ class ProgressStrategyTests(unittest.TestCase):
         self.assertNotIn("--min-prs", args)
         self.assertEqual(args[args.index("--strategy") + 1], "threshold")
         self.assertEqual(args[args.index("--table") + 1], str(self.table))
-        self.assertEqual(args[args.index("--label-cache") + 1], str(self.root / "progress/labels.json"))
+        self.assertEqual(args.count("--label-cache"), 1)
+        self.assertEqual(args[args.index("--label-cache") + 1], str(wu.progress_host_dir() / "label-cache.json"))
         self.assertEqual([a for a in args if a.startswith("--skip-area")], ["--skip-area=-Alpha", "--skip-area=Beta"])
         self.assertEqual(args[-2], "--out")
 

@@ -549,8 +549,8 @@ the days since its last report. That strategy has no `due` check, so the survey 
 GitHub and the round's own `plan` is the poll. A plan that chooses nothing records every roadmap's
 standing in `state/progress/table.json`, and the next plan waits for the time that table names,
 at least ten minutes and at most `TAUCETI_PROGRESS_POLL` seconds (new merges can make a roadmap
-qualify sooner than the table could know). The plan keeps its label queries in
-`state/progress/labels.json` between polls.
+qualify sooner than the table could know). The plan reads closed pull requests through the same
+host-wide label cache as the default plan.
 
 Before planning, a `threshold` round counts the open pull requests of its GitHub account in the
 roadmap repository whose head branch starts with `progress/`. At `--progress-max-open` (default 2)
