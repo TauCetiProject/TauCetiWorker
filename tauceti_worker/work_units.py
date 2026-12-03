@@ -3122,7 +3122,11 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix") -> int 
     if not w.claims.begin_branch_work(c.pr, c.head, p.head_ref, p.head_owner, p.head_repo):
         return None
     try:
-        if stage == "fix" and incidents.hold_declined() and incidents.declined("fix", c.pr, c.head, _incident_source(w, c)[0]):
+        if (
+            stage == "fix"
+            and incidents.hold_declined()
+            and incidents.declined("fix", c.pr, c.head, _incident_source(w, c)[0])
+        ):
             log(f"  fix #{c.pr}: {incidents.HELD}; leaving it open")
             return None
         with read_context(fresh=True, direct=True):
