@@ -244,16 +244,19 @@ _PR_ACTIVITY_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      number state createdAt
+      number state createdAt headRefOid
       author { login __typename }
       labels(first: 50) { nodes { name } }
-      timelineItems(last: 100, itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, LABELED_EVENT]) {
+      commits(last: 1) { nodes { commit { oid committedDate checkSuites(first: 20) { nodes { createdAt } } } } }
+      pushes: timelineItems(last: 20, itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {
         nodes {
           __typename
           ... on PullRequestCommit { commit { committedDate } }
           ... on HeadRefForcePushedEvent { createdAt }
-          ... on LabeledEvent { createdAt label { name } }
         }
+      }
+      labelled: timelineItems(last: 100, itemTypes: [LABELED_EVENT]) {
+        nodes { ... on LabeledEvent { createdAt label { name } } }
       }
     }
   }
@@ -280,7 +283,7 @@ def _bot_or_mine(author: dict, mine: str) -> bool:
 
 
 def pr_activity(gh, number: int, *, fresh=False) -> dict:
-    """Author, labels, and the newest push or `awaiting-author` labelling of one PR.
+    """Author, labels, head, and the newest push and `awaiting-author` labelling of one PR.
 
     A push is the newest commit date or force push; GitHub keeps no push time for an ordinary
     push, and a rebase or new commit moves the commit date."""
@@ -309,21 +312,30 @@ def pr_activity(gh, number: int, *, fresh=False) -> dict:
             raise Die(f"overlap: PR #{number} activity query returned no pull request") from error
         if not node:
             raise Die(f"overlap: PR #{number} activity query returned no pull request")
+        # GitHub keeps no time for an ordinary push. CI creates the head commit's check suites when
+        # it arrives, so their creation dates it even when the pushed commit itself is old.
         pushes = [node.get("createdAt")]
-        labelled = []
-        for item in (node.get("timelineItems") or {}).get("nodes") or []:
+        for head in (node.get("commits") or {}).get("nodes") or []:
+            commit = (head or {}).get("commit") or {}
+            pushes.append(commit.get("committedDate"))
+            pushes += [suite.get("createdAt") for suite in (commit.get("checkSuites") or {}).get("nodes") or []]
+        for item in (node.get("pushes") or {}).get("nodes") or []:
             kind = (item or {}).get("__typename")
             if kind == "PullRequestCommit":
                 pushes.append((item.get("commit") or {}).get("committedDate"))
             elif kind == "HeadRefForcePushedEvent":
                 pushes.append(item.get("createdAt"))
-            elif kind == "LabeledEvent" and (item.get("label") or {}).get("name") == AWAITING_AUTHOR:
-                labelled.append(item.get("createdAt"))
+        labelled = [
+            item.get("createdAt")
+            for item in (node.get("labelled") or {}).get("nodes") or []
+            if ((item or {}).get("label") or {}).get("name") == AWAITING_AUTHOR
+        ]
         stamps = [t for t in map(_instant, pushes) if t is not None]
         labels = [t for t in map(_instant, labelled) if t is not None]
         return {
             "number": node.get("number", number),
             "state": node.get("state", ""),
+            "head": node.get("headRefOid", ""),
             "author": node.get("author") or {},
             "labels": [label.get("name", "") for label in (node.get("labels") or {}).get("nodes") or []],
             "last_push": max(stamps, default=None),
@@ -354,7 +366,9 @@ def stalled(gh, holders: list[dict], *, fresh=False, now: float | None = None) -
     result = []
     for pr in holders:
         activity = pr_activity(gh, int(pr["number"]), fresh=fresh)
-        clock = max(t for t in (activity["last_push"], activity["awaiting_since"], 0.0) if t is not None)
+        if activity["last_push"] is None or activity["awaiting_since"] is None:
+            return None  # incomplete evidence holds the issue
+        clock = max(activity["last_push"], activity["awaiting_since"])
         if (
             activity["state"] != "OPEN"
             or _bot_or_mine(activity["author"], mine)
@@ -374,6 +388,7 @@ def reclaim_note(prs: list[dict]) -> str:
     authors = sorted({"@" + (pr["author"].get("login") or "unknown") for pr in prs})
     them = "that one doesn't" if len(prs) == 1 else "they don't"
     idle = min(int(pr["idle_days"]) for pr in prs)
+    heads = ", ".join(f"#{pr['number']} at {pr['head'] or 'unknown'}" for pr in prs)
     return (
         f"Reclaimed issue: open repair PR(s) {', '.join(numbers)} by {', '.join(authors)} already carry this "
         f"issue's marker, but each has been labelled `{AWAITING_AUTHOR}` with no push for at least {idle} "
@@ -381,7 +396,10 @@ def reclaim_note(prs: list[dict]) -> str:
         "push to, edit, label or close those PRs, and do not post on the issue about them. Read their diffs "
         "and review threads and reuse whatever is sound, crediting it. Your PR body must contain this line "
         f"verbatim: `Supersedes {' and '.join(numbers)} if {them} move; credit to {' and '.join(authors)} "
-        "for the earlier work.`\n"
+        "for the earlier work.` Immediately before publishing, check each of them with `gh pr view NUMBER "
+        f"--repo {TAUCETI} --json headRefOid,labels,state`. The host saw "
+        f"{heads}. If any head has moved, lost `{AWAITING_AUTHOR}`, or the PR is no longer open, its author "
+        "has resumed: do not publish, and stop.\n"
     )
 
 
@@ -585,6 +603,8 @@ def survey_overlaps(cfg, gh, sv, *, repair=True):
                 continue
             reclaimed = None
             if match.group(1) in holders:
+                if mine >= max_open_prs():
+                    continue  # held, and nothing could be reclaimed now: skip the activity queries
                 try:
                     reclaimed = stalled(gh, holders[match.group(1)])
                 except (Die, OSError, ValueError, subprocess.SubprocessError) as error:

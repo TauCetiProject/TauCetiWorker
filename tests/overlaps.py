@@ -448,25 +448,38 @@ def holder(number, login="carol", labels=("awaiting-author",), fingerprint="f" *
 
 
 def activity(
-    number, login="carol", *, created=30, pushed=None, forced=None, labelled=None, labels=None, typename="User"
+    number,
+    login="carol",
+    *,
+    created=30,
+    pushed=None,
+    forced=None,
+    labelled=None,
+    labels=None,
+    typename="User",
+    suite=None,
 ):
-    """A pull request activity GraphQL payload; ages are in days."""
-    items = []
+    """A pull request activity GraphQL payload; ages are in days. `suite` dates the head's CI."""
+    pushes = []
     if pushed is not None:
-        items.append({"__typename": "PullRequestCommit", "commit": {"committedDate": iso(pushed * DAY)}})
+        pushes.append({"__typename": "PullRequestCommit", "commit": {"committedDate": iso(pushed * DAY)}})
     if forced is not None:
-        items.append({"__typename": "HeadRefForcePushedEvent", "createdAt": iso(forced * DAY)})
+        pushes.append({"__typename": "HeadRefForcePushedEvent", "createdAt": iso(forced * DAY)})
+    events = []
     if labelled is not None:
-        items.append(
-            {"__typename": "LabeledEvent", "createdAt": iso(labelled * DAY), "label": {"name": "awaiting-author"}}
-        )
+        events.append({"createdAt": iso(labelled * DAY), "label": {"name": "awaiting-author"}})
+    head = {"oid": "h" * 40, "committedDate": iso((pushed if pushed is not None else created) * DAY)}
+    head["checkSuites"] = {"nodes": [] if suite is None else [{"createdAt": iso(suite * DAY)}]}
     return {
         "number": number,
         "state": "OPEN",
         "createdAt": iso(created * DAY),
+        "headRefOid": "h" * 40,
         "author": {"login": login, "__typename": typename},
         "labels": {"nodes": [{"name": name} for name in (labels or ["awaiting-author"])]},
-        "timelineItems": {"nodes": items},
+        "commits": {"nodes": [{"commit": head}]},
+        "pushes": {"nodes": pushes},
+        "labelled": {"nodes": events},
     }
 
 
@@ -507,11 +520,14 @@ class ReclaimTests(unittest.TestCase):
     def test_push_resets_the_reclaim(self, _me):
         stale = activity(7, pushed=9, labelled=8)
         self.assertIsNotNone(self.stalled([holder(7)], [stale])[0])
-        stale["timelineItems"]["nodes"].append(
-            {"__typename": "PullRequestCommit", "commit": {"committedDate": iso(DAY)}}
-        )
+        stale["pushes"]["nodes"].append({"__typename": "PullRequestCommit", "commit": {"committedDate": iso(DAY)}})
         self.assertIsNone(self.stalled([holder(7)], [stale])[0])
         self.assertIsNone(self.stalled([holder(7)], [activity(7, pushed=9, forced=1, labelled=8)])[0])
+        # An old commit pushed yesterday: its CI check suite dates the push.
+        self.assertIsNone(self.stalled([holder(7)], [activity(7, pushed=9, labelled=8, suite=1)])[0])
+        self.assertIsNotNone(self.stalled([holder(7)], [activity(7, pushed=9, labelled=8, suite=8.5)])[0])
+        # Labelling outside the fetched history is unknown, and unknown holds the issue.
+        self.assertIsNone(self.stalled([holder(7)], [activity(7, pushed=9)])[0])
         # A push removes `awaiting-author` in the review pipeline; without it the PR is never stalled.
         unlabelled = activity(7, pushed=9, labelled=8, labels=["awaiting-review"])
         self.assertIsNone(self.stalled([holder(7, labels=())], [unlabelled])[0])
@@ -611,6 +627,8 @@ class ReclaimTests(unittest.TestCase):
                     self.assertEqual(overlaps.do_fix(worker, None, Candidate(0, "123"), None, False), 0)
         self.assertIn("Supersedes #7 if that one doesn't move; credit to @carol", prompts[0])
         self.assertIn("not named as reclaimed above", prompts[0])
+        self.assertIn("#7 at " + "h" * 40, prompts[0])
+        self.assertIn("do not publish, and stop", prompts[0])
         # A push between survey and launch keeps the issue held: no agent runs.
         worker.gh = FakeGraphQL([activity(7, pushed=0.5, labelled=9)])
         with (
