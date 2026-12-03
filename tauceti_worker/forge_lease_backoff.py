@@ -35,6 +35,16 @@ and the pause went straight back to its cap):
 A slot or probe whose holding process has exited, or that is older than HOLD_S, is free again, so
 neither can outlive its holder.
 
+Branch leases share all of this (decision 317, 4 Dec 2026). Forgejo fix, rebase and other
+branch-writing rounds each take a branch lease on the same repository (source_claims), and the
+three worker hosts started about 300 fix and 40 to 80 rebase attempts per 10 minutes against a
+tauceti.git whose single ref read took up to 40 s. Before trying a branch lease a worker takes a slot
+here, after the same pause and probe checks, and frees it as soon as the lease command returns. A
+branch lease that times out or is unavailable starts or doubles the same pause as a review lease
+timeout, and a branch lease taken by an attempt launched after the pause began ends it. Both kinds
+of lease cross the same overloaded repository, so one record governs both; GitHub leases never take
+a slot.
+
 The record lives in the host's API accounting directory (budget_dir), which every worker of the host
 shares. Its failures never stop work: an unreadable or unwritable record reads as "not paused".
 """
@@ -169,7 +179,8 @@ def succeeded(forge: str, launched: float, *, now: float | None = None) -> None:
 
 
 def slot_limit() -> int:
-    """Concurrent lease attempts per forge on this host: TAUCETI_FORGE_LEASE_SLOTS, else SLOTS."""
+    """Concurrent lease attempts (review and branch) per forge on this host: TAUCETI_FORGE_LEASE_SLOTS,
+    else SLOTS."""
     try:
         value = int(os.environ.get(SLOTS_ENV, "").strip())
     except ValueError:
@@ -230,14 +241,14 @@ def _pending(record: dict | None, now: float) -> bool:
 
 def _refusal(forge: str, record: dict | None, holders: list[dict], probe: dict | None, now: float) -> str:
     if record and record["until"] > now:
-        return f"{forge} review leases backing off host-wide, {record['until'] - now:.0f}s left"
+        return f"{forge} leases backing off host-wide, {record['until'] - now:.0f}s left"
     if _pending(record, now):
         if probe:
-            return f"{forge} review leases backing off host-wide; a peer is probing the forge"
+            return f"{forge} leases backing off host-wide; a peer is probing the forge"
         return ""
     limit = slot_limit()
     if len(holders) >= limit:
-        return f"{forge} review leases: {len(holders)} attempts in flight on this host (limit {limit})"
+        return f"{forge} leases: {len(holders)} attempts in flight on this host (limit {limit})"
     return ""
 
 

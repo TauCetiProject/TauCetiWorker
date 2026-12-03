@@ -326,17 +326,18 @@ def safe_push_scopes_claim_repo():
         assert claim_log.read_text().splitlines() == [f"{CLAIMS}|holds"]
 
 
-def run_heartbeat(renewals, ttl=1500, durations=None, started=None):
+def run_heartbeat(renewals, ttl=1500, durations=None, started=None, key="branch/143", native=False):
     """Drive cmd_heartbeat with a fake wall clock: each sleep advances it, each renewal returns the
-    next code after taking its duration. Returns (exit code, renewal start times)."""
+    next code after taking its duration. `native` binds a Forgejo source, as a native round does.
+    Returns (exit code, renewal start times)."""
     clock = [1000.0]
     attempts = []
     codes = iter(renewals)
     spans = iter(durations or [])
     real = (round_mod._renew, round_mod.time.sleep, round_mod.time.time, round_mod.log)
 
-    def fake_renew(key):
-        assert key == "branch/143"
+    def fake_renew(renewed_key):
+        assert renewed_key == key
         attempts.append(clock[0] - 1000)
         code = next(codes)
         clock[0] += next(spans, 0)
@@ -351,11 +352,14 @@ def run_heartbeat(renewals, ttl=1500, durations=None, started=None):
     round_mod.time.sleep = fake_sleep
     round_mod.time.time = lambda: clock[0]
     round_mod.log = lambda _message: None
-    saved = {k: os.environ.get(k) for k in ("CLAIM_TTL", "CLAIM_LEASE_STARTED")}
+    saved = {k: os.environ.get(k) for k in ("CLAIM_TTL", "CLAIM_LEASE_STARTED", "TAUCETI_SOURCE_BINDING")}
+    os.environ.pop("TAUCETI_SOURCE_BINDING", None)
+    if native:
+        os.environ["TAUCETI_SOURCE_BINDING"] = '{"forge": "https://git.example.org"}'
     os.environ["CLAIM_TTL"] = str(ttl)
     os.environ["CLAIM_LEASE_STARTED"] = repr(1000.0 if started is None else 1000.0 + started)
     try:
-        rc = round_mod.cmd_heartbeat(SimpleNamespace(key="branch/143", ppipe=None))
+        rc = round_mod.cmd_heartbeat(SimpleNamespace(key=key, ppipe=None))
     finally:
         round_mod._renew, round_mod.time.sleep, round_mod.time.time, round_mod.log = real
         round_mod.signal.signal(round_mod.signal.SIGTERM, real_sigterm)
@@ -378,6 +382,38 @@ def heartbeat_retries_a_renewal_error_while_the_lease_lasts():
     rc, attempts = run_heartbeat([2, "timeout", 0, 1])
     assert rc == round_mod.HEARTBEAT_LOST
     assert attempts == [300, 330, 360, 660], attempts
+
+
+def heartbeat_backs_off_failed_forgejo_renewals():
+    # Decision 317: a native forge's failed renewals wait 30, 60, 120 and then 240 s; a success
+    # returns to the regular heartbeat and restarts the back-off.
+    rc, attempts = run_heartbeat([2, 2, "timeout", 2, 2, 0, 2, 0, 1], native=True)
+    assert rc == round_mod.HEARTBEAT_LOST
+    assert attempts == [300, 330, 390, 510, 750, 990, 1290, 1320, 1620], attempts
+
+
+def heartbeat_keeps_github_renewal_retries_flat():
+    # GitHub leases, including an author lease taken during a native round, retry every 30 s.
+    rc, attempts = run_heartbeat([2, 2, 2, 0, 1])
+    assert rc == round_mod.HEARTBEAT_LOST
+    assert attempts == [300, 330, 360, 390, 690], attempts
+    rc, attempts = run_heartbeat([2, 2, 2, 0, 1], key="author/Algebra/a", native=True)
+    assert attempts == [300, 330, 360, 390, 690], attempts
+
+
+def renew_retry_interval_doubles_to_its_cap_on_forgejo_only():
+    saved = os.environ.get("TAUCETI_SOURCE_BINDING")
+    try:
+        os.environ["TAUCETI_SOURCE_BINDING"] = "{}"
+        assert [round_mod.renew_retry_interval("branch/1", n) for n in range(1, 7)] == [30, 60, 120, 240, 240, 240]
+        assert round_mod.renew_retry_interval("author/a/b", 5) == round_mod.RENEW_ERROR_RETRY_S
+        os.environ.pop("TAUCETI_SOURCE_BINDING")
+        assert round_mod.renew_retry_interval("branch/1", 5) == round_mod.RENEW_ERROR_RETRY_S
+    finally:
+        if saved is None:
+            os.environ.pop("TAUCETI_SOURCE_BINDING", None)
+        else:
+            os.environ["TAUCETI_SOURCE_BINDING"] = saved
 
 
 def heartbeat_gives_up_before_an_unrenewed_lease_can_expire():
@@ -640,6 +676,12 @@ fails = sum(
             heartbeat_gives_up_before_an_unrenewed_lease_can_expire,
         ),
         ("a heartbeat dates the lease from its acquisition", heartbeat_dates_the_lease_from_its_acquisition),
+        ("a heartbeat backs off failed Forgejo renewals", heartbeat_backs_off_failed_forgejo_renewals),
+        ("a heartbeat keeps GitHub renewal retries flat", heartbeat_keeps_github_renewal_retries_flat),
+        (
+            "the renewal retry doubles to its cap on Forgejo only",
+            renew_retry_interval_doubles_to_its_cap_on_forgejo_only,
+        ),
         ("a claim-source setup failure is unavailable, not lost", source_claim_setup_failure_is_unavailable_not_lost),
         ("a renewal that times out is killed with its children", renewal_timeout_kills_its_process_group),
         ("a terminated heartbeat kills its renewal", terminated_heartbeat_kills_its_renewal),

@@ -435,7 +435,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
-| `TAUCETI_FORGE_LEASE_SLOTS` | `4` | Most review lease attempts the host runs at once on a native forge (Forgejo); each holds its slot only until the review engine reports the lease outcome. Anything but a positive integer means the default. GitHub reviews are not limited. See the README, "review lease" back-off. |
+| `TAUCETI_FORGE_LEASE_SLOTS` | `4` | Most lease attempts the host runs at once on a native forge (Forgejo), review and branch leases together; a review holds its slot only until the review engine reports the lease outcome, a branch lease only while it is being taken. Anything but a positive integer means the default. GitHub leases are not limited. See the README, "review lease" back-off. |
 | `TAUCETI_CLAIM_UNREACHABLE_WAIT_S` | `600` | Seconds a worker defers claimed work while its claim namespace is unreachable before running it unclaimed; `0` never waits. |
 | `TAUCETI_PR` | _(unset)_ | Comma-separated pull request numbers for `--pr`. |
 | `TAUCETI_QUOTA_CMD` | — | Default for `--quota-cmd`. |
