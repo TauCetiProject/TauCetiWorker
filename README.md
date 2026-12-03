@@ -771,9 +771,18 @@ When a review on Forgejo cannot take its Git lease (the engine exits 83 with
 overloaded forge), the host likewise pauses that forge's reviews for every
 worker (`forge-lease-backoff/<forge host>.json` in the budget directory) and
 keeps doing other work, including GitHub reviews. The pause lasts 3 to 5
-minutes, doubling with each later timeout up to 15 minutes. A review launched
-after the pause began that publishes lifts it, and an old or implausible record
-is ignored, so the pause always ends by itself. Deleting the file lifts it at once.
+minutes, doubling with each later timeout up to 15 minutes. When it runs out,
+one worker probes with the next lease while the others wait: the probe's lease
+lifts the pause for every worker, and its failure starts the pause again,
+doubled. A review launched after the pause began that takes its lease lifts it
+too, and an old or implausible record is ignored, so the pause always ends by
+itself. Deleting the file lifts it at once. Outside a pause the host runs at
+most `TAUCETI_FORGE_LEASE_SLOTS` (default 4) lease attempts on the forge at
+once (`forge-lease-backoff/<forge host>.slots.json`); a review holds its slot
+only until the engine reports its lease taken or refused, and a worker that
+finds every slot busy does other work meanwhile. A slot or probe whose process
+has exited, or that is older than 5 minutes, is free again. GitHub reviews
+never take a slot.
 
 Use `tauceti budget --json` for scripts. To recover a missing cost or correct a
 settlement, use `tauceti budget --reconcile INVOCATION --cost USD --note TEXT`;
