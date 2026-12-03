@@ -2,6 +2,9 @@
 """--roadmap-targets: the list format, live statuses, selection, the claim, the prompt and the wiring,
 without GitHub or model access. The fixture is the example in docs/target-lists.md."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import importlib
 import io
@@ -453,8 +456,18 @@ class Round(unittest.TestCase):
         self.path.write_text(
             "<!-- tauceti-targets:v1 -->\n## Algebra\n" + "".join(f"- [ ] `s{i}` — item\n" for i in range(12))
         )
-        self.claims.begin_target_work.side_effect = [1, 1, 2]
+        self.claims.begin_target_work.side_effect = [1, 1, 0]
         self.assertIn("Your target is assigned: `s2` in `Algebra`", self.author())
+        # A claim error defers authoring rather than starting an unclaimed agent.
+        self.claims.begin_target_work.side_effect = [1, 2]
+        prompts = len(self.prompts)
+        with self.assertRaisesRegex(tc.GitHubUnavailable, "claim namespace .* unavailable"):
+            self.author()
+        self.assertEqual(len(self.prompts), prompts)
+        # Past the bounded wait, authoring proceeds unclaimed on the item whose claim failed.
+        self.claims.begin_target_work.side_effect = [1, 2]
+        with patch.dict(os.environ, {"TAUCETI_CLAIM_UNREACHABLE_WAIT_S": "0"}):
+            self.assertIn("Your target is assigned: `s1` in `Algebra`", self.author())
         self.claims.begin_target_work.side_effect = None
         self.claims.begin_target_work.reset_mock(return_value=True)
         self.claims.begin_target_work.return_value = 1
@@ -553,7 +566,7 @@ class Forgejo(unittest.TestCase):
         ]
         recent = self.source.merged_prs(f"{t.MERGED_SEARCH} sort:updated-desc", limit=1)
         self.assertEqual([(d["number"], d["url"]) for d in recent], [(4, self.repo.pull_url(4))])
-        self.assertEqual(self.api.pages.call_args.args[0], "repos/one/project/pulls?state=closed")
+        self.assertEqual(self.api.pages.call_args.args[0], "repos/one/project/pulls?state=closed&stat=false")
         self.api.max_pages = 1
         self.assertEqual(self.source.merged_prs(f"{t.MERGED_SEARCH} sort:created", limit=200), [])
         self.api.max_pages = 100
@@ -620,7 +633,11 @@ class Forgejo(unittest.TestCase):
             yield
 
         cleanups = []
-        claims = SourceClaims(SimpleNamespace(wid="w1"), SimpleNamespace(add_cleanup=cleanups.append), self.source)
+        claims = SourceClaims(
+            SimpleNamespace(wid="w1", state=Path(tempfile.mkdtemp())),
+            SimpleNamespace(add_cleanup=cleanups.append),
+            self.source,
+        )
         with (
             patch("tauceti_worker.worker_sources.shared_github_environment", shared),
             patch("tauceti_worker.round.claims_repo", return_value="org/claims"),
@@ -686,7 +703,11 @@ class ForgejoIdentity(unittest.TestCase):
         from tauceti_worker.source_claims import SourceClaims
 
         cleanups = []
-        claims = SourceClaims(SimpleNamespace(wid="w1"), SimpleNamespace(add_cleanup=cleanups.append), self.source)
+        claims = SourceClaims(
+            SimpleNamespace(wid="w1", state=Path(tempfile.mkdtemp())),
+            SimpleNamespace(add_cleanup=cleanups.append),
+            self.source,
+        )
         stale = Mock()
         claims.lease = stale  # what begin_branch_work leaves behind when another worker holds the branch
         with (
@@ -730,7 +751,9 @@ class ClaimsBeforeAuthoring(unittest.TestCase):
 
     def test_a_held_github_branch_claim_is_released_first(self):
         cleanups = []
-        claims = tc.Claims(SimpleNamespace(wid="w1"), SimpleNamespace(add_cleanup=cleanups.append))
+        claims = tc.Claims(
+            SimpleNamespace(wid="w1", state=Path(tempfile.mkdtemp())), SimpleNamespace(add_cleanup=cleanups.append)
+        )
         claims.held = ("branch/5", "org/claims")
         with (
             patch("tauceti_worker.round.claims_repo", return_value="org/claims"),
@@ -748,7 +771,9 @@ class ClaimsBeforeAuthoring(unittest.TestCase):
 
     def test_the_branch_heartbeat_stops_before_the_author_claim(self):
         """Even when releasing the branch claim fails, its renewer must not outlive the handoff."""
-        claims = tc.Claims(SimpleNamespace(wid="w1"), SimpleNamespace(add_cleanup=lambda _f: None))
+        claims = tc.Claims(
+            SimpleNamespace(wid="w1", state=Path(tempfile.mkdtemp())), SimpleNamespace(add_cleanup=lambda _f: None)
+        )
         renewer = Mock()
         read_end, write_end = os.pipe()
         self.addCleanup(os.close, read_end)
@@ -772,7 +797,11 @@ class ClaimsBeforeAuthoring(unittest.TestCase):
         fixture = Forgejo()
         fixture.setUp()
         cleanups = []
-        claims = SourceClaims(SimpleNamespace(wid="w1"), SimpleNamespace(add_cleanup=cleanups.append), fixture.source)
+        claims = SourceClaims(
+            SimpleNamespace(wid="w1", state=Path(tempfile.mkdtemp())),
+            SimpleNamespace(add_cleanup=cleanups.append),
+            fixture.source,
+        )
         acquired = Mock()
         claims.lease, claims.held = acquired, ("branch/5", "forgejo-key")
         with (
@@ -1066,7 +1095,9 @@ class Wiring(unittest.TestCase):
 
     def test_claim(self):
         cleanups = []
-        claims = tc.Claims(SimpleNamespace(wid="worker3"), SimpleNamespace(add_cleanup=cleanups.append))
+        claims = tc.Claims(
+            SimpleNamespace(wid="worker3", state=Path(tempfile.mkdtemp())), SimpleNamespace(add_cleanup=cleanups.append)
+        )
         with (
             patch("tauceti_worker.round.claims_repo", return_value="org/claims"),
             patch("tauceti_worker.round.subprocess.run", return_value=SimpleNamespace(returncode=1)) as run,

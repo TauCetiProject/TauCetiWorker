@@ -2,13 +2,16 @@
 """A host round shells out to `codex`/`claude`/`pi`. If that binary slips off the worker's PATH (an npm
 reinstall relocating codex is the case that bit us), the review engine rejects `--reviewer codex` and
 do_review counts it as a PER-PR review error — so a machine-wide outage marches PRs one-by-one to the
-"needs a human" escalation cap. dispatch() must preflight the binary and, when it is missing, pause the
+review-error cap, where they are closed. dispatch() must preflight the binary and, when it is missing, pause the
 round as NoProgress (⇒ backoff, no counter bump) rather than launch a doomed stage.
 
 This test drives dispatch() with the do_* stage stubbed out, so it needs no real Worker: the preflight
 raises before any stage work. Exit 0 = every case agrees; 1 = a mismatch.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +34,7 @@ def check(name, got, want):
 # --- review stage: literal names, matching the engine's own which() gate (it ignores CLAUDE_CMD/PI_RUN)
 check("review codex -> codex", wu._host_agent_binary("review", "codex"), "codex")
 check("review claude -> claude", wu._host_agent_binary("review", "claude"), "claude")
+check("review agy -> agy", wu._host_agent_binary("review", "agy"), "agy")
 check("review kiro -> kiro-cli", wu._host_agent_binary("review", "kiro"), "kiro-cli")
 check("review deepseek -> pi", wu._host_agent_binary("review", "deepseek"), "pi")
 check("review minimax -> pi", wu._host_agent_binary("review", "minimax"), "pi")
@@ -39,7 +43,7 @@ check("review auto -> None (nothing to gate)", wu._host_agent_binary("review", "
 # --- non-review stages: the EXACT executable host_agent_argv will exec, so a custom TAUCETI_CLAUDE_CMD
 #     wrapper or PI_RUN path is preflighted faithfully (no false block, no missed gap). Cross-check the
 #     preflight target against the real launcher argv[0] for every model.
-for model in ("codex", "claude", "kiro", "deepseek", "minimax"):
+for model in ("codex", "claude", "agy", "kiro", "deepseek", "minimax"):
     launcher_bin = tc.host_agent_argv("", model)[0][0]
     check(f"fix {model} -> host_agent_argv argv[0]", wu._host_agent_binary("fix", model), launcher_bin)
 check("fix deepseek -> PI_RUN", wu._host_agent_binary("fix", "deepseek"), tc.PI_RUN)

@@ -63,7 +63,7 @@ Continue repairs or the existing evidence-based review response process within t
 attempts. When instructed that this is the final resolution attempt, repair and push or close
 your own PR with a concise explanation of the unresolved finding and what a fresh attempt should
 do differently. A finding that only the PR description can answer is repaired by updating the
-description and replying on its thread. Preserve the branch. Re-read the live author, starting head and hold labels before
+description and replying on its thread.__DESCRIPTION_COMMAND__ Preserve the branch. Re-read the live author, starting head and hold labels before
 commenting and closing, using the same checks above. Close only after re-reading the PR and seeing
 your explanation comment posted, as above, then confirm closure succeeded.
 The closure authority above applies here too; never close somebody else's PR or a specially

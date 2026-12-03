@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""The queue's bump push (tauceti_queue/bump_push.py and `POST /bump-push`) against real Git repositories.
+
+A bare "canonical" repository stands in for TauCeti, a bare "fork" for the worker's own fork, and a
+clone for the service's content clone. The fake adapter fetches and pushes with plain Git, so every
+history and tree check runs on real objects. Covered: a TauCeti/ repair is pushed as a fast-forward;
+merging main is accepted; workflow, pin, root and symlink changes, rewrites, other branches, other
+callers, other sources, held or human PRs and moved heads are refused with the right code; a replay
+is reported without a push; the temporary refs are removed; the HTTP route maps the outcomes.
+"""
+
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
+import http.client
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests"))
+
+from tauceti_queue import bump_push, server  # noqa: E402
+from tauceti_queue.ports import FastForwardResult  # noqa: E402
+
+TAUCETI = "TauCetiProject/TauCeti"
+BRANCH = "bump-mathlib/" + "c" * 40
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+}
+
+
+def git(repo, *args, check=True):
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, env={**os.environ, **GIT_ENV}
+    )
+    if check and result.returncode:
+        raise AssertionError(f"git {args}: {result.stderr}")
+    return result.stdout.strip()
+
+
+def commit(work, files, message, *, symlinks=()):
+    for path, text in files.items():
+        target = Path(work) / path
+        if text is None:
+            target.unlink()
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    for path, destination in symlinks:
+        (Path(work) / path).symlink_to(destination)
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", message)
+    return git(work, "rev-parse", "HEAD")
+
+
+class Adapter:
+    """The adapter surface the service uses, over local repositories."""
+
+    def __init__(self, root):
+        self.origin = root / "canonical.git"
+        self.clone_dir = str(root / "content")
+        self.pull = {}
+        self.pushes = []
+
+    class client:  # noqa: N801 - replaced per instance
+        pass
+
+    def get_json(self, path, tolerate=()):
+        return (200, json.loads(json.dumps(self.pull))) if self.pull else (404, None)
+
+    def fetch_refs(self, repo, refspecs):
+        git(self.clone_dir, "fetch", "--no-tags", "--quiet", str(self.origin), *refspecs)
+
+    def ref_sha(self, repo, ref):
+        return git(self.origin, "rev-parse", "--verify", "--quiet", f"refs/{ref}", check=False) or None
+
+    def fast_forward_leased(self, repo, branch, expected, tip):
+        current = self.ref_sha(repo, f"heads/{branch}")
+        if current != expected:
+            return FastForwardResult(False, current, "parent changed before the push")
+        self.pushes.append((branch, expected, tip))
+        git(self.clone_dir, "push", "--quiet", str(self.origin), f"{tip}:refs/heads/{branch}")
+        return FastForwardResult(True, expected)
+
+
+class BumpPushTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        root = self.tmp
+        self.adapter = Adapter(root)
+        self.adapter.client = type("Client", (), {"get_json": staticmethod(self.adapter.get_json)})
+        git(root, "init", "-q", "--bare", "canonical.git")
+        git(root, "init", "-q", "--bare", "fork.git")
+        git(root, "init", "-q", "content")
+        self.work = root / "work"
+        git(root, "init", "-q", "-b", "main", "work")
+        self.main = commit(
+            self.work,
+            {
+                "TauCeti/A.lean": "a\n",
+                ".github/workflows/ci.yml": "on: pull_request_target\n",
+                "lake-manifest.json": "old\n",
+                "lean-toolchain": "v1\n",
+                "TauCeti.lean": "\n",
+            },
+            "main",
+        )
+        git(self.work, "push", "-q", str(self.adapter.origin), "main:refs/heads/main")
+        git(self.work, "checkout", "-q", "-b", "bump")
+        self.head = commit(self.work, {"lake-manifest.json": "new\n", "lean-toolchain": "v2\n"}, "bump")
+        git(self.work, "push", "-q", str(self.adapter.origin), f"bump:refs/heads/{BRANCH}")
+        self.adapter.pull = {
+            "state": "open",
+            "draft": False,
+            "user": {"login": "tauceti-review-bot[bot]", "type": "Bot"},
+            "head": {"sha": self.head, "ref": BRANCH, "repo": {"full_name": TAUCETI}},
+            "base": {"ref": "main", "repo": {"full_name": TAUCETI}},
+            "labels": [],
+        }
+        self.service = bump_push.BumpPushService(
+            self.adapter,
+            TAUCETI,
+            frozenset({"tauceti-ai-for-science"}),
+            source_url=lambda repository: str(root / "fork.git"),
+        )
+
+    def tearDown(self):
+        subprocess.run(["rm", "-rf", str(self.tmp)], check=False)
+
+    def stage(self, tip):
+        git(self.work, "push", "-q", "-f", str(self.tmp / "fork.git"), f"{tip}:refs/heads/tauceti-bump-push/7")
+
+    def body(self, tip, /, **changes):
+        return {
+            "repository": TAUCETI,
+            "pr": 7,
+            "ref": BRANCH,
+            "expected": self.head,
+            "tip": tip,
+            "source_repository": "tauceti-ai-for-science/TauCeti",
+            "source_ref": "tauceti-bump-push/7",
+        } | changes
+
+    def submit(self, tip, /, login="tauceti-ai-for-science", **changes):
+        self.stage(tip)
+        return self.service.submit(login, self.body(tip, **changes))
+
+    def assert_code(self, code, tip, /, **changes):
+        with self.assertRaises(bump_push.BumpPushError) as raised:
+            self.submit(tip, **changes)
+        self.assertEqual(raised.exception.code, code, str(raised.exception))
+        self.assertEqual(self.adapter.ref_sha(TAUCETI, f"heads/{BRANCH}"), self.head, "nothing pushed")
+        return str(raised.exception)
+
+    def test_a_repair_under_tauceti_is_pushed_as_a_fast_forward(self):
+        tip = commit(self.work, {"TauCeti/A.lean": "fixed\n", "TauCeti/B.lean": "new\n"}, "repair")
+        result = self.submit(tip)
+        self.assertEqual((result["pushed"], result["tip"]), (True, tip))
+        self.assertEqual(self.adapter.ref_sha(TAUCETI, f"heads/{BRANCH}"), tip)
+        self.assertEqual(git(self.adapter.clone_dir, "for-each-ref", bump_push.REF_NAMESPACE), "", "refs dropped")
+        # A replay after a lost acknowledgement pushes nothing more.
+        self.adapter.pull["head"]["sha"] = tip
+        again = self.service.submit("tauceti-ai-for-science", self.body(tip))
+        self.assertTrue(again["already"])
+        self.assertEqual(len(self.adapter.pushes), 1)
+
+    def test_merging_main_brings_main_files_along(self):
+        git(self.work, "checkout", "-q", "main")
+        commit(self.work, {".github/workflows/ci.yml": "on: [pull_request_target]\n", "Scripts/x.py": "1\n"}, "infra")
+        git(self.work, "push", "-q", str(self.adapter.origin), "main:refs/heads/main")
+        git(self.work, "checkout", "-q", "bump")
+        git(self.work, "merge", "-q", "--no-edit", "main")
+        tip = commit(self.work, {"TauCeti/A.lean": "fixed\n"}, "repair")
+        self.assertTrue(self.submit(tip)["pushed"])
+
+    def test_workflow_and_other_paths_outside_tauceti_are_refused(self):
+        workflow = commit(self.work, {".github/workflows/ci.yml": "on: push\n"}, "workflow")
+        self.assertIn(".github/workflows/ci.yml", self.assert_code("push-refused", workflow))
+        git(self.work, "reset", "-q", "--hard", self.head)
+        root = commit(self.work, {"TauCeti.lean": "import Evil\n", "Scripts/new.sh": "x\n"}, "root")
+        detail = self.assert_code("push-refused", root)
+        self.assertIn("TauCeti.lean", detail)
+        self.assertIn("Scripts/new.sh", detail)
+
+    def test_the_pins_stay_even_as_main_has_them(self):
+        tip = commit(self.work, {"lake-manifest.json": "old\n", "TauCeti/A.lean": "b\n"}, "revert pin")
+        self.assertIn("lake-manifest.json", self.assert_code("push-refused", tip))
+
+    def test_symlinks_under_tauceti_are_refused(self):
+        tip = commit(self.work, {}, "link", symlinks=[("TauCeti/L.lean", "/etc/passwd")])
+        self.assertIn("TauCeti/L.lean", self.assert_code("push-refused", tip))
+
+    def test_history_may_not_be_rewritten(self):
+        git(self.work, "checkout", "-q", "-b", "other", self.main)
+        tip = commit(self.work, {"TauCeti/A.lean": "b\n"}, "not on the branch")
+        self.assert_code("push-refused", tip)
+
+    def test_the_pull_request_must_be_an_open_unheld_bot_bump_at_the_expected_head(self):
+        tip = commit(self.work, {"TauCeti/A.lean": "b\n"}, "repair")
+        for change, code in [
+            ({"labels": [{"name": "hold"}]}, "push-refused"),
+            ({"labels": [{"name": "bors-staging"}]}, "push-refused"),
+            ({"user": {"login": "someone", "type": "User"}}, "push-refused"),
+            ({"draft": True}, "push-refused"),
+            ({"state": "closed"}, "push-refused"),
+            ({"base": {"ref": "release", "repo": {"full_name": TAUCETI}}}, "push-refused"),
+            ({"head": {"sha": "d" * 40, "ref": BRANCH, "repo": {"full_name": TAUCETI}}}, "stale-head"),
+            ({"head": {"sha": self.head, "ref": BRANCH, "repo": {"full_name": "x/TauCeti"}}}, "push-refused"),
+        ]:
+            saved = dict(self.adapter.pull)
+            self.adapter.pull.update(change)
+            self.assert_code(code, tip)
+            self.adapter.pull = saved
+
+    def test_a_moved_branch_or_a_different_staged_commit_is_stale(self):
+        tip = commit(self.work, {"TauCeti/A.lean": "b\n"}, "repair")
+        other = commit(self.work, {"TauCeti/A.lean": "c\n"}, "more")
+        self.stage(other)
+        with self.assertRaises(bump_push.BumpPushError) as raised:
+            self.service.submit("tauceti-ai-for-science", self.body(tip))
+        self.assertEqual(raised.exception.code, "stale-head")
+
+    def test_a_pull_request_held_while_the_repair_is_checked_is_not_pushed(self):
+        tip = commit(self.work, {"TauCeti/A.lean": "b\n"}, "repair")
+        check = self.service._check_tree
+
+        def hold_during_check(*args):
+            check(*args)
+            self.adapter.pull["labels"] = [{"name": "hold"}]
+
+        self.service._check_tree = hold_during_check
+        self.assert_code("push-refused", tip)
+        self.assertEqual(self.adapter.pushes, [])
+
+    def test_the_callers_objects_reach_the_content_clone_only_after_the_checks(self):
+        bad = commit(self.work, {".github/workflows/ci.yml": "evil\n"}, "workflow")
+        self.assert_code("push-refused", bad)
+        present = subprocess.run(["git", "-C", self.adapter.clone_dir, "cat-file", "-e", bad], capture_output=True)
+        self.assertNotEqual(present.returncode, 0, "refused objects stay out of the content clone")
+        self.assertEqual([p for p in self.tmp.iterdir() if p.name.startswith("bump-push-")], [], "scratch removed")
+
+    def test_callers_branches_and_sources_are_checked_before_any_read(self):
+        tip = commit(self.work, {"TauCeti/A.lean": "b\n"}, "repair")
+        self.adapter.pull = {}
+        for login, changes, error in [
+            ("someone-else", {}, PermissionError),
+            ("tauceti-ai-for-science", {"ref": "main"}, PermissionError),
+            ("tauceti-ai-for-science", {"ref": "lint-repair/x"}, PermissionError),
+            ("tauceti-ai-for-science", {"ref": "bump-mathlib/../main"}, ValueError),
+            ("tauceti-ai-for-science", {"source_repository": "mallory/TauCeti"}, PermissionError),
+            ("tauceti-ai-for-science", {"repository": "x/y"}, ValueError),
+            ("tauceti-ai-for-science", {"tip": self.head}, ValueError),
+            ("tauceti-ai-for-science", {"pr": True}, ValueError),
+        ]:
+            with self.assertRaises(error, msg=str(changes)):
+                self.service.submit(login, self.body(tip, **changes))
+
+    def test_the_route(self):
+        tip = commit(self.work, {"TauCeti/A.lean": "b\n"}, "repair")
+        self.stage(tip)
+        self.adapter.user_for_token = lambda token: {"ghp_fleet": ("tauceti-ai-for-science", 1)}.get(token)
+        self.adapter.repository_admin = lambda login, repo=None: False
+        config = server.ServerConfig(
+            webhook_secret=b"s",
+            repositories={1: TAUCETI},
+            adapter=self.adapter,
+            port=0,
+            revision="r",
+            bump_push_logins=frozenset({"tauceti-ai-for-science"}),
+            bump_push_source_url=lambda repository: str(self.tmp / "fork.git"),
+        )
+        controller = type("Controller", (), {"canonical_branch": "main", "store": None})()
+        httpd = server.create_server(controller, config)
+        server.serve_in_thread(httpd)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def post(body, token="ghp_fleet"):
+            connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=30)
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            connection.request("POST", "/bump-push", body=json.dumps(body).encode(), headers=headers)
+            response = connection.getresponse()
+            status = response.status
+            response.read()
+            connection.close()
+            return status
+
+        self.assertEqual(post(self.body(tip), token=None), 401)
+        self.assertEqual(post(self.body(tip), token="ghp_unknown"), 401)
+        self.assertEqual(post(self.body(tip, ref="main")), 403)
+        self.assertEqual(post(self.body(tip, expected="e" * 40)), 409)
+        bad = commit(self.work, {".github/workflows/ci.yml": "x\n"}, "workflow")
+        self.stage(bad)
+        self.assertEqual(post(self.body(bad)), 422)
+        self.stage(tip)
+        self.assertEqual(post(self.body(tip)), 200)
+        self.assertEqual(self.adapter.ref_sha(TAUCETI, f"heads/{BRANCH}"), tip)
+        # Off unless configured: the route does not exist.
+        plain = server.create_server(controller, server.ServerConfig(b"s", {1: TAUCETI}, self.adapter, port=0))
+        self.assertIsNone(plain.bump_push)
+        plain.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
