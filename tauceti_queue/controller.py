@@ -4271,7 +4271,6 @@ class Controller:
             self._supersede_stale_pre_rebase,
             self._emergency,
             self._seal,
-            self._successor_before_dispatch,
             self._reconcile_head,
             self._discard_unverified_pre_rebase,
             self._pre_rebase,
@@ -7093,6 +7092,9 @@ class Controller:
                 f"head {head['id']} waits for an authorized worker to claim {task['kind']} task {task['id']}"
             )
             return
+        if not self._successor_before_dispatch(head, now):
+            return
+        head = self._head() or head
         self._ci(head, now)
         self._schedule_predicted_repair(head, now)
         head = self._head() or head
@@ -7614,19 +7616,31 @@ class Controller:
         current = attempt is not None and attempt["head_sha"] == head["tip"]
         return not current or attempt["dispatch_state"] == "prepared"
 
-    def _successor_before_dispatch(self, now: float) -> None:
-        """Run the next batch's pre-rebase and the preparation of its pre-rebased chain before
-        `_reconcile_head` sends the CI request of a head that `_verified_awaiting_dispatch` allows.
+    def _successor_before_dispatch(self, head: dict[str, Any], now: float) -> bool:
+        """Run the next batch's pre-rebase and the preparation of its pre-rebased chain before `_ci`
+        sends the CI request of a head that `_verified_awaiting_dispatch` allows; False when the head
+        changed meanwhile and the send should wait for the next pass.
 
-        The send runs in the same pass and the pass waits for it, so without this the successor's
-        `prepare` task would be created, and claimed, only once the send returned. The later steps run
-        again after `_reconcile_head` as before, and find nothing more to do."""
-        head = self._head()
-        if head is None or not self._verified_awaiting_dispatch(head, self._current_attempt(head)):
-            return
+        `_reconcile_head` calls it once the head is based on the canonical commit, which is when a
+        head sealed from its prepared pre-rebase gets its verified tip (`_seal_from_pre_rebase`). The
+        send runs in the same pass and the pass waits for it, so without this the successor's
+        `prepare` task would be created, and claimed, only once the send returned. The outbox is
+        drained when anything was created, so the refs a worker fetches for the task are on GitHub
+        before the send starts. The later steps of the pass run as before and find nothing more to do."""
+        if not self._verified_awaiting_dispatch(head, self._current_attempt(head)):
+            return True
+        before = self.store.row("tasks", {"repository": self.repository}, order="id DESC")
         self._discard_unverified_pre_rebase(now)
         self._pre_rebase(now)
         self._prepare_pre_rebased(now)
+        after = self.store.row("tasks", {"repository": self.repository}, order="id DESC")
+        if (after or {}).get("id") == (before or {}).get("id"):
+            return True
+        self._drain_outbox(self.clock())
+        current = self._head()
+        return current is not None and all(
+            current[key] == head[key] for key in ("id", "state", "version", "tip", "base")
+        )
 
     def _pre_rebase_target(self) -> str | None:
         """What the oldest open batch is pre-rebased onto: the head's tip, or `main` when no head is left."""

@@ -161,10 +161,6 @@ I/O, below):
    preparation can delay head promotion but cannot stop replenishing the two sealed batches.
    Head creation
    itself never waits for the successor threshold.
-   When the head's tip passed its own verification and its CI request is not yet sent
-   (`_verified_awaiting_dispatch`), steps 6 and 7's pre-rebase and pre-rebased preparation run here
-   too, before step 5 sends it: the send takes minutes, and the next batch's preparation should not
-   wait for it (decision 330).
 5. Head reconciliation, in the plan's order: a head under a worker's task claim is left alone;
    a head not based on the canonical commit is claimed and, when its pre-rebase (below) was made on
    exactly that commit, based there from the pre-rebased chain without a replay; otherwise replayed (`chain.replay`), a clean
@@ -173,7 +169,11 @@ I/O, below):
    evidence (the worker replays the chain itself and resolves each conflict in turn,
    docs/queue/repair-task.md, "Rebase conflicts: one commit at a time");
    a head with an open task waits for a worker; otherwise CI (below) and, on a pass, promotion
-   through the outbox.
+   through the outbox. Before sending the CI request of a head whose tip passed its own
+   verification (`_verified_awaiting_dispatch`, which a head sealed from its prepared pre-rebase
+   meets once based on the canonical commit), step 6's pre-rebase and step 7's pre-rebased
+   preparation run here, and the outbox is drained so the new task's refs are on GitHub: the send
+   takes minutes, and the next batch's preparation should not wait for it (decision 330).
 6. Pre-rebase (below): supersede stale `pre_rebase` tasks; once the head's chain is submitted and
    waits for its verdict, replay the oldest open batch onto the head's tip, creating a `pre_rebase`
    task for a conflict only once the batch is prepared (below).

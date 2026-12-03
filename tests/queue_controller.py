@@ -3101,6 +3101,26 @@ class PreRebaseBeforeDispatch(PreRebasedCase):
     """A head whose tip passed its own verification lets the next batch be pre-rebased and prepared
     before its CI request is sent (decision 330)."""
 
+    def watch_send(self, batch):
+        """Patch `_ci` to record, at each send, the open pre-rebased preparations and whether the
+        ref each one names is already on GitHub."""
+        seen = []
+        real = self.controller._ci
+
+        def send(head, now):
+            tasks = [t for t in self.pre_rebased_tasks() if t["batch_id"] == batch["id"]]
+            published = []
+            for task in tasks:
+                ref = f"refs/tauceti-queue/batches/{batch['id']}/pre-rebased/{task['tip']}"
+                try:
+                    published.append(self.repo.rev_parse(ref) == task["tip"])
+                except Exception:  # noqa: BLE001 - an unpublished ref
+                    published.append(False)
+            seen.append((head["id"], [t["onto"] for t in tasks], published, len(self.github.dispatches)))
+            return real(head, now)
+
+        return seen, mock.patch.object(self.controller, "_ci", side_effect=send)
+
     def test_a_verified_heads_successor_is_prepared_before_its_ci_request_is_sent(self):
         self.controller.set_setting("publication_enabled", False, "t")
         batch = self.open_batch()
@@ -3115,23 +3135,37 @@ class PreRebaseBeforeDispatch(PreRebasedCase):
         )
         self.controller.set_setting("publication_enabled", True, "t")
         self.assertIsNone(self.controller._pre_rebase_blocked(self.head()))
-        seen = []
-        real = self.controller._reconcile_head
-
-        def reconcile(now):
-            seen.append(([t["batch_id"] for t in self.pre_rebased_tasks()], len(self.github.dispatches)))
-            return real(now)
-
+        seen, patched = self.watch_send(batch)
         dispatches = len(self.github.dispatches)
-        with mock.patch.object(self.controller, "_reconcile_head", side_effect=reconcile):
+        with patched:
             self.controller.tick()
-        self.assertEqual(seen[0], ([batch["id"]], dispatches), "the preparation exists before the send")
+        self.assertEqual(seen[0], (head["id"], [head["tip"]], [True], dispatches), "prepared and published first")
         self.assertEqual(len(self.github.dispatches), dispatches + 1, "and the head is sent in the same pass")
-        self.assertEqual(self.row(batch)["pre_rebase_onto"], head["tip"])
         claimed = self.controller.claim_task("worker-1", "admin-worker")
         self.assertEqual((claimed.kind, claimed.onto), ("prepare", head["tip"]))
         self.controller.tick()
         self.assertEqual(len(self.pre_rebased_tasks()), 1, "the later steps add nothing")
+
+    def test_a_head_sealed_from_its_prepared_chain_has_its_successor_prepared_before_the_send(self):
+        batch = self.open_batch()
+        self.verify_head()
+        self.controller.tick()
+        task = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertIn("pre_rebased", task.extra)
+        self.controller.release_task(task.task_id, task.claim_token, "prepared_clean")
+        self.approve(301, {"P301.lean": "301\n"})
+        self.approve(302, {"P302.lean": "302\n"})
+        self.controller.tick()
+        behind = self.controller.store.row("batches", {"state": "open"}, order="id DESC")
+        self.assertNotEqual(behind["id"], batch["id"])
+        seen, patched = self.watch_send(behind)
+        with patched:
+            self.land_head()
+        new_head = self.head()
+        self.assertEqual((new_head["id"], new_head["verified_tip"]), (batch["id"], new_head["tip"]))
+        sends = [entry for entry in seen if entry[0] == batch["id"]]
+        self.assertTrue(sends, "the new head was sent")
+        self.assertEqual(sends[0][1:3], ([new_head["tip"]], [True]), "its successor was prepared before the send")
 
 
 class PreRebasedPreparation(PreRebasedCase):
