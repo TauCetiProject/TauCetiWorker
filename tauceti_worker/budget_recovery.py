@@ -472,6 +472,8 @@ def recover_stopped(budget, invocation):
         # fallback is fetched below if these candidates do not form a rate.
     if live_identity(target, now, budget.directory)["live"]:
         return False
+    if no_inference_evidence(budget.directory, target, now) is not None:
+        return False  # No usage observed: release_no_inference settles it at zero, never an estimate.
 
     def stamps(sessions):
         values = {}
@@ -633,3 +635,186 @@ def recover_stopped(budget, invocation):
     )
     Budget(path.parent).sync_directory()
     return True
+
+
+# A provisional session that exited with no usage observed is released when its receipt carries the
+# provider's own credit refusal, or, lacking that, this long after it exited. A failed exit's native
+# total is only a lower bound, so without an expiry such a reservation would be held forever.
+NO_USAGE_EXPIRY = 3600
+NO_USAGE_PROVENANCE = "expired-no-usage"
+ZERO_USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def no_inference_candidate(session):
+    """Cheap ledger-only filter: an exited provisional session with nothing charged or reported."""
+    lower = session.get("lower_bound_totals")
+    try:
+        return (
+            session["status"] == "provisional"
+            and not session.get("archive")
+            and session.get("finished") is not None
+            and money(session.get("cost", "0")) == 0
+            and money(session.get("lower_bound_cost", "0")) == 0
+            and isinstance(lower, dict)
+            and bool(lower)
+            and all(money(value) == 0 for value in lower.values())
+        )
+    except (BudgetError, TypeError, KeyError):
+        return False
+
+
+def no_inference_stamp(directory, session):
+    from .usage_accounting import usage_path
+
+    inbox = Path(session["bridge"]) / "inbox"
+    journal = usage_path(directory, session["id"], session.get("bridge"))
+    paths = [inbox / (session["id"] + ".receipt"), inbox / (session["id"] + ".terminal"), journal]
+    paths.append(journal.with_suffix(".jsonl"))
+    values = []
+    for path in paths:
+        try:
+            info = path.lstat()
+            values.append((info.st_ino, info.st_size, info.st_mtime_ns))
+        except FileNotFoundError:
+            values.append(None)
+    return values
+
+
+def no_inference_evidence(directory, session, now):
+    """How an exited session that observed no usage may be released, or None to keep its reservation.
+
+    Requires: the durable receipt matches the ledger's provisional record; the bridge has the native
+    terminal record; the invocation is not alive; and its usage journal has no request in flight and
+    no response except Claude Code's own zero-usage `<synthetic>` error messages. Zero counters alone
+    do not prove the provider billed nothing (a timed-out request looks the same), so the result is
+    "credit-refused" only when the shim recorded the provider's credit refusal in the receipt, and
+    otherwise "expired" once NO_USAGE_EXPIRY has passed since the exit, and "waiting" before then.
+    """
+    from .usage_accounting import session_usage
+    from .usage_supervisor import invocation_alive
+
+    if not no_inference_candidate(session) or not session.get("bridge"):
+        return None
+    try:
+        inbox = Path(session["bridge"]) / "inbox"
+        receipt = safe_message(inbox / (session["id"] + ".receipt"))
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("id") != session["id"]
+            or receipt.get("provisional") is not True
+            or receipt.get("lower_bound_totals") != session["lower_bound_totals"]
+        ):
+            return None
+        terminal = safe_message(inbox / (session["id"] + ".terminal"))
+        if not isinstance(terminal, dict) or terminal.get("id") != session["id"]:
+            return None
+        if terminal.get("kind") not in {"failed-exit", "signal", "successful-exit"}:
+            return None
+        if invocation_alive(directory, session):
+            return None
+        journal = session_usage(directory, session)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if not journal or journal.get("inflight") is not False:
+        return None
+    for message in journal["messages"].values():
+        usage = message.get("usage") or {}
+        if message.get("model") != "<synthetic>" or not message.get("complete"):
+            return None
+        if any(type(usage.get(key)) is not int for key in ZERO_USAGE_FIELDS):
+            return None
+        if any(type(value) is not int or value != 0 for value in usage.values()):
+            return None
+    if receipt.get("refusal") == "credit":
+        return "credit-refused"
+    try:
+        return "expired" if now - float(session["finished"]) >= NO_USAGE_EXPIRY else "waiting"
+    except (TypeError, ValueError):
+        return None
+
+
+def release_no_inference(budget, *, sessions=None, cursor=0, chunk=200, dry_run=False, deadline=None):
+    """Settle exited provisional sessions that observed no usage at their native zero total.
+
+    `sessions` may be a caller's recent copy of the active sessions (the supervisor's cache);
+    otherwise they are read from the ledger. The scan starts at `cursor` and stops at `deadline`
+    (time.monotonic()), so repeated calls cover the whole backlog; the returned cursor continues
+    it. Evidence is read outside the fleet lock. Before each append of up to `chunk` settlements
+    the ledger row and the receipt, terminal and journal file stamps are checked again, so any
+    receipt or recovery recorded meanwhile wins. A credit refusal settles as native-reported;
+    an expiry as NO_USAGE_PROVENANCE, which a later native receipt may still correct.
+    """
+    import time
+
+    if sessions is None:
+        with budget.locked():
+            sessions = budget.sessions(budget.current(), active=True)
+    candidates = [s for s in sessions if no_inference_candidate(s)]
+    released, reserve, kinds = 0, Decimal(0), {}
+    proven = []
+
+    def commit():
+        nonlocal released, reserve
+        if dry_run:
+            for session, kind, _ in proven:
+                released += 1
+                reserve += pending(session)
+                kinds[kind] = kinds.get(kind, 0) + 1
+            proven.clear()
+            return
+        with budget.locked():
+            fresh = budget.current()
+            events = []
+            for session, kind, stamp in proven:
+                if fresh["sessions"].get(session["id"]) != session:
+                    continue  # Changed since its evidence was read; a later pass reads it again.
+                if no_inference_stamp(budget.directory, session) != stamp:
+                    continue
+                events.append(
+                    dict(
+                        type="settle",
+                        id=session["id"],
+                        cost="0",
+                        totals=dict(session["lower_bound_totals"]),
+                        outcome=session.get("outcome") or "exit",
+                        cost_provenance="native-reported" if kind == "credit-refused" else NO_USAGE_PROVENANCE,
+                        finished=session["finished"],
+                        note="usage supervisor: "
+                        + (
+                            "provider refused the call for lack of credit"
+                            if kind == "credit-refused"
+                            else f"no usage observed {NO_USAGE_EXPIRY} s after exit"
+                        ),
+                    )
+                )
+                reserve += pending(session)
+                kinds[kind] = kinds.get(kind, 0) + 1
+            if events:
+                budget.append(fresh, [budget.accrue(fresh), *events])
+                released += len(events)
+        proven.clear()
+
+    total = len(candidates)
+    start = cursor % total if total else 0
+    scanned = 0
+    while scanned < total:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        session = candidates[(start + scanned) % total]
+        scanned += 1
+        stamp = no_inference_stamp(budget.directory, session) if session.get("bridge") else None
+        kind = no_inference_evidence(budget.directory, session, budget.clock())
+        if kind in ("credit-refused", "expired"):
+            proven.append((copy.deepcopy(session), kind, stamp))
+        if len(proven) >= chunk:
+            commit()
+    if proven:
+        commit()
+    return dict(
+        sessions=released,
+        released_reservation_usd=str(reserve),
+        kinds=kinds,
+        cursor=start + scanned,
+        scanned=scanned,
+        candidates=total,
+    )

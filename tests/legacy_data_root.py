@@ -1,5 +1,8 @@
 """A code upgrade must reuse worker state, credentials, recovery and cleanup ownership."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import json
 import os
@@ -25,6 +28,35 @@ def _parent(pid):
             return psutil.Process(pid).ppid()
         except Exception:
             return None
+
+
+_REAL_PROCESSES = retention._processes  # fixtures patch the module attribute
+
+
+def _own_processes(mine, *, children=True):
+    """retention._processes limited to `mine` (and their children), read without touching others.
+
+    Unrelated processes that refuse inspection (a CI runner's own helpers, or another test's
+    sandboxed children) must not make these fixtures report "cannot be inspected".
+    """
+    if not Path("/proc/self/fd").is_dir():  # macOS: filter the full observation instead
+        observed = _REAL_PROCESSES()
+        if observed is None:
+            return None
+        kids = {pid for *_rest, pid in observed if children and _parent(pid) in mine}
+        return [entry for entry in observed if entry[3] in mine | kids]
+    observed = []
+    for process in Path("/proc").glob("[0-9]*"):
+        pid = int(process.name)
+        if pid not in mine and not (children and _parent(pid) in mine):
+            continue
+        try:
+            entry = retention._linux_process(process, os.getuid())
+        except OSError:
+            return None
+        if entry is not None:
+            observed.append(entry)
+    return observed
 
 
 class LegacyDataRoot(unittest.TestCase):
@@ -320,17 +352,8 @@ class LegacyDataRoot(unittest.TestCase):
         stack.enter_context(patch.object(purge, "VERIFY_TMP", base / "tmp"))
         stack.enter_context(patch.object(purge, "stop_services", return_value=[]))
         # Only this test's processes: real workers running on the host must not affect fixtures.
-        real = retention._processes
         mine = {os.getpid()}
-
-        def fixture_processes():
-            observed = real()
-            if observed is None:
-                return None
-            children = {pid for *_rest, pid in observed if _parent(pid) in mine}
-            return [entry for entry in observed if entry[3] in mine | children]
-
-        stack.enter_context(patch.object(retention, "_processes", side_effect=fixture_processes))
+        stack.enter_context(patch.object(retention, "_processes", side_effect=lambda: _own_processes(mine)))
         return stack
 
     def test_purge_removes_only_what_is_provably_ours(self):
@@ -628,6 +651,54 @@ class LegacyDataRoot(unittest.TestCase):
             with open(lock, "a") as again:
                 fcntl.flock(again, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_macos_lock_observation_is_unknown_when_a_process_cannot_be_read(self):
+        from types import SimpleNamespace
+
+        with tempfile.NamedTemporaryFile() as lock:
+            info = os.stat(lock.name)
+
+            class Error(Exception):
+                pass
+
+            class Gone(Error):
+                pass
+
+            def process(exe, files=None, error=None):
+                def open_files():
+                    if error:
+                        raise error
+                    return [SimpleNamespace(path=lock.name)] if files else []
+
+                return SimpleNamespace(
+                    uids=lambda: SimpleNamespace(real=os.getuid()), open_files=open_files, exe=lambda: exe
+                )
+
+            holder = process("/opt/bin/python3", files=True)
+            failed = RuntimeError("fixture proc_pidinfo(PROC_PIDLISTFDS) 2/2 syscall failed")
+
+            def observe(*processes):
+                api = SimpleNamespace(process_iter=lambda: iter(processes), Error=Error, NoSuchProcess=Gone)
+                real = Path.read_text
+
+                def no_proc_locks(path, *args, **kwargs):
+                    if str(path) == "/proc/locks":
+                        raise OSError("fixture: no /proc/locks")
+                    return real(path, *args, **kwargs)
+
+                with (
+                    patch.dict(sys.modules, psutil=api),
+                    patch.object(sys, "platform", "darwin"),
+                    patch.object(Path, "read_text", no_proc_locks),
+                ):
+                    return paths.held_lock_files()
+
+            self.assertEqual(observe(holder), {(info.st_dev, info.st_ino)})
+            # macOS's own agents may be unreadable; they hold no worker lock.
+            agent = process("/usr/libexec/UserEventAgent", error=failed)
+            self.assertEqual(observe(holder, agent), {(info.st_dev, info.st_ino)})
+            # Any other unreadable process may be an older worker holding its lock: unknown, not free.
+            self.assertIsNone(observe(holder, process("/opt/bin/python3", error=failed)))
+
     def test_purge_stops_services_before_removing_their_units(self):
         from tauceti_worker import purge
 
@@ -798,11 +869,9 @@ class LegacyDataRoot(unittest.TestCase):
                 (alias / part).symlink_to(fixed / part)
             (fleet / "worker-data/roots.json").write_text(json.dumps(dict(roots={"alias": str(alias)})))
             mine = {os.getpid()}
-            real = retention._processes
 
             def fixture_processes():
-                observed = real()
-                return None if observed is None else [entry for entry in observed if entry[3] in mine]
+                return _own_processes(mine, children=False)
 
             for selected in (fixed, old):  # the drop-in updated; a worker not yet restarted
                 seen = []

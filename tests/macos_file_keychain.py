@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Offline controls for the macOS configured-file route's metadata check."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import hashlib
 import json
 import os

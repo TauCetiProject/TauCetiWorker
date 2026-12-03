@@ -1,5 +1,8 @@
 """Bubble reviewers receive sources at the PR's dependency pin or do not start."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import json
 import os
@@ -159,8 +162,17 @@ with agents._review_mathlib_staging(Path(sys.argv[1])) as (source, fd):
             assert (source / "partial").read_text() == "unfinished source"
             producer.kill()
             producer.wait(timeout=5)
+            # The prune also defers a staging directory that any process of the user references,
+            # and on a busy CI host that scan has once seen a reference here just after the lease
+            # was released. Production simply prunes again later; so does the test, for a while.
+            from tauceti_worker import live_use
+
+            deadline = time.monotonic() + 30
             agents._prune_review_mathlib_staging(base)
-            assert not source.exists()
+            while source.exists() and time.monotonic() < deadline:
+                time.sleep(0.2)
+                agents._prune_review_mathlib_staging(base)
+            assert not source.exists(), live_use.referenced_users(source.parent, live_use.process_references())
         finally:
             if producer.poll() is None:
                 producer.kill()
@@ -206,8 +218,15 @@ with agents._review_mathlib_staging(Path(sys.argv[1])) as (source, fd):
                         if time.monotonic() >= deadline:
                             raise AssertionError("downloader lease did not release") from None
                         time.sleep(0.01)
+            # As above: retried, because the prune also defers to any process still referencing it.
+            from tauceti_worker import live_use
+
+            deadline = time.monotonic() + 30
             agents._prune_review_mathlib_staging(base)
-            assert not source.exists()
+            while source.exists() and time.monotonic() < deadline:
+                time.sleep(0.2)
+                agents._prune_review_mathlib_staging(base)
+            assert not source.exists(), live_use.referenced_users(source.parent, live_use.process_references())
         finally:
             if producer.poll() is None:
                 producer.kill()

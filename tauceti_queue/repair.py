@@ -35,6 +35,7 @@ import datetime as dt
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -151,6 +152,8 @@ DIAGNOSTIC_KINDS = {
     "environment_linter": "lint",
 }
 LOCATION = re.compile(r"^(?P<path>\S+?\.lean):(?P<line>\d+):(?P<column>\d+):?\s*(?P<rest>.*)$", re.S)
+# Lake's errors for a module it could not read, which name no line (``diagnostics.parse_log``).
+UNLOCATED_REASONS = ("bad_import", "missing_source")
 
 
 def findings_from_diagnostics(entries: list | dict | None) -> dict:
@@ -189,6 +192,11 @@ def findings_from_diagnostics(entries: list | dict | None) -> dict:
         if kind == "prepare_errors":
             findings["prepare_errors"] = raw
             continue
+        if kind == "parallel_check":
+            findings["parallel_check"] = raw  # the head's parallel local check: no finding of its own
+            continue
+        if kind == "pre_rebased_chain":
+            continue  # the worker's input (`repair_task.seed_pre_rebased`), not a finding
         module = str(raw.get("module") or raw.get("path") or "")
         message = str(raw.get("message") or "")
         if kind == "conflict":
@@ -209,17 +217,22 @@ def findings_from_diagnostics(entries: list | dict | None) -> dict:
             continue
         family = DIAGNOSTIC_KINDS.get(kind)
         if family == "compiler":
-            entry = {"path": module, "line": raw.get("line", 0), "column": raw.get("column", 0), "message": message}
-            located = LOCATION.match(message)
-            if located and (
-                not module or located.group("path").endswith(module) or module.endswith(located.group("path"))
-            ):
+            # ``diagnostics.parse_log`` names the module (``TauCeti.A.B``) and the file (``path``): the
+            # prompt names the file, which is what ownership and the agent's edits are keyed on.
+            path = str(raw.get("path") or "")
+            path = path if path.endswith(".lean") else module
+            line = raw.get("line", raw.get("line_number", 0))
+            entry = {"path": path, "line": line, "column": raw.get("column", 0), "message": message}
+            located = LOCATION.match(message.removeprefix("error: "))
+            if located and (not path or located.group("path").endswith(path) or path.endswith(located.group("path"))):
                 entry.update(
-                    path=module or located.group("path"),
+                    path=path or located.group("path"),
                     line=int(located.group("line")),
                     column=int(located.group("column")),
-                    message=located.group("rest").strip(),
+                    message=re.sub(r"^error:\s*", "", located.group("rest").strip()),
                 )
+            if raw.get("reason") in UNLOCATED_REASONS:
+                entry["reason"] = raw["reason"]
             if entry not in findings["compiler_errors"]:
                 findings["compiler_errors"].append(entry)
             if module and module not in findings["failed_modules"]:
@@ -661,29 +674,46 @@ def commit_resolution(
 
 
 def recommit_resolution(
-    clone: Path, stored: str, prefix: str, commit: str, paths: list[str], large_refactors=frozenset()
+    clone: Path,
+    stored: str,
+    prefix: str,
+    commit: str,
+    paths: list[str],
+    large_refactors=frozenset(),
+    *,
+    made_on: str | None = None,
 ) -> tuple[str, dict] | None:
     """An earlier accepted resolution ``stored`` of ``commit``, committed again on the clean ``prefix``
     as ``commit_resolution`` would commit the same files and explanation: its tree and message, the
     conflicting commit's author and date. The worker's replay dates its commits when it runs, so a
     rerun's prefix has the same tree under another SHA. None when ``stored`` is not a resolution of
     ``commit`` on a prefix with ``prefix``'s tree (missing, foreign or otherwise mismatched); the report
-    is ``commit_resolution``'s. The worktree is not touched."""
+    is ``commit_resolution``'s. The worktree is not touched.
+
+    With ``made_on``, ``stored`` resolved ``commit`` on a commit with ``made_on``'s tree instead (the
+    rebase target, by the lookahead in ``repair_lookahead``): its change is merged onto ``prefix``, and
+    None when that merge conflicts."""
     try:
         resolved = chain_tool.read_commit(clone, stored)
         original = chain_tool.read_commit(clone, commit)
         parent_tree = chain_tool.tree_of(clone, resolved.parents[0]) if len(resolved.parents) == 1 else None
     except chain_tool.ChainError:
         return None
-    if parent_tree != chain_tool.tree_of(clone, prefix) or not resolved.message.startswith(
+    if parent_tree != chain_tool.tree_of(clone, made_on or prefix) or not resolved.message.startswith(
         original.message.rstrip() + "\n"
     ):
         return None
+    tree = resolved.tree
+    if made_on is not None:
+        merged = chain_tool.merge_trees(clone, prefix, stored, merge_base=resolved.parents[0])
+        if not merged.clean:
+            return None
+        tree = merged.tree
 
-    def recommit(parent: str) -> str:
+    def recommit(parent: str, tree: str) -> str:
         return chain_tool.commit_tree(
             clone,
-            resolved.tree,
+            tree,
             parent,
             resolved.message,
             (original.author_name, original.author_email),
@@ -693,9 +723,9 @@ def recommit_resolution(
 
     # Only a commit made exactly as the worker makes one (author, committer and dates) is reused, not
     # one an agent made with `git commit` and pointed a ref at.
-    if recommit(resolved.parents[0]) != stored:
+    if recommit(resolved.parents[0], resolved.tree) != stored:
         return None
-    sha = recommit(prefix)
+    sha = recommit(prefix, tree)
     explained = bool(chain_tool.appended_text(original.message, resolved.message).strip())
     return sha, resolution_report(clone, prefix, sha, original, paths, large_refactors, explained=explained)
 
@@ -796,6 +826,14 @@ def link_shared_packages(worktree: Path, seed_packages: Path) -> None:
         else:
             shutil.rmtree(target)
     target.symlink_to(seed_packages)
+    # The sandbox binds a packages link's target only when the worker recorded it, outside the
+    # checkout and every bind (repair_sandbox.linked_packages), and only a target that may be shared
+    # at all: a parent worktree's `.lake/packages` is build state the parent's build could have
+    # replaced by a link elsewhere before this call.
+    record = repair_sandbox.packages_record(worktree)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    shared = Path(seed_packages)
+    record.write_text(f"{shared}\n" if repair_sandbox.shareable_packages(shared) else "")
 
 
 def lake_env(root: Path, base_env: dict | None = None, *, cache_root: Path | None = None) -> dict:
@@ -813,6 +851,8 @@ def lake_env(root: Path, base_env: dict | None = None, *, cache_root: Path | Non
     env["LAKE_CACHE_DIR"] = str((cache_root or root) / "lake-cache")
     env["LAKE_ARTIFACT_CACHE"] = "1"
     env["LAKE_RESTORE_ARTIFACTS"] = "1"
+    # The workers' own Mathlib cache: fetches run in the sandbox, which may write it (repair_sandbox).
+    env[repair_sandbox.MATHLIB_CACHE_VARIABLE] = str((cache_root or root) / "mathlib-cache")
     env.pop("TAUCETI_PR_CACHE_MISS", None)
     return env
 
@@ -956,6 +996,13 @@ def parse_lake_build_log(text: str) -> dict:
 
 
 MAPPING_MISSING = "outputs not found for revision"  # lake's message for a revision the service has no mapping for
+# The unaudited scope: the public service under `--repo <repository>-unaudited`, where a staging run whose
+# build passed but whose audits or lints failed publishes the outputs it built (TauCetiTools pr-build.yml,
+# publish-unaudited-candidate-cache). Candidate code built them in CI's sandbox and no audit passed on them,
+# so they have the repair cache's trust, not the public cache's: a fetch from here is a pool seed
+# (`_note_seed`), never exempt like a public one.
+UNAUDITED_SERVICE = "tauceti-unaudited"
+UNAUDITED_SUFFIX = "-unaudited"
 
 
 def _fetch_mapping(
@@ -980,10 +1027,20 @@ def _fetch_mapping(
     public = service == CACHE_SERVICE
     log = logdir / (f"cache-get-{revision[:12]}.log" if public else f"cache-get-{service}-{revision[:12]}.log")
     offset = log.stat().st_size if log.exists() else 0
-    argv = [*lake, "cache", "get", "--service", service, "--repo", repository, f"--rev={revision}"]
+    if service == UNAUDITED_SERVICE:
+        lake_service, scope = CACHE_SERVICE, repository + UNAUDITED_SUFFIX
+    else:
+        lake_service, scope = service, repository
+    argv = [*lake, "cache", "get", "--service", lake_service, "--repo", scope, f"--rev={revision}"]
     if mappings_only:
         argv.append("--mappings-only")
-    fetch = run_logged(argv, worktree, log, env=env, timeout=600 if mappings_only else 1800)
+    fetch = run_logged(
+        repair_sandbox.sandboxed_fetch(argv, worktree, env),
+        worktree,
+        log,
+        env=env,
+        timeout=600 if mappings_only else 1800,
+    )
     with log.open("rb") as handle:
         handle.seek(offset)
         text = handle.read().decode(errors="replace")
@@ -1000,6 +1057,31 @@ def _fetch_mapping(
     if fetch["reason"] and not public:
         fetch["reason"] = f"{service}: {fetch['reason']}"
     return fetch
+
+
+def _note_seed(env: dict, fetch: dict, worktree: Path) -> None:
+    """Record an online fetch in the batch pool's seed ledger (``repair_cache.record_seed``).
+
+    With candidate-writable packages every fetch is recorded, the public one included, since the fetch
+    loaded code candidate code may have written, which could fetch anything and print anything. With the
+    read-only seed only Lake itself runs and its output is the worker's to read: a repair-cache fetch is
+    recorded unless it found no mapping; a public one is not, since only trusted CI writes that cache."""
+    from tauceti_queue.repair_cache import record_seed, seeded_packages
+
+    packages = "seed" if seeded_packages(worktree, env) else "private"
+    if packages == "seed":
+        missing = not fetch.get("mapping_found") and "no published cache mapping" in str(fetch.get("reason"))
+        if fetch.get("service") == CACHE_SERVICE or missing:
+            return
+    record_seed(env, str(fetch["service"]), str(fetch["revision"]), packages=packages)
+
+
+def note_mathlib_fetch(env: dict, worktree: Path) -> None:
+    """Record Mathlib's ``lake exe cache get`` in the seed ledger: it runs the cache executable from the
+    worktree's packages, which candidate code may have rebuilt."""
+    from tauceti_queue.repair_cache import record_seed, seeded_packages
+
+    record_seed(env, "mathlib", "", packages="seed" if seeded_packages(worktree, env) else "private")
 
 
 def first_parent_ancestors(worktree: Path, revision: str, count: int) -> list[str]:
@@ -1051,6 +1133,73 @@ def _skipped_summary(attempts: list[dict], base: str) -> list[str]:
     return reasons
 
 
+def _warm_fetches(
+    worktree: Path,
+    warm: tuple[tuple[str, str], ...],
+    env: dict,
+    fetch_env: dict,
+    logdir: Path,
+    *,
+    repository: str,
+    lake: tuple[str, ...],
+) -> list[dict]:
+    """Every ``(service, revision)`` of ``warm``, without repeats, each restoring its outputs when it has a mapping."""
+    attempts: list[dict] = []
+    for service, revision in dict.fromkeys((service, revision) for service, revision in warm if revision):
+        fetch = _fetch_mapping(
+            worktree,
+            revision,
+            fetch_env,
+            logdir,
+            repository=repository,
+            lake=lake,
+            mappings_only=False,
+            service=service,
+        )
+        fetch["distance"] = None
+        attempts.append(fetch)
+        _note_seed(env, fetch, worktree)
+    return attempts
+
+
+def rewarm_unaudited(
+    worktree: Path,
+    artifacts: dict | None,
+    env: dict,
+    logdir: Path,
+    *,
+    repository: str,
+    lake: tuple[str, ...],
+) -> list[dict]:
+    """Ask the unaudited scope again for the warm revisions it had no outputs for when the task began.
+
+    The queue opens a repair as soon as staging reports its failure, while that run's publisher is
+    still uploading what it built (TauCetiTools pr-build.yml, publish-unaudited-candidate-cache), so
+    the task's first lookup usually misses. Asked again just before the verification build, which
+    starts long after, the same revision restores the failed attempt's outputs into the pool and the
+    build compiles only what the agent changed. Returns the fetches made (none when nothing missed).
+    """
+    missed = [
+        str(attempt["revision"])
+        for attempt in (artifacts or {}).get("warm_attempts") or ()
+        if attempt.get("service") == UNAUDITED_SERVICE and not attempt.get("mapping_found") and attempt.get("revision")
+    ]
+    if not missed:
+        return []
+    from tauceti_queue.repair_cache import downloads
+
+    with downloads(env) as fetch_env:
+        return _warm_fetches(
+            worktree,
+            tuple((UNAUDITED_SERVICE, revision) for revision in dict.fromkeys(missed)),
+            env,
+            fetch_env,
+            logdir,
+            repository=repository,
+            lake=lake,
+        )
+
+
 def prepare_artifacts(
     worktree: Path,
     base: str,
@@ -1098,41 +1247,50 @@ def prepare_artifacts(
     the agent edits, and rebase tasks build the resulting chain after replay.
 
     ``fetch=False`` is a batch tree a previous task built with the same toolchain and dependencies
-    (``repair_cleanup.adopt``): nothing is fetched, the tree's own ``.lake`` is the warm state and
-    Lake compiles what changed (``warm_tree``).
+    (``repair_cleanup.adopt``): the tree's own ``.lake`` is the warm state and Lake compiles what
+    changed (``warm_tree``), so there is no Mathlib cache, ``preferred`` or public fetch. The ``warm``
+    fetches still run: the tree holds only what its earlier tasks built, and a ``pre_rebase`` builds
+    nothing, so without them a ``prepare`` on the head's tip recompiles every module the head changed
+    although the head's tip is published (batch 1362, 2026-11-27). A warm miss only means Lake
+    compiles that module.
     """
     record: dict = {}
     seconds = 0.0
     reasons: list[str] = []
+    unmapped: str | None = None  # why no revision's mapping was restored, unless the unaudited scope has one
     from tauceti_queue.repair_cache import downloads
 
+    # The unaudited scope's fetches run last, in a download view of their own: Lake reads a revision map it
+    # already holds locally whatever the scope asked, so in a shared view a later repair or public lookup of
+    # the same revision would restore the unaudited map under a trusted service's name; and the pool keeps
+    # the records it already has for an input, so the repair and public records restored first win.
+    unaudited = tuple(item for item in warm if item[0] == UNAUDITED_SERVICE)
+    warm = tuple(item for item in warm if item[0] != UNAUDITED_SERVICE)
     if not fetch:
         record.update(warm_tree=True, cache_revision=None, cache_attempts=[], warm_attempts=[], warmed_from=[])
+        if warm:
+            with downloads(env) as fetch_env:
+                warm_attempts = _warm_fetches(worktree, warm, env, fetch_env, logdir, repository=repository, lake=lake)
+            record["warm_attempts"] = warm_attempts
+            record["warmed_from"] = [fetch["revision"] for fetch in warm_attempts if fetch["mapping_found"]]
+            seconds += sum(fetch["seconds"] for fetch in warm_attempts)
     else:
         with downloads(env) as fetch_env:
             if mathlib_cache:
                 deps = run_logged(
-                    [*lake, "exe", "cache", "get"], worktree, logdir / "cache-get-mathlib.log", fetch_env, 1800
+                    repair_sandbox.sandboxed_fetch([*lake, "exe", "cache", "get"], worktree, fetch_env),
+                    worktree,
+                    logdir / "cache-get-mathlib.log",
+                    fetch_env,
+                    1800,
                 )
                 record["mathlib_cache"] = deps
+                note_mathlib_fetch(env, worktree)
                 seconds += deps["seconds"]
                 if deps["rc"] != 0:
                     reasons.append(f"lake exe cache get exited {deps['rc']}")
-            warm_attempts: list[dict] = []
-            for service, revision in dict.fromkeys((service, revision) for service, revision in warm if revision):
-                fetch = _fetch_mapping(
-                    worktree,
-                    revision,
-                    fetch_env,
-                    logdir,
-                    repository=repository,
-                    lake=lake,
-                    mappings_only=False,
-                    service=service,
-                )
-                fetch["distance"] = None
-                warm_attempts.append(fetch)
-                seconds += fetch["seconds"]
+            warm_attempts = _warm_fetches(worktree, warm, env, fetch_env, logdir, repository=repository, lake=lake)
+            seconds += sum(fetch["seconds"] for fetch in warm_attempts)
             warmed = [fetch for fetch in warm_attempts if fetch["mapping_found"]]
             record["warm_attempts"] = warm_attempts
             record["warmed_from"] = [fetch["revision"] for fetch in warmed]
@@ -1160,6 +1318,7 @@ def prepare_artifacts(
                 fetch["distance"] = distance
                 attempts.append(fetch)
                 seconds += fetch["seconds"]
+                _note_seed(env, fetch, worktree)
                 if fetch["mapping_found"]:
                     break
             found = attempts[-1] if attempts[-1]["mapping_found"] else None
@@ -1172,14 +1331,30 @@ def prepare_artifacts(
             record["cache_service"] = found["service"] if found else None
             record["cache_skipped"] = _skipped_summary(attempts, base)
             if found is None:
-                reasons.append("; ".join(record["cache_skipped"]))
+                unmapped = "; ".join(record["cache_skipped"])
             if candidate:
                 own = _fetch_mapping(
                     worktree, candidate, fetch_env, logdir, repository=repository, lake=lake, mappings_only=True
                 )
                 own["published"] = own["mapping_found"]
+                _note_seed(env, own, worktree)
                 record["candidate_outputs_published"] = own
                 seconds += own["seconds"]
+    if unaudited:
+        restored = set(record.get("warmed_from") or ()) | {record.get("cache_revision")}
+        pending = tuple(item for item in unaudited if item[1] not in restored)
+        if pending:
+            with downloads(env) as fetch_env:
+                extra = _warm_fetches(worktree, pending, env, fetch_env, logdir, repository=repository, lake=lake)
+            seconds += sum(attempt["seconds"] for attempt in extra)
+            hits = [attempt for attempt in extra if attempt["mapping_found"]]
+            record["warm_attempts"] = [*(record.get("warm_attempts") or ()), *extra]
+            record["warmed_from"] = [*(record.get("warmed_from") or ()), *(attempt["revision"] for attempt in hits)]
+            if fetch and record.get("cache_revision") is None and hits:
+                record.update(cache_revision=hits[0]["revision"], cache_distance=None, cache_service=hits[0]["service"])
+                unmapped = None
+    if unmapped is not None:
+        reasons.append(unmapped)
     if build and not reasons:
         built = run_logged(
             repair_sandbox.sandboxed_lake([*lake, "build", "--iofail"], worktree, env),
@@ -1244,6 +1419,7 @@ class PromptContext:
         None  # rebase_conflict, pre_rebase: {member, commit, paths, onto, previous_base, clean_prefix_tip}
     )
     feedback: str | None = None  # a validation report from a rejected attempt
+    prepass: str | None = None  # rebase conflicts: what the numproj pre-pass did (``repair_numproj``)
     members: list[dict] = dataclasses.field(
         default_factory=list
     )  # recorded members: source_pr, accepted_head, provenance, title
@@ -1393,8 +1569,7 @@ def member_records(
     return records
 
 
-CHECK_SCRIPT = '''#!/usr/bin/env python3
-"""Check the repaired chain in this worktree: prints the first problem, or `ok`.
+CHECK_SCRIPT = '''"""Check the repaired chain in this worktree: prints the first problem, or `ok`.
 
 Written by the queue's repair worker; it verifies what the queue's own validation will: a linear
 chain on the target commit, one commit per recorded member in the recorded order, the `Source-PR:`
@@ -1402,7 +1577,7 @@ and `Accepted-Head:` trailers and the ` (#N)` subject suffix kept, every origina
 as a prefix of the new one, no rebase in progress and a clean working tree; then what staging's
 member review-size policy will: each member's commit against its parent within the caps.
 """
-import json
+{guard}import json
 import re
 import subprocess
 import sys
@@ -1525,7 +1700,9 @@ print("ok")
 
 
 def check_script(target: str, repository: str) -> str:
-    return CHECK_SCRIPT.format(target=target, repository=repository)
+    return repair_tools.interpreter_line() + CHECK_SCRIPT.format(
+        target=target, repository=repository, guard=repair_tools.interpreter_guard()
+    )
 
 
 def resolving(context: PromptContext) -> bool:
@@ -1593,6 +1770,57 @@ def _owner_text(owners: list[int], chain: list[ChainCommit]) -> str:
     return " and ".join(named) + " modify this file"
 
 
+def _removal(clone: Path, parent: str, sha: str, path: str) -> str | None:
+    """How ``sha`` removed ``path`` against ``parent``: ``moved this file to `new` `` or ``deleted this
+    file``, or None when it did not remove it."""
+    out = git(clone, "diff-tree", "-r", "-M", "--name-status", "--no-commit-id", parent, sha, check=False)
+    for row in out.splitlines():
+        fields = row.split("\t")
+        if len(fields) == 3 and fields[0].startswith("R") and fields[1] == path:
+            return f"moved this file to `{fields[2]}`"
+        if len(fields) == 2 and fields[0] == "D" and fields[1] == path:
+            return "deleted this file"
+    return None
+
+
+def _missing_text(clone: Path, chain: list[ChainCommit], path: str) -> str:
+    """Who removed a module Lake found no source for: the last commit of the batch that moved or deleted
+    it, or else the commit of the batch's base that did, with the ownership text as a fallback."""
+    owners = owners_of(clone, chain, path)
+    for commit in reversed(chain):
+        if commit.pr is None or commit.pr not in owners:
+            continue
+        removal = _removal(clone, commit.parent, commit.sha, path)
+        if removal:
+            return f"PR #{commit.pr}'s commit `{commit.sha[:12]}` {removal}"
+    text = _owner_text(owners, chain)
+    if not chain:
+        return text
+    base = chain[0].parent
+    found = git(clone, "log", "-1", "--diff-filter=D", "--format=%H%x00%s", base, "--", path, check=False).strip()
+    if "\x00" not in found:
+        return text
+    sha, subject = found.split("\x00", 1)
+    removal = _removal(clone, f"{sha}^", sha, path) if sha else None
+    if removal:
+        return f"{text}; the base's commit `{sha[:12]}` ({subject[:120]}) {removal}, below this batch"
+    return text
+
+
+def compiler_error_line(clone: Path, chain: list[ChainCommit], error: dict) -> str:
+    """The prompt's line for a compiler error: its file, with the line and column when it has one, and
+    who modifies the file, or for a missing source who moved or deleted it."""
+    path = str(error.get("path") or "")
+    file = path if path.endswith(".lean") else module_to_path(path)
+    line = int(error.get("line") or 0)
+    where = f"{path}:{line}:{error.get('column', 0)}" if line else path
+    if error.get("reason") == "missing_source":
+        owner = _missing_text(clone, chain, file)
+    else:
+        owner = _owner_text(owners_of(clone, chain, file), chain)
+    return f"- `{where}` ({owner})"
+
+
 def _inline_listing(context: PromptContext, chain: list[ChainCommit], landed: dict[int, str | None]) -> list[str]:
     """The member listings in the prompt itself, for a prompt composed without a worktree to write
     the listings file into (the experiment's prompt preview)."""
@@ -1640,7 +1868,10 @@ CACHE_SENTENCE = (
     "this batch and the revisions near it, then the public cache); do not run `lake exe cache get`, "
     "`lake cache get` or any other cache fetch yourself. When the task replays a batch onto a queue head, the "
     "public cache has nothing for the target commit, which is not on `main` yet: that miss is expected and is not "
-    "a reason to stop. Proceed to build incrementally."
+    "a reason to stop. Proceed to build incrementally. `lake`, `lean` and `elan` run offline in the build "
+    "sandbox, from your current directory in this worktree: only the worktree and the toolchains are visible "
+    "and only `.lake` is writable, so keep scratch files under `.lake/`. Run them by name, never by a "
+    "toolchain path."
 )
 
 # The one sentence the prompt says about the worker's checks (``repair_audit``): a fact, not a request.
@@ -1650,11 +1881,52 @@ AUDIT_SENTENCE = (
 )
 
 
+def _pre_rebase_verification(context: PromptContext, check_command: str | None) -> list[str]:
+    """A pre-rebase's "Verifying locally" (decision 153, S1): scoped checks of the resolution only. The
+    chain is not built, checked or repaired as a whole until the batch is the head, on `main`, and the
+    head's tip below it may fail its own checks."""
+    lines = []
+    if check_command:
+        lines += [
+            f"`{check_command}` checks the commit's form: trailers kept, the original message a prefix of the new "
+            "one, a clean working tree. It prints the first problem, or `ok`. Run it before you finish.",
+            "",
+        ]
+    if context.listings_path is not None:
+        lines += [
+            f"Check the files you resolved with `{LISTINGS_DIR}/{BUILD_FILE} <Module.Name>`: it builds only those "
+            "modules. That is all the checking this task needs.",
+            "",
+        ]
+    if context.artifacts_cold:
+        lines += [
+            "The build is cold: the worker found no warm artifacts"
+            + (f" ({context.artifacts_reason})" if context.artifacts_reason else "")
+            + ", so a scoped build may take long. Build only the modules you touched.",
+            "",
+        ]
+    lines += [
+        "Do not run a whole-library `lake build`, the audits or the environment lint, and do not fix anything "
+        "outside the conflict: the worker submits this resolution without a whole-library build, and the batch is "
+        "built, checked and repaired once it is the head, on `main`. A failure in the head's own commits below "
+        "the prefix is the head's to fix, not this batch's.",
+        "",
+        CACHE_SENTENCE,
+        f"Run scoped checks in the foreground: shell commands have a {_hours_text(context.shell_limit)} limit. "
+        "Do not use `--fail-fast`.",
+        "",
+        HARD_RULES,
+    ]
+    return lines
+
+
 def _verification_section(
     context: PromptContext, findings: dict, base_short: str, check_command: str | None
 ) -> list[str]:
     conflict = context.conflict if context.kind in REBASE_KINDS else None
     lines = ["", "## Verifying locally", ""]
+    if context.kind == "pre_rebase":
+        return lines + _pre_rebase_verification(context, check_command)
     if not context.worker_verifies and not resolving(context):
         lines += [
             "Fold fixups and finalize all commit-message explanations before the final whole-library build. "
@@ -1824,7 +2096,9 @@ def _rebase_sections(
         "commits your resolution and replays the rest of the batch itself; a later conflict is a separate request."
         + (
             f" The target is not `main`: `{base_short}` is what `main` becomes when the head lands, so this is the next "
-            "head's expected base, and the head's CI round may still change it."
+            "head's expected base, and the head's CI round may still change it. Resolve the textual conflict only: "
+            "the head's own commits below it are not yours to fix, and this batch is built and repaired once it is "
+            "the head, on `main`."
             if pre
             else ""
         )
@@ -1834,6 +2108,8 @@ def _rebase_sections(
         f"tree holds {commit_text} applied onto it, with git's conflict markers in the conflicting files. No "
         "rebase, cherry-pick or merge is in progress.",
     ]
+    if context.prepass:
+        happened += ["", context.prepass]
     evidence = [
         "",
         "## Conflict evidence",
@@ -2110,12 +2386,8 @@ def compose_prompt(context: PromptContext, findings: dict, chain: list[ChainComm
         lines.append("Compiler errors:")
         lines.append("")
         for error in findings["compiler_errors"]:
-            path = error.get("path") or ""
-            if path:
-                owners = owners_of(clone, chain, path)
-                lines.append(
-                    f"- `{path}:{error.get('line', 0)}:{error.get('column', 0)}` ({_owner_text(owners, chain)})"
-                )
+            if error.get("path"):
+                lines.append(compiler_error_line(clone, chain, error))
             else:
                 lines.append("- Build/verification diagnostic (no file path):")
             for text in str(error.get("message", "")).splitlines():
@@ -2336,8 +2608,9 @@ def prepare_codex_home(root: Path) -> Path:
     return iso
 
 
-def prepare_claude_shell_env(config: Path) -> Path:
-    """Keep unattended Bash stdin at EOF, including commands with heredocs.
+def prepare_claude_shell_env(config: Path, guard: Path | None = None) -> Path:
+    """Keep unattended Bash stdin at EOF, including commands with heredocs, and source ``guard``
+    (``repair_agent_tools``' shell guard): Claude Code's Bash sources this file, not ``BASH_ENV``.
 
     Claude's native guard misses compound commands: anthropics/claude-code#84424.
     The CLI re-reads this file after cwd changes, so keep it in persistent config,
@@ -2348,6 +2621,8 @@ def prepare_claude_shell_env(config: Path) -> Path:
     try:
         with os.fdopen(fd, "w") as stream:
             stream.write("exec </dev/null\n")
+            if guard is not None:
+                stream.write(f". {shlex.quote(str(guard))}\n")
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
@@ -2367,6 +2642,14 @@ def isolation_env(
     for key in LAKE_ENV_KEYS:
         if env_lake and key in env_lake:
             changes[key] = env_lake[key]
+    # The agent's lake, lean and elan run in the build sandbox (repair_agent_tools), which also hides
+    # the worker's credential paths named here; the agent's own environment loses their variables.
+    from tauceti_queue import repair_agent_tools, repair_sandbox
+
+    changes[repair_sandbox.HIDDEN_VARIABLE] = os.pathsep.join(str(p) for p in repair_sandbox.credential_paths())
+    # The worker's Lean job cap, so the agent's builds take the same one (0: uncapped).
+    changes[repair_sandbox.LEAN_JOBS_VARIABLE] = str(repair_sandbox.lean_jobs() or 0)
+    changes.update(repair_agent_tools.agent_environment(root))
     changes["OPENAI_API_KEY"] = None
     if provider == "api":
         changes["CLAUDE_CONFIG_DIR"] = str(prepare_claude_config(root, credentials=False))
@@ -2382,7 +2665,9 @@ def isolation_env(
     if provider != "codex":
         # The host launcher supplies this through --settings, above project/user
         # settings and inherited CLAUDE_ENV_FILE; this private queue config owns it.
-        changes["TAUCETI_REPAIR_CLAUDE_ENV_FILE"] = str(prepare_claude_shell_env(Path(changes["CLAUDE_CONFIG_DIR"])))
+        changes["TAUCETI_REPAIR_CLAUDE_ENV_FILE"] = str(
+            prepare_claude_shell_env(Path(changes["CLAUDE_CONFIG_DIR"]), Path(changes["BASH_ENV"]))
+        )
     changes["GH_TOKEN"] = None
     changes["GITHUB_TOKEN"] = None
     changes["TAUCETI_QUEUE_TOKEN"] = None

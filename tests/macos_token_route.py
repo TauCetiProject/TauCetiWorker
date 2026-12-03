@@ -10,6 +10,9 @@ shows both as a recorded call and as the wrong credential.
 The platform is simulated, so this runs and means the same thing on every host. Exit 0 = pass.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import shutil

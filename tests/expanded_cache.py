@@ -1,5 +1,8 @@
 """Native Lake cache restoration and safe publication; real Lean fixtures are tiny and offline."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import json
 import os
@@ -99,6 +102,65 @@ class Cache(unittest.TestCase):
         cache.hydrate(entry, self.root / "1", "d" * 16)
         self.assertEqual(json.loads(one.read_text())["data"], data)
         self.assertEqual((self.root / "1/artifacts" / artifact).read_bytes(), b"cached")
+
+    def test_remembered_json_is_reread_whenever_the_file_changes(self):
+        private = self.root / "private"
+        path = private / "outputs/TauCeti" / ("d" * 16 + ".json")
+        atomic_json(path, dict(data="old"))
+        os.utime(path, (1, 1))  # Long before this pass: not racy.
+        first = cache.Remembered(private)
+        self.assertEqual(first.read(path), dict(data="old"))
+        first.save()
+        again = cache.Remembered(private)
+        with patch.object(cache, "read_json", side_effect=AssertionError("re-read an unchanged file")):
+            self.assertEqual(again.read(path), dict(data="old"))
+        # A damaged index (still valid JSON) is ignored, not trusted.
+        stored = json.loads((private / cache.Remembered.NAME).read_text())
+        stored["rows"][str(path)][1]["data"] = "forged"
+        (private / cache.Remembered.NAME).write_text(json.dumps(stored))
+        self.assertEqual(cache.Remembered(private).read(path), dict(data="old"))
+        # Rewritten in place with the same size: the mtime differs, so it is read again.
+        path.write_text(path.read_text().replace("old", "new"))
+        os.utime(path, (2, 2))
+        self.assertEqual(again.read(path)["data"], "new")
+        # Replaced by a rename (a new inode), even with the old mtime.
+        atomic_json(path, dict(data="ren"))
+        os.utime(path, (2, 2))
+        self.assertEqual(again.read(path)["data"], "ren")
+        # Just written: not remembered, so a same-tick rewrite cannot hide.
+        atomic_json(path, dict(data="hot"))
+        again.read(path)
+        self.assertNotIn(str(path), again.used)
+        path.unlink()
+        self.assertEqual(again.read(path), {})
+
+    def test_remembered_entries_ignore_the_reuse_clock_but_not_replacement(self):
+        entry = self.pool / "entries" / ("a" * 16)
+        entry.mkdir(parents=True)
+        data = dict(o=["b" * 16 + ".olean"], i="c" * 16 + ".ilean", m=False)
+        for name in cache.descriptions(data):
+            (entry / name).write_bytes(b"cached")
+        atomic_json(entry / "entry.json", dict(data=data))
+        private = self.root / "private"
+        remembered = cache.Remembered(private)
+        cache.hydrate(entry, private, "d" * 16, remembered=remembered)
+        os.utime(entry / "entry.json", (5, 5))  # The pool's reuse clock moves every round.
+        remembered.save()
+        later = cache.Remembered(private)
+        with patch.object(cache, "read_json", wraps=cache.read_json) as reads:
+            cache.hydrate(entry, private, "d" * 16, remembered=later, private_mappings={})
+        self.assertNotIn(entry / "entry.json", [call.args[0] for call in reads.call_args_list])
+        # Re-expansion replaces the entry: the new one is read.
+        other = dict(data, i="e" * 16 + ".ilean")
+        (entry / other["i"]).write_bytes(b"cached")
+        atomic_json(entry / "entry.json", dict(data=other))
+        cache.hydrate(entry, private, "d" * 16, remembered=later, private_mappings={})
+        mapping = json.loads((private / "outputs/TauCeti" / ("d" * 16 + ".json")).read_text())
+        self.assertEqual(mapping["data"], other)
+        # Damaged payloads are still found: hydration still checks every name.
+        (entry / other["i"]).unlink()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            cache.hydrate(entry, private, "d" * 16, remembered=later, private_mappings={})
 
     def _trace(self, checkout, module, dep, outputs):
         trace = checkout / ".lake/build/lib/lean" / (module + ".trace")
@@ -300,6 +362,62 @@ class Cache(unittest.TestCase):
                 self.assertEqual((download / "artifacts" / good.name).read_bytes(), b"good")
                 self.assertFalse((download / "artifacts" / vanished.name).exists())
 
+    def test_seed_links_only_archives_that_history_maps_name(self):
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        git = dict(cwd=checkout, check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "-b", "main"], **git)
+        identity = ["-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", *identity, "commit", "-q", "--allow-empty", "-m", "a"], **git)
+        old = subprocess.run(["git", "rev-parse", "HEAD"], text=True, **git).stdout.strip()
+        subprocess.run(["git", *identity, "commit", "-q", "--allow-empty", "-m", "b"], **git)
+        archives = self.pool / "archives"
+        archives.mkdir(exist_ok=True)
+        named, private_named, unnamed = ("a" * 16 + ".ltar", "b" * 16 + ".ltar", "c" * 16 + ".ltar")
+        for name in (named, unnamed):
+            (archives / name).write_bytes(name.encode())
+        private = self.root / "private"
+        (private / "artifacts").mkdir(parents=True)
+        (private / "artifacts" / private_named).write_bytes(b"private")
+        (private / "artifacts" / unnamed).write_bytes(b"private unnamed")
+        revisions = self.pool / "revisions/TauCeti"
+        revisions.mkdir(parents=True)
+        rows = [["d" * 16, named], ["e" * 16, private_named]]
+        (revisions / (old + ".jsonl")).write_text("\n".join(json.dumps(row) for row in ['"2026-03-17"', *rows]))
+        report = {}
+        env = dict(LAKE_CACHE_DIR=str(private), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        with patch.object(cache, "expand"), cache.preparation(checkout, env, report=report) as warm:
+            seeded = sorted(p.name for p in (Path(warm["LAKE_CACHE_DIR"]) / "artifacts").iterdir())
+        self.assertEqual(seeded, [named, private_named])
+        self.assertEqual(report["seed_selection"], "named")
+        self.assertEqual(report["seeded_artifacts"], 2)
+
+    def test_preparation_hands_the_installed_marker_to_the_round(self):
+        from tauceti_worker.agents import PR_CACHE_INSTALLED
+
+        # The fetch runs on a copy of the round's environment; the agent's `lake` reads the marker
+        # from the round's, so a successful fetch must reach it and nothing else of the copy may.
+        env = dict(LAKE_CACHE_DIR=str(self.root / "private"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        with patch.object(cache, "expand"), cache.preparation(self.root, env) as warm:
+            self.assertIsNot(warm, env)
+            warm[PR_CACHE_INSTALLED] = "1"
+        self.assertEqual(env[PR_CACHE_INSTALLED], "1")
+        self.assertEqual(env["LAKE_CACHE_DIR"], str(self.root / "private"))
+
+    def test_seed_falls_back_to_every_archive_without_history(self):
+        archives = self.pool / "archives"
+        archives.mkdir(exist_ok=True)
+        (archives / ("a" * 16 + ".ltar")).write_bytes(b"a")
+        revisions = self.pool / "revisions/TauCeti"
+        revisions.mkdir(parents=True)
+        (revisions / ("f" * 40 + ".jsonl")).write_text('"2026-03-17"\n["' + "d" * 16 + '","' + "b" * 16 + '.ltar"]')
+        report = {}
+        env = dict(LAKE_CACHE_DIR=str(self.root / "private"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        with patch.object(cache, "expand"), cache.preparation(self.root, env, report=report):
+            pass
+        self.assertEqual(report["seed_selection"], "all")
+        self.assertEqual(report["seeded_artifacts"], 1)
+
     def test_preparation_lock_contention_fails_instead_of_private_fallback(self):
         from contextlib import contextmanager
 
@@ -375,9 +493,10 @@ class Cache(unittest.TestCase):
         self.warm_entries(keys, download)
         report = dict(hits=0, expanded=0)
         started = time.monotonic()
-        cache.expand(download, self.root / "private", self.root, {}, self.pool, report, deadline=started + 5)
+        # A self-deadlock would wait out the whole deadline; the bound sits well inside it.
+        cache.expand(download, self.root / "private", self.root, {}, self.pool, report, deadline=started + 60)
         self.assertEqual(report["hits"], 2)
-        self.assertLess(time.monotonic() - started, 2)
+        self.assertLess(time.monotonic() - started, 30)
 
     def test_reversed_batches_on_two_workers_do_not_deadlock(self):
         import threading
@@ -430,9 +549,9 @@ class Cache(unittest.TestCase):
         try:
             report = dict(hits=0, expanded=0)
             started = time.monotonic()
-            cache.expand(download, self.root / "reader", self.root, {}, self.pool, report, deadline=started + 3)
+            cache.expand(download, self.root / "reader", self.root, {}, self.pool, report, deadline=started + 60)
             self.assertEqual(report["hits"], len(keys))
-            self.assertLess(time.monotonic() - started, 2)
+            self.assertLess(time.monotonic() - started, 30)
             # A publisher or collector still needs the exclusive lock, which readers exclude.
             with self.assertRaises(BlockingIOError):
                 with cache.locked_all(self.pool, keys[:1], deadline=time.monotonic()):
@@ -502,6 +621,54 @@ class Cache(unittest.TestCase):
             with self.assertRaisesRegex(cache.Unavailable, "helper unavailable"):
                 with cache.preparation(self.root, env) as warm:
                     shutil.copytree(download / "outputs", Path(warm["LAKE_CACHE_DIR"]) / "outputs")
+
+    def test_outputs_only_another_toolchains_revisions_list_are_not_expanded(self):
+        # The main warm-up fetches main's outputs under main's toolchain; a checkout still on the
+        # old one must not unpack them with its own leantar, which may not read their format.
+        repo = self.root / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        git("init", "-q")
+        (repo / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n")
+        git("add", ".")
+        git("commit", "-qm", "main")
+        main = git("rev-parse", "HEAD")
+        (repo / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+        git("commit", "-qam", "checkout")
+        head = git("rev-parse", "HEAD")
+        download = self.root / "download"
+        revisions = download / "revisions/TauCeti"
+        revisions.mkdir(parents=True)
+        # "b" is the checkout's; "c" only main's; "f" both list. A revision the checkout lacks
+        # proves nothing: its "9" stays expandable, and its "c" does not make main's expandable.
+        listed = {head: ["b", "f"], main: ["c", "f"], "0" * 40: ["9", "c"]}
+        for revision, keys in listed.items():
+            lines = ['"2026-03-17"', *(json.dumps([key * 16, key * 16 + ".ltar"]) for key in keys)]
+            (revisions / (revision + ".jsonl")).write_text("\n".join(lines) + "\n")
+        self.assertEqual(cache.foreign_inputs(download, repo), {"c" * 16})
+        atomic_json(download / "outputs/TauCeti" / ("b" * 16 + ".json"), dict(data="a" * 16 + ".ltar"))
+        atomic_json(download / "outputs/TauCeti" / ("c" * 16 + ".json"), dict(data="e" * 16 + ".ltar"))
+        entry = self.pool / "entries" / ("a" * 16)
+        data = dict(o=["d" * 16 + ".olean"], i="9" * 16 + ".ilean")
+        for name in cache.descriptions(data):
+            (entry / name).parent.mkdir(parents=True, exist_ok=True)
+            (entry / name).write_bytes(b"x")
+        atomic_json(entry / "entry.json", dict(data=data))
+        report = dict(hits=0, expanded=0)
+        with patch.object(cache, "native", side_effect=AssertionError("must not expand main's archive")):
+            cache.expand(download, self.root / "private", repo, {}, self.pool, report)
+        self.assertEqual((report["hits"], report["foreign_toolchain"]), (1, 1))
+        # Without a lean-toolchain every mapping is expanded, as before.
+        self.assertEqual(cache.foreign_inputs(download, self.root), set())
 
     def test_preparation_requires_one_filesystem(self):
         env = dict(LAKE_CACHE_DIR=str(self.root / "private"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))

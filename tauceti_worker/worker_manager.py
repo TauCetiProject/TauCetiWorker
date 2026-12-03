@@ -53,6 +53,8 @@ _WORKER_KEYS = {
     "github",
     "forgejo",
     "new_pr_forge",
+    "prefer_forge",
+    "review_first",
     "enabled",
     "agent",
     "only",
@@ -73,6 +75,7 @@ _WORKER_KEYS = {
     "pace",
     "pace_claude",
     "pace_codex",
+    "pace_agy",
     "stream",
     "isolate_home",
     "restart",
@@ -170,6 +173,11 @@ def rotate_log(path: Path, limit: int = MANAGER_LOG_BYTES) -> None:
             os.close(fd)
     except OSError:
         pass  # a missing or unmovable log never prevents running the manager
+
+
+# Per-host policy files kept in the workers state directory beside each `<worker id>.json`
+# status file: `retention.LAKE_STORE_POLICY` and `round_storage.policy_path()`.
+HOST_POLICY_IDS = frozenset({"lake-store", "round-storage"})
 
 
 def workers_state_dir() -> Path:
@@ -330,6 +338,8 @@ class WorkerSpec:
     github: bool = True
     forgejo: bool = False
     new_pr_forge: str | None = None
+    prefer_forge: str | None = None  # offer this forge's PR work before the other's (multi_source)
+    review_first: bool = False  # offer re-reviews and first reviews before other PR work (multi_source)
     enabled: bool = True
     agent: str = "auto"
     only: tuple[str, ...] = ()
@@ -353,6 +363,7 @@ class WorkerSpec:
     pace: str | None = None
     pace_claude: str | None = None
     pace_codex: str | None = None
+    pace_agy: str | None = None
     stream: bool = False
     isolate_home: bool = False
     restart: str = "always"
@@ -371,6 +382,8 @@ class WorkerSpec:
         assert wid is not None
         if not wid or len(wid) > 40 or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in wid):
             raise WorkersError(f"workers[{index}].id must match [a-z0-9-]+ and be at most 40 characters")
+        if wid in HOST_POLICY_IDS:
+            raise WorkersError(f"workers[{index}].id {wid!r} is reserved: {wid}.json is a host policy file")
         enabled = _boolean(raw.get("enabled", True), f"workers[{index}].enabled")
         agent = _string(raw.get("agent", "auto"), f"workers[{index}].agent")
         if agent not in AGENTS:
@@ -405,6 +418,8 @@ class WorkerSpec:
             github=_boolean(raw.get("github", True), f"workers[{index}].github"),
             forgejo=_boolean(raw.get("forgejo", False), f"workers[{index}].forgejo"),
             new_pr_forge=_string(raw.get("new_pr_forge"), f"workers[{index}].new_pr_forge", optional=True),
+            prefer_forge=_string(raw.get("prefer_forge"), f"workers[{index}].prefer_forge", optional=True),
+            review_first=_boolean(raw.get("review_first", False), f"workers[{index}].review_first"),
             only=only,
             sandbox=sandbox,
             ignore_quota=_boolean(raw.get("ignore_quota", False), f"workers[{index}].ignore_quota"),
@@ -432,16 +447,18 @@ class WorkerSpec:
             pace=_pace(raw.get("pace"), f"workers[{index}].pace"),
             pace_claude=_pace(raw.get("pace_claude"), f"workers[{index}].pace_claude"),
             pace_codex=_pace(raw.get("pace_codex"), f"workers[{index}].pace_codex"),
+            pace_agy=_pace(raw.get("pace_agy"), f"workers[{index}].pace_agy"),
             stream=_boolean(raw.get("stream", False), f"workers[{index}].stream"),
             isolate_home=_boolean(raw.get("isolate_home", False), f"workers[{index}].isolate_home"),
             restart=restart,
             env=_env_pairs(raw.get("env", {}), f"workers[{index}].env"),
         )
         from .config import Die
-        from .worker_sources import resolve_selection
+        from .worker_sources import resolve_preference, resolve_selection
 
         try:
-            resolve_selection(spec.github, spec.forgejo, spec.new_pr_forge)
+            requested, _ = resolve_selection(spec.github, spec.forgejo, spec.new_pr_forge)
+            resolve_preference(requested, spec.prefer_forge)
         except Die as error:
             raise WorkersError(f"workers[{index}]: {error}") from None
         if spec.github_account is not None:
@@ -486,6 +503,10 @@ class WorkerSpec:
             value["forgejo"] = True
         if self.new_pr_forge is not None:
             value["new_pr_forge"] = self.new_pr_forge
+        if self.prefer_forge is not None:
+            value["prefer_forge"] = self.prefer_forge
+        if self.review_first:
+            value["review_first"] = True
         if self.max_open_prs != MAX_OPEN_PRS:
             value["max_open_prs"] = self.max_open_prs
         if self.agent != "auto":
@@ -529,6 +550,7 @@ class WorkerSpec:
             "pace",
             "pace_claude",
             "pace_codex",
+            "pace_agy",
         ):
             item = getattr(self, name)
             if item is not None:
@@ -555,6 +577,10 @@ class WorkerSpec:
             argv += ["--github" if self.github else "--no-github", "--forgejo" if self.forgejo else "--no-forgejo"]
         if self.new_pr_forge is not None:
             argv += ["--new-pr-forge", self.new_pr_forge]
+        if self.prefer_forge is not None:
+            argv += ["--prefer-forge", self.prefer_forge]
+        if self.review_first:
+            argv += ["--review-first"]
         if self.conf:
             argv += ["--conf", self.conf]
         argv += ["--max-open-prs", str(self.max_open_prs)]
@@ -593,6 +619,7 @@ class WorkerSpec:
             (self.pace, "--pace"),
             (self.pace_claude, "--pace-claude"),
             (self.pace_codex, "--pace-codex"),
+            (self.pace_agy, "--pace-agy"),
         ):
             if field is not None:
                 argv += [flag, field]
@@ -704,6 +731,15 @@ def status_path(worker_id: str, state_dir: Path | None = None) -> Path:
     return (state_dir or workers_state_dir()) / f"{worker_id}.json"
 
 
+def status_ids(state_dir: Path | None = None) -> set[str]:
+    """Worker ids with a status file; the host policy files beside them are not workers."""
+    try:
+        paths = (state_dir or workers_state_dir()).glob("*.json")
+        return {path.stem for path in paths} - HOST_POLICY_IDS
+    except OSError:
+        return set()
+
+
 def runner_socket(worker_id: str, runtime_dir: Path | None = None) -> Path:
     return (runtime_dir or workers_runtime_dir()) / f"w-{worker_id}.sock"
 
@@ -767,10 +803,7 @@ def worker_snapshots(specs: list[WorkerSpec] | None = None, config: Path | None 
     wanted = {spec.id: spec for spec in specs}
     ids = set(wanted)
     state = workers_state_dir()
-    try:
-        ids.update(path.stem for path in state.glob("*.json"))
-    except OSError:
-        pass
+    ids.update(status_ids(state))
     snapshots: list[dict] = []
     for wid in sorted(ids):
         spec = wanted.get(wid)
@@ -1232,6 +1265,8 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     "error": last_error,
                     "self_tested": 1,
                     "source_selection": 1,
+                    "prefer_forge": 1,
+                    "review_first": 1,
                     "graceful_restart": 1,
                     "roadmap_targets": 1,
                     "targets_inspect": 1,
@@ -1311,10 +1346,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                             fingerprint = spec.fingerprint() if spec else "removed"
                             unreported_exit(wid, fingerprint)
                 known_ids = set(wanted)
-                try:
-                    known_ids.update(path.stem for path in state_dir.glob("*.json"))
-                except OSError:
-                    pass
+                known_ids.update(status_ids(state_dir))
                 scopes.cleanup_unknown(known_ids)
                 for wid in sorted(known_ids):
                     # Reconciliation can outlast the control client's deadline on
@@ -1441,13 +1473,34 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                 if ready:
                     _serve_one(server, handle)
             if stop_workers:
-                live_ids = [item["id"] for item in worker_snapshots(last_good or []) if item.get("alive")]
-                for wid in live_ids:
-                    _stop_runner(wid, runtime_dir)
+                # A wrapper this manager launched may not have taken its lock yet, so it does not
+                # count as alive; it is waited for until its process exits.
+                launched = {wid: process for wid, process in children.items() if process.poll() is None}
+                live_ids = sorted(
+                    {item["id"] for item in worker_snapshots(last_good or []) if item.get("alive")} | set(launched)
+                )
+
+                def running(wid: str) -> bool:
+                    process = launched.get(wid)
+                    if process is not None and process.poll() is None:
+                        return True
+                    return bool(runner_status(wid, state_dir, runtime_dir).get("alive"))
+
+                # A wrapper counts as alive once it holds its lock, but it binds its control socket
+                # only afterwards: a stop sent in between finds no socket and is lost. Repeat the
+                # stop until each wrapper acknowledges it (a repeat is harmless) or has exited.
+                unacknowledged = set(live_ids)
                 deadline = time.monotonic() + 25
-                while time.monotonic() < deadline and any(
-                    runner_status(wid, state_dir, runtime_dir).get("alive") for wid in live_ids
-                ):
+                while True:
+                    still_running = {wid for wid in live_ids if running(wid)}
+                    unacknowledged &= still_running
+                    unacknowledged = {
+                        wid
+                        for wid in unacknowledged
+                        if time.monotonic() >= deadline or not _stop_runner(wid, runtime_dir)
+                    }
+                    if not still_running or time.monotonic() >= deadline:
+                        break
                     time.sleep(0.1)
                 for wid in live_ids:
                     scopes.cleanup(wid, force=True)
@@ -2529,13 +2582,13 @@ def add_workers_parser(subparsers) -> None:
     )
     add.add_argument("--self-tested", action="store_true", help="apply the self-tested label after local verification")
     add.add_argument("--full-quality", action="store_true", help="run all five quality-pass checks, not Q1, Q2, Q5")
-    add.add_argument("--roadmap-only", help="pin roadmap rounds to one area")
+    add.add_argument("--roadmap-only", help="pin roadmap rounds to one area or umbrella")
     add.add_argument("--roadmap-skip", default="", help="comma-separated roadmap areas to exclude")
     add.add_argument("--roadmap-targets", metavar="FILE", help="operator target list that roadmap rounds author from")
     add.add_argument("--extra-roadmap-prompt", help="extra guidance for roadmap rounds, appended to the agent's prompt")
     add.add_argument("--source", help="source repository; requires roadmap in --only and one pinned roadmap area")
     add.add_argument("--author-model", help="exact authoring model; needs an explicit --agent")
-    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/kiro agent")
+    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/agy/kiro agent")
     add.add_argument("--pace", help="soft pacing curve as time%%:budget%% points, e.g. 0:10,50:70,90:90")
     for provider in PACE_PROVIDERS:
         add.add_argument(f"--pace-{provider}", help=f"soft pacing curve for {provider}'s windows only")
@@ -2652,6 +2705,7 @@ def cmd_workers(args) -> int:
                     "pace",
                     "pace_claude",
                     "pace_codex",
+                    "pace_agy",
                 ):
                     value = getattr(args, key, None)
                     if value is not None:

@@ -26,21 +26,11 @@ uv run python scripts/tauceti_queue_github_app.py url
 Open the printed URL as an organization owner, set a webhook secret in the form (GitHub does not
 accept one through the URL), and create the App. The URL requests exactly these repository
 permissions: contents write, pull requests write, issues write, checks read, statuses write,
-actions write, workflows write, metadata read, and the organization permission members read; and subscribes to these events: pull request,
+actions write, workflows write and metadata read; and subscribes to these events: pull request,
 pull request review, issue comment, status, check run, check suite, push, workflow run. Pass
 `--webhook-url https://<host>/webhook/github` once the service host exists. Without it GitHub creates
 the App with no webhook and discards the event subscription, so both are added on the App's settings
 page later (Public endpoint, step 7); the API can edit an App webhook but not create one.
-
-Admission checks the `self-tested` route's team membership
-(`orgs/TauCetiProject/teams/self-tested/memberships/<login>`) with the App's own installation token,
-which needs **Organization permissions > Members: Read-only**. The App registered on 2026-11-04 lacks
-it: add it under
-[Permissions & events](https://github.com/organizations/TauCetiProject/settings/apps/tauceti-queue/permissions),
-then an organization owner accepts the changed permissions on the installation. Until then a
-self-tested PR's evaluation is deferred (15 minutes at a time) with that reason; it is neither
-admitted nor withdrawn, and no personal token is used instead. `SELF_TESTED_TEAM_TOKEN` in the
-service environment names an explicit token for this read instead of the App.
 
 For the deployed **primary intake**, narrow the App subscriptions in
 [Permissions & events](https://github.com/organizations/TauCetiProject/settings/apps/tauceti-queue/permissions):
@@ -165,6 +155,7 @@ its source (`default`, `file`, `env:VARIABLE`, `hostname`) and the problems that
 | `admission_lean_root` | `TauCeti` | trusted project root, converted to the allowed Lean path prefix |
 | `admission_rubrics` | the ten standard rubrics | required review rubrics, comma separated; trusted service configuration. A rubric the pinned review policy is phasing in (`PHASED_RUBRICS`) is also required, of PRs above its cutoff for their source repository: GitHub and Forgejo number their PRs separately, so each has its own |
 | `admission_extra_files` | empty | extra allowed repository paths, comma separated, beyond the configured root file, Lake pins and bibliography |
+| `bump_push_logins` | empty | GitHub logins whose Mathlib bump repairs `POST /bump-push` pushes with the App, comma separated; empty turns the route off ([bump-push.md](bump-push.md)) |
 | `[settings] insertion_age_window` | `16` | initial runtime control (plan, "Runtime controls") |
 | `[settings] repair_concurrency` | `1` | initial runtime control |
 | `[settings] stall_interval_seconds` | `900` | initial runtime control |
@@ -193,6 +184,7 @@ git clone https://github.com/TauCetiProject/TauCetiWorker.git ~/TauCetiQueue
 ~/TauCetiQueue/services/queue/install.sh                     # origin/main
 ~/TauCetiQueue/services/queue/install.sh --revision <sha>    # a pinned revision
 services/queue/release.sh status                             # what each unit names and runs
+services/queue/release.sh safepoint                          # is the controller at a safe point to restart?
 ```
 
 **One release directory per install.** Each install materialises the requested revision as its own
@@ -209,6 +201,20 @@ file, `tauceti-queue-repair@NAME.service`, rendered from the template, which tak
 from. A release is built once and never resynced, so its TauCetiTools commit is the one current at
 its creation. Data and configuration (`~/TauCetiQueue-data`, `~/.config/tauceti-queue`) stay where
 they are.
+
+Releases follow TauCetiTools main on purpose: the shared CI harness and TauCeti's workflows run
+Tools main, and the controller's admission and result checks must agree with them. Worker CI does
+not: it tests against the TauCetiTools commit in `pyproject.toml`'s `[tool.tauceti-ci] tools-rev`
+(`.github/scripts/tools-pin.sh apply`), so a TauCetiTools merge cannot turn the test, build and
+macOS jobs red on their own. The `docker` job installs Tools main, as the production image does. `.github/scripts/tools-pin.sh bump`, run from a clean Worker checkout with `gh`
+authenticated, opens a pull request that moves the pin to Tools main; its CI runs the Worker suite
+against the new commit. Bump after any TauCetiTools change the Worker relies on. A release still
+installs Tools main as it is at the time, which can be newer than the pin.
+
+`.github/scripts/tools-pin.sh apply --path DIR` points the dependency at a TauCetiTools checkout
+instead of the pin. TauCetiTools' `worker-contract` workflow uses it to run this repository's
+`queue_admission` and `queue_admission_adapter` tests against each Tools pull request, because
+production runs Tools main as soon as it merges.
 
 `services/queue/release.sh status` lists each queue unit with the revision its unit file names and
 the revision its running process runs (marked `*` when the process still runs another directory,
@@ -235,14 +241,65 @@ visible.
 `services/queue/install.sh` is idempotent. It fetches into the shared clone, refuses a target that
 does not descend from the revision the service runs now (rather than forcing it), creates the
 release, runs `uv sync` there, bakes the revision into the release's `tauceti_queue/_revision.py`,
-writes `config.toml` and `environment` from the examples when absent, runs `check-config`, installs
-`tauceti-queue.service` and the backup service and timer pointing at the release, `systemctl --user
-daemon-reload`, enables and restarts `tauceti-queue.service` and the backup timer, and then verifies
-the deployment by reading `/status` until the service answers, comparing the reported
-`service.revision` with the release and checking that the service's main process runs from the
-release. Exit 0 means the running service is the installed release; exit 2 means it answered with a
+writes `config.toml` and `environment` from the examples when absent, runs `check-config`, waits for
+a safe point (below), installs `tauceti-queue.service` and the backup service and timer pointing at
+the release, `systemctl --user daemon-reload`, enables and restarts `tauceti-queue.service` and the
+backup timer, and then verifies the deployment by reading `/status` until the service answers,
+comparing the reported `service.revision` with the release and checking that the service's main
+process runs from the release. Exit 0 means the running service is the installed release; exit 2 means it answered with a
 different revision, from another directory, or not at all, and the next step is `journalctl --user
--u tauceti-queue -n 50`.
+-u tauceti-queue -n 50`; exit 3 means no safe point came within `--safepoint-timeout`.
+
+**Safe point.** `install.sh` restarts the controller only at a safe point, and waits for one by
+default. The wait is about the timing of a restart that takes seconds: admissions, workers and CI
+carry on throughout, and nothing is drained or paused. A restart sends SIGTERM; the loop finishes
+its current pass, but only for 90 seconds (`DEFAULT_STOP_GRACE`), after which the pass is killed
+where it stands. Store writes are transactions and `recover` on start releases the controller's
+own claims, so a kill never corrupts the records, but it can cut off a side effect made on GitHub
+before it is recorded, or throw away long work. The controller is busy, and the installer waits,
+while any of these is in flight:
+
+- a promotion: a pending `promote` outbox entry that is due while publication is enabled. It
+  pushes the canonical branch and then records the landing, which reads every member's landed
+  commit (about a second each, so minutes for a large batch). Cut off after the push, the landing
+  is recorded again on the next start, and with mixed sources the unsettled send is
+  `landing-uncertain` until reconciled.
+- a CI dispatch: an attempt in `dispatch_state` `sending` sent in the last 5 minutes. Cut off
+  before GitHub's acknowledgement is recorded, its outcome stays unknown: the head waits until the
+  run is discovered or, with none, `dispatch_timeout_seconds` (600) turns it into an infrastructure
+  outcome that is retried, delaying the head's CI by about ten minutes.
+- a controller replay: an unexpired, unreleased claim of worker `controller`, held while an
+  insertion probe or a head rebase replays a chain. A restart releases it (`released` in the
+  `restart` journal entry) and the replay starts again.
+
+These are not busy, and the check only reports them: the head's repair-worker claims and open task
+(a restart keeps worker claims, and workers retry renewals every 15 seconds and a result for
+minutes), a head CI run executing on GitHub (its run id is recorded and the controller re-reads it by
+polling, so a missed webhook costs at most `polling_interval_seconds`), and pending outbox entries
+(persisted and resumed). A dispatch still `sending` after 5 minutes was left by an earlier
+interruption; a restart does not make it worse, so it is reported as stale and does not block.
+
+The check reads records, not the running process, so it lowers the odds of cutting work off rather
+than ruling it out. The pass running when SIGTERM arrives finishes, and can start new work after
+the check. Some work leaves no record to see: replays that take no controller claim (pre-rebase,
+sealing from a pre-rebase or a clean prefix, main-integration removal), a landing found by
+observing the canonical branch rather than by a promotion, and the main-integration and Forgejo
+PR-build dispatches (cut off, these cost a duplicate CI run at worst). A controller claim leaked by
+an unexpected exception reads as busy until it expires (`claim_ttl_seconds`, 900 by default).
+
+`services/queue/release.sh safepoint [--database FILE]` runs the same check
+(`services/queue/safepoint.py`, which reads the database read-only in one snapshot, default
+`~/TauCetiQueue-data/queue.sqlite3`) and prints a `busy:` line per operation and `info:` lines for
+the rest; it exits 0 at a safe point, 1 when busy and 2 when it cannot read the database. The
+installer runs it every 5 seconds on the database `check-config` names, after building the release
+and before changing any unit, and restarts within seconds of a safe point. While the controller
+runs, a missing database or one without the queue's tables counts as unreadable, so as busy. It prints the state
+whenever what is busy changes. Busy states last seconds, so a wait is normally short; after
+`--safepoint-timeout SECONDS` (default 1800; 0 waits as long as it takes) it exits 3 with the units
+and the running service unchanged. `--no-safepoint` restarts at once, for a controller wedged in a
+busy state (the restart is still crash-safe); `--no-restart` restarts nothing and so waits for
+nothing; with the service not running there is nothing to wait for. Like `--when-idle`, the flags
+are parsed by the copy of the installer you start, so an older copy stops with `unknown argument`.
 
 **Rollback** points a unit back at a previous release directory and restarts only it, without
 rebuilding anything: list the candidates with `ls ~/TauCetiQueue-releases` (or `release.sh status`
@@ -316,8 +373,15 @@ head shows its running step alone (`tauceti_queue/build_progress.py`).
 
 The controller, SQLite store, content clone, public tunnel, monitoring publisher,
 history timer and backup timer run as `kim` on **tauchonki2** since November 10.
-Both public hostnames, `queue.taucetiproject.org` and `bors.taucetiproject.org`,
-terminate at the existing tunnel identity on that host. Canonical `main`, publication,
+The public hostnames `queue.taucetiproject.org`, `bors.taucetiproject.org` (the queue's old name,
+kept for the tools that read its feeds) and `gerat.taucetiproject.org` (its new name, added 30 Nov:
+a `cloudflared tunnel route dns` CNAME and an ingress entry in `~/.config/tauceti-queue/tunnel/config.yml`,
+whose previous version is `config.yml.before-gerat-20261130`) all terminate at the existing tunnel
+identity on that host and serve the same routes. Opening either hostname's root (or
+`/repositories/1`) shows a page saying Bors is retired and the queue is now called gerat, with links
+to the live queue at `https://taucetiproject.org/ci/#queue` and the per-PR page
+`https://ci-data.taucetiproject.org/queue/pr/<number>`; a Bors-style `/batches/<id>` link redirects to that batch's
+live view. The feeds keep their JSON byte for byte and add only a `Link: ...; rel="help"` header. Canonical `main`, publication,
 automatic admission and the persisted three-worker concurrency policy are unchanged.
 
 Repair workers transfer individually at fresh idle heartbeats with no live claims.
@@ -625,6 +689,13 @@ succeeds before then continues the claim.
   upload credential; publication uses the existing worker configuration.
 - **Parallel agents.** `TAUCETI_QUEUE_PARALLEL_AGENTS` (default 3) bounds the concurrent agents within
   one task ([repair-task.md](repair-task.md), "Parallel agents within one task").
+- **Lookahead helpers.** `TAUCETI_QUEUE_LOOKAHEAD_HELPERS` (default 16, half for background work; 0 turns it off) is the number of
+  helper agents resolving a rebase task's later conflicts on its target while the replay works on the
+  current one (`tauceti_queue/repair_lookahead.py`). Each helper builds in its own worktree.
+  `TAUCETI_REPAIR_LEAN_JOB_BUDGET` (default 24; 0 for none) bounds the Lean jobs of the serial
+  build and the helpers' builds together: the serial build keeps `TAUCETI_REPAIR_LEAN_JOBS` and the
+  helpers share the rest, which caps both their number and each one's jobs (by default 8 helpers at
+  1 job each; decisions 219 and 231).
 - The content clone named by `TAUCETI_QUEUE_CLONE` (the installer creates it).
 
 ### Terminal repair worktree cleanup
@@ -722,6 +793,12 @@ task's outcome and `worker.json` (`providers` counts, `last_outcome.provider_att
 provider tried or skipped with its reason and seconds. `--providers` and `--rate` override the two
 settings on the command line.
 
+The intended production provider for the three repair workers is `api`; the subscriptions rank above it
+only for testing and may stay logged out. Their skip lines for a missing or expired credential (such as
+`provider claude skipped: no claude accessToken` or `provider codex skipped: codex token expired; refresh
+left to the operator`) are expected:
+do not report, file or log in again over them unless Kim asks ([Providers](repair-task.md#providers)).
+
 Codex through a ChatGPT account serves the default Sol profile (`gpt-6.1-sol`, with its probe and
 the `gpt-6-luna` fallback); no model pin is needed. A Codex CLI too old to know `gpt-6.1-sol` fails
 instead: it logs "Model metadata for `gpt-6.1-sol` not found" and the server answers `model_not_found`
@@ -766,9 +843,22 @@ started does not misname it; a unit with no running process has nothing to wait 
 claims it is waiting for, checks every 60 seconds, and waits for as long as it takes unless
 `--idle-timeout SECONDS` is given, after which it exits 3 without restarting. Anything it cannot read
 counts as busy. It waits before choosing the revision, so a long wait installs origin/main as it is
-when the wait ends, and checks once more right before the restart, without holding the releases lock.
-This is best effort: the worker has no switch to stop claiming, so a claim made between the last
-check and the restart is interrupted like any restart (below). Neither the unit's processes nor
+when the wait ends. Right before the restart, without holding the releases lock, it holds new
+claims: it takes an exclusive flock on `<task root>/claim-hold.lock` (a second installer for the
+same unit waits for it) and writes a token to `claim-hold.json`. The worker probes that lock in its
+serve loop immediately before every claim; while it is taken the worker claims nothing and
+`worker.json` reports state `held` with the token in `hold`. The installer restarts only once the
+running process's `worker.json` echoes its token and the queue shows no claim, so a claim made just
+before the hold landed is waited for rather than cut off, and none can start after. A unit with no
+running process needs no confirmation: a process systemd starts meanwhile runs the installed
+release and finds the hold. The hold is lifted right after the restart and ends with the
+installer's process however it exits (including `--idle-timeout`), so a killed installer leaves
+none behind. One case stays outside it: a claim request that timed out on the worker's side but
+that the controller commits later is a claim no process is running, so the restart cuts off no
+work; the new process releases it (`release_stale_claims`) or it expires. A worker whose
+`worker.json` has no `claim_hold` field predates holds: the installer warns and falls back to the
+queue check alone, where a claim made between the last check and the restart is
+interrupted like any restart (below). Neither the unit's processes nor
 `worker.json` tell idle from busy: between rounds of a task the worker runs for minutes with no child
 process, and `worker.json` stays `claiming` while a claimed task runs. `--when-idle` is parsed by the
 copy of the installer you start, so start one that has it (fast-forward `~/TauCetiQueue` with
@@ -798,7 +888,7 @@ jq . "$(. ~/.config/tauceti-queue/repair-environment; echo "$TAUCETI_QUEUE_TASK_
 
 `--check` prints one line per host requirement and exits 1 when any fails, naming the token's source
 and the login, never the token, and whether the api key is set, never the key. `worker.json` is the
-worker's heartbeat: `pid`, `revision` (read once at startup from the release), `state` (`starting`, `claiming`, `running`, `idle`, `stopping`, `stopped`),
+worker's heartbeat: `pid`, `revision` (read once at startup from the release), `state` (`starting`, `claiming`, `running`, `idle`, `held`, `stopping`, `stopped`), `claim_hold` (the hold lock it probes) and `hold` (the token while held),
 `tasks`, `outcomes` by status, `providers` (per provider: `ran`, `skipped`, `failed` counts), `errors`
 and `last_error`, `last_outcome` (with the task's `provider` and `provider_attempts`), `started_at` and
 `updated_at`. The service side of the same facts is
@@ -961,6 +1051,11 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `admission_evidence_mode` | `off` | `off`, `shadow` or `events`; see "Admission evidence shadow" below |
 | `admission_local_merge_base` | `false` | true takes a GitHub PR's merge base from the local clone when it is complete and the merge base is unique there, instead of the compare API; `status.admission.merge_base_sources` counts both |
 | `admission_insertion_check` | `false` | true re-reads a GitHub PR's admission inputs (one GraphQL call) before its approved head joins a batch, and holds the insertion unless they match what admission evaluated |
+| `withdrawal_comment_enabled` | `false` | true posts one comment per head when the review policy withdraws a person's approval, linking the scoreboard and naming its missing and non-green rows; false withdraws silently |
+| `status_notices_enabled` | `false` | true keeps one status comment per approved head (decision 263): posted when a person approves it or when it enters staging, edited in place on a push while it is a member, on landing, on leaving a batch and on withdrawal while it waits; rendered from the store when published |
+| `command_replies_enabled` | `false` | true replies to a refused `bors r+` with the reason, and to every `bors r-`/`bors cancel`, withdrawn or refused |
+| `forgejo_commands_enabled` | `false` | true reads `gerat`/`bors` commands on Forgejo PRs from the comment feed and runs each once, as GitHub's are run, with the commenter's Forgejo repository permission (docs/queue/mixed-sources.md) |
+| `status_notice_url` | `https://ci-data.taucetiproject.org/queue/pr/{number}` | the live progress link in notices and replies; `{number}` and `{forge}` (`github`/`forgejo`) are filled in; without `{forge}` a Forgejo link gets `?forge=forgejo` |
 | `membership_label` | `bors-staging` | text |
 | `repaired_label` | `repaired-in-queue` | text; empty disables |
 | `insertion_probe_budget_seconds` | `20` | integer, at least 0 |
@@ -969,22 +1064,36 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `prepare_min_members` | `20` | integer, at least 0 |
 | `prepare_quiet_seconds` | `600` | integer, at least 0 |
 | `pre_rebase_enabled` | `true` | `true` or `false` |
+| `pre_rebase_takeover_seconds` | `1200` | non-negative integer |
+| `pre_rebase_overlap_enabled` | `true` | `true` or `false`; pre-rebase the batch behind the next one onto the next batch's pre-rebased chain while that is prepared ([controller.md](controller.md), "Pre-rebase behind the next batch") |
 | `prepare_pre_rebased` | `true` | `true` or `false` |
+| `parallel_check_enabled` | `false` | `true` or `false` |
+| `early_staging_enabled` | `false` | `true` or `false` |
+| `early_staging_infrastructure_retries` | `1` | non-negative integer |
+| `attested_landing_enabled` | `false` | `true` or `false` |
 | `withdraw_emptied_at_adoption` | `true` | `true` or `false` ([reject-empty-commits.md](reject-empty-commits.md)) |
 | `infrastructure_failure_limit` | `5` | integer, at least 0; 0 disables the automatic backoff ([escalation.md](escalation.md)) |
 | `automatic_retry_seconds` | `1800` | integer, at least 0; below 60 counts as 60 |
 | `automatic_retry_max_seconds` | `14400` | integer, at least 0 |
 | `escalation_alert_seconds` | `86400` | integer, at least 0 |
+| `repair_stall_checkpoints` | `3` | integer, at least 0; 0 disables stalled-repair detection ([escalation.md](escalation.md), "Stalled repair") |
+| `repair_stall_releases` | `4` | integer, at least 0; 0 disables stalled-repair detection from identical releases ([escalation.md](escalation.md), "Stalled repair") |
+| `repair_stall_retry_seconds` | `1800` | integer, at least 0; below 60 counts as 60 |
+| `repair_stall_retry_max_seconds` | `14400` | integer, at least 0 |
+| `head_progress_alert_seconds` | `10800` | integer, at least 0; 0 disables the head-progress alert |
 | `emergency_enabled` | `false` | `true` or `false`; accept `bors emergency` requests (below, after Rebuilding the head) |
 | `emergency_evict` | `false` | `true` or `false`; let the emergency batch take the head from a running head that is neither about to land nor publishing its final oleans |
 | `forgejo_placement_enabled` | `true` | `true` or `false`; `false` keeps waiting Forgejo inputs out of insertion while Forgejo is unavailable ([mixed-sources.md](mixed-sources.md), "Landing GitHub work while Forgejo is unavailable") |
 | `forgejo_recent_listing` | `true` | `true` or `false`; between full Forgejo listings, list the open Forgejo PRs updated since the last listing on every pass ([mixed-sources.md](mixed-sources.md)) |
 | `forgejo_recheck_seconds` | `21600` | integer, at least 0; a settled Forgejo PR whose listed facts are unchanged is evaluated again this long after its last attempt ([mixed-sources.md](mixed-sources.md)) |
 | `control_lane_enabled` | `false` | `true` or `false`; stage GitHub control-file PRs in their own lane batch ([mixed-sources.md](mixed-sources.md), "The control-file lane") |
+| `sprint_label` | empty | text; while set, only PRs carrying this label enter batches, and setting it dissolves the open batches (below, "Sprint mode"); empty is normal batching |
 
 Escalations (the start and end of an infrastructure backoff) are sent as Zulip direct messages when
 `TAUCETI_QUEUE_ZULIP_CONFIG` in `~/.config/tauceti-queue/environment` names a mode-0600 bot
-configuration file; see [escalation.md](escalation.md), "Alerts and notifications".
+configuration file; see [escalation.md](escalation.md), "Alerts and notifications". Progress
+alerts (a stalled repair, a head without progress) are journal-only until
+`TAUCETI_QUEUE_PROGRESS_ALERT_ZULIP_CONFIG` names a target ([escalation.md](escalation.md), "Stalled repair").
 
 
 ## Primary admission
@@ -1075,7 +1184,7 @@ admission_evidence_mode shadow`.
 `events` (slice 5) keeps the shadow and changes two things. Each evaluation reads the PR, its
 labels, every comment and the head's statuses with one GraphQL call
 (`GitHubAdapter.admission_snapshot_single`), takes the merge base and paths from the clone, and
-runs the same policy; self-tested membership and bump-guard reads stay live and are fenced again
+runs the same policy; self-tested bump-guard reads stay live and are fenced again
 afterwards. A PR whose read one response cannot complete (over 100 comments or labels), whose
 head commit does not match, or whose merge base the clone cannot vouch for takes the full read as
 before; `status.admission.snapshot_sources` counts both paths. And a commit status delivery
@@ -1248,6 +1357,33 @@ head's CI failed on a consequence of the old format; it is refused while the hea
 member carries agent edits, which a rebuild would discard. `POST /admin/retry-ci` stays the action for
 persistent infrastructure failures; automatic retries continue with capped backoff.
 
+### Sprint mode: batching only PRs with one label
+
+For a sprint on a set of PRs (all labelled, say, `grh`), the queue can batch only those PRs:
+
+```sh
+uv run tauceti-queue settings set sprint_label grh   # on
+uv run tauceti-queue settings set sprint_label ""    # off: normal batching
+```
+
+Setting the label dissolves every open batch (ordinary and control-file lane; not the emergency
+batch, nor a head the emergency batch evicted, which becomes the head again after it). Their members go back to waiting at their original age with their approvals kept and their
+repair edits discarded; their open
+tasks are superseded, claims released and CI runs cancelled; the journal has a `sprint-evicted` entry
+per batch and one `sprint-started`. The head is never touched and lands normally. From then on only
+waiting inputs whose PR carries the label (case-insensitive) enter batches; every other approved
+input keeps its approval and waits. Clearing the setting returns to normal batching with nothing to
+undo. Changing to another label dissolves the open batches again.
+
+The controller reads a PR's labels at approval, from `labeled`/`unlabeled` webhooks, and from every
+GitHub and Forgejo discovery listing, and keeps them on the waiting input (`inputs.labels`). Switching
+the sprint on requests a discovery listing at once, so labels added since approval are seen within
+one listing (a few minutes); a label added later is seen by the next webhook or listing. The
+listings are those of policy admission (`admission_source = "policy"`, as deployed); under the older
+eligibility poller only approval-time labels and webhooks are seen. The emergency lane is separate:
+an open emergency batch is kept, and `bors emergency` (with `emergency_evict` too) still lands any PR
+it is asked to, labelled or not.
+
 ### Landing a PR urgently: `bors emergency`, not an admin merge
 
 To land an approved PR ahead of the queue (a harness or staging fix, a broken `main`), a repository
@@ -1319,8 +1455,23 @@ age, inference holds and stall conditions, each beside its baseline value.
 Set `TAUCETI_QUEUE_CACHE_ROOT` identically for all colocated repair workers, for example
 `/home/operator/TauCetiQueue-data/repair-shared`, and pass that path to
 `services/queue/install-repair-cleanup.sh --cache-root PATH` along with every worker root.
-They share one `lake-cache` and its ownership lease, while credentials/configuration,
-worktrees, logs and task checkpoints stay in their separate worker roots. Tasks persist
+Every batch has a pool root of its own under it, `batches/<batch id>` (decision 202 a), with its
+`lake-cache`, Mathlib cache, download views and ownership lease: the build sandbox can write the
+pool, so a pool shared across batches would let one batch's code feed another batch's final
+verification. The colocated workers share a batch's pool when they work on the same batch, while
+credentials/configuration, worktrees, logs and task checkpoints stay in their separate worker
+roots. Without `TAUCETI_QUEUE_CACHE_ROOT` the batch pools are under the worker's own root. A new
+batch pool starts empty and is filled only by the worker's fetches from the public and repair
+caches and by the batch's own builds; `seeds.jsonl` beside the pool records the fetches into it for
+the attestation: each repair-cache restore, and with candidate-writable dependencies (no
+`TAUCETI_QUEUE_SEED_PACKAGES`) every fetch, Mathlib's `lake exe cache get` included, since such a
+fetch runs code candidate code may have written. Publication refuses a stage left as a link and
+copies any staged archive hard-linked into the pool, so the upload reads bytes no later build can
+write. A parked batch tree built from another pool (the
+shared pool before 202) is removed rather than adopted. Collection removes a batch's pool once the
+batch is `landed` or `removed` and no attempt or publisher holds it, and trims live idle ones like
+any other pool. The shared root's own `lake-cache` is used only by attempts bound before 202 and is
+collected as before. Tasks persist
 their selected cache root so a restart/configuration change cannot move an active attempt.
 Publishers receive that exact root in their spec. Fetches use disposable per-fetch
 views seeded by hardlinks to shared archives, then atomically transfer verified
@@ -1380,11 +1531,26 @@ are marked incomplete; missing telemetry never changes the checker verdict. Phas
 records survive worktree collection, so further checker optimization can be guided by
 measurements rather than inferred from one combined duration.
 
+### Seed the repair cache from an operator's build
+
+`tauceti-queue seed-outputs BUILD --batch N` publishes an operator's verified build (for example a
+Mathlib bump lead's complete build of the fixed tree) to the repair cache under its commit and lists that
+commit for batch N, so the batch's repair tasks and staging runs restore it (decision 298). It refuses,
+publishing nothing, unless BUILD is a committed checkout (at `--revision` when given) with a
+platform-independent layout, `lake build --no-build` passes there, the checkout is unchanged after
+Lake writes the output map into a private cache, and every output and archive matches its trace or name
+(`repair_outputs.damaged`). The upload is the repair publication's (`repair_upload.upload`, with the
+`TAUCETI_REPAIR_CACHE_*` settings of the repair units), and the service records the seed under the
+authenticated admin's login (`POST /admin/seed-outputs`, table `seeded_outputs`, journal
+`outputs-seeded`). `--dry-run` checks and stages only. Each run writes `seed.json` and its logs to a new
+directory under `~/TauCetiQueue-data/seeds/`. Seeded outputs never count toward an attestation: the
+controller refuses any verification pool that restored a seeded revision (`_pool_problem`).
+
 ### Overlap repair publication with verification
 
 With the default `TAUCETI_REPAIR_PUBLISH=after`, a green whole-library build freezes its
 output map and archive hardlinks before the remaining audit/lint checks start. A normal
-background publisher uploads the snapshot using stock `lake cache put-staged --rev=...`;
+background publisher uploads the snapshot for `--rev=...` as stock `lake cache put-staged` would, skipping artifacts already in the bucket;
 it does not depend on the live source tree or read a later checkout's Git revision.
 This applies to worker verification, clean preparation and the rebase agent's full-build
 helper. Snapshots require platform-independent root-package outputs and a fixed toolchain
@@ -1404,6 +1570,20 @@ crashed publishers' snapshots. Cache retention follows successful early manifest
 The upload receives the key only in its own environment. There is no staging polling,
 waiter or cross-service coordination. This gives uploads a head start; it does not
 guarantee a hit if publication remains slower than verification and staging setup.
+
+### Stream archives during the build
+
+The whole-library builds that write an output map (worker verification, the streaming first build and
+the parallel repair's final build) also upload each module's archive while they run
+(`repair_stream_publish`). Lake packs a module's `<hash>.ltar` into the batch pool as soon as the module
+is built, and one background thread uploads every archive written since the build started: a private
+copy, hashed with Lake's own hash, sent only when the hash is its name, through the host's upload
+record, a HEAD and a PUT, as publication does. Publication after the build then finds those archives in
+the record and sends little more than the map. Archives are inert until a map names them, and the map
+is still published only after a green build whose outputs all match their traces, so restores are
+unchanged. The stream never fails or delays the build: one chunk in flight, the publisher's niceness,
+errors logged to `tasks/<id>/logs/stream-publish.log`, and it gives up after five failed passes in a
+row. `TAUCETI_REPAIR_STREAM_PUBLISH=off` turns it off.
 
 The [mixed-source queue configuration](mixed-sources.md) adds an explicit,
 default-disabled Forgejo input to the existing queue. It documents observation,

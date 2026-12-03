@@ -137,6 +137,37 @@ the browser-login SQLite database into the read-only round mount; Kiro receives
 a private, writable copy inside the disposable container. Other provider
 credentials do not cross the boundary.
 
+## Antigravity (`agy`)
+
+`--agent agy` runs in Bubble too, with the same exact-model access check as
+host mode. TauCeti mounts the host Linux ELF `agy` binary read-only into the
+container and allowlists only Antigravity's three Cloud Code / Jetski
+inference endpoints (`daily-cloudcode-pa.googleapis.com`,
+`cloudcode-pa.googleapis.com`, `jetski-webchannel.googleapis.com`) with
+`--allow-domain`. Neither `oauth2.googleapis.com` nor `www.googleapis.com`,
+nor host D-Bus sockets, personal conversations, or other providers' credentials
+enter the container.
+
+On Linux, the operator's real OAuth token stays strictly in host memory: a
+host-side Unix-socket proxy terminates TLS for `CONNECT oauth2.googleapis.com:443`
+using an ephemeral per-round CA (private keys deleted from disk immediately
+after loading), validates a per-round placeholder `refresh_token`, substitutes
+the real `refresh_token` on the host, and returns only short-lived access
+tokens. It also handles strictly read-only `GET /oauth2/v2/userinfo` calls on
+`www.googleapis.com:443` for `agy`'s eligibility check while rejecting all other
+`www.googleapis.com` endpoints (including Drive uploads). On macOS and other
+non-Linux hosts (where virtio-fs cannot pass Unix sockets into the VM), the
+host keeps the same `refresh_token` and `/token` + `userinfo` policy in memory
+and serves it over a per-round file-mailbox RPC (`inbox:rw` and `outbox:ro`)
+paired with an in-container ephemeral-CA TLS bridge, deleting transient
+access-token replies immediately after delivery. Neither `refresh_token` nor
+allowlist entries for `oauth2.googleapis.com` or `www.googleapis.com` enter the
+container on any platform.
+For authoring sessions, a `PreToolUse` hook (`agy_oauth_proxy.py scrub-hook`)
+strips proxy and CA environment variables from child commands (`lake`, `curl`,
+etc.), while Bubble reviews rely on `TauCetiReview`'s kernel Landlock +
+seccomp-BPF `PreToolUse` sandbox when `TAUCETI_AGY_DISABLE_INNER_SANDBOX=1`.
+
 ## macOS Claude credentials
 
 On macOS, Claude Code keeps its credentials in the login Keychain rather than in

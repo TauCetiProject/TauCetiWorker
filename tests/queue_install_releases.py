@@ -8,6 +8,9 @@ the fake repair worker writes the `worker.json` heartbeat a started worker write
 `tauceti-queue status` answers from the baked revision of the controller process's directory.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import re
@@ -16,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -124,6 +128,7 @@ esac
 case "$*" in
   *"check-config --print content_clone"*) echo "$HOME/content" ;;
   *"check-config --print repository"*) echo "TauCetiProject/TauCeti" ;;
+  *"check-config --print database"*) echo "$HOME/TauCetiQueue-data/queue.sqlite3" ;;
   *"status"*"--expect-revision"*)
     expected="${*: -1}"
     pid="$(cat "$FAKE_SYSTEMD/tauceti-queue.service.pid")"
@@ -190,7 +195,10 @@ class Releases(unittest.TestCase):
         (self.home / "content/HEAD").write_text("")
         (self.home / "TauCetiQueue-data/monitoring").mkdir(parents=True)
         (self.home / "TauCetiQueue-data/monitoring/token").write_text("")
-        (self.home / "TauCetiQueue-data/queue.sqlite3").write_text("")
+        # the controller's database with its real schema and no records
+        from tauceti_queue.store import Store
+
+        Store(str(self.home / "TauCetiQueue-data/queue.sqlite3")).close()
         self.releases = self.home / "TauCetiQueue-releases"
 
     # --- helpers ---------------------------------------------------------------------------------
@@ -296,8 +304,11 @@ class Releases(unittest.TestCase):
         [repair_release] = self.release_dirs(self.first)
         repair_pid = self.pid("tauceti-queue-repair.service")
         second = self.commit("second")
+        removed = self.home / "TauCetiQueue-data/forgejo-claims-removed.txt"
         self.run_script("install-monitoring.sh", "--wait", "0")
         [monitoring_release] = self.release_dirs(second)
+        # the claims-writers removal list is seeded once and then belongs to the maintainers
+        self.assertIn("\ntauceti-team-sync\n", removed.read_text())
         for unit in (
             "tauceti-queue-monitoring.service",
             "tauceti-queue-task-activity.service",
@@ -314,6 +325,9 @@ class Releases(unittest.TestCase):
         # the installer's own uv calls never resync a built release
         calls = (self.state / "uv-calls").read_text().splitlines()
         self.assertTrue(all("UV_NO_SYNC=1" in c for c in calls if " run " in f" {c.split(' ', 2)[2]} "), calls)
+        removed.write_text("mallory\n")
+        self.run_script("install-monitoring.sh", "--wait", "0")
+        self.assertEqual(removed.read_text(), "mallory\n")
 
     def test_controller_install_verifies_status_and_moves_the_backup_with_it(self):
         self.old_layout()
@@ -430,6 +444,122 @@ class Releases(unittest.TestCase):
         [release] = self.release_dirs(second)
         self.assertEqual(self.cwd("tauceti-queue-repair@2.service"), str(release))
 
+    def holding_worker(self, unit="tauceti-queue-repair@2.service", root="repair-2"):
+        """Make the running fake worker advertise a claim hold, as serve's heartbeat does; return its
+        heartbeat path and the hold file it names."""
+        heartbeat = self.home / "TauCetiQueue-data" / root / "worker.json"
+        hold = heartbeat.parent / "claim-hold.json"
+        beat = json.loads(heartbeat.read_text())
+        self.assertEqual(beat["pid"], self.pid(unit))
+        heartbeat.write_text(json.dumps({**beat, "claim_hold": str(heartbeat.parent / "claim-hold.lock")}))
+        self.env["TAUCETI_INSTALL_HOLD_POLL"] = "1"
+        return heartbeat, hold
+
+    def test_when_idle_restarts_only_after_the_worker_confirms_the_hold(self):
+        """The installer holds new claims and restarts only once worker.json echoes its token and the
+        queue shows no claim: a claim taken just before the hold landed is waited for, not cut off."""
+        import sqlite3
+
+        self.run_script("install-repair.sh", "--instance", "2", "--wait", "10")
+        unit = "tauceti-queue-repair@2.service"
+        pid = self.pid(unit)
+        second = self.commit("second")
+        heartbeat, hold = self.holding_worker()
+        self.claims()
+        seen: dict = {}
+
+        def worker():
+            """The running worker: it has just claimed when the hold appears, so it confirms the hold
+            only after that task ends, and the queue then releases the claim."""
+            deadline = time.monotonic() + 60
+            while not hold.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            token = json.loads(hold.read_text())["token"]
+            seen["token"] = token
+            with sqlite3.connect(self.home / "TauCetiQueue-data/queue.sqlite3") as db:
+                db.execute(
+                    "INSERT INTO claims (operation, worker, task_id, expires_at, released_at)"
+                    " VALUES ('repair', 'repair-2@host', 8, ?, NULL)",
+                    (time.time() + 900,),
+                )
+            time.sleep(2.5)
+            seen["pid_before_ack"] = self.pid(unit)
+            beat = json.loads(heartbeat.read_text())
+            heartbeat.write_text(json.dumps({**beat, "state": "held", "hold": token}))
+            time.sleep(2.5)
+            seen["pid_while_claimed"] = self.pid(unit)
+            with sqlite3.connect(self.home / "TauCetiQueue-data/queue.sqlite3") as db:
+                db.execute("UPDATE claims SET released_at = ? WHERE task_id = 8", (time.time(),))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        log = self.run_script("install-repair.sh", "--instance", "2", "--when-idle", "--wait", "10")
+        thread.join(10)
+        self.assertEqual(seen["pid_before_ack"], pid, "not restarted before the worker confirmed the hold")
+        self.assertEqual(seen["pid_while_claimed"], pid, "not restarted while the worker held a claim")
+        self.assertIn(f"holding new claims for {unit}", log)
+        self.assertIn("it has not confirmed the hold yet", log)
+        self.assertIn("repair-2@host holds claim", log)
+        self.assertIn(f"{unit} confirms the hold and holds no claim", log)
+        self.assertIn("lifted the hold", log)
+        self.assertNotEqual(self.pid(unit), pid)
+        [release] = self.release_dirs(second)
+        self.assertEqual(self.cwd(unit), str(release))
+        self.assertFalse(hold.exists(), "the hold is lifted after the restart")
+
+    def test_when_idle_timeout_lifts_a_hold_the_worker_never_confirmed(self):
+        self.run_script("install-repair.sh", "--instance", "2", "--wait", "10")
+        unit = "tauceti-queue-repair@2.service"
+        pid = self.pid(unit)
+        self.commit("second")
+        _, hold = self.holding_worker()
+        self.claims()
+        log = self.run_script("install-repair.sh", "--instance", "2", "--when-idle", "--idle-timeout", "3", expect=3)
+        self.assertIn("it has not confirmed the hold yet (worker.json shows state idle)", log)
+        self.assertIn("was not restarted", log)
+        self.assertEqual(self.pid(unit), pid)
+        self.assertFalse(hold.exists(), "the worker resumes claiming when the installer gives up")
+
+    def test_when_idle_waits_for_another_installers_hold(self):
+        """Two installers never share a hold: the second waits for the first's lock to end."""
+        import fcntl
+
+        self.run_script("install-repair.sh", "--instance", "2", "--wait", "10")
+        unit = "tauceti-queue-repair@2.service"
+        pid = self.pid(unit)
+        self.commit("second")
+        self.holding_worker()
+        self.claims()
+        with open(self.home / "TauCetiQueue-data/repair-2/claim-hold.lock", "a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            log = self.run_script(
+                "install-repair.sh", "--instance", "2", "--when-idle", "--idle-timeout", "2", expect=3
+            )
+        self.assertIn("another installer holds new claims", log)
+        self.assertIn("was not restarted", log)
+        self.assertEqual(self.pid(unit), pid)
+
+    def test_when_idle_holds_claims_for_a_unit_with_no_running_process(self):
+        """A worker systemd starts during the wait runs the installed release and finds the hold."""
+        self.run_script("install-repair.sh", "--instance", "2", "--wait", "10")
+        unit = "tauceti-queue-repair@2.service"
+        pid = self.pid(unit)
+        (self.state / f"{unit}.pid").unlink()  # systemd reports no MainPID
+        os.kill(pid, signal.SIGKILL)
+        self.commit("second")
+        self.claims()
+        log = self.run_script("install-repair.sh", "--instance", "2", "--when-idle", "--wait", "10")
+        self.assertIn(f"holding new claims for {unit}", log)
+        self.assertIn(f"{unit} holds no claim", log)
+        self.assertIn("lifted the hold", log)
+        self.assertFalse((self.home / "TauCetiQueue-data/repair-2/claim-hold.json").exists())
+
+    def test_when_idle_warns_that_a_worker_without_holds_is_best_effort(self):
+        self.run_script("install-repair.sh", "--instance", "2", "--wait", "10")
+        self.claims()
+        log = self.run_script("install-repair.sh", "--instance", "2", "--when-idle", "--wait", "10")
+        self.assertIn("predates claim holds", log)
+
     def test_when_idle_needs_a_restart_and_a_readable_database(self):
         log = self.run_script("install-repair.sh", "--when-idle", "--no-restart", expect=1)
         self.assertIn("exclusive", log)
@@ -437,6 +567,87 @@ class Releases(unittest.TestCase):
         log = self.run_script("install-repair.sh", "--when-idle", expect=1)
         self.assertIn("does not exist", log)
         self.assertFalse(self.releases.exists())
+
+    def controller_replay(self):
+        """The controller's database (its real schema) while the controller replays a chain: an
+        unreleased claim of worker `controller` (services/queue/safepoint.py). Returns the store."""
+        from tauceti_queue.store import Store
+
+        path = self.home / "TauCetiQueue-data/queue.sqlite3"
+        path.unlink()
+        store = Store(str(path))
+        self.addCleanup(store.close)
+        store.insert(
+            "claims",
+            batch_id=4,
+            batch_version=1,
+            operation="rebase",
+            worker="controller",
+            token="t",
+            starting_tip="t" * 40,
+            created_at=time.time(),
+            expires_at=time.time() + 900,
+        )
+        return store
+
+    def test_controller_install_waits_for_a_safe_point_and_changes_nothing_when_none_comes(self):
+        self.old_layout()
+        pid = self.pid("tauceti-queue.service")
+        unit = (self.units / "tauceti-queue.service").read_text()
+        self.controller_replay()
+        self.env["TAUCETI_QUEUE_SAFEPOINT_INTERVAL"] = "0.2"
+        log = self.run_script("install.sh", "--safepoint-timeout", "1", "--wait", "5", expect=3)
+        self.assertIn("waiting for a safe point to restart the controller", log)
+        self.assertIn("busy: controller replay: claim 1 (rebase) on batch 4", log)
+        self.assertEqual(log.count("busy: controller replay"), 1, "an unchanged state is printed once")
+        self.assertIn("no safe point within 1s; tauceti-queue.service was not restarted", log)
+        self.assertEqual(self.pid("tauceti-queue.service"), pid)
+        self.assertEqual((self.units / "tauceti-queue.service").read_text(), unit)
+        # a running controller whose database cannot be found is not at a safe point either
+        (self.home / "TauCetiQueue-data/queue.sqlite3").unlink()
+        log = self.run_script("install.sh", "--safepoint-timeout", "1", "--wait", "5", expect=3)
+        self.assertIn("unknown: no queue database at", log)
+        self.assertEqual(self.pid("tauceti-queue.service"), pid)
+
+    def test_controller_install_restarts_once_the_safe_point_comes(self):
+        self.old_layout()
+        pid = self.pid("tauceti-queue.service")
+        store = self.controller_replay()
+        self.env["TAUCETI_QUEUE_SAFEPOINT_INTERVAL"] = "0.2"
+
+        def release_the_claim():
+            # once the installer has reported the wait
+            deadline = time.time() + 60
+            calls = self.state / "uv-calls"
+            while time.time() < deadline and not (calls.exists() and "--print database" in calls.read_text()):
+                time.sleep(0.1)
+            time.sleep(1)
+            store.update("claims", {"id": 1}, released_at=time.time(), release_reason="done")
+
+        thread = threading.Thread(target=release_the_claim)
+        thread.start()
+        try:
+            log = self.run_script("install.sh", "--wait", "5")
+        finally:
+            thread.join()
+        self.assertIn("busy: controller replay", log)
+        self.assertIn("safe point: nothing in flight", log)
+        [release] = self.release_dirs(self.first)
+        self.assertNotEqual(self.pid("tauceti-queue.service"), pid)
+        self.assertEqual(self.cwd("tauceti-queue.service"), str(release))
+
+    def test_no_safepoint_restarts_at_once_and_no_restart_never_waits(self):
+        self.old_layout()
+        self.controller_replay()
+        log = self.run_script("install.sh", "--no-restart", "--wait", "1", expect=2)
+        self.assertNotIn("safe point", log)
+        pid = self.pid("tauceti-queue.service")
+        log = self.run_script("install.sh", "--no-safepoint", "--wait", "5")
+        self.assertIn("--no-safepoint: restarting without waiting for a safe point", log)
+        self.assertNotIn("busy:", log)
+        self.assertNotEqual(self.pid("tauceti-queue.service"), pid)
+        log = self.run_script("install.sh", "--safepoint-timeout", "soon", expect=1)
+        self.assertIn("--safepoint-timeout takes a number of seconds", log)
 
     def test_repair_workers_run_in_the_low_priority_slice(self):
         """Every repair unit the installer writes runs niced, at the lowest best-effort IO priority and in tauceti-repair.slice, below
@@ -466,6 +677,7 @@ class Releases(unittest.TestCase):
         self.run_script("install-monitoring.sh", "--wait", "0")
         monitoring_pid = self.pid("tauceti-queue-monitoring.service")
         (self.home / ".config/tauceti-queue/security-audit-zulip.json").write_text("{}")
+        (self.home / ".config/tauceti-queue/security-audit-anthropic-api-key").write_text("key")
         (self.home / ".config/tauceti-security-audit").mkdir(exist_ok=True)
         for name in ("github-app.json", "github-private-key.pem"):
             (self.home / ".config/tauceti-security-audit" / name).write_text("{}")
@@ -499,6 +711,7 @@ class Releases(unittest.TestCase):
 
     def test_security_audit_drop_in_is_refused(self):
         (self.home / ".config/tauceti-queue/security-audit-zulip.json").write_text("{}")
+        (self.home / ".config/tauceti-queue/security-audit-anthropic-api-key").write_text("key")
         (self.home / ".config/tauceti-security-audit").mkdir(exist_ok=True)
         for name in ("github-app.json", "github-private-key.pem"):
             (self.home / ".config/tauceti-security-audit" / name).write_text("{}")
@@ -640,11 +853,16 @@ class CloneMaintenance(unittest.TestCase):
         env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid"}
         env.update(GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
         self.env = env
-        subprocess.run(["git", "init", "-q", str(self.clone)], check=True, env=env)
+        # A commit may start a detached automatic maintenance, which takes and then removes
+        # objects/maintenance.lock behind the test (and counts as a maintenance run) whenever it is
+        # slow to finish, as on a loaded CI runner. The fixture's own commits never start one.
+        quiet = {**env, "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false"}
+        quiet.update(GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0")
+        subprocess.run(["git", "init", "-q", str(self.clone)], check=True, env=quiet)
         for index in range(3):
             (self.clone / f"f{index}").write_text(f"{index}\n")
-            subprocess.run(["git", "-C", str(self.clone), "add", "-A"], check=True, env=env)
-            subprocess.run(["git", "-C", str(self.clone), "commit", "-qm", str(index)], check=True, env=env)
+            subprocess.run(["git", "-C", str(self.clone), "add", "-A"], check=True, env=quiet)
+            subprocess.run(["git", "-C", str(self.clone), "commit", "-qm", str(index)], check=True, env=quiet)
             subprocess.run(["git", "-C", str(self.clone), "update-ref", f"refs/x/{index}", "HEAD"], check=True)
         self.lock = self.clone / ".git/objects/maintenance.lock"
 
@@ -664,7 +882,7 @@ class CloneMaintenance(unittest.TestCase):
         for _ in range(2):  # loose-objects packs them, and deletes the packed copies the next time
             result = self.run_script()
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.git("config", "maintenance.auto").strip(), "false")
+        self.assertEqual(self.git("config", "--local", "maintenance.auto").strip(), "false")
         self.assertIn("refs/x/2", (self.clone / ".git/packed-refs").read_text(), "pack-refs ran")
         self.assertEqual(self.git("count-objects", "-v").split("count: ")[1].split("\n")[0], "0", "loose-objects ran")
         self.assertFalse(self.lock.exists())

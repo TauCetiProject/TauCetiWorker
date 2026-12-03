@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Real Git evidence and speculative repair races, with no inference or network."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import subprocess
 import sys
@@ -252,6 +255,20 @@ class Planning(unittest.TestCase):
             ["TauCeti.Good"],
         )
 
+    def test_every_lean_import_form_is_an_import_edge(self):
+        header = (
+            "module\npublic import TauCeti.A\nmeta import TauCeti.B\npublic meta import TauCeti.C\n"
+            "import all TauCeti.D\nimport TauCeti.E\n"
+        )
+        expected = [f"TauCeti.{m}" for m in "ABCDE"]
+        self.assertEqual(admission_planning.imports(header), expected, "`import all` does not end the header")
+        self.assertEqual([admission_planning.IMPORT_LINE.match(line)[1] for line in header.splitlines()[1:]], expected)
+        for line in header.splitlines()[1:]:
+            grep = subprocess.run(
+                ["grep", "-E", "-e", admission_planning.IMPORT_LINE_ERE], input=line, text=True, capture_output=True
+            )
+            self.assertEqual(grep.returncode, 0, line)
+
     def test_budget_failure_keeps_known_paths_and_marks_unknown(self):
         self.repo.advance_main(
             {"TauCeti/A.lean": "def a := 0\n", "TauCeti/B.lean": "def b := 0\n", "TauCeti/C.lean": "def c := 0\n"}
@@ -473,6 +490,14 @@ class Planning(unittest.TestCase):
         self.assertFalse(self.controller.store.rows("inputs", {"state": "reserved"}))
         context = self.controller._state(f"admission_context:{self.controller._head()['id']}")
         self.assertFalse(context["complete"])
+
+    def test_prompt_tolerates_records_without_members(self):
+        context = {
+            "records": [{"kind": "import_component"}, {"kind": "cross_batch", "batch_id": 7}, {}],
+            "complete": True,
+        }
+        lines = admission_planning.prompt_lines(context)
+        self.assertEqual(sum(line.startswith("- Admission note") for line in lines), 3)
 
     def test_prompt_never_claims_a_prediction_is_a_failed_ci_verdict(self):
         self.assertFalse(any("admission.json" in line for line in admission_planning.prompt_lines(knowledge())))

@@ -10,10 +10,13 @@ from tauceti_tools.forge import ForgeError, Incomplete, RepositoryRef
 
 from .forgejo_reads import ForgejoReadSource
 
+# How long a posted label request counts as pending before a new verified round may ask again.
+LABEL_REQUEST_PENDING_SECONDS = 3600
+
 
 class ForgejoWorkerSource(ForgejoReadSource):
     supports_contest_reactions = False
-    supports_label_requests = False
+    supports_label_requests = True  # the queue applies an author's `self-tested` comment
     worker_capable = True
     supports_review_sandbox = False
 
@@ -29,10 +32,10 @@ class ForgejoWorkerSource(ForgejoReadSource):
         self.repo = self.repository.name
         self._mergeability_cache = {}
 
-    def resolve_mergeability(self, state, number, head):
+    def resolve_mergeability(self, state, number, head, *, shared=False):
         from .source_mergeability import resolve
 
-        return resolve(self, state, number, head)
+        return resolve(self, state, number, head, shared=shared)
 
     def validate_binding(self):
         row = self.api.repository(self.repository)
@@ -107,11 +110,20 @@ class ForgejoWorkerSource(ForgejoReadSource):
         return self._read("live_pull", [pr], lambda: self.api.pull(self.repository, pr), fresh=True, number=pr)
 
     def pr_list(self, fields, *, author=None, state="open"):
-        rows = self._read(
-            "pr_list",
-            [fields, author, state],
-            lambda: self.reader.pulls(self.repository, fields, state=state, author=author),
-        )
+        def fetch():
+            if list(fields) != ["number"] or author is not None or state != "open":
+                return self._fields_reader(fields).pulls(self.repository, fields, state=state, author=author)
+            # A roadmap round's baseline needs only numbers: the issue index lists them without
+            # the per-PR git work (head, base, diff stat) of a pull listing.
+            numbers = []
+            for batch in self.api.pages(f"repos/{self.repository.name}/issues?type=pulls&state=open"):
+                for row in batch:
+                    if not isinstance(row, dict) or type(row.get("number")) is not int or not row.get("pull_request"):
+                        raise Incomplete("issue index did not identify a PR")
+                    numbers.append(row["number"])
+            return [{"number": number} for number in dict.fromkeys(numbers)]
+
+        rows = self._read("pr_list", [fields, author, state], fetch)
         if rows is None:
             raise Incomplete("Forgejo PR listing is unavailable")
         return rows
@@ -131,7 +143,8 @@ class ForgejoWorkerSource(ForgejoReadSource):
         phrases = search_phrases(search)
         keyword = search_id(phrases) or next((p for p in phrases if p != MARKER_TAG), None)
         if keyword is None:
-            path = f"repos/{self.repository.name}/pulls?state=closed"
+            # Rows supply number, title, body, state, merged and base: no diff stat (`without_listing_stat`).
+            path = f"repos/{self.repository.name}/pulls?state=closed&stat=false"
         else:
             query = urllib.parse.urlencode({"type": "pulls", "state": "closed", "q": keyword})
             path = f"repos/{self.repository.name}/issues?{query}"
@@ -265,17 +278,54 @@ class ForgejoWorkerSource(ForgejoReadSource):
         self.invalidate_discovery()
         return True
 
+    def request_label(self, pr, name):
+        """Ask for `name` with a standalone comment as the PR's author; the queue's publisher applies it.
+
+        A contributor fleet's account has no write on Forgejo's pull-requests unit, so it cannot
+        label even its own PR. As on GitHub, the author asks in a comment instead (the queue reads
+        Forgejo's comment feed for it). False, posting nothing, unless this account is the author.
+        True, posting nothing again, when this account's newest request asks for it and is under
+        `LABEL_REQUEST_PENDING_SECONDS` old (an earlier round's, or its agent's, that the queue has
+        not applied yet); an older one may since have been answered and the label removed."""
+        actor = self.authenticated_actor()
+        row = self.live_pull(pr)
+        if actor is None or row is None or (row.get("user") or {}).get("id") != int(actor.principal.native_id):
+            return False
+        comments = self.issue_comments(pr, fresh=True)
+        if comments is None:
+            raise Incomplete("Forgejo PR comments are unavailable")
+        import time
+        from datetime import datetime
+
+        latest, posted = None, 0.0
+        for comment in comments:
+            if (comment.get("user") or {}).get("id") != row["user"]["id"]:
+                continue
+            for line in str(comment.get("body") or "").split("\n"):
+                if line.rstrip() in (name, "-" + name):
+                    latest = line.rstrip() == name
+                    try:
+                        posted = datetime.fromisoformat(
+                            str(comment.get("created_at")).replace("Z", "+00:00")
+                        ).timestamp()
+                    except ValueError:
+                        posted = 0.0
+        if latest and time.time() - posted < LABEL_REQUEST_PENDING_SECONDS:
+            return True
+        self.api.request("POST", f"repos/{self.repo}/issues/{int(pr)}/comments", {"body": name})
+        self.invalidate(pr)
+        return True
+
     def pull_for_head(self, owner, branch):
         """Fresh, unambiguous PR lookup for a branch published by a roadmap round."""
         if not owner or not branch:
             return None
         # Narrow discovery on the server; still verify its branch and owner below.
+        fields = ["number", "headRefName", "headRepositoryOwner"]
         rows = self._read(
             "pull_for_head",
             [owner, branch],
-            lambda: self.reader.pulls(
-                self.repository, ["number", "headRefName", "headRepositoryOwner"], state="open", head=branch
-            ),
+            lambda: self._fields_reader(fields).pulls(self.repository, fields, state="open", head=branch),
             fresh=True,
             cacheable=False,
         )
@@ -292,9 +342,33 @@ class ForgejoWorkerSource(ForgejoReadSource):
         return ""
 
     def rebase_requested(self, pr, head):
-        return False
+        return bool(self._recovery_request(pr, head))
 
     def rebase_request_body(self, pr, head):
+        body = self._recovery_request(pr, head)
+        # Do not silently truncate a diagnosis; the prompt can fetch the original request.
+        return body if len(body) <= 32768 else ""
+
+    def _recovery_request(self, pr, head):
+        """The newest trusted merge-queue recovery request for exactly this head, or ""."""
+        import re
+
+        from .source_identity import recovery_author_ids
+
+        trusted = recovery_author_ids()
+        if not trusted or not re.fullmatch(r"[0-9a-f]{40}", head or ""):
+            return ""
+        marker = f"<!--tauceti-rebase:v1 {head}-->"
+        for row in reversed(self.issue_comments(pr) or []):
+            author = (row.get("user") or {}).get("id")
+            body = row.get("body") or ""
+            if (
+                type(author) is int
+                and author in trusted
+                and body.startswith("Merge-queue recovery for head `")
+                and marker in body.splitlines()
+            ):
+                return body
         return ""
 
     def bump_repair_requested(self, pr, head):
@@ -340,19 +414,6 @@ class ForgejoWorkerSource(ForgejoReadSource):
     def api_jq(self, path, jq):
         result = self._gh(["api", path, "--jq", jq])
         return result.stdout.strip() if result.returncode == 0 else None
-
-    def ensure_stuck_issue(self, pr, reason, diagnostic=""):
-        # Use the originating PR conversation so an unavailable issue tracker cannot
-        # route a diagnostic to the same-numbered GitHub PR.
-        from tauceti_tools.forge_write import ForgejoWriter
-
-        marker = "<!--tauceti-worker-stuck-->"
-        comments = self.issue_comments(pr, fresh=True)
-        if comments is None or any(marker in row.get("body", "") for row in comments):
-            return
-        ForgejoWriter(self.api).comment(
-            self.repository, pr, marker + "\nWorker review requires attention. " + reason, pull=True
-        )
 
     def fresh_claim_age(self, comment_id, emoji="eyes"):
         return None

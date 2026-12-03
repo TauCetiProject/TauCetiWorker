@@ -8,13 +8,23 @@ version = "0.1.0"
 description = "Autonomous worker for the TauCetiProject/TauCeti Lean library"
 requires-python = ">=3.11"
 dependencies = [
-    "tauceti-review @ git+https://github.com/TauCetiProject/TauCetiReview@9f6561e2c2b86813b779de548cc49b6434fd8e58",
+    "tauceti-review @ git+https://github.com/TauCetiProject/TauCetiReview@692f602ea622a137a6371c6aa6e392e020343503",
     "tauceti-tools @ git+https://github.com/TauCetiProject/TauCetiTools@main",
     "rich>=13",
     "textual>=8,<9",
     "psutil>=7; sys_platform == 'darwin'",
     "cryptography>=42",
+    "anthropic>=2.12,<3",
 ]
+
+# The TauCetiTools commit Worker CI tests against. CI runs `.github/scripts/tools-pin.sh apply`,
+# which points the dependency above at it, so a TauCetiTools merge cannot change Worker CI's
+# verdict; `.github/scripts/tools-pin.sh bump` opens the pull request that moves it to Tools main.
+# Production installs (services/queue/install*.sh, TauCetiFleet's worker runtimes and the Docker
+# image) deliberately keep following TauCetiTools main: the shared CI harness and TauCeti's
+# workflows run Tools main, and the queue's admission and result checks must agree with them.
+[tool.tauceti-ci]
+tools-rev = "594cf9570aed44db53b1d65565bb9f454e78cd51"
 
 [project.scripts]
 tauceti = "tauceti_worker.cli:cli_main"

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import concurrent.futures
 import contextlib
 import json
@@ -21,6 +24,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from fixtures.usage_supervisor_retire import retire_usage_supervisor
+
 from tauceti_worker import agents, loop, work_units
 from tauceti_worker.budget import Budget, BudgetError, admission_pause, process_identity
 from tauceti_worker.claude_api import ClaudeAPIContext, configure_api
@@ -28,7 +33,7 @@ from tauceti_worker.cli import build_parser
 from tauceti_worker.config import AdmissionUnavailable
 from tauceti_worker.constants import PROGRESS_ERROR_KEY
 from tauceti_worker.survey import Counters
-from tauceti_worker.usage_lifecycle import alive, durable, identity
+from tauceti_worker.usage_lifecycle import alive, identity
 from tauceti_worker.usage_supervisor import read_lifecycle
 from tauceti_worker.worker_manager import WorkersError, WorkerSpec
 
@@ -455,6 +460,8 @@ if sys.argv[1:3] == ['auth', 'status']:
     print(json.dumps({'authMethod': 'api_key'}))
     sys.exit(0)
 print(json.dumps({'type': 'system', 'subtype': 'init', 'pid': os.getpid()}), flush=True)
+if os.environ.get('FAKE_STARTED'):
+    pathlib.Path(os.environ['FAKE_STARTED']).touch()
 time.sleep(float(os.environ.get('FAKE_DELAY', '0')))
 if os.environ.get('FAKE_CRASH'):
     sys.exit(1)
@@ -478,6 +485,8 @@ time.sleep(float(os.environ.get('FAKE_POST_RESULT_DELAY', '0')))
                 "ANTHROPIC_API_KEY": "fake-api-key",
                 "CLAUDE_CODE_OAUTH_TOKEN": "subscription-token",
                 "TAUCETI_API_WAIT": "0",
+                # These refusals check the round's exit, not the shim's hold for capacity to reopen.
+                "TAUCETI_CAPACITY_HOLD_SECONDS": "0",
             },
         )
         self.env.start()
@@ -487,14 +496,7 @@ time.sleep(float(os.environ.get('FAKE_POST_RESULT_DELAY', '0')))
     def tearDown(self):
         # This fixture starts a detached singleton. Retire it before deleting
         # its files, otherwise its heartbeat can race TemporaryDirectory cleanup.
-        ready = self.root / "budget/usage-supervisor.json"
-        if ready.exists():
-            owner = json.loads(ready.read_text())["owner"]
-            durable(ready.with_name("usage-supervisor-retire.json"), dict(owner=owner, at=time.time()))
-            deadline = time.monotonic() + 5
-            while alive(owner) and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertFalse(alive(owner), "test usage supervisor did not retire")
+        self.assertTrue(retire_usage_supervisor(self.root / "budget"), "test usage supervisor did not retire")
         self.env.stop()
         self.tmp.cleanup()
 
@@ -738,7 +740,6 @@ time.sleep(float(os.environ.get('FAKE_POST_RESULT_DELAY', '0')))
     @unittest.skipUnless(sys.platform == "linux", "Linux process group crash fixture")
     def test_supervisor_survives_bridge_and_shim_sigkill_without_finally(self):
         from tauceti_worker.usage_accounting import read_usage
-        from tauceti_worker.usage_lifecycle import alive
 
         os.environ["FAKE_EVENTS"] = json.dumps(
             [
@@ -835,7 +836,6 @@ with ClaudeAPIContext("crash-fixture", "fix"):
         self.assertEqual(Decimal(self.budget.snapshot()["spent"]), 0)
 
     def test_admission_restarts_a_supervisor_lost_mid_context(self):
-        from tauceti_worker.usage_lifecycle import alive
 
         with ClaudeAPIContext("worker1", "fix") as context:
             owner = json.loads((self.root / "budget/usage-supervisor.json").read_text())["owner"]
@@ -900,10 +900,21 @@ with ClaudeAPIContext("crash-fixture", "fix"):
             self.assertTrue(list(namespace.glob("*.json")))
 
     def test_finished_sessions_never_cut_off_on_balance_change(self):
-        os.environ["FAKE_DELAY"] = "0.6"
+        os.environ["FAKE_DELAY"] = "3"
         os.environ["FAKE_COST"] = "150"
+        started = self.root / "native-started"
+        os.environ["FAKE_STARTED"] = str(started)
+
+        def cut_funding_once_running():
+            # After admission, not after a fixed delay that a loaded runner can spend just starting
+            # the wrapper, which would test a denial instead.
+            deadline = time.monotonic() + 120
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.budget.configure(set_grant=0, rate=0)
+
         with ClaudeAPIContext("worker1", "fix"):
-            thread = threading.Thread(target=lambda: (time.sleep(0.3), self.budget.configure(set_grant=0, rate=0)))
+            thread = threading.Thread(target=cut_funding_once_running)
             thread.start()
             result = self.run_claude()
             thread.join()
@@ -992,7 +1003,7 @@ with ClaudeAPIContext("crash-fixture", "fix"):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertGreaterEqual(count, 2, "exercise both a short ledger write and its failure")
         self.assertTrue(self.budget.ledger.read_bytes().startswith(good))
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 60
         while Decimal(self.budget.snapshot()["spent"]) < 20 and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(Decimal(self.budget.snapshot()["spent"]), 20)
@@ -1003,7 +1014,7 @@ with ClaudeAPIContext("crash-fixture", "fix"):
             result = self.run_claude()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.budget.ledger.write_bytes(good)
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 60
         while Decimal(self.budget.snapshot()["spent"]) < 30 and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(Decimal(self.budget.snapshot()["spent"]), 30)
@@ -1237,7 +1248,10 @@ with ClaudeAPIContext("crash-fixture", "fix"):
         self.assertIn("cooldown", self.budget.admit("second", "second", "opus", "fix")["reason"])
 
     def test_denial_never_waits_inside_round_even_for_loop_worker(self):
-        with patch.dict(os.environ, {"TAUCETI_API_WAIT": "1", "FAKE_DELAY": "0.5"}):
+        # The holder keeps its reservation for 10 s. A denial that waited for it would return only
+        # after the holder exits; the bound is the holder still running, not a wall-clock limit that
+        # a loaded CI runner can exceed just starting the wrapper.
+        with patch.dict(os.environ, {"TAUCETI_API_WAIT": "1", "FAKE_DELAY": "10"}):
             with ClaudeAPIContext("worker1", "fix"):
                 proc = subprocess.Popen(
                     ["claude", "-p", "hello", "--model", "opus", "--output-format", "stream-json"],
@@ -1246,10 +1260,9 @@ with ClaudeAPIContext("crash-fixture", "fix"):
                     text=True,
                 )
                 self.assertIn('"init"', proc.stdout.readline())
-                started = time.monotonic()
                 denied = self.run_claude()
                 self.assertEqual(denied.returncode, 75, denied.stderr)
-                self.assertLess(time.monotonic() - started, 1)
+                self.assertIsNone(proc.poll(), "the denial waited for the holder's reservation")
                 proc.communicate()
                 self.assertEqual(proc.returncode, 0)
         self.assertEqual(Decimal(self.budget.snapshot()["spent"]), 10)
