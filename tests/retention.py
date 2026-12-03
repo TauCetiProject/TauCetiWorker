@@ -1430,7 +1430,15 @@ print('{"result":"kept on protocol stdout"}', flush=True)
         argv, kwargs = popen.call_args.args[0], popen.call_args.kwargs
         self.assertEqual(
             argv[-7:],
-            ["tauceti_worker", "cleanup", "--all-data-roots", "--max-seconds", "900", "--fallback-marker", str(marker)],
+            [
+                "tauceti_worker",
+                "cleanup",
+                "--all-data-roots",
+                "--max-seconds",
+                str(retention.TIMER_SECONDS),
+                "--fallback-marker",
+                str(marker),
+            ],
         )
         if shutil.which("nice"):
             self.assertEqual(argv[:3], ["nice", "-n", "10"])
