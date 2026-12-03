@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """The actual source survey uses native IDs and never native build authority."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import dataclasses
 import importlib
 import json
@@ -459,7 +462,7 @@ class SharedIndexSurveys(unittest.TestCase):
         )
         return source_config(base, self.source)
 
-    def survey(self, *, numbers=(), seed=0, cfg=None):
+    def survey(self, *, numbers=(), seed=0, cfg=None, stages=("rebase", "fix", "review")):
         from tauceti_worker.review_state import ReviewState
         from tauceti_worker.source_survey import worker_survey
         from tauceti_worker.survey import Counters
@@ -475,7 +478,7 @@ class SharedIndexSurveys(unittest.TestCase):
                 roadmap="any",
                 skip=[],
                 deep=True,
-                stages=["rebase", "fix", "review"],
+                stages=list(stages),
                 numbers=numbers,
                 count_all_roadmaps=True,
             )
@@ -513,6 +516,83 @@ class SharedIndexSurveys(unittest.TestCase):
         result = self.survey(seed=3, cfg=self.peer("peer"))
         self.assertEqual(self.detail, [], "the first survey refreshed the index for the host")
         self.assertEqual({c.pr for c in result.needs_fix.actionable}, {n for n in self.heads if n % 2})
+
+    def test_forgejo_pr_ci_gates_review_and_sends_our_red_prs_to_fix_ci(self):
+        from tauceti_worker import forgejo_builds
+
+        self.heads = {n: f"{n:040x}" for n in self.heads}
+        publisher, contributor = 9, 4
+        statuses = {
+            1: [("build", "failure", publisher)],  # ours, red: fix-ci
+            2: [("build", "success", publisher)],  # another author's, green: review
+            3: [("build", "success", contributor)],  # a contributor's own `build` counts for nothing
+            5: [("build", "pending", publisher)],  # still building
+            6: [("build", "failure", publisher)],  # another author's red PR: their fleet fixes it
+            7: [("build", "success", publisher), ("build", "failure", publisher)],  # the newest wins
+        }
+        reads = []
+
+        def read(repository, head):
+            number = int(head, 16)
+            reads.append(number)
+            return [
+                {
+                    "id": index + 1,
+                    "context": context,
+                    "status": state,
+                    "creator": {"id": actor},
+                    "created_at": "2026-11-25T00:00:00Z",
+                    "target_url": "https://github.com/o/r/actions/runs/1",
+                }
+                for index, (context, state, actor) in enumerate(statuses.get(number, []))
+            ]
+
+        self.api.statuses.side_effect = read
+        # The publisher's IDs alone (they also authenticate recovery requests) do not gate review.
+        with patch.dict("os.environ", TAUCETI_FORGEJO_RECOVERY_AUTHOR_IDS=str(publisher)):
+            self.assertEqual({c.pr for c in self.survey(seed=0).reviewable.actionable}, set(self.heads))
+            self.assertEqual(reads, [])
+        switched = {"TAUCETI_FORGEJO_RECOVERY_AUTHOR_IDS": str(publisher), "TAUCETI_FORGEJO_PR_CI": "1"}
+        with patch.dict("os.environ", switched):
+            result = self.survey(seed=0, stages=["rebase", "fix", "fix-ci", "review"])
+            self.assertEqual({c.pr for c in result.reviewable.actionable}, {2})
+            self.assertEqual({c.pr for c in result.red_ci.actionable}, {1, 7})
+            # The host's workers share the reads; a final verdict is kept for good.
+            reads.clear()
+            self.survey(seed=1, stages=["rebase", "fix", "fix-ci", "review"], cfg=self.peer("peer"))
+            self.assertEqual(reads, [])
+            # A verdict accepted from one publisher is not reused once another is trusted instead.
+            with patch.dict("os.environ", TAUCETI_FORGEJO_RECOVERY_AUTHOR_IDS="10"):
+                result = self.survey(seed=2, stages=["rebase", "fix", "fix-ci", "review"])
+                self.assertEqual({c.pr for c in result.reviewable.actionable}, set())
+        self.assertTrue((self.cfg.state / forgejo_builds.CACHE_FILE).exists())
+        # Without the publisher's identity the survey reviews without CI, as before.
+        reads.clear()
+        result = self.survey(seed=3)
+        self.assertEqual(reads, [])
+        self.assertEqual({c.pr for c in result.reviewable.actionable}, set(self.heads))
+
+    def test_every_forgejo_review_ranks_with_the_rereviews_whoever_authored_it(self):
+        from tauceti_worker.survey import LANDING_TIERS, landing_tier
+
+        # 1 and 2 were reviewed at an earlier head; 4's review at its current head errored; the rest
+        # were never reviewed. Odd PRs are this account's, even PRs another author's (a contributor
+        # fleet's).
+        self.reviewed = {1: "b" * 40, 2: "b" * 40, 4: self.heads[4]}
+        self.states = {4: {"style": "error"}}
+        result = self.survey(seed=0)
+        reviews = {c.pr: c for c in result.reviewable.actionable}
+        self.assertEqual(set(reviews), set(self.heads))
+        self.assertEqual({n for n, c in reviews.items() if c.native_review}, set(self.heads))
+        self.assertEqual({n for n, c in reviews.items() if c.rereview}, {1, 2})
+        tiers = {n: landing_tier("review", c) for n, c in reviews.items()}
+        self.assertEqual(tiers[3], tiers[1], "a first review of our own PR ranks with the re-reviews")
+        # Regression: another author's first review, and any review retried at the same head, sat in
+        # the tier after the fixes. A both-forge fleet always has a Forgejo fix left, so they were
+        # never offered.
+        self.assertEqual(tiers[6], tiers[1], "another author's first review ranks with the re-reviews")
+        self.assertEqual(tiers[4], tiers[1], "a retry at an errored head ranks with the re-reviews")
+        self.assertLess(max(tiers.values()), LANDING_TIERS["fix"])
 
     def test_changed_prs_are_read_again_and_owned_blocking_reviews_become_fixes(self):
         self.reviewed = {n: "a" * 40 for n in self.heads}
@@ -618,7 +698,8 @@ class SharedIndexSurveys(unittest.TestCase):
         self.api.pulls.side_effect = lambda *a, **k: [{**row, "mergeable": False} for row in listing(*a, **k)]
         checked = []
 
-        def resolve(source, state, number, head):
+        def resolve(source, state, number, head, *, shared):
+            self.assertTrue(shared, "a survey's check is advisory")
             checked.append(number)
             return "MERGEABLE"
 
@@ -629,7 +710,7 @@ class SharedIndexSurveys(unittest.TestCase):
             self.assertFalse(result.rebaseable.actionable)
             checked.clear()
             conflicting = {9}
-            resolve_conflicts = lambda source, state, number, head: (  # noqa: E731
+            resolve_conflicts = lambda source, state, number, head, shared: (  # noqa: E731
                 checked.append(number) or ("CONFLICTING" if number in conflicting else "MERGEABLE")
             )
             with patch.object(ForgejoWorkerSource, "resolve_mergeability", resolve_conflicts):
@@ -680,6 +761,46 @@ class SharedIndexSurveys(unittest.TestCase):
         result = self.survey(numbers=(2, 4, 6, 8, 10, 12))
         self.assertEqual(self.read_prs(), {2, 4, 6, 8, 10, 12})
         self.assertEqual({c.pr for c in result.reviewable.actionable}, {2, 4, 6, 8, 10, 12})
+
+
+class PriorityRefresh(unittest.TestCase):
+    def test_a_refresh_cut_short_still_reads_the_priority_labelled_prs(self):
+        import contextlib
+        import os
+
+        from tauceti_worker.source_survey import REFRESH_FAILURE_LIMIT, refresh_index
+
+        read = []
+
+        class Index:
+            thread_failures = set()
+
+            def current(self, number, contest=False):
+                return False
+
+            def refresh_lock(self, wait):
+                return contextlib.nullcontext(True)
+
+            def gh_meta(self, number):
+                read.append(number)
+                return SimpleNamespace(provenance="fetch_failed")  # every read fails: the refresh stops
+
+        entries = [
+            (
+                PRInfo(
+                    n, "a" * 40, "b", "o", "r", False, "MERGEABLE", "x", True, False, labels=("GRH",) * (n in (17, 23))
+                ),
+                frozenset({"review"}),
+            )
+            for n in range(1, 30)
+        ]
+        with patch.dict(os.environ, {"TAUCETI_PRIORITY_LABELS": "grh"}):
+            reads, deferred = refresh_index(Index(), entries)
+        # Both priority PRs are read first, and their failures do not end the refresh: the
+        # ordinary PRs after them still get the usual run of failures before it stops.
+        self.assertEqual(sorted(read[:2]), [17, 23])
+        self.assertEqual(reads, 2 + REFRESH_FAILURE_LIMIT)
+        self.assertEqual(deferred, len(entries) - reads)
 
 
 if __name__ == "__main__":

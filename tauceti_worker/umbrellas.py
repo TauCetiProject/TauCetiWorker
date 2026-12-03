@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import difflib
 import re
 import subprocess
 import tomllib
@@ -148,6 +149,77 @@ def umbrella_scope(gh, name: str | None, *, display: bool = False) -> UmbrellaRo
     if umbrella is None:
         return None
     return UmbrellaRound(umbrella, _scope(umbrella, roadmap_skip()))
+
+
+def umbrella_names(gh) -> list[str] | None:
+    """The names of the umbrella files in the roadmap repository, read like roadmap_areas reads the
+    areas; None when neither the snapshot nor the API answers (a missing directory is no umbrellas)."""
+    from .shared_repositories import borrowed_snapshot
+
+    try:
+        with borrowed_snapshot(ROADMAP, ttl=3600) as tree:
+            if tree:
+                folder = tree / UMBRELLA_DIR
+                return sorted(p.stem for p in folder.glob("*.toml") if p.is_file()) if folder.is_dir() else []
+    except (OSError, TimeoutError, subprocess.SubprocessError):
+        pass
+    out = gh.api_jq(
+        f"repos/{ROADMAP}/contents/{UMBRELLA_DIR}",
+        '.[] | select(.type == "file") | .name | select(endswith(".toml")) | rtrimstr(".toml")',
+    )
+    return None if out is None else sorted(out.splitlines())
+
+
+def close_names(name: str, known) -> list[str]:
+    """Up to three of `known` an operator may have meant by `name`: a match ignoring case, else the
+    nearest spellings."""
+    known = sorted(set(known))
+    return [k for k in known if k.lower() == name.lower()] or difflib.get_close_matches(name, known, n=3, cutoff=0.7)
+
+
+def unknown_roadmap(gh, name: str | None) -> str | None:
+    """Why `name`, a --roadmap-only value, cannot be used: it names neither a roadmap area nor an
+    umbrella. None when it does, when it is unset, all areas or auto, or when the lists cannot be read.
+
+    A worker must not run with such a name: the authoring agent tends to guess the roadmap meant and
+    label its pull requests with that one, while open-PR backpressure and the scoped survey count
+    the name as given and see none of them (TauCetiWorker issue 1164)."""
+    if name is None or name in ("", "any", "auto"):
+        return None
+    areas = roadmap_areas(gh)
+    if not areas or name in areas:
+        return None
+    names = umbrella_names(gh)
+    if names is None or name in names:
+        return None
+    # The lists above may come from a snapshot up to an hour old: confirm a miss against the API, so
+    # an area or umbrella merged since is not refused. A miss that cannot be confirmed is let through;
+    # every round checks again.
+    fresh = gh.api_jq(f"repos/{ROADMAP}/contents/{ROADMAP_DIR}", '.[] | select(.type=="dir") | .name')
+    if fresh is None or name in fresh.splitlines():
+        return None
+    if is_candidate(name) and gh.api_jq(f"repos/{ROADMAP}/contents/{UMBRELLA_DIR}/{name}.toml", ".type") == "file":
+        return None
+    areas = sorted(set(areas) | set(fresh.splitlines()))
+    close = close_names(name, [*areas, *names])
+    hint = f"did you mean {' or '.join(close)}?" if close else f"see the directories of {ROADMAP} and its umbrellas/"
+    return f"--roadmap-only {name!r} names no roadmap area or umbrella in {ROADMAP}; {hint}"
+
+
+def unknown_skips(gh, skip) -> str | None:
+    """A warning naming the --roadmap-skip entries that are not roadmap areas, or None when every
+    entry is one or the area list cannot be read. A stale entry is harmless, so this only warns."""
+    if not skip:
+        return None
+    areas = roadmap_areas(gh)
+    missing = [area for area in skip if areas and area not in areas]
+    if not missing:
+        return None
+    parts = []
+    for area in missing:
+        close = close_names(area, areas)
+        parts.append(f"{area} (did you mean {' or '.join(close)}?)" if close else area)
+    return f"--roadmap-skip names no roadmap area: {', '.join(parts)}; those entries skip nothing"
 
 
 def display_umbrella(gh) -> UmbrellaRound | None:

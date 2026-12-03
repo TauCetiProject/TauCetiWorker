@@ -20,15 +20,18 @@ import time
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # annotations only; importing at runtime would invert the layer order
     from .work_units import RoundOpts, Worker
 
-from . import build_caches
-from .config import Config, Die, NoProgress, log, warn_red
+from . import build_caches, claim_outage
+from .agy_oauth_proxy import AGY_OAUTH_NO_PROXY, AgyOAuthMailboxProxy, AgyOAuthProxy, start_agy_oauth_proxy
+from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
+    AGY_CMD,
     AUTHORING_DEFAULTS,
     CLAUDE_CMD,
     CODEX_AUTHORING_FALLBACK_MODEL,
@@ -82,6 +85,14 @@ def _validate_kiro_model_pin(model: str, source: str) -> str:
     """Reject Kiro's router anywhere an exact model id is required."""
     if model.lower().startswith("auto"):
         raise Die(f"Kiro model from {source} must be an exact model id, not the Auto router: {model!r}")
+    _reject_retired_opus(model, source)
+    return model
+
+
+def _validate_agy_model_pin(model: str, source: str) -> str:
+    """Reject Antigravity's auto router or retired Opus models anywhere an exact id is required."""
+    if model.lower().startswith("auto"):
+        raise Die(f"Antigravity model from {source} must be an exact model id, not Auto: {model!r}")
     _reject_retired_opus(model, source)
     return model
 
@@ -147,6 +158,8 @@ def resolve_authoring_profile(
         raise Die(f"authoring model for {provider} must not be empty")
     if provider == "kiro":
         _validate_kiro_model_pin(model, model_source)
+    elif provider == "agy":
+        _validate_agy_model_pin(model, model_source)
     elif provider == "claude":
         _reject_retired_opus(model, model_source)
     if effort and not re.fullmatch(r"[A-Za-z0-9._-]+", effort):
@@ -459,6 +472,156 @@ def validate_kiro_model_access(cfg: Config, profile: AuthoringProfile) -> Author
     return profile
 
 
+def _agy_auth_dir(home: Path) -> Path:
+    return home / ".gemini" / "antigravity-cli"
+
+
+def _agy_has_auth_files(agy_dir: Path) -> bool:
+    return _safe_exists(agy_dir / "antigravity-oauth-token") or _safe_exists(agy_dir / "jetski_state.pbtxt")
+
+
+def _write_agy_token_atomic(dst: Path, raw: str) -> None:
+    gem_dir = dst.parent.parent
+    gem_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(gem_dir, 0o700)
+    dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(dst.parent, 0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=dst.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(raw)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _ensure_isolated_agy_auth(home: Path) -> None:
+    """Lazy-seed Antigravity credentials into an isolated worker HOME without exposing real HOME."""
+    iso_agy = _agy_auth_dir(home)
+    marker = iso_agy / ".tauceti-creds-source"
+    if not _safe_exists(marker):
+        return
+    try:
+        marker_text = marker.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        marker_text = ""
+    src_dir = Path(marker_text) if marker_text else None
+    tok_dst = iso_agy / "antigravity-oauth-token"
+    if not _safe_exists(tok_dst):
+        copied = False
+        if src_dir is not None:
+            tok_src = src_dir / "antigravity-oauth-token"
+            try:
+                if _safe_exists(tok_src):
+                    raw = _parse_agy_token_json(tok_src.read_text(encoding="utf-8", errors="replace"))
+                    if raw is not None:
+                        _write_agy_token_atomic(tok_dst, raw)
+                        copied = True
+            except OSError:
+                pass
+        if not copied:
+            kr_tok = _agy_keyring_token()
+            if kr_tok is not None:
+                try:
+                    _write_agy_token_atomic(tok_dst, kr_tok)
+                except OSError:
+                    pass
+    if src_dir is not None:
+        for name in _AGY_STAGE_META_FILES:
+            dst = iso_agy / name
+            src = src_dir / name
+            if not _safe_exists(dst) and _safe_exists(src):
+                try:
+                    shutil.copyfile(src, dst)
+                    os.chmod(dst, 0o600)
+                except OSError:
+                    pass
+
+
+def agy_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for `agy` subprocesses, keeping isolated worker HOMEs clean."""
+    out = _without_usage_credentials(dict(os.environ if env is None else env))
+    agy_home = (out.get("TAUCETI_AGY_HOME") or "").strip()
+    cur_home = Path(out.get("HOME", os.path.expanduser("~")))
+    # An isolated worker home (isolate_home marks it with .tauceti-creds-source) always wins. On
+    # Linux it is $HOME; on macOS $HOME stays the operator's and only TAUCETI_AGY_HOME points at it,
+    # so an operator login in $HOME must not take over the worker's own credentials and config.
+    for home in (cur_home, *((Path(agy_home),) if agy_home else ())):
+        if _safe_exists(_agy_auth_dir(home) / ".tauceti-creds-source"):
+            _ensure_isolated_agy_auth(home)
+            out["HOME"] = str(home)
+            return out
+    # Otherwise an explicit TAUCETI_AGY_HOME always wins, as it does for the quota fingerprint, the
+    # Bubble seed and the reviewer, so every agy call uses one account. An override without a login
+    # fails closed instead of falling back to whatever account $HOME holds.
+    if agy_home:
+        out["HOME"] = agy_home
+    return out
+
+
+def _agy_model_ids(stdout: str) -> set[str]:
+    """Extract exact model ids from `agy models` text output.
+
+    `agy models` accepts only `-h`/`--help` (no `--output-format json`), and
+    `agy -p /model --output-format json` reports only the single default model.
+    """
+    ignored = {"id", "model", "models", "name", "available", "description", "alias", "default"}
+    found: set[str] = set()
+    for line in (stdout or "").splitlines():
+        s = line.strip()
+        if not s or s.endswith(":"):
+            continue
+        tok = s.split()[0]
+        if tok.lower() in ignored:
+            continue
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tok) and ("-" in tok or "." in tok or "/" in tok):
+            found.add(tok)
+    return found
+
+
+def validate_agy_model_access(cfg: Config, profile: AuthoringProfile) -> AuthoringProfile:
+    """Confirm that `agy models` advertises the exact pinned model without sending a prompt."""
+    if profile.provider != "agy":
+        return profile
+    _validate_agy_model_pin(profile.model, profile.model_source)
+    cfg.state.mkdir(parents=True, exist_ok=True)
+    env = agy_process_env(dict(os.environ))
+    raw_cmd = os.environ.get("TAUCETI_AGY_CMD")
+    base = shlex_split(raw_cmd if raw_cmd is not None else AGY_CMD) or ["agy"]
+    try:
+        result = subprocess.run(
+            [*base, "models"],
+            cwd=cfg.state,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=60,
+        )
+    except OSError as e:
+        raise NoProgress(f"Antigravity model-access check could not launch: {e}") from e
+    except subprocess.TimeoutExpired as e:
+        raise NoProgress("Antigravity model-access check timed out after 60s; not launching authoring") from e
+    if result.returncode != 0:
+        detail = ends(result.stderr or result.stdout or f"exit {result.returncode}", 1000)
+        raise NoProgress(f"Antigravity could not list this account's models: {detail}")
+    models = _agy_model_ids(result.stdout)
+    if not models:
+        raise NoProgress("Antigravity returned no model ids from `agy models`; not risking Auto")
+    if profile.model not in models:
+        available = ", ".join(sorted(models))
+        raise NoProgress(
+            f"Antigravity model {profile.model!r} is not available to this account (available: {available})"
+        )
+    return profile
+
+
 # Agents — prompt filling, the host checkout, and the agent launch. The host argv lists are a frozen
 # contract — keep them byte-for-byte stable (the historical `( cd … ) 9>&-` and `env -u` shell
 # mechanics map to cwd=, close_fds=True, and a pruned env). claim.sh / git-safe-push /
@@ -559,30 +722,38 @@ def scope_policy(labels=(), head_ref: str = "", *, bump: bool = False) -> str:
 
 
 def self_tested_guidance(policy: str) -> str:
-    from .self_tested_label import enabled
+    from .self_tested_label import enabled, forgejo
     from .worker_sources import current
 
     if policy != "ordinary" or enabled():
         return ""
     comment_requests = getattr(current(), "supports_label_requests", True)
-    # Most authors lack triage permission on TauCeti; send them straight to the comment request
-    # rather than through a label edit GitHub will deny.
-    permission = (
-        "First check whether you can edit labels: `gh api repos/TauCetiProject/TauCeti --jq .permissions.triage`. "
-        if comment_requests
-        else ""
+    request = (
+        "confirm you are the PR author and its head still matches the verified commit, then post a new "
+        "standalone `self-tested` comment with "
+        "`gh pr comment <number> --repo TauCetiProject/TauCeti --body self-tested`. "
+        "The comment handler is asynchronous; do not post duplicate requests while it runs. "
     )
-    fallback = (
-        (
-            " If that check did not print `true`, you lack label permissions: do not run `gh pr edit` with "
-            "`--add-label` or `--remove-label`. Instead confirm you are the PR author and its head still "
-            "matches the verified commit, then post a new standalone `self-tested` comment with "
-            "`gh pr comment <number> --repo TauCetiProject/TauCeti --body self-tested`. "
-            "The comment handler is asynchronous; do not post duplicate requests while it runs. "
+    if forgejo(current()):
+        # Forgejo reports no triage permission to check, and a contributor fleet's account has no
+        # write on the pull-requests unit: try the edit, and on refusal ask the queue in a comment.
+        permission = ""
+        fallback = (
+            " If Forgejo refuses the label edit (HTTP 403), you lack label permissions: do not retry it. Instead "
+            + request
         )
-        if comment_requests
-        else " "
-    )
+    elif comment_requests:
+        # Most authors lack triage permission on TauCeti; send them straight to the comment request
+        # rather than through a label edit GitHub will deny.
+        permission = (
+            "First check whether you can edit labels: `gh api repos/TauCetiProject/TauCeti --jq .permissions.triage`. "
+        )
+        fallback = (
+            " If that check did not print `true`, you lack label permissions: do not run `gh pr edit` with "
+            "`--add-label` or `--remove-label`. Instead " + request
+        )
+    else:
+        permission, fallback = "", " "
     remove_fallback = (
         " (or post `-self-tested` as the PR author if you lack label permissions)" if comment_requests else ""
     )
@@ -608,6 +779,29 @@ def self_tested_guidance(policy: str) -> str:
         "Do not apply it for infrastructure or pin changes, or full-lint/lint-repair requests. "
         "After the round, the worker also applies the label to pushed heads with a successful complete "
         "matching verification receipt. Admission checks trusted-author and source-scope eligibility directly; reviews and all staging tests still run.\n\n"
+    )
+
+
+def description_command(pr) -> str:
+    """What an author whose `gh` cannot edit the PR description does instead.
+
+    Some contributor fleets run agents in sandboxes whose `gh` allows `gh pr comment` and thread
+    replies but refuses `gh pr edit --body`. The `quality-pass` rubric accepts a report the PR's
+    author posts in a comment (TauCetiReview `runner/quality_pass_comments.py`), so such an agent
+    posts the report in its reply on the finding's thread. Forgejo lets a PR's poster edit its body,
+    so a Forgejo round gets nothing here."""
+    from .self_tested_label import forgejo
+    from .worker_sources import current
+
+    if forgejo(current()):
+        return ""
+    return (
+        " If `gh pr edit` refuses to change the description because your workspace cannot edit it, "
+        "do not ask a maintainer to paste it in. For a `quality-pass` finding, put the whole updated "
+        "`Quality pass:` block, every line, in your reply on the finding's thread: the rubric accepts a "
+        "report the PR's author posts in a comment, and the reply re-runs it. For any other finding about "
+        "the description, say in your reply on its thread that your workspace cannot edit the description, "
+        "and give the corrected text there."
     )
 
 
@@ -802,17 +996,18 @@ def repair_origin(co: Path) -> bool:
     return subprocess.run(["git", "-C", str(co), "remote", "add", "origin", checkout_url()]).returncode == 0
 
 
-def discard_checkout(path: Path, why: str) -> bool:
+def discard_checkout(path: Path, why: str, *, walkers: bool = True) -> bool:
     """Delete a checkout that cannot be reset in place; anything unpushed in it is abandoned.
 
     Deletion goes through ``retention.remove``: never through a symlink, never a mount point, and
-    never a tree a live process still uses (that is reported and retried next round)."""
+    never a tree a live process still uses (that is reported and retried next round).
+    ``walkers=False``: a read-only directory descriptor alone is not a use (``live_use``)."""
     from . import retention
 
     report = retention.fresh_report()
     try:
         # Anchored one level up, so a symlinked parent directory is refused like any other link.
-        retention.remove(path, path.parent.parent, report, check_users=True)
+        retention.remove(path, path.parent.parent, report, check_users=True, walkers=walkers)
     except OSError as error:
         retention.note(report, "errors", f"{path}: {error}")
     for error in report["errors"]:
@@ -833,6 +1028,12 @@ def prepare_checkout(
     left unpushed in the checkout is discarded here. A checkout that cannot be reset in place (no
     git metadata, a failed forced checkout) is deleted and cloned afresh.
     `work`/`pr`/`roadmap` name the round that takes the checkout (unused; kept for callers)."""
+    from . import background_relink
+
+    # From here until this round exits, no between-rounds relink may walk this worker's trees.
+    if not background_relink.stop(cfg.state):
+        log("checkout preparation refused: this worker's between-rounds relink would not stop")
+        return False
     sync_mathlib_pool(cfg)
     co = cfg.checkout
     from . import round_worktrees
@@ -963,8 +1164,9 @@ def _foreground_shell_env(deadline: float, limit_seconds: float | None = None) -
 PROMPT_ARGV_LIMIT = 64 * 1024
 
 # Providers whose CLI reads the prompt from stdin when the positional prompt is absent (`claude -p`
-# with no prompt argument) or is `-` (`codex exec -`). Kiro and the Pi runner only take argv.
-_STDIN_PROMPT_PROVIDERS = frozenset({"claude", "codex"})
+# with no prompt argument), `-` (`codex exec -`), or stream-json (`agy --input-format stream-json`).
+# Kiro and the Pi runner only take argv.
+_STDIN_PROMPT_PROVIDERS = frozenset({"claude", "codex", "agy"})
 
 
 def prompt_on_stdin(prompt: str, profile: AuthoringProfile | str) -> bool:
@@ -976,9 +1178,17 @@ def prompt_on_stdin(prompt: str, profile: AuthoringProfile | str) -> bool:
 def host_agent_launch(prompt: str, profile: AuthoringProfile | str) -> tuple[list[str], dict, str | None]:
     """``host_agent_argv`` plus the text to write on the agent's stdin: the prompt itself when it is
     too long for one argv string (``PROMPT_ARGV_LIMIT``), else None and the prompt stays in argv."""
-    on_stdin = prompt_on_stdin(prompt, profile)
-    argv, env = host_agent_argv(prompt, profile, prompt_on_stdin=on_stdin)
-    return argv, env, prompt if on_stdin else None
+    resolved = _authoring_profile(profile)
+    on_stdin = prompt_on_stdin(prompt, resolved)
+    argv, env = host_agent_argv(prompt, resolved, prompt_on_stdin=on_stdin)
+    if not on_stdin:
+        return argv, env, None
+    stdin_text = (
+        json.dumps({"event": "user", "message": {"role": "user", "content": prompt}}) + "\n"
+        if resolved.provider == "agy"
+        else prompt
+    )
+    return argv, env, stdin_text
 
 
 def host_agent_argv(
@@ -987,11 +1197,14 @@ def host_agent_argv(
     """The exact argv + env for the host work agent. HERE is on PATH so the agent
     resolves git-safe-push / gh-safe-pr-create / claim.sh; close_fds=True replaces `9>&-`.
 
-    With ``prompt_on_stdin`` the prompt is left out of argv (Claude) or replaced by ``-`` (Codex) and
-    the caller writes it to the process's stdin; see ``host_agent_launch``."""
+    With ``prompt_on_stdin`` the prompt is left out of argv (Claude), replaced by ``-`` (Codex),
+    or wrapped as a stream-json message on stdin (Antigravity); see ``host_agent_launch``."""
     from .build_resources import defaults
 
-    env = defaults({**os.environ, "PATH": f"{HERE / 'scripts'}:{os.environ.get('PATH', '')}"})
+    path = f"{HERE / 'scripts'}:{os.environ.get('PATH', '')}"
+    if tools := os.environ.get("TAUCETI_AGENT_TOOLS"):
+        path = f"{tools}:{path}"  # the queue repair agent's sandboxed toolchain shims come first
+    env = defaults({**os.environ, "PATH": path})
     env = _without_usage_credentials(env)
     env["TAUCETI_VERIFY_PYTHON"] = sys.executable
     env.update(_foreground_shell_env(float(env.get("TAUCETI_ROUND_DEADLINE") or time.time() + 7200)))
@@ -1021,6 +1234,19 @@ def host_agent_argv(
         if profile.effort:
             argv += ["--effort", profile.effort]
         argv += [prompt]
+    elif profile.provider == "agy":
+        env = agy_process_env(env)
+        raw_cmd = os.environ.get("TAUCETI_AGY_CMD")
+        base = shlex_split(raw_cmd if raw_cmd is not None else AGY_CMD) or ["agy"]
+        argv = [*base]
+        if prompt_on_stdin:
+            argv += ["--input-format", "stream-json"]
+        else:
+            argv += ["-p", prompt]
+        argv += ["--output-format", "stream-json", "--model", profile.model]
+        if profile.effort:
+            argv += ["--effort", profile.effort]
+        argv += ["--dangerously-skip-permissions"]
     elif profile.provider in OPENROUTER_MODELS:
         argv = [PI_RUN, "openrouter", profile.model, "--prompt", prompt]
     else:  # claude (Opus); ANTHROPIC_API_KEY unset so it bills the Max plan
@@ -1084,14 +1310,18 @@ def run_agent_host(
             "shared sources cannot be changed from this round. If merging/rebasing changes the Mathlib "
             "pin in `lake-manifest.json`, `lake` refuses to build until it matches the shared build "
             "again; stop and report instead of working around it. The public `tauceti-public` Lake "
-            "service remains configured during this run. After merging/rebasing, fetch TauCeti's cache "
-            "before building:\n"
+            "service remains configured during this run. When TAUCETI_PR_CACHE_INSTALLED=1, TauCeti's "
+            "published outputs for this checkout and for current main are already installed from "
+            "this host's shared cache: after merging/rebasing onto main, build directly, without "
+            "`lake cache get` (this round's `lake` answers it as done, because a fetch of its own "
+            "would replace the shared outputs with private archive copies). Otherwise the worker "
+            "could not fetch for this workspace; once it loads, fetch TauCeti's cache before building:\n"
             f"lake cache get --service {TAUCETI_CACHE_SERVICE} --repo {TAUCETI} "
             f"--max-revs={lake_cache_max_revs(os.environ)}\n"
             "A transport or incomplete-artifact download failure is infrastructure trouble: report "
             "it instead of falling back to a full source compilation."
             " If TAUCETI_PR_CACHE_MISS=1, your PR history is uncached: merge/rebase onto current main "
-            "and fetch again before building; if that cannot be done, report the cache miss and stop."
+            "before building; if that cannot be done, report the cache miss and stop."
         )
     argv, env, stdin_text = host_agent_launch(prompt, profile)
     if resume:
@@ -1111,6 +1341,8 @@ def run_agent_host(
             argv += [resume, "-" if stdin_text is not None else prompt]
         elif profile.provider == "claude":
             argv += ["--resume", resume]
+        elif profile.provider == "agy":
+            argv += ["--conversation", resume]
     if session_path:
         from .runtime_status import atomic_json
 
@@ -1149,6 +1381,7 @@ def run_agent_host(
         from .build_resources import defaults
 
         defaults(env)
+        env.pop(PR_CACHE_INSTALLED, None)  # nothing was installed for this round's agent
         caches = contextlib.nullcontext(None)
     with caches as prefix:
         if not cache_note:
@@ -1176,7 +1409,14 @@ def run_agent_host(
         if host_caches and rc == 70:
             log("canonical store (round-end): agent cleanup incomplete; relinking left for the next round")
         elif host_caches:
-            relink_build_outputs(cwd, env, phase="round-end")
+            report = relink_build_outputs(cwd, env, phase="round-end")
+            if not (report or {}).get("deferred"):
+                from . import background_relink
+
+                # A pass that ran resets the deferral count; one that failed or found the tree busy
+                # counts as deferred, so the next round end relinks itself sooner.
+                ran = report is not None and not report.get("skipped")
+                background_relink.request(cwd, env, deferred=not ran)
     if rc == 75:
         from .claude_api import blocked_reason
 
@@ -1201,6 +1441,20 @@ _TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
 # is required: both observed samples have it, and making it optional would match prose like
 # "API Error529" or an agent quoting a status number.
 _API_ERROR_RE = re.compile(r"API Error:\s*(\d{3})\b", re.I)
+
+# Antigravity (agy) runs on Google's Cloud Code backend, whose quota refusals use Google's API error
+# model: gRPC status RESOURCE_EXHAUSTED (HTTP 429), written `RESOURCE_EXHAUSTED` in JSON errors and
+# `code = ResourceExhausted` by Go gRPC clients, with messages such as "Resource has been exhausted
+# (e.g. check quota)." and "Quota exceeded for quota metric ...". Matched only in a short transcript
+# (see _INFRA_MAX_LINES), and never as "disk quota exceeded", which is the machine's own fault. No
+# refusal from agy itself has been captured yet; a real sample should replace this guess.
+_AGY_QUOTA_RE = re.compile(
+    r"\bRESOURCE_EXHAUSTED\b"
+    r"|\bcode\s*=\s*ResourceExhausted\b"
+    r"|\bresource has been exhausted\b"
+    r"|(?<!disk )\bquota exceeded\b",
+    re.I,
+)
 
 # A refund asserts "the agent never ran", so only a log with nothing in it BUT the failure qualifies.
 # The log is a combined stdout+stderr transcript: agent prose, tool output, test output, and under
@@ -1262,6 +1516,8 @@ def classify_agent_failure(text: str) -> str | None:
         )
         for line in lines
     ):
+        return "provider subscription limit reached"
+    if _AGY_QUOTA_RE.search(hay):
         return "provider subscription limit reached"
     return None
 
@@ -1346,7 +1602,7 @@ def run_agent_proc(
     quota_reader, launch_credential = None, None
     if (
         quota_cfg is not None
-        and provider in {"claude", "codex"}
+        and provider in {"claude", "codex", "agy"}
         and (provider != "claude" or env.get("TAUCETI_CLAUDE_BILLING") != "api")
     ):
         from .quota import Quota
@@ -1430,6 +1686,13 @@ def run_agent_proc(
                             if event.get("type") == "thread.started"
                             else event.get("session_id")
                             if event.get("type") == "system" and event.get("subtype") == "init"
+                            else event.get("conversation_id")
+                            or (
+                                (event.get("init") or {}).get("conversation_id")
+                                if isinstance(event.get("init"), dict)
+                                else None
+                            )
+                            if event.get("event") == "init"
                             else None
                         )
                         if session:
@@ -1482,7 +1745,7 @@ def run_agent_proc(
             "tail": list(tail)[-6:],  # the guardian's fixed diagnostic when the executable cannot start
             "final_text": (renderer.final_text or "")[:4000] or None,  # the agent's own last word
         }
-        if provider in {"codex", "claude"} and not renderer.active:
+        if provider in {"codex", "claude", "agy"} and not renderer.active:
             write_rendered(destination, f"[warning] no structured {provider} events were recognized\n")
         return rc
 
@@ -1490,7 +1753,7 @@ def run_agent_proc(
         # A refund asserts that the agent never ran. Structured work events are stronger evidence
         # than transcript length, while a final structured provider diagnostic is stronger evidence
         # than Bubble prelude lines. A retry event alone is deliberately not terminal evidence.
-        if provider in {"codex", "claude"} and renderer.saw_work:
+        if provider in {"codex", "claude", "agy"} and renderer.saw_work:
             return None
         classification_text = "\n".join(tail)
         if renderer.terminal_failure_final and renderer.terminal_failure_text:
@@ -1529,7 +1792,7 @@ def run_agent_proc(
     return rc
 
 
-def run_to_logfile(argv: list[str], logf: Path, label: str) -> int:
+def run_to_logfile(argv: list[str], logf: Path, label: str, *, env_overrides: dict | None = None) -> int:
     """Run a subprocess with stdout+stderr redirected to logf, keeping the worker's MAIN log clean. Used
     for the review engine, which prints a lot (git clones, the full scoreboard dump, per-rubric lines) —
     detail that belongs in a subsidiary per-review log, not the orchestration stream. TAUCETI_STREAM=1
@@ -1556,7 +1819,14 @@ def run_to_logfile(argv: list[str], logf: Path, label: str) -> int:
 
             if current() is None:
                 api_env.update(CLAIM_REPO=claims_repo(), TAUCETI_CLAIM_SH=CLAIM_SH)
-    env_kwargs = {"env": _without_usage_credentials(dict(os.environ) if api_env is None else api_env)}
+    environment = dict(os.environ) if api_env is None else dict(api_env)
+    # A value of None removes the variable (for example GITHUB_TOKEN beside an App's GH_TOKEN).
+    for name, value in (env_overrides or {}).items():
+        if value is None:
+            environment.pop(name, None)
+        else:
+            environment[name] = value
+    env_kwargs = {"env": _without_usage_credentials(environment)}
     if os.environ.get("TAUCETI_STREAM"):
         return run_process(argv, **env_kwargs).returncode
     logf.parent.mkdir(parents=True, exist_ok=True)
@@ -1642,6 +1912,11 @@ class BuildCacheWait(BuildCacheUnavailable):
 _LAKE_FALSE = {"0", "false", "no", "off", "n", "f"}
 
 
+# Set (to "1") for an agent once the worker has fetched and installed TauCeti's outputs for this
+# round; scripts/lake-guard.py reads it. `finish` in expanded_cache copies TAUCETI_PR_CACHE_* back.
+PR_CACHE_INSTALLED = "TAUCETI_PR_CACHE_INSTALLED"
+
+
 def lake_cache_max_revs(env: dict) -> str:
     value = env.get("LAKE_CACHE_MAX_REVS", "100")
     if not re.fullmatch(r"[0-9]+", value):
@@ -1658,6 +1933,7 @@ def host_build_cache_context(cwd: Path, env: dict, logdir: Path, *, cache_wait: 
     from .build_resources import defaults
 
     defaults(env)
+    env.pop(PR_CACHE_INSTALLED, None)  # set again only by this round's own successful fetch
     if not any((cwd / name).is_file() for name in ("lakefile.toml", "lakefile.lean")):
         yield
         return
@@ -1815,9 +2091,13 @@ def _cache_fetch(command: list[str], cwd: Path, env: dict, output, timeout: floa
 
     The pipe guardian retains the snapshot lease and kills its process group if
     the worker disappears. Ordinary timeout/interruption also tears down the group.
+
+    The worker's own fetches always run: with `scripts` on PATH, the installed marker would make
+    the agent's `lake` wrapper answer them (a corrupt-archive refetch, say) without fetching.
     """
     from .shared_mathlib import lease_fds
 
+    env = {key: value for key, value in env.items() if key != PR_CACHE_INSTALLED}
     reader, writer = os.pipe()
     try:
         proc = subprocess.Popen(
@@ -2052,6 +2332,10 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
     if result == "miss":
         env["TAUCETI_PR_CACHE_MISS"] = "1"
         log("warning: PR history is uncached; current main artifacts are ready for the rebase")
+    # The agent's `lake` (scripts/lake-guard.py) answers its own `lake cache get` as done from here
+    # on. Run with this round's private LAKE_CACHE_DIR, that fetch would rewrite every mapping the
+    # preparation expanded back to an archive, and Lake would unpack a private copy of each module.
+    env[PR_CACHE_INSTALLED] = "1"
 
 
 def bubble_cmd() -> list[str]:
@@ -2085,6 +2369,22 @@ def bubble_supports_allow_push() -> bool:
 def bubble_supports_github_account() -> bool:
     """Account selection must reach the shared proxy, not just the Bubble CLI process."""
     return re.search(r"(?<![\w-])--github-account(?=[\s=,]|$)", _bubble_open_help()) is not None
+
+
+AGY_BUBBLE_DOMAINS = (
+    "daily-cloudcode-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "jetski-webchannel.googleapis.com",
+)
+_AGY_BUBBLE_MIN_TOKEN_TTL_S = 2700
+# Login metadata only. Never add jetbox_summaries_proto.pb (the operator's conversation-summary
+# store) or conversations/: they hold personal session history, not login state.
+_AGY_STAGE_META_FILES = ("installation_id", "jetski_state.pbtxt")
+
+
+def bubble_supports_allow_domain() -> bool:
+    """Does the resolved Bubble support per-launch egress domain allowlisting?"""
+    return re.search(r"(?<![\w-])--allow-domain(?=[\s=,]|$)", _bubble_open_help()) is not None
 
 
 def bubble_supports_lake_cache_service() -> bool:
@@ -2385,7 +2685,7 @@ def claude_review_file_flags(reviewers: str) -> list[str]:
 def _uses_claude_credentials(work_model: str) -> bool:
     """Keep Bubble's Claude credential flag and macOS private-seed decision on one predicate."""
     models = {m.strip() for m in work_model.split(",")}
-    known_non_claude = {"codex", "kiro", *OPENROUTER_MODELS}
+    known_non_claude = {"codex", "agy", "kiro", *OPENROUTER_MODELS}
     return bool(models & {"claude", "sonnet"}) or not models <= known_non_claude
 
 
@@ -2414,6 +2714,249 @@ def _stage_kiro_credentials(cfg: Config, rounddir: Path) -> None:
         _copy_kiro_auth_db(src, rounddir / "kiro-auth.sqlite3")
 
 
+def _uses_agy_credentials(models: str) -> bool:
+    return "agy" in {model.strip() for model in models.split(",")}
+
+
+def _agy_source_auth_dir(cfg: Config) -> Path:
+    configured = (os.environ.get("TAUCETI_AGY_HOME") or "").strip()
+    return (Path(configured) if configured else cfg.home) / ".gemini" / "antigravity-cli"
+
+
+def _parse_agy_token_json(raw: str) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    return text if isinstance(parsed, dict) and parsed else None
+
+
+def _agy_keyring_token() -> str | None:
+    """Read only Antigravity's OAuth token entry from the OS keyring when available."""
+    if sys.platform.startswith("linux"):
+        cmd = ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"]
+        env = dict(os.environ)
+        if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+            bus = Path(f"/run/user/{os.getuid()}/bus")
+            if bus.exists():
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    elif sys.platform == "darwin":
+        cmd = ["security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]
+        env = None
+    else:
+        return None
+    try:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _parse_agy_token_json(proc.stdout)
+
+
+def _read_agy_oauth_token(cfg: Config) -> str | None:
+    """Resolve Antigravity's OAuth JSON token file-first, falling back to OS keyring snapshot."""
+    token_file = _agy_source_auth_dir(cfg) / "antigravity-oauth-token"
+    try:
+        if token_file.is_file():
+            parsed = _parse_agy_token_json(token_file.read_text(encoding="utf-8", errors="replace"))
+            if parsed is not None:
+                return parsed
+    except OSError:
+        pass
+    return _agy_keyring_token()
+
+
+def _agy_token_remaining_seconds(raw: str) -> float | None:
+    """Return seconds remaining until the snapshotted Antigravity access token expires."""
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    token = parsed.get("token") if isinstance(parsed, dict) else None
+    expiry = token.get("expiry") if isinstance(token, dict) else None
+    if not isinstance(expiry, str) or not expiry.strip():
+        return None
+    normalized = re.sub(r"(\.\d{6})\d+", r"\1", expiry.strip())
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return (dt - datetime.now(UTC)).total_seconds()
+
+
+def _refresh_agy_oauth_token_for_bubble(raw: str, *, min_remaining_s: float = _AGY_BUBBLE_MIN_TOKEN_TTL_S) -> str:
+    """Refresh an aging Antigravity OAuth snapshot on the host before staging into Bubble.
+
+    Bubble resolves ``oauth2.googleapis.com`` once at container launch into static /32 iptables
+    rules, so an in-container refresh near expiry can fail once Google DNS rotates. Refreshing in a
+    DBus-isolated temp HOME before launch buys a fresh ~60m window without touching host state.
+    """
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    tok = parsed.get("token") if isinstance(parsed, dict) else None
+    refresh_tok = tok.get("refresh_token") if isinstance(tok, dict) else None
+    if not isinstance(refresh_tok, str) or not refresh_tok:
+        return raw
+
+    remaining = _agy_token_remaining_seconds(raw)
+    if remaining is not None and remaining >= min_remaining_s:
+        return raw
+
+    forced = json.loads(raw)
+    forced["token"]["access_token"] = ""
+    forced["token"]["expiry"] = "2020-01-01T00:00:00Z"
+
+    raw_cmd = os.environ.get("TAUCETI_AGY_CMD")
+    base = shlex_split(raw_cmd if raw_cmd is not None else AGY_CMD) or ["agy"]
+    reason = ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="tauceti-agy-refresh-") as td:
+            td_path = Path(td)
+            gem_dir = td_path / ".gemini"
+            auth_dir = gem_dir / "antigravity-cli"
+            gem_dir.mkdir(mode=0o700)
+            os.chmod(gem_dir, 0o700)
+            auth_dir.mkdir(mode=0o700)
+            os.chmod(auth_dir, 0o700)
+            tf = auth_dir / "antigravity-oauth-token"
+            tf.write_text(json.dumps(forced), encoding="utf-8")
+            os.chmod(tf, 0o600)
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": td,
+                "LANG": os.environ.get("LANG", "C.UTF-8"),
+                "CI": "1",
+                "XDG_RUNTIME_DIR": td,
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent/dbus",
+            }
+            proc = subprocess.run(
+                [*base, "models"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0 and tf.is_file():
+                refreshed = _parse_agy_token_json(tf.read_text(encoding="utf-8", errors="replace"))
+                if refreshed is not None:
+                    new_remaining = _agy_token_remaining_seconds(refreshed)
+                    if new_remaining is not None and (remaining is None or new_remaining > remaining):
+                        return refreshed
+                reason = "refreshed token missing or unrenewed"
+            else:
+                detail = ends(proc.stderr or proc.stdout, 200) or f"exit {proc.returncode}"
+                reason = f"`agy models` failed ({detail})"
+    except (OSError, subprocess.SubprocessError) as e:
+        reason = str(e)
+
+    if remaining is not None and remaining <= 0:
+        raise Die(
+            "Antigravity OAuth access token is expired and host refresh failed before Bubble launch; "
+            "re-authenticate with `agy` and retry"
+        )
+    log(f"agy: host OAuth pre-refresh did not complete ({reason}); staging existing token")
+    return raw
+
+
+def _resolve_agy_bubble_binary() -> Path:
+    """Locate the Linux ELF `agy` binary to mount read-only into Bubble."""
+    override = (os.environ.get("TAUCETI_AGY_LINUX_BIN") or "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        label = f"$TAUCETI_AGY_LINUX_BIN ({override})"
+    else:
+        raw_cmd = os.environ.get("TAUCETI_AGY_CMD")
+        tok = (shlex_split(raw_cmd if raw_cmd is not None else AGY_CMD) or ["agy"])[0]
+        resolved_cmd = shutil.which(tok)
+        if not resolved_cmd:
+            raise Die(
+                f"Antigravity CLI executable {tok!r} was not found on PATH for --bubble "
+                "(install `agy` or set $TAUCETI_AGY_LINUX_BIN to a Linux ELF `agy` binary)"
+            )
+        candidate = Path(resolved_cmd)
+        label = str(candidate)
+    try:
+        resolved = candidate.resolve()
+        if not resolved.is_file():
+            raise Die(f"Antigravity binary for --bubble is not a regular file: {label}")
+        with open(resolved, "rb") as f:
+            magic = f.read(4)
+    except OSError as e:
+        raise Die(f"cannot read Antigravity binary for --bubble ({label}): {e}") from None
+    if magic != b"\x7fELF":
+        raise Die(
+            f"Antigravity binary for --bubble must be a Linux ELF executable (got non-ELF header at {resolved}; "
+            "set $TAUCETI_AGY_LINUX_BIN to a Linux x86_64/arm64 `agy` ELF binary on non-Linux hosts)"
+        )
+    return resolved
+
+
+def _strip_agy_refresh_token(raw: str) -> str:
+    """Remove any long-lived refresh_token from an Antigravity OAuth JSON payload."""
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    if isinstance(parsed, dict) and isinstance(parsed.get("token"), dict):
+        tok = dict(parsed["token"])
+        tok.pop("refresh_token", None)
+        parsed = {**parsed, "token": tok}
+        return json.dumps(parsed)
+    return raw
+
+
+def _write_staged_agy_home(cfg: Config, agy_home: Path, token_json: str) -> None:
+    """Write staged Antigravity OAuth JSON and non-secret metadata files into `agy_home`."""
+    agy_home.mkdir(mode=0o755, parents=True, exist_ok=True)
+    os.chmod(agy_home, 0o755)
+    tok_path = agy_home / "antigravity-oauth-token"
+    tok_path.write_text(token_json, encoding="utf-8")
+    os.chmod(tok_path, 0o644)
+    src_dir = _agy_source_auth_dir(cfg)
+    for name in _AGY_STAGE_META_FILES:
+        src = src_dir / name
+        try:
+            if src.is_file():
+                dst = agy_home / name
+                shutil.copyfile(src, dst)
+                os.chmod(dst, 0o644)
+        except OSError:
+            pass
+
+
+def _stage_agy_creds_for_bubble(cfg: Config, *, strip_refresh: bool = True, raw_token: str | None = None) -> Path:
+    """Stage Antigravity's OAuth token (without refresh_token) and state in a mode-0700 host parent."""
+    cfg.state.mkdir(parents=True, exist_ok=True)
+    for stale in cfg.state.glob("bubble-agy-seed-*"):
+        shutil.rmtree(stale, ignore_errors=True)
+    if raw_token is None:
+        token = _read_agy_oauth_token(cfg)
+        if token is None:
+            raise Die(
+                "Antigravity (--agent agy) with --bubble requires an OAuth credential "
+                "(sign in with `agy` on the host keyring, or provide "
+                "$TAUCETI_AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token)"
+            )
+        token = _refresh_agy_oauth_token_for_bubble(token)
+    else:
+        token = raw_token
+    if strip_refresh:
+        token = _strip_agy_refresh_token(token)
+    seed_root = Path(tempfile.mkdtemp(prefix="bubble-agy-seed-", dir=cfg.state))
+    os.chmod(seed_root, 0o700)
+    _write_staged_agy_home(cfg, seed_root / "agy-home", token)
+    return seed_root
+
+
 def agent_cred_flags(work_model: str) -> list[str]:
     """Bubble flags seeding ONLY the work model's credential; all config and other models' creds stay out."""
     if work_model == "codex":
@@ -2421,6 +2964,41 @@ def agent_cred_flags(work_model: str) -> list[str]:
     if _uses_claude_credentials(work_model):
         return ["--claude-credentials", "--no-claude-config", "--no-codex-credentials", "--no-codex-config"]
     return ["--no-claude-credentials", "--no-claude-config", "--no-codex-credentials", "--no-codex-config"]
+
+
+def _agy_oauth_proxy_setup_shell() -> str:
+    """Shell snippet starting the in-container OAuth proxy/mailbox bridge and CA bundle."""
+    return (
+        '_agy_ca_src=""; _agy_pf=""; _agy_leaf_ca=""; '
+        "if [ -S /opt/agy-oauth-proxy/p.sock ] && [ -f /opt/round/agy_oauth_proxy.py ]; then "
+        '_agy_pf="$(mktemp /tmp/tauceti-agy-proxy.XXXXXX)"; '
+        'python3 /opt/round/agy_oauth_proxy.py forward /opt/agy-oauth-proxy/p.sock "$_agy_pf" '
+        ">/dev/null 2>&1 & "
+        '_agy_ca_src="/opt/agy-oauth-proxy/ca.pem"; '
+        "elif [ -d /opt/agy-oauth-proxy/inbox ] && [ -d /opt/agy-oauth-proxy/outbox ] "
+        "&& [ -f /opt/round/agy_oauth_proxy.py ]; then "
+        '_agy_pf="$(mktemp /tmp/tauceti-agy-proxy.XXXXXX)"; '
+        '_agy_leaf_ca="$(mktemp /tmp/tauceti-agy-leaf-ca.XXXXXX)"; '
+        "python3 /opt/round/agy_oauth_proxy.py mailbox-bridge "
+        '/opt/agy-oauth-proxy/inbox /opt/agy-oauth-proxy/outbox "$_agy_pf" "$_agy_leaf_ca" '
+        ">/dev/null 2>&1 & "
+        '_agy_ca_src="$_agy_leaf_ca"; '
+        "fi; "
+        'if [ -n "$_agy_pf" ]; then '
+        '_i=0; while [ ! -s "$_agy_pf" ] && [ "$_i" -lt 100 ]; do '
+        "sleep 0.05; _i=$((_i+1)); done; "
+        'if [ -s "$_agy_pf" ]; then export TAUCETI_AGY_OAUTH_PROXY="$(cat "$_agy_pf")"; fi; '
+        'rm -f "$_agy_pf"; '
+        'if [ -n "$_agy_ca_src" ] && [ -s "$_agy_ca_src" ]; then '
+        '_agy_ca="$(mktemp /tmp/tauceti-agy-ca.XXXXXX)"; '
+        '{ if [ -r /etc/ssl/certs/ca-certificates.crt ]; then cat /etc/ssl/certs/ca-certificates.crt; printf "\\n"; fi; '
+        'cat "$_agy_ca_src"; } > "$_agy_ca"; '
+        'chmod 600 "$_agy_ca"; '
+        'export TAUCETI_AGY_OAUTH_CA_FILE="$_agy_ca"; '
+        "fi; "
+        'if [ -n "$_agy_leaf_ca" ]; then rm -f "$_agy_leaf_ca"; fi; '
+        "fi"
+    )
 
 
 def _codex_model() -> str:
@@ -2444,6 +3022,56 @@ def agent_inner_cmd(profile: AuthoringProfile | str) -> str:
             f"env OPENAI_API_KEY= ANTHROPIC_API_KEY= codex exec --json --model "
             f"{shlex.quote(profile.model)}{effort} -c {summary} -c {raw_reasoning} "
             '--sandbox danger-full-access --skip-git-repo-check "$(cat /opt/round/prompt.txt)"'
+        )
+    if profile.provider == "agy":
+        effort = f" --effort {shlex.quote(profile.effort)}" if profile.effort else ""
+        py_emit = (
+            "import json, pathlib; "
+            'print(json.dumps({"event": "user", "message": {"role": "user", '
+            '"content": pathlib.Path("/opt/round/prompt.txt").read_text(encoding="utf-8")}}))'
+        )
+        scrub_hooks = json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "run_command",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "python3 /opt/round/agy_oauth_proxy.py scrub-hook",
+                                    "timeout": 10,
+                                }
+                            ],
+                        }
+                    ]
+                }
+            }
+        )
+        setup = (
+            "set -eu; "
+            "export HOME=/tmp/tauceti-agy-home; "
+            'mkdir -p "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/config"; '
+            'chmod 700 "$HOME" "$HOME/.gemini" "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/config"; '
+            "test -s /opt/agy-home/antigravity-oauth-token || "
+            "{ echo 'Antigravity OAuth token missing in /opt/agy-home' >&2; exit 2; }; "
+            'cp /opt/agy-home/* "$HOME/.gemini/antigravity-cli/"; '
+            'chmod 600 "$HOME/.gemini/antigravity-cli/"*; '
+            f"{_agy_oauth_proxy_setup_shell()}; "
+            'if [ -n "${TAUCETI_AGY_OAUTH_PROXY:-}" ]; then '
+            f'export HTTPS_PROXY="$TAUCETI_AGY_OAUTH_PROXY" NO_PROXY={shlex.quote(AGY_OAUTH_NO_PROXY)}; '
+            'if [ -n "${TAUCETI_AGY_OAUTH_CA_FILE:-}" ]; then export SSL_CERT_FILE="$TAUCETI_AGY_OAUTH_CA_FILE"; fi; '
+            f"printf '%s\\n' {shlex.quote(scrub_hooks)} > \"$HOME/.gemini/config/hooks.json\"; "
+            'chmod 600 "$HOME/.gemini/config/hooks.json"; '
+            "fi; "
+            'export PATH="/opt/agy-bin:$PATH"; '
+            f"python3 -c {shlex.quote(py_emit)} | "
+            f"exec agy --input-format stream-json --output-format stream-json --model {shlex.quote(profile.model)}"
+            f"{effort} --dangerously-skip-permissions"
+        )
+        return (
+            "env ANTHROPIC_API_KEY= OPENAI_API_KEY= OPENROUTER_API_KEY= OPENROUTER_MANAGEMENT_KEY= GEMINI_API_KEY= sh -c "
+            + shlex.quote(setup)
         )
     if profile.provider in OPENROUTER_MODELS:
         return (
@@ -2701,6 +3329,11 @@ def run_in_bubble(
         # Prefer API-key authentication. Otherwise snapshot the browser login;
         # never expose the live SQLite store to the untrusted container.
         _stage_kiro_credentials(cfg, rounddir)
+    uses_agy = _uses_agy_credentials(cred_model)
+    echo_mode = bool(os.environ.get("TAUCETI_AGENT_ECHO"))
+    agy_seed: Path | None = None
+    agy_oauth_proxy: AgyOAuthProxy | AgyOAuthMailboxProxy | None = None
+    domain_flags: list[str] = []
 
     _bubble_pop(cfg, env)  # clear any container a SIGKILLed prior round left behind
 
@@ -2712,6 +3345,82 @@ def run_in_bubble(
         "--mount",
         f"{local_lint_cache}:/opt/local-lint-cache:rw",
     ]
+    if uses_agy:
+        shutil.copy(Path(__file__).with_name("agy_oauth_proxy.py"), rounddir / "agy_oauth_proxy.py")
+        domain_flags = [flag for d in AGY_BUBBLE_DOMAINS for flag in ("--allow-domain", d)]
+        if echo_mode:
+            raw_agy_cmd = os.environ.get("TAUCETI_AGY_CMD")
+            agy_tok = (shlex_split(raw_agy_cmd if raw_agy_cmd is not None else AGY_CMD) or ["agy"])[0]
+            agy_echo_bin = (
+                (os.environ.get("TAUCETI_AGY_LINUX_BIN") or "").strip() or shutil.which(agy_tok) or "/usr/bin/agy"
+            )
+            mount_flags += [
+                "--mount",
+                f"{rounddir / 'agy-home'}:/opt/agy-home:ro",
+                "--mount",
+                f"{agy_echo_bin}:/opt/agy-bin/agy:ro",
+            ]
+        else:
+            if not bubble_supports_allow_domain():
+                raise Die(
+                    "this bubble install has no `--allow-domain` required for `--agent agy`; "
+                    "update Bubble or set $TAUCETI_BUBBLE to an updated executable"
+                )
+            agy_bin = _resolve_agy_bubble_binary()
+            mirror_creds(cfg)
+            cfg.state.mkdir(parents=True, exist_ok=True)
+            for pattern in ("bubble-agy-seed-*", "agy-oauth-mb-*"):
+                for stale in cfg.state.glob(pattern):
+                    shutil.rmtree(stale, ignore_errors=True)
+            token = _read_agy_oauth_token(cfg)
+            if token is None:
+                raise Die(
+                    "Antigravity (--agent agy) with --bubble requires an OAuth credential "
+                    "(sign in with `agy` on the host keyring, or provide "
+                    "$TAUCETI_AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token)"
+                )
+            tok_meta = (json.loads(token).get("token") if isinstance(json.loads(token), dict) else {}) or {}
+            has_rt = (
+                isinstance(tok_meta, dict)
+                and isinstance(tok_meta.get("refresh_token"), str)
+                and bool(tok_meta["refresh_token"])
+            )
+            has_at = (
+                isinstance(tok_meta, dict)
+                and isinstance(tok_meta.get("access_token"), str)
+                and bool(tok_meta["access_token"])
+            )
+            rem = _agy_token_remaining_seconds(token)
+            if not has_rt and (not has_at or rem is None or rem <= 0):
+                raise Die(
+                    "Antigravity OAuth token is expired or lacks a refresh_token; re-authenticate with `agy` and retry"
+                )
+            agy_oauth_proxy = start_agy_oauth_proxy(oauth_token_json=token, base_dir=cfg.state)
+            if agy_oauth_proxy is not None:
+                if getattr(w, "rc", None) is not None:
+                    w.rc.add_cleanup(agy_oauth_proxy.stop)
+                # Hold real refresh_token + cached access_token solely in host RAM; stage only the
+                # non-secret placeholder stub into rounddir / agy-home (zero secrets on disk).
+                _write_staged_agy_home(cfg, rounddir / "agy-home", agy_oauth_proxy.stub_token_json)
+                mount_flags += [flag for spec in agy_oauth_proxy.mount_specs() for flag in ("--mount", spec)]
+                mount_flags += [
+                    "--mount",
+                    f"{rounddir / 'agy-home'}:/opt/agy-home:ro",
+                ]
+            else:
+                agy_seed = _stage_agy_creds_for_bubble(
+                    cfg, strip_refresh=True, raw_token=_refresh_agy_oauth_token_for_bubble(token)
+                )
+                if getattr(w, "rc", None) is not None:
+                    w.rc.add_cleanup(lambda p=agy_seed: shutil.rmtree(p, ignore_errors=True))
+                mount_flags += [
+                    "--mount",
+                    f"{agy_seed / 'agy-home'}:/opt/agy-home:ro",
+                ]
+            mount_flags += [
+                "--mount",
+                f"{agy_bin}:/opt/agy-bin/agy:ro",
+            ]
     if helper_on:
         mount_flags += [
             "--mount",
@@ -2877,6 +3586,7 @@ def run_in_bubble(
         *push_flags,
         *account_flags,
         *cache_flags,
+        *domain_flags,
         *mount_flags,
         *(
             ["--no-claude-credentials", "--no-claude-config", "--no-codex-credentials", "--no-codex-config"]
@@ -2951,8 +3661,12 @@ def run_in_bubble(
         try:
             cleanup_bubble()  # confirm this bridge's container stopped even on an exception
         finally:
+            if agy_oauth_proxy is not None:
+                agy_oauth_proxy.stop()
             if claude_seed is not None:
                 shutil.rmtree(claude_seed, ignore_errors=True)
+            if agy_seed is not None:
+                shutil.rmtree(agy_seed, ignore_errors=True)
             (rounddir / "anthropic.key").unlink(missing_ok=True)
     return rc
 
@@ -2965,6 +3679,17 @@ def _claude_review_model(reviewers: str) -> str | None:
     model = configured or AUTHORING_DEFAULTS["claude"][0]
     _reject_retired_opus(model, "$TAUCETI_CLAUDE_MODEL" if configured else "repository default")
     return model
+
+
+def review_roadmap(cfg) -> list[str]:
+    """`--roadmap-dir` naming the host's shared roadmap snapshot, refreshed at most every 5 minutes.
+
+    The engine otherwise clones the roadmap afresh for every review; without a snapshot it still does.
+    """
+    from .shared_repositories import attach
+
+    staged = cfg.state / "refs" / "review-roadmap"
+    return ["--roadmap-dir", str(staged)] if attach(ROADMAP, staged, ttl=300) else []
 
 
 def _codex_review_model_override(reviewers: str) -> str | None:
@@ -2982,6 +3707,15 @@ def _kiro_review_model(reviewers: str) -> str | None:
     return _validate_kiro_model_pin(model, "$TAUCETI_REVIEW_KIRO_MODEL" if configured else "repository default")
 
 
+def _agy_review_model(reviewers: str) -> str | None:
+    """Exact Antigravity review model, independent of authoring model policy."""
+    if "agy" not in [r.strip() for r in reviewers.split(",")]:
+        return None
+    configured = (os.environ.get("TAUCETI_REVIEW_AGY_MODEL") or "").strip()
+    model = configured or AUTHORING_DEFAULTS["agy"][0]
+    return _validate_agy_model_pin(model, "$TAUCETI_REVIEW_AGY_MODEL" if configured else "repository default")
+
+
 def review_in_bubble(
     w: Worker, pr: int, head: str, reviewers: str, opts: RoundOpts, *, result_file: Path | None = None
 ) -> int:
@@ -2991,14 +3725,23 @@ def review_in_bubble(
     from .github import claims_repo
 
     nonce = uuid.uuid4().hex
-    claim = GitClaim(claims_repo(), f"review/{TAUCETI.lower()}/{pr}/{head}", f"{w.cfg.wid}-{nonce}")
+    key = f"review/{TAUCETI.lower()}/{pr}/{head}"
+    claim = GitClaim(claims_repo(), key, f"{w.cfg.wid}-{nonce}")
     rc = claim.acquire()
+    if rc == 0:
+        claim_outage.reached(w.cfg.state)
     if rc == 1:
         return EX_CLAIM_COLLISION
-    if rc == 0:
-        claim.start_heartbeat()
+    if rc != 0:
+        # An unreadable namespace is a host or GitHub outage that every idle worker here sees at
+        # once: pause the worker, not this PR, so a blip never reviews one head twice. After the
+        # bounded wait the review runs unclaimed, so a long outage cannot stop the fleet.
+        repo = claims_repo()
+        retry_at = claim_outage.defer_or_proceed(w.cfg.state, key, f"review #{pr}", repo)
+        if retry_at is not None:
+            raise GitHubUnavailable(f"review #{pr}: claim namespace {repo} unavailable", retry_at=retry_at)
     else:
-        log("Git review claim unavailable; proceeding (a concurrent duplicate review is possible)")
+        claim.start_heartbeat()
     try:
         try:
             record_review_start(TAUCETI, pr, head, nonce, git_held=rc == 0)
@@ -3269,12 +4012,14 @@ def _review_in_bubble_with(
     codex_flag = f" --codex-model {shlex.quote(cm)}" if cm else ""  # operator override; else engine default
     km = _kiro_review_model(reviewers)
     kiro_flag = f" --kiro-model {shlex.quote(km)}" if km else ""
+    am = _agy_review_model(reviewers)
+    agy_flag = f" --agy-model {shlex.quote(am)}" if am else ""
     inner = (
         "env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/engine:/opt/tools python3 -m runner.cli "
         f"{pr} --repo {TAUCETI} --repo-dir /opt/engine --roadmap-dir /opt/roadmap "
         f"{mathlib_flag} --no-sync --no-coordinate --store /opt/review-store --post "
         f"--reviewer {reviewers} --expect-head {head} --submitted-by {me()}"
-        f"{claude_flag}{codex_flag}{kiro_flag}"
+        f"{claude_flag}{codex_flag}{kiro_flag}{agy_flag}"
     )
     if strict_file_flags := claude_review_file_flags(reviewers):
         inner += " " + " ".join(strict_file_flags)
@@ -3282,23 +4027,38 @@ def _review_in_bubble_with(
         inner = f"env TAUCETI_REVIEW_RESULT_FILE=/opt/review-result/{shlex.quote(result_file.name)} " + inner
     if os.environ.get("TAUCETI_CLAUDE_BILLING") == "api":
         inner += " --auth api"
-    if km:
-        # The review engine creates another clean reviewer HOME. Seed this
-        # container's provider-only credential first so that clean-room copy has
-        # a source, while keeping the operator's live database outside Bubble.
-        setup = (
-            "set -eu; export KIRO_HOME=/tmp/tauceti-kiro-home "
-            "XDG_DATA_HOME=/home/user/.local/share; "
-            'mkdir -p "$KIRO_HOME" "$XDG_DATA_HOME/kiro-cli"; '
-            "if [ -s /opt/round/kiro.key ]; then "
-            'export KIRO_API_KEY="$(cat /opt/round/kiro.key)"; '
-            "else unset KIRO_API_KEY; "
-            "test -f /opt/round/kiro-auth.sqlite3 || "
-            "{ echo 'Kiro is not logged in and KIRO_API_KEY is unset' >&2; exit 2; }; "
-            'cp /opt/round/kiro-auth.sqlite3 "$XDG_DATA_HOME/kiro-cli/data.sqlite3"; fi; '
-            f"exec {inner}"
-        )
-        inner = "sh -c " + shlex.quote(setup)
+    if km or am:
+        setup_parts = ["set -eu"]
+        if km:
+            # The review engine creates another clean reviewer HOME. Seed this
+            # container's provider-only credential first so that clean-room copy has
+            # a source, while keeping the operator's live database outside Bubble.
+            setup_parts += [
+                "export KIRO_HOME=/tmp/tauceti-kiro-home XDG_DATA_HOME=/home/user/.local/share",
+                'mkdir -p "$KIRO_HOME" "$XDG_DATA_HOME/kiro-cli"',
+                "if [ -s /opt/round/kiro.key ]; then "
+                'export KIRO_API_KEY="$(cat /opt/round/kiro.key)"; '
+                "else unset KIRO_API_KEY; "
+                "test -f /opt/round/kiro-auth.sqlite3 || "
+                "{ echo 'Kiro is not logged in and KIRO_API_KEY is unset' >&2; exit 2; }; "
+                'cp /opt/round/kiro-auth.sqlite3 "$XDG_DATA_HOME/kiro-cli/data.sqlite3"; fi',
+            ]
+        if am:
+            # Seed Antigravity's OAuth file token into the container's clean /home/user
+            # so runner/reviewers.py copies only minimal login files into its clean HOME,
+            # and opt into container mode (nested userns sandbox is blocked inside Incus).
+            setup_parts += [
+                "mkdir -p /home/user/.gemini/antigravity-cli",
+                "chmod 700 /home/user/.gemini /home/user/.gemini/antigravity-cli",
+                "test -s /opt/agy-home/antigravity-oauth-token || "
+                "{ echo 'Antigravity OAuth token missing in /opt/agy-home' >&2; exit 2; }",
+                "cp /opt/agy-home/* /home/user/.gemini/antigravity-cli/",
+                "chmod 600 /home/user/.gemini/antigravity-cli/*",
+                _agy_oauth_proxy_setup_shell(),
+                'export PATH="/opt/agy-bin:$PATH" TAUCETI_AGY_DISABLE_INNER_SANDBOX=1',
+            ]
+        setup_parts.append(f"exec {inner}")
+        inner = "sh -c " + shlex.quote("; ".join(setup_parts))
     # target is the PR so bubble checks it out; prompt unused by the engine.
     return run_in_bubble(w, f"{TAUCETI}/pull/{pr}", "", opts, mounts=mounts, inner_cmd=inner, cred_model=reviewers)
 
@@ -3586,6 +4346,7 @@ def isolate_home(wid: str) -> Path:
     home = _worker_iso_home(wid)
     iso_claude, iso_codex = home / ".claude", home / ".codex"
     iso_kiro_home, iso_kiro_data = home / ".kiro", kiro_data_dir(home, {})
+    iso_agy = _agy_auth_dir(home)
     # Idempotence: a loop child inherits its parent's isolation and must not re-copy or re-warn. The
     # signal is one sentinel naming the isolation root, not any individual redirect: keying on
     # $CLAUDE_CONFIG_DIR alone would return early for an operator who happens to export that path,
@@ -3606,6 +4367,7 @@ def isolate_home(wid: str) -> Path:
         )  # $CLAUDE_CONFIG_DIR already repoints here; the marker knows the source
         os.environ["CLAUDE_CONFIG_DIR"] = str(iso_claude)
         os.environ["CODEX_HOME"] = str(iso_codex)
+        os.environ["TAUCETI_AGY_HOME"] = str(home)
         os.environ["TAUCETI_KIRO_HOME"] = str(iso_kiro_home)
         os.environ["TAUCETI_KIRO_DATA_DIR"] = str(iso_kiro_data)
         if sys.platform == "darwin":
@@ -3614,13 +4376,46 @@ def isolate_home(wid: str) -> Path:
             os.environ["TAUCETI_KIRO_XDG_DATA_HOME"] = str(iso_kiro_data.parent)
         return home
     real = Path(os.environ.get("HOME", os.path.expanduser("~")))
+    configured_agy = (os.environ.get("TAUCETI_AGY_HOME") or "").strip()
+    real_agy = _agy_auth_dir(Path(configured_agy) if configured_agy else real)
     real_claude = claude_dir(real)  # honors the operator's $CLAUDE_CONFIG_DIR before we repoint it
     real_kiro_data = kiro_data_dir(real)
     iso_claude.mkdir(parents=True, exist_ok=True)
     iso_codex.mkdir(parents=True, exist_ok=True)
+    (home / ".gemini").mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(home / ".gemini", 0o700)
+    iso_agy.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(iso_agy, 0o700)
     iso_kiro_home.mkdir(parents=True, exist_ok=True)
     iso_kiro_data.mkdir(parents=True, exist_ok=True)
     seed_worker_claude_config(real_claude, iso_claude)
+    # Seed file-only Antigravity auth here without invoking OS keyring so non-agy workers never prompt.
+    agy_tok_src, agy_tok_dst = real_agy / "antigravity-oauth-token", iso_agy / "antigravity-oauth-token"
+    if _safe_exists(agy_tok_src) and not agy_tok_dst.exists():
+        try:
+            shutil.copyfile(agy_tok_src, agy_tok_dst)
+            os.chmod(agy_tok_dst, 0o600)
+        except OSError:
+            pass
+    for name in _AGY_STAGE_META_FILES:
+        src_meta, dst_meta = real_agy / name, iso_agy / name
+        if _safe_exists(src_meta) and not dst_meta.exists():
+            try:
+                shutil.copyfile(src_meta, dst_meta)
+                os.chmod(dst_meta, 0o600)
+            except OSError:
+                pass
+    agy_marker = iso_agy / ".tauceti-creds-source"
+    if agy_marker.exists():
+        if agy_marker.read_text().strip() != str(real_agy):
+            log(
+                f"WARNING: worker '{wid}' keeps Antigravity creds first copied from "
+                f"{agy_marker.read_text().strip()} (not {real_agy}); use a fresh "
+                "--worker-id to switch accounts."
+            )
+    else:
+        agy_marker.write_text(str(real_agy))
+    os.environ["TAUCETI_AGY_HOME"] = str(home)
     for f in (".credentials.json", ".gist-id", ".gist-encryption-key"):
         src, dst = real_claude / f, iso_claude / f
         if _safe_exists(src) and not dst.exists():

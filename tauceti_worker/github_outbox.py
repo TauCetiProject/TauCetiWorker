@@ -413,7 +413,8 @@ def _finish_locked(path, value, result, records=None, *, before_request=False):
         _report_mutation(value, result)
         return
     records = records or []
-    text = (result.stderr or "") + (result.stdout or "")
+    body = response_body(result.stdout or "")
+    text = (result.stderr or "") + body
     quota = any(r.get("remaining") == 0 or r.get("status") == 429 for r in records) or any(
         s in text.lower() for s in ("rate limit", "retry-after", "quota", "creation cap")
     )
@@ -421,7 +422,7 @@ def _finish_locked(path, value, result, records=None, *, before_request=False):
     # rejected mutation as terminal; do not park the worker as if its
     # acknowledgement were lost. Partial data remains ambiguous.
     try:
-        payload = json.loads(result.stdout or "{}")
+        payload = json.loads(body or "{}")
     except ValueError:
         payload = {}
     errors = payload.get("errors", []) if isinstance(payload, dict) else []
@@ -449,12 +450,19 @@ def _finish_locked(path, value, result, records=None, *, before_request=False):
     auth_rejected = bool(rejected_records) and all(r.get("status") == 401 for r in rejected_records)
     if (
         rejected_records
-        and all(400 <= r.get("status", 0) < 500 for r in rejected_records)
+        # 408 is GitHub timing out the request, which a retry may get past.
+        and all(400 <= r.get("status", 0) < 500 and r.get("status") != 408 for r in rejected_records)
         and not quota
         and not auth_rejected
     ):
         result.github_permanent_failure = True
-        archive(path, value, "GitHub rejected the publication", http_statuses=[r["status"] for r in records])
+        archive(
+            path,
+            value,
+            "GitHub rejected the publication",
+            http_statuses=[r["status"] for r in records],
+            **rejection(payload),
+        )
         return
     logical_quota_rejection = rejected_logically and all(
         isinstance(e, dict) and (e.get("type") or e.get("extensions", {}).get("code")) in ("RATE_LIMIT", "RATE_LIMITED")
@@ -478,6 +486,31 @@ def _finish_locked(path, value, result, records=None, *, before_request=False):
     tr.event({"kind": "publication_deferred", "status": value["status"], "intent": path.stem})
     result.github_deferred = True
     result.stderr = (result.stderr or "") + "\n" + NOT_POSTED + "\n"
+
+
+def response_body(stdout):
+    """The response body, without the headers `gh api --include` prints before it.
+
+    Every GitHub response lists Retry-After in Access-Control-Expose-Headers, so scanning the
+    headers for rate-limit words takes any rejection sent with --include for a quota wait.
+    """
+    body = stdout
+    while body.startswith("HTTP/"):  # an interim response (100 Continue) prints its own block
+        blocks = re.split(r"\r?\n\r?\n", body, maxsplit=1)
+        body = blocks[1] if len(blocks) == 2 else ""
+    return body
+
+
+def rejection(payload):
+    """GitHub's stated reason for a rejected REST write, kept with the archived intent."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("message"), str):
+        return {}
+    details = [
+        {k: str(e[k])[:300] for k in ("resource", "field", "code", "message") if e.get(k) is not None}
+        for e in payload.get("errors") or []
+        if isinstance(e, dict)
+    ][:5]
+    return {"github_message": payload["message"][:300], **({"github_errors": details} if details else {})}
 
 
 def archive(path, value, reason, **evidence):

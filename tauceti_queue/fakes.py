@@ -14,6 +14,7 @@ no inference.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -234,6 +235,8 @@ class FakeGitHub:
         self.repository_labels: dict[str, tuple[str, str]] = {}
         self.closed: dict[int, str] = {}
         self.statuses: dict[tuple[str, str], Status] = {}
+        self.main_integration_requests: list[tuple[int, str, str]] = []
+        self.main_integration_options: list[dict[str, str]] = []
         self.declaration_records: dict[str, dict] = {}
         self.runs: list[FakeRun] = []
         # pr-build.yml's concurrency group with cancel-in-progress: a new dispatch for a candidate
@@ -410,11 +413,17 @@ class FakeGitHub:
             return completed
 
     def post_status(
-        self, sha: str, state: str, run_id: str | None, description: str = "", context: str = "build"
+        self,
+        sha: str,
+        state: str,
+        run_id: str | None,
+        description: str = "",
+        context: str = "build",
+        creator: str = "tauceti-live-ci",
     ) -> None:
         """A status from somewhere other than the candidate's own run (a stale callback, a PR build)."""
         with self.lock:
-            self.statuses[(sha, context)] = Status(state, description, "", self.clock(), run_id)
+            self.statuses[(sha, context)] = Status(state, description, "", self.clock(), run_id, creator)
 
     def cancel_runs(self, head_sha: str) -> None:
         with self.lock:
@@ -504,6 +513,7 @@ class FakeGitHub:
         batch_id: str,
         members: Sequence[int],
         repair_outputs_revs: Sequence[str] = (),
+        attested: bool = False,
     ) -> str:
         with self.lock:
             self._call("dispatch_candidate", head_sha, base_sha, batch_id)
@@ -534,7 +544,7 @@ class FakeGitHub:
             )
             self.runs.append(run)
             dispatch = {
-                "event_type": "tauceti-bors-staging",
+                "event_type": "tauceti-bors-attested" if attested else "tauceti-bors-staging",
                 "client_payload": {
                     "head_sha": head_sha,
                     "base_sha": base_sha,
@@ -595,6 +605,20 @@ class FakeGitHub:
         with self.lock:
             self._call("commit_status", sha, context)
             return self.statuses.get((sha, context))
+
+    def dispatch_main_integration(
+        self, repo: str, *, pr: int, head_sha: str, main_sha: str, source: str = "github", priority: str = "idle"
+    ) -> None:
+        """Records the request; a test posts the `main-integration` status itself (`post_status`)."""
+        with self.lock:
+            self._call("dispatch_main_integration", pr, head_sha, main_sha)
+            self.main_integration_requests.append((pr, head_sha, main_sha))
+            self.main_integration_options.append({"source": source, "priority": priority})
+
+    def main_integration_statuses(self, repo: str, heads) -> dict[str, Status | None]:
+        with self.lock:
+            self._call("main_integration_statuses", tuple(heads))
+            return {head: self.statuses.get((head, "main-integration")) for head in heads}
 
     def fast_forward_leased(self, repo: str, branch: str, expected_parent: str, tip: str) -> FastForwardResult:
         return self.fast_forward(repo, branch, expected_parent, tip)
@@ -741,9 +765,7 @@ class FakeGitHub:
             paths = ()
         from tauceti_tools.self_tested import accepted, allowed_paths
 
-        local = accepted(
-            pull.labels, member=pull.author_login in getattr(self, "self_tested_members", set())
-        ) and allowed_paths(paths)
+        local = accepted(pull.labels) and allowed_paths(paths)
         from . import diff_guard
 
         exempt = pull.head_sha in getattr(self, "large_refactor_heads", set())
@@ -823,7 +845,8 @@ class ScriptedAgent:
     replayed mechanically onto the new tip; a member whose mechanical replay conflicts and has no
     resolution makes the agent give up (it releases the task with the given reason). Explanations are
     appended to the existing message, as the agent instruction requires; `omit_explanation` leaves
-    them off to exercise the controller's `explanation-required` rejection.
+    them off to exercise the controller's `explanation-required` rejection. `verified` reports, as a
+    worker does, that its own verification of the submitted tip passed (`local_verification`).
     """
 
     def __init__(
@@ -835,8 +858,10 @@ class ScriptedAgent:
         script: Script,
         *,
         omit_explanation: bool = False,
+        verified: bool = False,
     ) -> None:
         self.name = name
+        self.verified = verified
         self.login = login
         self.repo = repo
         self.workdir = Path(workdir)
@@ -864,9 +889,15 @@ class ScriptedAgent:
         tip = self.produce(task)
         if before_submit:
             before_submit(task)
-        result = controller.submit_task(task.task_id, task.claim_token, tip, worker_notes=f"{self.name} fixture run")
+        result = controller.submit_task(task.task_id, task.claim_token, tip, worker_notes=self.notes(tip))
         self.results.append(result)
         return result
+
+    def notes(self, tip: str) -> str:
+        """The worker notes a submission of `tip` carries."""
+        if not self.verified:
+            return f"{self.name} fixture run"
+        return json.dumps({"worker": self.name, "local_verification": {"tip": tip, "checks_passed": True}})
 
     def produce(self, task: Task) -> str:
         """Build the replacement chain in the agent's clone and push it to the task's submission ref."""

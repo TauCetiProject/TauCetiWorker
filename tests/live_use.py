@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Process ownership and live-use observations that protect trees from cleanup (Linux and macOS)."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import subprocess
@@ -54,6 +57,38 @@ class LiveUse(unittest.TestCase):
                 child.wait(timeout=5)
         self.assertTrue(lu.owner_stopped(owner))
         self.assertEqual(lu.live_users(tree), [])
+
+    @unittest.skipUnless(sys.platform == "linux", "procfs observations")
+    def test_linux_walkers_are_not_users_when_preparing(self):
+        # A whole-filesystem search holds read-only descriptors on the directories it walks.
+        tree = self.root / "tree"
+        (tree / "sub").mkdir(parents=True)
+        (tree / "A.lean").write_text("x")
+        hold = "import os, sys, time; fds = [os.open(path, int(flags)) for path, flags in zip(sys.argv[1::2], sys.argv[2::2])]; print('ready', flush=True); time.sleep(30)"
+        directory, read, write = os.O_RDONLY | os.O_DIRECTORY, os.O_RDONLY, os.O_WRONLY | os.O_APPEND
+        cases = (
+            ("walker", [(tree, directory), (tree / "sub", directory)], "/", False),
+            ("O_PATH walker", [(tree / "sub", os.O_PATH | os.O_DIRECTORY)], "/", False),
+            ("file reader", [(tree / "sub", directory), (tree / "A.lean", read)], "/", True),
+            ("writer", [(tree / "A.lean", write)], "/", True),
+            ("working directory", [(tree / "sub", directory)], str(tree), True),
+        )
+        for name, held, cwd, counted in cases:
+            argv = [str(item) for path, flags in held for item in (path, flags)]
+            with (
+                self.subTest(name),
+                subprocess.Popen(
+                    [sys.executable, "-c", hold, *argv], cwd=cwd, stdout=subprocess.PIPE, text=True
+                ) as child,
+            ):
+                try:
+                    self.assertEqual(child.stdout.readline().strip(), "ready")
+                    mine = lambda users: any(user.startswith(f"{child.pid} ") for user in users)  # noqa: E731
+                    self.assertTrue(mine(lu.live_users(tree)))
+                    self.assertEqual(mine(lu.live_users(tree, walkers=False)), counted)
+                finally:
+                    child.terminate()
+                    child.wait(timeout=5)
 
     def test_checkout_kind(self):
         repo = self.root / "repo"
@@ -149,6 +184,15 @@ class LiveUse(unittest.TestCase):
             foreign.cwd.assert_not_called()
             cwd.open_files.side_effect = OSError("fixture unreadable private descriptors")
             self.assertIn("102 (process)", lu.referenced_users(tree, lu.process_references()))
+            # psutil raises RuntimeError when macOS proc_pidinfo cannot list a process's descriptors.
+            # An unread process of this user may hold the tree, so the inventory is unknown, unless
+            # it is one of macOS's own agents.
+            opened.open_files.side_effect = RuntimeError("fixture proc_pidinfo(PROC_PIDLISTFDS) 2/2 syscall failed")
+            opened.exe.return_value = "/opt/bin/python3"
+            self.assertIsNone(lu.process_references())
+            opened.exe.return_value = "/usr/libexec/UserEventAgent"
+            self.assertEqual(lu.referenced_users(tree, lu.process_references()), ["102 (process)"])
+            opened.open_files.side_effect = None
             member.cwd.side_effect = ProcessError("fixture unreadable private cwd")
             member.open_files.side_effect = Denied("fixture inaccessible private descriptors")
             self.assertIn("104 (owner session)", lu.referenced_users(tree, lu.process_references(), session=104))
