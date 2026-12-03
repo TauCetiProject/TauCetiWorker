@@ -685,12 +685,11 @@ class Prompt(unittest.TestCase):
             self.target_list((LATER, "future"), ("Other", "outside")),
             patch.dict(os.environ, {"TAUCETI_ROADMAP_TARGETS_FALLBACK": "1"}),
         ):
-            prompt = self.author("GRH", grh_round(current=(ANT, RH)))
+            prompt = self.author("GRH", grh_round(ANT, current=(ANT, RH)))
         self.claims.begin_target_work.assert_not_called()
         self.assertNotIn("Your target is assigned", prompt)
-        self.assertRegex(
-            prompt, f"Start with `({ANT}|{RH})`, the roadmap you were assigned. It is a member of the umbrella"
-        )
+        self.assertIn(f"Start with `{ANT}`, the roadmap you were assigned. It was drawn from the umbrella", prompt)
+        self.assertIn(f"Within `{ANT}`, prefer the targets of §1.6, §3.2", prompt)
 
 
 class Visibility(unittest.TestCase):

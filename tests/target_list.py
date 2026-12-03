@@ -1042,7 +1042,19 @@ class OpenFallback(unittest.TestCase):
         )
         self.claims.begin_target_work.assert_not_called()
 
-    def test_an_unpinned_round_whose_candidates_are_all_taken_draws_an_area(self):
+    def test_open_work_gets_the_claim_namespace_an_assigned_item_does_not(self):
+        seen = []
+
+        def agent(cwd, prompt, *a, **k):
+            self.prompts.append(prompt)
+            seen.append(os.environ.get("CLAIM_REPO"))
+            return 0
+
+        with patch.dict(os.environ), patch.object(work, "run_agent_host", side_effect=agent):
+            os.environ.pop("CLAIM_REPO", None)
+            self.author("Probability")
+            self.author()
+        self.assertEqual(seen, ["org/claims", None])
         self.claims.begin_target_work.return_value = 1
         with patch.object(work, "roadmap_areas", return_value=["Topology"]) as areas:
             prompt = self.author("auto")
