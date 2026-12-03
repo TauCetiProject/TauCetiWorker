@@ -6,7 +6,8 @@
     "allows_public_repositories": false,
     "restricted_to_workflows": false,
     "selected_workflows": [],
-    "default": true
+    "default": true,
+    "selected_repositories": null
   },
   {
     "id": 3,
@@ -24,7 +25,8 @@
       "TauCetiProject/TauCetiTools/.github/workflows/nightly-verify.yml@refs/heads/main",
       "TauCetiProject/TauCetiTools/.github/workflows/pr-build.yml@refs/heads/main"
     ],
-    "default": false
+    "default": false,
+    "selected_repositories": null
   },
   {
     "id": 4,
@@ -33,7 +35,10 @@
     "allows_public_repositories": true,
     "restricted_to_workflows": false,
     "selected_workflows": [],
-    "default": false
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCetiRoadmap"
+    ]
   },
   {
     "id": 6,
@@ -48,7 +53,10 @@
       "TauCetiProject/TauCetiTools/.github/workflows/pr-build.yml@refs/heads/main",
       "TauCetiProject/TauCetiTools/.github/workflows/publish-lake-cache.yml@refs/heads/main"
     ],
-    "default": false
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCeti"
+    ]
   },
   {
     "id": 7,
@@ -60,7 +68,10 @@
       "TauCetiProject/TauCeti/.github/workflows/pr-labels.yml@refs/heads/main",
       "TauCetiProject/TauCeti/.github/workflows/pr-status.yml@refs/heads/main"
     ],
-    "default": false
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCeti"
+    ]
   },
   {
     "id": 8,
@@ -69,7 +80,13 @@
     "allows_public_repositories": true,
     "restricted_to_workflows": false,
     "selected_workflows": [],
-    "default": false
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCetiCI",
+      "TauCetiProject/TauCetiFleet",
+      "TauCetiProject/TauCetiTools",
+      "TauCetiProject/TauCetiWorker"
+    ]
   },
   {
     "id": 9,
@@ -81,7 +98,10 @@
       "TauCetiProject/TauCeti/.github/workflows/api-docs.yml@refs/heads/main",
       "TauCetiProject/TauCetiTools/.github/workflows/api-docs.yml@refs/heads/main"
     ],
-    "default": false
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCeti"
+    ]
   },
   {
     "id": 10,
@@ -93,6 +113,9 @@
       "TauCetiProject/TauCeti/.github/workflows/nightly-verify-schedule.yml@refs/heads/main",
       "TauCetiProject/TauCetiTools/.github/workflows/nightly-verify.yml@refs/heads/main"
     ],
-    "default": false
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCeti"
+    ]
   }
 ]

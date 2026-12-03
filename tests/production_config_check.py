@@ -41,13 +41,37 @@ prefix:   revisions/TauCetiProject/TauCeti-unaudited/
 action:   Expire objects after 2 days
 """
 rules = check.parse_lifecycle(LIFECYCLE)
-assert {prefix: rule for prefix, rule in rules.items()} == {
-    prefix: ("Yes", action) for prefix, action in check.EXPECTED_CACHE_LIFECYCLE.items()
-}, rules
-# Main's scope must never fall under an expiry rule: a prefix ending in "TauCeti-unaudited/" can't match it.
-for prefix in rules:
-    assert not "artifacts/TauCetiProject/TauCeti/x".startswith(prefix) or prefix == "(all prefixes)"
-    assert not "revisions/TauCetiProject/TauCeti/x".startswith(prefix) or prefix == "(all prefixes)"
+assert rules == sorted(check.EXPECTED_CACHE_LIFECYCLE), rules
+# Main's scope must never fall under an expiry rule.
+for prefix, _, action in rules:
+    if action.startswith("Expire"):
+        assert not "artifacts/TauCetiProject/TauCeti/x".startswith(prefix), prefix
+        assert not "revisions/TauCetiProject/TauCeti/x".startswith(prefix), prefix
+# Two rules on one prefix are both kept, so an extra global expiry can't hide behind the multipart rule.
+extra = LIFECYCLE.replace(
+    "name:     Default Multipart Abort Rule",
+    "name:     surprise\nenabled:  Yes\nprefix:   (all prefixes)\naction:   Expire objects after 1 days\n\n"
+    "name:     Default Multipart Abort Rule",
+)
+assert len(check.parse_lifecycle(extra)) == 4
+assert ("(all prefixes)", "Yes", "Expire objects after 1 days") in check.parse_lifecycle(extra)
+
+# A failing command on a host is reported, not read as an empty matching answer.
+probe = check.parse_host_probe("@@dropins\nenabled\n@@dedupe\n@@env 5\n")
+assert probe["env_status"] == 5 and probe["env"] == [] and probe["dedupe"] == ["enabled"], probe
+assert "env" not in check.parse_host_probe("ssh: connect to host x: Connection refused\n")
+
+# An exception's text never reaches the output, and earlier results survive a later failure.
+results = [check.Result("forgejo", "first", "DRIFT", "recorded before the failure")]
+
+
+def leaky() -> check.Result:
+    raise ValueError("Invalid header value b'token SECRET-LOOKING-VALUE\\n'")
+
+
+check.guarded(results, "forgejo", "second", leaky)
+assert [r.status for r in results] == ["DRIFT", "SKIP"], results
+assert "SECRET" not in results[1].detail and "token" not in results[1].detail, results[1]
 
 # inventory.json: two entries claiming the same host are drift; distinct hosts are not.
 inventory = {
@@ -64,7 +88,16 @@ assert check.duplicate_hosts({"local": {"target": "local", "aliases": ["local"]}
 # valid JSON without the fields GitHub adds on GET.
 files = sorted(name for name in os.listdir(SNAPSHOTS) if name.endswith(".json"))
 mapped = {name for name, _ in check.snapshot_paths()}
-unmapped = [name for name in files if name not in mapped and name != "runner-groups.json"]
+# Compared by their own checks (runner groups, org settings) or kept as a recreation record only.
+OTHER = {
+    "runner-groups.json",
+    "org-settings.json",
+    "apps.json",
+    "direct-collaborators.json",
+    "teams.json",
+    "variables.json",
+}
+unmapped = [name for name in files if name not in mapped and name not in OTHER]
 assert not unmapped, unmapped
 for name in files:
     if name == "runner-groups.json":  # group ids are the point of this file (G4)
