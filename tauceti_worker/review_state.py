@@ -37,10 +37,10 @@ from .survey_facts import compact_meta, newest_contest, scoreboard
 
 
 def signed_boards(comments, source=None):
-    """`comments` without the scoreboards a non-signer posted, when this account can list the
-    signers of the forge the comments are from (`source`, as for github.signer_logins). A reviewer's
-    worker thereby selects a head whose only board is an outsider's, as the merge queue would have
-    it; a contributor's worker cannot list the team and reads all. Selecting the head publishes a
+    """`comments` without the scoreboards the signers do not count (github.board_signed), when this
+    account can list the signers of the forge the comments are from (`source`, as for
+    github.signer_logins). A reviewer's worker thereby selects a head whose only board is an
+    outsider's, as the merge queue would have it; a contributor's worker cannot list the team and reads all. Selecting the head publishes a
     review only with a `tauceti-review` that applies the same filter to its prior board; an older
     pin reports such a head unchanged."""
     from .github import signer_logins
@@ -51,12 +51,9 @@ def signed_boards(comments, source=None):
 def _signed(comments, signers):
     if signers is None:
         return comments
-    return [
-        c
-        for c in comments
-        if "<!--tauceti-scoreboard-->" not in (c.get("body") or "")
-        or ((c.get("user") or {}).get("login") or c.get("author") or "").lower() in signers
-    ]
+    from .github import board_signed
+
+    return [c for c in comments if "<!--tauceti-scoreboard-->" not in (c.get("body") or "") or board_signed(c, signers)]
 
 
 # ============================================================================

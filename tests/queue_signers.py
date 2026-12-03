@@ -51,6 +51,28 @@ class SignerTests(unittest.TestCase):
         self.assertIs(signed_comments(comments, None), comments)
         self.assertIsInstance(signed_comments(tuple(comments), frozenset()), tuple)
 
+    def test_a_since_clause_keeps_the_boards_that_stood_when_the_rule_began(self):
+        spec = "alice since 2026-12-01T00:00:00Z"  # 1796083200
+        self.assertEqual(parse_spec(spec), ("logins", ("alice",)))
+        self.assertEqual(parse_spec("@Org/team  since  2026-12-01T01:00:00+01:00"), ("team", "Org", "team"))
+        for bad in ("alice since 2026-12-01T00:00:00", "alice since noon", "since 2026-12-01T00:00:00Z"):
+            with self.subTest(spec=bad), self.assertRaises(ValueError):
+                parse_spec(bad)
+        github, forgejo = github_signers(spec, None), forgejo_signers(spec, None)
+        self.assertEqual(github.current(), {"alice", "since:1796083200"} | GITHUB_APP_SIGNERS)
+        self.assertEqual(forgejo.current(), {"alice", "since:1796083200"})
+        self.assertNotEqual(github.digest(), github_signers("alice", None).digest())
+        comments = [
+            {"body": BOARD, "author": "mallory", "updated_at": "2026-11-30T23:59:59Z"},
+            {"body": BOARD, "author": "mallory", "updated_at": "2026-12-01T00:59:59+01:00"},
+            {"body": BOARD, "author": "mallory", "updated_at": "2026-12-01T00:00:00Z"},
+            {"body": BOARD, "author": "mallory", "updated_at": "2026-11-30T23:59:59"},
+            {"body": BOARD, "author": "mallory", "created_at": "2026-11-30T23:59:59Z"},
+            {"body": BOARD, "author": "alice", "updated_at": "2026-12-02T00:00:00Z"},
+        ]
+        kept = signed_comments(comments, forgejo.current())
+        self.assertEqual([comments.index(c) for c in kept], [0, 1, 5])
+
     def test_listing_is_cached_refreshed_and_kept_through_a_short_outage(self):
         clock, calls, answer = Clock(), [], [["Alice"]]
 

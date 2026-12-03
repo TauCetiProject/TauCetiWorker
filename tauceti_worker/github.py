@@ -372,22 +372,63 @@ def can_push(repo: str) -> bool | None:
 SIGNERS_DEFAULT = "@TauCetiProject/reviewers"
 
 
+# In a signer set `since:<epoch seconds>` counts every board last edited before that instant, as in
+# the review policy's and the queue's sets. No login has a colon.
+SIGNED_SINCE = "since:"
+_SINCE_RE = re.compile(r"(.*\S)\s+since\s+(\S+)")
+
+
+def _instant(text) -> float | None:
+    """Epoch seconds of an ISO-8601 timestamp that names its offset; None for anything else."""
+    from datetime import datetime
+
+    try:
+        at = datetime.fromisoformat(text.strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return at.timestamp() if at.tzinfo is not None else None
+
+
+def _signer_setting() -> tuple[str | None, int | None]:
+    """`(signers, start)`: the setting without its `since` clause (None when every account signs),
+    and the clause's instant in epoch seconds (None without one). A clause whose instant cannot be
+    read is no clause: the signers then count alone, as the stricter reading."""
+    spec = os.environ.get("TAUCETI_SCOREBOARD_SIGNERS", "").strip()
+    if not spec:
+        from tauceti_tools.project import active
+
+        project = active()
+        content = project.repository_ref("content").name if project is not None else TAUCETI
+        spec = SIGNERS_DEFAULT if content.lower() == "taucetiproject/tauceti" else "*"
+    clause = _SINCE_RE.fullmatch(spec)
+    start = _instant(clause[2]) if clause else None
+    spec = clause[1] if clause else spec
+    return (None if spec == "*" else spec), (None if start is None else int(start))
+
+
 def signer_spec() -> str | None:
     """Whose scoreboards the merge queue counts: `@org/team`, a comma-separated login list, or None
     when every account's do.
 
     `TAUCETI_SCOREBOARD_SIGNERS` means here what it means to TauCetiReview's gate: `*` restricts
     nobody, and unset or empty Tau Ceti uses `@TauCetiProject/reviewers` while any other configured
-    project restricts nobody. The queue service reads its own `admission_signers` setting instead, so
-    a host that overrides one must keep the other equal."""
-    spec = os.environ.get("TAUCETI_SCOREBOARD_SIGNERS", "").strip()
-    if spec:
-        return None if spec == "*" else spec
-    from tauceti_tools.project import active
+    project restricts nobody. A team or a login list may end in ` since <instant>`; until that
+    instant every account's boards count, so this is None. The queue service reads its own
+    `admission_signers` setting instead, so a host that overrides one must keep the other equal."""
+    spec, start = _signer_setting()
+    return None if start is not None and time.time() < start else spec
 
-    project = active()
-    content = project.repository_ref("content").name if project is not None else TAUCETI
-    return SIGNERS_DEFAULT if content.lower() == "taucetiproject/tauceti" else None
+
+def board_signed(comment, signers) -> bool:
+    """Does the signer set (signer_logins) count this comment's board? A signer's does, and under
+    a `since` entry so does any board whose `updated_at` is before that instant."""
+    if ((comment.get("user") or {}).get("login") or comment.get("author") or "").lower() in signers:
+        return True
+    starts = [
+        int(s[len(SIGNED_SINCE) :]) for s in signers if s.startswith(SIGNED_SINCE) and s[len(SIGNED_SINCE) :].isdigit()
+    ]
+    edited = _instant(comment.get("updated_at")) if starts else None
+    return edited is not None and edited < max(starts)
 
 
 _MEMBERSHIP_RETRY_AT: dict = {}
@@ -524,14 +565,16 @@ def signer_logins(source=None) -> frozenset[str] | None:
     spec = signer_spec()
     if spec is None:
         return None
+    start = _signer_setting()[1]
+    since = frozenset() if start is None else frozenset({f"{SIGNED_SINCE}{start}"})
     native = _native(source)
     if native is not None:
         try:
-            return _native_signers(native, spec)
+            return _native_signers(native, spec) | since
         except Exception:  # noqa: BLE001 - as below: an unlistable team leaves every board readable
             return None
     if not spec.startswith("@"):
-        return frozenset(s.strip().lower() for s in spec.split(",") if s.strip()) | APP_SIGNERS
+        return frozenset(s.strip().lower() for s in spec.split(",") if s.strip()) | APP_SIGNERS | since
     org, _, team = spec[1:].partition("/")
 
     def fetch():
@@ -542,7 +585,7 @@ def signer_logins(source=None) -> frozenset[str] | None:
         return logins
 
     try:
-        return frozenset(transport.shared_read(["scoreboard-signer-list", spec], fetch, ttl=900)) | APP_SIGNERS
+        return frozenset(transport.shared_read(["scoreboard-signer-list", spec], fetch, ttl=900)) | APP_SIGNERS | since
     except Exception:  # noqa: BLE001 - an unlistable team leaves every board readable, as before
         return None
 

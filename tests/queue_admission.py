@@ -166,6 +166,16 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.intake.run_once()["approved"], 0)
         self.assertIn("not all-green", json.loads(self.intake.state.get(1)["decision"])["reason"])
 
+    def test_an_outsider_board_from_before_the_rule_began_still_admits(self):
+        self.signed("reviewer", "since:1796083200")  # 2026-12-01T00:00:00Z
+        self.ready()
+        board = self.post_as(1, "outsider")
+        board["updated_at"] = "2026-12-01T00:00:00Z"
+        self.assertEqual(self.intake.run_once()["approved"], 0)
+        board["updated_at"] = "2026-11-30T23:59:59Z"
+        self.intake.invalidate(1)
+        self.assertEqual(self.intake.run_once()["approved"], 1)
+
     def test_only_a_membership_change_re_evaluates_after_a_restart(self):
         self.signed("reviewer")
         self.ready()

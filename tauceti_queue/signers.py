@@ -5,6 +5,8 @@ Forgejo team is kept equal to the GitHub one by `forgejo_team_sync --github-team
 accounts through their GitHub sign-in. On GitHub the review Apps sign too: an App cannot join a team.
 
 A spec is `@org/team` or a comma-separated login list (`admission_signers` in the configuration).
+Either may end in ` since <instant>` (ISO-8601 with its offset): the rule begins then, and a board
+last edited before that instant counts whoever posted it.
 A listing that fails, or names nobody, raises `RequestDeferred`, which leaves the PR pending: reading
 it as "no signed scoreboard" would withdraw every queued approval. A failed refresh keeps the last
 good set for `max_stale_seconds`. The team is asked at most once a minute, whatever the answer.
@@ -16,6 +18,7 @@ import logging
 import re
 import threading
 import time
+from datetime import datetime
 from urllib.parse import quote, urlencode
 
 from runner import admission_policy as policy
@@ -34,9 +37,37 @@ TEAM_RE = re.compile(r"@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._
 LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?")
 
 
+# In a signer set `since:<epoch seconds>` counts every board last edited before that instant, as in
+# the review policy's sets (admission_policy.SINCE). No login has a colon.
+SINCE = "since:"
+SINCE_RE = re.compile(r"(.*\S)\s+since\s+(\S+)")
+
+
+def instant(text):
+    """Epoch seconds of an ISO-8601 timestamp that names its offset; None for anything else."""
+    try:
+        at = datetime.fromisoformat(text.strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return at.timestamp() if at.tzinfo is not None else None
+
+
+def since(spec):
+    """`(signers, entries)`: the spec without its `since` clause, and what the clause adds to the
+    signer set (nothing when there is none); ValueError for an instant without an offset."""
+    clause = SINCE_RE.fullmatch((spec or "").strip())
+    if not clause:
+        return (spec or "").strip(), frozenset()
+    start = instant(clause[2])
+    if start is None:
+        raise ValueError(f"`since` takes an ISO-8601 instant with its offset: {spec!r}")
+    return clause[1], frozenset({f"{SINCE}{int(start)}"})
+
+
 def parse_spec(spec):
-    """`("team", org, name)` or `("logins", logins)`; ValueError for anything else."""
-    spec = (spec or "").strip()
+    """`("team", org, name)` or `("logins", logins)`, whatever `since` clause follows; ValueError
+    for anything else."""
+    spec = since(spec)[0]
     team = TEAM_RE.fullmatch(spec)
     if team:
         return ("team", *team.groups())
@@ -51,12 +82,22 @@ def comment_author(comment):
     return login.lower() if isinstance(login, str) else ""
 
 
+def signed(comment, signers):
+    """Does the signer set count this comment's board? A comment whose `updated_at` cannot be read
+    was not shown to predate a `since` instant."""
+    if comment_author(comment) in signers:
+        return True
+    starts = [int(s[len(SINCE) :]) for s in signers if s.startswith(SINCE) and s[len(SINCE) :].isdigit()]
+    edited = instant(comment.get("updated_at")) if starts else None
+    return edited is not None and edited < max(starts)
+
+
 def signed_comments(comments, signers):
-    """`comments` without the scoreboards a non-signer posted; every other comment is kept."""
+    """`comments` without the scoreboards `signers` does not count; every other comment is kept."""
     if signers is None:
         return comments
     return type(comments)(
-        c for c in comments if policy.SCOREBOARD_MARKER not in (c.get("body") or "") or comment_author(c) in signers
+        c for c in comments if policy.SCOREBOARD_MARKER not in (c.get("body") or "") or signed(c, signers)
     )
 
 
@@ -129,22 +170,24 @@ class Signers:
 
 def github_signers(spec, client, **kwargs):
     kind, *rest = parse_spec(spec)
+    extra = GITHUB_APP_SIGNERS | since(spec)[1]
     if kind == "logins":
         logins = rest[0]
-        return Signers(lambda: logins, label=",".join(logins), extra=GITHUB_APP_SIGNERS, **kwargs)
+        return Signers(lambda: logins, label=",".join(logins), extra=extra, **kwargs)
     org, team = rest
 
     def fetch():
         return [row["login"] for row in client.paginate(f"orgs/{quote(org)}/teams/{quote(team)}/members")]
 
-    return Signers(fetch, label=f"github:@{org}/{team}", extra=GITHUB_APP_SIGNERS, **kwargs)
+    return Signers(fetch, label=f"github:@{org}/{team}", extra=extra, **kwargs)
 
 
 def forgejo_signers(spec, client, **kwargs):
     kind, *rest = parse_spec(spec)
+    extra = since(spec)[1]
     if kind == "logins":
         logins = rest[0]
-        return Signers(lambda: logins, label=",".join(logins), **kwargs)
+        return Signers(lambda: logins, label=",".join(logins), extra=extra, **kwargs)
     org, team = rest
 
     def fetch():
@@ -163,4 +206,4 @@ def forgejo_signers(spec, client, **kwargs):
             logins.extend(row["login"] for row in batch)
             page += 1
 
-    return Signers(fetch, label=f"forgejo:@{org}/{team}", **kwargs)
+    return Signers(fetch, label=f"forgejo:@{org}/{team}", extra=extra, **kwargs)

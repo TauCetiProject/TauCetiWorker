@@ -35,6 +35,7 @@ admission_rubrics = "correctness,reuse,scope,attribution,api-design,generality,p
 # admission_extra_files = ""   # additional explicitly allowed repository paths, comma separated
 # admission_signers = "@TauCetiProject/reviewers"           # whose GitHub scoreboards count
 # forgejo_admission_signers = "@TauCetiProject/reviewers"   # the Forgejo team mirrored from it
+# Either may end in ` since 2026-12-15T00:00:00Z`: a scoreboard last edited before then counts whoever posted it.
 # Accounts whose Mathlib bump repairs the server pushes with the App (docs/queue/bump-push.md).
 # bump_push_logins = "tauceti-ai-for-science"
 

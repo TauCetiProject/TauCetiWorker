@@ -107,6 +107,20 @@ class ReviewSigners(unittest.TestCase):
         self.assertFalse(github.signs_scoreboards())
         self.assertEqual(self.calls, [])
 
+    def test_until_the_rule_begins_every_account_signs(self):
+        self.spec("bob since 2026-12-01T00:00:00Z")  # 1796083200
+        with mock.patch.object(github.time, "time", lambda: 1796083199):
+            self.assertIsNone(github.signer_spec())
+            self.assertTrue(github.signs_scoreboards())
+            self.assertIsNone(github.signer_logins())
+        with mock.patch.object(github.time, "time", lambda: 1796083200):
+            self.assertEqual(github.signer_spec(), "bob")
+            self.assertFalse(github.signs_scoreboards())
+            self.assertEqual(github.signer_logins(), {"bob", "since:1796083200"} | github.APP_SIGNERS)
+        self.spec("bob since noon")  # an unreadable instant is no clause
+        self.assertEqual(github.signer_logins(), {"bob"} | github.APP_SIGNERS)
+        self.assertEqual(self.calls, [])
+
     def test_a_stage_selection_without_review_is_untouched(self):
         self.spec("bob")
         self.assertFalse(want(["fix"], "review"))
@@ -138,6 +152,23 @@ class SignedBoards(unittest.TestCase):
             [(c["body"][:4], c["user"]["login"]) for c in kept],
             [("<!--", "Alice"), ("<!--", "tauceti-review-poster[bot]"), ("a co", "mallory")],
         )
+
+    def test_a_board_last_edited_before_the_rule_began_is_kept(self):
+        from tauceti_worker.review_state import signed_boards
+
+        comments = [
+            {"body": self.BOARD, "user": {"login": "mallory"}, "updated_at": "2026-11-30T23:59:59Z"},
+            {"body": self.BOARD, "user": {"login": "mallory"}, "updated_at": "2026-12-01T00:59:59+01:00"},
+            {"body": self.BOARD, "user": {"login": "mallory"}, "updated_at": "2026-12-01T00:00:00Z"},
+            {"body": self.BOARD, "user": {"login": "mallory"}, "updated_at": "2026-11-30T23:59:59"},
+            {"body": self.BOARD, "user": {"login": "mallory"}},
+            {"body": self.BOARD, "user": {"login": "Alice"}, "updated_at": "2026-12-02T00:00:00Z"},
+        ]
+        with (
+            mock.patch.dict(os.environ, {"TAUCETI_SCOREBOARD_SIGNERS": "alice since 2026-12-01T00:00:00Z"}),
+            mock.patch.object(github.time, "time", lambda: 1796083200 + 86400),
+        ):
+            self.assertEqual([comments.index(c) for c in signed_boards(comments)], [0, 1, 5])
 
     def test_a_worker_that_cannot_list_the_team_reads_every_board(self):
         from tauceti_worker.review_state import signed_boards
