@@ -34,7 +34,12 @@ from .agents import (
     BUBBLE_REPO,
     KIRO_BUBBLE_MIN_VERSION,
     BuildCacheWait,
+    _agy_keyring_token,
+    _agy_source_auth_dir,
+    _read_agy_oauth_token,
+    _resolve_agy_bubble_binary,
     bubble_cmd_is_disposable,
+    bubble_supports_allow_domain,
     bubble_supports_allow_push,
     bubble_supports_github_account,
     bubble_supports_lake_cache_service,
@@ -91,11 +96,24 @@ from .constants import (
 from .cost_model import analyze as analyze_costs
 from .cost_model import analyze_review_archive, infrastructure_model, loc_cost_model, measured_ai_model
 from .cost_model import format_report as format_cost_report
-from .github import GitHub, pin_github_account, shared_claims_granted
+from .github import (
+    GH_INSTALL_URL,
+    GH_MIN_VERSION,
+    WORKFLOW_SCOPE_REFRESH,
+    GitHub,
+    format_version,
+    gh_too_old,
+    gh_version,
+    pin_github_account,
+    shared_claims_granted,
+    token_scopes,
+    workflow_scope_missing,
+)
 from .loop import cmd_loop, resolve_work_model
 from .paths import HERE, ensure_ssl_cert_file, legacy_data_root
 from .quota import (
     PACE_PROVIDERS,
+    Provider,
     Quota,
     _claude_keychain_creds,
     _safe_exists,
@@ -314,8 +332,9 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         choices=AGENTS,
         default=None,
         help="which agent to run: auto (Codex preferred, Opus fallback), codex, claude, "
+        "agy (Antigravity CLI, exact model, subscription-paced, explicit-only), "
         "kiro (exact model, subscription credits), or deepseek/minimax (pay-per-token "
-        "OpenRouter). Kiro/OpenRouter are explicit-only and unpaced "
+        "OpenRouter). Kiro/OpenRouter are unpaced; agy/Kiro/OpenRouter are explicit-only "
         "(default: $TAUCETI_AGENT or auto)",
     )
     p.add_argument(
@@ -373,7 +392,8 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "expanding the roadmap row, or browse github.com/TauCetiProject/TauCetiRoadmap. "
         "Or an umbrella, a named set of areas defined by umbrellas/NAME.toml in that repo "
         "(docs/umbrellas.md): each round then authors in one member area drawn by weight and "
-        "maintains PRs in all of them; an area of the same name wins. "
+        "maintains PRs in all of them; an area of the same name wins. A name that is neither "
+        "stops the worker at startup. "
         "Empty string = all areas; omit entirely (and leave $TAUCETI_ROADMAP_ONLY "
         "unset) to pick a fresh random area each round. Overrides "
         "$TAUCETI_ROADMAP_ONLY for this run",
@@ -1366,6 +1386,11 @@ def cmd_status(args) -> int:
 
         sv = survey(cfg, gh, rs, counters, deep=True, umbrella=display_umbrella(gh))
     _, quota_snap = Quota(cfg).choose(None)
+    if _have("agy"):
+        try:
+            quota_snap["agy"] = Quota(cfg).agy()
+        except Exception as e:
+            quota_snap["agy"] = Provider("agy", False, None, error=str(e))
 
     if getattr(args, "json", False):
         out = {
@@ -1388,6 +1413,22 @@ def cmd_status(args) -> int:
         return int(all(value.github_failed for _, _, value in sources))
     render_survey(sv, Console(), quota_snap)
     return 1 if sv.github_failed else 0
+
+
+def check_roadmap_scope(gh=None) -> None:
+    """Die when the roadmap scope names no roadmap area or umbrella; warn about --roadmap-skip
+    entries that name no area. Only a concrete name costs a read of the roadmap repository."""
+    from .config import roadmap_skip
+    from .umbrellas import unknown_roadmap, unknown_skips
+
+    name, skip = roadmap_only(), roadmap_skip()
+    if (name is None or name in ("", "any", "auto")) and not skip:
+        return
+    gh = gh or GitHub()
+    if problem := unknown_roadmap(gh, name):
+        raise Die(problem)
+    if warning := unknown_skips(gh, skip):
+        warn_red(warning)
 
 
 def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[int, ...] = ()) -> int:
@@ -1439,6 +1480,9 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     resolved_author_fallback_model = getattr(args, "resolved_author_fallback_model", None)
     if (author_model or author_effort) and agent == "auto":
         raise Die("--author-model/--author-effort require an explicit --agent; auto may choose another provider")
+    if author_model and agent == "agy":
+        # The pacer picks the agy quota group from this; loop children inherit it.
+        os.environ["TAUCETI_AUTHORING_AGY_MODEL"] = author_model.strip()
     if author_effort and agent in OPENROUTER_MODELS:
         raise Die(f"--author-effort is not supported for the OpenRouter provider {agent!r}")
     # --roadmap-only overrides the env for this run (and is inherited by loop children, which read it
@@ -1452,6 +1496,12 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     # roadmap_skip()).
     if getattr(args, "roadmap_skip", None) is not None:
         os.environ["TAUCETI_ROADMAP_SKIP"] = args.roadmap_skip
+    # Refuse a --roadmap-only (or $TAUCETI_ROADMAP_ONLY) that names no roadmap area or umbrella before
+    # anything starts: a misspelling let authoring run past --max-open-prs (issue 1164). The driver
+    # checks; its rounds check again in round_scope, since the dashboard can change the value live.
+    # Explicit --pr targets replace the roadmap scope (round_scope), so they skip the check.
+    if not one_round and not prs:
+        check_roadmap_scope()
     # --roadmap-targets likewise. The path is made absolute for loop children, and the driver parses
     # the file once so that a missing or unmarked list stops the worker at startup.
     if getattr(args, "roadmap_targets", None) is not None:
@@ -1738,9 +1788,57 @@ def cmd_doctor(args) -> int:
         for field in args.field:
             flags.extend(["--field", field])
         status = project_doctor(flags)
-        return status or (1 if problem else 0)
+        # The project doctor checks project setup, not this host's gh or its push credential; report
+        # the host checks that silently waste whole rounds here too, as the data root check above does.
+        if old_gh := gh_too_old():
+            print(
+                f"tauceti doctor: gh {format_version(old_gh)} is too old for `gh pr edit`; install "
+                f"{format_version(GH_MIN_VERSION)} or newer from {GH_INSTALL_URL}",
+                file=sys.stderr,
+            )
+        scope_problem = workflow_scope_missing()
+        if scope_problem:
+            print(f"tauceti doctor: {_WORKFLOW_SCOPE_MISSING}; run: {WORKFLOW_SCOPE_REFRESH}", file=sys.stderr)
+        return status or (1 if problem or old_gh or scope_problem else 0)
     print("For project setup, run tauceti-tools doctor from the content checkout.")
     return cmd_host_doctor(args)
+
+
+def _gh_version_row() -> tuple[str, bool, str]:
+    """Doctor row for the gh release; an unreadable version (a dev build) is not a failure."""
+    minimum = format_version(GH_MIN_VERSION)
+    version = gh_version()
+    if version is None:
+        return ("gh version", True, f"unknown; {minimum} or newer is required for `gh pr edit`")
+    if version < GH_MIN_VERSION:
+        return (
+            "gh version",
+            False,
+            f"{format_version(version)} is too old: `gh pr edit` fails on GitHub's retired Projects (classic) "
+            f"API, so rounds cannot update their PRs. Install {minimum} or newer from GitHub's own packages: "
+            f"{GH_INSTALL_URL} (distribution packages are often too old)",
+        )
+    return ("gh version", True, f"{format_version(version)} (needs {minimum} or newer)")
+
+
+_WORKFLOW_SCOPE_MISSING = (
+    "the GitHub token lacks the `workflow` scope, so pushes that change .github/workflows/ "
+    "(merging main into a PR branch often does) are rejected after the round's work is done"
+)
+
+
+def _workflow_scope_row() -> tuple[str, bool, str]:
+    """Doctor row for the `workflow` OAuth scope; a token that reports no scopes is not a failure."""
+    scopes = token_scopes()
+    if scopes is None:
+        note = (
+            "not reported (fine-grained or App token, or GitHub unreachable); "
+            "pushes that change workflow files need Workflows: write"
+        )
+        return ("workflow scope", True, note)
+    if "workflow" in scopes:
+        return ("workflow scope", True, "present; pushes may change .github/workflows/")
+    return ("workflow scope", False, f"{_WORKFLOW_SCOPE_MISSING}. Run: {WORKFLOW_SCOPE_REFRESH}")
 
 
 def _virtualenv_data_problem() -> str | None:
@@ -1759,6 +1857,8 @@ def cmd_host_doctor(args) -> int:
     cfg = Config.resolve(getattr(args, "worker_id", None))
     rows: list[tuple[str, bool, str]] = []
     rows.append(("gh", _have("gh"), "required"))
+    if _have("gh"):
+        rows.append(_gh_version_row())
     rows.append(("git", _have("git"), "required"))
     rows.append(("uv/uvx", _have("uvx"), "required (runs tauceti and fetches the review engine)"))
     rows.append(("jq", _have("jq"), "claim.sh needs it"))
@@ -1766,6 +1866,8 @@ def cmd_host_doctor(args) -> int:
     github_account = os.environ.get("TAUCETI_GITHUB_ACCOUNT")
     gh_note = f"GitHub account: {github_account}" if github_account else "current gh authentication"
     rows.append(("gh auth", gh_auth, gh_note + "; its PRs are the ones the worker tends"))
+    if gh_auth:
+        rows.append(_workflow_scope_row())
     # Which claim namespace this account gets, and therefore how far its de-duplication reaches. The
     # row is not a failure: the fork always works, it just does not coordinate beyond your own fleet.
     # Deliberately does not resolve the fork, so `doctor` never creates one as a side effect.
@@ -1792,6 +1894,7 @@ def cmd_host_doctor(args) -> int:
         )
     )
     rows.append(("pi", _have("pi"), "for --agent deepseek/minimax"))
+    rows.append(("agy", _have("agy"), "for --agent agy"))
     rows.append(("kiro-cli", _have("kiro-cli"), "for --agent kiro"))
     rows.append(("tmux", _have("tmux"), "optional `tauceti workers tmux` log workspace"))
     codex_creds = codex_dir(cfg.home) / "auth.json"
@@ -1831,6 +1934,19 @@ def cmd_host_doctor(args) -> int:
                 problem or f"{usage_creds} (usage only; {assertion}; agent phases checked by work)",
             )
         )
+    agy_dir = _agy_source_auth_dir(cfg)
+    agy_token = agy_dir / "antigravity-oauth-token"
+    agy_state = agy_dir / "jetski_state.pbtxt"
+    agy_token_ok = _safe_exists(agy_token)
+    agy_state_ok = _safe_exists(agy_state)
+    agy_keyring_ok = False if agy_token_ok else (_agy_keyring_token() is not None)
+    agy_auth_ok = agy_token_ok or agy_keyring_ok or agy_state_ok
+    agy_note = (
+        str(agy_token)
+        if agy_token_ok
+        else ("OS keyring (service=gemini, username=antigravity)" if agy_keyring_ok else str(agy_state))
+    )
+    rows.append(("agy auth", agy_auth_ok, agy_note))
     kiro_db = kiro_data_dir(cfg.home) / "data.sqlite3"
     rows.append(
         (
@@ -1846,7 +1962,7 @@ def cmd_host_doctor(args) -> int:
     print(f"tauceti doctor — worker '{cfg.wid}'")
     for name, ok, note in rows:
         mark = "ok " if ok else "MISSING"
-        if not ok and name in ("gh", "git", "uv/uvx", "gh auth", "data root"):
+        if not ok and name in ("gh", "gh version", "git", "uv/uvx", "gh auth", "workflow scope", "data root"):
             bad += 1
         print(f"  [{mark:7}] {name:14} {note}")
     return 1 if bad else 0
@@ -1886,6 +2002,18 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # Rounds that may push to the contributor's fork (everything except review, which only reads/comments).
     # The fork-PR preflight below is scoped to these so a `--only review` worker is never blocked by it.
     uses_fork = any(_bubble(s, opts) for s in WORK_TASKS if want(opts.only, s) and s not in ("review", "overlap-scan"))
+    if uses_bubble and opts.work_model == "agy" and not opts.dry_run:
+        if not bubble_supports_allow_domain():
+            raise Die(
+                "preflight: --agent agy with --bubble requires Bubble `--allow-domain` support. "
+                f"Update Bubble with `uv tool install --force {BUBBLE_REPO}` or point $TAUCETI_BUBBLE at an updated install."
+            )
+        _resolve_agy_bubble_binary()
+        if _read_agy_oauth_token(cfg) is None:
+            raise Die(
+                "preflight: --agent agy with --bubble needs an Antigravity OAuth token "
+                "(sign in with `agy`, or set $TAUCETI_AGY_HOME with .gemini/antigravity-cli/antigravity-oauth-token)"
+            )
     if uses_bubble and not opts.dry_run and not _have("incus"):
         raise Die(
             "preflight: the bubble sandbox needs a working Incus runtime, but `incus` is not on PATH.\n"
@@ -1959,6 +2087,30 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # Account-selected reviews also require the account-aware daemon.
     if (uses_fork or (uses_bubble and os.environ.get("TAUCETI_GITHUB_ACCOUNT"))) and not opts.dry_run:
         ensure_fork_proxy_current()
+    # Any stage that may push (all but review and overlap-scan, host or bubble) can carry main's
+    # workflow-file edits into a PR branch, and GitHub refuses those pushes without the `workflow`
+    # scope only after the round has spent its inference and build. Unknown scopes do not block, and
+    # a Forgejo-only worker never pushes with its GitHub credential.
+    pushes = any(want(opts.only, s) for s in WORK_TASKS if s not in ("review", "overlap-scan", "security-audit"))
+    github_work = os.environ.get("TAUCETI_WORKER_FORGES") != "forgejo"
+    if pushes and github_work and not opts.dry_run and workflow_scope_missing():
+        raise Die(
+            "preflight: your GitHub token lacks the `workflow` scope, so GitHub will reject any push that "
+            "changes .github/workflows/ (merging main into a PR branch often does). Add it with\n"
+            f"    {WORKFLOW_SCOPE_REFRESH}\n"
+            "  then re-run, or restrict this worker to review with --only review."
+        )
+    # The same stages run `gh pr edit` for descriptions and labels, which an old gh fails only after
+    # the round has spent its inference. This reads the host's gh; a --bubble round's agent uses the
+    # container's own gh. An unknown version does not block, and a Forgejo-only worker edits its PRs
+    # through the Forgejo API, never GitHub's.
+    if pushes and github_work and not opts.dry_run and (old := gh_too_old()):
+        raise Die(
+            f"preflight: gh {format_version(old)} is too old; `gh pr edit` fails on GitHub's retired Projects "
+            f"(classic) API, so this round could not update its PR. Install gh {format_version(GH_MIN_VERSION)} "
+            f"or newer from GitHub's own packages ({GH_INSTALL_URL}; distribution packages are often too old), "
+            "then re-run, or restrict this worker to review with --only review."
+        )
 
 
 def cli_main() -> int:

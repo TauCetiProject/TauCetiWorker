@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,21 @@ def warning(message):
         print(message, file=sys.stderr)
     except (OSError, ValueError):
         pass
+
+
+def credit_refusal(event):
+    """Whether a stream event is Claude Code's own record that the API refused the call for lack of
+    credit (HTTP 400 "Credit balance is too low"). Only the CLI's error metadata counts, never
+    model text: an assistant message the model wrote has no `error` or `is_api_error_message`."""
+    if not isinstance(event, dict) or event.get("type") != "assistant":
+        return False
+    if event.get("error") == "billing_error":
+        return True
+    if not event.get("is_api_error_message") or event.get("api_error_status") != 400:
+        return False
+    content = (event.get("message") or {}).get("content") if isinstance(event.get("message"), dict) else None
+    texts = [part.get("text") for part in content or () if isinstance(part, dict) and isinstance(part.get("text"), str)]
+    return any(re.search(r"credit balance is too low", text, re.I) for text in texts)
 
 
 def request(directory, action, *, wait=True, **fields):
@@ -191,6 +207,7 @@ def main():
             warning(f"tauceti budget: receipt checkpoint pending: {error}")
 
     process_exited = False
+    refused_for_credit = False
     try:
         usage_dir = config.get("usage_dir")
         if not isinstance(usage_dir, str) or not Path(usage_dir).is_absolute():
@@ -224,6 +241,18 @@ def main():
                     except (OSError, ValueError, TypeError, KeyError, ArithmeticError) as error:
                         journal_healthy = False
                         warning(f"tauceti usage checkpoint pending: {type(error).__name__}")
+                if not refused_for_credit and credit_refusal(event):
+                    refused_for_credit = True
+                    try:
+                        answer = request(bridge, "provider-refusal", id=invocation, kind="credit")
+                    except (OSError, RuntimeError, ValueError):
+                        answer = {}
+                    # Emitted from the CLI's own evidence even if the bridge did not answer: the
+                    # engine must count this attempt as provider-down either way.
+                    if answer.get("stop") or config.get("phase") == "review":
+                        # The review engine classifies this line as a local admission refusal, a
+                        # provider-down kind, so it ends the round without publishing anything.
+                        warning("tauceti-local-admission: provider credit balance exhausted")
                 if final is not None and (
                     event.get("type") in {"assistant", "stream_event", "user"}
                     or event.get("type") == "system"
@@ -325,6 +354,9 @@ def main():
             lower_bound_totals=dict(totals),
             outcome=outcome,
             **({"finished": time.time()} if process_exited else {}),
+            # The provider's own refusal (see credit_refusal): it served this call nothing, so the
+            # supervisor can release the reservation (budget_recovery.release_no_inference).
+            **({"refusal": "credit"} if refused_for_credit else {}),
         )
         try:
             atomic(bridge / "inbox" / (invocation + ".receipt"), receipt)

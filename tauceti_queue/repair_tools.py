@@ -97,7 +97,8 @@ def imports(root: Path) -> dict[str, list[str]]:
     table = {}
     for path in [*root.glob("*.lean"), *root.glob("[!.]*/**/*.lean")]:  # every .lean outside hidden dirs
         text = path.read_text(errors="replace")
-        table[str(path.relative_to(root))[:-5].replace("/", ".")] = re.findall(r"^import +(\S+)", text, re.M)
+        pattern = r"^[ \t]*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?(\S+)"  # Lean.Parser.Module
+        table[str(path.relative_to(root))[:-5].replace("/", ".")] = re.findall(pattern, text, re.M)
     cache.write_text(json.dumps(table))
     return table
 

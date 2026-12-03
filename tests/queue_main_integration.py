@@ -276,5 +276,11 @@ class StaticCheck(unittest.TestCase):
         self.assertIn("unknown", missing)
 
 
+class ImportLines(unittest.TestCase):
+    def test_every_lean_import_form_names_its_module(self):
+        for line in ("import A.B", "public import A.B", "meta import A.B", "public meta import A.B", "import all A.B"):
+            self.assertEqual(stale_check.IMPORT.match(line)[1], "A.B", line)
+
+
 if __name__ == "__main__":
     unittest.main()

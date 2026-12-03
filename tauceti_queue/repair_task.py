@@ -1548,6 +1548,9 @@ def admission_verification(task: Task, tip: str, outcome: dict, stream_findings:
 
 
 ARTIFACT_ANCESTORS = 50  # first-parent ancestors of the build revision asked for a published cache mapping
+# The session-start style and dot-notation lints (``repair_audit.source_lints``): 70 to 160 s and 20 to 35 s
+# in the checks on tauchonki2. A lint past this is stopped; the checks after the session run it again.
+SOURCE_LINT_TIMEOUT_SECONDS = 900
 
 
 def pre_rebased(task: Task) -> dict | None:
@@ -3420,10 +3423,21 @@ def _run_task(
                 )
             if artifacts.get("warm_attempts"):
                 warmed = artifacts.get("warmed_from") or []
-                missing = [a["revision"][:12] for a in artifacts["warm_attempts"] if not a["mapping_found"]]
+
+                def label(attempt: dict) -> str:
+                    unaudited = attempt.get("service") == repair.UNAUDITED_SERVICE
+                    return attempt["revision"][:12] + (" (unaudited)" if unaudited else "")
+
+                # A miss in the unaudited scope is the normal case (only a failed staging attempt publishes there).
+                missing = [
+                    label(a)
+                    for a in artifacts["warm_attempts"]
+                    if not a["mapping_found"] and a.get("service") != repair.UNAUDITED_SERVICE
+                ]
+                found = [label(a) for a in artifacts["warm_attempts"] if a["mapping_found"]]
                 log(
                     f"task {task.task_id}: repair outputs warmed the tree from "
-                    + (", ".join(r[:12] for r in warmed) if warmed else "no revision")
+                    + (", ".join(found) if warmed else "no revision")
                     + (f"; no published mapping for {', '.join(missing)}" if missing else "")
                 )
             if artifacts["cache_revision"]:
@@ -3544,6 +3558,18 @@ def _run_task(
                     logdir=logdir,
                     lake=tuple(cfg.lake),
                     timeout=cfg.build_timeout,
+                )
+                if cfg.worker_audits
+                else None,
+                # The checks' style and dot-notation lints need no build: run them as the build starts, so
+                # the agent sees their findings in the error list (decision 292, option D).
+                source_lints=functools.partial(
+                    repair_audit.source_lints,
+                    worktree,
+                    env_lake,
+                    tools_root=tools_root,
+                    logdir=logdir,
+                    timeout=SOURCE_LINT_TIMEOUT_SECONDS,
                 )
                 if cfg.worker_audits
                 else None,
@@ -3878,6 +3904,24 @@ def _run_task(
                 outcome["verification_skipped"] = "pre_rebase: conflicts only"
             elif cfg.worker_audits and (not artifacts_cold or continuation) and not verified:
                 outcome.pop("repair_checkpoint", None)
+                # The failed staging attempt's outputs may have reached the unaudited scope since the task began.
+                rewarmed = repair.rewarm_unaudited(
+                    worktree,
+                    outcome.get("artifacts") or state.record.get("artifacts"),
+                    env_lake,
+                    logdir,
+                    repository=task.repository,
+                    lake=tuple(cfg.lake),
+                )
+                if rewarmed:
+                    outcome["rewarm_unaudited"] = [
+                        {k: fetch.get(k) for k in ("revision", "mapping_found", "rc", "seconds")} for fetch in rewarmed
+                    ]
+                    hits = [fetch["revision"][:12] for fetch in rewarmed if fetch["mapping_found"]]
+                    if hits:
+                        log(
+                            f"task {task.task_id}: restored the unaudited outputs of {', '.join(hits)} before verifying"
+                        )
                 # Compile the final chain, capture its native output map and run every check.
                 state.write("verifying", attempt=attempt, tip=tip)
                 verification = repair_audit.verify(

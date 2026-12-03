@@ -11,6 +11,7 @@ import shutil
 import stat
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -29,6 +30,24 @@ def blocked_failure():
     if CURRENT_CONTEXT is not None and CURRENT_CONTEXT.blocked_reason:
         return admission_failure(CURRENT_CONTEXT.blocked_reason, state=CURRENT_CONTEXT.wait_state)
     return None
+
+
+def credit_refused():
+    """Whether the provider refused a call in the current context for lack of credit."""
+    return bool(CURRENT_CONTEXT is not None and CURRENT_CONTEXT.credit_refused)
+
+
+def provider_served():
+    """When the earliest call in the current context that exited successfully was admitted, or None.
+
+    Only a native exit 0 counts as the provider serving: a transport failure, another HTTP error or
+    a killed process proves nothing about the account's credit."""
+    if CURRENT_CONTEXT is None or CURRENT_CONTEXT.credit_refused or not CURRENT_CONTEXT.served:
+        return None
+    return min(CURRENT_CONTEXT.served)
+
+
+CREDIT_REFUSAL = "provider credit balance exhausted"
 
 
 def check_result(rc):
@@ -83,6 +102,7 @@ def configure_api(args, agent):
             ("pace", "TAUCETI_PACE"),
             ("pace_claude", "TAUCETI_PACE_CLAUDE"),
             ("pace_codex", "TAUCETI_PACE_CODEX"),
+            ("pace_agy", "TAUCETI_PACE_AGY"),
         )
         for value in [getattr(args, dest, None) if getattr(args, dest, None) is not None else os.environ.get(variable)]
     )
@@ -143,6 +163,11 @@ class ClaudeAPIContext:
         self.deferred_admissions = {}
         self.blocked_reason = None
         self.wait_state = None
+        # Set when the provider refused a call for lack of credit. A review stops there: its later
+        # calls would be refused identically (provider_pause pauses the host's reviews).
+        self.credit_refused = False
+        self.admitted_at = {}  # invocation -> when it was admitted
+        self.served = []  # admission times of invocations whose native process exited 0
         self.previous_path = os.environ.get("PATH", "")
         self.previous_context = os.environ.get("TAUCETI_API_CONTEXT")
         self.previous_cmd = os.environ.get("TAUCETI_CLAUDE_CMD")
@@ -216,7 +241,14 @@ class ClaudeAPIContext:
         text = shim.read_text().replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1)
         shim.write_text(text)
         shim.chmod(0o700)
-        self.config = dict(command=real, key=str(keyfile), bridge=str(self.directory), wait=False, usage_dir=str(usage))
+        self.config = dict(
+            command=real,
+            key=str(keyfile),
+            bridge=str(self.directory),
+            wait=False,
+            usage_dir=str(usage),
+            phase=self.phase,
+        )
         if deadline := os.environ.get("TAUCETI_ROUND_DEADLINE"):
             # Sandboxed shims copy this config without the host environment; they bound capacity holds by it.
             self.config["deadline"] = float(deadline)
@@ -238,8 +270,19 @@ class ClaudeAPIContext:
             self.wait_state = None
             self.blocked_reason = "Claude API authentication unavailable"
             return dict(ok=True)
+        if action == "provider-refusal":
+            if request.get("id") not in self.invocations or request.get("kind") != "credit":
+                raise BudgetError("provider refusal requires an admitted invocation and a known kind")
+            self.credit_refused = True
+            return dict(ok=True, stop=self.phase == "review")
         if action == "admit":
             from .fleet_capacity import admission_reason as fleet_admission_reason
+
+            if self.credit_refused and self.phase == "review":
+                # The provider already refused this review for lack of credit; its next call would
+                # be refused too. The shim reports this as a local admission refusal, which the
+                # review engine counts toward its provider-down abort.
+                return dict(allowed=False, reason=CREDIT_REFUSAL)
 
             # A context can launch multiple calls or resume a paid session.
             # Once admitted, finish this work unit even if CI takes capacity.
@@ -300,6 +343,7 @@ class ClaudeAPIContext:
                     self.errors.append("ledger write unavailable; work continued: " + answer["accounting_error"])
                 register(self.budget.directory, lifecycle)
                 self.invocations.add(invocation)
+                self.admitted_at.setdefault(invocation, time.time())
                 self.models[invocation] = request["model"]
                 self.blocked_reason = None
                 self.wait_state = None
@@ -329,6 +373,8 @@ class ClaudeAPIContext:
     def record(self, receipt):
         if receipt["id"] not in self.invocations:
             raise BudgetError("receipt has no admission in this bridge")
+        if receipt.get("outcome") == "exit:0" and receipt["id"] in self.admitted_at:
+            self.served.append(self.admitted_at[receipt["id"]])
         if receipt["outcome"] == "launch-failed":
             self.launch_failures.add(receipt["id"])
             self.wait_state = None

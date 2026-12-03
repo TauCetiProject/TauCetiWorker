@@ -17,18 +17,21 @@ import time
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from tauceti_tools.forge import ForgeError
 
-from . import peer_claims
+from . import forge_lease_backoff, peer_claims, provider_pause
 from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
     BuildCacheWait,
+    _agy_review_model,
     _claude_review_model,
     _codex_review_model_override,
     _kiro_review_model,
     claude_review_file_flags,
+    description_command,
     fetch_git_source,
     fetch_ref,
     fill_prompt,
@@ -46,6 +49,7 @@ from .agents import (
     run_to_logfile,
     scope_policy,
     take_last_agent_infra_failure,
+    validate_agy_model_access,
     validate_kiro_model_access,
     wrapper_bin,
 )
@@ -150,7 +154,7 @@ from .targets import (
     render_assignment,
     target_markers,
 )
-from .umbrellas import UmbrellaRound, umbrella_prompt, umbrella_scope
+from .umbrellas import UmbrellaRound, umbrella_prompt, umbrella_scope, unknown_roadmap
 from .worker_sources import pull_url as source_pull_url
 from .worker_sources import repository_url as source_repository_url
 
@@ -225,6 +229,19 @@ def _apply_build_affinity(w, sv, opts) -> None:
                 f"  {stage}: deferring {len(deferred)} PR(s) to the workers that built them "
                 f"(first refusal for {build_affinity.FIX_AFFINITY_GRACE_S // 60}m)"
             )
+
+
+def _native_forge() -> str | None:
+    """The host name of the native forge the round is working on, None on GitHub."""
+    from .worker_sources import current
+
+    source = current()
+    if source is None:
+        return None
+    try:
+        return urlsplit(source.repository.forge.url).hostname or None
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
 def _claim_scope(w) -> str:
@@ -648,6 +665,10 @@ def round_scope(w, opts, use_fleet_focus=True, *, display=False):
         # An umbrella is an explicit choice like a pinned area, so it takes no fleet focus either:
         # the scope stays its name, and its member areas widen the survey (Survey.covers).
         w.umbrella = umbrella_round(w, opts, scope, display=display)
+        # A misspelled area must stop the round before its survey: authoring would guess the area
+        # meant while backpressure counted the misspelling and found nothing (issue 1164).
+        if w.umbrella is None and not display and (problem := unknown_roadmap(w.gh, scope)):
+            raise Die(problem)
         # A target list names its own areas, so its worker takes no fleet focus.
         if use_fleet_focus and scope in (None, "auto") and roadmap_targets() is None:
             from .fleet_capacity import roadmap_focus
@@ -940,6 +961,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     from .state_repair import retry_key
 
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
+    review_pause = None  # the last pause state logged this round, so it is logged once
+    lease_backoff_logged = False  # likewise for a forge's review lease back-off
     for stage, c in cascade(
         sv,
         stages,
@@ -982,6 +1005,32 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             claim_collision = True
             declined.append((stage, c.pr))
             continue
+        if (stage == "review" or stage in BRANCH_LEASE_STAGES) and not opts.dry_run and (forge := _native_forge()):
+            # A lease timeout on this forge pauses its leases host-wide, a peer may be probing the
+            # forge after a pause, and the host runs only a few lease attempts on it at once
+            # (forge_lease_backoff). Reviews and branch-writing work both lease on the forge: skip
+            # them before the claim read and fresh PR reads below, which are themselves requests to
+            # the forge. Counted as a collision, so the round goes on to other work or a short nap.
+            held = forge_lease_backoff.blocked(forge)
+            if held:
+                if not lease_backoff_logged:
+                    log(f"  {stage}: {held}; selecting other work")
+                    lease_backoff_logged = True
+                claim_collision = True
+                continue
+        if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
+            # Settle a host-wide pause before the claim read below: that read is a GitHub Git
+            # request, and a paused host would otherwise make one per review candidate per round.
+            # The candidate counts as unavailable, as a peer-claimed one does, so an idle worker
+            # keeps reselecting within the collision naps (at most 30 s) and a due probe or new
+            # maintenance is picked up as promptly as before, now without the read.
+            why = provider_pause.blocked(w.cfg.wid)
+            if why:
+                if why != review_pause:
+                    log(f"  review: {why}; selecting other work")
+                review_pause = why
+                claim_collision = True
+                continue
         if stage == "review" and not opts.dry_run and _review_claimed_elsewhere(w, c):
             log(f"Global PR work: review #{c.pr} claimed by a peer — skipping before fresh PR reads")
             claim_collision = True
@@ -999,14 +1048,35 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             claim_collision = True
             declined.append((stage, c.pr))
             continue
+        probing = False
+        if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
+            # Asked for every review candidate: a probe released by an earlier candidate may since
+            # have passed to a peer, and a lease may have run out.
+            allowed, why = provider_pause.admit(w.cfg.wid)
+            if not allowed:
+                if why != review_pause:
+                    log(f"  review: {why}; selecting other work")
+                review_pause = why
+                continue
+            probing = why == "probe"
+            if probing and review_pause != "probe":
+                log("  review: probing the Claude API after a credit refusal")
+                review_pause = "probe"
         if global_pick and c.pr:
             p = next((p for p in sv.open_prs if p.number == c.pr), None)
             areas = [label[8:] for label in p.labels if label.startswith("roadmap/")] if p else []
             log(f"Global PR work: trying {stage} #{c.pr} ({', '.join(areas) or 'shared maintenance'})")
         collisions_before = getattr(getattr(w, "claims", None), "collisions", 0)
+        deferrals_before = getattr(getattr(w, "claims", None), "lease_deferrals", 0)
         w.review_claimed_by_peer = False
+        w.review_lease_deferred = False
         try:
-            rc = dispatch(stage, w, sv, c, opts)
+            try:
+                rc = dispatch(stage, w, sv, c, opts)
+            finally:
+                if probing:
+                    # A probe the review settled is already gone; any other exit hands it on.
+                    provider_pause.release(w.cfg.wid)
         except ReviewSourceUnavailable as error:
             # One PR's source failing to fetch says nothing about the rest: spare peers the same
             # attempt and move on. Repeated failures in one round look like an outage; back off.
@@ -1022,7 +1092,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         if rc is None and not opts.dry_run and (collided or w.review_claimed_by_peer):
             # Spare every other worker on the host the fresh reads that found this collision.
             peer_claims.note(_claim_scope(w), stage, c.pr, c.head)
-        claim_collision |= collided
+        deferred = getattr(getattr(w, "claims", None), "lease_deferrals", 0) > deferrals_before
+        claim_collision |= collided or deferred or getattr(w, "review_lease_deferred", False)
         if rc is not None:
             return rc  # performed (or dry-run); else (None) claimed-elsewhere → try next candidate
         declined.append((stage, c.pr))
@@ -1095,6 +1166,9 @@ PROGRESS_GUARDED = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap"}
 # Stages whose agent edits the checkout. `review` and `progress` do not, and a bubble round works
 # inside the container, so the host checkout would say nothing about it either way.
 FILE_CHANGE_STAGES = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap"}
+# Stages that take a branch lease on the PR's own repository before any agent runs. Roadmap
+# authoring leases in the shared GitHub claim namespace instead, on every source.
+BRANCH_LEASE_STAGES = FILE_CHANGE_STAGES - {"roadmap"}
 # Stages whose pushes the worker labels `self-tested` itself; automatic bumps use bump_attestation.
 SELF_TESTED_STAGES = {"rebase", "fix", "fix-ci", "lint-repair", "roadmap"}
 _MAX_CHANGED_FILES = 25
@@ -1362,7 +1436,7 @@ def _host_agent_binary(stage: str, model: str) -> str | None:
     if stage == "review":
         if model in OPENROUTER_MODELS:
             return "pi"
-        return {"codex": "codex", "claude": "claude", "kiro": "kiro-cli"}.get(model)
+        return {"codex": "codex", "claude": "claude", "agy": "agy", "kiro": "kiro-cli"}.get(model)
     argv, _ = host_agent_argv("", model)
     return argv[0] if argv else None
 
@@ -1492,6 +1566,7 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
             # the shared ownership, head, base and pause checks have passed.
             resolver = getattr(type(w.gh), "resolve_mergeability", None)
             if live.get("mergeable") == "UNKNOWN" and resolver is not None:
+                # Never `shared=True`: a survey's shared answer only selects; this decides.
                 live["mergeable"] = resolver(w.gh, w.cfg.state, c.pr, c.head)
             return live.get("mergeable") == "CONFLICTING" or (
                 "needs-rebase" in labels and w.gh.rebase_requested(c.pr, c.head)
@@ -1665,9 +1740,15 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
             w.counters.write(key, min(value, w.counters.read(key)))
         event = blocking_event_since(started) or {}
         retry_at = event.get("reset")
-        if isinstance(retry_at, (int, float)) and event.get("resource") not in ("secondary", "publication"):
+        if isinstance(retry_at, (int, float)) and event.get("resource") not in ("secondary", "publication", "fallback"):
             # Each worker paused on this account's quota sees the same reset; spread their retries.
             retry_at += reset_jitter()
+        if event.get("resource") == "fallback":
+            raise GitHubUnavailable(
+                f"{stage}: direct GitHub reads paced while the state service fails; retrying shortly, "
+                "not charged to the PR",
+                retry_at=retry_at,
+            )
         raise GitHubUnavailable(
             f"{stage}: GitHub API exhausted — waiting for reset, not charged to the PR", retry_at=retry_at
         )
@@ -1833,8 +1914,12 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     kiro_probe_profile = profile
     if stage == "review" and opts.work_model == "kiro":
         kiro_probe_profile = resolve_authoring_profile("kiro", cli_model=_kiro_review_model("kiro"))
+    agy_probe_profile = profile
+    if stage == "review" and opts.work_model == "agy":
+        agy_probe_profile = resolve_authoring_profile("agy", cli_model=_agy_review_model("agy"))
     needs_codex_probe = bool(profile and profile.provider == "codex" and profile.fallback_model)
     needs_kiro_probe = bool(kiro_probe_profile and kiro_probe_profile.provider == "kiro")
+    needs_agy_probe = bool(agy_probe_profile and agy_probe_profile.provider == "agy")
     # Preflight the host agent binary. A host round shells out to `codex`/`claude`/`pi`; if that binary
     # has slipped off the worker's PATH (an npm reinstall relocating codex is the case that bit us), the
     # review engine rejects `--reviewer codex` and do_review counts it as a PER-PR review error — so a
@@ -1843,7 +1928,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     # would hit the identical failure, so it must not be charged to any single PR's error budget.
     # A default Codex authoring round also makes its read-only entitlement probe on the host before
     # entering Bubble, against the same mirrored subscription credential. Explicit Codex pins bypass it.
-    if not bubble or needs_codex_probe or needs_kiro_probe:
+    if not bubble or needs_codex_probe or needs_kiro_probe or needs_agy_probe:
         binname = (
             "codex"
             if needs_codex_probe
@@ -1894,6 +1979,10 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         # the exact pin before entering either backend; Kiro Auto is never a
         # fallback for an account that lacks Sol/Opus access.
         checked = validate_kiro_model_access(w.cfg, kiro_probe_profile)
+        if stage != "review":
+            opts.authoring_profile = checked
+    if needs_agy_probe:
+        checked = validate_agy_model_access(w.cfg, agy_probe_profile)
         if stage != "review":
             opts.authoring_profile = checked
     from . import shared_mathlib
@@ -2107,6 +2196,11 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             cm = _codex_review_model_override(reviewers)  # operator override; else the engine default
             claude_model = _claude_review_model(reviewers)
             km = _kiro_review_model(reviewers)
+            am = _agy_review_model(reviewers)
+            if am:
+                from . import agents as _agents
+
+                _agents._ensure_isolated_agy_auth(w.cfg.home)
             from .retention import review_workspace
 
             # A share of GitHub reviews publishes as the review App, a second GitHub identity with
@@ -2116,7 +2210,17 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             if review_app.routes(repository, pr):
                 app_env = review_app.engine_overrides()
                 log(f"  review #{pr}: publishing as {app_env[review_app.LOGIN_ENV]}")
-            with review_workspace(w.cfg) as scratch:
+            forge = _native_forge()
+            ticket, why = forge_lease_backoff.admit(forge) if forge else (None, "")
+            if why:
+                # Every lease slot on this forge is busy, a peer is probing it, or its pause began
+                # since selection: like a pause seen at selection, other work comes first.
+                log(f"  review #{pr}: {why}; selecting other work")
+                w.review_lease_deferred = True
+                return None
+            if ticket and ticket.probe:
+                log(f"  review #{pr}: probing {forge} review leases after a host-wide pause")
+            with forge_lease_backoff.watching(ticket, logf), review_workspace(w.cfg) as scratch:
                 rc = run_to_logfile(
                     [
                         *runtime.command(),
@@ -2138,6 +2242,7 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                         head,
                         *(["--claude-model", claude_model] if claude_model else []),
                         *(["--codex-model", cm] if cm else []),
+                        *(["--agy-model", am] if am else []),
                         *(["--kiro-model", km] if km else []),
                         *(["--submitted-by", review_publisher()] if app_env else []),
                     ],
@@ -2146,6 +2251,7 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                     **({"env_overrides": app_env} if app_env else {}),
                 )
         log(f"  review #{pr}: engine rc={rc}")
+        _settle_review_provider_pause(w, pr, reviewers, rc)
         from .claude_api import check_result
 
         check_result(rc)
@@ -2176,6 +2282,13 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
         if rc == REVIEW_PREPARATION_WAIT_EXIT:
             # A fetch/host outage is not a defect in the selected PR. Refresh
             # discovery on the next ordinary attempt, including a changed head.
+            forge = _native_forge()
+            if forge and forge_lease_backoff.claim_unavailable(logf):
+                pause = forge_lease_backoff.failed(forge, github_started)
+                if pause:
+                    log(
+                        f"  review #{pr}: {forge} review lease unavailable; host holds its {forge} reviews for {pause:.0f}s"
+                    )
             from .github_state import MAX_RETRY_AFTER
             from .state_repair import retry_key
 
@@ -2187,6 +2300,9 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
         if rc == 0:
             # Both changed and unchanged success prove the review is published.
             w.counters.write(errkey, 0)
+            if forge := _native_forge():
+                # The engine takes its lease before any outcome it exits 0 on.
+                forge_lease_backoff.succeeded(forge, github_started)
             clear_review_failure(w.cfg.state, pr)
             try:
                 result = json.loads(result_file.read_text())
@@ -2283,6 +2399,46 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
         # the contest be retried. A crash before here leaves the 👀 to TTL out (CONTEST_CLAIM_TTL).
         if reaction_claim and not w.gh.remove_reaction(c.contest_reply_id):
             log(f"  review #{pr}: contest claim (👀) failed to release — it will TTL out in {CONTEST_CLAIM_TTL // 60}m")
+
+
+def _settle_review_provider_pause(w: Worker, pr: int, reviewers: str, rc: int) -> None:
+    """Fold this review's provider outcome into the host-wide pause (provider_pause).
+
+    A credit refusal starts or lengthens the pause and, when the engine stopped on it, ends the round
+    as machine-wide no-progress: no PR is charged and nothing was published. A call the provider
+    served ends the pause for every worker on the host. A review that never reached the provider
+    hands back the probe, if it held one."""
+    from . import provider_pause
+    from .claude_api import CREDIT_REFUSAL, credit_refused, provider_served
+
+    pausing = provider_pause.applies(reviewers)
+    if credit_refused():
+        record = provider_pause.refused(w.cfg.wid) if pausing else None
+        if rc == 0:
+            return
+        if record is not None:
+            left = max(0, int(record["until"] - time.time()))
+            paused = f"claude/api reviews paused host-wide for {left // 60}m {left % 60:02d}s"
+        else:
+            paused = "not paused host-wide (this review also uses another provider)"
+        posted = (
+            "The engine stopped without posting anything"
+            if rc == REVIEW_PROVIDER_DOWN_EXIT
+            else f"The engine exited with status {rc}"
+        )
+        warn_red(
+            f"review #{pr}: the Anthropic API refused the review: {CREDIT_REFUSAL}. {posted}; this is "
+            f"NOT charged to the PR, and {paused}. Reviews resume on their own once a probe succeeds "
+            f"after the account is refilled."
+        )
+        raise NoProgress(f"review #{pr}: {CREDIT_REFUSAL} — machine-wide, not charged to the PR")
+    if not pausing or provider_pause.state() is None:
+        return
+    admitted_at = provider_served()
+    if admitted_at is not None and provider_pause.served(w.cfg.wid, admitted_at) is not None:
+        log(f"  review #{pr}: the Claude API served this review; claude/api reviews resume host-wide")
+    else:
+        provider_pause.release(w.cfg.wid)
 
 
 def _sync_review_outbox(w: Worker, pr: int) -> int:
@@ -2387,6 +2543,30 @@ def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
     raise NoProgress(f"{label} #{c.pr}: {reason} — not charged to the PR, will retry after back-off")
 
 
+def _agent_never_ran(label: str, rc: int | None) -> int | None:
+    """End a round with no PR as no-progress when its agent exited non-zero without running.
+
+    PR stages get this from _refund_infra_failure. Roadmap and overlap-fix rounds have no attempt
+    counter to hand back, but the outcome is the same: a credit or subscription refusal, an overload
+    or an unreachable provider ends the round before the agent does any work, so the round did
+    nothing rather than failed. On 30 Nov 2026, with the Anthropic API key out of credit, every roadmap round on
+    tauchonki was recorded as `failed` on exactly this refusal, 182 in 40 minutes. The loop's
+    back-off is the same either way; the classification keeps such an outage out of the failures.
+    The 18 overlap-fix rounds tauchonki recorded as `failed` that morning were the same refusal.
+    """
+    from .claude_api import blocked_failure
+
+    if rc in (0, None):
+        return rc
+    if failure := blocked_failure():
+        raise failure  # a local admission wait keeps its typed wait, as in _refund_infra_failure
+    reason = take_last_agent_infra_failure()
+    if not reason:
+        return rc
+    log(f"  {label}: {reason} — the agent never ran; backing off and retrying later")
+    raise NoProgress(f"{label}: {reason} — the agent never ran, will retry after back-off")
+
+
 def _do_fixlike(
     w: Worker,
     sv: Survey,
@@ -2431,11 +2611,11 @@ def _do_fixlike(
                 w.counters.write(key, max(0, w.counters.read(key) - 1))
             log(f"  {label} #{pr}: explicit fork repair scope is no longer valid — skipping")
             return None
-    from .config import SourceUnavailable
+    from .config import GitHubUnavailable, SourceUnavailable
 
     try:
         acquired = w.claims.begin_branch_work(pr, head, p.head_ref, p.head_owner, p.head_repo)
-    except SourceUnavailable:
+    except (SourceUnavailable, GitHubUnavailable):
         for key in charged:
             w.counters.write(key, max(0, w.counters.read(key) - 1))
         raise
@@ -2573,6 +2753,7 @@ def _do_fixlike(
         HERE / "prompts" / "pr-outcome.md",
         PR=pr,
         HEAD=head,
+        DESCRIPTION_COMMAND=description_command(pr),
         CLOSE_AUTHORITY=(
             "You may close this PR only while its live author is the authenticated account on this source forge"
             + _adopted_authors_note(sv)
@@ -2594,6 +2775,10 @@ def _do_fixlike(
             "while unrelated migration failures remain. These instructions override any earlier "
             "requirement to never push red or to finish the entire library before pushing.\n"
         )
+        from . import bump_push
+
+        if bump_push.routed():
+            prompt += bump_push.PROMPT
     if label == "bump" and getattr(c, "bump_integration_failure", False):
         prompt += (
             f"\nThe exact head {head} failed alone in Bors integration: "
@@ -2969,8 +3154,49 @@ def do_progress(w, sv, c, opts, bubble) -> int | None:
     #
     # This is [COOP] dedup only, and deliberately so: the guarantees that actually hold are GitHub-side
     # — `plan` refuses an area with an open progress PR, and the branch name is a pure function of the
-    # window so `apply` reconciles with whatever already exists. The claim just stops two workers paying
-    # a model for the same report in the same minute, so a claim error proceeds rather than aborting.
+    # window so `apply` reconciles with whatever already exists. The claim stops two workers paying a
+    # model (and the account's GraphQL quota) for the same report, and a progress report is never
+    # urgent, so a claim error skips the round rather than proceeding unclaimed.
+    # One progress round per HOST, whatever the claim says. On 29 Nov chungus4 lost its route to
+    # GitHub just as the fleet-wide claim freed: all 36 idle workers (reviews paused on a credit
+    # refusal) got a claim error in the same second, proceeded unclaimed, and ran `plan` together,
+    # each reading every roadmap's full closed-PR history (about 300 GraphQL pages), spending the
+    # account's hourly GraphQL quota twice. The lock is taken before the claim so a busy host does not
+    # race the claim ref either.
+    host_lock = _progress_host_lock()
+    if host_lock is None:
+        log("progress: another worker on this host is preparing a progress report — skipping")
+        return None
+    try:
+        return _do_progress_claimed(w, opts)
+    finally:
+        os.close(host_lock)
+
+
+def progress_host_dir() -> Path:
+    """State every worker on this host shares for progress rounds: the round lock and the label cache."""
+    from .config import worker_state_root
+
+    return Path(os.environ.get("TAUCETI_PROGRESS_HOST_DIR") or worker_state_root().parent / "progress-host")
+
+
+def _progress_host_lock() -> int | None:
+    """A held, non-inherited flock on the host's progress lock, or None while another worker holds it."""
+    import fcntl
+
+    directory = progress_host_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory / "round.lock", os.O_CREAT | os.O_WRONLY, 0o644)
+    os.set_inheritable(fd, False)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _do_progress_claimed(w, opts) -> int | None:
     claim_env = {**os.environ, "CLAIM_REPO": claims_repo()}
     rc_claim = subprocess.run(
         [CLAIM_SH, "acquire", "progress", str(CLAIM_TTL_S)], capture_output=True, env=claim_env
@@ -2978,18 +3204,18 @@ def do_progress(w, sv, c, opts, bubble) -> int | None:
     if rc_claim == 1:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
         return None
-    claimed = rc_claim == 0
-    if not claimed:
+    if rc_claim != 0:
+        # Not bounded like the other claimed work: skipping a progress report stops nothing else.
         log(
-            f"progress: claim acquire errored (rc={rc_claim}) against {claim_env['CLAIM_REPO']} — proceeding "
-            f"unclaimed. If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole "
-            f"fleet can push to> to pick the namespace yourself."
+            f"progress: claim acquire errored (rc={rc_claim}) against {claim_env['CLAIM_REPO']} — skipping. "
+            f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole fleet can "
+            f"push to> to pick the namespace yourself."
         )
+        return None
     try:
         return _do_progress_inner(w, opts)
     finally:
-        if claimed:
-            subprocess.run([CLAIM_SH, "release", "progress"], capture_output=True, env=claim_env)
+        subprocess.run([CLAIM_SH, "release", "progress"], capture_output=True, env=claim_env)
 
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -3185,6 +3411,11 @@ def _prepare_progress(w, run_tool, roadmap_dir, work):
                         str(w.cfg.checkout),
                         "--min-prs",
                         "25",
+                        # Shared by the host's workers (one at a time, under the host progress
+                        # lock): a later plan asks GitHub only for PRs closed since the last one,
+                        # instead of every roadmap's full labelled history (about 300 GraphQL pages).
+                        "--label-cache",
+                        str(progress_host_dir() / "label-cache.json"),
                         "--out",
                         str(plan_file),
                     ),
@@ -3712,12 +3943,16 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
             if rc == 1:
                 log(f"target {name} is claimed by another worker — trying the next")
                 continue
-            if rc != 0:
-                log(
-                    f"claim acquire author/{name} errored (rc={rc}) against {claims_repo()} — proceeding "
-                    f"unclaimed. If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your "
-                    f"whole fleet can push to> to pick the namespace yourself."
-                )
+            if rc != 0 and claims is not None:
+                # Authoring is the most expensive work a worker does: wait for the claim namespace,
+                # but only for the bounded time, so a long outage cannot stop the worker.
+                from . import claim_outage
+                from .config import GitHubUnavailable
+
+                repo = claims_repo()
+                retry_at = claim_outage.defer_or_proceed(w.cfg.state, f"author/{name}", f"roadmap {name}", repo)
+                if retry_at is not None:
+                    raise GitHubUnavailable(f"roadmap: claim namespace {repo} unavailable", retry_at=retry_at)
             log(f"→ ROADMAP target: {name} ({len(offered)} eligible in {path.name})")
             return live, item
     except (GitHubError, SourceUnavailable) as e:
@@ -3774,6 +4009,9 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     fork_owner = fork.split("/", 1)[0]
     os.environ["TAUCETI_PUSH_REMOTE"] = source_repository_url(fork)
     os.environ.pop("TAUCETI_PUSH_EXPECT", None)  # a fresh branch ⇒ create-only CAS on the fork
+    from .bump_push import clear as clear_bump_push
+
+    clear_bump_push()  # authoring pushes to the fork directly, never through the bump push service
     source = getattr(opts, "source", None)
     source_dir = None
     if source is not None:
@@ -3837,7 +4075,7 @@ other contributors' claims, or the hard rules of the repo.
             mounts.append(f"{source_dir}:/opt/source:ro")
         if inventory_file is not None:
             mounts.append(f"{inventory_file}:/opt/source-targets.json:ro")
-        return run_in_bubble(
+        rc = run_in_bubble(
             w,
             TAUCETI,
             fill_prompt(
@@ -3867,6 +4105,7 @@ other contributors' claims, or the hard rules of the repo.
             mounts=mounts,
             allow_push=fork,  # bubble grants git fetch/push to the fork (kim-em/bubble#320)
         )
+        return _agent_never_ran("roadmap", rc)
     if not prepare_checkout(w.cfg, work="roadmap", roadmap=only or None):
         raise Die("checkout failed")
     prompt = fill_prompt(
@@ -3908,9 +4147,10 @@ other contributors' claims, or the hard rules of the repo.
                 namespace = fork
             claim_env["CLAIM_REPO"] = namespace
         with environment(TAUCETI_PUSH_SCOPE=push_scope, **claim_env):
-            return run_agent_host(
+            rc = run_agent_host(
                 w.cfg.checkout, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg
             )
+        return _agent_never_ran("roadmap", rc)
     finally:
         from .self_tested_label import scoped_publications
 

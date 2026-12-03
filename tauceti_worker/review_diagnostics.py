@@ -31,7 +31,7 @@ _PUBLIC_CATEGORIES = {
     "review-engine",
     "review-command",
 }
-_PUBLIC_PROVIDERS = {"claude", "codex", "deepseek", "kiro", "minimax", "sonnet"}
+_PUBLIC_PROVIDERS = {"agy", "claude", "codex", "deepseek", "kiro", "minimax", "sonnet"}
 _PUBLIC_DETAILS = {
     "reviewer-auth": "reviewer authentication failed",
     "missing-tool": "reviewer executable unavailable",
@@ -65,6 +65,12 @@ _FAILURE_DETAILS = (
             r"|refusing to allow a GitHub App|gh:.*\bHTTP 403\b",
             re.I,
         ),
+    ),
+    (
+        "credit-exhausted",
+        "provider-unavailable",
+        "the provider's API credit balance is exhausted",
+        re.compile(r"credit balance (?:is too low|(?:is )?exhausted)", re.I),
     ),
     (
         "model-unavailable",
