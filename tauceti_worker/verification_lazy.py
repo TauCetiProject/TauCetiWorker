@@ -241,8 +241,9 @@ def import_graph(root: Path) -> dict[str, list[str]]:
     if absent:
         raise Unplannable(f"tracked sources missing from the checkout (sparse or partial): {absent[0]}")
     prefix = LEAN_ROOT + "."
+    # The root is a node too: a module may import it, and the root may re-export a changed module.
     return {
-        module: sorted({name for name in header_imports(path) if name.startswith(prefix)})
+        module: sorted({name for name in header_imports(path) if name == LEAN_ROOT or name.startswith(prefix)})
         for module, path in files.items()
     }
 

@@ -756,7 +756,29 @@ class Verification:
             lint_list.write_text("".join(m + "\n" for m in sorted(selected_modules)))
             common = ["--base", self.base, "--policy", self.policy, "--modules", str(lint_list)]
             return [(shared + [part] + common, env) for part in ("sources", "style", "environment")]
+        if phase == "module-system" and (plan := self.lazy_plan()) and plan.mode == "lazy":
+            common.append("--scoped")  # the audit of the changed modules: the others' outputs are not restored
         return [(shared + [phase] + common, env)]
+
+    def lazy_plan(self):
+        """The lazy build's plan, made once (None unless one was requested).
+
+        Only the build phase fetches, but the module-system phase must know the plan too: it audits
+        just the changed modules after a lazy build, and a reused build still leaves the other
+        modules' outputs unrestored. The lazy build needs Tools that can scope that audit; without
+        them the plan is the whole-library build, whose outputs the audit finds.
+        """
+        if not self.lazy_build:
+            return None
+        if self.lazy is None:
+            extra = Path(self.lint_modules).read_text().split() if self.lint_modules else []
+            plan = lazy.plan(self.root, self.receipt["scope"], extra=extra)
+            if plan.mode == "lazy" and "module-system" in self.requested and not module_system_scopes(dict(os.environ)):
+                plan = lazy.Plan(
+                    "full", "the installed TauCetiTools cannot scope the module-system audit", plan.changed
+                )
+            self.lazy = dict(plan=plan)
+        return self.lazy["plan"]
 
     def lazy_fetching(self):
         """Whether Lake may download artifacts during this verification's build."""
@@ -774,9 +796,7 @@ class Verification:
         A map that cannot be fetched is incomplete verification, never a failed one and never a silent
         compile of the library from scratch: rerun without the lazy build to do that on purpose.
         """
-        extra = Path(self.lint_modules).read_text().split() if self.lint_modules else []
-        plan = lazy.plan(self.root, self.receipt["scope"], extra=extra)
-        self.lazy = dict(plan=plan)
+        plan = self.lazy_plan()
         record["lazy"] = plan.summary()
         counts = plan.summary()
         self.progress(
@@ -957,6 +977,8 @@ class Verification:
                 self.save()
                 if phase == "build" and self.lazy_build:
                     self.prepare_lazy_build(record)
+                if phase == "module-system" and (plan := self.lazy_plan()) and plan.mode == "lazy":
+                    record["scoped"] = True
                 for argv, env in self.phase_commands(phase, modules):
                     if early_sources and phase == "lint" and "sources" in argv:
                         continue
@@ -1107,6 +1129,26 @@ def shim_checker_scopes(script: Path, root: Path, env: dict) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return completed.returncode == 0 and "--changed-paths" in completed.stdout
+
+
+def module_system_scopes(env: dict | None = None) -> bool:
+    """Whether the installed Tools can audit only a module list (`module-system --scoped`).
+
+    Asked of the dispatcher itself, as for the shim checker: an older Tools ignores `--modules` and
+    audits, and needs the outputs of, every module, so any doubt keeps the whole-library build.
+    """
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(HERE / "scripts/tauceti-local-checks"), "module-system", "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0 and "--scoped" in completed.stdout
 
 
 def checker_lines_preserve(paths) -> bool:

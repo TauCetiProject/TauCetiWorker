@@ -17,7 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import verification as fixtures
 
+from tauceti_worker import verification
 from tauceti_worker import verification_lazy as lazy
+from tauceti_worker.verification import Verification
 from tauceti_worker.verification_lazy import Unplannable, parse_header
 
 
@@ -162,6 +164,21 @@ class Graph(Fixture):
         result = self.verify(stage="build", lazy_build=True)
         self.assertEqual(result["status"], "success", result.get("error"))
         self.assertEqual(self.calls()[-1], "build --iofail +TauCeti +TauCeti.A +TauCeti.B AXIOMS=")
+
+    def test_importer_of_the_root_is_an_importer_of_what_the_root_imports(self):
+        self.library(A=[], B=["TauCeti"], C=["TauCeti.B"], D=[])
+        fixtures.write(self.root, "TauCeti.lean", "module\n\npublic import TauCeti.A\n")
+        fixtures.git(self.root, "add", ".")
+        fixtures.git(self.root, "commit", "-qm", "root")
+        self.base = fixtures.git(self.root, "rev-parse", "HEAD")
+        fixtures.git(self.root, "update-ref", "refs/remotes/origin/main", self.base)
+        os.environ["TAUCETI_VERIFY_BASE"] = self.base
+        self.edit("A")
+        result = self.verify(stage="build", lazy_build=True)
+        self.assertEqual(result["status"], "success", result.get("error"))
+        self.assertEqual(self.calls()[-1], "build --iofail +TauCeti +TauCeti.A +TauCeti.B +TauCeti.C AXIOMS=")
+        graph = lazy.import_graph(self.root)
+        self.assertEqual((graph["TauCeti"], graph["TauCeti.B"]), (["TauCeti.A"], ["TauCeti"]))
 
     def test_edit_outside_the_library_fetches_and_builds_nothing(self):
         self.library(A=[])
@@ -328,6 +345,90 @@ class Fetch(Fixture):
         self.assertEqual(result["status"], "success", result.get("error"))
         self.assertEqual(self.calls(), ["build --iofail AXIOMS="])
         self.assertNotIn("lazy_build", json.loads(Path(result["inputs"]["path"]).read_text()))
+
+
+class AllStages(Fixture):
+    """Default verification after a lazy build: no phase may need the outputs it left unrestored.
+
+    The fake Lake writes an `.olean` for each module it builds and audits module-system as the real
+    checker does: the whole library, or only the modules `--modules` lists.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.library(A=[], B=["TauCeti.A"], Z=[])
+        self.edit("A")
+        os.environ["FIXTURE_ARTIFACTS"] = "1"
+        self.audits = []
+        real = Verification.command
+
+        def command(this, phase, argv, **kwargs):
+            if phase == "module-system" and os.environ.get("FIXTURE_NO_TOOLS"):
+                self.audits.append(list(argv))
+                return ""
+            return real(this, phase, argv, **kwargs)
+
+        patcher = patch.object(Verification, "command", command)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def olean(self, name):
+        return (self.root / ".lake/build/lib/lean/TauCeti" / f"{name}.olean").exists()
+
+    def test_the_unscoped_audit_fails_without_the_unrelated_outputs(self):
+        self.assertEqual(self.verify(stage="build", lazy_build=True)["status"], "success")
+        self.assertFalse(self.olean("Z"))
+        result = self.verify(stage="module-system")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("no `.olean` for TauCeti.Z", Path(result["commands"][-1]["log"]).read_text())
+
+    def test_the_audit_is_scoped_to_the_changed_modules(self):
+        os.environ["FIXTURE_NO_TOOLS"] = "1"
+        with patch.object(verification, "module_system_scopes", return_value=True):
+            result = self.verify(stage="all", lazy_build=True)
+            again = self.verify(stage="all", lazy_build=True)  # the build is reused; the audit still runs, scoped
+        self.assertEqual(result["status"], "success", result.get("error"))
+        self.assertIn("reused_from", again["phases"]["build"])
+        self.assertEqual(again["status"], "success", again.get("error"))
+        self.assertFalse(self.olean("Z"))
+        self.assertEqual(len(self.audits), 2)
+        for argv in self.audits:
+            self.assertEqual(argv[-1], "--scoped")
+            self.assertEqual(Path(argv[argv.index("--modules") + 1]).read_text(), "TauCeti.A\n")
+        self.assertTrue(result["phases"]["module-system"]["scoped"])
+
+    def test_nothing_changed_audits_an_empty_list(self):
+        fixtures.git(self.root, "checkout", "-q", "--", "TauCeti/A.lean")
+        os.environ["FIXTURE_NO_TOOLS"] = "1"
+        with patch.object(verification, "module_system_scopes", return_value=True):
+            result = self.verify(stage="all", lazy_build=True)
+        self.assertEqual(result["status"], "success", result.get("error"))
+        self.assertEqual(result["phases"]["build"]["lazy"]["targets"], 0)
+        self.assertEqual(Path(self.audits[0][self.audits[0].index("--modules") + 1]).read_text(), "")
+        self.assertEqual(self.audits[0][-1], "--scoped")
+
+    def test_tools_that_cannot_scope_the_audit_keep_the_whole_library_build(self):
+        with patch.object(verification, "module_system_scopes", return_value=False):
+            result = self.verify(stage="all", lazy_build=True)
+        self.assertEqual(result["status"], "success", result.get("error"))
+        summary = result["phases"]["build"]["lazy"]
+        self.assertEqual(summary["mode"], "full")
+        self.assertIn("cannot scope the module-system audit", summary["reason"])
+        self.assertTrue(self.olean("Z"))
+        self.assertNotIn("scoped", result["phases"]["module-system"])
+        audit = next(c for c in result["commands"] if c["phase"] == "module-system")
+        self.assertNotIn("--scoped", audit["argv"])
+
+    def test_installed_tools_scope_the_audit_or_the_build_is_whole(self):
+        result = self.verify(stage="all", lazy_build=True)
+        self.assertEqual(result["status"], "success", result.get("error"))
+        if verification.module_system_scopes():
+            self.assertEqual(result["phases"]["build"]["lazy"]["mode"], "lazy")
+            self.assertFalse(self.olean("Z"))
+            self.assertTrue(result["phases"]["module-system"]["scoped"])
+        else:
+            self.assertEqual(result["phases"]["build"]["lazy"]["mode"], "full")
+            self.assertTrue(self.olean("Z"))
 
 
 if __name__ == "__main__":

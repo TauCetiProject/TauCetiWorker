@@ -58,14 +58,21 @@ early cutoff narrows both identically). The changed modules come from the scope 
 and untracked files are in; the importers come from the `import` headers of every file Lake's
 `TauCeti.*` glob finds, plus the root module `TauCeti` when it imports one of them. If the published
 revision is older than the merge base, the whole-library build also recompiles main's own modules
-that changed in between; the change cannot affect those. The axiom, module-system and lint phases
-read only the changed modules' artifacts, which this build leaves in place; modules named with
-`--lint-modules` join the build set (without their importers), which fetches them.
+that changed in between; the change cannot affect those. The axiom and lint phases read only the
+changed modules' artifacts, which this build leaves in place; modules named with `--lint-modules`
+join the build set (without their importers), which fetches them. The module-system audit
+enumerates the whole library and needs every module's `.olean`, so after a lazy build it runs as
+`module-system --scoped --modules FILE` over the changed modules (an empty list is a valid, empty
+audit); the flag is a scope, not a skip, and `isModule` is set by a module's own `module` header,
+so only the changed modules can change it. It runs after a reused build too, and the receipt marks
+the phase `scoped`.
 
 The whole-library build runs instead, after the same map fetch, when the scope is `full` or `unknown`
 (pins, lakefile, toolchain, policy, deletions, missing history), when a header cannot be read
 (guillemet names) or a tracked source is missing from the checkout (a sparse clone cannot name its
-importers), when the set would not fit one command line, and, without any fetch, when the round's
+importers), when the set would not fit one command line, when module-system is requested and the
+installed Tools cannot scope it (their `module-system --help` does not list `--scoped`; the
+older audit would fail on every module the lazy build left unrestored), and, without any fetch, when the round's
 TauCeti outputs are already installed from a shared store (`TAUCETI_PR_CACHE_INSTALLED=1`: the worker
 has them, and a fetch here would write private copies). A change outside `TauCeti/` fetches and builds
 nothing. Fleet hosts keep the eager fetch and whole-library build.
