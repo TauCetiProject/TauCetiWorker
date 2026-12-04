@@ -3215,12 +3215,18 @@ class _ProgressClaim:
         return subprocess.run([CLAIM_SH, *args], capture_output=True, env=self.env, **kwargs)
 
     def acquire(self, key: str) -> int:
-        if key in self.held:
-            return 0
+        """claim.sh's verdict, asked every time: a lease in `held` is renewed, or found to be another
+        worker's since it lapsed and dropped."""
         rc = self._run("acquire", key, str(CLAIM_TTL_S)).returncode
-        if rc == 0:
+        if rc == 0 and key not in self.held:
             self.held.append(key)
+        elif rc == 1 and key in self.held:
+            self.held.remove(key)
         return rc
+
+    def renew(self) -> bool:
+        """Whether every lease in `held` is still this round's, each with a full term from now."""
+        return all([self.acquire(key) == 0 for key in list(self.held)])
 
     def release(self, keep: str | None = None) -> None:
         for key in [key for key in self.held if key != keep]:
@@ -3597,9 +3603,10 @@ def _progress_narrow_claim(claim, area) -> bool:
 
 def _progress_choosing_claim(claim) -> bool:
     """Whether the round may run `plan`: `progress` is this round's, or there is no claim. A replan
-    comes here holding only its roadmap's lease."""
-    if claim is None:
+    comes here holding only its roadmap's lease, which may have lapsed during `facts`."""
+    if claim is None or "progress" in claim.held:
         return True
+    claim.renew()  # a lease lost meanwhile leaves `held`, so the plan is told its roadmap is taken
     rc = claim.acquire("progress")
     if rc:
         log(
@@ -3729,6 +3736,9 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
 
     prepared = _prepare_progress(w, run_tool, roadmap_dir, work, claim)
     if prepared is None:
+        return None
+    if claim and not claim.renew():
+        log("progress: this round's claim lapsed while it prepared — not writing")
         return None
     new_plan, new_facts = prepared
     plan = json.loads(new_plan.read_text())
