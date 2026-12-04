@@ -556,6 +556,7 @@ class Storage(unittest.TestCase):
                 result = storage.collect([], deadline=start + 400, run_deadline=start + 1000)
         self.assertGreaterEqual(walked.call_args.kwargs["deadline"], start + 940)
         self.assertNotIn("extended_at", json.loads(self.inventory_record.read_text()))
+        self.assertTrue(storage._retry_due(dict(deferrals=1, extended_at=10**400), time.time()))
         self.assertIsNotNone(walked.call_args.kwargs["abort"])  # space running short still stops it
         self.assertEqual(result["inventory"]["mode"], "full")
 

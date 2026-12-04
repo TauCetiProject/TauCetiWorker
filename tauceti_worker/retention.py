@@ -1061,7 +1061,10 @@ def _covered_root():
 
 def _stamp(value):
     """A recorded time, or 0 when missing, malformed, non-finite or in the future."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    # Compare before math.isfinite, which overflows on integers too large for a float.
+    if isinstance(value, float) and not math.isfinite(value):
         return 0
     return value if 0 <= value <= time.time() + 60 else 0
 
