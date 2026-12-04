@@ -1234,8 +1234,18 @@ worker that has to wait says so in its log (`[repair-audit] waiting for ...`, ev
 while it waits, and when it takes the lock) and in `heavy-lock-wait.json` in the task's log
 directory while it waits; `checks.heavy_lock` in the verification record (and `checks-timing.json`)
 gives the lock path and the seconds waited and held. A task stopped or losing its claim while it
-waits stops waiting and runs no check (`checks.cancelled`). A lock file that cannot be opened is
-logged and recorded, and the checks then run without it rather than stop every repair.
+waits stops waiting and runs no check (`checks.cancelled`); one stopped or losing its claim while its
+checks run stops them and releases the lock, since nobody reads their result. A lock file that cannot
+be opened is logged and recorded, and the checks then run without it rather than stop every repair.
+
+Tasks on the queue's critical path wait with priority (`repair_task.heavy_check_priority`, ref 330):
+the preparation of the next head's pre-rebased chain and the head's own repair or rebase conflict,
+but not the head's proactive parallel check or an own-base preparation. A priority waiter holds a
+shared flock on `heavy-checks.lock.priority` beside the lock while it waits; a waiter without
+priority takes the lock only while it can lock that file exclusively, and a holder without priority
+releases the lock before its whole-library lint while a priority task waits, then waits to take it
+again (`checks.heavy_lock.yielded`). A running check is never stopped for a priority task, so still
+one worker at a time runs heavy checks. Without the priority file every waiter is treated alike.
 
 The worker tests submission Git access before inference. A verified tip whose push/submission fails
 stays in the existing `delivery_pending` checkpoint and retained ref; polling renews its claim and

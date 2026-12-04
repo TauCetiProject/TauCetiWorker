@@ -2639,6 +2639,30 @@ class ToolchainBumpWithoutArtifacts(Fixture):
         self.assertFalse(repair_task.background_task(task("repair")))
         self.assertFalse(repair_task.background_task(task("rebase_conflict")))
 
+    def test_heavy_check_priority_is_the_critical_path(self):
+        """The next head's pre-rebased preparation and the head's own repair go first for the host's
+        heavy-check lock; the head's proactive parallel check and an own-base preparation do not."""
+
+        def task(kind, diagnostics=(), **extra):
+            raw = {**self.content.task(kind=kind), "claim_token": "t", "expires_at": time.time() + 60}
+            raw["diagnostics"] = list(diagnostics)
+            raw["extra"] = {**raw.get("extra", {}), **extra}
+            return repair_task.Task.from_json(raw)
+
+        check = {"kind": "parallel_check", "proactive": True, "attempt_id": 7, "message": "check"}
+        stacked = {"source": "a" * 40, "batch_base": "b" * 40, "head_batch_id": 3, "head_base": "c" * 40}
+        priority = repair_task.heavy_check_priority
+        self.assertTrue(priority(task("prepare", pre_rebased=stacked, background=True)))
+        self.assertTrue(priority(task("repair")))
+        self.assertTrue(priority(task("rebase_conflict")))
+        self.assertFalse(priority(task("repair", [check])))
+        self.assertFalse(priority(task("repair", [{"kind": "admission_predictions", "proactive": True}])))
+        converted = {"kind": "admission_predictions", "proactive": False, "was_proactive": True}
+        self.assertTrue(priority(task("repair", [converted])), "staging failed the tip: the head's required repair")
+        self.assertFalse(priority(task("prepare", background=True)))
+        self.assertFalse(priority(task("pre_rebase", background=True)))
+        self.assertFalse(priority(task("repair", background=True)), "an evicted batch's retained repair")
+
     def test_the_toolchain_change_is_read_from_the_chain(self):
         clone = self.content.bare.parent / "seed"
         self.assertTrue(repair_task.toolchain_changed(clone, self.content.base, self.content.tip))
@@ -7053,6 +7077,199 @@ class WorkerAudits(Fixture):
         self.assertFalse((self.root / "logs" / "heavy-lock-wait.json").exists())
         self.assertIn("stopped waiting", output.getvalue())
 
+    def hold_heavy_lock(self, lock: Path, events: list, name: str, *, priority: bool, hold: float = 0.2):
+        """A thread standing for another worker: it waits for the heavy-check lock (with ``priority`` or
+        not), notes ``name`` in ``events`` once it holds it and keeps it for ``hold`` seconds."""
+        env = {repair_audit.HEAVY_LOCK_VARIABLE: str(lock)}
+
+        def run():  # its log lines go to whatever stdout is then: redirecting it here would swap the test's
+            with repair_audit.heavy_lock(env, {}, self.root / f"logs-{name}", priority=priority):
+                events.append(name)
+                time.sleep(hold)
+                events.append(f"{name} done")
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 30)
+        return thread
+
+    def fast_heavy_lock_poll(self) -> None:
+        poll = patch.object(repair_audit, "HEAVY_LOCK_POLL_SECONDS", 0.05)
+        poll.start()
+        self.addCleanup(poll.stop)
+
+    def priority_registered(self, lock: Path) -> bool:
+        """A waiter without priority holds the file exclusively only for an attempt's two system calls:
+        a registered priority waiter is one that keeps it from us for half a second."""
+        waiters = os.open(str(lock) + repair_audit.HEAVY_LOCK_WAITERS_SUFFIX, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            for _ in range(10):
+                try:
+                    fcntl.flock(waiters, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    time.sleep(0.05)
+                    continue
+                fcntl.flock(waiters, fcntl.LOCK_UN)
+                return False
+            return True
+        finally:
+            os.close(waiters)
+
+    def wait_until(self, condition, seconds: float = 30) -> None:
+        deadline = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "timed out")
+            time.sleep(0.02)
+
+    def test_a_priority_waiter_takes_the_heavy_lock_before_earlier_waiters(self):
+        """Ref 330: a critical-path task's checks go next when the holder releases the lock, ahead of a
+        worker that started waiting earlier without priority."""
+        lock = self.root / "shared" / "heavy-checks.lock"
+        lock.parent.mkdir(parents=True)
+        self.fast_heavy_lock_poll()
+        holder = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        events: list = []
+        plain = self.hold_heavy_lock(lock, events, "plain", priority=False)
+        time.sleep(0.3)
+        urgent = self.hold_heavy_lock(lock, events, "urgent", priority=True)
+        self.wait_until(lambda: self.priority_registered(lock))
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        plain.join(30)
+        urgent.join(30)
+        self.assertEqual(events, ["urgent", "urgent done", "plain", "plain done"])
+        self.assertFalse(self.priority_registered(lock), "a waiter that took the lock no longer has priority")
+
+    def test_without_a_priority_waiter_the_heavy_lock_is_first_come(self):
+        lock = self.root / "shared" / "heavy-checks.lock"
+        record: dict = {}
+        with repair_audit.heavy_lock({repair_audit.HEAVY_LOCK_VARIABLE: str(lock)}, record, self.root / "l") as held:
+            self.assertFalse(held.priority_waiting())
+            self.assertFalse(held.yield_to_priority("the next phase"))
+        self.assertNotIn("yielded", record["heavy_lock"])
+        self.assertNotIn("priority", record["heavy_lock"])
+
+    def test_a_holder_without_priority_yields_between_phases_and_a_priority_holder_does_not(self):
+        lock = self.root / "shared" / "heavy-checks.lock"
+        env = {repair_audit.HEAVY_LOCK_VARIABLE: str(lock)}
+        self.fast_heavy_lock_poll()
+        events: list = []
+        record: dict = {}
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with repair_audit.heavy_lock(env, record, self.root / "l") as held:
+                events.append("phase 1")
+                urgent = self.hold_heavy_lock(lock, events, "urgent", priority=True)
+                self.wait_until(lambda: self.priority_registered(lock))
+                self.assertTrue(held.yield_to_priority("phase 2"))
+                events.append("phase 2")
+        urgent.join(30)
+        self.assertEqual(events, ["phase 1", "urgent", "urgent done", "phase 2"])
+        [yielded] = record["heavy_lock"]["yielded"]
+        self.assertEqual(yielded["phase"], "phase 2")
+        self.assertIn("waited_seconds", yielded)
+        self.assertIn("a task on the queue's critical path waits for it", output.getvalue())
+
+        events.clear()
+        record = {}
+        with repair_audit.heavy_lock(env, record, self.root / "l", priority=True) as held:
+            events.append("phase 1")
+            other = self.hold_heavy_lock(lock, events, "other", priority=True)
+            self.wait_until(lambda: self.priority_registered(lock))
+            self.assertFalse(held.yield_to_priority("phase 2"), "a priority holder keeps the lock")
+            events.append("phase 2")
+        other.join(30)
+        self.assertEqual(events, ["phase 1", "phase 2", "other", "other done"])
+        self.assertTrue(record["heavy_lock"]["priority"])
+
+    def test_the_check_yields_to_a_priority_task_before_its_whole_library_lint(self):
+        """Ref 330 (4 Dec, tasks 1987 and 1989): another worker's critical-path task that starts waiting
+        during this check's audit runs its checks before this check's whole-library lint, which then
+        runs as before."""
+        lock = self.root / "shared" / "heavy-checks.lock"
+        env = {**repair.lake_env(self.config().root), repair_audit.HEAVY_LOCK_VARIABLE: str(lock)}
+        self.fast_heavy_lock_poll()
+        run = repair_audit._sandboxed
+        events: list = []
+        threads = []
+
+        def probe(argv, *args, **kwargs):
+            name = Path(str(argv[-1])).name
+            if lock.exists() and name in ("audit-driver", "lint-env.sh"):
+                events.append(name)
+            if name == "audit-driver" and lock.exists() and not threads:
+                threads.append(self.hold_heavy_lock(lock, events, "urgent", priority=True))
+                self.wait_until(lambda: self.priority_registered(lock))
+            return run(argv, *args, **kwargs)
+
+        with patch.object(repair_audit, "_sandboxed", side_effect=probe), contextlib.redirect_stdout(io.StringIO()):
+            checks = repair_audit.check(
+                self.content.clone,
+                env,
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+            )
+        threads[0].join(30)
+        self.assertEqual(checks["status"], "passed", checks)
+        self.assertEqual(checks["lint"]["scope"], "full")
+        self.assertEqual(events.count("lint-env.sh"), 2)
+        self.assertLess(events.index("urgent done"), len(events) - 1 - events[::-1].index("lint-env.sh"))
+        self.assertEqual([y["phase"] for y in checks["heavy_lock"]["yielded"]], ["the whole-library lint"])
+
+    def test_the_agents_build_helper_checks_with_the_tasks_priority(self):
+        """A cold head repair's agent runs the checks through `.tauceti-repair/build` (`helper_checks`):
+        they wait with the priority the worker wrote into its settings, and without it when none is."""
+        worktree = self.root / "helper-worktree"
+        worktree.mkdir()
+        for priority in (True, False):
+            with self.subTest(priority=priority):
+                repair_audit.write_settings(
+                    worktree, base=self.content.base, tools_root=self.root / "tools", priority=priority
+                )
+                passed = {"status": "passed", "diagnostics": []}
+                with (
+                    patch.object(repair_audit, "check", return_value=passed) as check,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(repair_audit.helper_checks(worktree), 0)
+                self.assertIs(check.call_args.kwargs["priority"], priority)
+
+    def test_a_claim_lost_during_the_checks_stops_them(self):
+        """A task whose claim is lost (superseded) while its checks run stops them and gives the lock
+        back, rather than finishing a whole-library lint nobody reads (task 1989, 4 Dec)."""
+        lock = self.root / "shared" / "heavy-checks.lock"
+        env = {**repair.lake_env(self.config().root), repair_audit.HEAVY_LOCK_VARIABLE: str(lock)}
+        run = repair_audit._sandboxed
+        cancel = threading.Event()
+        names: list = []
+
+        def probe(argv, *args, **kwargs):
+            name = Path(str(argv[-1])).name
+            names.append(name)
+            if name == "audit-driver" and lock.exists():
+                cancel.set()
+                self.assertIs(kwargs.get("cancel"), cancel)
+            return run(argv, *args, **kwargs)
+
+        with patch.object(repair_audit, "_sandboxed", side_effect=probe), contextlib.redirect_stdout(io.StringIO()):
+            checks = repair_audit.check(
+                self.content.clone,
+                env,
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+                cancel=cancel,
+            )
+        self.assertEqual((checks["status"], checks["cancelled"]), ("unavailable", True), checks)
+        self.assertEqual(checks["diagnostics"], [])
+        self.assertEqual(names.count("lint-env.sh"), 1, "no whole-library lint after the claim was lost")
+        descriptor = os.open(lock, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released
+        finally:
+            os.close(descriptor)
+
     def test_a_failed_final_build_is_still_rejected(self):
         cfg = self.config(verify_retries=0)
         run = repair_audit._sandboxed
@@ -7581,6 +7798,19 @@ class WorkerAudits(Fixture):
         check.assert_not_called()
         self.assertEqual((record["ok"], record["stopped"]), (False, "cancelled"), record)
         self.assertEqual(record["early_lint"]["status"], "unavailable")
+
+    def test_cancelled_checks_are_no_verdict(self):
+        """Checks stopped by a cancel (`checks.cancelled`) never read as a passed verification."""
+        cancelled = {"status": "unavailable", "cancelled": True, "reason": "cancelled", "diagnostics": []}
+        with patch.object(repair_audit, "check", return_value=cancelled):
+            record = repair_audit.verify(
+                self.content.clone,
+                repair.lake_env(self.config().root),
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+            )
+        self.assertEqual((record["ok"], record["stopped"]), (False, "cancelled"), record)
 
     def test_the_early_lint_does_not_follow_a_link_left_for_the_audit_work_directory(self):
         target = self.root / "elsewhere"
@@ -8424,6 +8654,30 @@ class StreamAudits(WorkerAudits):
             (attested["tip"], attested["policy_commit"], attested["lint_scope"]),
             (self.content.tip, self.content.base, "full"),
         )
+
+    def streamed_check_priority(self, kind: str) -> list:
+        self.service.tasks[1]["kind"] = kind
+        self.service.tasks[1]["extra"]["policy_commit"] = self.content.base
+        check = repair_audit.check
+        seen = []
+
+        def record(*args, **kwargs):
+            seen.append(kwargs.get("priority"))
+            return check(*args, **kwargs)
+
+        cfg = self.config()
+        with patch.object(repair_audit, "check", side_effect=record):
+            repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertTrue(seen, "the streamed checks ran")
+        return seen
+
+    def test_the_heads_streamed_checks_wait_with_priority(self):
+        """Ref 330: the streamed checks wait for the heavy-check lock with the task's priority
+        (`heavy_check_priority`); a clean preparation is released after them alone."""
+        self.assertTrue(self.streamed_check_priority("repair")[0])
+
+    def test_an_own_base_preparations_streamed_checks_wait_without_priority(self):
+        self.assertEqual(self.streamed_check_priority("prepare"), [False])
 
     # The scenarios of the parent class assume a failing streaming build.
     test_prepare_runs_final_audits_and_reports_observed_duplicates = None
