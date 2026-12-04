@@ -2146,7 +2146,9 @@ def run_repair_agent(
             changes = repair.isolation_env(cfg.root, env_lake, provider, api_key=cfg.api_key)
             changes["TAUCETI_ROUND_DEADLINE"] = str(time.time() + cfg.agent_session_seconds)
             changes["TAUCETI_SHELL_LIMIT_SECONDS"] = str(int(cfg.shell_limit))
-            changes[repair_agent_tools.LEAN_LIMIT_VARIABLE] = str(int(lean_limit)) if lean_limit else None
+            changes[repair_agent_tools.LEAN_LIMIT_VARIABLE] = (
+                f"{lean_limit:g}" if lean_limit and lean_limit > 0 else None
+            )
             started = time.monotonic()
             session_resume = sessions.get(provider)
             state.write(

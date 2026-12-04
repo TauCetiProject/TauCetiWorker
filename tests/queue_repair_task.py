@@ -7411,6 +7411,14 @@ class WorkerAudits(Fixture):
             self.assertIsNone(call["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"])
             self.assertNotIn("is stopped after", call["prompt"])
 
+    def test_a_fractional_fix_lean_limit_reaches_the_shims_as_set(self):
+        self.service.tasks[1]["kind"] = "prepare"
+        self.simp_nf_finding()
+        cfg = self.config(fix_lean_limit=0.5)
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertEqual(self.agent_calls()[-1]["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"], "0.5")
+
     def test_only_a_built_chain_failing_on_lint_or_audit_is_a_built_fix(self):
         built = repair_task.built_lint_or_audit_failure
         lint, audit = {"kind": "lint"}, {"kind": "audit"}

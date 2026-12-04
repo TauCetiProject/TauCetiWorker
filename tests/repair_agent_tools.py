@@ -280,8 +280,8 @@ class LeanLimit(Fixture):
         self.assertFalse(elaboration("lake", ["+leanprover/lean4:v4.34.0", "build"]))
         for option in (["--log-level", "warning"], ["--fail-level", "error"], ["--packages", "o.json"], ["-o", "x"]):
             self.assertTrue(elaboration("lake", [*option, "env", "lean", "T.lean"]), option)
-        self.assertFalse(elaboration("lake", ["--log-level", "info", "build", "env.lean"]), "a target named env")
-        self.assertFalse(elaboration("lake", ["exe", "lean"]), "an executable named lean")
+        self.assertTrue(elaboration("lake", ["--config", "build", "env", "lean", "T.lean"]), "a newer Lake's option")
+        self.assertFalse(elaboration("lake", ["--log-level", "info", "build", "Env.lean", "TauCeti.Lean"]))
         self.assertFalse(elaboration("lake", ["build", "TauCeti.A"]))
         self.assertFalse(elaboration("lake", ["-R", "build"]))
         self.assertFalse(elaboration("lake", []))

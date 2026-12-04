@@ -61,19 +61,10 @@ TOOLS_VARIABLE = "TAUCETI_AGENT_TOOLS"
 # Seconds one agent-run Lean elaboration may take in a fix turn after the build passed; unset: no limit.
 LEAN_LIMIT_VARIABLE = "TAUCETI_AGENT_LEAN_LIMIT_SECONDS"
 LIMIT_EXIT = 124  # what timeout(1) exits with
-# Lake's subcommands (``lake/Lake/CLI/Main.lean``). The first of these on the command line is the
-# subcommand: an option's value (``--log-level warning``, ``-d path``) is none of them.
+# Lake's subcommands that elaborate Lean the agent chose. Lake's options change between releases
+# (some take a value, some do not), so these are found anywhere among the arguments rather than by
+# parsing the options: an argument that is exactly ``env`` or ``lean`` is one of them.
 LAKE_ELABORATIONS = frozenset({"env", "lean"})
-LAKE_OTHER_COMMANDS = frozenset(
-    "new init build check-build query query-kind update upgrade resolve-deps pack unpack upload cache "
-    "setup-file test check-test lint check-lint clean shake script scripts run serve exe exec "
-    "translate-config reservoir-config version-tags self-check help".split()
-)
-# Lake's options that take the next argument as their value, which is then never the subcommand.
-LAKE_VALUE_OPTIONS = frozenset(
-    "-d -f -o -K --dir --file --package --service --scope --repo --platform --toolchain --rev --max-revs "
-    "--log-level --fail-level --packages --linters --lint-only --only".split()
-)
 
 
 def elan_home(env: dict | None = None) -> Path:
@@ -278,26 +269,12 @@ def project_root(directory: Path) -> Path | None:
 
 def elaboration(name: str, args: list[str]) -> bool:
     """Whether a shimmed command elaborates Lean the agent chose: ``lean`` itself, or ``lake env``
-    and ``lake lean``. ``lake build`` and every other Lake subcommand are not."""
+    and ``lake lean`` (wherever the subcommand falls among Lake's options and elan's ``+toolchain``).
+    ``lake build`` and Lake's other subcommands are not, unless an argument is exactly ``env`` or
+    ``lean``: no TauCeti target is named so, and the cost of a wrong match is only the limit."""
     if name == "lean":
         return True
-    if name != "lake":
-        return False
-    value = False
-    for arg in args:
-        if value:
-            value = False
-            continue
-        if arg in LAKE_VALUE_OPTIONS:
-            value = True
-            continue
-        if arg == "--":
-            return False
-        if arg in LAKE_ELABORATIONS:
-            return True
-        if arg in LAKE_OTHER_COMMANDS:
-            return False
-    return False
+    return name == "lake" and any(arg in LAKE_ELABORATIONS for arg in args)
 
 
 def lean_limit(name: str, args: list[str], env: dict) -> float | None:
