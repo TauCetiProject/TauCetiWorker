@@ -929,6 +929,48 @@ class Retention(unittest.TestCase):
         self.assertFalse(stale.exists())
         self.assertFalse((self.cfg.state / "recovery-cleanup").exists())
 
+    def test_review_scratch_collection_takes_one_process_inventory(self):
+        other = SimpleNamespace(state=self.cfg.state.parent / "other-worker")
+        stopped = live_use.process_owner() | dict(pid=99999999)
+        for cfg, name in ((self.cfg, "review-a"), (self.cfg, "review-busy"), (other, "review-b"), (other, "review-c")):
+            (cfg.state / "review-work" / name).mkdir(parents=True)
+            atomic_json(cfg.state / "review-work" / name / "owner.json", dict(process=stopped))
+        live = self.cfg.state / "review-work/review-live"
+        live.mkdir()
+        atomic_json(live / "owner.json", dict(process=live_use.process_owner()))
+        busy = str((self.cfg.state / "review-work/review-busy").resolve())
+        inventory = [("4242", None, "4242", [busy + "/Input.lean"])]
+        with patch.object(live_use, "process_references", return_value=inventory) as scan:
+            retention.collect_review_scratches([self.cfg, other], retention.fresh_report())
+        self.assertEqual(scan.call_count, 1)
+        self.assertEqual(
+            sorted(p.name for p in (self.cfg.state / "review-work").iterdir()), ["review-busy", "review-live"]
+        )
+        self.assertEqual(list((other.state / "review-work").iterdir()), [])
+        # No deletion candidate, no inventory at all.
+        with patch.object(live_use, "process_references", return_value=inventory) as scan:
+            retention.collect_review_scratches([other], retention.fresh_report())
+        scan.assert_not_called()
+        # An unavailable inventory protects every candidate.
+        with patch.object(live_use, "process_references", return_value=None):
+            retention.collect_review_scratch(self.cfg, retention.fresh_report())
+        self.assertTrue((self.cfg.state / "review-work/review-busy").exists())
+
+    def test_review_scratch_inventory_postdates_selection_and_expires(self):
+        with patch.object(live_use, "process_references", side_effect=[[], [], []]) as scan:
+            references = retention.ProcessReferences(max_age=30)
+            with patch.object(retention.time, "monotonic", return_value=100):
+                references.users(self.cfg.state)
+            self.assertEqual(scan.call_count, 1)
+            # An inventory taken at or before the directory was selected is not evidence for it.
+            with patch.object(retention.time, "monotonic", return_value=110):
+                references.users(self.cfg.state, after=105)
+                references.users(self.cfg.state, after=105)
+            self.assertEqual(scan.call_count, 2)
+            with patch.object(retention.time, "monotonic", return_value=200):
+                references.users(self.cfg.state)
+            self.assertEqual(scan.call_count, 3)
+
     def test_requests_preserve_new_demand_while_debouncing_service_start(self):
         directory = activity.root()
         atomic_json(directory / "cleanup-service.json", dict(installed=True))
@@ -1388,7 +1430,15 @@ print('{"result":"kept on protocol stdout"}', flush=True)
         argv, kwargs = popen.call_args.args[0], popen.call_args.kwargs
         self.assertEqual(
             argv[-7:],
-            ["tauceti_worker", "cleanup", "--all-data-roots", "--max-seconds", "900", "--fallback-marker", str(marker)],
+            [
+                "tauceti_worker",
+                "cleanup",
+                "--all-data-roots",
+                "--max-seconds",
+                str(retention.TIMER_SECONDS),
+                "--fallback-marker",
+                str(marker),
+            ],
         )
         if shutil.which("nice"):
             self.assertEqual(argv[:3], ["nice", "-n", "10"])

@@ -366,36 +366,89 @@ def collect_retired(cfg, report, *, now, dry=False, discard_checkout=False):
             remove(checkout.with_name(checkout.name + ".lake-between-rounds"), cfg.state, report, dry=dry)
 
 
-def collect_review_scratch(cfg, report, *, dry=False):
-    """Only worker-owned review inputs; review results and outboxes live elsewhere."""
+class ProcessReferences:
+    """One /proc inventory shared by the in-use checks of a cleanup pass, retaken once older than
+    ``max_age`` seconds. Rescanning /proc per directory cost millions of reads per run.
+
+    It is evidence only for directories already deletable (owner finished or stopped) when the
+    scan began: a reviewer that outlives its owner existed by then, so the scan saw its
+    references. ``after`` forces a scan begun after that observation."""
+
+    def __init__(self, max_age=30.0):
+        self.max_age = max_age
+        self.taken = None
+        self.value = None
+
+    def users(self, path, *, after=None):
+        from . import live_use
+
+        clock = time.monotonic()
+        if self.taken is None or clock - self.taken > self.max_age or (after is not None and self.taken <= after):
+            self.taken = time.monotonic()
+            self.value = live_use.process_references()
+        return live_use.referenced_users(path, self.value)
+
+
+def _review_scratch_deletable(path, report):
+    """Under ``path``'s live.lock: the mount points to pass to ``remove``, or None (noted)."""
     from . import live_use
 
-    parent = cfg.state / "review-work"
-    for path in children(parent, report):
-        if not path.name.startswith("review-") or path.is_symlink() or not path.is_dir():
-            continue
+    owner = read_json(path / "owner.json")
+    if not (owner.get("finished") or live_use.owner_stopped(owner.get("process"))):
+        note(report, "protected", str(path))
+        return None
+    publication = read_json(path / "publication.json")
+    if ((path / "publication.json").exists() and publication.get("state") not in {"published", "superseded"}) or (
+        not publication
+        and any(
+            (path / name).is_file() and read_json(path / name).get("review_changed") is not False
+            for name in ("post_plan.json", "plan.json")
+        )
+    ):
+        note(report, "protected", f"{path}: rendered review output awaits reconciliation")
+        return None
+    mounts = mount_points()
+    if mounts is None or any(p == path.resolve() or p.is_relative_to(path.resolve()) for p in mounts):
+        note(report, "protected", str(path))
+        return None
+    return mounts
+
+
+def collect_review_scratch(cfg, report, *, dry=False):
+    collect_review_scratches([cfg], report, dry=dry)
+
+
+def collect_review_scratches(configs, report, *, dry=False, deadline=None):
+    """Only worker-owned review inputs; review results and outboxes live elsewhere.
+
+    Two passes share one process inventory: the first selects directories whose owner has
+    finished or stopped, the second rechecks each under its lock against an inventory begun
+    after the selection, and deletes it only if no process references it."""
+    candidates = []
+    for cfg in configs:
+        if past(deadline):
+            break
+        parent = cfg.state / "review-work"
+        for path in children(parent, report):
+            if not path.name.startswith("review-") or path.is_symlink() or not path.is_dir():
+                continue
+            try:
+                with locked(path / "live.lock", dry=dry):
+                    if _review_scratch_deletable(path, report) is not None:
+                        candidates.append((path, parent))
+            except (BlockingIOError, FileNotFoundError):
+                continue
+            except OSError as error:
+                note(report, "errors", f"{path}: {error}")
+    selected = time.monotonic()
+    references = ProcessReferences()
+    for path, parent in candidates:
         try:
             with locked(path / "live.lock", dry=dry):
-                owner = read_json(path / "owner.json")
-                if not (owner.get("finished") or live_use.owner_stopped(owner.get("process"))) or live_use.live_users(
-                    path
-                ):
-                    note(report, "protected", str(path))
+                mounts = _review_scratch_deletable(path, report)
+                if mounts is None:
                     continue
-                publication = read_json(path / "publication.json")
-                if (
-                    (path / "publication.json").exists() and publication.get("state") not in {"published", "superseded"}
-                ) or (
-                    not publication
-                    and any(
-                        (path / name).is_file() and read_json(path / name).get("review_changed") is not False
-                        for name in ("post_plan.json", "plan.json")
-                    )
-                ):
-                    note(report, "protected", f"{path}: rendered review output awaits reconciliation")
-                    continue
-                mounts = mount_points()
-                if mounts is None or any(p == path.resolve() or p.is_relative_to(path.resolve()) for p in mounts):
+                if references.users(path, after=selected):
                     note(report, "protected", str(path))
                     continue
                 remove(path, parent, report, dry=dry, check_users=False, mounts=mounts)
@@ -848,10 +901,11 @@ def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_co
             except (OSError, ValueError) as error:
                 note(report, "errors", f"shared cache cleanup: {error}")
 
+    # Before the per-worker phases, so one process inventory serves every worker's review scratch.
+    collect_review_scratches(configs, report, dry=dry, deadline=deadline)
     for cfg in configs:
         if defer(f"worker {cfg.wid}"):
             continue
-        collect_review_scratch(cfg, report, dry=dry)
         try:
             if not safe(cfg.state, cfg.state.parent):
                 continue
@@ -971,7 +1025,10 @@ FALLBACK_INTERVAL = 3600  # the installed timer's cadence
 TIMER_SECONDS = 2400  # an installed timer run's deletion budget, inside its hour
 TIMER_TIMEOUT = 3300  # systemd stops a run that has not finished by then
 FALLBACK_RETRY = 300  # after a start that never reported back
-FALLBACK_SECONDS = 900  # one fallback run's budget; durable cursors resume the rest next hour
+# One fallback run's budget, the timer's: a full inventory that missed its deadline may use the
+# whole run, and on a loaded 96-core host the walk takes about 17 minutes (58M names), more than a
+# 15-minute run allows. Runs without a walk end within minutes; durable cursors resume the rest.
+FALLBACK_SECONDS = TIMER_SECONDS
 FALLBACK_LOG_BYTES = 1024**2
 # The installed timer's environment: project selection and shared roots, nothing worker-specific.
 COLLECTOR_ENV = frozenset(
@@ -990,6 +1047,8 @@ COLLECTOR_ENV = frozenset(
         "PATH",
         "TAUCETI_BUILD_CACHE_ROOT",
         "TAUCETI_CACHE_MAX_GIB",
+        "TAUCETI_CACHE_INVENTORY_HOURS",
+        "TAUCETI_CACHE_CAP_INVENTORY_HOURS",
     }
 )
 # Beyond the timer's set: what a user session supplies to a systemd unit implicitly.
@@ -1002,7 +1061,10 @@ def _covered_root():
 
 def _stamp(value):
     """A recorded time, or 0 when missing, malformed, non-finite or in the future."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    # Compare before math.isfinite, which overflows on integers too large for a float.
+    if isinstance(value, float) and not math.isfinite(value):
         return 0
     return value if 0 <= value <= time.time() + 60 else 0
 

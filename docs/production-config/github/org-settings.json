@@ -1,0 +1,21 @@
+{
+  "plan": "free",
+  "default_repository_permission": "read",
+  "members_can_create_repositories": true,
+  "members_can_create_public_repositories": true,
+  "members_can_create_private_repositories": true,
+  "members_can_fork_private_repositories": false,
+  "members_can_delete_repositories": true,
+  "members_can_change_repo_visibility": true,
+  "members_can_invite_outside_collaborators": true,
+  "members_can_delete_issues": false,
+  "members_can_create_teams": true,
+  "members_can_create_pages": true,
+  "two_factor_requirement_enabled": false,
+  "web_commit_signoff_required": false,
+  "deploy_keys_enabled_for_repositories": false,
+  "readers_can_create_discussions": true,
+  "members_allowed_repository_creation_type": "all",
+  "advanced_security_enabled_for_new_repositories": false,
+  "secret_scanning_enabled_for_new_repositories": false
+}

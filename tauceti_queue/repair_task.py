@@ -75,6 +75,7 @@ from tauceti_queue import diagnostics as diagnostics_tool
 from tauceti_queue import (
     repair,
     repair_additive,
+    repair_agent_tools,
     repair_audit,
     repair_cache,
     repair_context,
@@ -1084,6 +1085,12 @@ class RunnerConfig:
     # The agent's foreground shell limit (``TAUCETI_SHELL_LIMIT_SECONDS``): a repair runs whole-library
     # builds in the foreground, so it gets two hours where the fleet's authoring rounds default to an hour per command.
     shell_limit: float = repair.SHELL_LIMIT_SECONDS
+    # One Lean elaboration the agent runs itself (`lean`, `lake env`, `lake lean`) in a fix turn after the
+    # chain already builds: the early lint's turn, or a verification that failed only on lint or audit.
+    # The worker reruns the whole-library checks after it, so a longer one is a runaway experiment (one
+    # took 58 of a session's 60 minutes). ``lake build`` and ``check-findings`` are not limited; 0 turns
+    # the limit off.
+    fix_lean_limit: float = repair.FIX_LEAN_LIMIT_SECONDS
     build_timeout: float = 3 * 3600
     agent_attempts: int = 2  # ordinary agent failures or locally invalid chains
     validation_retries: int = 1  # ``adopted: false`` with a validation reason
@@ -1422,6 +1429,23 @@ def parallel_check_task(task: Task) -> bool:
     return isinstance(check, dict) and bool(check.get("proactive"))
 
 
+def heavy_check_priority(task: Task) -> bool:
+    """Whether the task's checks go ahead of other workers' for the host's heavy-check lock
+    (``repair_audit.heavy_lock``): it is on the queue's critical path. That is the preparation of the
+    next head's pre-rebased chain (`pre_rebased`), which staging runs as soon as the head lands, and the
+    head's own repair or rebase conflict, which the queue waits for, but not the head's proactive
+    parallel check (`parallel_check_task`) or proactive prediction repair, which run while staging
+    checks the same tip and are superseded when staging passes it. Everything else waits in turn, as
+    before. The claim fixes the answer: a proactive task the controller converts to the required
+    repair while it runs (staging failed the tip) keeps waiting without priority, as all tasks did."""
+    if pre_rebased(task) is not None:
+        return True
+    proactive = parallel_check_task(task) or bool(
+        (task_findings(task).get("admission_predictions") or {}).get("proactive")
+    )
+    return task.kind in HEAD_KINDS and not background_task(task) and not proactive
+
+
 def driver_failure_only(task: Task) -> bool:
     """Every source finding is a check whose driver failed without naming a module or file.
 
@@ -1551,6 +1575,15 @@ def admission_verification(task: Task, tip: str, outcome: dict, stream_findings:
 
 
 ARTIFACT_ANCESTORS = 50  # first-parent ancestors of the build revision asked for a published cache mapping
+# The task kinds whose verification runs the early checks (`repair_audit.early_lint`: the changed-module
+# lint with its neighbours and the whole-library duplicate-declaration check) after its green build and
+# hands their findings to the agent's own session before the audit (ref 330, item 2): a prepare's batch
+# is new, and 5 of 9 prepares on 3 and 4 Dec 2026 failed their first verification on lint findings that
+# compile, mostly cross-member `simpNF`; batch 1514's also on a name two members declared. ``EARLY_LINT_HANDOFFS`` bounds those
+# turns per task; after them the verification runs as without the early lint.
+EARLY_LINT_KINDS = ("prepare",)
+EARLY_LINT_HANDOFFS = 2
+
 # The session-start style and dot-notation lints (``repair_audit.source_lints``): 70 to 160 s and 20 to 35 s
 # in the checks on tauchonki2. A lint past this is stopped; the checks after the session run it again.
 SOURCE_LINT_TIMEOUT_SECONDS = 900
@@ -2015,6 +2048,17 @@ def prework_failure(provider: str, rc: int, run: dict | None, infra_reason: str 
     return f"exited {rc} before any work"
 
 
+def built_lint_or_audit_failure(verification: dict) -> bool:
+    """Whether a failed verification built the chain and failed only on lint or audit findings, so the
+    agent's next turn needs no build of its own (``RunnerConfig.fix_lean_limit``)."""
+    diagnostics = verification.get("diagnostics") or []
+    return (
+        (verification.get("build") or {}).get("rc") == 0
+        and bool(diagnostics)
+        and all(isinstance(d, dict) and d.get("kind") in ("audit", "lint") for d in diagnostics)
+    )
+
+
 def run_repair_agent(
     cfg: RunnerConfig,
     task: Task,
@@ -2029,9 +2073,13 @@ def run_repair_agent(
     resume_provider: str | None = None,
     label: str = "repair",
     preselected: list[str] | None = None,
+    lean_limit: float | None = None,
 ) -> dict:
     """One agent run through the worker's host path, over the task's provider chain, with bounded
     retries on inference unavailability.
+
+    ``lean_limit`` (seconds) stops each Lean elaboration the agent runs itself at that limit
+    (``repair_agent_tools.LEAN_LIMIT_VARIABLE``); None or 0 leaves them unlimited.
 
     ``preselected`` is an eligible chain the caller already chose (the parallel path chooses once for
     every group agent, in the worker, and hands it to each group's child process); without it the
@@ -2115,6 +2163,9 @@ def run_repair_agent(
             changes = repair.isolation_env(cfg.root, env_lake, provider, api_key=cfg.api_key)
             changes["TAUCETI_ROUND_DEADLINE"] = str(time.time() + cfg.agent_session_seconds)
             changes["TAUCETI_SHELL_LIMIT_SECONDS"] = str(int(cfg.shell_limit))
+            changes[repair_agent_tools.LEAN_LIMIT_VARIABLE] = (
+                f"{lean_limit:g}" if lean_limit and lean_limit > 0 else None
+            )
             started = time.monotonic()
             session_resume = sessions.get(provider)
             state.write(
@@ -3615,6 +3666,7 @@ def _run_task(
                 lake=tuple(cfg.lake),
                 logdir=logdir,
                 policy_commit=task.extra.get("policy_commit"),
+                priority=heavy_check_priority(task),
             )
         if streaming and (outcome.get("artifacts") or {}).get("available"):
             stream = repair_stream.start_build(
@@ -3635,6 +3687,7 @@ def _run_task(
                     logdir=logdir,
                     lake=tuple(cfg.lake),
                     timeout=cfg.build_timeout,
+                    priority=heavy_check_priority(task),
                 )
                 if cfg.worker_audits
                 else None,
@@ -3713,12 +3766,19 @@ def _run_task(
             if continuation
             else None
         )
+        # The next agent turn fixes lint or audit findings of a chain that builds: a retained checkpoint's,
+        # or a verification's that built the chain and failed only on them.
+        built_fix = bool(continuation) and bool(cfg.fix_lean_limit)
+        if built_fix and feedback:
+            feedback += "\n\n" + repair.fix_lean_limit_note(cfg.fix_lean_limit)
         pushed: str | None = state.record.get("pushed_tip") if pending_delivery else None
         attempt = 0
         validation_retries = 0
         verify_rounds = 0
         explanation_resubmits = 0
         resubmit = False
+        early_handoffs = 0
+        early_prompt: str | None = None  # the early lint's findings, for the agent's own session
         agent_records: list[dict] = list(outcome.get("agent", []))
         agent = {"status": "ok"}
         if parallel_check_task(task) and not pending_delivery:
@@ -3777,6 +3837,7 @@ def _run_task(
                         skip_agent = True
             if (
                 attempt == 1
+                and not early_handoffs
                 and not resuming
                 and not continuation
                 and task.kind in ("repair", "prepare")
@@ -3806,6 +3867,33 @@ def _run_task(
             outcome["observed_duplicate_names"] = sorted(observed)
             if resubmit:
                 resubmit = False  # the explanation turn already ran; check and submit its result
+            elif early_prompt is not None:
+                # The early lint's findings, in the session that wrote the chain: it knows the edits.
+                follow = run_repair_agent(
+                    cfg,
+                    task,
+                    worktree,
+                    early_prompt,
+                    logdir,
+                    cancel,
+                    state,
+                    env_lake,
+                    resume=agent.get("session"),
+                    resume_provider=agent.get("provider"),
+                    label=f"attempt-{attempt}-early-lint-{early_handoffs}",
+                    lean_limit=cfg.fix_lean_limit,
+                )
+                early_prompt = None
+                agent_records.append(follow)
+                outcome["agent"] = agent_records
+                if follow["status"] == "cancelled":
+                    return cancelled("the early lint turn was cancelled")
+                if follow["status"] in RELEASED_AGENT_STATUSES:
+                    return release_task(
+                        cfg, client, task, state, follow["status"], follow.get("reason"), outcome, lease
+                    )
+                if follow.get("session"):  # a later turn resumes the latest session, continued or not
+                    agent = {**agent, "session": follow["session"], "provider": follow["provider"]}
             elif skip_agent:
                 skip_agent = False  # every group folded and the verification build passed; check and submit
             elif rebasing:
@@ -3876,7 +3964,9 @@ def _run_task(
                     state,
                     env_lake,
                     label=f"attempt-{attempt}",
+                    lean_limit=cfg.fix_lean_limit if built_fix else None,
                 )
+                built_fix = False
                 agent_records.append(agent)
                 outcome["agent"] = agent_records
                 if agent["status"] == "cancelled":
@@ -4010,11 +4100,50 @@ def _run_task(
                     lake=tuple(cfg.lake),
                     timeout=cfg.build_timeout,
                     audits=True,
+                    early=(
+                        task.kind in EARLY_LINT_KINDS
+                        and early_handoffs < EARLY_LINT_HANDOFFS
+                        and bool(agent.get("session"))
+                        and not rebasing
+                    ),
                     cancel=cancel,
+                    priority=heavy_check_priority(task),
                 )
                 if cancel.is_set():
                     # Stopped or the claim lost, perhaps while waiting for the host's heavy-check lock.
                     return cancelled("cancelled while verifying")
+                if "early_lint" in verification:
+                    outcome.setdefault("early_lint", []).append(
+                        verification["early_lint"]
+                        | {"tip": tip, "build_seconds": (verification.get("build") or {}).get("seconds")}
+                    )
+                if verification.get("stopped") == "early_lint":
+                    # The chain builds and its changed modules have lint findings: back to the same session
+                    # with them, then verify again. This is not a failed verification.
+                    early_handoffs += 1
+                    findings = repair.findings_from_diagnostics(verification["diagnostics"])
+                    observed = set(outcome.get("observed_duplicate_names", []))
+                    observed.update(d["declaration"] for d in findings.get("duplicate_declarations", []))
+                    outcome["observed_duplicate_names"] = sorted(observed)
+                    from tauceti_queue import repair_targeted
+
+                    repair_targeted.write(worktree / repair.LISTINGS_DIR, candidate=tip, findings=findings)
+                    early_prompt = repair.early_lint_prompt(
+                        findings,
+                        read_chain(cfg.clone, task.validation_base, tip),
+                        cfg.clone,
+                        base=task.validation_base,
+                        whole_library=bool(
+                            ((verification.get("early_lint") or {}).get("lint") or {}).get("imported_all")
+                        ),
+                        lean_limit=cfg.fix_lean_limit,
+                    )
+                    log(
+                        f"task {task.task_id}: the early lint and duplicate check found "
+                        f"{len(verification['diagnostics'])} finding(s); handing them to the agent's session"
+                    )
+                    attempt -= 1  # the follow-up turn continues this attempt
+                    continue
                 outcome.setdefault("verification", []).append(
                     {k: v for k, v in verification.items() if k != "diagnostics"}
                     | {"tip": tip, "findings": len(verification["diagnostics"])}
@@ -4069,6 +4198,9 @@ def _run_task(
                             + "\n\nThe findings are listed above as diagnostics and appended to "
                             + f"`{repair.LISTINGS_DIR}/{repair_audit.ERRORS_FILE}`."
                         )
+                        built_fix = built_lint_or_audit_failure(verification) and bool(cfg.fix_lean_limit)
+                        if built_fix:
+                            feedback += "\n\n" + repair.fix_lean_limit_note(cfg.fix_lean_limit)
                         log(f"attempt {attempt}: verification failed; running the agent on its findings")
                         continue
                     elif rebased:

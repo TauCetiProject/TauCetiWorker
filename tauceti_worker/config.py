@@ -154,6 +154,15 @@ def respect_claims() -> bool:
     return os.environ.get("TAUCETI_RESPECT_CLAIMS", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
+def roadmap_report_label() -> str | None:
+    """The label marking the library's open issue that collects roadmap reports from authoring rounds
+    that open no PR (docs/roadmap-reports.md): TAUCETI_ROADMAP_REPORT_LABEL. Only a short plain name
+    (letters, digits, `.`, `_`, `:`, `-`; at most 50 characters) is used, since it is rendered into a
+    shell command; unset, empty or anything else means none, and the prompt does not mention it."""
+    raw = os.environ.get("TAUCETI_ROADMAP_REPORT_LABEL", "").strip()
+    return raw if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,49}", raw, re.ASCII) else None
+
+
 def _only_label(sv=None) -> str:
     """Friendly render of the roadmap-only area for the status bar. Prefers the survey's sanitized
     value ("auto"/"any"/area); falls back to the raw env tri-state before the first survey lands."""

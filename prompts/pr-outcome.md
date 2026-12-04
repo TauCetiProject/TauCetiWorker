@@ -57,7 +57,10 @@ requirements apply to repairs, not to a verified supersession closure.
 Use the current review rubric, not an obsolete finding's description of the rules. Repair the
 PR, narrow or split its scope, or answer a mistaken finding with concrete source and rubric
 evidence through the existing review process. A roadmap restriction is a scope constraint:
-choose work supported by the existing roadmaps; do not change roadmaps.
+choose work supported by the existing roadmaps; do not change roadmaps. If the repair shows the
+roadmap statement itself is wrong, do not weaken the PR's statement to fit: prove the corrected
+one and add a `### Roadmap report` section with one marker line to the PR description.
+__ROADMAP_CHECKOUT__
 
 Continue repairs or the existing evidence-based review response process within the bounded
 attempts. When instructed that this is the final resolution attempt, repair and push or close
