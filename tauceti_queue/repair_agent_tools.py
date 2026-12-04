@@ -61,8 +61,19 @@ TOOLS_VARIABLE = "TAUCETI_AGENT_TOOLS"
 # Seconds one agent-run Lean elaboration may take in a fix turn after the build passed; unset: no limit.
 LEAN_LIMIT_VARIABLE = "TAUCETI_AGENT_LEAN_LIMIT_SECONDS"
 LIMIT_EXIT = 124  # what timeout(1) exits with
-# Lake options that take a value as the next argument, so the value is not the subcommand.
-LAKE_VALUE_OPTIONS = ("-d", "--dir", "-f", "--file", "-K")
+# Lake's subcommands (``lake/Lake/CLI/Main.lean``). The first of these on the command line is the
+# subcommand: an option's value (``--log-level warning``, ``-d path``) is none of them.
+LAKE_ELABORATIONS = frozenset({"env", "lean"})
+LAKE_OTHER_COMMANDS = frozenset(
+    "new init build check-build query query-kind update upgrade resolve-deps pack unpack upload cache "
+    "setup-file test check-test lint check-lint clean shake script scripts run serve exe exec "
+    "translate-config reservoir-config version-tags self-check help".split()
+)
+# Lake's options that take the next argument as their value, which is then never the subcommand.
+LAKE_VALUE_OPTIONS = frozenset(
+    "-d -f -o -K --dir --file --package --service --scope --repo --platform --toolchain --rev --max-revs "
+    "--log-level --fail-level --packages --linters --lint-only --only".split()
+)
 
 
 def elan_home(env: dict | None = None) -> Path:
@@ -272,19 +283,20 @@ def elaboration(name: str, args: list[str]) -> bool:
         return True
     if name != "lake":
         return False
-    skip = False
-    for index, arg in enumerate(args):
-        if index == 0 and arg.startswith("+"):  # elan's toolchain selector, `lake +leanprover/lean4:v4 env`
-            continue
-        if skip:
-            skip = False
+    value = False
+    for arg in args:
+        if value:
+            value = False
             continue
         if arg in LAKE_VALUE_OPTIONS:
-            skip = True
+            value = True
             continue
-        if arg.startswith("-"):
-            continue
-        return arg in ("env", "lean")
+        if arg == "--":
+            return False
+        if arg in LAKE_ELABORATIONS:
+            return True
+        if arg in LAKE_OTHER_COMMANDS:
+            return False
     return False
 
 
@@ -344,8 +356,8 @@ def run_limited(wrapped: list[str], env: dict, seconds: float, name: str, args: 
         stop(signum)
         raise SystemExit(128 + signum)
 
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, forward)
+    handled = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    previous = {signum: signal.signal(signum, forward) for signum in handled}
     try:
         rc = process.wait(timeout=seconds)
     except subprocess.TimeoutExpired:
@@ -353,6 +365,9 @@ def run_limited(wrapped: list[str], env: dict, seconds: float, name: str, args: 
         sys.stderr.write(limit_message(name, args, seconds))
         sys.stderr.flush()
         return LIMIT_EXIT
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
     return 128 - rc if rc < 0 else rc  # a signal's status as a shell reports it
 
 

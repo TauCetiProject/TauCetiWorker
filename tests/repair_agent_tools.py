@@ -278,6 +278,10 @@ class LeanLimit(Fixture):
         self.assertTrue(elaboration("lake", ["+leanprover/lean4:v4.34.0", "env", "lean", "T.lean"]))
         self.assertTrue(elaboration("lean", ["+leanprover/lean4:v4.34.0", "T.lean"]))
         self.assertFalse(elaboration("lake", ["+leanprover/lean4:v4.34.0", "build"]))
+        for option in (["--log-level", "warning"], ["--fail-level", "error"], ["--packages", "o.json"], ["-o", "x"]):
+            self.assertTrue(elaboration("lake", [*option, "env", "lean", "T.lean"]), option)
+        self.assertFalse(elaboration("lake", ["--log-level", "info", "build", "env.lean"]), "a target named env")
+        self.assertFalse(elaboration("lake", ["exe", "lean"]), "an executable named lean")
         self.assertFalse(elaboration("lake", ["build", "TauCeti.A"]))
         self.assertFalse(elaboration("lake", ["-R", "build"]))
         self.assertFalse(elaboration("lake", []))
@@ -318,6 +322,20 @@ class LeanLimit(Fixture):
         self.assertTrue(marker.exists(), "the descendant started")
         alive = subprocess.run(["pgrep", "-f", str(marker)], capture_output=True, text=True).stdout.split()
         self.assertEqual(alive, [], "the whole group is gone")
+
+    @unittest.skipUnless(real_bwrap_works(), "needs bwrap with unprivileged user namespaces")
+    def test_the_limit_tears_down_a_real_sandbox(self):
+        marker = f"sleep {os.getpid() % 1000 + 5000}"
+        wrapped = [
+            shutil.which("bwrap"),
+            *("--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-user", "--unshare-pid"),
+            *("--die-with-parent", "--new-session", "sh", "-c", f"{marker} & wait"),
+        ]
+        with patch("sys.stderr"):
+            rc = repair_agent_tools.run_limited(wrapped, dict(os.environ), 1, "lean", ["slow.lean"])
+        self.assertEqual(rc, repair_agent_tools.LIMIT_EXIT)
+        alive = subprocess.run(["pgrep", "-fx", marker], capture_output=True, text=True).stdout.split()
+        self.assertEqual(alive, [], "nothing of the sandbox is left")
 
     def test_a_command_killed_by_a_signal_exits_as_a_shell_reports_it(self):
         run = self.run_agent("lean killed.lean", self.worktree, **{repair_agent_tools.LEAN_LIMIT_VARIABLE: "30"})
