@@ -6,7 +6,10 @@ You are adapting TauCetiProject/TauCeti, an AIs-welcome Lean 4 library downstrea
 
 ## Reproduce and adapt
 If CI has failed, read the failing log first and reproduce the stage that failed, not every check.
-If the build is still running, build locally instead of waiting for it. The usual failure is the
+If this head's build is still running, do not wait for it: first read the newest failed build of
+an earlier head of this PR (`gh run list --repo TauCetiProject/TauCeti --branch "$(gh pr view __PR__ --repo TauCetiProject/TauCeti --json headRefName -q .headRefName)" --status failure --limit 10`,
+skipping runs that stopped before building). Its error list usually still applies and saves a full
+local build to find the broken modules. Then build locally. The usual failure is the
 build: use the helper's `--stage build`. If the expired-shim check failed:
 ```
 "$TAUCETI_VERIFY_PYTHON" "__BIN__/tauceti-verify" --stage shim-expiry

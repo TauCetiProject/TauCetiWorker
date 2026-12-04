@@ -417,6 +417,11 @@ def _purpose(cwd):
     return {}
 
 
+def bump_round(cwd):
+    """Whether the current round in ``cwd`` works on an automatic bump (set_round_purpose)."""
+    return bool(_purpose(cwd).get("bump"))
+
+
 @contextlib.contextmanager
 def rebase_target(cwd, env):
     """For a round whose job is to rebase onto main, prepare Mathlib for main, not the branch.
