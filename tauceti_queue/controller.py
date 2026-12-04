@@ -32,6 +32,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
 from . import (
@@ -61,7 +62,7 @@ from .ports import (
     TaskMember,
 )
 from .source_authority import NativeQueueAuthority, SourceAuthorityUnavailable, principal_key
-from .source_ci import NoOwner, RunDeleted
+from .source_ci import LateRun, NoOwner, RunDeleted, live_rank
 from .stale_cache import StaleCache
 from .store import Store, dumps, loads
 from .task_identity import NATIVE_GIT_REFS, TaskBinding, native_retained_ref, native_submission_ref
@@ -175,6 +176,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "forgejo_placement_enabled": True,
     "claim_ttl_seconds": 900,
     "dispatch_timeout_seconds": 600,
+    # Decision 304: while the queue's own recent dispatches show GitHub creating runs late, the wait
+    # for a dispatch's run doubles per late dispatch in a row, up to this (`_dispatch_timeout`).
+    "dispatch_timeout_max_seconds": 2700,
+    # Decision 304: how often the head's closed attempts are searched for runs GitHub created late
+    # (`_reconcile_late_runs`); 0 turns the search, and so late-run adoption and cancelling, off.
+    "late_run_scan_seconds": 300,
     # An in-progress run counts as lost only when neither its jobs nor GitHub's direct read of the run
     # (`updated_at`) have moved for this long; until then a long build is a `stall` reason line.
     "lost_run_seconds": 14400,
@@ -452,6 +459,16 @@ OUTCOME_SUPERSEDED = "superseded"
 # same tip set aside (`_readopt_live_run`): it keeps its outcome, so the retry count stands, but is no
 # longer the head's current attempt (`_current_attempt`), so the re-adopted run's result is observed.
 READOPTED_OVER = "readopted-over:"
+# Decision 304: GitHub can create a dispatch's run long after it accepted the dispatch. A dispatch
+# counts as late when its run appeared `dispatch_timeout_seconds` or more after it was sent, or it
+# closed with no run at all; only dispatches sent this recently count (`_slow_dispatch_streak`), and
+# only closed attempts sent this recently are searched for late runs (`_reconcile_late_runs`).
+SLOW_DISPATCH_WINDOW_SECONDS = 4 * 3600
+# The `outcome_detail` prefixes of an attempt closed because its dispatch produced no run in time.
+NO_RUN_DETAILS = ("unowned-run:", "no-run:")
+# A late run is never cancelled once it is this old: a queued run that old is one of GitHub's zombie
+# runs (docs/queue/github-zombie-runs.md), which are left alone.
+ZOMBIE_RUN_AGE_SECONDS = 24 * 3600
 # `ci_attempts.early`: 0 an ordinary head attempt; 1 the trusted run of an open batch's prepared tip,
 # sent before it is the head (`_early_staging`); 2 such a run the batch adopted when it sealed as that tip.
 EARLY_PENDING = 1
@@ -800,6 +817,8 @@ class Controller:
         self._live_lock = threading.Lock()
         # (attempt id, run id, run attempt) -> (time, run status) of the last phase read of a source run.
         self._source_phases_read: dict[tuple[Any, str, int], tuple[float, str]] = {}
+        # When each (batch, version) last had its closed attempts searched for late runs (decision 304).
+        self._late_run_scans: dict[tuple[int, int], float] = {}
         # The keys of `_source_phases_read` whose last read failed (`_eviction_observation` needs a fresh one).
         self._source_phases_unavailable: set[tuple[Any, str, int]] = set()
         self.source_authority = source_authority
@@ -2513,8 +2532,10 @@ class Controller:
             if self._pre_rebased_prepare(task):
                 # An offer made while the head's CI ran is not newly claimed once it passed (`_head_landing`);
                 # an owner already holding it finishes.
-                if self._pre_rebased_prepare_current(task, batch) and not (
-                    task["onto"] == (self._head() or {}).get("tip") and self._head_landing(self._head())
+                if (
+                    self._pre_rebased_prepare_current(task, batch)
+                    and not (task["onto"] == (self._head() or {}).get("tip") and self._head_landing(self._head()))
+                    and not self._ref_publishing(self.pre_rebased_ref(task["batch_id"], task["tip"]), task["tip"])
                 ):
                     found.append((task, batch))
                 continue
@@ -2545,6 +2566,13 @@ class Controller:
             )
         )
         return found
+
+    def _ref_publishing(self, ref: str, sha: str) -> bool:
+        """`_retain` queued `ref` at `sha` for GitHub and the push has not succeeded yet. A worker fetches
+        a pre-rebased preparation's chain from that ref, so the task is not offered before it is there
+        (decision 330: it can now be created while a head's CI send keeps the pass busy for minutes)."""
+        entry = self.store.row("outbox", {"key": f"retain:{ref}:{sha}"})
+        return entry is not None and entry["state"] == "pending"
 
     def _active_task_claims(self) -> list[dict[str, Any]]:
         """Every worker's live task claim, on any batch: what `repair_concurrency` bounds."""
@@ -5822,6 +5850,7 @@ class Controller:
         """The tick's emergency step: settle cancel intents, end a dead emergency batch, build one for
         the oldest request when none is live, and report what an open one waits for."""
         self._settle_cancel_intents(now)
+        self._settle_late_cancels(now)
         self._prune_preserved()
         self._prune_evicted()
         batch = self._emergency_batch()
@@ -6507,7 +6536,7 @@ class Controller:
             looked_up
             and not attempt["run_id"]
             and attempt["dispatch_state"] in ("accepted", "legacy")
-            and now - (attempt["sent_at"] or attempt["dispatched_at"]) >= int(self.setting("dispatch_timeout_seconds"))
+            and now - (attempt["sent_at"] or attempt["dispatched_at"]) >= self._dispatch_timeout(now)
         )
 
     def _write_cancel_intent(
@@ -7072,6 +7101,9 @@ class Controller:
                 f"head {head['id']} waits for an authorized worker to claim {task['kind']} task {task['id']}"
             )
             return
+        if not self._successor_before_dispatch(head, now):
+            return
+        head = self._head() or head
         self._ci(head, now)
         self._schedule_predicted_repair(head, now)
         head = self._head() or head
@@ -7547,9 +7579,11 @@ class Controller:
         Only a head whose chain is submitted and validated and is waiting for (or has) its CI verdict
         qualifies: it is based on the canonical commit (rebased, or adopted from a task), has no open
         task and no claim, and its current version has a dispatched attempt that has not failed on
-        the source. Before that the head's own conflicts and build are unsettled, and a replay onto
-        it would inherit them; after a source failure its tip is about to change. The stacked pair is
-        never built here, and nothing done to the open batch is a CI verdict.
+        the source, or its tip passed its own verification and only the send is outstanding
+        (`_verified_awaiting_dispatch`, decision 330). Before that the head's own conflicts and build
+        are unsettled, and a replay onto it would inherit them; after a source failure its tip is
+        about to change. The stacked pair is never built here, and nothing done to the open batch is a
+        CI verdict.
         """
         if head is None:
             return "no head"
@@ -7569,10 +7603,53 @@ class Controller:
             or attempt["head_sha"] != head["tip"]
             or attempt["dispatch_state"] in {"prepared", "rejected"}
         ):
+            if self._verified_awaiting_dispatch(head, attempt):
+                return None
             return f"head {head['id']} v{head['version']} is not dispatched"
         if attempt["outcome"] not in (OUTCOME_PENDING, OUTCOME_PASS, OUTCOME_INFRASTRUCTURE):
             return f"head {head['id']} CI attempt {attempt['id']} is {attempt['outcome']}"
         return None
+
+    def _verified_awaiting_dispatch(self, head: dict[str, Any], attempt: dict[str, Any] | None) -> bool:
+        """The head's tip passed its own verification (`_head_tip_verified`) and only its CI request is
+        still to be sent: no attempt for the tip yet, or one prepared and not yet sent.
+
+        Such a head's chain and build are settled, so `_pre_rebase_blocked` lets the next batch be
+        replayed and prepared on its tip without waiting for the send (decision 330). The send takes
+        minutes of source and GitHub I/O (4 to 8 min per head in Dec 2026), the tip does not change at
+        it, and the next batch's preparation is the long pole of each landing cycle. A tip no worker
+        verified (an unchecked lane tip, a rebased head) still waits for its dispatch, as does a
+        rejected send and everything while `publication_enabled` is off."""
+        if not self.setting("publication_enabled") or not self._head_tip_verified(head):
+            return False
+        current = attempt is not None and attempt["head_sha"] == head["tip"]
+        return not current or attempt["dispatch_state"] == "prepared"
+
+    def _successor_before_dispatch(self, head: dict[str, Any], now: float) -> bool:
+        """Run the next batch's pre-rebase and the preparation of its pre-rebased chain before `_ci`
+        sends the CI request of a head that `_verified_awaiting_dispatch` allows; False when the head
+        changed meanwhile and the send should wait for the next pass.
+
+        `_reconcile_head` calls it once the head is based on the canonical commit, which is when a
+        head sealed from its prepared pre-rebase gets its verified tip (`_seal_from_pre_rebase`). The
+        send runs in the same pass and the pass waits for it, so without this the successor's
+        `prepare` task would be created, and claimed, only once the send returned. The outbox is
+        drained when anything was created, so the refs a worker fetches for the task are on GitHub
+        before the send starts. The later steps of the pass run as before and find nothing more to do."""
+        if not self._verified_awaiting_dispatch(head, self._current_attempt(head)):
+            return True
+        before = self.store.row("tasks", {"repository": self.repository}, order="id DESC")
+        self._discard_unverified_pre_rebase(now)
+        self._pre_rebase(now)
+        self._prepare_pre_rebased(now)
+        after = self.store.row("tasks", {"repository": self.repository}, order="id DESC")
+        if (after or {}).get("id") == (before or {}).get("id"):
+            return True
+        self._drain_outbox(self.clock())
+        current = self._head()
+        return current is not None and all(
+            current[key] == head[key] for key in ("id", "state", "version", "tip", "base")
+        )
 
     def _pre_rebase_target(self) -> str | None:
         """What the oldest open batch is pre-rebased onto: the head's tip, or `main` when no head is left."""
@@ -8498,8 +8575,9 @@ class Controller:
 
         Nothing is created until `_pre_rebased_prepare_blocked` allows it. `_pre_rebase` must first
         have replayed the batch onto the head's current tip, covering the batch's tip, and that replay
-        waits for the head to be based on `main` and dispatched to CI, with no open task or claim of its
-        own (a speculative check of the head excepted, `_pre_rebase_blocked`). A worker must also have
+        waits for the head to be based on `main` and dispatched to CI (or verified with only the send
+        outstanding, `_verified_awaiting_dispatch`), with no open task or claim of its own (a
+        speculative check of the head excepted, `_pre_rebase_blocked`). A worker must also have
         verified exactly the head's tip clean (`_head_tip_verified`: the head's own task, or the
         preparation it sealed from; a CI pass alone does not count), and the head's current CI attempt
         must not have passed (`_head_landing`). So the batch is prepared while the head waits for its CI
@@ -9225,14 +9303,417 @@ class Controller:
         else:
             self._observe_attempt(head, attempt, now)
 
+    # --- late runs (decision 304) -----------------------------------------------------------------
+
+    def _slow_dispatch_streak(self, now: float) -> int:
+        """How many of the queue's most recent dispatches in a row GitHub was slow to create a run for.
+
+        Read from the queue's own attempts sent in the last `SLOW_DISPATCH_WINDOW_SECONDS`, newest
+        first: a dispatch whose run appeared `dispatch_timeout_seconds` or more after it was sent, or
+        that closed with no run (`NO_RUN_DETAILS`), is late; the first one whose run appeared sooner
+        ends the streak. Dispatches still waiting for their run say nothing either way."""
+        base = int(self.setting("dispatch_timeout_seconds"))
+        rows = self.store.query(
+            "SELECT outcome, outcome_detail, run_created_at, COALESCE(sent_at, dispatched_at) AS sent "
+            "FROM ci_attempts WHERE dispatch_state IN ('accepted', 'sending', 'uncertain') "
+            "AND COALESCE(sent_at, dispatched_at) >= ? ORDER BY sent DESC, id DESC",
+            (now - SLOW_DISPATCH_WINDOW_SECONDS,),
+        )
+        streak = 0
+        for row in rows:
+            if row["run_created_at"] is not None:
+                if row["run_created_at"] - row["sent"] < base:
+                    break
+                streak += 1
+            elif row["outcome"] == OUTCOME_INFRASTRUCTURE and self._no_run_closure(row["outcome_detail"]):
+                streak += 1
+        return streak
+
+    @staticmethod
+    def _no_run_closure(detail: str | None) -> bool:
+        """The attempt closed because its dispatch produced no run in time (possibly set aside since)."""
+        detail = detail or ""
+        if detail.startswith(READOPTED_OVER):
+            detail = detail.split("; ", 1)[-1]
+        return detail.startswith(NO_RUN_DETAILS)
+
+    def _dispatch_timeout(self, now: float) -> int:
+        """How long a dispatch may go without a run before it closes as an infrastructure failure.
+
+        `dispatch_timeout_seconds`, doubled for each late dispatch in a row (`_slow_dispatch_streak`)
+        up to `dispatch_timeout_max_seconds`: on 3 Dec 2026 GitHub created runs 28 to 31 minutes
+        after accepting their dispatches, and each attempt closed after 10 minutes sent another build
+        of the same tip. One prompt run ends the streak, so the timeout returns to normal."""
+        base = int(self.setting("dispatch_timeout_seconds"))
+        cap = max(base, int(self.setting("dispatch_timeout_max_seconds")))
+        streak = self._slow_dispatch_streak(now)
+        return base if not streak else min(cap, base * 2 ** min(streak, 16))
+
+    def _reconcile_late_runs(self, head: dict[str, Any], now: float) -> bool:
+        """Keep one build of the head's tip when GitHub creates runs for closed attempts late.
+
+        At most once every `late_run_scan_seconds` while the head has closed attempts (an
+        infrastructure failure, or set aside as superseded) at its current version, tip and base that
+        were sent in the last `SLOW_DISPATCH_WINDOW_SECONDS` and not cancelled, their owned runs are
+        listed (`SourceCandidateCI.late_runs`). Of those runs and the current attempt's, the one
+        furthest along is kept: a verified pass that may count (`_late_pass_counts`), then a run in
+        progress that started earliest, then a queued one created earliest, then a dispatch with no
+        run yet. The current attempt wins ties. A better late run is adopted (`_adopt_late_run`),
+        and every other live owned run of those attempts is cancelled (`_cancel_late_runs`).
+
+        Only runs with the ledger's ownership proof for one of these attempts are ever adopted or
+        cancelled; a GitHub zombie run (docs/queue/github-zombie-runs.md) never is. While the current
+        attempt is a verified pass or source failure nothing is adopted, and live late runs of the
+        same tip are cancelled. With no current attempt to keep, live runs are left for
+        `_readopt_live_run`. Source-candidate CI only. Returns whether a late run was adopted."""
+        interval = int(self.setting("late_run_scan_seconds"))
+        if not interval or not self.setting("publication_enabled"):
+            return False
+        candidate_ci = self._candidate_coordinator(batch_id=head["id"])
+        if candidate_ci is None:
+            return False
+        key = (head["id"], head["version"])
+        last = self._late_run_scans.get(key)
+        if last is not None and now - last < interval:
+            return False
+        current = self._current_attempt(head)
+        incumbent = current if current is not None and current["outcome"] != OUTCOME_INFRASTRUCTURE else None
+        closed = [
+            attempt
+            for attempt in self._tip_attempts(head)
+            if (incumbent is None or attempt["id"] != incumbent["id"])
+            and (
+                attempt["outcome"] == OUTCOME_SUPERSEDED
+                or attempt["outcome"] == OUTCOME_INFRASTRUCTURE
+                and self._no_run_closure(attempt["outcome_detail"])
+            )
+            and attempt["cancelled_at"] is None
+            and not self._cancelling(attempt)
+            and attempt["dispatch_state"] in ("accepted", "sending", "uncertain")
+            and now - (attempt["sent_at"] or attempt["dispatched_at"]) <= SLOW_DISPATCH_WINDOW_SECONDS
+        ]
+        if not closed:
+            return False
+        if len(self._late_run_scans) > 64:
+            self._late_run_scans.clear()
+        self._late_run_scans[key] = now
+        try:
+            with self._lock.unlocked():
+                found = candidate_ci.late_runs(closed)
+        except Exception as error:  # noqa: BLE001 - the scan is an optimisation; the next one retries
+            self._reasons.append(f"head {head['id']}: cannot search closed CI attempts for late runs: {error}")
+            return False
+        if not found or not self._source_head_current(head) or not self.setting("publication_enabled"):
+            return False
+        now = self.clock()
+        cancelling = self._late_cancel_runs()
+        found = [late for late in found if late.run.run_id not in cancelling]
+        current = self._current_attempt(head)
+        if current is not None and current["outcome"] == OUTCOME_SUPERSEDED:
+            return False  # an operator retry or a supersession is under way; the next dispatch decides
+        incumbent = current if current is not None and current["outcome"] != OUTCOME_INFRASTRUCTURE else None
+        if incumbent is not None and any(late.attempt["id"] == incumbent["id"] for late in found):
+            return False  # the current attempt changed during the scan
+        keep = None  # (rank, late run or None for the incumbent)
+        if incumbent is not None:
+            keep = (self._incumbent_rank(incumbent), None)
+        if incumbent is None or incumbent["outcome"] == OUTCOME_PENDING:
+            members = self._members(head["id"])
+            for late in found:
+                rank = None
+                late_closure = late.attempt["outcome"] == OUTCOME_INFRASTRUCTURE and self._no_run_closure(
+                    late.attempt["outcome_detail"]
+                )
+                if not late.owner:
+                    pass  # a duplicate of an attempt's own run is never adopted, only cancelled
+                elif late.run.status == "completed":
+                    if late_closure and self._late_pass_counts(head, candidate_ci, late, members):
+                        rank = (0, 0.0, int(late.run.run_id))
+                elif late_closure or late.attempt["outcome"] == OUTCOME_SUPERSEDED:
+                    live = live_rank(late.run)
+                    rank = None if live is None else (1 + live[0], *live[1:])
+                if rank is not None and (keep is None or rank < keep[0]):
+                    keep = (rank, late)
+        if keep is None:
+            return False
+        kept = keep[1]
+        if kept is not None and not self._adopt_late_run(head, incumbent, kept, now):
+            return False
+        kept_attempt = incumbent["id"] if kept is None else kept.attempt["id"]
+        kept_run = (incumbent or {}).get("run_id") if kept is None else kept.run.run_id
+        losers = list(found)
+        if kept is not None and incumbent is not None and incumbent["run_id"]:
+            # The incumbent's own run, as last observed, goes the same way as any other duplicate.
+            run = SimpleNamespace(
+                run_id=incumbent["run_id"],
+                status=incumbent["run_status"],
+                created_at=incumbent["run_created_at"],
+            )
+            losers.append(LateRun(self.store.row("ci_attempts", {"id": incumbent["id"]}) or incumbent, run, True))
+        self._cancel_late_runs(
+            head,
+            [late for late in losers if late.run.status in ("queued", "in_progress") and late.run.run_id != kept_run],
+            kept_attempt,
+            now,
+        )
+        return kept is not None
+
+    def _incumbent_rank(self, attempt: dict[str, Any]) -> tuple:
+        """`_reconcile_late_runs`'s rank of the current attempt, from its last observation."""
+        if attempt["outcome"] != OUTCOME_PENDING or attempt["run_status"] == "completed":
+            return (0, float("-inf"), 0)  # a result is in, or being verified: keep it
+        if not attempt["run_id"]:
+            return (3, 0.0, 0)
+        status = "in_progress" if attempt["run_status"] == "in_progress" else "queued"
+        when = attempt["run_started_at"] if status == "in_progress" else None
+        when = when if when is not None else attempt["run_created_at"]
+        # The incumbent wins ties: it sorts before a late run of the same status and time.
+        return (1 + (status == "queued"), float("inf") if when is None else when, -1)
+
+    def _late_pass_counts(self, head: dict[str, Any], candidate_ci, late, members) -> bool:
+        """Whether a late run's verified pass may land the head (decision 304, controller.md "Late runs").
+
+        The run is the ledger's owner of a closed attempt with a verified result artifact for that
+        attempt's frozen request, read as for a current attempt (`SourceCandidateCI.late_runs`). Its
+        attempt closed as an infrastructure failure because no run appeared in time
+        (`_no_run_closure`; a `readopted-over:` set-aside keeps that), was never cancelled and is not
+        `superseded`. The attempt and its frozen request are exactly the head as it
+        stands: batch, version, tip, base and accepted members. The head's base is still `main` as
+        last read. Adoption only makes the attempt current again: its result is then observed,
+        promoted and re-verified (`verify_promotion`, fresh approval) by the ordinary path."""
+        attempt = self.store.row("ci_attempts", {"id": late.attempt["id"]})
+        if (
+            attempt is None
+            or attempt["outcome"] != OUTCOME_INFRASTRUCTURE
+            or not self._no_run_closure(attempt["outcome_detail"])
+            or attempt["cancelled_at"] is not None
+            or self._cancelling(attempt)
+            or attempt["request_id"] != late.attempt["request_id"]
+            or (attempt["batch_id"], attempt["batch_version"], attempt["head_sha"], attempt["base_sha"])
+            != (head["id"], head["version"], head["tip"], head["base"])
+        ):
+            return False
+        if not late.owner or late.run.status != "completed" or late.result is None:
+            return False
+        if late.result.get("classification") != "passed":
+            return False
+        if self._canonical is None or head["base"] != self._canonical:
+            return False  # stale relative to main: the head is rebased, never promoted on an old base
+        try:
+            return bool(candidate_ci.late_pass_matches(attempt["id"], head, members))
+        except Exception:  # noqa: BLE001 - an unreadable request is never adopted
+            return False
+
+    def _set_aside_newer(self, attempts: list[dict[str, Any]], adopted: dict[str, Any], run_id: str) -> None:
+        """Inside the caller's transaction: after `adopted` is pending again, keep every newer closed
+        attempt in `attempts` from being the current one (`_current_attempt`). A rejected receipt
+        becomes superseded; any other keeps its outcome, so the retry count stands."""
+        candidate_ci = self._candidate_coordinator(attempt_id=adopted["id"])
+        for newer in attempts:
+            if newer["id"] <= adopted["id"]:
+                continue
+            if newer["dispatch_state"] == "rejected":
+                match = {"id": newer["id"]}
+                if candidate_ci is not None:
+                    match.update(dispatch_state="rejected", outcome=newer["outcome"])
+                self.store.update("ci_attempts", match, outcome=OUTCOME_SUPERSEDED)
+            elif newer["outcome"] != OUTCOME_PENDING and not newer["outcome_detail"].startswith(READOPTED_OVER):
+                self.store.update(
+                    "ci_attempts",
+                    {key: newer[key] for key in ("id", "outcome", "outcome_detail")},
+                    outcome_detail=f"{READOPTED_OVER} attempt {adopted['id']} re-adopted run {run_id}; "
+                    f"{newer['outcome_detail']}",
+                )
+
+    def _adopt_late_run(self, head: dict[str, Any], incumbent: dict[str, Any] | None, late, now: float) -> bool:
+        """Make `late`'s closed attempt the head's current attempt again, bound to its run, and set
+        the incumbent pending attempt aside as superseded (its run is cancelled). Compare-and-set on
+        both rows: False, with nothing changed, when either moved since the scan."""
+        attempt, run = late.attempt, late.run
+        reason = f"attempt {attempt['id']} adopted late run {run.run_id} ({run.status})"
+
+        class Moved(Exception):
+            pass
+
+        try:
+            with self.store.transaction():
+                changed = self.store.update(
+                    "ci_attempts",
+                    {key: attempt[key] for key in ("id", "outcome", "dispatch_state", "cancelled_at", "request_id")},
+                    outcome=OUTCOME_PENDING,
+                    outcome_detail="",
+                    run_id=run.run_id,
+                    run_attempt=run.attempt,
+                    run_status=run.status,
+                    run_conclusion=run.conclusion,
+                    run_created_at=run.created_at,
+                    run_started_at=run.started_at,
+                    run_updated_at=None,
+                    run_completed_at=None,
+                    last_progress_at=now,
+                    needs_observation=1,
+                )
+                if changed != 1:
+                    raise Moved
+                if incumbent is not None and (
+                    self.store.update(
+                        "ci_attempts",
+                        {key: incumbent[key] for key in ("id", "outcome", "request_id", "run_id")},
+                        outcome=OUTCOME_SUPERSEDED,
+                        outcome_detail=f"{READOPTED_OVER} {reason}, further along",
+                    )
+                    != 1
+                ):
+                    raise Moved  # rolls the adoption back with it
+                self._adopt_late_run_record(head, attempt, run, incumbent, now)
+        except Moved:
+            return False
+        self._settle_accepted(head, attempt, now)
+        self.log.info("head %s: %s", head["id"], reason)
+        self._reasons.append(f"head {head['id']}: {reason}")
+        return True
+
+    def _adopt_late_run_record(self, head, attempt, run, incumbent, now) -> None:
+        """Inside `_adopt_late_run`'s transaction: set newer closed attempts aside, count and journal."""
+        self._set_aside_newer(self._tip_attempts(head), attempt, run.run_id)
+        self._count("ci_late_runs_adopted")
+        self.store.journal(
+            now,
+            "late-run-adopted",
+            head["id"],
+            attempt_id=attempt["id"],
+            run_id=run.run_id,
+            status=run.status,
+            verified_pass=run.status == "completed",
+            previous_outcome=attempt["outcome"],
+            previous_detail=attempt["outcome_detail"],
+            over=None if incumbent is None else incumbent["id"],
+        )
+
+    def _late_cancel_runs(self) -> set[str]:
+        """The runs with an open late-run cancel (`late_cancel:<run>` under `state:`)."""
+        rows = self.store.query("SELECT key FROM settings WHERE key LIKE 'state:late_cancel:%'")
+        return {row["key"].rsplit(":", 1)[1] for row in rows}
+
+    def _cancel_late_runs(self, head: dict[str, Any], losers: list, kept_attempt: int, now: float) -> None:
+        """Cancel live owned runs GitHub created late for closed attempts, while another build of the
+        same tip is kept.
+
+        Each run's ownership row is the authority (`SourceCandidateCI.cancel_run`); a run created
+        `ZOMBIE_RUN_AGE_SECONDS` ago or more, or of unknown age, is left alone. Before the request is
+        sent the run gets a durable `late_cancel:<run>` record, which `_settle_late_cancels` retries
+        with the outbox's backoff, whatever happens to the head meanwhile, until GitHub accepts the
+        cancel or reports the run completed. The attempt itself is not marked cancelled, so later
+        searches still find any further run GitHub creates for it; a run with an open record is never
+        adopted or re-adopted. Nothing is sent while publication is disabled."""
+        reason = f"late duplicate of the build kept by attempt {kept_attempt}"
+        open_runs = self._late_cancel_runs()
+        for late in losers:
+            run, attempt = late.run, late.attempt
+            if run.created_at is None or now - run.created_at >= ZOMBIE_RUN_AGE_SECONDS:
+                continue
+            if run.run_id in open_runs:
+                continue  # already being cancelled
+            row = self.store.row("ci_attempts", {"id": attempt["id"]})
+            if (
+                not self.setting("publication_enabled")
+                or row is None
+                or row["request_id"] != attempt["request_id"]
+                or run.run_id == row["run_id"]
+                and row["outcome"] == OUTCOME_PENDING
+                or row["outcome"] == OUTCOME_PENDING
+                and row["id"] != kept_attempt
+            ):
+                continue  # publication stopped, or the run or its attempt is current again
+            intent = {
+                "attempt_id": attempt["id"],
+                "batch_id": head["id"],
+                "kept": kept_attempt,
+                "reason": reason,
+                "created_at": run.created_at,
+                "at": now,
+                "tries": 0,
+            }
+            with self.store.transaction():
+                self._set_state(f"late_cancel:{run.run_id}", intent)
+            open_runs.add(run.run_id)
+            self._send_late_cancel(run.run_id, intent, now)
+
+    def _send_late_cancel(self, run_id: str, intent: dict[str, Any], now: float) -> None:
+        """One cancel request for a late run's open record: settled (dropped) when GitHub accepts it or
+        reports the run completed, else backed off. Given up only once the run is
+        `ZOMBIE_RUN_AGE_SECONDS` old. Journals `ci-cancelled` (`late: true`) for the first try and
+        for the outcome."""
+        key = f"late_cancel:{run_id}"
+        try:
+            candidate_ci = self._candidate_coordinator(attempt_id=intent["attempt_id"])
+            if candidate_ci is None:
+                raise ControllerError("no-coordinator", "the late run's CI coordinator is not enabled")
+            with self._lock.unlocked():
+                result = candidate_ci.cancel_run(run_id)
+            error = None
+        except Exception as caught:  # noqa: BLE001 - retried with backoff
+            result, error = f"failed: {str(caught)[:200]}", caught
+        now = max(now, self.clock())
+        expired = now - intent["created_at"] >= ZOMBIE_RUN_AGE_SECONDS
+        with self.store.transaction():
+            if self._state(key) is None:
+                return  # settled meanwhile
+            if error is None or expired:
+                self.store.execute("DELETE FROM settings WHERE key=?", (f"state:{key}",))
+                if error is None:
+                    self._count("ci_runs_cancelled")
+                    self._count("ci_late_runs_cancelled")
+            else:
+                tries = int(intent.get("tries", 0)) + 1
+                backoff = min(
+                    int(self.setting("outbox_retry_seconds")) * (2 ** min(20, tries - 1)),
+                    int(self.setting("outbox_retry_max_seconds")),
+                )
+                retry_at = max(now + backoff, self._error_retry_at(error))
+                self._set_state(key, dict(intent, tries=tries, retry_at=retry_at))
+            if error is None or expired or not intent.get("tries"):
+                self.store.journal(
+                    now,
+                    "ci-cancelled",
+                    intent["batch_id"],
+                    attempt_id=intent["attempt_id"],
+                    run_id=run_id,
+                    superseded_by=intent["kept"],
+                    reason=intent["reason"],
+                    late=True,
+                    result=result if not expired or error is None else f"gave-up: {result}",
+                )
+        if error is not None:
+            self.log.warning("cancelling late CI run %s failed: %s", run_id, error)
+
+    def _settle_late_cancels(self, now: float) -> None:
+        """Retry every open late-run cancel that is due (`_cancel_late_runs`), while publication is
+        enabled. Blocks nothing."""
+        if not self.setting("publication_enabled"):
+            return
+        for row in self.store.query(
+            "SELECT key, value FROM settings WHERE key LIKE 'state:late_cancel:%' ORDER BY key"
+        ):
+            intent = loads(row["value"], {})
+            if not intent or intent.get("retry_at", 0) > now:
+                continue
+            self._send_late_cancel(row["key"].rsplit(":", 1)[1], intent, now)
+
     def _ci(self, head: dict[str, Any], now: float) -> None:
         attempt = self._current_attempt(head)
+        if attempt is not None and attempt["outcome"] == OUTCOME_PENDING:
+            # Observed before the late-run search, so the search ranks its run as it stands.
+            self._advance_attempt(head, attempt, now)
+        if self._reconcile_late_runs(head, now):
+            attempt = self._current_attempt(head)
+            if attempt is not None and attempt["outcome"] == OUTCOME_PENDING:
+                self._advance_attempt(head, attempt, now)
+        if attempt is not None:
+            attempt = self.store.row("ci_attempts", {"id": attempt["id"]}) or attempt
         if attempt is None or attempt["outcome"] == OUTCOME_SUPERSEDED:
             self._dispatch(head, now, retry=0)
             return
-        if attempt["outcome"] == OUTCOME_PENDING:
-            self._advance_attempt(head, attempt, now)
-            attempt = self.store.row("ci_attempts", {"id": attempt["id"]}) or attempt
         if attempt["outcome"] == OUTCOME_PENDING:
             self._reasons.append(f"head {head['id']} waits for CI run {attempt['run_id'] or '(not yet found)'}")
         elif attempt["outcome"] == OUTCOME_INFRASTRUCTURE:
@@ -9243,10 +9724,23 @@ class Controller:
             retries = sum(a["dispatch_state"] != "rejected" for a in failures)
             limit = int(self.setting("infrastructure_failure_limit"))
             rejected = attempt["dispatch_state"] == "rejected"
+            late_due = 0.0
+            if self._no_run_closure(attempt["outcome_detail"]) and self._candidate_coordinator(batch_id=head["id"]):
+                # Decision 304: while GitHub creates runs late, wait as long again before sending
+                # another build of the tip, whichever backoff applies; a late run found meanwhile is
+                # adopted instead (`_reconcile_late_runs`, source-candidate CI only).
+                timeout = self._dispatch_timeout(now)
+                if timeout > int(self.setting("dispatch_timeout_seconds")):
+                    late_due = (attempt["last_observed_at"] or attempt["dispatched_at"]) + timeout
             # Proven non-sends (`rejected`) are not counted: they cost no CI run. Once the limit is
             # reached (or a backoff begun on an earlier version is still running) the queue backs off
             # automatically; it never waits for an operator.
             if limit and not rejected and (retries >= limit or self._state("infrastructure_backoff")):
+                if now < late_due:
+                    self._reasons.append(
+                        f"head {head['id']}: GitHub is creating runs late; re-dispatch at {late_due:.0f}"
+                    )
+                    return
                 if self._infrastructure_backoff(head, attempt, retries, now):
                     return
                 self._dispatch(head, now, retry=retries)
@@ -9256,7 +9750,7 @@ class Controller:
             exponent = min(3, max(0, len(failures) - retries - 1 if rejected else retries - 1))
             backoff = int(self.setting("infrastructure_retry_backoff_seconds")) * (2 ** max(0, exponent))
             due = (attempt["last_observed_at"] or attempt["dispatched_at"]) + backoff
-            due = max(due, attempt.get("dispatch_retry_at") or 0)
+            due = max(due, attempt.get("dispatch_retry_at") or 0, late_due)
             if now < due:
                 self._reasons.append(f"head {head['id']}: re-dispatch after infrastructure failure at {due:.0f}")
                 return
@@ -9645,7 +10139,9 @@ class Controller:
         candidate_ci = self._candidate_coordinator(batch_id=head["id"])
         if candidate_ci is not None:
             with self._lock.unlocked():
-                live = candidate_ci.live_attempt(attempts, discover_completed=True)
+                live = candidate_ci.live_attempt(
+                    attempts, discover_completed=True, exclude_runs=self._late_cancel_runs()
+                )
             if not self._source_head_current(head):
                 raise ControllerError("head-changed", "source head changed during live CI discovery")
             return None if live is None else live[1]
@@ -9687,7 +10183,7 @@ class Controller:
             qualified = None
             if candidate_ci is not None:
                 with self._lock.unlocked():
-                    qualified = candidate_ci.live_attempt(attempts)
+                    qualified = candidate_ci.live_attempt(attempts, exclude_runs=self._late_cancel_runs())
                 if not self._source_head_current(head):
                     return True
             run = (
@@ -9738,26 +10234,11 @@ class Controller:
             )
             if changed != 1:
                 return True
-            # A late live run belongs to a previously sent attempt, including its
-            # existing candidate ref. Newer rejected receipts must not hide it.
-            for newer in attempts:
-                if newer["id"] <= attempt["id"]:
-                    continue
-                if newer["dispatch_state"] == "rejected":
-                    match = {"id": newer["id"]}
-                    if candidate_ci is not None:
-                        match.update(dispatch_state="rejected", outcome=newer["outcome"])
-                    self.store.update("ci_attempts", match, outcome=OUTCOME_SUPERSEDED)
-                elif newer["outcome"] != OUTCOME_PENDING and not newer["outcome_detail"].startswith(READOPTED_OVER):
-                    # A newer sent attempt that already closed (an infrastructure failure whose own run
-                    # never appeared) would otherwise stay the current attempt, and the re-adopted run
-                    # would never be observed. Set it aside without changing its outcome.
-                    self.store.update(
-                        "ci_attempts",
-                        {key: newer[key] for key in ("id", "outcome", "outcome_detail")},
-                        outcome_detail=f"{READOPTED_OVER} attempt {attempt['id']} re-adopted run {run.run_id}; "
-                        f"{newer['outcome_detail']}",
-                    )
+            # A late live run belongs to a previously sent attempt, including its existing candidate
+            # ref. Newer rejected receipts must not hide it, and a newer sent attempt that already
+            # closed (an infrastructure failure whose own run never appeared) would otherwise stay the
+            # current attempt, so the re-adopted run would never be observed.
+            self._set_aside_newer(attempts, attempt, run.run_id)
             self._count("ci_readoptions")
             self.store.journal(
                 now,
@@ -10420,7 +10901,7 @@ class Controller:
                 return
         if run is None:
             # An unknown (`sending`/`uncertain`) dispatch with no run is resent after the same timeout.
-            if now - (attempt["sent_at"] or attempt["dispatched_at"]) >= int(self.setting("dispatch_timeout_seconds")):
+            if now - (attempt["sent_at"] or attempt["dispatched_at"]) >= self._dispatch_timeout(now):
                 values.update(outcome=OUTCOME_INFRASTRUCTURE, outcome_detail="no-run: the dispatch produced no run")
                 self.store.journal(
                     now, "ci-infrastructure", head["id"], attempt_id=attempt["id"], detail=values["outcome_detail"]
@@ -10673,7 +11154,13 @@ class Controller:
             request_row = self.store.row("ci_requests", {"attempt_id": attempt["id"]})
             owned = request_row is not None and request_row["owner_run_id"] is not None
             since = failed["since"] if owned else (attempt["sent_at"] or attempt["dispatched_at"])
-            overdue = now - since >= int(self.setting("dispatch_timeout_seconds"))
+            timeout = self._dispatch_timeout(now)
+            overdue = now - since >= timeout
+            if isinstance(error, NoOwner) and not overdue and timeout > int(self.setting("dispatch_timeout_seconds")):
+                self._reasons.append(
+                    f"head {head['id']}: GitHub is creating runs late; waiting up to {timeout}s "
+                    f"for the run of request {attempt['request_id']}"
+                )
             resend = None
             if isinstance(error, RunDeleted):
                 resend = f"lost-run: {error}; resending"
