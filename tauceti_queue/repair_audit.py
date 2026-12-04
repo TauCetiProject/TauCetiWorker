@@ -58,6 +58,13 @@ AUDIT_TIMEOUT_SECONDS = 3000  # sandbox-build.sh's liveness budget for the audit
 # with "maximum recursion depth reached" a little under 3,000 elements (v4.37.0-rc1, real
 # TauCeti module names). Half that keeps a margin for longer names and toolchain changes.
 CHANGED_LINT_MODULE_LIMIT = 1500
+# The early changed-module lint (`early_lint`): a prepare's first verification runs the environment lint
+# on the changed modules right after its green build, before the audit, and hands what it finds to the
+# agent's session. On tauchonki2 that lint took 24 to 40 s and peaked at 10 to 14 GB (3 to 4 Dec 2026),
+# so it takes the heavy-check lock, but waits for it only briefly and is stopped well before a timeout
+# could matter: past either limit the verification carries on as without it.
+EARLY_LINT_TIMEOUT_SECONDS = 300
+EARLY_LINT_LOCK_WAIT_SECONDS = 120
 DRIVER_FAILURE = "LINT-ENV: FAIL \u2014 driver failure"  # lint-env.sh's fail() line for its own drivers
 # Driver processes for the whole-library lint (lint-env.sh's LINT_SHARDS; scoped lints ignore it).
 # Each imports the whole library and lints every second declaration. On chungus2 two shards took
@@ -115,6 +122,10 @@ class Unavailable(RuntimeError):
 
 class Cancelled(Unavailable):
     """The task was cancelled (stopped, or its claim lost) while waiting for the heavy-check lock."""
+
+
+class LockBusy(Unavailable):
+    """Another worker held the heavy-check lock for longer than the caller would wait (``max_wait``)."""
 
 
 def enabled(environ: dict | None = None) -> bool:
@@ -453,9 +464,10 @@ def _say(message: str) -> None:
 
 
 @contextlib.contextmanager
-def heavy_lock(env: dict, record: dict, logdir: Path, cancel=None):
+def heavy_lock(env: dict, record: dict, logdir: Path, cancel=None, max_wait: float | None = None):
     """Hold the host-wide heavy-check lock (``heavy_lock_path``) for the block, waiting for as long as
-    another worker holds it, or until ``cancel`` (an event) is set, which raises `Cancelled`.
+    another worker holds it, or until ``cancel`` (an event) is set, which raises `Cancelled`, or for at
+    most ``max_wait`` seconds when given, which raises `LockBusy`.
     ``record["heavy_lock"]`` gets its path, the seconds waited and held, and the wait is printed to the
     worker's log when it starts, every few minutes and when it ends, and written to
     ``logdir/heavy-lock-wait.json`` while it lasts, so a waiting task is visible. A lock file that
@@ -493,6 +505,12 @@ def heavy_lock(env: dict, record: dict, logdir: Path, cancel=None):
                     with contextlib.suppress(OSError):
                         marker.unlink(missing_ok=True)
                     raise Cancelled(f"cancelled while waiting for the heavy-check lock {path}") from None
+                if max_wait is not None and now - waited_from >= max_wait:
+                    info["waited_seconds"] = round(now - waited_from, 1)
+                    _say(f"stopped waiting for {path} after {info['waited_seconds']}s")
+                    with contextlib.suppress(OSError):
+                        marker.unlink(missing_ok=True)
+                    raise LockBusy(f"the heavy-check lock {path} was still held after {round(max_wait)}s") from None
                 if not waiting:
                     waiting = True
                     _say(f"waiting for {path}: another repair worker is running its heavy checks")
@@ -1187,6 +1205,99 @@ def _check(
     return record
 
 
+def early_lint(
+    worktree: Path,
+    env: dict,
+    *,
+    base: str,
+    tools_root: Path,
+    logdir: Path,
+    lake: tuple[str, ...] = ("lake",),
+    timeout: float | None = None,
+    cancel=None,
+) -> dict:
+    """The environment lint over the modules changed since ``base``, alone, on the environment already
+    built in ``worktree`` (the caller holds the build lock): `check`'s first-stage lint, run before the
+    audit so its findings (typically ``simpNF``: one member's new simp lemma taking another member's
+    lemma out of simp normal form, which compiles) reach the agent minutes sooner. It is advisory and
+    fails open: anything other than located findings (no changed modules, too many, a busy heavy-check
+    lock, a timeout, a driver failure, an error) is ``status`` ``unavailable`` with a ``reason``, and the
+    caller runs `check` as before, whose own changed-module and whole-library lints stay authoritative.
+    ``status`` is otherwise ``passed`` or ``failed`` with ``diagnostics`` (only findings naming a module)."""
+    started = time.monotonic()
+    record: dict = {"status": "passed", "diagnostics": []}
+    verifier = None
+    try:
+        verifier_root = tools_root / VERIFIER_DIR
+        verifier_root.mkdir(parents=True, exist_ok=True)
+        verifier = Path(tempfile.mkdtemp(prefix="early-lint-", dir=verifier_root))
+        # As in `_check`: candidate code can write `.lake`, and the fallback driver build writes under it.
+        work = worktree / WORK_DIR
+        if work.is_symlink():
+            work.unlink()
+        work.mkdir(parents=True, exist_ok=True)
+        scripts, ref = pinned_scripts(worktree, tools_root, verifier, record)
+        modules = changed_modules(worktree, base)
+        record["modules"] = len(modules)
+        if not modules:
+            raise Unavailable("no changed TauCeti modules")
+        if len(modules) > CHANGED_LINT_MODULE_LIMIT:
+            raise Unavailable(f"{len(modules)} changed modules, more than the changed-only driver takes")
+        scope_file = verifier / "lint-modules.txt"
+        scope_file.write_text("".join(m + "\n" for m in modules))
+        sealed = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-changed", scope_file)
+        record["lint_inputs_sealed"] = sealed is not None
+        pristine = pristine_driver_root(worktree, tools_root, ref, env)
+        if pristine is None:
+            drivers, _ = build_drivers(worktree, scripts, env, ref, logdir / "audit-drivers.log", timeout)
+        else:
+            drivers, _ = build_drivers(
+                pristine, scripts, env, ref, logdir / "audit-drivers.log", timeout, tools_root=tools_root
+            )
+        lint_env = {
+            "TAUCETI_PROJECT_ROOT": worktree,
+            "TAUCETI_TRUSTED_SCRIPTS": scripts,
+            "LINT_CHANGED_ONLY": "1",
+            "LINT_DRIVER_EXE": drivers / "lint-env-driver",
+            "LINT_ONLY_MODULES": scope_file,
+            "LINT_SHARDS": "1" if repair_sandbox.disabled() else LINT_SHARDS,
+            "TAUCETI_LINT_PROFILE": env.get("TAUCETI_LINT_PROFILE", "0"),
+            **({"LINT_ENV_INPUTS": sealed} if sealed is not None else {}),
+        }
+        with heavy_lock(env, record, logdir, cancel, max_wait=EARLY_LINT_LOCK_WAIT_SECONDS):
+            run = _sandboxed(
+                ["bash", scripts / "lint-env.sh"],
+                worktree,
+                env,
+                lint_env,
+                logdir / "early-lint-env.log",
+                EARLY_LINT_TIMEOUT_SECONDS,
+                read_only_build=True,
+                ro_binds=(verifier, drivers),
+                cap_jobs=False,
+                cancel=cancel,
+            )
+        record["lint"] = {k: v for k, v in run.items() if k != "output"}
+        found = findings_of("lint", "lint-env", run)
+        located = [f for f in found if f.get("module")]
+        if run["rc"] == 124:
+            raise Unavailable(f"the lint did not finish within {EARLY_LINT_TIMEOUT_SECONDS}s")
+        if driver_failure(run, found):
+            raise Unavailable("the changed-only lint driver failed")
+        if run["rc"] != 0 and not located:
+            raise Unavailable(f"lint-env.sh exited {run['rc']} naming no module")
+        record["diagnostics"] = located
+        record["status"] = "failed" if located else "passed"
+    except Exception as error:  # fail open: the full checks follow either way
+        record.update(status="unavailable", reason=f"{type(error).__name__}: {error}", diagnostics=[])
+    finally:
+        if verifier is not None:
+            remove_tree(verifier)
+    record["findings"] = len(record["diagnostics"])
+    record["seconds"] = round(time.monotonic() - started, 1)
+    return record
+
+
 def sealed_docscan(verifier: Path, run: dict | None) -> tuple[dict, str | None]:
     """``({"LINT_DOCSCAN_RESULT": file}, None)`` for the whole-library lint when the first stage's docstring
     scan passed and its saved output matches the one digest line its piped output printed: ``file`` is a
@@ -1288,12 +1399,19 @@ def verify(
     timeout: float | None = None,
     lock: Path | None = None,
     audits: bool = True,
+    early: bool = False,
     cancel=None,
 ) -> dict:
     """The worker's verification: hold the build lock, run the whole-library ``lake build --iofail`` in
     the sandbox and, when it is green and ``audits``, ``check``. ``ok`` is false when the build failed or a
     check reported a finding; ``diagnostics`` are the findings in the controller's shape (compiler errors
-    of a failed build, else the checks'), also appended to ``.tauceti-repair/errors.jsonl``."""
+    of a failed build, else the checks'), also appended to ``.tauceti-repair/errors.jsonl``.
+
+    With ``early``, `early_lint` runs between the green build and ``check`` (its record is
+    ``early_lint``): when it reports findings the verification stops there, without ``check``, with
+    ``ok`` false, those findings as ``diagnostics`` and ``stopped`` set to ``early_lint``, so the caller
+    can hand them to the agent at once; when ``cancel`` was set meanwhile it stops with ``stopped`` set to
+    ``cancelled``. Otherwise ``check`` runs exactly as without it."""
     started = time.monotonic()
     record: dict = {"ok": True, "diagnostics": []}
     lock = lock or worktree / repair_tools.TOOLS_DIR / repair_tools.LOCK_DIR
@@ -1324,19 +1442,38 @@ def verify(
             ]
             record["ok"] = False
         elif audits:
-            checks = check(
-                worktree,
-                env,
-                base=base,
-                tools_root=tools_root,
-                logdir=logdir,
-                lake=lake,
-                timeout=timeout,
-                cancel=cancel,
-            )
-            record["checks"] = {k: v for k, v in checks.items() if k != "diagnostics"}
-            record["diagnostics"] = checks["diagnostics"]
-            record["ok"] = checks["status"] != "failed"
+            if early:
+                found = early_lint(
+                    worktree,
+                    env,
+                    base=base,
+                    tools_root=tools_root,
+                    logdir=logdir,
+                    lake=lake,
+                    timeout=timeout,
+                    cancel=cancel,
+                )
+                record["early_lint"] = {k: v for k, v in found.items() if k != "diagnostics"}
+                if found["status"] == "failed":
+                    # Back to the agent before the audit runs; the caller verifies again afterwards.
+                    record.update(ok=False, stopped="early_lint", diagnostics=found["diagnostics"])
+                elif cancel is not None and cancel.is_set():
+                    # Stopped or the claim lost during the early lint: start none of the checks.
+                    record.update(ok=False, stopped="cancelled")
+            if record.get("stopped") is None:
+                checks = check(
+                    worktree,
+                    env,
+                    base=base,
+                    tools_root=tools_root,
+                    logdir=logdir,
+                    lake=lake,
+                    timeout=timeout,
+                    cancel=cancel,
+                )
+                record["checks"] = {k: v for k, v in checks.items() if k != "diagnostics"}
+                record["diagnostics"] = checks["diagnostics"]
+                record["ok"] = checks["status"] != "failed"
         if record["diagnostics"]:
             append_errors(worktree / repair_tools.TOOLS_DIR, record["diagnostics"])
     finally:
