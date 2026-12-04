@@ -247,6 +247,17 @@ with open({log!r}, "a") as out:
 command = sys.argv[sys.argv.index("--") + 1 :]
 if any(a.endswith("slow.lean") for a in command):
     time.sleep(60)
+if any(a.endswith("stubborn.lean") for a in command):
+    # A descendant that ignores SIGTERM outlives this leader, which exits on it.
+    import subprocess
+    marker = command[-1] + ".alive"
+    subprocess.Popen([sys.executable, "-c", (
+        "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "open(sys.argv[1], 'w').close(); time.sleep(60)"), marker])
+    time.sleep(60)
+if any(a.endswith("killed.lean") for a in command):
+    import os, signal
+    os.kill(os.getpid(), signal.SIGTERM)
 sys.exit(3 if "fails.lean" in command else 0)
 """
 
@@ -299,6 +310,18 @@ class LeanLimit(Fixture):
         run = self.run_agent("lean ok.lean", self.worktree, **variable)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertNotIn("stopped", run.stderr)
+
+    def test_a_descendant_that_ignores_sigterm_is_killed_too(self):
+        marker = self.worktree / "stubborn.lean.alive"
+        run = self.run_agent("lean stubborn.lean", self.worktree, **{repair_agent_tools.LEAN_LIMIT_VARIABLE: "2"})
+        self.assertEqual(run.returncode, repair_agent_tools.LIMIT_EXIT, run.stderr)
+        self.assertTrue(marker.exists(), "the descendant started")
+        alive = subprocess.run(["pgrep", "-f", str(marker)], capture_output=True, text=True).stdout.split()
+        self.assertEqual(alive, [], "the whole group is gone")
+
+    def test_a_command_killed_by_a_signal_exits_as_a_shell_reports_it(self):
+        run = self.run_agent("lean killed.lean", self.worktree, **{repair_agent_tools.LEAN_LIMIT_VARIABLE: "30"})
+        self.assertEqual(run.returncode, 128 + 15)
 
     def test_builds_and_turns_without_the_limit_run_unlimited(self):
         with patch.object(repair_agent_tools, "run_limited", side_effect=AssertionError("limited")):

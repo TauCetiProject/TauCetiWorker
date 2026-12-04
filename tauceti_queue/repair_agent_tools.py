@@ -323,34 +323,37 @@ def run_limited(wrapped: list[str], env: dict, seconds: float, name: str, args: 
 
     process = subprocess.Popen(wrapped, env=env, start_new_session=True)
 
-    def stop(kill: bool = False) -> None:
+    def signal_group(signum: int) -> None:
         try:
-            os.killpg(process.pid, signal.SIGKILL if kill else signal.SIGTERM)
-        except OSError:
+            os.killpg(process.pid, signum)
+        except OSError:  # the group is gone
             pass
 
-    def forward(signum, _frame):
-        stop()
+    def stop(signum: int = signal.SIGTERM) -> None:
+        """``signum`` to the group, up to 10 s for its leader, then SIGKILL to whatever is left of the
+        group, whether or not the leader exited: a descendant may ignore ``signum``."""
+        signal_group(signum)
         try:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            stop(kill=True)
+            pass
+        signal_group(signal.SIGKILL)
+        process.wait()
+
+    def forward(signum, _frame):
+        stop(signum)
         raise SystemExit(128 + signum)
 
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, forward)
     try:
-        return process.wait(timeout=seconds)
+        rc = process.wait(timeout=seconds)
     except subprocess.TimeoutExpired:
         stop()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            stop(kill=True)
-            process.wait()
         sys.stderr.write(limit_message(name, args, seconds))
         sys.stderr.flush()
         return LIMIT_EXIT
+    return 128 - rc if rc < 0 else rc  # a signal's status as a shell reports it
 
 
 def shim_main(argv: list[str]) -> int:
