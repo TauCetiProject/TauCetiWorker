@@ -1,0 +1,48 @@
+{
+  "AnnalsDefinitions": {
+    "kbuzzard": "maintain"
+  },
+  "ShapeOfMath": {
+    "jcommelin": "write"
+  },
+  "TauCeti": {
+    "Kha": "admin",
+    "adamtopaz": "maintain",
+    "roed314": "admin"
+  },
+  "TauCetiData": {
+    "CBirkbeck": "admin"
+  },
+  "TauCetiReviewSite": {
+    "CBirkbeck": "admin"
+  },
+  "TauCetiRoadmap": {
+    "CBirkbeck": "admin",
+    "RemyDegenne": "triage",
+    "Robertboy18": "triage",
+    "bryangingechen": "triage",
+    "cameronfreer": "write",
+    "faenuccio": "triage",
+    "jstoobysmith": "triage",
+    "justincasher": "triage",
+    "mrdouglasny": "write"
+  },
+  "TauCetiRoadmapJobs": {
+    "CBirkbeck": "admin",
+    "roed-math": "triage"
+  },
+  "TauCetiRoadmapWorker": {
+    "CBirkbeck": "admin"
+  },
+  "TauCetiWebsite": {
+    "roed-math": "admin"
+  },
+  "TauCetiWorker": {
+    "CBirkbeck": "admin",
+    "kim-em": "admin"
+  },
+  "tauceti-roadmap-claims": {
+    "CBirkbeck": "admin",
+    "roed-math": "write"
+  }
+}

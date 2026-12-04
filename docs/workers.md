@@ -358,7 +358,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | `max_open_prs` | positive integer | `32` | Open-PR cutoff for roadmap authoring. CLI `--max-open-prs` and `TAUCETI_MAX_OPEN_PRS` also configure it. Science-account workers use `128`. |
 | `github_state_url` | string | public Tau Ceti mirror | Shared GitHub state service. Clients use its newest available data, with direct fallback on unavailable coverage or transport. See [service operations](../services/github-state/README.md). |
 | `github_state_token_file` | string | unset | Private client-token file for the service; installation credentials stay on the server. |
-| `only` | string list | `[]` | Work phases: `rebase`, `bump`, `progress`, `fix-ci`, `fix`, `review`, `roadmap`, `lint-repair`, `overlap-scan`, `overlap-fix`. Empty means the automatic cascade. Set `TAUCETI_OVERLAP_BATCH_COMMITS` through `env` to override the calibrated 160-commit scan batch. |
+| `only` | string list | `[]` | Work phases: `rebase`, `bump`, `progress`, `fix-ci`, `fix`, `review`, `roadmap`, `lint-repair`, `overlap-scan`, `overlap-fix`. Empty means the automatic cascade. Set `TAUCETI_OVERLAP_BATCH_COMMITS` through `env` to override the calibrated 160-commit scan batch. `TAUCETI_OVERLAP_RECLAIM_DAYS` (default 5) sets when overlap-fix reclaims an issue from a stalled contributor PR. |
 | `claude_billing` | string | `"subscription"` | `"api"` requires `agent = "claude"`; API mode bypasses subscription quota polling |
 | `budget` | bool | `false` | Admit API sessions through the shared local grant ledger; active sessions are never cut off by funding |
 | `anthropic_api_key_file` | string | unset | Private key-file path for API mode; otherwise use `ANTHROPIC_API_KEY`; never store a raw key in config |
@@ -647,6 +647,14 @@ The collector measures allocated bytes across shared and worker-private caches, 
 hard-linked inodes once. Its eviction target defaults to 25% of filesystem capacity;
 `TAUCETI_CACHE_MAX_GIB` sets an explicit target instead. Pressure collection begins when
 that target is exceeded or free space falls below 15%, and aims to restore 20% free space.
+The full measurement walks every name in the shared pool and in every worker's build trees, which
+keeps their filesystem metadata cached, so collections in between reuse the last one, grown by the
+device's growth since. A full measurement runs every 12 hours (`TAUCETI_CACHE_INVENTORY_HOURS`),
+at once when free space nears 20% or growth may have crossed the target, and, once one has found
+the target exceeded, again for the target alone only every 6 hours
+(`TAUCETI_CACHE_CAP_INVENTORY_HOURS`): where workers' own build trees hold most of the bytes,
+deletion cannot meet the target, and walking again every run only confirms it. The cleanup report's
+`inventory` field shows which kind each run did, with the names walked and the walk's seconds.
 Entries use explicit last-reuse timestamps. Unused entries expire after 72 hours; abandoned
 publication/download staging can be removed after four hours when its publisher lock is free.
 After pool eviction, the collector can request private-store reclamation from one older worker
@@ -1007,7 +1015,7 @@ edited is kept rather than replaced.
 
 Every round starts the cleanup collector (`tauceti cleanup --all-data-roots`) in
 the background, at most once an hour per data root, at low CPU and I/O priority
-and for at most 15 minutes, unless the systemd timer installed by `workers
+and for at most 40 minutes, unless the systemd timer installed by `workers
 service install` already collects that data root. The collector expires logs
 and verification runs older than three days, idle checkouts, and shared build
 pools, and deletes the data roots of earlier installations once no worker or

@@ -455,6 +455,21 @@ elif mode == "auth-error":
 elif mode == "work-then-fail":
     print(json.dumps({"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "command": "ls", "exit_code": 0}} if agent == "codex" else {"type": "assistant", "session_id": session, "message": {"id": "m0", "model": "claude-opus-5-5", "usage": {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}), flush=True)
     refuse("the provider dropped the connection after the first tool call")
+elif mode == "handoff":
+    # Leave work in progress (a committed fix, an uncommitted edit), write the handoff note, then outlive
+    # the session.
+    rebuild()
+    Path("wip.txt").write_text("half-done\n")
+    repair_dir.mkdir(exist_ok=True)
+    (repair_dir / "handoff.md").write_text("HANDOFF-MARKER: fixed #2; next, check the build\n")
+    time.sleep(float(os.environ.get("STUB_SLEEP", "30")))
+    finish()
+elif mode == "continue":
+    # A fresh session that finds the previous session's tree intact.
+    if resume is not None or not Path("wip.txt").exists() or "BROKEN" in Path("TauCeti/Two.lean").read_text():
+        finish("the previous session's work is gone", rc=3)
+    Path("wip.txt").unlink()
+    finish()
 elif mode == "noop":
     finish("nothing to do")
 elif mode == "resume-only":
@@ -1394,7 +1409,7 @@ class Fixture(unittest.TestCase):
             worker="worker-a@test",
             repository=PROJECT,
             token=TOKEN,
-            agent_timeout=60,
+            agent_session_seconds=60,
             build_timeout=60,
             inference_delays=(0.0,),
             service_delays=(0.0,),
@@ -2855,7 +2870,10 @@ class LongPrompt(Fixture):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["prompt_via"], "stdin")
         self.assertGreater(calls[0]["prompt_chars"], PROMPT_ARGV_LIMIT)
-        self.assertTrue(calls[0]["prompt"].endswith("x" * 99 + "\n"), "the whole prompt arrived, in order")
+        self.assertTrue(
+            calls[0]["prompt"].endswith("x" * 99 + "\n" + repair_task.HANDOFF_INSTRUCTION),
+            "the whole prompt arrived, in order",
+        )
         self.assertIn(repair.AGENT_INSTRUCTION, calls[0]["prompt"])
         self.assertEqual(calls[0]["argv"][:3], ["-p", "--output-format", "stream-json"])
         self.assertEqual(len(self.service.results), 1)
@@ -2983,7 +3001,10 @@ class Providers(Fixture):
         self.assertEqual([c["agent"] for c in calls], ["codex"])
         self.assertEqual(calls[0]["prompt_via"], "stdin")
         self.assertEqual(calls[0]["argv"][-2:], ["--skip-git-repo-check", "-"])
-        self.assertTrue(calls[0]["prompt"].endswith("x" * 99 + "\n"), "the whole prompt arrived, in order")
+        self.assertTrue(
+            calls[0]["prompt"].endswith("x" * 99 + "\n" + repair_task.HANDOFF_INSTRUCTION),
+            "the whole prompt arrived, in order",
+        )
 
     def test_a_rate_limited_subscription_is_skipped(self):
         self.statuses["claude"] = (False, "session ahead of pace (70% elapsed: used 61% > 55% pace budget), 39% left")
@@ -3312,19 +3333,58 @@ class QueueCacheNote(Fixture):
         self.assertEqual(captured[1], "queue")
 
 
-class AgentTimeout(Fixture):
-    def test_the_worker_cap_is_an_agent_failure_not_a_lost_claim(self):
-        os.environ["STUB_AGENT_MODE"] = "sleep"
-        os.environ["STUB_SLEEP"] = "300"
-        cfg = self.config(agent_timeout=2, agent_attempts=1)
+class AgentSessionContinuation(Fixture):
+    def test_a_long_session_continues_in_a_fresh_one_on_the_same_claim_and_tree(self):
+        os.environ["STUB_AGENT_MODES"] = "handoff,continue"
+        os.environ["STUB_SLEEP"] = "30"
+        # Longer than the claim's five-second lifetime: the lease must keep renewing across the switch.
+        cfg = self.config(agent_session_seconds=6, agent_attempts=1)
         started = time.monotonic()
         outcome = repair_task.claim_and_run(cfg, self.client(cfg))
-        self.assertLess(time.monotonic() - started, 150)
-        self.assertEqual(outcome["status"], "released", outcome)
-        self.assertEqual(outcome["reason"], "agent_failed")
-        self.assertIn("cap", outcome["detail"])
-        self.assertFalse(outcome["lease"]["lost"], "the claim itself was never lost")
-        self.assertEqual([r["reason"] for r in self.service.releases], ["agent_failed"])
+        self.assertLess(time.monotonic() - started, 25)
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertFalse(outcome["lease"]["lost"])
+        self.assertGreater(outcome["lease"]["renewals"], 25, "renewed through both sessions")
+        self.assertEqual(len(self.service.claims), 1, "one claim throughout")
+        self.assertEqual(self.service.releases, [])
+        first, second = self.agent_calls()
+        self.assertEqual(first["cwd"], second["cwd"], "the same worktree")
+        self.assertIsNone(second["resume"], "a fresh session, not a resume")
+        self.assertIn("handoff.md", first["prompt"], "the agent is told to keep the note")
+        self.assertIn("HANDOFF-MARKER: fixed #2; next, check the build", second["prompt"])
+        self.assertIn("This continues a repair session", second["prompt"])
+        self.assertIn(first["prompt"], second["prompt"], "the task's prompt follows the note")
+        attempts = outcome["agent"][0]["attempts"]
+        self.assertEqual([a.get("continued", False) for a in attempts], [True, False])
+        self.assertEqual(outcome["agent"][0]["status"], "ok")
+
+    def test_the_session_clock_starts_at_launch(self):
+        cancel = threading.Event()
+        session = repair_task._SessionCancel(cancel, 0.2)
+        time.sleep(0.3)  # the worker's preparation, before run_agent_proc's first poll
+        self.assertFalse(session.is_set(), "preparation is not timed")
+        time.sleep(0.3)
+        self.assertTrue(session.is_set())
+        self.assertTrue(session.expired)
+        lost = repair_task._SessionCancel(cancel, 60)
+        cancel.set()
+        self.assertTrue(lost.is_set())
+        self.assertFalse(lost.expired, "a lost claim is not the end of a session")
+
+    def test_a_fresh_round_does_not_inherit_an_earlier_note(self):
+        task = repair_task.Task.from_json(
+            {**self.content.task(), "claim_token": "t", "expires_at": time.time() + 60, "renew_after": 1}
+        )
+        state = repair_task.TaskState(self.root / "t", task)
+        worktree = self.root / "tree"
+        (worktree / ".tauceti-repair").mkdir(parents=True)
+        (worktree / repair_task.HANDOFF_NOTE).write_text("stale\n")
+        cfg = self.config(providers=())
+        result = repair_task.run_repair_agent(
+            cfg, state.task, worktree, "p", self.root / "logs", threading.Event(), state, {}, preselected=[]
+        )
+        self.assertEqual(result["status"], "inference_unavailable")
+        self.assertFalse((worktree / repair_task.HANDOFF_NOTE).exists())
 
 
 class Abandon(Fixture):
@@ -7300,6 +7360,192 @@ class WorkerAudits(Fixture):
         self.assertEqual((self.stub_dir / "lint-sealed.log").read_text().split(), ["sealed"] * 3)
         self.assertIs(outcome["verification"][-1]["checks"]["lint_inputs_sealed"], True)
 
+    def simp_nf_finding(self) -> None:
+        location = {"linter": "simpNF", "declaration": "two", "path": "TauCeti/Two.lean", "line": 1, "column": 0}
+        self.findings("lint-findings", "LINT-ENV-LOCATIONS " + json.dumps({"version": 1, "findings": [location]}))
+
+    def test_a_prepare_hands_the_early_lint_findings_to_the_same_session_before_the_audit(self):
+        """Ref 330, item 2: once the prepare's chain builds, the changed-module lint runs before the audit,
+        and its findings go back to the agent's own session; the one verification that follows is complete."""
+        self.service.tasks[1]["kind"] = "prepare"
+        self.simp_nf_finding()
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        early, again = outcome["early_lint"]
+        self.assertEqual((early["status"], early["findings"], early["modules"]), ("failed", 1, 3))
+        self.assertEqual(again["status"], "passed")
+        self.assertEqual(again["tip"], outcome["tip"])
+        # Not a failed verification: the only one recorded is the complete pass.
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        self.assertEqual(verification["checks"]["lint"]["scope"], "full")
+        calls = self.agent_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["resume"], "sess-1", "the findings go to the session that wrote the chain")
+        prompt = calls[1]["prompt"]
+        self.assertIn("staging's environment lint (`#lint`) on the modules this chain changes", prompt)
+        self.assertIn("- linter `simpNF`: `two` in `TauCeti/Two.lean` (PR #2's commit", prompt)
+        self.assertNotIn(repair.AGENT_INSTRUCTION, prompt)
+        # The early lint, the early lint again on the new tip, then the checks' own two stages; the audit
+        # ran once, in the complete verification.
+        self.assertEqual(
+            (self.stub_dir / "lint-runs.log").read_text().splitlines(),
+            [
+                "1 TauCeti.One TauCeti.Three TauCeti.Two",
+                "1 TauCeti.One TauCeti.Three TauCeti.Two",
+                "1 TauCeti.One TauCeti.Three TauCeti.Two",
+                "0 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two",
+            ],
+        )
+        self.assertEqual(len((self.stub_dir / "audit-runs.log").read_text().splitlines()), 1)
+        self.assertEqual((self.stub_dir / "lint-sealed.log").read_text().split(), ["sealed"] * 4)
+        lints = [c["argv"] for c in self.bwrap_calls() if any(a.endswith("/lint-env.sh") for a in c["argv"])]
+        early_scripts = lints[0][-1]
+        self.assertIn(f"/{repair_audit.VERIFIER_DIR}/early-lint-", early_scripts)
+        self.assertEqual(list((cfg.root / repair_audit.TOOLS_DIR / repair_audit.VERIFIER_DIR).iterdir()), [])
+
+    def test_a_repair_verifies_without_the_early_lint(self):
+        self.simp_nf_finding()
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertNotIn("early_lint", outcome)
+        self.assertEqual(outcome["verification"][0]["checks"]["lint"]["scope"], "changed")
+
+    def test_the_early_lint_handoffs_are_bounded(self):
+        self.service.tasks[1]["kind"] = "prepare"
+        self.simp_nf_finding()
+        cfg = self.config()
+        with patch.object(repair_task, "EARLY_LINT_HANDOFFS", 0):
+            outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertNotIn("early_lint", outcome)
+        first, second = outcome["verification"]
+        self.assertEqual((first["ok"], first["checks"]["lint"]["scope"]), (False, "changed"))
+        self.assertTrue(second["ok"])
+        self.assertIsNone(self.agent_calls()[1]["resume"], "a failed verification starts a fresh session as before")
+
+    def test_an_early_lint_that_cannot_run_leaves_the_verification_as_before(self):
+        """Fail open: a changed-only driver failure (or any error) in the early lint is recorded, and the
+        checks run unchanged, here falling back to the whole-library lint."""
+        self.service.tasks[1]["kind"] = "prepare"
+        self.findings("lint-driver-failure", "LINT-ENV: FAIL \u2014 driver failure: report parsing failed")
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [early] = outcome["early_lint"]
+        self.assertEqual(early["status"], "unavailable")
+        self.assertIn("driver failed", early["reason"])
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        self.assertEqual(len(self.agent_calls()), 1)
+        with patch.object(repair_audit, "pinned_scripts", side_effect=OSError("no pin")):
+            record = repair_audit.early_lint(
+                self.content.clone,
+                repair.lake_env(cfg.root),
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+            )
+        self.assertEqual((record["status"], record["findings"]), ("unavailable", 0))
+        self.assertIn("no pin", record["reason"])
+
+    def test_two_early_handoffs_then_the_verification_runs_as_before(self):
+        self.service.tasks[1]["kind"] = "prepare"
+        finding = {"kind": "lint", "module": "TauCeti.Two", "path": "TauCeti/Two.lean", "linter": "simpNF"}
+        finding |= {"declaration": "two", "message": "simpNF: two"}
+        failed = {"status": "failed", "diagnostics": [finding], "findings": 1}
+        cfg = self.config()
+        with patch.object(repair_audit, "early_lint", return_value=failed) as early:
+            outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertEqual(early.call_count, repair_task.EARLY_LINT_HANDOFFS)
+        self.assertEqual([e["status"] for e in outcome["early_lint"]], ["failed", "failed"])
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        self.assertEqual(verification["checks"]["lint"]["scope"], "full")
+        calls = self.agent_calls()
+        self.assertEqual([c["resume"] for c in calls], [None, "sess-1", "sess-2"])
+        notes = json.loads(self.service.results[0]["worker_notes"])
+        self.assertEqual(notes["local_verification"], {"tip": outcome["tip"], "checks_passed": True})
+        self.assertEqual(notes["attestation"]["lint_scope"], "full", "attested from the complete checks")
+
+    def test_a_cancel_during_the_early_lint_starts_no_check(self):
+        cancel = threading.Event()
+
+        def early(*args, **kwargs):
+            cancel.set()
+            return {"status": "unavailable", "reason": "Cancelled: stopped", "diagnostics": [], "findings": 0}
+
+        with (
+            patch.object(repair_audit, "early_lint", side_effect=early),
+            patch.object(repair_audit, "check") as check,
+        ):
+            record = repair_audit.verify(
+                self.content.clone,
+                repair.lake_env(self.config().root),
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+                early=True,
+                cancel=cancel,
+            )
+        check.assert_not_called()
+        self.assertEqual((record["ok"], record["stopped"]), (False, "cancelled"), record)
+        self.assertEqual(record["early_lint"]["status"], "unavailable")
+
+    def test_the_early_lint_does_not_follow_a_link_left_for_the_audit_work_directory(self):
+        target = self.root / "elsewhere"
+        target.mkdir()
+        (target / "drivers").mkdir()
+        (target / "drivers" / "keep").write_text("worker-owned\n")
+        worktree = self.root / "wt"
+        repair.create_worktree(self.content.clone, self.content.tip, worktree)
+        work = worktree / repair_audit.WORK_DIR
+        shutil.rmtree(work, ignore_errors=True)
+        work.parent.mkdir(parents=True, exist_ok=True)
+        work.symlink_to(target)
+        record = repair_audit.early_lint(
+            worktree,
+            repair.lake_env(self.config().root),
+            base=self.content.base,
+            tools_root=self.root / "tools",
+            logdir=self.root / "logs",
+        )
+        self.assertEqual(record["status"], "passed", record)
+        self.assertFalse(work.is_symlink())
+        self.assertEqual((target / "drivers" / "keep").read_text(), "worker-owned\n")
+
+    def test_the_early_lint_does_not_wait_long_for_the_host_lock(self):
+        lock = self.root / "shared" / "heavy-checks.lock"
+        lock.parent.mkdir(parents=True)
+        env = {**repair.lake_env(self.config().root), repair_audit.HEAVY_LOCK_VARIABLE: str(lock)}
+        holder = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        self.addCleanup(fcntl.flock, holder, fcntl.LOCK_UN)
+        self.simp_nf_finding()
+        worktree = self.root / "wt"
+        repair.create_worktree(self.content.clone, self.content.tip, worktree)
+        with (
+            patch.object(repair_audit, "HEAVY_LOCK_POLL_SECONDS", 0.05),
+            patch.object(repair_audit, "EARLY_LINT_LOCK_WAIT_SECONDS", 0.3),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            record = repair_audit.early_lint(
+                worktree,
+                env,
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+            )
+        self.assertEqual(record["status"], "unavailable", record)
+        self.assertIn("LockBusy", record["reason"])
+        self.assertGreaterEqual(record["heavy_lock"]["waited_seconds"], 0.3)
+        self.assertFalse((self.stub_dir / "lint-runs.log").exists(), "the lint never ran")
+        self.assertFalse((self.root / "logs" / "heavy-lock-wait.json").exists())
+
     def test_a_changed_only_driver_failure_falls_back_to_the_whole_library_lint(self):
         # Batch 465's tip: the changed-only docstring-scan driver could not compile its module list.
         self.findings(
@@ -7830,6 +8076,11 @@ class StreamAudits(WorkerAudits):
     test_a_changed_only_driver_failure_falls_back_to_the_whole_library_lint = None
     test_the_driver_failure_fallback_runs_even_when_another_check_fails = None
     test_a_changed_lint_too_large_for_the_driver_runs_the_whole_library_lint_instead = None
+    test_a_prepare_hands_the_early_lint_findings_to_the_same_session_before_the_audit = None
+    test_a_repair_verifies_without_the_early_lint = None
+    test_the_early_lint_handoffs_are_bounded = None
+    test_an_early_lint_that_cannot_run_leaves_the_verification_as_before = None
+    test_two_early_handoffs_then_the_verification_runs_as_before = None
 
 
 class SessionStartLints(Fixture):

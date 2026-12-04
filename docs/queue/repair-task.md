@@ -29,7 +29,7 @@ admission predictions; the worker's verification audits and the candidate's CI r
 ```sh
 uv run python -m tauceti_queue.repair_task --service https://queue.example [--once | --check] [--worker ID]
     [--clone PATH] [--root PATH] [--repository owner/repo] [--poll SECONDS]
-    [--agent-timeout S] [--build-timeout S] [--keep-worktree] [--seed-packages PATH] [--no-resume]
+    [--agent-session-seconds S] [--build-timeout S] [--keep-worktree] [--seed-packages PATH] [--no-resume]
     [--providers claude,codex,api] [--rate T:B[,T:B...]] [--parallel-agents N]
 ```
 
@@ -365,10 +365,21 @@ with a stale-claim code end the task the same way. While a `result` or `release`
 the heartbeat treats a refused renewal as the service having already accepted the submission (it
 frees the claim on adoption and release) and simply ends; the submission's own response decides.
 
-The worker also caps one agent attempt at `agent_timeout` (3 h by default, the experiment's cap).
-That cap is the worker's, not the task's: an attempt that exceeds it is an ordinary agent failure
-(`agent_failed` after the bounded retry), never a lost claim, and the plan's rule that no repair task
-has a time budget holds because the service re-exposes the task.
+The worker times each agent session, and nothing else: preparation, the worker's builds and
+verification run outside the timer. When a session reaches `agent_session_seconds` (an hour by
+default, `--agent-session-seconds`), the worker stops it and starts a fresh session, with the same
+provider, in the same worktree, under the same claim. This is a continuation, not a failure: the
+edits, commits, any rebase or merge in progress and the build outputs all stay, the lease keeps
+renewing the claim throughout, and nothing is released or reported. There is no limit on the
+number of continuations, and the task itself has no time budget.
+
+Every agent prompt asks the agent to keep a short handoff note in `.tauceti-repair/handoff.md`
+(ignored by Git, like the rest of that directory): what it has found, what it has done and what it
+plans next. The fresh session's prompt says that it continues an earlier session, includes that
+note (the first 20,000 characters), and then repeats the task's prompt as first given; the
+diagnostics files under `.tauceti-repair` are the current ones. A run that starts without resuming
+a session deletes any note an earlier round left. The attempt record of a session that was
+continued has `continued: true`, and each continuation's prompt is kept under the task's `logs/`.
 
 ## Phases
 
@@ -664,7 +675,21 @@ has a time budget holds because the service re-exposes the task.
    elements, and a changed-only run that ends in a `lint-env.sh` driver failure (`LINT-ENV: FAIL` naming `driver failure`) with no finding
    naming a module (`driver_failure`), whatever the other checks found. A finding outside
    the changed modules, such as a new simp lemma breaking an unchanged declaration's simp normal
-   form, therefore surfaces in that final lint and costs another round. Beside the changed-only lint, the
+   form, therefore surfaces in that final lint and costs another round. A `prepare` task's verification
+   also runs the changed-only lint once more, alone, right after its green build and before the checks
+   (`repair_audit.early_lint`, `verify(early=True)`; ref 330, item 2): cross-member `simpNF` findings
+   compile, so the streaming build never shows them, and 5 of 9 prepares on 3 and 4 Dec 2026 failed
+   their first verification on such findings, each costing about 8 minutes. When it reports findings
+   the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
+   to the agent's own session (`repair.early_lint_prompt`, with `check-findings` retargeted at them),
+   and the verification starts again; at most `EARLY_LINT_HANDOFFS` (2) times per task, after which it
+   runs as before. It takes the heavy-check lock but waits at most `EARLY_LINT_LOCK_WAIT_SECONDS`
+   (120) for it and stops the lint after `EARLY_LINT_TIMEOUT_SECONDS` (300; it took 24 to 40 s and
+   10 to 14 GB on tauchonki2). It fails open: a busy lock, a timeout, a driver failure, no changed
+   module, too many or any error leaves it `unavailable` with a `reason`, and the checks run exactly as
+   without it. Each run is in the outcome's `early_lint` list, with its tip, and its log is
+   `early-lint-env.log`. The checks' own changed-only and whole-library lints are unchanged and stay
+   authoritative. Beside the changed-only lint, the
    first round also runs the whole-library lint's docstring scan and `@[nolint]` ratchet
    (`lint-env.sh --docscan-only` with the whole library's sealed inputs, `checks.docscan`, its log
    `lint-env-docscan.log`; decision 292, option C), so a new docstring violation comes with the other
@@ -1105,9 +1130,8 @@ run, `retry_deliveries(cfg, client)` for pending deliveries and abandoned claims
 - activity accounting from the outcome record (`status`, `agent[*].attempts[*].seconds` and
   `estimated_cost_usd`, `lease.renewals`, `response`), and the `agent-<provider>-*-telemetry.json` files
   the host agent writes under `tasks/<id>/logs/`;
-- the round's own deadline: the task sets `TAUCETI_ROUND_DEADLINE` from `agent_timeout` for the
-  agent's shell limits, and a loop that owns the round should pass its remaining time as
-  `agent_timeout`.
+- the session's own deadline: the task sets `TAUCETI_ROUND_DEADLINE` from
+  `agent_session_seconds` for each session's shell limits.
 
 The service's `repair_concurrency` setting bounds live claims across distinct tasks. Each task has
 one live owner: one worker repairs the head while another prepares the next eligible batch. A spare
@@ -1128,8 +1152,9 @@ prompt, leaves fixup commits). It covers adoption on the happy path, claim expir
 stop it, `invalid-chain` retried once with its violations, `explanation-required` resubmitted from
 the same session, a terminal rejection, a superseded claim at submission, a locally invalid chain
 retried with the local report, the local explanation follow-up turn, artifacts unavailable with and
-without a `release` route, inference unavailable after bounded retries, an ordinary agent failure
-and the worker's attempt cap released as `agent_failed`, a second claimant and a stale token refused,
+without a `release` route, inference unavailable after bounded retries, an ordinary agent failure,
+a session that reaches `agent_session_seconds` continued in a fresh session on the same claim and
+tree from its handoff note, a second claimant and a stale token refused,
 abandonment of a stopped task, the task record and prompt for a rebase conflict, the numproj
 pre-pass with a stand-in tool (`NumprojPrepass`: a projection-only conflict resolved without the agent
 in two sandboxed runs, a real conflict and sites left by the tool handed to the agent from the
