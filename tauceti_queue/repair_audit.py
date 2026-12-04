@@ -65,6 +65,20 @@ CHANGED_LINT_MODULE_LIMIT = 1500
 # could matter: past either limit the verification carries on as without it.
 EARLY_LINT_TIMEOUT_SECONDS = 300
 EARLY_LINT_LOCK_WAIT_SECONDS = 120
+# The early lint also takes unchanged modules near a changed module that adds a simp attribute: those
+# within this many project import steps of it that declare simp lemmas themselves (`lint_neighbours`).
+# A new simp lemma takes an older one out of simp normal form in the modules it builds on, which the
+# changed modules' own lint never lints: batch 1514's prepare (task 1964, 4 Dec 2026) added a simp lemma
+# in `WalkingAdjunction/Ordinal/BotAction.lean` that broke one in `Ordinal/Mixed.lean` (one step) and one
+# in `WalkingAdjunction/BotOrdinal.lean` (two steps). There, two steps added 620 modules to the 574
+# changed ones; the scope stops at `CHANGED_LINT_MODULE_LIMIT`, nearest modules first.
+EARLY_LINT_NEIGHBOUR_DEPTH = 2
+# A line that gives a declaration a simp attribute: `@[simp]`, `@[simps]`, `@[reassoc (attr := simp)]`,
+# `attribute [simp] ...`. Only the attribute's first line is read.
+SIMP_ATTRIBUTE = re.compile(r"(?:@\[|\battribute\s*\[)[^\]\n]*\bsimps?\b")
+PROJECT_IMPORT = re.compile(
+    r"^\s*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?(TauCeti(?:\.[A-Za-z_][A-Za-z0-9_']*)+)\s*$", re.M
+)
 DRIVER_FAILURE = "LINT-ENV: FAIL \u2014 driver failure"  # lint-env.sh's fail() line for its own drivers
 # Driver processes for the whole-library lint (lint-env.sh's LINT_SHARDS; scoped lints ignore it).
 # Each imports the whole library and lints every second declaration. On chungus2 two shards took
@@ -878,6 +892,67 @@ def changed_modules(worktree: Path, base: str) -> list[str]:
     return sorted({f[: -len(".lean")].replace("/", ".") for f in files})
 
 
+def lint_neighbours(worktree: Path, base: str, modules: list[str], limit: int) -> list[str]:
+    """Unchanged TauCeti modules for the early lint to take beside the changed ``modules``: those at most
+    ``EARLY_LINT_NEIGHBOUR_DEPTH`` project import steps from a changed module whose diff since ``base``
+    adds a simp attribute, that declare simp lemmas themselves (`SIMP_ATTRIBUTE`), nearest first and in
+    name order, at most ``limit``. Reads the checked-out sources; a module without one is skipped."""
+    if limit <= 0:
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(worktree), "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
+            + ["-U0", "--diff-filter=d", base, "HEAD", "--", "TauCeti"],
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Unavailable(f"the lint neighbours: git diff {base[:12]} HEAD: {error}") from None
+    if proc.returncode != 0:
+        raise Unavailable(
+            f"the lint neighbours: git diff {base[:12]} HEAD: {_tail(proc.stderr.decode(errors='replace'))}"
+        )
+    changed = set(modules)
+    seeds: set[str] = set()
+    current = None
+    for line in proc.stdout.decode(errors="replace").splitlines():
+        if line.startswith("+++ "):
+            path = line[4:].removeprefix("b/")
+            current = path[: -len(".lean")].replace("/", ".") if MODULE_PATH.match(path) else None
+        elif current in changed and line.startswith("+") and SIMP_ATTRIBUTE.search(line):
+            seeds.add(current)
+
+    texts: dict[str, str | None] = {}
+
+    def source(module: str) -> str | None:
+        if module not in texts:
+            path = worktree / (module.replace(".", "/") + ".lean")
+            try:
+                texts[module] = path.read_text(errors="replace") if path.is_file() and not path.is_symlink() else None
+            except OSError:
+                texts[module] = None
+        return texts[module]
+
+    found: list[str] = []
+    seen = set(changed)
+    frontier = sorted(seeds)
+    for _ in range(EARLY_LINT_NEIGHBOUR_DEPTH):
+        step: set[str] = set()
+        for module in frontier:
+            for imported in PROJECT_IMPORT.findall(source(module) or ""):
+                if imported not in seen:
+                    seen.add(imported)
+                    step.add(imported)
+        frontier = sorted(m for m in step if source(m) is not None)
+        for module in frontier:
+            if SIMP_ATTRIBUTE.search(source(module) or ""):
+                found.append(module)
+                if len(found) >= limit:
+                    return found
+    return found
+
+
 def findings_of(kind: str, name: str, run: dict) -> list[dict]:
     """The ``kind`` findings ``diagnostics.parse_log`` reads from a check's output (with the style lint's
     header findings); a nonzero exit with none is one finding carrying the output's tail."""
@@ -1216,17 +1291,27 @@ def early_lint(
     timeout: float | None = None,
     cancel=None,
 ) -> dict:
-    """The environment lint over the modules changed since ``base``, alone, on the environment already
-    built in ``worktree`` (the caller holds the build lock): `check`'s first-stage lint, run before the
-    audit so its findings (typically ``simpNF``: one member's new simp lemma taking another member's
-    lemma out of simp normal form, which compiles) reach the agent minutes sooner. It is advisory and
-    fails open: anything other than located findings (no changed modules, too many, a busy heavy-check
-    lock, a timeout, a driver failure, an error) is ``status`` ``unavailable`` with a ``reason``, and the
-    caller runs `check` as before, whose own changed-module and whole-library lints stay authoritative.
-    ``status`` is otherwise ``passed`` or ``failed`` with ``diagnostics`` (only findings naming a module)."""
+    """Two quick checks on the environment already built in ``worktree`` (the caller holds the build
+    lock), run together before the audit so their findings reach the agent minutes sooner:
+
+    - the environment lint over the modules changed since ``base`` and their `lint_neighbours`
+      (`check`'s first-stage lint, widened): typically ``simpNF``, one member's new simp lemma taking
+      another lemma out of simp normal form, which compiles. Its record is ``lint``;
+    - the whole-library duplicate-declaration check (``audit-driver --duplicates-only``, as staging's
+      sandbox build runs it): two members declaring one name in different modules compiles, and only the
+      audit's joint import of the whole library rejects it (batch 1514, 4 Dec 2026). Its record is
+      ``duplicates``.
+
+    It is advisory and fails open: a check that cannot give located findings (no changed modules, too
+    many, a busy heavy-check lock, a timeout, a driver failure, an error) is ``unavailable`` with a
+    ``reason``, and the caller runs `check` as before, whose own lints and audit stay authoritative.
+    ``status`` is ``failed`` when either check has findings naming a module (``diagnostics``), else
+    ``passed`` when both passed, else ``unavailable``."""
     started = time.monotonic()
     record: dict = {"status": "passed", "diagnostics": []}
     verifier = None
+    reasons: list[str] = []
+    located: list[dict] = []
     try:
         verifier_root = tools_root / VERIFIER_DIR
         verifier_root.mkdir(parents=True, exist_ok=True)
@@ -1237,16 +1322,35 @@ def early_lint(
             work.unlink()
         work.mkdir(parents=True, exist_ok=True)
         scripts, ref = pinned_scripts(worktree, tools_root, verifier, record)
-        modules = changed_modules(worktree, base)
-        record["modules"] = len(modules)
-        if not modules:
-            raise Unavailable("no changed TauCeti modules")
-        if len(modules) > CHANGED_LINT_MODULE_LIMIT:
-            raise Unavailable(f"{len(modules)} changed modules, more than the changed-only driver takes")
-        scope_file = verifier / "lint-modules.txt"
-        scope_file.write_text("".join(m + "\n" for m in modules))
-        sealed = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-changed", scope_file)
-        record["lint_inputs_sealed"] = sealed is not None
+        lint_env = None
+        try:
+            modules = changed_modules(worktree, base)
+            record["modules"] = len(modules)
+            if not modules:
+                raise Unavailable("no changed TauCeti modules")
+            if len(modules) > CHANGED_LINT_MODULE_LIMIT:
+                raise Unavailable(f"{len(modules)} changed modules, more than the changed-only driver takes")
+            try:
+                neighbours = lint_neighbours(worktree, base, modules, CHANGED_LINT_MODULE_LIMIT - len(modules))
+            except Unavailable as error:  # the changed modules alone, as before
+                neighbours = []
+                record["neighbours_error"] = str(error)
+            record["neighbour_modules"] = len(neighbours)
+            scope_file = verifier / "lint-modules.txt"
+            scope_file.write_text("".join(m + "\n" for m in sorted([*modules, *neighbours])))
+            sealed = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-changed", scope_file)
+            record["lint_inputs_sealed"] = sealed is not None
+            lint_env = {
+                "TAUCETI_PROJECT_ROOT": worktree,
+                "TAUCETI_TRUSTED_SCRIPTS": scripts,
+                "LINT_CHANGED_ONLY": "1",
+                "LINT_ONLY_MODULES": scope_file,
+                "LINT_SHARDS": "1" if repair_sandbox.disabled() else LINT_SHARDS,
+                "TAUCETI_LINT_PROFILE": env.get("TAUCETI_LINT_PROFILE", "0"),
+                **({"LINT_ENV_INPUTS": sealed} if sealed is not None else {}),
+            }
+        except Unavailable as error:
+            record["lint"] = {"status": "unavailable", "reason": str(error)}
         pristine = pristine_driver_root(worktree, tools_root, ref, env)
         if pristine is None:
             drivers, _ = build_drivers(worktree, scripts, env, ref, logdir / "audit-drivers.log", timeout)
@@ -1254,40 +1358,57 @@ def early_lint(
             drivers, _ = build_drivers(
                 pristine, scripts, env, ref, logdir / "audit-drivers.log", timeout, tools_root=tools_root
             )
-        lint_env = {
-            "TAUCETI_PROJECT_ROOT": worktree,
-            "TAUCETI_TRUSTED_SCRIPTS": scripts,
-            "LINT_CHANGED_ONLY": "1",
-            "LINT_DRIVER_EXE": drivers / "lint-env-driver",
-            "LINT_ONLY_MODULES": scope_file,
-            "LINT_SHARDS": "1" if repair_sandbox.disabled() else LINT_SHARDS,
-            "TAUCETI_LINT_PROFILE": env.get("TAUCETI_LINT_PROFILE", "0"),
-            **({"LINT_ENV_INPUTS": sealed} if sealed is not None else {}),
-        }
-        with heavy_lock(env, record, logdir, cancel, max_wait=EARLY_LINT_LOCK_WAIT_SECONDS):
-            run = _sandboxed(
-                ["bash", scripts / "lint-env.sh"],
-                worktree,
-                env,
-                lint_env,
-                logdir / "early-lint-env.log",
-                EARLY_LINT_TIMEOUT_SECONDS,
-                read_only_build=True,
-                ro_binds=(verifier, drivers),
-                cap_jobs=False,
-                cancel=cancel,
+        jobs = {
+            "duplicates": (
+                [*lake, "env", drivers / "audit-driver", "--duplicates-only"],
+                None,
+                logdir / "early-duplicates.log",
             )
-        record["lint"] = {k: v for k, v in run.items() if k != "output"}
-        found = findings_of("lint", "lint-env", run)
-        located = [f for f in found if f.get("module")]
-        if run["rc"] == 124:
-            raise Unavailable(f"the lint did not finish within {EARLY_LINT_TIMEOUT_SECONDS}s")
-        if driver_failure(run, found):
-            raise Unavailable("the changed-only lint driver failed")
-        if run["rc"] != 0 and not located:
-            raise Unavailable(f"lint-env.sh exited {run['rc']} naming no module")
+        }
+        if lint_env is not None:
+            lint_env["LINT_DRIVER_EXE"] = drivers / "lint-env-driver"
+            jobs["lint"] = (["bash", scripts / "lint-env.sh"], lint_env, logdir / "early-lint-env.log")
+        with heavy_lock(env, record, logdir, cancel, max_wait=EARLY_LINT_LOCK_WAIT_SECONDS):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                futures = {
+                    name: pool.submit(
+                        _sandboxed,
+                        argv,
+                        worktree,
+                        env,
+                        extra,
+                        log,
+                        EARLY_LINT_TIMEOUT_SECONDS,
+                        read_only_build=True,
+                        ro_binds=(verifier, drivers),
+                        cap_jobs=False,
+                        cancel=cancel,
+                    )
+                    for name, (argv, extra, log) in jobs.items()
+                }
+                runs = {name: future.result() for name, future in futures.items()}
+        for name, run in runs.items():
+            kind, label = ("lint", "lint-env") if name == "lint" else ("audit", "audit")
+            found = findings_of(kind, label, run)
+            mine = [f for f in found if f.get("module")]
+            part = {k: v for k, v in run.items() if k != "output"} | {"status": "passed", "findings": len(mine)}
+            if run["rc"] == 124:
+                part.update(status="unavailable", reason=f"did not finish within {EARLY_LINT_TIMEOUT_SECONDS}s")
+            elif name == "lint" and driver_failure(run, found):
+                part.update(status="unavailable", reason="the changed-only lint driver failed")
+            elif run["rc"] != 0 and not mine:
+                part.update(status="unavailable", reason=f"{label} exited {run['rc']} naming no module")
+            elif mine:
+                part["status"] = "failed"
+                located += mine
+            record[name] = part
+        for name in ("lint", "duplicates"):
+            if record.get(name, {}).get("status") == "unavailable":
+                reasons.append(f"{name}: {record[name]['reason']}")
         record["diagnostics"] = located
-        record["status"] = "failed" if located else "passed"
+        record["status"] = "failed" if located else "unavailable" if reasons else "passed"
+        if reasons:
+            record["reason"] = "; ".join(reasons)
     except Exception as error:  # fail open: the full checks follow either way
         record.update(status="unavailable", reason=f"{type(error).__name__}: {error}", diagnostics=[])
     finally:

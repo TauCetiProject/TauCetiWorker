@@ -676,18 +676,25 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    naming a module (`driver_failure`), whatever the other checks found. A finding outside
    the changed modules, such as a new simp lemma breaking an unchanged declaration's simp normal
    form, therefore surfaces in that final lint and costs another round. A `prepare` task's verification
-   also runs the changed-only lint once more, alone, right after its green build and before the checks
-   (`repair_audit.early_lint`, `verify(early=True)`; ref 330, item 2): cross-member `simpNF` findings
-   compile, so the streaming build never shows them, and 5 of 9 prepares on 3 and 4 Dec 2026 failed
-   their first verification on such findings, each costing about 8 minutes. When it reports findings
-   the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
+   also runs two quick checks together right after its green build and before the checks
+   (`repair_audit.early_lint`, `verify(early=True)`; ref 330, item 2): the changed-only lint once more,
+   widened to the unchanged modules with simp lemmas within `EARLY_LINT_NEIGHBOUR_DEPTH` (2) project
+   import steps of a changed module whose diff adds a simp attribute (`lint_neighbours`, up to
+   `CHANGED_LINT_MODULE_LIMIT` modules in all, nearest first), and the whole-library
+   duplicate-declaration check (`audit-driver --duplicates-only`, its log `early-duplicates.log`).
+   Cross-member `simpNF` findings and a name two members declare in different modules compile, so the
+   streaming build never shows them: 5 of 9 prepares on 3 and 4 Dec 2026 failed their first
+   verification on such lint findings, each costing about 8 minutes, and batch 1514's prepare (task
+   1964) failed twice more, on a duplicate name and on a new simp lemma breaking two unchanged ones one
+   and two imports away. When either reports findings the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
    to the agent's own session (`repair.early_lint_prompt`, with `check-findings` retargeted at them),
    and the verification starts again; at most `EARLY_LINT_HANDOFFS` (2) times per task, after which it
    runs as before. It takes the heavy-check lock but waits at most `EARLY_LINT_LOCK_WAIT_SECONDS`
    (120) for it and stops the lint after `EARLY_LINT_TIMEOUT_SECONDS` (300; it took 24 to 40 s and
    10 to 14 GB on tauchonki2). It fails open: a busy lock, a timeout, a driver failure, no changed
-   module, too many or any error leaves it `unavailable` with a `reason`, and the checks run exactly as
-   without it. Each run is in the outcome's `early_lint` list, with its tip, and its log is
+   module, too many or any error leaves that check `unavailable` with a `reason`, and the checks run
+   exactly as without it. Each run is in the outcome's `early_lint` list, with its tip, the `lint` and
+   `duplicates` records, `modules` and `neighbour_modules`, and the lint's log is
    `early-lint-env.log`. The checks' own changed-only and whole-library lints are unchanged and stay
    authoritative. Beside the changed-only lint, the
    first round also runs the whole-library lint's docstring scan and `@[nolint]` ratchet

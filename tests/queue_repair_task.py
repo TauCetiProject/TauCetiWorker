@@ -645,7 +645,7 @@ for name, text in (
 # policy files, as the real setup step does. The driver builders write stand-in executables; the
 # ``audit-driver`` prints the lines of ``$STUB_DIR/audit-findings`` once (the file is then renamed, as if the
 # agent's fix removed the duplicate) or of ``$STUB_DIR/audit-findings-always`` on every run, exiting 1 when
-# it printed any; ``lint-env.sh`` records its scope (also appended to ``lint-runs.log``) and does the same with ``lint-findings``,
+# it printed any (with ``--duplicates-only`` it logs to ``duplicates-runs.log`` instead of ``audit-runs.log``); ``lint-env.sh`` records its scope (also appended to ``lint-runs.log``) and does the same with ``lint-findings``,
 # printing ``lint-driver-failure`` and failing on every changed-only run while that file exists. ``lint-style.sh``
 # and ``lint-dot-notation.py`` print ``$STUB_DIR/style-findings`` and ``$STUB_DIR/dot-notation-findings``.
 
@@ -666,9 +666,11 @@ AUDIT_DRIVER = r"""#!/usr/bin/env python3
 import os, sys, time
 from pathlib import Path
 stub = Path(os.environ["STUB_DIR"])
-with (stub / "audit-runs.log").open("a") as log:
+duplicates_only = sys.argv[1:] == ["--duplicates-only"]
+with (stub / ("duplicates-runs.log" if duplicates_only else "audit-runs.log")).open("a") as log:
     log.write(os.getcwd() + "\n")
-print("audit-driver: phase audit-import")
+if not duplicates_only:
+    print("audit-driver: phase audit-import")
 phase_file = os.environ.get("AUDIT_PHASES_FILE")
 if phase_file:
     with Path(phase_file).open("a") as phases:
@@ -7286,8 +7288,10 @@ class WorkerAudits(Fixture):
         self.assertEqual(notes["observed_duplicate_names"], ["Foo.bar"])
         local = json.loads(self.service.results[0]["worker_notes"])["local_verification"]
         self.assertEqual(local, {"tip": outcome["tip"], "checks_passed": True}, "the submitted tip passed")
-        self.assertFalse(outcome["verification"][0]["ok"])
-        self.assertTrue(outcome["verification"][-1]["ok"])
+        # The early duplicate check found it, so the one complete verification passed.
+        self.assertEqual([e["duplicates"]["status"] for e in outcome["early_lint"]], ["failed", "passed"])
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"])
 
     def test_a_duplicate_fails_the_verification_and_the_agent_is_run_on_it(self):
         self.findings("audit-findings", DUPLICATE_LINE)
@@ -7385,6 +7389,8 @@ class WorkerAudits(Fixture):
         self.assertEqual(calls[1]["resume"], "sess-1", "the findings go to the session that wrote the chain")
         prompt = calls[1]["prompt"]
         self.assertIn("staging's environment lint (`#lint`) on the modules this chain changes", prompt)
+        self.assertIn("duplicate-declaration check over the whole library", prompt)
+        self.assertNotIn("Audit findings", prompt)
         self.assertIn("- linter `simpNF`: `two` in `TauCeti/Two.lean` (PR #2's commit", prompt)
         self.assertNotIn(repair.AGENT_INSTRUCTION, prompt)
         # The early lint, the early lint again on the new tip, then the checks' own two stages; the audit
@@ -7399,6 +7405,9 @@ class WorkerAudits(Fixture):
             ],
         )
         self.assertEqual(len((self.stub_dir / "audit-runs.log").read_text().splitlines()), 1)
+        # The whole-library duplicate check ran beside each early lint.
+        self.assertEqual(len((self.stub_dir / "duplicates-runs.log").read_text().splitlines()), 2)
+        self.assertEqual((early["duplicates"]["status"], again["duplicates"]["status"]), ("passed", "passed"))
         self.assertEqual((self.stub_dir / "lint-sealed.log").read_text().split(), ["sealed"] * 4)
         lints = [c["argv"] for c in self.bwrap_calls() if any(a.endswith("/lint-env.sh") for a in c["argv"])]
         early_scripts = lints[0][-1]
@@ -7437,6 +7446,7 @@ class WorkerAudits(Fixture):
         [early] = outcome["early_lint"]
         self.assertEqual(early["status"], "unavailable")
         self.assertIn("driver failed", early["reason"])
+        self.assertEqual((early["lint"]["status"], early["duplicates"]["status"]), ("unavailable", "passed"))
         [verification] = outcome["verification"]
         self.assertTrue(verification["ok"], verification)
         self.assertEqual(len(self.agent_calls()), 1)
@@ -7545,6 +7555,137 @@ class WorkerAudits(Fixture):
         self.assertGreaterEqual(record["heavy_lock"]["waited_seconds"], 0.3)
         self.assertFalse((self.stub_dir / "lint-runs.log").exists(), "the lint never ran")
         self.assertFalse((self.root / "logs" / "heavy-lock-wait.json").exists())
+
+    def test_a_prepare_hands_an_early_duplicate_declaration_to_the_same_session(self):
+        """Batch 1514: two members declare one name in different modules, which compiles. The whole-library
+        duplicate check beside the early lint finds it, and the agent's own session gets it before the audit."""
+        self.service.tasks[1]["kind"] = "prepare"
+        self.findings("audit-findings", DUPLICATE_LINE)
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        early, again = outcome["early_lint"]
+        self.assertEqual((early["status"], early["findings"]), ("failed", 2), early)
+        self.assertEqual((early["lint"]["status"], early["duplicates"]["status"]), ("passed", "failed"))
+        self.assertEqual(again["status"], "passed")
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        self.assertEqual(outcome["observed_duplicate_names"], ["Foo.bar"])
+        calls = self.agent_calls()
+        self.assertEqual([c["resume"] for c in calls], [None, "sess-1"])
+        prompt = calls[1]["prompt"]
+        self.assertIn("- `Foo.bar` is declared in both `TauCeti/Two.lean` (PR #2's commit", prompt)
+        self.assertIn("and `TauCeti/Three.lean` (PR #3's commit", prompt)
+        self.assertNotIn("Lint findings:", prompt)
+        # The duplicate check ran twice, early; the audit once, in the complete verification.
+        self.assertEqual(len((self.stub_dir / "duplicates-runs.log").read_text().splitlines()), 2)
+        self.assertEqual(len((self.stub_dir / "audit-runs.log").read_text().splitlines()), 1)
+        self.assertTrue(early["duplicates"]["log"].endswith("/early-duplicates.log"))
+        self.assertIn("/audit-driver --duplicates-only", Path(early["duplicates"]["log"]).read_text())
+
+    def test_the_early_duplicate_check_runs_without_changed_modules(self):
+        worktree = self.root / "wt"
+        repair.create_worktree(self.content.clone, self.content.base, worktree)
+        self.findings("audit-findings", DUPLICATE_LINE)
+        record = repair_audit.early_lint(
+            worktree,
+            repair.lake_env(self.config().root),
+            base=self.content.base,
+            tools_root=self.root / "tools",
+            logdir=self.root / "logs",
+        )
+        self.assertEqual(record["status"], "failed", record)
+        self.assertEqual(record["lint"], {"status": "unavailable", "reason": "no changed TauCeti modules"})
+        self.assertEqual({d["module"] for d in record["diagnostics"]}, {"TauCeti.Two", "TauCeti.Three"})
+        self.assertFalse((self.stub_dir / "lint-runs.log").exists())
+        record = repair_audit.early_lint(
+            worktree,
+            repair.lake_env(self.config().root),
+            base=self.content.base,
+            tools_root=self.root / "tools",
+            logdir=self.root / "logs",
+        )
+        self.assertEqual((record["status"], record["duplicates"]["status"]), ("unavailable", "passed"), record)
+        self.assertEqual(record["reason"], "lint: no changed TauCeti modules")
+
+    def test_a_duplicate_check_that_cannot_run_still_reports_the_lint(self):
+        self.simp_nf_finding()
+        self.findings("audit-findings-always", "audit-driver: unexpected failure")
+        worktree = self.root / "wt"
+        repair.create_worktree(self.content.clone, self.content.tip, worktree)
+        record = repair_audit.early_lint(
+            worktree,
+            repair.lake_env(self.config().root),
+            base=self.content.base,
+            tools_root=self.root / "tools",
+            logdir=self.root / "logs",
+        )
+        self.assertEqual((record["status"], record["findings"]), ("failed", 1), record)
+        self.assertEqual(record["duplicates"]["status"], "unavailable")
+        self.assertIn("naming no module", record["duplicates"]["reason"])
+        self.assertEqual([d["linter"] for d in record["diagnostics"]], ["simpNF"])
+
+    def test_the_early_lint_also_takes_the_neighbours_of_new_simp_lemmas(self):
+        worktree = self.root / "wt"
+        repair.create_worktree(self.content.clone, self.content.tip, worktree)
+        with patch.object(repair_audit, "lint_neighbours", return_value=["TauCeti.A"]) as neighbours:
+            record = repair_audit.early_lint(
+                worktree,
+                repair.lake_env(self.config().root),
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+            )
+        self.assertEqual(record["status"], "passed", record)
+        self.assertEqual((record["modules"], record["neighbour_modules"]), (3, 1))
+        self.assertEqual(neighbours.call_args.args[3], repair_audit.CHANGED_LINT_MODULE_LIMIT - 3)
+        self.assertEqual(
+            (self.stub_dir / "lint-runs.log").read_text().splitlines(),
+            ["1 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two"],
+        )
+
+    def test_lint_neighbours_follow_imports_from_modules_that_add_simp_lemmas(self):
+        """Task 1964: a new simp lemma broke simp lemmas one and two imports away, in unchanged modules."""
+        repo = self.root / "neighbours"
+        repo.mkdir()
+        sh(repo, "init", "--quiet", "-b", "main")
+        sh(repo, "config", "user.name", "Fixture")
+        sh(repo, "config", "user.email", "fixture@example.invalid")
+        simp = "@[simp] theorem t : True := trivial\n"
+        base = commit(
+            repo,
+            "base",
+            {
+                "TauCeti/Base/Near.lean": "module\n\npublic import TauCeti.Base.Far\n" + simp,
+                "TauCeti/Base/Far.lean": "import TauCeti.Base.Deep\n@[reassoc (attr := simp)] theorem f : True := trivial\n",
+                "TauCeti/Base/Deep.lean": simp,
+                "TauCeti/Base/Plain.lean": "import TauCeti.Base.PlainDep\ntheorem p : True := trivial\n",
+                "TauCeti/Base/PlainDep.lean": "attribute [simp] foo\n",
+                "TauCeti/Base/Other.lean": simp,
+                "TauCeti/Edited.lean": "import TauCeti.Base.Other\ntheorem e : True := trivial\n",
+            },
+        )
+        commit(
+            repo,
+            "batch",
+            {
+                "TauCeti/New.lean": "module\n\npublic import TauCeti.Base.Near\nimport TauCeti.Base.Plain\n"
+                "import TauCeti.Missing\n" + simp,
+                "TauCeti/Edited.lean": "import TauCeti.Base.Other\ntheorem e : True := by trivial\n",
+            },
+        )
+        changed = repair_audit.changed_modules(repo, base)
+        self.assertEqual(changed, ["TauCeti.Edited", "TauCeti.New"])
+        self.assertEqual(
+            repair_audit.lint_neighbours(repo, base, changed, 10),
+            ["TauCeti.Base.Near", "TauCeti.Base.Far", "TauCeti.Base.PlainDep"],
+        )
+        self.assertEqual(
+            repair_audit.lint_neighbours(repo, base, changed, 2), ["TauCeti.Base.Near", "TauCeti.Base.Far"]
+        )
+        self.assertEqual(repair_audit.lint_neighbours(repo, base, changed, 0), [])
+        with self.assertRaises(repair_audit.Unavailable):
+            repair_audit.lint_neighbours(repo, "0" * 40, changed, 10)
 
     def test_a_changed_only_driver_failure_falls_back_to_the_whole_library_lint(self):
         # Batch 465's tip: the changed-only docstring-scan driver could not compile its module list.
