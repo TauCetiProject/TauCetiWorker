@@ -536,6 +536,13 @@ class Storage(unittest.TestCase):
             self.assertLess(walked.call_args.kwargs["deadline"], start + 400)  # no deferral yet: half the slice
             with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
                 storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+            # Within the retry backoff a walk for the cap keeps its short slice, so deletion keeps its time.
+            with patch.object(
+                storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")
+            ) as walked:
+                storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+            self.assertLess(walked.call_args.kwargs["deadline"], start + 400)
+            self.age_inventory(attempted_at=storage.INVENTORY_RETRY * 2)
             with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
                 result = storage.collect([], deadline=start + 400, run_deadline=start + 1000)
         self.assertGreaterEqual(walked.call_args.kwargs["deadline"], start + 940)

@@ -334,6 +334,13 @@ def _retry_wait(record):
     return min(inventory_interval(), INVENTORY_RETRY * 2 ** min(deferrals - 1, 16))
 
 
+def _retry_due(record, now):
+    from .retention import _stamp
+
+    attempted = _stamp(record.get("attempted_at")) if isinstance(record, dict) else 0
+    return now - attempted >= _retry_wait(record)
+
+
 def _plan(record, pool, observed, now):
     """("full", why), ("estimated", per-device totals) or ("unknown", None).
 
@@ -433,11 +440,18 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         # and a full inventory is rare: after a deferred one it may use the whole run but a minute,
         # leaving this run's deletions and per-worker phases to the next run. Never when free space
         # is short: then deletion, which needs no inventory, must not wait. A cap exceeded with
-        # space to spare does extend: otherwise a walk that needs more than its slice is retried for
-        # the cap every run and never finishes. Space running short still stops it (``abort``).
+        # space to spare also extends, but only once the retry backoff has elapsed: a walk for the
+        # cap does not wait for it, and one that never fits must not take every run from deletion.
+        # Space running short still stops a long walk (``abort``).
         walk = None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2
         abort, pressured_walk, walked = None, [], {}
-        if walk is not None and run_deadline is not None and _retry_wait(record) and reason != "free space":
+        if (
+            walk is not None
+            and run_deadline is not None
+            and _retry_wait(record)
+            and reason != "free space"
+            and _retry_due(record, now)
+        ):
             walk = max(walk, run_deadline - min(60.0, max(0.0, run_deadline - time.monotonic()) / 20))
             checked = [time.monotonic()]
 
