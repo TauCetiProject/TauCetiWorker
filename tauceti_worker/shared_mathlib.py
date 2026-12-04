@@ -425,7 +425,10 @@ def rebase_target(cwd, env):
     is chosen and the dependency checkouts are synchronized, the workspace carries origin/main's
     dependency files; ``restore()`` puts the branch's own files back before the agent starts.
     After the agent's rebase the pins agree with the shared build. Until then the agent's
-    ``lake`` refuses to run (scripts/lake-guard.py), so it cannot compile the old Mathlib."""
+    ``lake`` refuses to run (scripts/lake-guard.py), so it cannot compile the old Mathlib.
+
+    A rebase of an automatic bump is the exception: merging main keeps the bump's own pin, which
+    is the newer Mathlib, so the round prepares the branch's Mathlib as any other bump round does."""
     restored = [True]
 
     def restore():
@@ -440,7 +443,7 @@ def rebase_target(cwd, env):
 
     saved = {}
     purpose = _purpose(cwd)
-    if purpose.get("rebase") or purpose.get("repair"):
+    if (purpose.get("rebase") and not purpose.get("bump")) or purpose.get("repair"):
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 ["git", "-C", str(cwd), "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"],
