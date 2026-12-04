@@ -1551,10 +1551,11 @@ def admission_verification(task: Task, tip: str, outcome: dict, stream_findings:
 
 
 ARTIFACT_ANCESTORS = 50  # first-parent ancestors of the build revision asked for a published cache mapping
-# The task kinds whose verification runs the early changed-module lint (`repair_audit.early_lint`) after
-# its green build and hands its findings to the agent's own session before the audit (ref 330, item 2):
-# a prepare's batch is new, and 5 of 9 prepares on 3 and 4 Dec 2026 failed their first verification
-# on lint findings that compile, mostly cross-member `simpNF`. ``EARLY_LINT_HANDOFFS`` bounds those
+# The task kinds whose verification runs the early checks (`repair_audit.early_lint`: the changed-module
+# lint with its neighbours and the whole-library duplicate-declaration check) after its green build and
+# hands their findings to the agent's own session before the audit (ref 330, item 2): a prepare's batch
+# is new, and 5 of 9 prepares on 3 and 4 Dec 2026 failed their first verification on lint findings that
+# compile, mostly cross-member `simpNF`; batch 1514's also on a name two members declared. ``EARLY_LINT_HANDOFFS`` bounds those
 # turns per task; after them the verification runs as without the early lint.
 EARLY_LINT_KINDS = ("prepare",)
 EARLY_LINT_HANDOFFS = 2
@@ -4068,6 +4069,9 @@ def _run_task(
                     # with them, then verify again. This is not a failed verification.
                     early_handoffs += 1
                     findings = repair.findings_from_diagnostics(verification["diagnostics"])
+                    observed = set(outcome.get("observed_duplicate_names", []))
+                    observed.update(d["declaration"] for d in findings.get("duplicate_declarations", []))
+                    outcome["observed_duplicate_names"] = sorted(observed)
                     from tauceti_queue import repair_targeted
 
                     repair_targeted.write(worktree / repair.LISTINGS_DIR, candidate=tip, findings=findings)
@@ -4078,7 +4082,7 @@ def _run_task(
                         base=task.validation_base,
                     )
                     log(
-                        f"task {task.task_id}: the early changed-module lint found "
+                        f"task {task.task_id}: the early lint and duplicate check found "
                         f"{len(verification['diagnostics'])} finding(s); handing them to the agent's session"
                     )
                     attempt -= 1  # the follow-up turn continues this attempt
