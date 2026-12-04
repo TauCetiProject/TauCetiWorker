@@ -355,7 +355,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | `id` | string | required | `[a-z0-9-]+`, at most 40 characters; namespaces the worker's state, checkout, review store, and logs |
 | `enabled` | bool | `true` | Desired running state. `false` stops the worker without forgetting it |
 | `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax` |
-| `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token. A wrong login, a rejected credential, or a suspended account is an [identity halt](#identity-halt) |
+| `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token. A wrong login or a suspended account is an [identity halt](#identity-halt); a rejected credential is a wait that ends once it is fixed |
 | `max_open_prs` | positive integer | `32` | Open-PR cutoff for roadmap authoring. CLI `--max-open-prs` and `TAUCETI_MAX_OPEN_PRS` also configure it. Science-account workers use `128`. |
 | `github_state_url` | string | public Tau Ceti mirror | Shared GitHub state service. Clients use its newest available data, with direct fallback on unavailable coverage or transport. See [service operations](../services/github-state/README.md). |
 | `github_state_token_file` | string | unset | Private client-token file for the service; installation credentials stay on the server. |
@@ -406,24 +406,18 @@ round, one request each time: GitHub's `GET /user` for a worker with
 `github_account`, and the Forgejo source's `GET /api/v1/user` for a worker with
 `--forgejo` and `TAUCETI_FORGEJO_USER_ID` in its environment. `workers.toml`
 has no source selection yet, so a managed worker is checked on GitHub only.
-Three answers stop the worker until a person intervenes:
+Two answers stop the worker until a person intervenes:
 
 | Reason | GitHub's answer | Forgejo's answer |
 | --- | --- | --- |
 | `<forge>:identity-mismatch` | A login other than `github_account` | A native user ID other than `TAUCETI_FORGEJO_USER_ID` |
-| `<forge>:invalid-credentials` | HTTP 401 | HTTP 401 |
-| `<forge>:account-halt` | HTTP 403 stating that the account is suspended or locked | HTTP 403 |
+| `github:account-halt` | HTTP 403 stating that the account is suspended or locked | (none) |
 
-`<forge>` is `github` or `forgejo`. Forgejo answers `GET /user` with 403 for a
-suspended, login-prohibited or unactivated account and for a token without the
-`read:user` scope; the worker cannot tell these apart, and none of them changes
-on a retry.
-
-The worker writes the reason, the forge, a description naming the forge, and
-the time to `state/<worker-id>/halt.json`:
+`<forge>` is `github` or `forgejo`. The worker writes the reason, the forge, a
+description naming the forge, and the time to `state/<worker-id>/halt.json`:
 
 ```json
-{"reason": "forgejo:invalid-credentials", "forge": "forgejo", "detail": "Forgejo https://git.example.org rejected the credential for user 3 (HTTP 401); issue a new token", "at": "2026-11-11T03:09:11Z"}
+{"reason": "forgejo:identity-mismatch", "forge": "forgejo", "detail": "Forgejo https://git.example.org: expected user 3, but the credential belongs to other (user 4); point TAUCETI_FORGEJO_TOKEN_FILE at a token for user 3", "at": "2026-11-11T03:09:11Z"}
 ```
 
 It exits with status 84. Its loop ends without backoff or another round, and
@@ -461,6 +455,24 @@ wrappers use a private copy of the token it verified, so a token file replaced
 during the round is not used until the next round checks it. A halt belongs to a worker id, so a start that fails before
 `work` has auto-assigned one exits 84 without writing a file. A source without
 a configured identity is never checked or halted.
+
+A rejected credential is not a halt, since logging in again or replacing the
+token fixes it without anything to clear: an HTTP 401 from either forge
+(`<forge>:invalid-credentials`), or an HTTP 403 from Forgejo
+(`forgejo:forbidden`). Forgejo answers `GET /user` with 403 for a suspended, login-prohibited or
+unactivated account and also for a token without the `read:user` scope, and
+the worker cannot tell these apart, so a Forgejo 403 waits rather than halts.
+A round that gets one of these answers exits 85 with `state = "waiting-auth"`,
+`auth_reason` (the reason above) and `detail` (the description) in its status;
+`workers status` shows the worker waiting for a forge to accept its
+credential. The loop then rechecks without starting a round, after 60 seconds
+and doubling to at most 15 minutes, each recheck one request per configured
+forge. GitHub's credential is looked up afresh on each recheck (the account's
+stored `gh` login, or the token the worker was launched with), and Forgejo's
+token file is read again, so a fixed credential resumes the worker within 15
+minutes. A `work --loop` that gets one of these answers before its first round
+waits the same way instead of exiting. A wrong account or a suspended GitHub
+account found while waiting is a halt as above.
 
 A worker with `--no-github --forgejo` still uses GitHub for shared coordination
 (author target leases, the review archive, roadmap issues), so with

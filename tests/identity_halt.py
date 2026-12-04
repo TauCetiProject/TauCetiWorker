@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A worker bound to a GitHub account halts for good on an identity no retry fixes.
+"""A worker bound to a GitHub account halts for good on an identity no retry fixes, and waits out a
+rejected credential until it is fixed.
 
 All GitHub calls hit a temporary fake gh executable; no real credentials or network are used.
 """
@@ -24,10 +25,10 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from tauceti_worker import cli, github, loop
+from tauceti_worker import cli, github, identity, loop
 from tauceti_worker import worker_manager as wm
-from tauceti_worker.config import Die, Halted
-from tauceti_worker.constants import EX_HALTED
+from tauceti_worker.config import AuthenticationWait, Die, Halted
+from tauceti_worker.constants import EX_AUTH_WAIT, EX_HALTED
 
 # TEST_GH_MODE names the login /user answers with, or "<status> <message>" for a refusal, which is
 # printed the way gh prints it under GH_DEBUG=api: a request trace, then its one-line error.
@@ -37,7 +38,8 @@ args = sys.argv[1:]
 with open(os.environ["TEST_GH_LOG"], "a") as out:
     out.write(json.dumps(args) + "\\n")
 if args[:2] == ["auth", "token"]:
-    print("test-alice")
+    stored = os.environ.get("TEST_GH_STORED")
+    print(open(stored).read().strip() if stored and os.path.exists(stored) else "test-alice")
     sys.exit(0)
 mode = open(os.environ["TEST_GH_MODE"]).read().strip()
 if " " not in mode:
@@ -109,10 +111,16 @@ class IdentityHaltTests(unittest.TestCase):
             github.pin_github_account("alice", **kwargs)
         return raised.exception.reason
 
+    def refused(self, **kwargs):
+        """The halt or authentication wait a verification raised, as (kind, reason)."""
+        with self.assertRaises((Halted, AuthenticationWait)) as raised:
+            github.pin_github_account("alice", **kwargs)
+        return type(raised.exception).__name__, raised.exception.reason
+
     def test_only_an_account_verdict_is_a_halt(self):
         def verdict(stderr, status=None):
             records = [{"status": status}] if status else []
-            return github._identity_halt(SimpleNamespace(stdout="", stderr=stderr, github_records=records))
+            return github._identity_verdict(SimpleNamespace(stdout="", stderr=stderr, github_records=records))
 
         self.assertEqual(verdict("gh: Bad credentials (HTTP 401)"), "invalid-credentials")
         self.assertEqual(verdict("gh: Requires authentication", 401), "invalid-credentials")
@@ -123,15 +131,15 @@ class IdentityHaltTests(unittest.TestCase):
             status, message = mode.split(" ", 1)
             self.assertIsNone(verdict(f"gh: {message} (HTTP {status})", int(status)), mode)
 
-    def test_start_halts_on_the_first_answer(self):
-        for mode, reason in (
-            (BAD_CREDENTIALS, "github:invalid-credentials"),
-            (SUSPENDED, "github:account-halt"),
-            ("bob", "github:identity-mismatch"),
+    def test_start_halts_or_waits_on_the_first_answer(self):
+        for mode, refusal in (
+            (BAD_CREDENTIALS, ("AuthenticationWait", "github:invalid-credentials")),
+            (SUSPENDED, ("Halted", "github:account-halt")),
+            ("bob", ("Halted", "github:identity-mismatch")),
         ):
             before = self.requests()
             self.answer(mode)
-            self.assertEqual(self.halted(), reason)
+            self.assertEqual(self.refused(), refusal)
             self.assertEqual(self.requests(), before + 1)
         self.assertEqual(self.naps, [])
 
@@ -162,9 +170,12 @@ class IdentityHaltTests(unittest.TestCase):
             self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
         self.assertEqual(self.naps, [])
 
-        for mode, reason in ((SUSPENDED, "github:account-halt"), (BAD_CREDENTIALS, "github:invalid-credentials")):
+        for mode, refusal in (
+            (SUSPENDED, ("Halted", "github:account-halt")),
+            (BAD_CREDENTIALS, ("AuthenticationWait", "github:invalid-credentials")),
+        ):
             self.answer(mode)
-            self.assertEqual(self.halted(recheck=True), reason)
+            self.assertEqual(self.refused(recheck=True), refusal)
 
         # A different credential was never verified by this loop, so its outage is not survivable.
         self.answer("503 Service Unavailable")
@@ -178,7 +189,10 @@ class IdentityHaltTests(unittest.TestCase):
         real_budget, real_execute = github.transport.observed_budget, github.transport.execute
         no_wait = SimpleNamespace(time=time.time, sleep=lambda nap: self.fail(f"waited {nap}s for the quota reset"))
         self.enterContext(patch.object(github, "time", no_wait))
-        cases = ((SUSPENDED, "github:account-halt", True), (BAD_CREDENTIALS, "github:invalid-credentials", True))
+        cases = (
+            (SUSPENDED, ("Halted", "github:account-halt"), True),
+            (BAD_CREDENTIALS, ("AuthenticationWait", "github:invalid-credentials"), True),
+        )
         for mode, reason, recheck in (*cases, *((m, r, False) for m, r, _ in cases)):
             if not recheck:  # a fresh `work --loop` start, with nothing verified yet
                 for name in ("_TAUCETI_PINNED_GITHUB_ACCOUNT", "GH_TOKEN"):
@@ -198,8 +212,64 @@ class IdentityHaltTests(unittest.TestCase):
                 patch.object(github.transport, "observed_budget", side_effect=budget),
                 patch.object(github.transport, "execute", side_effect=execute),
             ):
-                self.assertEqual(self.halted(recheck=recheck, wait_for_reset=True), reason)
+                self.assertEqual(self.refused(recheck=recheck, wait_for_reset=True), reason)
             self.assertEqual(len(answered), 1)
+
+    def test_a_rejected_credential_is_looked_up_again_once_fixed(self):
+        stored = self.root / "stored"
+        os.environ["TEST_GH_STORED"] = str(stored)
+        self.assertEqual(github.pin_github_account("alice"), "alice")
+        self.assertEqual(os.environ["GH_TOKEN"], "test-alice")
+        helpers = os.environ["GIT_CONFIG_COUNT"]
+        self.answer(BAD_CREDENTIALS)
+        self.assertEqual(self.refused(recheck=True), ("AuthenticationWait", "github:invalid-credentials"))
+        # An ordinary recheck keeps presenting the pinned token; a fresh one selects the stored login again.
+        stored.write_text("test-alice-2")
+        self.answer("alice")
+        self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
+        self.assertEqual(os.environ["GH_TOKEN"], "test-alice")
+        self.assertEqual(github.pin_github_account("alice", recheck=True, fresh=True), "alice")
+        self.assertEqual(os.environ["GH_TOKEN"], "test-alice-2")
+        self.assertEqual(os.environ["GIT_CONFIG_COUNT"], helpers)
+
+    def wait_clock(self, *modes):
+        """Patch the credential wait's clock: each nap sets /user's next answer from `modes`."""
+        modes, naps = list(modes), []
+
+        def sleep(nap):
+            naps.append(nap)
+            self.answer(modes.pop(0))
+
+        clock = SimpleNamespace(time=time.time, sleep=sleep, strftime=time.strftime, gmtime=time.gmtime)
+        self.enterContext(patch.object(identity, "time", clock))
+        return naps
+
+    def test_a_rejected_credential_waits_and_resumes_without_a_record(self):
+        status = self.root / "status.json"
+        os.environ["TAUCETI_RUNTIME_STATUS"] = str(status)
+        round_argv = ("_round", "--worker-id", "w1", "--github-account", "alice")
+        self.answer(BAD_CREDENTIALS)
+        self.assertEqual(self.run_cli(*round_argv), (EX_AUTH_WAIT, False))
+        self.assertFalse(self.halt.exists())
+        published = json.loads(status.read_text())
+        self.assertEqual((published["state"], published["auth_reason"]), ("waiting-auth", "github:invalid-credentials"))
+        self.assertIn("HTTP 401", published["detail"])
+        self.answer("alice")
+        self.assertEqual(self.run_cli(*round_argv), (0, True))
+
+        # `work --loop` waits in place, with backoff, and starts once the credential is accepted.
+        naps = self.wait_clock(BAD_CREDENTIALS, "503 Service Unavailable", "alice")
+        self.answer(BAD_CREDENTIALS)
+        self.assertEqual(self.run_cli("work", "--loop", *round_argv[1:]), (0, True))
+        self.assertEqual(naps, [60, 120, 240])
+        self.assertFalse(self.halt.exists())
+        self.assertIsNone(json.loads(status.read_text())["auth_reason"])
+
+        # A wrong account found while waiting is still a halt.
+        self.wait_clock("bob")
+        self.answer(BAD_CREDENTIALS)
+        self.assertEqual(self.run_cli("work", "--loop", *round_argv[1:]), (EX_HALTED, False))
+        self.assertEqual(json.loads(self.halt.read_text())["reason"], "github:identity-mismatch")
 
     def run_cli(self, *argv):
         with (
@@ -366,8 +436,8 @@ class IdentityHaltTests(unittest.TestCase):
         self.assertTrue(records["a"].exists())
         self.assertFalse(records["b"].exists())
 
-    def run_loop(self, rounds):
-        args = cli.build_parser().parse_args(["work", "--agent", "claude", "--claude-billing", "api", "--loop"])
+    def run_loop(self, rounds, *argv):
+        args = cli.build_parser().parse_args(["work", "--agent", "claude", "--claude-billing", "api", "--loop", *argv])
         states = []
         with (
             patch.dict(
@@ -411,6 +481,29 @@ class IdentityHaltTests(unittest.TestCase):
         rc, rounds, paused, states = self.run_loop(round_child)
         self.assertEqual((rc, rounds, paused), (EX_HALTED, 2, True))
         self.assertIn("backoff", states)
+
+    def test_loop_waits_for_a_rejected_credential_then_resumes(self):
+        github.pin_github_account("alice")
+        os.environ["TEST_GH_STORED"] = str(self.root / "stored")
+        (self.root / "stored").write_text("test-alice-2")
+        seen = []
+
+        def round_child(argv):
+            seen.append((list(argv), os.environ["GH_TOKEN"]))
+            if len(seen) == 1:
+                return EX_AUTH_WAIT
+            self.record_halt()
+            return EX_HALTED
+
+        waits = []
+        with patch.object(identity, "report_runtime", side_effect=lambda state=None, **_: waits.append(state)):
+            rc, rounds, _paused, states = self.run_loop(round_child, "--github-account", "alice")
+        self.assertEqual((rc, rounds), (EX_HALTED, 2))
+        self.assertNotIn("backoff", states)
+        self.assertIn("waiting-auth", waits)
+        # The next round inherits the credential the loop looked up again.
+        self.assertEqual([token for _argv, token in seen], ["test-alice", "test-alice-2"])
+        self.assertIn("alice", seen[1][0])
 
     def test_manager_leaves_a_halted_worker_stopped(self):
         config, state, runtime = self.root / "workers.toml", self.root / "workers", self.root / "run"
@@ -532,26 +625,34 @@ class ForgejoHaltTests(unittest.TestCase):
 
     def test_a_forgejo_only_worker_halts_on_its_forgejo_identity_alone(self):
         round_argv = ("_round", "--worker-id", "w1", "--no-github", "--forgejo")
-        for answer, reason in (
-            ({"id": 4, "login": "other"}, "forgejo:identity-mismatch"),
-            (401, "forgejo:invalid-credentials"),
-            (403, "forgejo:account-halt"),
-        ):
+        self.forgejo.answer = {"id": 4, "login": "other"}
+        self.assertEqual(self.run_cli(*round_argv), (EX_HALTED, False))
+        self.assertEqual(self.forgejo.requests, ["https://forgejo.test/api/v1/user"])
+        record = json.loads(self.halt.read_text())
+        self.assertEqual((record["reason"], record["forge"]), ("forgejo:identity-mismatch", "forgejo"))
+        self.assertIn("Forgejo https://forgejo.test", record["detail"])
+        published = self.published()
+        self.assertEqual((published["state"], published["halt_reason"]), ("halted", "forgejo:identity-mismatch"))
+        self.assertIn("Forgejo https://forgejo.test", published["failure_reason"])
+        self.halt.unlink()
+
+        # A rejected token, or a 403 that may only be a missing scope, waits instead and records nothing.
+        for answer, reason in ((401, "forgejo:invalid-credentials"), (403, "forgejo:forbidden")):
             self.forgejo.answer, self.forgejo.requests = answer, []
-            self.assertEqual(self.run_cli(*round_argv), (EX_HALTED, False))
+            self.assertEqual(self.run_cli(*round_argv), (EX_AUTH_WAIT, False))
             self.assertEqual(self.forgejo.requests, ["https://forgejo.test/api/v1/user"])
-            record = json.loads(self.halt.read_text())
-            self.assertEqual((record["reason"], record["forge"]), (reason, "forgejo"))
-            self.assertIn("Forgejo https://forgejo.test", record["detail"])
+            self.assertFalse(self.halt.exists())
             published = self.published()
-            self.assertEqual((published["state"], published["halt_reason"]), ("halted", reason))
-            self.assertIn("Forgejo https://forgejo.test", published["failure_reason"])
-            self.halt.unlink()
+            self.assertEqual((published["state"], published["auth_reason"]), ("waiting-auth", reason))
+            self.assertIn("Forgejo https://forgejo.test", published["detail"])
+        # A fixed token is read again by the next round; nothing needs clearing.
+        self.forgejo.answer = {"id": 3, "login": "worker"}
+        self.assertEqual(self.run_cli(*round_argv), (0, True))
         # Neither the halts nor the passing check contacted GitHub, which this worker has no account for.
         self.assertFalse(self.calls.exists())
 
         # The record refuses later starts before either forge is asked.
-        self.forgejo.answer = 401
+        self.forgejo.answer = {"id": 4, "login": "other"}
         self.run_cli(*round_argv)
         self.forgejo.answer, self.forgejo.requests = {"id": 3, "login": "worker"}, []
         self.assertEqual(self.run_cli(*round_argv), (EX_HALTED, False))
@@ -592,12 +693,12 @@ class ForgejoHaltTests(unittest.TestCase):
 
         self.forgejo.answer = answer
 
-    def activation(self):
+    def activation(self, source=None):
         from tauceti_worker import worker_sources
 
         os.environ.update(TAUCETI_WORKER_ID="w1", TAUCETI_WORKER_FORGES="forgejo")
         return worker_sources.activate(
-            worker_sources.native_source(SimpleNamespace(home=self.root)),
+            source or worker_sources.native_source(SimpleNamespace(home=self.root)),
             SimpleNamespace(state=self.root.resolve() / "native"),
         )
 
@@ -605,8 +706,12 @@ class ForgejoHaltTests(unittest.TestCase):
         from tauceti_worker.source_cli import load_source
 
         self.serve({"id": 3, "login": "worker"})
+        from tauceti_worker import worker_sources
+
         token = Path(os.environ["TAUCETI_FORGEJO_TOKEN_FILE"])
-        bound = self.activation()  # The source, and its API token, exist before the file changes.
+        os.environ["TAUCETI_WORKER_FORGES"] = "forgejo"
+        source = worker_sources.native_source(SimpleNamespace(home=self.root))
+        bound = self.activation(source)  # The source, and its API token, exist before the file changes.
         token.write_text("forgejo-other-token")
         with bound:
             fill = subprocess.run(

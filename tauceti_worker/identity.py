@@ -1,10 +1,13 @@
-"""tauceti_worker.identity — the halt a worker records when a forge identity is one no retry fixes.
+"""tauceti_worker.identity — what a worker does when a forge refuses its configured identity.
 
 `pin_github_account` (GitHub) and `verify_forgejo_identity` (a Forgejo source) raise `Halted` for an
-account other than the configured one, a rejected credential, or a suspended or locked account. The
-record written here stops every later start under the same
-worker id until a person has read it and run `tauceti work --worker-id ID --clear-halt`, or
-`tauceti workers clear-halt ID` for a managed worker.
+account other than the configured one, or a GitHub account reported suspended or locked. The record
+written here stops every later start under the same worker id until a person has read it and run
+`tauceti work --worker-id ID --clear-halt`, or `tauceti workers clear-halt ID` for a managed worker.
+
+A rejected credential (HTTP 401, or any Forgejo 403, which cannot be told apart from a missing token
+scope) raises `AuthenticationWait` instead: `await_credentials` rechecks with backoff and resumes the
+worker once the forge accepts a credential, with nothing to clear.
 """
 
 from __future__ import annotations
@@ -13,12 +16,14 @@ import os
 import time
 from pathlib import Path
 
-from .config import Halted, log, sanitize_wid, worker_state_root
-from .runtime_status import atomic_json, read_json
+from .config import AuthenticationWait, Die, Halted, log, sanitize_wid, worker_state_root
+from .constants import AUTH_WAIT_BASE, AUTH_WAIT_MAX
+from .runtime_status import atomic_json, read_json, report_runtime
 
 IDENTITY_MISMATCH = "identity-mismatch"
 INVALID_CREDENTIALS = "invalid-credentials"
 ACCOUNT_HALT = "account-halt"
+FORBIDDEN = "forbidden"
 
 
 def halt_file() -> Path | None:
@@ -67,3 +72,47 @@ def clear_halt(path: Path) -> int:
     path.unlink()
     print(f"cleared {path}")
     return 0
+
+
+def await_credentials(account: str | None, wait: AuthenticationWait) -> str | None:
+    """Recheck every configured identity with backoff until the forges accept them; return the GitHub login.
+
+    GitHub's credential is looked up afresh each time (`gh`'s stored login, or the token the worker
+    was launched with), so logging in again resumes the worker; a Forgejo token file is reread. A
+    wrong account or a suspended one found on the way records a halt and raises `Halted`.
+    """
+    from .github import pin_github_account
+    from .worker_sources import verify_forgejo_identity
+
+    attempt = 0
+    while True:
+        nap = min(AUTH_WAIT_BASE << min(attempt, 10), AUTH_WAIT_MAX)
+        log(f"{wait.forge}: {wait} — rechecking the credential in {nap}s")
+        report_runtime(
+            "waiting-auth",
+            detail=str(wait),
+            auth_reason=wait.reason,
+            next_action_at=time.time() + nap,
+            phase=None,
+            failure_reason=None,
+            failure_code=None,
+            failure_log=None,
+        )
+        time.sleep(nap)
+        attempt += 1
+        try:
+            login = pin_github_account(account, wait_for_reset=True, recheck=True, fresh=True) if account else None
+            verify_forgejo_identity()
+        except AuthenticationWait as again:
+            wait = again
+            continue
+        except Halted as halt:
+            write_halt(halt_file(), halt)
+            raise
+        except Die as error:
+            # An outage says nothing about the rejected credential; keep waiting on it.
+            log(f"credential recheck unanswered: {error}")
+            continue
+        log(f"{wait.forge}: credential accepted; resuming")
+        report_runtime(auth_reason=None, next_action_at=None)
+        return login

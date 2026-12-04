@@ -1207,7 +1207,14 @@ def _defer_read_policy_reload(spec: WorkerSpec, live: dict) -> bool:
 
 def _between_rounds(live: dict) -> bool:
     """Whether a worker is visibly sleeping between rounds, with no round child and none imminent."""
-    if live.get("state") not in ("idle", "backoff", "waiting-github", "waiting-budget", "waiting-quota"):
+    if live.get("state") not in (
+        "idle",
+        "backoff",
+        "waiting-github",
+        "waiting-auth",
+        "waiting-budget",
+        "waiting-quota",
+    ):
         return False
     if (live.get("next_action_at") or 0) - time.time() < 15:
         return False
@@ -1895,6 +1902,7 @@ def _worker_status_lines(config: Path, snapshots: list[dict], online: bool, *, w
             "backoff": "backing off",
             "checking-quota": "checking quota",
             "waiting-github": "waiting for GitHub",
+            "waiting-auth": "waiting for a forge to accept its credential",
             "waiting-quota": "waiting for quota",
             "waiting-build-cache": "waiting for a build cache",
         }.get(state, state)
@@ -1935,6 +1943,7 @@ def _worker_status_lines(config: Path, snapshots: list[dict], online: bool, *, w
         if item.get("next_action_at") and state in {
             "backoff",
             "waiting-github",
+            "waiting-auth",
             "waiting-quota",
             "waiting-build-cache",
         }:

@@ -57,6 +57,7 @@ from .claude_api import api_mode, configure_api
 from .config import (
     EXTRA_ROADMAP_PROMPT_MAX_CHARS,
     AdmissionUnavailable,
+    AuthenticationWait,
     ClaimCollision,
     Config,
     Die,
@@ -84,6 +85,7 @@ from .constants import (
     ALLOWED_TASKS,
     CLAIMS,
     EX_ADMISSION_WAIT,
+    EX_AUTH_WAIT,
     EX_CLAIM_COLLISION,
     EX_DOCUMENTATION_WAIT,
     EX_GITHUB_WAIT,
@@ -111,7 +113,7 @@ from .github import (
     token_scopes,
     workflow_scope_missing,
 )
-from .identity import clear_halt, halt_file, refuse_if_halted, write_halt
+from .identity import await_credentials, clear_halt, halt_file, refuse_if_halted, write_halt
 from .loop import cmd_loop, resolve_work_model
 from .paths import HERE, ensure_ssl_cert_file, legacy_data_root
 from .quota import (
@@ -562,8 +564,8 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         dest="clear_halt",
         action="store_true",
         help="print and remove this worker's halt.json, then exit. With --github-account (or --forgejo and "
-        "$TAUCETI_FORGEJO_USER_ID), a wrong account, a rejected credential or a suspended account writes "
-        "that file, and the worker does not start while it exists (needs --worker-id)",
+        "$TAUCETI_FORGEJO_USER_ID), a wrong account or a suspended GitHub account writes that file, and "
+        "the worker does not start while it exists (needs --worker-id)",
     )
 
 
@@ -1165,25 +1167,28 @@ def main(argv: list[str] | None = None) -> int:
 
         account = getattr(args, "github_account", os.environ.get("TAUCETI_GITHUB_ACCOUNT"))
         halts = cmd in ("work", "_round")
+        looping = cmd == "work" and getattr(args, "loop", False)
         if halts and (account is not None or forgejo_identity()):
             refuse_if_halted(halt_file())
-        if account is not None:
-            try:
-                args.github_account = pin_github_account(
-                    account, wait_for_reset=cmd == "work" and getattr(args, "loop", False), recheck=halts
-                )
-            except Halted as halt:
-                if not halts:
-                    raise Die(str(halt)) from None
-                write_halt(halt_file(), halt)
-                raise
-            report_runtime(github_account=args.github_account)
-        if halts:
-            try:
+        try:
+            if account is not None:
+                args.github_account = pin_github_account(account, wait_for_reset=looping, recheck=halts)
+            if halts:
                 verify_forgejo_identity()
-            except Halted as halt:
-                write_halt(halt_file(), halt)
+        except (Halted, AuthenticationWait) as refusal:
+            if not halts:
+                raise Die(str(refusal)) from None
+            if isinstance(refusal, Halted):
+                write_halt(halt_file(), refusal)
                 raise
+            if not looping:
+                raise
+            # A loop waits for the credential to be fixed instead of exiting into a restart.
+            login = await_credentials(account, refusal)
+            if account is not None:
+                args.github_account = login
+        if account is not None:
+            report_runtime(github_account=args.github_account)
 
     if cmd == "overlap":
         from .overlaps import initialize
@@ -1717,7 +1722,7 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
 
                     if publish_native_reviews(cfg, prs):
                         return 0
-            except Halted:
+            except (Halted, AuthenticationWait):
                 raise
             except Exception as error:
                 log(f"review publication retry deferred: {type(error).__name__}: {error}")
@@ -2205,6 +2210,18 @@ def cli_main() -> int:
         return main() or 0
     except GitHubUnavailable as e:
         return github_pause(e, e.retry_at)
+    except AuthenticationWait as e:
+        log(f"waiting for credentials ({e.reason}): {e}")
+        report_runtime(
+            "waiting-auth",
+            detail=str(e),
+            auth_reason=e.reason,
+            next_action_at=None,
+            failure_reason=None,
+            failure_code=None,
+            failure_log=None,
+        )
+        return EX_AUTH_WAIT
     except Halted as e:
         log(f"halted ({e.reason}): {e}")
         report_failure(str(e), code=EX_HALTED)

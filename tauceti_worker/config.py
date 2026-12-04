@@ -465,13 +465,26 @@ class Die(Exception):
 class Halted(Die):
     """Forge identity no retry can fix → exit EX_HALTED (84) from `work`; the loop and manager stay stopped.
 
-    `reason` is `<forge>:<verdict>`, e.g. `forgejo:invalid-credentials`; a refusal re-raises a recorded one.
+    `reason` is `<forge>:<verdict>`, e.g. `forgejo:identity-mismatch`; a refusal re-raises a recorded one.
     """
 
     def __init__(self, reason: str, message: str, *, forge: str | None = None):
         super().__init__(message)
         self.forge = forge or reason.partition(":")[0]
         self.reason = f"{forge}:{reason}" if forge else reason
+
+
+class AuthenticationWait(Die):
+    """A forge rejected the credential in a way a person can fix without clearing anything → exit
+    EX_AUTH_WAIT (85) from a round; the loop rechecks with backoff and resumes once it is accepted.
+
+    `reason` is `<forge>:<verdict>`, e.g. `github:invalid-credentials`.
+    """
+
+    def __init__(self, reason: str, message: str, *, forge: str):
+        super().__init__(message)
+        self.forge = forge
+        self.reason = f"{forge}:{reason}"
 
 
 class NoProgress(Exception):

@@ -206,19 +206,20 @@ def forgejo_identity():
 
 
 def verify_forgejo_identity():
-    """Ask the Forgejo source which account its credential belongs to, once; halt on a verdict.
+    """Ask the Forgejo source which account its credential belongs to, once.
 
-    A wrong user, HTTP 401, and HTTP 403 raise `Halted`. Forgejo answers `GET /user` with 403 for a
-    suspended, login-prohibited or unactivated account and for a token without `read:user`; the
-    response message that tells them apart does not reach `ForgeError`, and none is fixed by a retry.
-    An unavailable binding or forge is left to discovery, which reports the source unavailable.
+    A wrong user raises `Halted`. HTTP 401 and HTTP 403 raise `AuthenticationWait`: Forgejo answers
+    `GET /user` with 403 for a suspended, login-prohibited or unactivated account and for a token
+    without `read:user`, and the response message that tells them apart does not reach `ForgeError`,
+    so a 403 waits for the credential or account to be fixed instead of halting. An unavailable
+    binding or forge is left to discovery, which reports the source unavailable.
     """
     from types import SimpleNamespace
 
     from tauceti_tools.forge import ForgeError
 
-    from .config import Halted
-    from .identity import ACCOUNT_HALT, INVALID_CREDENTIALS
+    from .config import AuthenticationWait
+    from .identity import FORBIDDEN, INVALID_CREDENTIALS
 
     expected = forgejo_identity()
     if expected is None:
@@ -234,14 +235,14 @@ def verify_forgejo_identity():
         row = source.api.current_user()
     except ForgeError as error:
         if error.status == 401:
-            raise Halted(
+            raise AuthenticationWait(
                 INVALID_CREDENTIALS,
                 f"Forgejo {origin} rejected the credential for user {expected} (HTTP 401); issue a new token",
                 forge="forgejo",
             ) from None
         if error.status == 403:
-            raise Halted(
-                ACCOUNT_HALT,
+            raise AuthenticationWait(
+                FORBIDDEN,
                 f"Forgejo {origin} refused the account behind user {expected}'s credential (HTTP 403): suspended, "
                 "prohibited from login or not activated, or the token lacks read:user",
                 forge="forgejo",
