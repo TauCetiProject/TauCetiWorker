@@ -3985,9 +3985,10 @@ class Controller:
         The repair worker publishes Lake outputs keyed by the tip it verified, and CI fetches them for
         the exact head, which a rebase replaces. Lake reuses artifacts by content trace, so the outputs
         of a nearly identical tree are safe and nearly complete: the batch's previous tips (newest
-        first, at most `REPAIR_OUTPUTS_PREVIOUS_TIPS`), then the tips of the most recently landed heads
-        (`_landed_tips`), then its base, then the canonical commit when it differs. No revision appears
-        twice and the head's own tip, which CI is given separately, is left out.
+        first, at most `REPAIR_OUTPUTS_PREVIOUS_TIPS`), then the prepared tips of its pre-rebased chain
+        that land with the head (`_prepared_tips`, likewise), then the tips of the most recently landed
+        heads (`_landed_tips`), then its base, then the canonical commit when it differs. No revision
+        appears twice and the head's own tip, which CI is given separately, is left out.
         """
         revs = self._previous_tips(head)
 
@@ -3995,6 +3996,8 @@ class Controller:
             if sha and sha != head["tip"] and sha not in revs:
                 revs.append(sha)
 
+        for tip in self._prepared_tips(head, head["tip"], limit=REPAIR_OUTPUTS_PREVIOUS_TIPS):
+            add(tip)
         for tip in self._landed_tips(head["id"]):
             add(tip)
         add(head["base"])
@@ -4015,6 +4018,40 @@ class Controller:
                 break
             if row["version"] < version and row["tip"] and row["tip"] not in exclude and row["tip"] not in tips:
                 tips.append(row["tip"])
+        return tips
+
+    def _prepared_tips(self, batch: dict[str, Any], tip: str, *, limit: int | None = None) -> list[str]:
+        """The tips adopted preparations of the batch's pre-rebased chain published outputs for that land
+        with `tip`, newest first, without repeats, at most `limit`.
+
+        A prepared pre-rebased chain (`pre-rebase-prepared`) becomes the batch's tip, and so a
+        `batch_tips` entry, only when the head it was prepared on lands as that tip and `main` stays
+        there. When `main` moves first (a control-file lane batch or a direct commit lands), the seal
+        replays the prepared chain onto it (`_seal_from_pre_rebase`) and the prepared tip, whose
+        outputs a worker published and whose tree differs only in what `main` added, is recorded
+        nowhere else. Listed only when it holds nothing that does not land with `tip`, by the rule
+        `_pool_problem` applies to an attestation's pool (decision 202): the head it was prepared on
+        (`onto`) is an ancestor of `tip` or the tip a `landed` batch landed as, so the chain is the
+        batch's own members on landed code, as its own `batch_tips` are; and its outputs came from this
+        batch's own clean pool (`output_provenance` with this batch's ID). A preparation on a head
+        tip that never landed is never listed."""
+        tips: list[str] = []
+        for entry in reversed(self.store.journal_entries("pre-rebase-prepared", batch["id"])):
+            if limit is not None and len(tips) >= limit:
+                break
+            prepared, onto = entry["detail"].get("tip"), entry["detail"].get("onto")
+            if not isinstance(prepared, str) or not isinstance(onto, str) or prepared in tips:
+                continue
+            if not re.fullmatch(r"[0-9a-f]{40}", prepared) or not re.fullmatch(r"[0-9a-f]{40}", onto):
+                continue
+            if self.store.row("output_provenance", {"tip": prepared, "batch_id": batch["id"]}) is None:
+                continue
+            if onto != tip and not (
+                self.store.row("batches", {"repository": self.repository, "tip": onto, "state": BATCH_LANDED})
+                or chain._git(self.clone, "merge-base", "--is-ancestor", onto, tip).returncode == 0
+            ):
+                continue
+            tips.append(prepared)
         return tips
 
     def _landed_tips(self, exclude: int | None = None) -> list[str]:
@@ -4050,7 +4087,8 @@ class Controller:
         batch's previous tips, then that base. A `repair` or `rebase_conflict` task on the head: the
         head's current tip, its previous tips, then its base and the canonical commit. Every kind also
         names the tips of the most recently landed heads (`_landed_tips`) after the batch tips and
-        before the base. Lake reuses artifacts by content trace, so a nearly identical tree's outputs
+        before the base. Every kind but `pre_rebase` also names, after the batch's previous tips, the
+        prepared tips of its pre-rebased chain that land with the task's tip (`_prepared_tips`). Lake reuses artifacts by content trace, so a nearly identical tree's outputs
         serve nearly completely.
         """
         revs: list[str] = []
@@ -4073,6 +4111,13 @@ class Controller:
             for tip in self._landed_tips(batch["id"]):
                 add(tip)
 
+        def prepared(tip: str) -> None:
+            # The batch's prepared pre-rebased tips that land with the tip the task builds, which a
+            # seal that replayed them onto a moved `main` recorded nowhere else (`_prepared_tips`).
+            for sha in self._prepared_tips(batch, tip, limit=REPAIR_OUTPUTS_PREVIOUS_TIPS):
+                if sha != tip:
+                    add(sha)
+
         if task["kind"] == TASK_PRE_REBASE:
             ahead = head_tips()
             landed()
@@ -4085,11 +4130,13 @@ class Controller:
             add(task["pre_rebase_source"])
             for tip in self._previous_tips(batch, task["batch_version"]):
                 add(tip)
+            prepared(task["tip"])
             landed()
         elif task["kind"] == TASK_PREPARE:
             for tip in self._previous_tips(batch, task["batch_version"]):
                 if tip != task["tip"]:
                     add(tip)
+            prepared(task["tip"])
             landed()
             add(task["base"])
         elif task["kind"] in (TASK_REPAIR, TASK_REBASE_CONFLICT):
@@ -4099,6 +4146,7 @@ class Controller:
             add(batch["tip"])
             for tip in self._previous_tips(batch):
                 add(tip)
+            prepared(task["tip"])
             landed()
             add(task["base"])
             add(self._canonical)
@@ -7754,7 +7802,8 @@ class Controller:
         must have run with the read-only seed packages (otherwise it loaded configurations and executables
         candidate code may have written, which could fetch or print anything), and every repair-cache
         revision seeded into it must both land with `tip` or already have landed (an ancestor of `tip`, one
-        of the batch's own tips, or the final tip of a landed batch) and have clean provenance itself
+        of the batch's own tips, a prepared tip of its own pre-rebased chain on code that lands with `tip`
+        (`_prepared_tips`), or the final tip of a landed batch) and have clean provenance itself
         (`output_provenance`, `_record_provenance`): its outputs were built the same way. Another batch's
         unlanded tip may carry outputs of members that never land; a tip built before decision 202, from
         the pool every batch shared, may carry anything."""
@@ -7784,6 +7833,8 @@ class Controller:
                 return f"the artifact pool was seeded with {revision[:12]}'s outputs, whose own pool is not known clean"
             if revision == tip or self.store.row("batch_tips", {"batch_id": batch_id, "tip": revision}) is not None:
                 continue
+            if revision in self._prepared_tips({"id": batch_id}, tip):
+                continue  # the batch's own prepared chain on code that lands with `tip`
             if self.store.row("batches", {"repository": self.repository, "tip": revision, "state": BATCH_LANDED}):
                 continue
             if chain._git(self.clone, "merge-base", "--is-ancestor", revision, tip).returncode == 0:

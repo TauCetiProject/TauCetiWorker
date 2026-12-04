@@ -3366,6 +3366,84 @@ class PreRebasedPreparation(PreRebasedCase):
         self.assertIn("Fixed P202.", members[202]["explanation"])
         self.assertEqual(self.github.runs[-1].head_sha, tip)
 
+    def test_main_moving_after_preparation_still_offers_the_prepared_tips_outputs(self):
+        """Batch 1525 (5 December): its pre-rebased chain was prepared and published on the head's tip,
+        the head landed, then `main` moved again before the seal. The seal replayed the prepared chain
+        onto the new `main`, and the prepared tip, a nearly identical tree, was named neither to staging
+        nor to the head's repair task, so staging rebuilt the batch's whole closure."""
+        batch = self.open_batch()
+        agent = ScriptedAgent(
+            "preparer",
+            "admin-worker",
+            self.repo,
+            self.root / "preparer",
+            lambda task: {
+                f"{PROJECT}#202": Resolution({"P202.lean": "fixed on the head\n"}, explanation="Fixed P202.")
+            },
+        )
+        task = agent.claim(self.controller)
+        self.assertIn("pre_rebased", task.extra)
+        prepared = agent.produce(task)
+        pool = {"scope": "batch", "batch_id": str(batch["id"]), "seeds": []}
+        result = self.controller.submit_task(
+            task.task_id, task.claim_token, prepared, worker_notes=json.dumps({"artifact_pool": pool})
+        )
+        self.assertTrue(result.accepted, result)
+        self.assertIsNotNone(self.controller.store.row("output_provenance", {"tip": prepared}))
+        # The head lands, then `main` moves (a direct commit) before the batch behind it seals.
+        self.github.complete_runs()
+        for context in VERDICT_CONTEXTS:
+            self.controller.handle_event("status", {"sha": self.github.runs[-1].head_sha, "context": context})
+        self.controller.tick()  # observes the verdict and promotes
+        moved = self.repo.advance_main({"docbuild/Z.txt": "z\n"})
+        self.controller.tick()  # seals the batch behind it onto the moved `main`
+        self.controller.tick()
+        head = self.head()
+        self.assertEqual(head["id"], batch["id"])
+        self.assertEqual(head["base"], moved)
+        self.assertNotEqual(head["tip"], prepared, "replayed onto the moved main")
+        recorded = {row["tip"] for row in self.controller.store.rows("batch_tips", {"batch_id": batch["id"]})}
+        self.assertNotIn(prepared, recorded, "the prepared tip is never one of the batch's tips")
+        self.assertEqual(self.github.runs[-1].head_sha, head["tip"])
+        revs = self.github.dispatches[-1]["client_payload"]["repair_outputs_revs"]
+        self.assertIn(prepared, revs, "staging may restore the prepared tip's published outputs")
+        self.assertLess(revs.index(prepared), revs.index(head["base"]))
+        self.assertEqual(self.controller._repair_outputs_revs(head), revs)
+        # The head's repair task warms from it too, and a pool seeded with it keeps its clean provenance.
+        repair = {"kind": "repair", "tip": head["tip"], "onto": head["base"], "base": head["base"]}
+        self.assertIn(prepared, self.controller._warm_revs(repair, head))
+        seeded = {
+            "scope": "batch",
+            "batch_id": str(batch["id"]),
+            "seeds": [{"revision": prepared, "packages": "seed"}],
+        }
+        self.assertIsNone(self.controller._pool_problem(seeded, head["tip"], batch["id"]))
+        self.assertIsNotNone(
+            self.controller._pool_problem(dict(seeded, batch_id=str(batch["id"] + 1)), head["tip"], batch["id"] + 1),
+            "never another batch's",
+        )
+
+    def test_a_prepared_tip_on_a_head_tip_that_never_landed_is_not_offered(self):
+        batch = self.open_batch()
+        task = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertIn("pre_rebased", task.extra)
+        pool = {"scope": "batch", "batch_id": str(batch["id"]), "seeds": []}
+        self.controller.release_task(task.task_id, task.claim_token, "prepared_clean")
+        # A published preparation onto a head tip that never lands: its outputs may hold the head's
+        # members, which never land with this batch (decision 202).
+        unlanded, prepared = "e" * 40, "f" * 40
+        now = self.clock()
+        self.controller.store.journal(
+            now, "pre-rebase-prepared", batch["id"], task_id=task.task_id, onto=unlanded, tip=prepared
+        )
+        self.controller._record_provenance({"artifact_pool": pool}, prepared, batch["id"], now)
+        self.assertIsNotNone(self.controller.store.row("output_provenance", {"tip": prepared}))
+        current = self.row(batch)
+        self.assertEqual(self.controller._prepared_tips(current, current["tip"]), [])
+        self.assertNotIn(prepared, self.controller._repair_outputs_revs(current))
+        seeded = {"scope": "batch", "batch_id": str(batch["id"]), "seeds": [{"revision": prepared, "packages": "seed"}]}
+        self.assertIn("do not land", self.controller._pool_problem(seeded, current["tip"], batch["id"]) or "")
+
     def test_a_clean_release_marks_the_chain_prepared_and_a_failure_is_not_retried(self):
         batch = self.open_batch()
         task = self.controller.claim_task("worker-1", "admin-worker")
