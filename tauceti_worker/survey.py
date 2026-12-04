@@ -72,6 +72,16 @@ class RebaseBudgetUnavailable(ValueError):
 UNCHANGED_REVIEW_TTL = peer_claims.UNCHANGED_REVIEW_TTL_S
 
 
+def ci_failure_recurred_after_main_merge(counters, pr: int, head: str) -> bool:
+    """Whether `head` is the one a fix-ci attempt pushed after merging the base branch.
+
+    A red build on that head is a failure that recurred after a repair attempt and a main merge, so
+    it is evidence for closing the PR. A fresh head without such an attempt, or a head whose only
+    failure predates the attempt, is not."""
+    recorded = getattr(counters, "ci_main_merge_head", None)
+    return bool(head) and recorded is not None and recorded(pr) == head
+
+
 class Counters:
     def __init__(self, cfg: Config):
         self.state = cfg.state
@@ -148,6 +158,22 @@ class Counters:
             f"rebase-foreign-launch-{pr}.json",
             json.dumps({"pr": pr, "head": head, "evidence_main": evidence, "integration_main": main}),
         )
+
+    def record_ci_main_merge(self, pr: int, *, start: str, head: str, main: str) -> None:
+        """Remember that a fix-ci attempt launched at head `start` pushed `head`, which contains `main`,
+        the base branch tip read before the attempt started."""
+        self._atomic_write(
+            f"ci-main-merge-{pr}.json", json.dumps({"start": start, "head": head, "main": main, "at": time.time()})
+        )
+
+    def ci_main_merge_head(self, pr: int) -> str:
+        """The head a fix-ci attempt produced by merging the base branch, or "" if none is recorded."""
+        try:
+            value = json.loads((self.state / f"ci-main-merge-{pr}.json").read_text())
+        except (OSError, ValueError):
+            return ""
+        head = value.get("head") if isinstance(value, dict) else None
+        return head if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head) else ""
 
     def _rebase_progress(self, pr: int) -> dict | None:
         try:
@@ -1496,7 +1522,14 @@ def classify_survey(
         per_pr = counters.read(f"ci-pr-{p.number}")
         c.attempts, c.budget = per_head, MAX_CI_ATTEMPTS
         if per_head >= MAX_CI_ATTEMPTS or per_pr >= MAX_CI_PR_ATTEMPTS:
-            if sv.owns(p) and not p.automatic_bump and p.build_failure_only:
+            if (
+                sv.owns(p)
+                and not p.automatic_bump
+                and p.build_failure_only
+                and ci_failure_recurred_after_main_merge(counters, p.number, p.head_oid)
+            ):
+                # The build still fails on the head this worker's own fix-ci attempt produced by
+                # merging the base branch: neither a fresh head nor a one-off infrastructure failure.
                 # Dispatch closes it after re-reading the budgets, the claim and the live build status.
                 c.final_resolution = True
                 c.reason = "fix-ci attempts spent; close the authored PR"

@@ -80,13 +80,16 @@ class GlobalMaintenance(unittest.TestCase):
             rebase_requested=forbidden,
         )
         self.counter_values = {}
+        self.merged_heads = {}  # the head each PR's last fix-ci attempt pushed after merging main
         self.w = SimpleNamespace(
             cfg=cfg,
             gh=gh,
             claims=SimpleNamespace(),
             rs=ReviewState(cfg, gh),
             counters=SimpleNamespace(
-                read=lambda key: self.counter_values.get(key, 0), write=lambda k, v: self.counter_values.update({k: v})
+                read=lambda key: self.counter_values.get(key, 0),
+                write=lambda k, v: self.counter_values.update({k: v}),
+                ci_main_merge_head=lambda pr: self.merged_heads.get(pr, ""),
             ),
         )
         self.opts = RoundOpts(
@@ -1013,8 +1016,16 @@ class GlobalMaintenance(unittest.TestCase):
         self.opts.only = ["fix-ci", "roadmap"]
         self.counter_values["ci-pr-10"] = MAX_CI_PR_ATTEMPTS
         flags = []
-        for state, expected in (("FAILURE", [("fix-ci", 10)]), ("ERROR", [("roadmap", 0)])):
-            with self.subTest(state=state):
+        cases = (
+            ("FAILURE", HEAD, [("fix-ci", 10)]),
+            ("ERROR", HEAD, [("roadmap", 0)]),
+            # A head that no attempt of this worker pushed after merging main is not closed.
+            ("FAILURE", "", [("roadmap", 0)]),
+            ("FAILURE", "b" * 40, [("roadmap", 0)]),
+        )
+        for state, merged, expected in cases:
+            with self.subTest(state=state, merged=merged):
+                self.merged_heads[10] = merged
                 pr = row(10, "Other")
                 pr["pr"]["statusCheckRollup"] = [{"context": "build", "state": state}]
                 self.run_round([pr], lambda stage, c: flags.append(c.final_resolution) or 0)
@@ -1026,7 +1037,92 @@ class GlobalMaintenance(unittest.TestCase):
         changes = {"statusCheckRollup": rollup, "headRefName": "roadmap/work", "baseRefName": "main", **changes}
         sv, _, live = self.spent_fixture(**changes)
         self.counter_values[f"ci-10-{HEAD[:12]}"] = 3
+        self.merged_heads[10] = HEAD
         return sv, work.Candidate(10, HEAD, final_resolution=True), live
+
+    def test_spent_fix_ci_closure_needs_a_failure_after_this_heads_main_merge(self):
+        # The per-PR budget is spent, but this head never had an attempt of its own (a fresh push),
+        # or its red build predates the attempt (an infrastructure failure the attempt left alone).
+        for name, merged in (("fresh head", ""), ("older merged head", "b" * 40)):
+            for state in ("FAILURE", "ERROR"):
+                with self.subTest(name, state=state):
+                    self.counter_values.clear()
+                    sv, c, _ = self.ci_fixture(statusCheckRollup=[{"context": "build", "state": state}])
+                    self.counter_values.update({f"ci-10-{HEAD[:12]}": 0, "ci-pr-10": 5})
+                    self.merged_heads[10] = merged
+                    with patch.object(work, "gh_run") as mutation:
+                        self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="fix-ci"))
+                    mutation.assert_not_called()
+                    self.w.claims.begin_branch_work.assert_not_called()
+
+    def ci_attempt(self, *, before, pushed, compare="ahead", owner="science"):
+        """Run do_fix_ci with the agent replaced: it moves the live head to `pushed`."""
+        from tauceti_worker.survey import Counters
+
+        main = "c" * 40
+        sv = work.Survey(worker_id="test", me_login="science")
+        sv.open_prs = [PRInfo.from_json(row(10, "Other", author=owner)["pr"])]
+        self.w.counters = Counters(SimpleNamespace(state=Path(tempfile.mkdtemp(dir=self.tmp.name))))
+        for key, value in before.items():
+            self.w.counters.write(key, value)
+        live = {"state": "OPEN", "headRefOid": HEAD}
+        reads = []
+
+        def api_jq(path, jq):
+            reads.append(path)
+            return main if path.endswith("/git/ref/heads/main") else compare
+
+        self.w.gh = SimpleNamespace(api_jq=api_jq, pr_view=lambda *_: dict(live))
+        prompts = []
+
+        def agent(*args, extra_prompt="", **kwargs):
+            prompts.append(extra_prompt)
+            live["headRefOid"] = pushed
+            return 0
+
+        with patch.object(work, "_do_fixlike", side_effect=agent):
+            self.assertEqual(work.do_fix_ci(self.w, sv, work.Candidate(10, HEAD), self.opts, False), 0)
+        return prompts[0], reads, main
+
+    def test_last_fix_ci_attempt_merges_main_and_records_the_pushed_head(self):
+        pushed = "d" * 40
+        cases = {
+            "last per-head attempt": ({f"ci-10-{HEAD[:12]}": 2}, "ahead", pushed),
+            "last per-PR attempt": ({"ci-pr-10": 4}, "ahead", pushed),
+            "base already contained": ({"ci-pr-10": 4}, "identical", pushed),
+            "pushed without the merge": ({"ci-pr-10": 4}, "diverged", ""),
+            "nothing pushed": ({"ci-pr-10": 4}, "ahead", ""),
+            "budget left": ({"ci-pr-10": 3}, "ahead", ""),
+        }
+        for name, (before, compare, recorded) in cases.items():
+            with self.subTest(name):
+                head = HEAD if name == "nothing pushed" else pushed
+                extra, reads, main = self.ci_attempt(before=before, pushed=head, compare=compare)
+                if name == "budget left":
+                    self.assertEqual(extra, "")
+                    self.assertEqual(reads, [])
+                else:
+                    self.assertIn("git merge --no-edit origin/main", extra)
+                    self.assertIn("closed without another repair attempt", extra)
+                self.assertEqual(self.w.counters.ci_main_merge_head(10), recorded)
+                if recorded:
+                    self.assertIn(f"compare/{main}...{pushed}", reads[-1])
+
+    def test_last_fix_ci_attempt_on_another_authors_pr_does_not_merge_main(self):
+        extra, reads, _ = self.ci_attempt(before={"ci-pr-10": 4}, pushed="d" * 40, owner="peer")
+        self.assertEqual((extra, reads), ("", []))
+        self.assertEqual(self.w.counters.ci_main_merge_head(10), "")
+
+    def test_failure_after_the_last_attempts_main_merge_closes_the_pr(self):
+        pushed = "d" * 40
+        self.ci_attempt(before={"ci-pr-10": 4}, pushed=pushed)
+        counters = self.w.counters
+        sv, _, live = self.ci_fixture(headRefOid=pushed)
+        self.w.counters = counters
+        c = work.Candidate(10, pushed, final_resolution=True)
+        with patch.object(work, "gh_run", side_effect=lambda *a, **k: live.update(state="CLOSED")) as mutation:
+            self.assertEqual(work._close_spent_pr(self.w, sv, c, stage="fix-ci"), 0)
+        self.assertIn(f"could not make CI pass at head `{pushed}`", mutation.call_args.args[0][-1])
 
     def test_spent_fix_ci_budget_closes_without_another_model_call(self):
         for counters in ({f"ci-10-{HEAD[:12]}": 3}, {f"ci-10-{HEAD[:12]}": 0, "ci-pr-10": 5}):

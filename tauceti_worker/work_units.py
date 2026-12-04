@@ -135,6 +135,7 @@ from .survey import (
     bump_prs,
     bust_progress_cache,
     cascade,
+    ci_failure_recurred_after_main_merge,
     fix_disposition,
     owns_author,
     owns_pr,
@@ -2586,6 +2587,7 @@ def _do_fixlike(
     prompt_file: str,
     label: str,
     charged: tuple[str, ...] = (),
+    extra_prompt: str = "",
 ) -> int | None:
     """Shared shape for fix / fix-ci / rebase: take the branch claim, then run the agent against the PR
     branch — in bubble (it checks out the PR inside the container) or on the host checkout.
@@ -2786,6 +2788,8 @@ def _do_fixlike(
     )
     if getattr(c, "final_resolution", False) and may_close:
         prompt += FINAL_ATTEMPT_INSTRUCTION
+    if may_close:
+        prompt += extra_prompt
     if getattr(p, "automatic_bump", False):
         prompt += (
             "\nThis is an automatic Mathlib bump. Preserve its dependency target. "
@@ -2965,10 +2969,12 @@ def _budget_spent(stage, w, c) -> bool:
     if stage == "fix":
         return w.counters.read(f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS
     if stage == "fix-ci":
+        # A spent budget alone may belong to earlier heads or an infrastructure failure: the red
+        # build must be on the head this worker's last attempt pushed after merging the base branch.
         return (
             w.counters.read(f"ci-{c.pr}-{c.head[:12]}") >= MAX_CI_ATTEMPTS
             or w.counters.read(f"ci-pr-{c.pr}") >= MAX_CI_PR_ATTEMPTS
-        )
+        ) and ci_failure_recurred_after_main_merge(w.counters, c.pr, c.head)
     key_for = getattr(w.counters, "rebase_budget_key", None)
     try:
         # A verified progress checkpoint since the survey starts a new budget under a new key.
@@ -3191,12 +3197,85 @@ def do_fix(w, sv, c, opts, bubble) -> int | None:
     return _do_fixlike(w, sv, c, opts, bubble, prompt_file="fix.md", label="fix", charged=(key,))
 
 
+CI_MAIN_MERGE_INSTRUCTION = (
+    "\nThis is the last CI repair attempt this PR's or this head's budget allows. If the build is "
+    "still red on the head this attempt leaves, the PR may be closed without another repair attempt. "
+    "Before diagnosing, merge "
+    "the current base branch: `git fetch origin {base} && git merge --no-edit origin/{base}` "
+    "(a merge, not a rebase). If the merge conflicts, run `git merge --abort` and repair the "
+    "unmerged branch. If you cannot make CI green, still push through git-safe-push either the "
+    "clean merge commit alone or, if the branch already contained current `{base}`, an empty commit "
+    "`chore: re-run CI on current {base}`, after posting any evidence comment required above. "
+    "CI then re-runs this PR on current `{base}`. This overrides the earlier rules against "
+    "pushing red, against empty retry commits and against pushing after a resource-blocked exit, "
+    "for this attempt only.\n"
+)
+
+
 def do_fix_ci(w, sv, c, opts, bubble) -> int | None:
     pr, head = c.pr, c.head
     keys = (f"ci-{pr}-{head[:12]}", f"ci-pr-{pr}")
-    for key in keys:
-        w.counters.incr(key)
-    return _do_fixlike(w, sv, c, opts, bubble, prompt_file="fix-ci.md", label="fix-ci", charged=keys)
+    per_head, per_pr = (w.counters.incr(key) for key in keys)
+    main = ""
+    if per_head >= MAX_CI_ATTEMPTS or per_pr >= MAX_CI_PR_ATTEMPTS:
+        main = _ci_closure_base(w, sv, c)
+    extra = CI_MAIN_MERGE_INSTRUCTION.format(base=_base_branch()) if main else ""
+    try:
+        return _do_fixlike(
+            w, sv, c, opts, bubble, prompt_file="fix-ci.md", label="fix-ci", charged=keys, extra_prompt=extra
+        )
+    finally:
+        if main:
+            _record_ci_main_merge(w, pr, head, main)
+
+
+def _base_branch() -> str:
+    return os.environ.get("TAUCETI_BASE_BRANCH", "main")
+
+
+def _ci_closure_base(w, sv, c) -> str:
+    """The base branch tip before an owned PR's last fix-ci attempt, or "" if it cannot be closed.
+
+    Only a PR this worker could close later asks its last attempt to merge the base branch."""
+    p = next((x for x in sv.open_prs if x.number == c.pr), None)
+    if (
+        p is None
+        or getattr(c, "foreign_repair_base", "")
+        or getattr(p, "automatic_bump", False)
+        or not sv.owns(p)
+        or getattr(w.gh, "api_jq", None) is None
+    ):
+        return ""
+    try:
+        main = w.gh.api_jq(f"repos/{TAUCETI}/git/ref/heads/{_base_branch()}", ".object.sha")
+    except Exception as error:  # noqa: BLE001 - optional: without it the attempt runs as before
+        log(f"fix-ci #{c.pr}: base branch tip unreadable ({error}); last attempt will not merge it")
+        return ""
+    return main if isinstance(main, str) and re.fullmatch(r"[0-9a-f]{40}", main) else ""
+
+
+def _record_ci_main_merge(w, pr, start, main) -> None:
+    """Record the head a last fix-ci attempt pushed, if it contains the base tip read before launch.
+
+    Only a failure on that head is evidence for closing the PR (`ci_failure_recurred_after_main_merge`)."""
+    from .github_transport import read_context
+
+    record = getattr(w.counters, "record_ci_main_merge", None)
+    if record is None:
+        return
+    try:
+        with read_context(fresh=True, direct=True, retry=False):
+            live = w.gh.pr_view(pr, ["headRefOid", "state"]) or {}
+            head = live.get("headRefOid") or ""
+            if live.get("state") != "OPEN" or not re.fullmatch(r"[0-9a-f]{40}", head) or head == start:
+                return
+            if w.gh.api_jq(f"repos/{TAUCETI}/compare/{main}...{head}", ".status") not in {"ahead", "identical"}:
+                log(f"fix-ci #{pr}: pushed head {head[:12]} does not contain base {main[:12]}; not recorded")
+                return
+    except Exception as error:  # noqa: BLE001 - without a record the PR is never closed automatically
+        log(f"fix-ci #{pr}: could not confirm the base merge ({error}); not recorded")
+        return
+    record(pr, start=start, head=head, main=main)
 
 
 def do_rebase(w, sv, c, opts, bubble) -> int | None:
