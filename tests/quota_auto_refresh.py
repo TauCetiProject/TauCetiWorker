@@ -231,5 +231,54 @@ try:
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
+
+# 7) The cache is keyed by access token, so without help a renewal leaves the next pacing read only the
+#     rate-limited usage endpoint. A refresh stays on the same account, so this worker's own renewal
+#     carries the cached reading to the new token, as of its original fetch time; it never replaces an
+#     entry the new token already has, and skips when the fetcher's lock is busy.
+def fp(token):
+    return tc.Quota._fingerprint(token)
+
+
+def no_usage_request():
+    return patch.object(tc.quota, "_http_get_json", side_effect=AssertionError("usage endpoint asked"))
+
+
+tmp = Path(tempfile.mkdtemp())
+try:
+    quota, src, mirror = setup(tmp)
+    observed = time.time() - 60
+    quota._store_raw("claude", USAGE_OK, fp("stale-access"), observed + 600, observed)
+    with rotates_to("fresh-access"), no_usage_request():
+        prov = quota.claude(renew=True)
+    check("a renewal keeps the cached reading usable, with no usage request", prov.available, True)
+    carried = json.loads(quota._raw_path("claude", fp("fresh-access")).read_text())
+    check(
+        "carried as of its original fetch time", (carried["fp"], carried["fetched_at"]), (fp("fresh-access"), observed)
+    )
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+tmp = Path(tempfile.mkdtemp())
+try:
+    quota, src, mirror = setup(tmp)
+    observed = time.time() - 60
+    quota._store_raw("claude", USAGE_OK, fp("stale-access"), observed + 600, observed)
+    quota._store_raw("claude", USAGE_OK, fp("fresh-access"), observed + 600, observed + 30)
+    quota._carry_claude_reading("stale-access", "fresh-access")
+    check(
+        "an entry the new token already has is kept",
+        json.loads(quota._raw_path("claude", fp("fresh-access")).read_text())["fetched_at"],
+        observed + 30,
+    )
+    quota._raw_path("claude", fp("fresh-access")).unlink()
+    oauth, _ = quota._claude_creds()
+    with quota._try_usage_lock(quota._claude_account_key(oauth)) as held:
+        check("the test holds the fetcher's lock", held, True)
+        check("a busy lock skips the carry", quota._carry_claude_reading("stale-access", "fresh-access"), False)
+    check("so nothing was written", quota._raw_path("claude", fp("fresh-access")).exists(), False)
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
 print("FAIL" if fails else "PASS")
 sys.exit(1 if fails else 0)

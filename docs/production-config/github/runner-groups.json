@@ -1,0 +1,121 @@
+[
+  {
+    "id": 1,
+    "name": "Default",
+    "visibility": "all",
+    "allows_public_repositories": false,
+    "restricted_to_workflows": false,
+    "selected_workflows": [],
+    "default": true,
+    "selected_repositories": null
+  },
+  {
+    "id": 3,
+    "name": "TauCetiFleet",
+    "visibility": "all",
+    "allows_public_repositories": true,
+    "restricted_to_workflows": true,
+    "selected_workflows": [
+      "TauCetiProject/TauCeti/.github/workflows/api-docs.yml@refs/heads/main",
+      "TauCetiProject/TauCeti/.github/workflows/full-lint-label.yml@refs/heads/main",
+      "TauCetiProject/TauCeti/.github/workflows/nightly-verify.yml@refs/heads/main",
+      "TauCetiProject/TauCeti/.github/workflows/pick-runner.yml@refs/heads/main",
+      "TauCetiProject/TauCeti/.github/workflows/pr-build.yml@refs/heads/main",
+      "TauCetiProject/TauCetiTools/.github/workflows/api-docs.yml@refs/heads/main",
+      "TauCetiProject/TauCetiTools/.github/workflows/nightly-verify.yml@refs/heads/main",
+      "TauCetiProject/TauCetiTools/.github/workflows/pr-build.yml@refs/heads/main"
+    ],
+    "default": false,
+    "selected_repositories": null
+  },
+  {
+    "id": 4,
+    "name": "TauCetiRoadmap",
+    "visibility": "selected",
+    "allows_public_repositories": true,
+    "restricted_to_workflows": false,
+    "selected_workflows": [],
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCetiRoadmap"
+    ]
+  },
+  {
+    "id": 6,
+    "name": "TauCetiQueueControl",
+    "visibility": "selected",
+    "allows_public_repositories": true,
+    "restricted_to_workflows": true,
+    "selected_workflows": [
+      "TauCetiProject/TauCeti/.github/workflows/pick-runner.yml@refs/heads/main",
+      "TauCetiProject/TauCeti/.github/workflows/pr-build.yml@refs/heads/main",
+      "TauCetiProject/TauCeti/.github/workflows/publish-lake-cache.yml@refs/heads/main",
+      "TauCetiProject/TauCetiTools/.github/workflows/pr-build.yml@refs/heads/main",
+      "TauCetiProject/TauCetiTools/.github/workflows/publish-lake-cache.yml@refs/heads/main"
+    ],
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCeti"
+    ]
+  },
+  {
+    "id": 7,
+    "name": "TauCetiPRStatus",
+    "visibility": "selected",
+    "allows_public_repositories": true,
+    "restricted_to_workflows": true,
+    "selected_workflows": [
+      "TauCetiProject/TauCeti/.github/workflows/pr-labels.yml@refs/heads/main",
+      "TauCetiProject/TauCeti/.github/workflows/pr-status.yml@refs/heads/main"
+    ],
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCeti"
+    ]
+  },
+  {
+    "id": 8,
+    "name": "TauCetiInfra",
+    "visibility": "selected",
+    "allows_public_repositories": true,
+    "restricted_to_workflows": false,
+    "selected_workflows": [],
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCetiCI",
+      "TauCetiProject/TauCetiFleet",
+      "TauCetiProject/TauCetiTools",
+      "TauCetiProject/TauCetiWorker"
+    ]
+  },
+  {
+    "id": 9,
+    "name": "TauCetiDocs",
+    "visibility": "selected",
+    "allows_public_repositories": true,
+    "restricted_to_workflows": true,
+    "selected_workflows": [
+      "TauCetiProject/TauCeti/.github/workflows/api-docs.yml@refs/heads/main",
+      "TauCetiProject/TauCetiTools/.github/workflows/api-docs.yml@refs/heads/main"
+    ],
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCeti"
+    ]
+  },
+  {
+    "id": 10,
+    "name": "TauCetiNightly",
+    "visibility": "selected",
+    "allows_public_repositories": true,
+    "restricted_to_workflows": true,
+    "selected_workflows": [
+      "TauCetiProject/TauCeti/.github/workflows/nightly-verify-schedule.yml@refs/heads/main",
+      "TauCetiProject/TauCetiTools/.github/workflows/nightly-verify.yml@refs/heads/main"
+    ],
+    "default": false,
+    "selected_repositories": [
+      "TauCetiProject/TauCeti"
+    ]
+  }
+]

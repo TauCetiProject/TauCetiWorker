@@ -1,0 +1,60 @@
+[
+  {
+    "name": "Owners",
+    "description": "",
+    "permission": "owner",
+    "units_map": {
+      "repo.actions": "owner",
+      "repo.code": "owner",
+      "repo.ext_issues": "owner",
+      "repo.ext_wiki": "owner",
+      "repo.issues": "owner",
+      "repo.packages": "owner",
+      "repo.projects": "owner",
+      "repo.pulls": "owner",
+      "repo.releases": "owner",
+      "repo.wiki": "owner"
+    },
+    "includes_all_repositories": true,
+    "can_create_org_repo": true,
+    "repositories": [
+      "TauCetiProject/TauCeti",
+      "TauCetiProject/tauceti-claims"
+    ]
+  },
+  {
+    "name": "claims-writers",
+    "description": "Every login-allowed Forgejo account: code write on TauCetiProject/tauceti-claims only, for refs/tauceti-claims/* leases. Kept by tauceti_queue.forgejo_claims_access; do not edit by hand.",
+    "permission": "write",
+    "units_map": {
+      "repo.code": "write"
+    },
+    "includes_all_repositories": false,
+    "can_create_org_repo": false,
+    "repositories": [
+      "TauCetiProject/tauceti-claims"
+    ]
+  },
+  {
+    "name": "contributor-fleets",
+    "description": "External contributor fleet accounts: Git write for refs/tauceti-claims/* leases. main, tauceti-ci/** and migration/github/** stay protected.",
+    "permission": "read",
+    "units_map": {
+      "repo.actions": "read",
+      "repo.code": "write",
+      "repo.ext_issues": "read",
+      "repo.ext_wiki": "read",
+      "repo.issues": "read",
+      "repo.packages": "read",
+      "repo.projects": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+    },
+    "includes_all_repositories": false,
+    "can_create_org_repo": false,
+    "repositories": [
+      "TauCetiProject/TauCeti"
+    ]
+  }
+]

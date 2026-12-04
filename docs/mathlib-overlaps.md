@@ -73,6 +73,20 @@ callers, and preserves additional functionality. Existing review/fix/CI phases
 maintain the resulting PR. `Fixes #issue` closes the issue on merge. False positives
 can be closed with a concrete explanation.
 
+An open PR carrying the marker holds its issue, with one exception. When every such
+PR is a contributor's, labelled `awaiting-author`, and has gone
+`TAUCETI_OVERLAP_RECLAIM_DAYS` days (default 5; `0` disables) since both its last
+push and its last `awaiting-author` labelling, the issue becomes actionable again.
+A push is dated by the newest of the head commit's check suites, commit dates and
+force pushes; unknown labelling history holds the issue. The worker then opens its
+own repair PR whose body says it supersedes the stalled PR if that one doesn't move
+and credits its author. Just before publishing, the agent rechecks each stalled PR's
+head and labels and stops if its author has resumed. It never comments on, edits, or closes the contributor's PR. PRs by the
+worker's own account or a GitHub App never count as stalled; their own fix phases
+tend them. Any holder that is not stalled keeps the issue held, so a push to the
+contributor's PR stops a pending reclaim, and the reclaiming PR itself holds the
+issue afterwards.
+
 ## Calibration
 
 Scan conversations, batch manifests, results, and metrics live under

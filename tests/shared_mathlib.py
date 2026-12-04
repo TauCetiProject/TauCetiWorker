@@ -1472,6 +1472,24 @@ class VersionCapTests(unittest.TestCase):
         s.set_round_purpose(repo)
         self.assertEqual(s._purpose(repo), {})
 
+    def test_rebase_round_on_an_automatic_bump_keeps_the_bumps_mathlib(self):
+        # Merging main into a bump keeps the bump's pin, so main's Mathlib would leave lake-guard
+        # refusing every build of the merged tree.
+        repo = self.repo_with_main("c" * 40)
+        self.manifest(repo, "b" * 40)  # the bump's newer pin, not in main's history
+        branch_manifest = (repo / "lake-manifest.json").read_bytes()
+        self.addCleanup(s.set_round_purpose, None)
+        s.set_round_purpose(repo, rebase=True, bump=True)
+        with s.rebase_target(repo, {"TAUCETI_SHARED_MATHLIB_ROOT": str(self.pool)}) as restore:
+            self.assertEqual((repo / "lake-manifest.json").read_bytes(), branch_manifest)
+            self.assertEqual((repo / "lean-toolchain").read_text(), "old-toolchain\n")
+            self.assertFalse((repo / "lakefile.toml").exists())
+            restore()
+        s.set_round_purpose(repo, rebase=True)
+        with s.rebase_target(repo, {"TAUCETI_SHARED_MATHLIB_ROOT": str(self.pool)}):
+            self.assertEqual(s._manifest_pin((repo / "lake-manifest.json").read_text()), "c" * 40)
+        self.assertEqual((repo / "lake-manifest.json").read_bytes(), branch_manifest)
+
     def test_repair_round_moves_to_mains_mathlib_only_when_its_pin_is_refused(self):
         main_pin = "c" * 40
         repo = self.repo_with_main(main_pin)

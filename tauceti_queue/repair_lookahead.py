@@ -258,12 +258,15 @@ class Lookahead:
         elif packages.is_dir() or packages.is_symlink():
             repair.link_shared_packages(path, packages.resolve())
         if self.cfg.worker_audits:
+            from tauceti_queue import repair_task
+
             repair_audit.write_settings(
                 path,
                 base=self.task.validation_base,
                 tools_root=self.cfg.root / repair_audit.TOOLS_DIR,
                 lake=tuple(self.cfg.lake),
                 policy_commit=self.task.extra.get("policy_commit"),
+                priority=repair_task.heavy_check_priority(self.task),
             )
         return path
 

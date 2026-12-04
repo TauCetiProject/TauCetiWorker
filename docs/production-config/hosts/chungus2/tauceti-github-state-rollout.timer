@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the authorized GitHub state rollout observation window
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+Unit=tauceti-github-state-rollout.service
+
+[Install]
+WantedBy=timers.target

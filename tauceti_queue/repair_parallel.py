@@ -812,12 +812,15 @@ def repair_groups(
         if ownership is not None and hasattr(ownership, "members"):
             repair_context.write_files(ownership, path)
         repair_tools.write_build_script(path / repair_tools.TOOLS_DIR, lock=lock)
+        from tauceti_queue.repair_task import heavy_check_priority
+
         repair_audit.write_settings(
             path,
             base=base,
             tools_root=cfg.root / repair_audit.TOOLS_DIR,
             lake=tuple(cfg.lake),
             policy_commit=task.extra.get("policy_commit"),
+            priority=heavy_check_priority(task),
         )
         group.worktree = str(path)
         return path
@@ -948,6 +951,8 @@ def repair_groups(
                     if stream is not None:
                         record["stream_publication"] = stream.stop()
                 if build["rc"] == 0 and getattr(cfg, "worker_audits", False) and task.kind == "repair":
+                    from tauceti_queue.repair_task import heavy_check_priority
+
                     # Staging's audits and lints over the green build, still under the lock.
                     checks = repair_audit.check(
                         worktree,
@@ -958,6 +963,7 @@ def repair_groups(
                         lake=tuple(cfg.lake),
                         timeout=cfg.build_timeout,
                         cancel=cancel,
+                        priority=heavy_check_priority(task),
                     )
                     record["checks"] = {k: v for k, v in checks.items() if k != "diagnostics"}
                     check_findings = checks["diagnostics"]
