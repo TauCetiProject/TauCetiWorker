@@ -65,6 +65,17 @@ CHANGED_LINT_MODULE_LIMIT = 1500
 # could matter: past either limit the verification carries on as without it.
 EARLY_LINT_TIMEOUT_SECONDS = 300
 EARLY_LINT_LOCK_WAIT_SECONDS = 120
+# The early lint imports the whole library, as the whole-library lint does, and still lints only its
+# scope (``lint-env.sh``'s ``LINT_IMPORT_ALL``, TauCetiTools #457; `lint_env_imports_all`). Some verdicts
+# depend on the imports: a `simpNF` or `checkType` check that stops at its heartbeat limit with every
+# module's instances and simp lemmas loaded passes in the scope's own closure. Every finding the early
+# lint missed in tasks 1972 and 1982 (4 Dec 2026) was one: `simpNF` "(deterministic) timeout at
+# `typeclass`" on 3 lemmas in 1972's changed modules and on `inverseCartier_units_inv_smul_ι_D` in 1982's,
+# each costing one more 15-minute verification. A whole-library import needs about one whole-library lint
+# shard's memory (the two shards peaked at 88 GB together, against 12.8 GB for 1982's early lint), which
+# the heavy-check lock already allows for. A pin without the variable lints in the scope's closure.
+IMPORT_ALL_VARIABLE = "LINT_IMPORT_ALL"
+IMPORTED_ALL = re.compile(r"^lint-env: linting \d+ selected module\(s\) with all \d+ modules imported\.$", re.M)
 # The early lint also takes unchanged modules near a changed module that adds a simp attribute: those
 # within this many project import steps of it that declare simp lemmas themselves (`lint_neighbours`).
 # A new simp lemma takes an older one out of simp normal form in the modules it builds on, which the
@@ -1380,6 +1391,14 @@ def _check(
     return record
 
 
+def lint_env_imports_all(scripts: Path) -> bool:
+    """Whether the pinned ``lint-env.sh`` takes ``LINT_IMPORT_ALL`` (TauCetiTools #457); an older one ignores it."""
+    try:
+        return IMPORT_ALL_VARIABLE in (scripts / "lint-env.sh").read_text(errors="replace")
+    except OSError:
+        return False
+
+
 def early_lint(
     worktree: Path,
     env: dict,
@@ -1395,8 +1414,10 @@ def early_lint(
     lock), run together before the audit so their findings reach the agent minutes sooner:
 
     - the environment lint over the modules changed since ``base`` and their `lint_neighbours`
-      (`check`'s first-stage lint, widened): typically ``simpNF``, one member's new simp lemma taking
-      another lemma out of simp normal form, which compiles. Its record is ``lint``;
+      (`check`'s first-stage lint, widened), with the whole library imported when the pin can
+      (`IMPORT_ALL_VARIABLE`): typically ``simpNF``, one member's new simp lemma taking another lemma
+      out of simp normal form, or a heartbeat timeout only the whole library's imports cause, which
+      compiles. Its record is ``lint``, with ``imported_all`` when the lint said it imported everything;
     - the whole-library duplicate-declaration check (``audit-driver --duplicates-only``, as staging's
       sandbox build runs it): two members declaring one name in different modules compiles, and only the
       audit's joint import of the whole library rejects it (batch 1514, 4 Dec 2026). Its record is
@@ -1440,11 +1461,14 @@ def early_lint(
             scope_file.write_text("".join(m + "\n" for m in sorted([*modules, *neighbours])))
             sealed = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-changed", scope_file)
             record["lint_inputs_sealed"] = sealed is not None
+            import_all = lint_env_imports_all(scripts)
+            record["lint_import_all"] = import_all
             lint_env = {
                 "TAUCETI_PROJECT_ROOT": worktree,
                 "TAUCETI_TRUSTED_SCRIPTS": scripts,
                 "LINT_CHANGED_ONLY": "1",
                 "LINT_ONLY_MODULES": scope_file,
+                **({IMPORT_ALL_VARIABLE: "1"} if import_all else {}),
                 "LINT_SHARDS": "1" if repair_sandbox.disabled() else LINT_SHARDS,
                 "TAUCETI_LINT_PROFILE": env.get("TAUCETI_LINT_PROFILE", "0"),
                 **({"LINT_ENV_INPUTS": sealed} if sealed is not None else {}),
@@ -1492,6 +1516,8 @@ def early_lint(
             found = findings_of(kind, label, run)
             mine = [f for f in found if f.get("module")]
             part = {k: v for k, v in run.items() if k != "output"} | {"status": "passed", "findings": len(mine)}
+            if name == "lint":
+                part["imported_all"] = IMPORTED_ALL.search(run.get("output") or "") is not None
             if run["rc"] == 124:
                 part.update(status="unavailable", reason=f"did not finish within {EARLY_LINT_TIMEOUT_SECONDS}s")
             elif name == "lint" and driver_failure(run, found):

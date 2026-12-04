@@ -648,6 +648,8 @@ for name, text in (
 # it printed any (with ``--duplicates-only`` it logs to ``duplicates-runs.log`` instead of ``audit-runs.log``); ``lint-env.sh`` records its scope (also appended to ``lint-runs.log``) and does the same with ``lint-findings``,
 # printing ``lint-driver-failure`` and failing on every changed-only run while that file exists. ``lint-style.sh``
 # and ``lint-dot-notation.py`` print ``$STUB_DIR/style-findings`` and ``$STUB_DIR/dot-notation-findings``.
+# ``lint-env.sh`` also logs ``LINT_CHANGED_ONLY LINT_IMPORT_ALL`` to ``lint-import-all.log`` and, given
+# ``LINT_IMPORT_ALL=1``, prints the line the real script prints when it imports the whole library.
 
 TOOLS_MAIN = r"""
 import shutil, sys
@@ -730,6 +732,9 @@ TOOLS_SCRIPTS = {
         'else find TauCeti -name "*.lean" | sort | sed "s|/|.|g;s|.lean$||" > "$STUB_DIR/lint-scope.txt"; fi\n'
         'echo "${LINT_CHANGED_ONLY:-0}" $(cat "$STUB_DIR/lint-scope.txt") >> "$STUB_DIR/lint-runs.log"\n'
         'echo "${LINT_SHARDS:-unset}" >> "$STUB_DIR/lint-shards.log"\n'
+        'echo "${LINT_CHANGED_ONLY:-0} ${LINT_IMPORT_ALL:-unset}" >> "$STUB_DIR/lint-import-all.log"\n'
+        'if [ "${LINT_IMPORT_ALL:-0}" = 1 ]; then echo "lint-env: linting $(wc -l < "$STUB_DIR/lint-scope.txt") '
+        'selected module(s) with all 4 modules imported."; fi\n'
         'test -x "$LINT_DRIVER_EXE" || { echo "LINT-ENV: FAIL no driver"; exit 1; }\n'
         'if [ "${LINT_CHANGED_ONLY:-0}" = 1 ] && [ -f "$STUB_DIR/lint-driver-failure" ]; then '
         'cat "$STUB_DIR/lint-driver-failure"; exit 1; fi\n'
@@ -7409,6 +7414,13 @@ class WorkerAudits(Fixture):
         self.assertEqual(len((self.stub_dir / "duplicates-runs.log").read_text().splitlines()), 2)
         self.assertEqual((early["duplicates"]["status"], again["duplicates"]["status"]), ("passed", "passed"))
         self.assertEqual((self.stub_dir / "lint-sealed.log").read_text().split(), ["sealed"] * 4)
+        # The early lints import the whole library; the checks' own two stages are unchanged.
+        self.assertEqual(
+            (self.stub_dir / "lint-import-all.log").read_text().splitlines(), ["1 1", "1 1", "1 unset", "0 unset"]
+        )
+        self.assertEqual((early["lint"]["imported_all"], again["lint"]["imported_all"]), (True, True))
+        self.assertIn("with the whole library imported as in staging's lint, and the audit's", prompt)
+        self.assertIn("`check-findings` imports only the modules it lints", prompt)
         lints = [c["argv"] for c in self.bwrap_calls() if any(a.endswith("/lint-env.sh") for a in c["argv"])]
         early_scripts = lints[0][-1]
         self.assertIn(f"/{repair_audit.VERIFIER_DIR}/early-lint-", early_scripts)
@@ -7643,6 +7655,54 @@ class WorkerAudits(Fixture):
             (self.stub_dir / "lint-runs.log").read_text().splitlines(),
             ["1 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two"],
         )
+
+    def test_the_early_lint_imports_the_whole_library_when_the_pin_can(self):
+        """Tasks 1972 and 1982: `simpNF` typeclass timeouts that only the whole library's imports cause."""
+        worktree = self.root / "wt"
+        repair.create_worktree(self.content.clone, self.content.tip, worktree)
+        record = repair_audit.early_lint(
+            worktree,
+            repair.lake_env(self.config().root),
+            base=self.content.base,
+            tools_root=self.root / "tools",
+            logdir=self.root / "logs",
+        )
+        self.assertEqual(record["status"], "passed", record)
+        self.assertIs(record["lint_import_all"], True)
+        self.assertIs(record["lint"]["imported_all"], True)
+        self.assertEqual((self.stub_dir / "lint-import-all.log").read_text().splitlines(), ["1 1"])
+        self.assertIn("with all 4 modules imported", (self.root / "logs/early-lint-env.log").read_text())
+
+    def test_an_older_pin_lints_the_early_scope_in_its_own_closure(self):
+        worktree = self.root / "wt"
+        repair.create_worktree(self.content.clone, self.content.tip, worktree)
+        self.simp_nf_finding()
+        with patch.object(repair_audit, "lint_env_imports_all", return_value=False):
+            record = repair_audit.early_lint(
+                worktree,
+                repair.lake_env(self.config().root),
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+            )
+        self.assertEqual((record["status"], record["findings"]), ("failed", 1), record)
+        self.assertIs(record["lint_import_all"], False)
+        self.assertIs(record["lint"]["imported_all"], False)
+        self.assertEqual((self.stub_dir / "lint-import-all.log").read_text().splitlines(), ["1 unset"])
+        prompt = repair.early_lint_prompt(
+            repair.findings_from_diagnostics(record["diagnostics"]), [], self.content.clone, base=self.content.base
+        )
+        self.assertIn("that those adding simp lemmas import, and the audit's", prompt)
+        self.assertNotIn("whole library imported", prompt)
+
+    def test_lint_env_imports_all_reads_the_pinned_script(self):
+        scripts = self.root / "pin"
+        scripts.mkdir()
+        self.assertFalse(repair_audit.lint_env_imports_all(scripts))
+        (scripts / "lint-env.sh").write_text('ONLY_MODULES="${LINT_ONLY_MODULES:-}"\n')
+        self.assertFalse(repair_audit.lint_env_imports_all(scripts))
+        (scripts / "lint-env.sh").write_text('IMPORT_ALL="${LINT_IMPORT_ALL:-0}"\n')
+        self.assertTrue(repair_audit.lint_env_imports_all(scripts))
 
     def test_lint_neighbours_follow_imports_from_modules_that_add_simp_lemmas(self):
         """Task 1964: a new simp lemma broke simp lemmas one and two imports away, in unchanged modules."""

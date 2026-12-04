@@ -680,8 +680,14 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    (`repair_audit.early_lint`, `verify(early=True)`; ref 330, item 2): the changed-only lint once more,
    widened to the unchanged modules with simp lemmas within `EARLY_LINT_NEIGHBOUR_DEPTH` (2) project
    import steps of a changed module whose diff adds a simp attribute (`lint_neighbours`, up to
-   `CHANGED_LINT_MODULE_LIMIT` modules in all, nearest first), and the whole-library
+   `CHANGED_LINT_MODULE_LIMIT` modules in all, nearest first) and run with the whole library imported
+   (`LINT_IMPORT_ALL=1`, TauCetiTools #457, when the pin's `lint-env.sh` takes it), and the whole-library
    duplicate-declaration check (`audit-driver --duplicates-only`, its log `early-duplicates.log`).
+   The whole-library import matters because some verdicts depend on it: every finding the early lint
+   missed in tasks 1972 and 1982 (4 Dec 2026) was a `simpNF` or `checkType` heartbeat timeout
+   (`(deterministic) timeout at typeclass` or `whnf`) that the scope's own import closure does not
+   reach, so it passed there and failed the final lint. The early-lint prompt also tells the agent
+   that `check-findings`, which imports only the modules it lints, can pass such a finding.
    Cross-member `simpNF` findings and a name two members declare in different modules compile, so the
    streaming build never shows them: 5 of 9 prepares on 3 and 4 Dec 2026 failed their first
    verification on such lint findings, each costing about 8 minutes, and batch 1514's prepare (task
@@ -690,11 +696,13 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    to the agent's own session (`repair.early_lint_prompt`, with `check-findings` retargeted at them),
    and the verification starts again; at most `EARLY_LINT_HANDOFFS` (2) times per task, after which it
    runs as before. It takes the heavy-check lock but waits at most `EARLY_LINT_LOCK_WAIT_SECONDS`
-   (120) for it and stops the lint after `EARLY_LINT_TIMEOUT_SECONDS` (300; it took 24 to 40 s and
-   10 to 14 GB on tauchonki2). It fails open: a busy lock, a timeout, a driver failure, no changed
+   (120) for it and stops the lint after `EARLY_LINT_TIMEOUT_SECONDS` (300; in its own closure it took
+   24 to 75 s and 10 to 14 GB on tauchonki2; with the whole library imported it needs about one
+   whole-library lint shard's memory, the two shards together peaking at 88 GB). It fails open: a busy lock, a timeout, a driver failure, no changed
    module, too many or any error leaves that check `unavailable` with a `reason`, and the checks run
    exactly as without it. Each run is in the outcome's `early_lint` list, with its tip, the `lint` and
-   `duplicates` records, `modules` and `neighbour_modules`, and the lint's log is
+   `duplicates` records (the `lint` record's `imported_all` is true when the lint said it imported every
+   module), `lint_import_all`, `modules` and `neighbour_modules`, and the lint's log is
    `early-lint-env.log`. The checks' own changed-only and whole-library lints are unchanged and stay
    authoritative. Beside the changed-only lint, the
    first round also runs the whole-library lint's docstring scan and `@[nolint]` ratchet

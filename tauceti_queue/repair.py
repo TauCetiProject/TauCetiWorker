@@ -2541,17 +2541,20 @@ def audit_finding_lines(findings: dict, chain: list[ChainCommit], clone: Path) -
     return lines
 
 
-def early_lint_prompt(findings: dict, chain: list[ChainCommit], clone: Path, *, base: str) -> str:
+def early_lint_prompt(
+    findings: dict, chain: list[ChainCommit], clone: Path, *, base: str, whole_library: bool = False
+) -> str:
     """The follow-up turn, in the agent's own session, with the early checks' findings
     (`repair_audit.early_lint`): the chain builds, but the environment lint over the changed modules and
-    their neighbours, or the whole-library duplicate-declaration check, reports these, so the worker's full
-    verification would fail on them."""
+    their neighbours (with the whole library imported when ``whole_library``), or the whole-library
+    duplicate-declaration check, reports these, so the worker's full verification would fail on them."""
     lint = findings["lint"]["findings"] or findings["lint"]["report"]
     audit = audit_finding_lines(findings, chain, clone)
+    imported = ", with the whole library imported as in staging's lint," if whole_library else ","
     lines = [
         "The worker built the whole library from your chain, and it builds. Before its full verification, it ran "
         "two quick checks: staging's environment lint (`#lint`) on the modules this chain changes and the "
-        "unchanged modules with simp lemmas that those adding simp lemmas import, and the audit's "
+        f"unchanged modules with simp lemmas that those adding simp lemmas import{imported} and the audit's "
         "duplicate-declaration check over the whole library. They report these findings:",
         "",
     ]
@@ -2573,6 +2576,12 @@ def early_lint_prompt(findings: dict, chain: list[ChainCommit], clone: Path, *, 
         "trailers, and append a concise explanation to each message whose content you change. They are also "
         f"appended to `{LISTINGS_DIR}/errors.jsonl`, and `{LISTINGS_DIR}/check-findings` now runs these checks "
         "on their modules and the modules you edit.",
+        "",
+        "A lint finding that says `LINTER FAILED` with a `(deterministic) timeout` (for example at `typeclass` "
+        "or `whnf`) depends on what else is imported: with the whole library loaded there are more instances "
+        "and simp lemmas to try. `check-findings` imports only the modules it lints, so it can pass such a "
+        "declaration that the whole-library lint still rejects; remove the cause (the costly instance search, "
+        "unfolding or simp set) rather than relying on that pass.",
         "",
         f"Then return your summary, with HEAD (detached) at the chain tip, still a linear chain on `{base[:12]}`, "
         "and a clean working tree. The worker runs its full verification next, the whole-library lint included.",
