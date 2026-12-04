@@ -13,7 +13,9 @@ import random
 import shlex
 import subprocess
 import sys
+import tempfile
 import textwrap
+import threading
 import time
 import tomllib
 import urllib.error
@@ -623,6 +625,29 @@ def _claude_readings(payload: dict, now: float | None = None) -> list[Reading]:
 # How long a Claude agent's stream reuses one look at the paced credential before checking again for a
 # renewed token. A macOS Keychain read is a subprocess, too costly for every rate_limit_event.
 CLAUDE_STREAM_CREDS_RECHECK_S = 60
+
+
+# A probe call: one minimal model request made only while the usage endpoint is rate-limited and no
+# usable reading exists, so the agent's own rate_limit_event can supply a fresh one. Bounded per account.
+CLAUDE_PROBE_INTERVAL_S = 15 * 60
+CLAUDE_PROBE_TIMEOUT_S = 120
+CLAUDE_PROBE_MODEL = "claude-haiku-5-5"
+CLAUDE_PROBE_PROMPT = "Reply with OK only."
+
+
+def claude_probe_due(prov: Provider | None) -> bool:
+    """Whether this Claude verdict is one a probe call can answer: no usable reading at all because the
+    usage endpoint is cooling down after HTTP 429. Not a rejected credential, a known exhaustion (its
+    windows are still reported) or a model refusal: those keep their own handling."""
+    return bool(
+        prov is not None
+        and prov.name == "claude"
+        and not prov.available
+        and prov.rate_limited
+        and prov.telemetry_unavailable
+        and not prov.windows
+        and not prov.model_refusal
+    )
 
 
 def _claude_stream_payload(windows: object, observed_at: float) -> dict | None:
@@ -1739,6 +1764,78 @@ class Quota:
                         ):
                             new["utilization"] = max(new["utilization"], old.used)
             return self._store_raw("claude", payload, fp, valid_until, observed_at, source="claude-stream")
+
+    def probe_claude_usage(self, env: dict | None = None) -> bool:
+        """Take a fresh Claude usage reading from one minimal model call, while the usage endpoint is
+        rate-limited and no usable reading exists (claude_probe_due), instead of idling until its
+        Retry-After. Returns whether a reading newer than the call was stored.
+
+        A 429 from the usage endpoint refuses telemetry, not work, and recovery used to wait on the same
+        endpoint (often about two hours). The call is an ordinary `claude -p` turn on the cheapest model
+        with no tools; its rate_limit_event goes through run_agent_proc's stream hook and
+        note_claude_stream_windows, so every rule for stream readings applies (paced credential only,
+        live reset clocks, never lowering a window, never after a 401). It makes no usage-endpoint
+        request itself. A refusal of the call is recorded as a model refusal, which is better evidence
+        than the 429. Pacing then decides on that reading exactly as on any other.
+
+        At most one call per account every CLAUDE_PROBE_INTERVAL_S, recorded beside the cooldown under
+        the fetcher's lock (never waited for), so sibling workers do not all probe. Never raises."""
+        try:
+            env = dict(os.environ if env is None else env)
+            if env.get("TAUCETI_CLAUDE_BILLING") == "api":
+                return False  # an API key has no subscription windows to read
+            identity = self.claude_stream_identity(env)
+            if not identity:
+                return False
+            fp, account = identity
+            started = time.time()
+            with self._try_usage_lock(account) as held:
+                if not held:
+                    return False
+                marker = self._usage_dir("claude") / f"probe-claude-{self._fingerprint(account)}.json"
+                last = _read_json_file(marker)
+                at = last.get("at") if isinstance(last, dict) else None
+                if _finite_num(at) and 0 <= started - at < CLAUDE_PROBE_INTERVAL_S:
+                    return False
+                _write_json_atomic(marker, {"at": started})  # unrecorded, probes would be unbounded
+            from .agents import run_agent_proc, shlex_split
+            from .constants import CLAUDE_CMD
+
+            env.pop("ANTHROPIC_API_KEY", None)  # bill the subscription whose windows are being read
+            model = os.environ.get("TAUCETI_CLAUDE_PROBE_MODEL") or CLAUDE_PROBE_MODEL
+            argv = [*(shlex_split(CLAUDE_CMD) or ["claude"]), "-p", CLAUDE_PROBE_PROMPT]
+            argv += ["--output-format", "stream-json", "--verbose", "--max-turns", "1", "--model", model]
+            argv += ["--disable-slash-commands"]
+            cancel = threading.Event()
+            timer = threading.Timer(CLAUDE_PROBE_TIMEOUT_S, cancel.set)
+            timer.daemon = True
+            logdir = Path(getattr(self.cfg, "logdir", None) or self.cache_dir)
+            log("claude quota: usage endpoint rate-limited with no reading; taking one from a probe call")
+            try:
+                with tempfile.TemporaryDirectory(prefix="tauceti-claude-probe-") as cwd:
+                    timer.start()
+                    run_agent_proc(
+                        argv,
+                        env=env,
+                        cwd=Path(cwd),
+                        logdir=logdir,
+                        label="quota-probe-claude",
+                        provider="claude",
+                        cancel_event=cancel,
+                        quota_cfg=self.cfg,
+                    )
+            finally:
+                timer.cancel()
+            entry = _read_json_file(self._raw_path("claude", fp))
+            return (
+                isinstance(entry, dict)
+                and entry.get("fp") == fp
+                and _finite_num(entry.get("fetched_at"))
+                and entry["fetched_at"] >= started
+            )
+        except Exception as e:
+            log(f"claude quota: probe call failed ({type(e).__name__}); waiting for the usage endpoint")
+            return False
 
     def _model_refusal_path(self, provider: str, credential: str) -> Path:
         return self._usage_dir(provider) / f"model-refusal-{provider}-{self._fingerprint(credential)}.json"

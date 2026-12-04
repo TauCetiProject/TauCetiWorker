@@ -32,7 +32,15 @@ from .constants import (
 from .fleet_capacity import admission_reason as fleet_admission_reason
 from .github import github_budget
 from .github_state import enabled as github_state_enabled
-from .quota import Provider, Quota, _hours, _unavail_reason, claude_usage_credentials, quota_line
+from .quota import (
+    Provider,
+    Quota,
+    _hours,
+    _unavail_reason,
+    claude_probe_due,
+    claude_usage_credentials,
+    quota_line,
+)
 from .quota_wait import QuotaWait
 from .round import run_round_subprocess
 from .runtime_status import report_runtime, runtime_snapshot
@@ -194,6 +202,11 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                 model = agent
             else:
                 model, snap = choose_model(cfg, agent, quota_cmd, refresh=True, renew=True, _wait=quota_wait)
+                if model is None and claude_probe_due(snap.get("claude")) and _probe_claude(cfg):
+                    # The usage endpoint refused telemetry, not work: a fresh reading from the probe call
+                    # decides now, instead of idling until its Retry-After. Bounded per account.
+                    log("quota: claude reading recorded from a probe call; rechecking")
+                    continue
                 if model is None:
                     # Wake for whichever provider can change first. An idle/unknown alternative may
                     # become usable at the next poll, so another provider's distant reset or long
@@ -498,6 +511,15 @@ def choose_model(
     if _wait:
         _wait.selected(quota, result[1], baseline, _recheck_in)
     return result
+
+
+def _probe_claude(cfg: Config) -> bool:
+    """Quota.probe_claude_usage, which never raises, behind a constructor that must not either."""
+    try:
+        return Quota(cfg).probe_claude_usage()
+    except Exception as e:
+        log(f"claude quota: probe call unavailable ({type(e).__name__}); waiting for the usage endpoint")
+        return False
 
 
 def _wait_for_quota(wait: QuotaWait, nap: float, quota_cmd: str | None):
