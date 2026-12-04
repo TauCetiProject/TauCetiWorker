@@ -7688,6 +7688,19 @@ class WorkerAudits(Fixture):
             repair_audit.lint_neighbours(repo, "0" * 40, changed, 10)
         with patch.object(repair_audit, "NEIGHBOUR_SECONDS", -1), self.assertRaises(repair_audit.Unavailable):
             repair_audit.lint_neighbours(repo, base, changed, 10)
+        # A git that stays silent is stopped at the deadline.
+        slow = self.root / "slow-git"
+        slow.mkdir()
+        (slow / "git").write_text("#!/bin/sh\nexec sleep 30\n")
+        (slow / "git").chmod(0o755)
+        started = time.monotonic()
+        with (
+            patch.dict(os.environ, {"PATH": f"{slow}{os.pathsep}{os.environ['PATH']}"}),
+            patch.object(repair_audit, "NEIGHBOUR_SECONDS", 0.3),
+            self.assertRaises(repair_audit.Unavailable),
+        ):
+            repair_audit.lint_neighbours(repo, base, changed, 10)
+        self.assertLess(time.monotonic() - started, 10)
         # Bounded reads of the candidate's diff and sources.
         with patch.object(repair_audit, "NEIGHBOUR_DIFF_BYTES", 64), self.assertRaises(repair_audit.Unavailable):
             repair_audit.lint_neighbours(repo, base, changed, 10)

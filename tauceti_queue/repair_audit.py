@@ -958,6 +958,10 @@ def _simp_seeds(worktree: Path, base: str, changed: set[str], deadline: float) -
     read = 0
     try:
         with tempfile.TemporaryFile() as stderr, subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=stderr) as proc:
+            # A git that stays silent past the deadline is killed, which ends the reads below.
+            watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), proc.kill)
+            watchdog.daemon = True
+            watchdog.start()
             try:
                 current = None
                 while chunk := proc.stdout.readline(NEIGHBOUR_LINE_BYTES):
@@ -975,9 +979,12 @@ def _simp_seeds(worktree: Path, base: str, changed: set[str], deadline: float) -
                         if has_simp_attribute(line[1:]):
                             seeds.add(current)
             finally:
+                watchdog.cancel()
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait()
+            if time.monotonic() > deadline:
+                raise Unavailable(f"the lint neighbours: git diff took over {NEIGHBOUR_SECONDS}s")
             if proc.returncode != 0:
                 stderr.seek(0)
                 message = _tail(stderr.read(1 << 16).decode(errors="replace"))
