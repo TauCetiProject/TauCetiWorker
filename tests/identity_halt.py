@@ -724,7 +724,14 @@ class ForgejoHaltTests(unittest.TestCase):
             self.assertIn("password=forgejo-test-token\n", fill.stdout, fill.stderr)
             self.assertEqual(load_source().api._token, "forgejo-test-token")
             copy = Path(os.environ["TAUCETI_FORGEJO_TOKEN_FILE"])
+            # The source's own `gh` subprocesses read the same verified copy, not the operator's file.
+            from tauceti_worker import source_cli
+
+            with patch.object(source_cli.subprocess, "run") as run:
+                worker_sources.current()._gh(["pr", "list"])
+            self.assertEqual(run.call_args.kwargs["env"]["TAUCETI_FORGEJO_TOKEN_FILE"], str(copy))
         self.assertFalse(copy.exists())
+        self.assertEqual(source.token_file, token)
 
     def test_the_verified_copy_is_readable_under_group_writable_worker_state(self):
         from tauceti_worker import worker_sources

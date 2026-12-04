@@ -302,12 +302,13 @@ def activate(source, cfg):
         raise halt
     original = dict(os.environ)
     marker = _selected.set(source)
-    token_file = source.token_file
+    operator_file = token_file = source.token_file
     try:
         if expected is not None and source.token_file is not None:
             # Git's helper and source subprocesses read their token file on each use. Give them the
-            # token verified above, so a file replaced during the round is never presented.
-            token_file = _verified_token_copy(source.api._token)
+            # token verified above, so a file replaced during the round is never presented; the
+            # source's own `gh` subprocesses (source_cli.execute) read `source.token_file`.
+            token_file = source.token_file = _verified_token_copy(source.api._token)
         directory = cfg.state / "bin"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         real_gh = original.get("TAUCETI_REAL_GH") or shutil.which("gh")
@@ -363,7 +364,8 @@ def activate(source, cfg):
         os.environ.clear()
         os.environ.update(original)
         _selected.reset(marker)
-        if token_file != source.token_file:
+        source.token_file = operator_file
+        if token_file != operator_file:
             shutil.rmtree(token_file.parent, ignore_errors=True)
 
 
