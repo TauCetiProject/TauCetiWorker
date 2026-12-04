@@ -7126,6 +7126,12 @@ class WorkerAudits(Fixture):
         prompt = self.agent_calls()[-1]["prompt"]
         self.assertIn(tip[:12], prompt)
         self.assertIn("unused argument", prompt)
+        # The retained chain compiled: its lint fix turn gets the Lean limit, the first repair turn did not.
+        self.assertIsNone(self.agent_calls()[0]["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"])
+        self.assertEqual(
+            self.agent_calls()[-1]["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"], str(repair.FIX_LEAN_LIMIT_SECONDS)
+        )
+        self.assertIn(repair.fix_lean_limit_note(repair.FIX_LEAN_LIMIT_SECONDS), prompt)
 
     def test_submission_preflight_failure_defers_before_inference(self):
         cfg = self.config()

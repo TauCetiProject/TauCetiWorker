@@ -273,7 +273,9 @@ def elaboration(name: str, args: list[str]) -> bool:
     if name != "lake":
         return False
     skip = False
-    for arg in args:
+    for index, arg in enumerate(args):
+        if index == 0 and arg.startswith("+"):  # elan's toolchain selector, `lake +leanprover/lean4:v4 env`
+            continue
         if skip:
             skip = False
             continue

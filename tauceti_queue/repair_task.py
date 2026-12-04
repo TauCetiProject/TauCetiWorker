@@ -3745,6 +3745,11 @@ def _run_task(
             if continuation
             else None
         )
+        # The next agent turn fixes lint or audit findings of a chain that builds: a retained checkpoint's,
+        # or a verification's that built the chain and failed only on them.
+        built_fix = bool(continuation) and bool(cfg.fix_lean_limit)
+        if built_fix and feedback:
+            feedback += "\n\n" + repair.fix_lean_limit_note(cfg.fix_lean_limit)
         pushed: str | None = state.record.get("pushed_tip") if pending_delivery else None
         attempt = 0
         validation_retries = 0
@@ -3753,8 +3758,6 @@ def _run_task(
         resubmit = False
         early_handoffs = 0
         early_prompt: str | None = None  # the early lint's findings, for the agent's own session
-        # The next agent turn fixes a verification that built the chain and failed only on lint or audit.
-        built_fix = False
         agent_records: list[dict] = list(outcome.get("agent", []))
         agent = {"status": "ok"}
         if parallel_check_task(task) and not pending_delivery:
