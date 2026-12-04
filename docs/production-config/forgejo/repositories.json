@@ -1,0 +1,40 @@
+{
+  "TauCetiProject/TauCeti": {
+    "has_actions": false,
+    "has_issues": true,
+    "has_pull_requests": true,
+    "has_wiki": true,
+    "has_projects": true,
+    "has_releases": true,
+    "has_packages": true,
+    "private": false,
+    "archived": false,
+    "default_branch": "main",
+    "allow_merge_commits": true,
+    "allow_rebase": true,
+    "allow_squash_merge": true,
+    "allow_fast_forward_only_merge": true,
+    "collaborators": {
+      "tauceti-mirror-reader": "read",
+      "tauceti-main-sync": "write",
+      "tauceti-ai-for-science": "write"
+    }
+  },
+  "TauCetiProject/tauceti-claims": {
+    "has_actions": false,
+    "has_issues": true,
+    "has_pull_requests": true,
+    "has_wiki": true,
+    "has_projects": true,
+    "has_releases": true,
+    "has_packages": true,
+    "private": false,
+    "archived": false,
+    "default_branch": "main",
+    "allow_merge_commits": true,
+    "allow_rebase": true,
+    "allow_squash_merge": true,
+    "allow_fast_forward_only_merge": true,
+    "collaborators": {}
+  }
+}

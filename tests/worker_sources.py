@@ -2012,7 +2012,7 @@ ci="one/project"
         self.assertTrue(work.is_dir())
         self.assertEqual(json.loads(receipt.read_text())["threads"][0]["body"], "paid finding")
         receipt.write_text(json.dumps(dict(state="published")))
-        with patch("tauceti_worker.live_use.live_users", return_value=[]):
+        with patch("tauceti_worker.live_use.process_references", return_value=[]):
             collect_review_scratch(self.cfg, fresh_report())
         self.assertFalse(work.exists())
 
