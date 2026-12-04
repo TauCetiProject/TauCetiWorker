@@ -11,9 +11,11 @@ import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -3208,16 +3210,19 @@ class _ProgressClaim:
     `progress-report/<roadmap>` from then on, so the next worker can choose while this one writes."""
 
     def __init__(self):
-        self.env = {**os.environ, "CLAIM_REPO": claims_repo()}
+        # claim.sh lets equal owner strings renew and delete each other's leases, and a worker id
+        # (`worker1`) is unique only on its host: the round owns its leases under a token of its own.
+        owner = f"{os.environ.get('TAUCETI_WORKER_ID') or socket.gethostname()}.{uuid.uuid4().hex}"
+        self.env = {**os.environ, "CLAIM_REPO": claims_repo(), "TAUCETI_WORKER_ID": owner}
         self.held = []
 
     def _run(self, *args, **kwargs):
         return subprocess.run([CLAIM_SH, *args], capture_output=True, env=self.env, **kwargs)
 
     def acquire(self, key: str) -> int:
-        """claim.sh's verdict, asked every time: a lease in `held` is renewed, or found to be another
-        worker's since it lapsed and dropped."""
-        rc = self._run("acquire", key, str(CLAIM_TTL_S)).returncode
+        """claim.sh's verdict, asked every time. A lease in `held` is renewed, never taken anew: one
+        that lapsed and is another worker's, or was that worker's and is released, is lost and dropped."""
+        rc = self._run("renew" if key in self.held else "acquire", key, str(CLAIM_TTL_S)).returncode
         if rc == 0 and key not in self.held:
             self.held.append(key)
         elif rc == 1 and key in self.held:
@@ -3460,8 +3465,8 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
         }
 
     for attempt in range(3):
-        if not _progress_choosing_claim(claim):
-            return None
+        if attempt and not _progress_choosing_claim(claim):
+            return _progress_contended(w)
         # Checkout preparation and facts collection can take time. Observe
         # reports that landed since the round's fetch before every plan.
         if subprocess.run(["git", "-C", str(roadmap_dir), "fetch", "-q", "origin"]).returncode:
@@ -3537,7 +3542,7 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
                         _progress_mechanical_delay(w, PROGRESS_ATTEMPT_GAP)
                         return None
                     if not _progress_narrow_claim(claim, plan["roadmap"]):
-                        return None
+                        return _progress_contended(w)
             else:
                 try:
                     facts = json.loads(facts_file.read_text())
@@ -3601,12 +3606,23 @@ def _progress_narrow_claim(claim, area) -> bool:
     return rc == 0
 
 
+def _progress_contended(w) -> None:
+    """End a round that lost a claim to another worker: the roadmap is that worker's, and the next
+    round is due as after a plan with nothing to write, not after a failed attempt."""
+    w.counters.write("progress-docs-waits", 0)
+    w.counters.write("progress-docs-retry-at", 0)
+    _progress_mechanical_delay(w)
+
+
 def _progress_choosing_claim(claim) -> bool:
     """Whether the round may run `plan`: `progress` is this round's, or there is no claim. A replan
     comes here holding only its roadmap's lease, which may have lapsed during `facts`."""
-    if claim is None or "progress" in claim.held:
+    if claim is None:
         return True
-    claim.renew()  # a lease lost meanwhile leaves `held`, so the plan is told its roadmap is taken
+    # A lease lost meanwhile leaves `held`: the plan is told that roadmap is taken, and a `progress`
+    # that lapsed under a plan asking to be run again is asked for afresh.
+    for key in [key for key in claim.held if key != "progress"]:
+        claim.acquire(key)
     rc = claim.acquire("progress")
     if rc:
         log(
@@ -3739,7 +3755,7 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
         return None
     if claim and not claim.renew():
         log("progress: this round's claim lapsed while it prepared — not writing")
-        return None
+        return _progress_contended(w)
     new_plan, new_facts = prepared
     plan = json.loads(new_plan.read_text())
     publication.begin_writing(w.cfg)

@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,7 +66,7 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(claim.narrow("Alpha"), 0)
         self.assertEqual(script.calls, [("acquire", "progress-report/Alpha"), ("release", "progress")])
         self.assertEqual(claim.narrow("Alpha"), 0)  # a replan that names the same roadmap asks again
-        self.assertEqual(script.calls[2:], [("acquire", "progress-report/Alpha")])
+        self.assertEqual(script.calls[2:], [("renew", "progress-report/Alpha")])
         claim.release()
         self.assertEqual(script.calls[-1], ("release", "progress-report/Alpha"))
 
@@ -83,15 +84,16 @@ class ExchangeTests(unittest.TestCase):
             self.assertEqual(claim.held, ["progress"])
 
     def test_a_lease_another_worker_took_over_is_no_longer_held(self):
-        claim, script = self.choosing(verdicts={("acquire", "progress-report/Alpha"): [0, 1]})
+        claim, script = self.choosing(verdicts={("renew", "progress-report/Alpha"): 1})
         claim.narrow("Alpha")
         self.assertFalse(claim.renew())
         self.assertEqual(claim.held, [])
+        self.assertEqual(script.calls.count(("acquire", "progress-report/Alpha")), 1)  # never taken anew
         claim.release()
         self.assertNotIn(("release", "progress-report/Alpha"), script.calls)
 
     def test_a_lease_that_cannot_be_read_stays_held_and_unrenewed(self):
-        claim, script = self.choosing(verdicts={("acquire", "progress-report/Alpha"): [0, 2]})
+        claim, script = self.choosing(verdicts={("renew", "progress-report/Alpha"): 2})
         claim.narrow("Alpha")
         self.assertFalse(claim.renew())
         self.assertEqual(claim.held, ["progress-report/Alpha"])
@@ -186,6 +188,12 @@ class PlanTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual([stage for stage, _ in self.stages], ["plan"])
         self.assertEqual(claim.held, ["progress"])
+        self.assert_due_soon()
+
+    def assert_due_soon(self):
+        """The round ended on another worker's claim: due again as after a plan with nothing to write."""
+        wait = self.worker.counters.read("progress-mechanical-retry-at") - time.time()
+        self.assertTrue(0 < wait <= wu.PROGRESS_TTL < wu.PROGRESS_ATTEMPT_GAP, wait)
 
     def stale_facts_once(self, stage, *args, **kwargs):
         proc = self.run_tool(stage, *args, **kwargs)
@@ -205,6 +213,26 @@ class PlanTests(unittest.TestCase):
             self.assertIsNone(result)
             self.assertEqual([stage for stage, _ in self.stages], ["plan", "facts"])  # no second plan
             self.assertEqual(claim.held, ["progress-report/Alpha"])
+            self.assert_due_soon()
+
+    def test_a_plan_that_asks_to_be_run_again_does_so_only_while_progress_is_still_this_rounds(self):
+        def plan_again_once(stage, *args, **kwargs):
+            if stage == "plan" and not self.stages:
+                self.stages.append((stage, args))
+                return subprocess.CompletedProcess([], 76, "", "mixed probe builds")
+            return self.run_tool(stage, *args, **kwargs)
+
+        for verdict, stages in ((1, ["plan"]), (0, ["plan", "plan", "facts"])):
+            self.stages.clear()
+            script = Scripted(verdicts={("renew", "progress"): verdict})
+            with patch.object(wu.subprocess, "run", side_effect=script):
+                claim = wu._ProgressClaim()
+                claim.acquire("progress")
+                result = wu._prepare_progress(self.worker, plan_again_once, self.roadmap, self.work, claim)
+            self.assertEqual([stage for stage, _ in self.stages], stages)
+            self.assertEqual(
+                (result is None, claim.held), (True, []) if verdict else (False, ["progress-report/Alpha"])
+            )
 
     def test_a_replan_chooses_under_progress_and_gives_it_up_again(self):
         script = Scripted()
@@ -221,16 +249,16 @@ class PlanTests(unittest.TestCase):
                 ("acquire", "progress"),
                 ("acquire", "progress-report/Alpha"),
                 ("release", "progress"),
-                ("acquire", "progress-report/Alpha"),  # renewed before the replan
+                ("renew", "progress-report/Alpha"),  # before the replan
                 ("acquire", "progress"),
-                ("acquire", "progress-report/Alpha"),  # and asked for again as the replan's choice
+                ("renew", "progress-report/Alpha"),  # and again as the replan's choice
                 ("release", "progress"),
             ],
         )
         self.assertEqual(claim.held, ["progress-report/Alpha"])
 
     def test_a_replan_sets_aside_the_roadmap_another_worker_took_over_during_facts(self):
-        script = Scripted(verdicts={("acquire", "progress-report/Alpha"): [0, 1]})
+        script = Scripted(verdicts={("renew", "progress-report/Alpha"): 1})
 
         def run_tool(stage, *args, **kwargs):
             if stage == "facts":  # the lease lapsed while facts ran, and a peer is now writing Alpha
@@ -254,7 +282,7 @@ class PlanTests(unittest.TestCase):
         from tauceti_worker import progress_publication as publication
 
         for verdict in (1, 2, 0):
-            script = Scripted(verdicts={("acquire", "progress-report/Alpha"): [0, verdict]})
+            script = Scripted(verdicts={("renew", "progress-report/Alpha"): verdict})
 
             def prepared(w, run_tool, roadmap_dir, work, claim):
                 claim.narrow("Alpha")
@@ -263,7 +291,7 @@ class PlanTests(unittest.TestCase):
 
             with (
                 patch.object(wu.subprocess, "run", side_effect=script),
-                patch.object(wu, "_progress_mechanical_delay"),
+                patch.object(wu, "_progress_mechanical_delay") as delay,
                 patch.object(wu, "prepare_checkout", return_value=True),
                 patch.object(wu, "_prepare_progress", prepared),
                 patch.object(publication, "retained", return_value=None),
@@ -273,6 +301,7 @@ class PlanTests(unittest.TestCase):
                 claim.acquire("progress")
                 if verdict:
                     self.assertIsNone(wu._do_progress_inner(self.worker, None, claim))
+                    self.assertEqual(delay.call_args.args, (self.worker,))  # the short wait, last
                 else:
                     self.assertRaisesRegex(RuntimeError, "writing", wu._do_progress_inner, self.worker, None, claim)
                 self.assertEqual(writing.called, not verdict)
@@ -361,6 +390,26 @@ class NamespaceTests(unittest.TestCase):
             claim.held.append("progress-report/Alpha")
             self.assertFalse(claim.renew())
             self.assertEqual((claim.held, claim.written_elsewhere()), ([], ["Alpha"]))
+
+    def test_a_lease_a_peer_took_and_released_is_lost_not_taken_anew(self):
+        with patch.dict(os.environ, self.env), patch.object(wu, "CLAIM_TTL_S", -5):
+            mine = wu._ProgressClaim()
+            self.assertEqual(mine.narrow("Delta"), 0)  # lapses at once, as after a long `facts`
+        for step in ("acquire", "release"):  # the peer writes Delta's report and is done
+            self.assertEqual(self.claim(step, "progress-report/Delta", "600").returncode, 0)
+        self.assertNotIn("progress-report/Delta", self.claim("list", "progress-report").stdout)
+        with patch.dict(os.environ, self.env):
+            self.assertFalse(mine.renew())
+            self.assertEqual(mine.held, [])
+        self.assertNotIn("progress-report/Delta", self.claim("list", "progress-report").stdout)
+
+    def test_two_rounds_under_one_worker_id_do_not_share_a_lease(self):
+        with patch.dict(os.environ, {**self.env, "TAUCETI_WORKER_ID": "worker1"}):
+            first, second = wu._ProgressClaim(), wu._ProgressClaim()  # `worker1` on two hosts
+            self.assertEqual(first.narrow("Delta"), 0)
+            self.assertEqual(second.narrow("Delta"), 1)
+            second._run("release", "progress-report/Delta")
+            self.assertTrue(first.renew())
         with patch.dict(os.environ, {**self.env, "GIT_CONFIG_KEY_0": "url.file:///absent.git.insteadOf"}):
             self.assertEqual(wu._ProgressClaim().written_elsewhere(), [])
 
