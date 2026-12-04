@@ -7099,12 +7099,18 @@ class WorkerAudits(Fixture):
         self.addCleanup(poll.stop)
 
     def priority_registered(self, lock: Path) -> bool:
+        """A waiter without priority holds the file exclusively only for an attempt's two system calls:
+        a registered priority waiter is one that keeps it from us for half a second."""
         waiters = os.open(str(lock) + repair_audit.HEAVY_LOCK_WAITERS_SUFFIX, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(waiters, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(waiters, fcntl.LOCK_UN)
-            return False
-        except BlockingIOError:
+            for _ in range(10):
+                try:
+                    fcntl.flock(waiters, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    time.sleep(0.05)
+                    continue
+                fcntl.flock(waiters, fcntl.LOCK_UN)
+                return False
             return True
         finally:
             os.close(waiters)
