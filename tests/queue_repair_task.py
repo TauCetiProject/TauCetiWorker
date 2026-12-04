@@ -8637,6 +8637,30 @@ class StreamAudits(WorkerAudits):
             (self.content.tip, self.content.base, "full"),
         )
 
+    def streamed_check_priority(self, kind: str) -> list:
+        self.service.tasks[1]["kind"] = kind
+        self.service.tasks[1]["extra"]["policy_commit"] = self.content.base
+        check = repair_audit.check
+        seen = []
+
+        def record(*args, **kwargs):
+            seen.append(kwargs.get("priority"))
+            return check(*args, **kwargs)
+
+        cfg = self.config()
+        with patch.object(repair_audit, "check", side_effect=record):
+            repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertTrue(seen, "the streamed checks ran")
+        return seen
+
+    def test_the_heads_streamed_checks_wait_with_priority(self):
+        """Ref 330: the streamed checks wait for the heavy-check lock with the task's priority
+        (`heavy_check_priority`); a clean preparation is released after them alone."""
+        self.assertTrue(self.streamed_check_priority("repair")[0])
+
+    def test_an_own_base_preparations_streamed_checks_wait_without_priority(self):
+        self.assertEqual(self.streamed_check_priority("prepare"), [False])
+
     # The scenarios of the parent class assume a failing streaming build.
     test_prepare_runs_final_audits_and_reports_observed_duplicates = None
     test_a_duplicate_fails_the_verification_and_the_agent_is_run_on_it = None

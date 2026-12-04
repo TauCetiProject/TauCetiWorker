@@ -3686,6 +3686,7 @@ def _run_task(
                     logdir=logdir,
                     lake=tuple(cfg.lake),
                     timeout=cfg.build_timeout,
+                    priority=heavy_check_priority(task),
                 )
                 if cfg.worker_audits
                 else None,
