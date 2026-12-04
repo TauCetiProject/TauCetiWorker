@@ -3484,6 +3484,24 @@ class PreRebasedPreparation(PreRebasedCase):
         self.assertEqual(self.controller._prepared_tips(current, current["tip"]), [refused])
         self.assertIsNone(self.controller._pool_problem(seeded, current["tip"], batch["id"]))
 
+    def test_a_clean_preparation_journaled_without_onto_takes_its_tasks(self):
+        """`prepared` entries written before they named `onto` take it from their task; none without one."""
+        batch = self.open_batch()
+        task = self.controller.claim_task("worker-1", "admin-worker")
+        pool = {"scope": "batch", "batch_id": str(batch["id"]), "seeds": []}
+        self.controller.release_task(task.task_id, task.claim_token, "prepared_clean", notes={"artifact_pool": pool})
+        [entry] = [
+            e for e in self.controller.store.journal_entries("prepared", batch["id"]) if e["detail"].get("pre_rebased")
+        ]
+        self.assertEqual(entry["detail"]["onto"], task.onto)
+        legacy = {k: v for k, v in entry["detail"].items() if k != "onto"}
+        self.controller.store.update("journal", {"id": entry["id"]}, detail=json.dumps(legacy))
+        self.assertEqual(self.controller._prepared_tips(self.row(batch), task.onto), [task.tip])
+        self.controller.store.update(
+            "journal", {"id": entry["id"]}, detail=json.dumps(dict(legacy, task_id=task.task_id + 1000))
+        )
+        self.assertEqual(self.controller._prepared_tips(self.row(batch), task.onto), [], "no task: not listed")
+
     def test_prepared_tips_check_each_onto_once_and_landed_seeds_need_no_git(self):
         batch = self.open_batch()
         task = self.controller.claim_task("worker-1", "admin-worker")
@@ -3521,6 +3539,23 @@ class PreRebasedPreparation(PreRebasedCase):
                 )
             )
             self.assertEqual(calls, [], "a landed batch's tip is accepted before any preparation is examined")
+            # One preparation among many on other ontos: checking it as a seed examines only its own.
+            for n in range(5):
+                other = f"{n + 1:x}" * 40
+                self.controller.store.journal(
+                    self.clock(),
+                    "pre-rebase-prepared",
+                    batch["id"],
+                    task_id=task.task_id,
+                    onto=other,
+                    tip=f"{n + 100:040x}",
+                )
+                self.controller._record_provenance(
+                    {"artifact_pool": pool}, f"{n + 100:040x}", batch["id"], self.clock()
+                )
+            calls.clear()
+            self.assertEqual(self.controller._prepared_tips(current, current["tip"], only=f"{3:040x}"), [])
+            self.assertEqual(len(calls), 1, "only the seed's own preparation is checked")
 
     def test_a_clean_release_marks_the_chain_prepared_and_a_failure_is_not_retried(self):
         batch = self.open_batch()
