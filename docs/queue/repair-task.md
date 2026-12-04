@@ -610,8 +610,8 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    task also sets `TAUCETI_AGENT_LEAN_LIMIT_SECONDS` to `RunnerConfig.fix_lean_limit` (ten minutes;
    `repair.FIX_LEAN_LIMIT_SECONDS`, 0 turns it off): the shims stop each `lean`, `lake env` or `lake lean`
    the agent runs at that limit, exit 124, with a message pointing at `.tauceti-repair/check-findings`,
-   and the turn's prompt says so (`repair.fix_lean_limit_note`). `lake build`, `check-findings` and the
-   worker's own checks are not limited, and a value the shim cannot read leaves the command unlimited.
+   and the turn's prompt says so (`repair.fix_lean_limit_note`). `lake build` (unless an argument is
+   exactly `env` or `lean`), `check-findings` and the worker's own checks are not limited, and a value the shim cannot read leaves the command unlimited.
    Task 1985's fix agent once spent 58 of its session's 60 minutes in one `lake env lean` of a scratch
    profiler with `maxHeartbeats 0`. The prompt states the aim (every constituent PR's mathematics
    lands as its author intended, compiled and checked) before the hard rules (no `sorry`, no

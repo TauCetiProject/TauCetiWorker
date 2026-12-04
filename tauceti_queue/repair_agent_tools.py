@@ -37,8 +37,8 @@ In a fix turn after the chain already builds (the early lint's findings, or a ve
 only on lint or audit), the worker sets ``TAUCETI_AGENT_LEAN_LIMIT_SECONDS``: the shims then stop a Lean
 elaboration the agent runs itself (``lean ...``, ``lake env ...``, ``lake lean ...``) at that many
 seconds, with a message pointing at ``check-findings``. An agent once spent 58 minutes of a 60-minute
-session in one ``lake env lean`` of a scratch file with ``maxHeartbeats 0``. ``lake build`` is never
-limited here, and nothing the worker or ``check-findings`` runs goes through the shims. An unset, empty
+session in one ``lake env lean`` of a scratch file with ``maxHeartbeats 0``. ``lake build`` is not
+limited (unless an argument is exactly ``env`` or ``lean``), and nothing the worker or ``check-findings`` runs goes through the shims. An unset, empty
 or unreadable value, or any error setting the limit up, runs the command unlimited as before.
 """
 
