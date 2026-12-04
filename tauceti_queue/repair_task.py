@@ -4080,6 +4080,9 @@ def _run_task(
                         read_chain(cfg.clone, task.validation_base, tip),
                         cfg.clone,
                         base=task.validation_base,
+                        whole_library=bool(
+                            ((verification.get("early_lint") or {}).get("lint") or {}).get("imported_all")
+                        ),
                     )
                     log(
                         f"task {task.task_id}: the early lint and duplicate check found "
