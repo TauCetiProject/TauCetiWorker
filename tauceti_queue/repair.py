@@ -2578,9 +2578,9 @@ def early_lint_prompt(
         "on their modules and the modules you edit.",
         "",
         "A lint finding that says `LINTER FAILED` with a `(deterministic) timeout` (for example at `typeclass` "
-        "or `whnf`) depends on what else is imported: with the whole library loaded there are more instances "
-        "and simp lemmas to try. `check-findings` imports only the modules it lints, so it can pass such a "
-        "declaration that the whole-library lint still rejects; remove the cause (the costly instance search, "
+        "or `whnf`) can depend on what else is imported: with the whole library loaded there are more instances "
+        "and simp lemmas to try. `check-findings` imports only the modules it lints, so its pass does not show "
+        "that the whole-library lint accepts such a declaration; remove the cause (the costly instance search, "
         "unfolding or simp set) rather than relying on that pass.",
         "",
         f"Then return your summary, with HEAD (detached) at the chain tip, still a linear chain on `{base[:12]}`, "

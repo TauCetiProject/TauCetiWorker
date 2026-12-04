@@ -1417,7 +1417,8 @@ def early_lint(
       (`check`'s first-stage lint, widened), with the whole library imported when the pin can
       (`IMPORT_ALL_VARIABLE`): typically ``simpNF``, one member's new simp lemma taking another lemma
       out of simp normal form, or a heartbeat timeout only the whole library's imports cause, which
-      compiles. Its record is ``lint``, with ``imported_all`` when the lint said it imported everything;
+      compiles. Its record is ``lint``, with ``imported_all`` when the lint said it imported everything
+      and gave its verdict;
     - the whole-library duplicate-declaration check (``audit-driver --duplicates-only``, as staging's
       sandbox build runs it): two members declaring one name in different modules compiles, and only the
       audit's joint import of the whole library rejects it (batch 1514, 4 Dec 2026). Its record is
@@ -1516,8 +1517,6 @@ def early_lint(
             found = findings_of(kind, label, run)
             mine = [f for f in found if f.get("module")]
             part = {k: v for k, v in run.items() if k != "output"} | {"status": "passed", "findings": len(mine)}
-            if name == "lint":
-                part["imported_all"] = IMPORTED_ALL.search(run.get("output") or "") is not None
             if run["rc"] == 124:
                 part.update(status="unavailable", reason=f"did not finish within {EARLY_LINT_TIMEOUT_SECONDS}s")
             elif name == "lint" and driver_failure(run, found):
@@ -1527,6 +1526,11 @@ def early_lint(
             elif mine:
                 part["status"] = "failed"
                 located += mine
+            if name == "lint":
+                # The script prints its line before the driver starts: an import that timed out or
+                # failed lints nothing, so only a lint that gave its verdict counts as one.
+                banner = IMPORTED_ALL.search(run.get("output") or "") is not None
+                part["imported_all"] = banner and part["status"] != "unavailable"
             record[name] = part
         for name in ("lint", "duplicates"):
             if record.get(name, {}).get("status") == "unavailable":

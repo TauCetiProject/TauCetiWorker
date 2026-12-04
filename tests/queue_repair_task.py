@@ -7420,7 +7420,7 @@ class WorkerAudits(Fixture):
         )
         self.assertEqual((early["lint"]["imported_all"], again["lint"]["imported_all"]), (True, True))
         self.assertIn("with the whole library imported as in staging's lint, and the audit's", prompt)
-        self.assertIn("`check-findings` imports only the modules it lints", prompt)
+        self.assertIn("`check-findings` imports only the modules it lints, so its pass does not show", prompt)
         lints = [c["argv"] for c in self.bwrap_calls() if any(a.endswith("/lint-env.sh") for a in c["argv"])]
         early_scripts = lints[0][-1]
         self.assertIn(f"/{repair_audit.VERIFIER_DIR}/early-lint-", early_scripts)
@@ -7672,6 +7672,30 @@ class WorkerAudits(Fixture):
         self.assertIs(record["lint"]["imported_all"], True)
         self.assertEqual((self.stub_dir / "lint-import-all.log").read_text().splitlines(), ["1 1"])
         self.assertIn("with all 4 modules imported", (self.root / "logs/early-lint-env.log").read_text())
+
+    def test_an_early_lint_that_times_out_imported_nothing(self):
+        worktree = self.root / "wt"
+        repair.create_worktree(self.content.clone, self.content.tip, worktree)
+        real = repair_audit._sandboxed
+
+        def sandboxed(argv, *args, **kwargs):
+            run = real(argv, *args, **kwargs)
+            if str(argv[-1]).endswith("/lint-env.sh"):
+                run["rc"] = 124  # the banner is in the output, but the lint never finished
+            return run
+
+        with patch.object(repair_audit, "_sandboxed", side_effect=sandboxed):
+            record = repair_audit.early_lint(
+                worktree,
+                repair.lake_env(self.config().root),
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+            )
+        self.assertEqual(record["lint"]["status"], "unavailable", record)
+        self.assertIn("with all 4 modules imported", (self.root / "logs/early-lint-env.log").read_text())
+        self.assertIs(record["lint"]["imported_all"], False)
+        self.assertIs(record["lint_import_all"], True)
 
     def test_an_older_pin_lints_the_early_scope_in_its_own_closure(self):
         worktree = self.root / "wt"
