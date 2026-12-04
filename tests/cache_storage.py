@@ -528,6 +528,20 @@ class Storage(unittest.TestCase):
             storage.collect([], deadline=start + 400, run_deadline=start + 1000)
         self.assertLess(walked.call_args.kwargs["deadline"], start + 400)  # deletion is urgent: no extension
 
+    def test_a_deferred_walk_for_the_cap_alone_may_use_the_whole_run(self):
+        start = time.monotonic()
+        with patch.object(storage, "_plan", return_value=("full", "cap")):
+            with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+                storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+            self.assertLess(walked.call_args.kwargs["deadline"], start + 400)  # no deferral yet: half the slice
+            with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
+                storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+            with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+                result = storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+        self.assertGreaterEqual(walked.call_args.kwargs["deadline"], start + 940)
+        self.assertIsNotNone(walked.call_args.kwargs["abort"])  # space running short still stops it
+        self.assertEqual(result["inventory"]["mode"], "full")
+
     def test_space_running_short_stops_a_long_walk_and_gives_deletion_the_run(self):
         storage.collect([])
         with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
