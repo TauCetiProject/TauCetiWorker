@@ -15,6 +15,9 @@ then has forked workers race for one contest: exactly one may hold it.
 Exit 0 = all cases agree; 1 = a mismatch.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import multiprocessing
 import os

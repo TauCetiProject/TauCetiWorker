@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Quota pauses retain stage work and reach the driver without failed-round backoff."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import subprocess
@@ -37,7 +40,7 @@ class GitHubPauseTests(unittest.TestCase):
             patch.object(transport.subprocess, "run") as send,
             patch.object(activity, "emit") as emit,
         ):
-            values = {"review-err-7": 2}
+            values = {"review-err-7": 2, "review-err-7-at": 1000}
             worker = SimpleNamespace(
                 counters=SimpleNamespace(
                     read=lambda key: values[key], write=lambda key, value: values.__setitem__(key, value)
@@ -47,6 +50,7 @@ class GitHubPauseTests(unittest.TestCase):
 
             def paced(*_args):
                 values["review-err-7"] += 1
+                values["review-err-7-at"] = 2000
                 return transport.execute(
                     ["gh", "api", "-X", "POST", "repos/org/repo/issues/7/comments", "-f", "body=review"],
                     wait=True,
@@ -58,6 +62,7 @@ class GitHubPauseTests(unittest.TestCase):
                 work_units._run_github_stage("review", paced, worker, None, candidate, None, False)
             round_.finish(waiting.exception)
             self.assertEqual(values["review-err-7"], 2)
+            self.assertEqual(values["review-err-7-at"], 1000, "the back-off timestamp is restored too")
             self.assertGreater(waiting.exception.retry_at, round_.started_at + 59)
             self.assertIn("round_waited", [call.args[0] for call in emit.call_args_list])
             self.assertNotIn("round_finished", [call.args[0] for call in emit.call_args_list])
@@ -86,7 +91,8 @@ class GitHubPauseTests(unittest.TestCase):
             with self.assertRaises(GitHubUnavailable) as raised:
                 work_units._run_github_stage("fix", interrupted, worker, None, candidate, None, False)
             self.assertEqual(values["fix-7-abc"], 3)
-            self.assertEqual(raised.exception.retry_at, reset)
+            # Workers paused on one account retry over a jittered window after its reset.
+            self.assertTrue(reset <= raised.exception.retry_at <= reset + 120)
 
     def test_unrelated_search_and_mirrored_read_quotas_do_not_gate_stages(self):
         with (
@@ -109,7 +115,7 @@ class GitHubPauseTests(unittest.TestCase):
             self.assertRaises(GitHubUnavailable) as waiting,
         ):
             work_units._check_stage_read_quota("review")
-        self.assertEqual(waiting.exception.retry_at, 2000)
+        self.assertTrue(2000 <= waiting.exception.retry_at <= 2000 + 120)
 
     def test_post_write_progress_bypasses_webhook_lag(self):
         from tauceti_worker.github import GitHub
@@ -202,7 +208,7 @@ class GitHubPauseTests(unittest.TestCase):
             admit.assert_called_once()
             status.assert_called_once_with(publication_pending_count=1)
 
-    def test_publication_switches_are_set_before_recovery(self):
+    def test_reactions_switch_is_set_before_recovery(self):
         from tauceti_worker import github_outbox
 
         seen = []
@@ -211,21 +217,18 @@ class GitHubPauseTests(unittest.TestCase):
             patch.object(
                 github_outbox,
                 "drain",
-                side_effect=lambda: (
-                    seen.append((os.environ.get("TAUCETI_REACTIONS"), os.environ.get("TAUCETI_STUCK_ISSUES"))) or []
-                ),
+                side_effect=lambda: seen.append(os.environ.get("TAUCETI_REACTIONS")) or [],
             ),
             patch.object(cli, "configure_api", side_effect=NoProgress("reached admission")),
             patch.object(cli, "report_runtime"),
         ):
             os.environ.pop("TAUCETI_REACTIONS", None)
-            os.environ.pop("TAUCETI_STUCK_ISSUES", None)
-            args = SimpleNamespace(dry_run=False, reactions=False, stuck_issues=False)
+            args = SimpleNamespace(dry_run=False, reactions=False)
             with self.assertRaises(NoProgress):
                 cli.cmd_work(args, only=["review"], agent="claude", one_round=True)
-        self.assertEqual(seen, [("0", "0")])
+        self.assertEqual(seen, ["0"])
 
-    def drive(self, codes, retry_at):
+    def drive(self, codes, retry_at, **snapshot):
         args = cli.build_parser().parse_args(["work", "--agent", "claude", "--claude-billing", "api", "--loop"])
         waits, statuses = [], []
 
@@ -239,7 +242,11 @@ class GitHubPauseTests(unittest.TestCase):
             patch.object(loop, "api_mode", return_value=True),
             patch.object(loop, "github_budget", return_value={}),
             patch.object(loop, "run_round_subprocess", side_effect=codes),
-            patch.object(loop, "runtime_snapshot", return_value={"next_action_at": retry_at, "detail": "quota reset"}),
+            patch.object(
+                loop,
+                "runtime_snapshot",
+                return_value={"next_action_at": retry_at, "detail": "quota reset", **snapshot},
+            ),
             patch.object(loop, "report_runtime", side_effect=lambda state=None, **kw: statuses.append((state, kw))),
             patch.object(loop.time, "time", return_value=1000),
             patch.object(loop.time, "sleep", side_effect=sleep),
@@ -256,6 +263,14 @@ class GitHubPauseTests(unittest.TestCase):
     def test_expired_reset_and_unknown_acknowledgement_recheck_promptly(self):
         self.assertEqual(self.drive([EX_GITHUB_WAIT], 999)[0], [1])
         self.assertEqual(self.drive([EX_GITHUB_WAIT, EX_GITHUB_WAIT], None)[0], [5, 5])
+
+    def test_wait_names_the_forge_it_waits_on(self):
+        for dependency, forge in (("source-forge", "forgejo"), ("github-state", "github"), (None, "github")):
+            with patch.object(loop, "log") as log:
+                self.drive([EX_GITHUB_WAIT], None, wait_dependency=dependency)
+            self.assertIn(
+                f"{forge}: quota reset — rechecking after", " ".join(str(call) for call in log.call_args_list)
+            )
 
     def test_infrastructure_wait_resets_unrelated_no_progress_streak(self):
         self.assertEqual(self.drive([EX_NOPROGRESS, EX_GITHUB_WAIT, EX_NOPROGRESS], 1002)[0], [60, 3, 60])

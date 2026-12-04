@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import dataclasses
 import os
 import shlex
@@ -23,6 +26,10 @@ for key in (
     "TAUCETI_WORKERS_CONFIG",
     "TAUCETI_WORKERS_STATE_DIR",
     "TAUCETI_RUNTIME_DIR",
+    "TAUCETI_PACE",
+    "TAUCETI_PACE_CLAUDE",
+    "TAUCETI_PACE_CODEX",
+    "TAUCETI_PACE_AGY",
 ):
     os.environ.pop(key, None)
 os.environ["XDG_CONFIG_HOME"] = str(root / "config")
@@ -45,7 +52,8 @@ for current, wanted, expected in (("0", "500", "500"), ("700", "500", "700"), ("
     assert score.read_text().strip() == expected, (current, wanted, score.read_text())
 
 
-def wait_for(predicate, timeout=10):
+def wait_for(predicate, timeout=60):
+    # Generous: on a loaded CI runner a wrapper's startup or a manager poll can take many seconds.
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = predicate()
@@ -53,6 +61,27 @@ def wait_for(predicate, timeout=10):
             return value
         time.sleep(0.05)
     raise AssertionError("condition did not become true")
+
+
+def keeps_wrapper(worker_id, pid):
+    """The worker still runs under wrapper ``pid``: it was not restarted.
+
+    A status read can fall back to the status file, which lags a wrapper whose first update lost
+    the file lock to its child, so the reported pid is awaited; the process itself must be alive."""
+    wait_for(lambda: wm.runner_status(worker_id).get("wrapper_pid") == pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def replacement_wrapper(worker_id, old_pid):
+    """Wait for a wrapper other than ``old_pid`` to run ``worker_id``, and return its pid.
+
+    The pid must come from the read that saw the change: a later read can fall back to a status
+    file that still names the old wrapper (see keeps_wrapper)."""
+    return wait_for(lambda: (pid := wm.runner_status(worker_id).get("wrapper_pid")) not in (None, old_pid) and pid)
 
 
 def start_manager(config):
@@ -111,6 +140,32 @@ for changes in (
         pass
     else:
         raise AssertionError(f"accepted invalid source selection: {changes}")
+preferring = wm.WorkerSpec.from_dict(dict(id="preferring", forgejo=True, prefer_forge="github"), 0)
+assert preferring.as_dict()["prefer_forge"] == "github"
+assert wm.WorkerSpec.from_dict(preferring.as_dict(), 0) == preferring
+argv = preferring.work_argv()
+assert argv[argv.index("--prefer-forge") + 1] == "github"
+assert build_parser().parse_args(argv[argv.index("work") :]).prefer_forge == "github"
+reviewing = wm.WorkerSpec.from_dict(dict(id="reviewing", forgejo=True, review_first=True), 0)
+assert reviewing.as_dict()["review_first"] is True
+assert "review_first" not in wm.WorkerSpec.from_dict(dict(id="plain", forgejo=True), 0).as_dict()
+assert wm.WorkerSpec.from_dict(reviewing.as_dict(), 0) == reviewing
+assert build_parser().parse_args(reviewing.work_argv()[reviewing.work_argv().index("work") :]).review_first is True
+assert not wm._defer_read_policy_reload(
+    reviewing,
+    dict(applied_spec=wm.WorkerSpec.from_dict(dict(id="reviewing", forgejo=True), 0).as_dict(), state="running"),
+)
+for changes in (dict(prefer_forge="forgejo"), dict(forgejo=True, prefer_forge="other")):
+    try:
+        wm.WorkerSpec.from_dict(dict(id="invalid-preference", **changes), 0)
+    except wm.WorkersError:
+        pass
+    else:
+        raise AssertionError(f"accepted invalid forge preference: {changes}")
+# A preference change takes the graceful-drain path (which waits for the round) rather than the
+# read-policy deferral, which waits for a long enough pause and can wait forever on a busy worker.
+both = wm.WorkerSpec.from_dict(dict(id="preferring", forgejo=True), 0)
+assert not wm._defer_read_policy_reload(preferring, dict(applied_spec=both.as_dict(), state="running"))
 old_source = wm.WorkerSpec("source-worker")
 new_source = dataclasses.replace(old_source, github=False, forgejo=True, new_pr_forge="forgejo")
 live_source = dict(applied_spec=old_source.as_dict(), state="running")
@@ -206,7 +261,6 @@ try:
         roadmap_extra_identities=("Maintainer",),
         respect_claims=False,
         reactions=False,
-        stuck_issues=False,
         extra_roadmap_prompt="Work on the material relevant to Higher Topos Theory",
         self_tested=True,
         full_quality=True,
@@ -220,20 +274,19 @@ try:
     parsed = build_parser().parse_args(maximal.work_argv()[3:])
     assert parsed.cmd == "work" and parsed.worker_id == "maximal"
     assert parsed.auto_refresh is True
-    assert parsed.reactions is False and parsed.stuck_issues is False
-    quiet = wm.WorkerSpec.from_dict({"id": "quiet", "reactions": False, "stuck_issues": False}, 0)
-    assert quiet.as_dict() == {"id": "quiet", "enabled": True, "reactions": False, "stuck_issues": False}
-    assert {"--no-reactions", "--no-stuck-issues"} <= set(quiet.work_argv())
-    plain = wm.WorkerSpec.from_dict({"id": "plain", "reactions": True, "stuck_issues": True}, 0)
+    assert parsed.reactions is False
+    quiet = wm.WorkerSpec.from_dict({"id": "quiet", "reactions": False}, 0)
+    assert quiet.as_dict() == {"id": "quiet", "enabled": True, "reactions": False}
+    assert "--no-reactions" in quiet.work_argv()
+    plain = wm.WorkerSpec.from_dict({"id": "plain", "reactions": True}, 0)
     assert plain == wm.WorkerSpec(id="plain") and not any(a.startswith("--no-") for a in plain.work_argv())
     assert build_parser().parse_args(plain.work_argv()[3:]).reactions is None
-    for key in ("reactions", "stuck_issues"):
-        try:
-            wm.WorkerSpec.from_dict({"id": "typo", key: "0"}, 0)
-        except wm.WorkersError as error:
-            assert f"workers[0].{key} must be true or false" in str(error)
-        else:
-            raise AssertionError(f"{key} accepted a string")
+    try:
+        wm.WorkerSpec.from_dict({"id": "typo", "reactions": "0"}, 0)
+    except wm.WorkersError as error:
+        assert "workers[0].reactions must be true or false" in str(error)
+    else:
+        raise AssertionError("reactions accepted a string")
     assert parsed.self_tested is True
     assert wm.WorkerSpec.from_dict({"id": "attest", "self_tested": True}, 0).as_dict()["self_tested"] is True
     before = wm.WorkerSpec(id="attest").as_dict()
@@ -337,6 +390,23 @@ try:
     assert desired_snapshot["actual_spec_hash"] == "old"
     assert desired_snapshot["spec"] == desired_spec.as_dict()
 
+    # Host policy files share the state directory but are not workers, and their names are reserved.
+    from tauceti_worker import retention, round_storage
+
+    assert {Path(retention.LAKE_STORE_POLICY).stem, round_storage.policy_path().stem} == wm.HOST_POLICY_IDS
+    (wm.workers_state_dir() / retention.LAKE_STORE_POLICY).write_text('{"cap_gib": 12}')
+    round_storage.policy_path().write_text('{"mode": "off"}')
+    assert "snapshot" in wm.status_ids() and not wm.HOST_POLICY_IDS & wm.status_ids()
+    assert not wm.HOST_POLICY_IDS & {row["id"] for row in wm.worker_snapshots([desired_spec])}
+    for name in wm.HOST_POLICY_IDS:
+        try:
+            wm.WorkerSpec.from_dict({"id": name}, 0)
+            raise AssertionError(f"{name}, a host policy file name, should be rejected as a worker id")
+        except wm.WorkersError:
+            pass
+    for name in wm.HOST_POLICY_IDS:
+        (wm.workers_state_dir() / f"{name}.json").unlink()
+
     # Human status is a scan-friendly block, with URLs and provider quota details on separate lines.
     legacy_log = root / "legacy-worker.log"
     legacy_log.write_text(
@@ -392,11 +462,11 @@ try:
                         "author_model": "claude-opus-5",
                         "author_effort": "high",
                         "pace": "50%@1h",
+                        "pace_claude": "0:100",
                         "stream": True,
                         "isolate_home": True,
                         "restart": "on-failure",
                         "reactions": False,
-                        "stuck_issues": False,
                     },
                     "detail": "rc=1",
                     "log_file": str(legacy_log),
@@ -415,7 +485,7 @@ worker1 — waiting for quota
   phases:   rebase, review, fix-ci, fix, bump, progress, roadmap, lint-repair,
             overlap-scan, overlap-fix
   agent:    auto · host sandbox
-  pacing:   normal
+  pacing:   normal · configured curves: claude 60:40, codex 60:40, agy 60:40
   roadmap:  auto (random each round)
   activity: —
   quota:    codex ~ (weekly ahead, 84% left)
@@ -434,7 +504,7 @@ worker2 — running
 worker3 — backing off
   phases:   roadmap, fix, fix-ci
   agent:    claude · bubble sandbox
-  pacing:   normal · curve 50%@1h
+  pacing:   normal · configured curves: claude 0:100, codex 50%@1h, agy 50%@1h
   roadmap:  RepresentationTheory
             skip: Algebra
             also treat as self: maintainer
@@ -446,7 +516,6 @@ worker3 — backing off
             isolated home
             restart: on-failure
             no reactions
-            no stuck-review issues
   activity: —
   reason:   claude agent: API Error: 529 Overloaded. This is a temporary
             server-side issue.
@@ -473,6 +542,9 @@ worker3 — backing off
                 # A bundle discoverable at runtime is deliberately not frozen into a persistent unit.
                 assert "SSL_CERT_FILE" not in unit and "NIX_SSL_CERT_FILE" not in unit
                 assert "ExecStart=" in unit and str(config.resolve()) in unit
+                # Workers move into scopes under the unit's slice, so a manager restart adopts them.
+                assert f"Slice={wm.WORKER_SLICE}" in unit
+                assert f'Environment="{wm.worker_scopes.SLICE_ENV}={wm.WORKER_SLICE}"' in unit
 
                 os.environ.pop("SSL_CERT_FILE", None)
                 worker_paths._ssl_cert_candidates = lambda env: (env.get("NIX_SSL_CERT_FILE"),)
@@ -506,7 +578,12 @@ worker3 — backing off
     pids = {row["id"]: row["wrapper_pid"] for row in first}
 
     # A hard-killed wrapper cannot strand its child: pipe EOF stops it and the manager repairs the slot.
-    worker3 = wm.runner_status("worker3")
+    # The wrapper publishes its pid before it starts its child: wait for both, from one read.
+    worker3 = wait_for(
+        lambda: (
+            (row := wm.runner_status("worker3")).get("wrapper_pid") == pids["worker3"] and row.get("child_pid") and row
+        )
+    )
     old_worker3_child = worker3["child_pid"]
     os.kill(worker3["wrapper_pid"], 9)
     wait_for(lambda: wm.runner_status("worker3").get("wrapper_pid") not in (None, pids["worker3"]))
@@ -522,14 +599,14 @@ worker3 — backing off
 
     # An explicit restart replaces exactly one managed wrapper.
     assert wm.manager_request("restart", id="worker2")
-    wait_for(lambda: wm.runner_status("worker2").get("wrapper_pid") not in (None, pids["worker2"]))
-    assert wm.runner_status("worker1").get("wrapper_pid") == pids["worker1"]
+    worker2_pid = replacement_wrapper("worker2", pids["worker2"])
+    assert keeps_wrapper("worker1", pids["worker1"])
 
     # Disabling is persistent desired state and stops that worker without disturbing peers.
     wm.set_worker_enabled(config, "worker3", False)
     wait_for(lambda: not wm.runner_status("worker3").get("alive"))
     assert wm.load_worker_specs(config)[2].enabled is False
-    assert wm.runner_status("worker1").get("wrapper_pid") == pids["worker1"]
+    assert keeps_wrapper("worker1", pids["worker1"])
 
     # A changed definition restarts only the changed worker.
     current = wm.load_worker_specs(config)
@@ -538,27 +615,27 @@ worker3 — backing off
         [dataclasses.replace(spec, agent="claude") if spec.id == "worker1" else spec for spec in current],
     )
     assert wm.manager_request("apply")
-    wait_for(lambda: wm.runner_status("worker1").get("wrapper_pid") not in (None, pids["worker1"]))
+    worker1_pid = replacement_wrapper("worker1", pids["worker1"])
 
     # A malformed generation is rejected wholesale; the last good fleet remains alive.
-    worker1_pid = wm.runner_status("worker1").get("wrapper_pid")
     # Replace the file atomically, as real writers do: a truncate-then-write lets a manager poll
     # read the valid prefix "version = 1", an empty fleet, and stop every worker.
     malformed = config.with_name(config.name + ".tmp")
     malformed.write_text("version = 1\n[[workers]]\nid = 42\n")
     os.replace(malformed, config)
+    # The manager reports the error once a poll has read the file; the sleep then gives the
+    # following polls the chance to (wrongly) stop worker1.
+    wait_for(lambda: (reply := wm.manager_request("ping")) and reply.get("error"))
     time.sleep(0.3)
-    assert wm.runner_status("worker1").get("wrapper_pid") == worker1_pid
-    response = wm.manager_request("ping")
-    assert response and response.get("error")
+    assert keeps_wrapper("worker1", worker1_pid)
 
     # Even after a manager restart, an initially malformed file must not stop surviving workers.
-    survivors = {wid: wm.runner_status(wid).get("wrapper_pid") for wid in ("worker1", "worker2")}
+    survivors = {"worker1": worker1_pid, "worker2": worker2_pid}
     assert wm.manager_request("shutdown", stop_workers=False)
     manager.wait(10)
     manager = start_manager(config)
     wait_for(lambda: (reply := wm.manager_request("ping")) and reply.get("error"))
-    assert {wid: wm.runner_status(wid).get("wrapper_pid") for wid in survivors} == survivors
+    assert all(keeps_wrapper(wid, pid) for wid, pid in survivors.items())
 
     # Shutdown against an initially malformed config stops surviving wrappers without iterating None.
     assert wm.manager_request("shutdown", stop_workers=True)

@@ -41,6 +41,7 @@ import time
 import uuid
 from pathlib import Path
 
+from .excerpt import ends
 from .paths import HERE
 from .processes import run as run_process
 from .runtime_status import atomic_json, read_json
@@ -202,7 +203,7 @@ def overlay_preload():
                 )
                 if result.returncode:
                     raise Unavailable(
-                        "cannot compile cache overlay helper: " + result.stderr.decode(errors="replace")[-400:]
+                        "cannot compile cache overlay helper: " + ends(result.stderr.decode(errors="replace"), 400)
                     )
                 os.replace(built, target)
     return target
@@ -285,7 +286,7 @@ def capability(directory=None):
                 return (
                     False,
                     "rootless OverlayFS probe failed: "
-                    + p.stderr.decode(errors="replace")[-400:].strip()
+                    + ends(p.stderr.decode(errors="replace"), 400)
                     + "; administrator may need to allow unprivileged user namespaces or provide an OverlayFS-capable filesystem",
                 )
         return True, "rootless OverlayFS works; immutable lower with private copy-on-write builds"
@@ -299,7 +300,7 @@ def capability(directory=None):
 def git(path, *args):
     p = subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True, timeout=30)
     if p.returncode:
-        raise Unavailable("cannot identify clean dependency sources: " + p.stderr.strip()[-200:])
+        raise Unavailable("cannot identify clean dependency sources: " + ends(p.stderr, 200))
     return p.stdout.strip()
 
 
@@ -688,14 +689,34 @@ def _legacy_entries(pool):
     return [e for e in entries.iterdir() if KEY.fullmatch(e.name) and e.is_dir() and not e.is_symlink()]
 
 
+def _bump_slot(pool):
+    """The newest recent bump pin, which holds a version slot of its own, or None.
+
+    Right after a bump lands, open PRs still use the previous pin and main uses the new one; the
+    next bump PR then needs a third Mathlib. Counted against VERSION_CAP, those three evict each
+    other in turn, killing every round on the loser, so no bump round can finish. The newest bump
+    pin therefore sits outside the cap and is never evicted by it: a host holds at most current
+    main, previous main and the next main."""
+    newest = None
+    with contextlib.suppress(OSError):
+        for path in (Path(pool) / "bump-pins").iterdir():
+            with contextlib.suppress(OSError):
+                age = path.stat().st_mtime
+                if time.time() - age < BUMP_PIN_SECONDS and (newest is None or age > newest[0]):
+                    newest = (age, path.name)
+    return newest and newest[1]
+
+
 def _excess(P, pool, keep):
-    others = {r: t for r, t in _versions(P).items() if r != keep}
+    slot = _bump_slot(pool)
+    others = {r: t for r, t in _versions(P).items() if r not in (keep, slot)}
     legacy = _legacy_entries(pool)
-    return len(others) + len(legacy) + 1 - VERSION_CAP, others, legacy
+    return len(others) + len(legacy) + (keep != slot) - VERSION_CAP, others, legacy
 
 
 def enforce_version_cap(P, keep, allowed, env, *, pool=None):
-    """Hold at most VERSION_CAP versions, counting ``keep``, the revision about to be used.
+    """Hold at most VERSION_CAP versions, counting ``keep``, the revision about to be used, plus
+    the newest recent bump pin (``_bump_slot``).
 
     Legacy-layout builds go first, then versions outside ``allowed``, then the oldest. A round
     holding an evicted version is killed and abandoned: keeping a third Mathlib is never the
@@ -833,7 +854,7 @@ def _fetch_package(destination, name, revision, url, seeds, env):
 
     for args in (["init", "-q"], ["remote", "add", "origin", url]):
         if (result := run(*args)).returncode:
-            raise Unavailable(f"cannot prepare the shared {name} source: {result.stderr.strip()[-200:]}")
+            raise Unavailable(f"cannot prepare the shared {name} source: {ends(result.stderr, 200)}")
     failures = []
     for seed in [*seeds, url]:
         try:
@@ -845,12 +866,14 @@ def _fetch_package(destination, name, revision, url, seeds, env):
             continue
         if fetched.returncode == 0 and optional_git(destination, "rev-parse", "FETCH_HEAD^{commit}") == revision:
             break
-        failures.append(f"{seed}: {fetched.stderr.strip()[-200:]}")
+        failures.append(f"{seed}: {ends(fetched.stderr, 200)}")
     else:
-        raise Unavailable(f"cannot fetch {name} {revision[:12]} for the shared source: " + "; ".join(failures)[-400:])
+        raise Unavailable(
+            f"cannot fetch {name} {revision[:12]} for the shared source: " + ends("; ".join(failures), 400)
+        )
     result = run("-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", revision, timeout=300)
     if result.returncode:
-        raise Unavailable(f"cannot check out the shared {name} source: {result.stderr.strip()[-200:]}")
+        raise Unavailable(f"cannot check out the shared {name} source: {ends(result.stderr, 200)}")
     (destination / ".lake/build").mkdir(parents=True)
 
 
@@ -1046,9 +1069,7 @@ def signature(cwd, env, closure):
         ["lake", "env", "lean", "--version"], cwd=cwd, env=env, capture_output=True, text=True, timeout=120
     )
     if lean.returncode:
-        raise Unavailable(
-            "Lean toolchain is unavailable; run lake env lean --version: " + (lean.stderr or "").strip()[-300:]
-        )
+        raise Unavailable("Lean toolchain is unavailable; run lake env lean --version: " + ends(lean.stderr, 300))
     prefix = run_process(
         ["lake", "env", "lean", "--print-prefix"], cwd=cwd, env=env, capture_output=True, text=True, timeout=120
     )
@@ -1269,10 +1290,27 @@ def inventory(build):
     return result
 
 
-def ready_entry(entry, key, spec):
-    """Called with a lease. Preserve a damaged published lower for investigation."""
-    if not entry.exists():
+def _same_file(path, identity):
+    """Whether ``path`` still names the file whose (st_dev, st_ino) is ``identity``."""
+    try:
+        info = path.stat()
+    except OSError:
         return False
+    return (info.st_dev, info.st_ino) == identity
+
+
+def ready_entry(entry, key, spec):
+    """Called with a lease. Preserve a damaged published lower for investigation.
+
+    Eviction hides an entry by renaming it into trash before it waits for readers' leases
+    (``_retire``), so a reader verifying the inventory at that moment sees files vanish. That is
+    an eviction, not damage: if ``entry`` no longer names the directory the check started on, the
+    round stops with Unavailable instead of writing a safety stop."""
+    try:
+        info = entry.stat()
+    except OSError:
+        return False
+    identity = (info.st_dev, info.st_ino)
     ready = read_json(entry / "ready.json")
     try:
         valid = (
@@ -1285,10 +1323,14 @@ def ready_entry(entry, key, spec):
             and inventory(entry / "build") == ready["inventory"]
         )
     except (OSError, Unavailable) as error:
+        if not _same_file(entry, identity):
+            raise Unavailable(f"shared Mathlib {key[:12]} was evicted while it was being verified") from error
         raise IntegrityFailure(
             f"snapshot integrity failure for {key}: {error}; lower retained for inspection"
         ) from error
     if not valid:
+        if not _same_file(entry, identity):
+            raise Unavailable(f"shared Mathlib {key[:12]} was evicted while it was being verified")
         raise IntegrityFailure(f"snapshot integrity failure for {key}; lower retained for inspection")
     return True
 
@@ -1848,7 +1890,9 @@ def view(cwd, env, logdir, fetch):
             if probe.returncode == 42:
                 raise IntegrityFailure("verified lower missing through fresh overlay; stop sharing and investigate")
             if probe.returncode:
-                raise Unavailable("shared Mathlib view unavailable: " + probe.stderr.decode(errors="replace")[-300:])
+                raise Unavailable(
+                    "shared Mathlib view unavailable: " + ends(probe.stderr.decode(errors="replace"), 300)
+                )
             lease_lock(lease, fcntl.LOCK_SH, timeout=LOCK_WAIT_SECONDS)
             prefix = candidate
             env["TAUCETI_SHARED_MATHLIB_LEASE_FD"] = ",".join(str(fd) for fd in fds)

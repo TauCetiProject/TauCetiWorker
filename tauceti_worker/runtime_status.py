@@ -15,6 +15,11 @@ STATUS_ENV = "TAUCETI_RUNTIME_STATUS"
 _RICH_STYLE_RE = re.compile(r"\[(?:/?(?:bold|red|yellow|green|dim)(?: [^]]+)?|/)\]")
 _PENDING_RUNTIME = {}
 _RUNTIME_LOCK = threading.Lock()
+# Budget snapshot fields that list every live session. The ledger is host-wide, so each worker's
+# status would carry all of it: 26,000 provisional sessions after a credit outage made each file
+# 60 MB, and the fleet controller, which reads every worker's status each pass, outlasted its
+# admission lease. Status keeps only their counts; `tauceti budget` shows the sessions.
+BUDGET_SESSION_LISTS = ("active_sessions", "unresolved", "provisional")
 
 
 def read_json(path: Path) -> dict:
@@ -45,6 +50,17 @@ def atomic_json(path: Path, value: dict, *, durable: bool = True) -> None:
             pass
 
 
+def status_budget(value):
+    """A budget snapshot as status carries it: every scalar and small field, session lists as counts."""
+    if not isinstance(value, dict):
+        return value
+    compact = {key: item for key, item in value.items() if key not in BUDGET_SESSION_LISTS}
+    for key in BUDGET_SESSION_LISTS:
+        if isinstance(value.get(key), list):
+            compact[key + "_count"] = len(value[key])
+    return compact
+
+
 def update_status(path: Path, *, wait: bool = True, timeout: float | None = None, **changes) -> dict:
     """Merge changes into a status file under a sibling flock and replace it atomically."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -62,6 +78,9 @@ def update_status(path: Path, *, wait: bool = True, timeout: float | None = None
                 time.sleep(min(0.01, remaining))
         value = read_json(path)
         value.update(changes)
+        if "budget" in value:
+            # Also shrinks a status written before session lists were dropped.
+            value["budget"] = status_budget(value["budget"])
         value["status_updated_at"] = time.time()
         # Status also records restart policy. Keep lifecycle changes and all
         # never/on-failure (or unknown) records durable; only ordinary always-

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Public export invariants using actual queue records and attributed Git history."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import io
 import json
 import os
@@ -429,6 +432,35 @@ url = "https://private.invalid"
             ],
         )
 
+    def test_a_stalled_repair_and_a_head_without_progress_are_conditions_without_private_detail(self):
+        head = self.controller.status()["head"]
+        since = self.clock() - 3600
+        stall = {
+            "batch_id": head["id"],
+            "task_id": 15,
+            "since": since,
+            "tip": "c" * 40,
+            "findings": ["lint: PRIVATE_FINDING"],
+            "conclusion": "PRIVATE_CONCLUSION: a human has to fix lint-env.sh",
+        }
+        alerts = [
+            "repair stalled: batch 1 repair task 15 retained tip cccccccccccc with the same findings 3 times; "
+            "agent: PRIVATE_CONCLUSION",
+            f"head batch {head['id']} made no progress since Sun 22 Nov 06:00 AEDT",
+        ]
+        progress = {"fingerprint": [head["id"], 2], "since": since, "alerted_at": self.clock()}
+        loop = {"repair_stalls": [stall, dict(stall, batch_id=999999)], "head_progress": progress}
+        value = self.export(status={"loop_termination": loop, "alerts": alerts})
+        self.assertEqual(
+            value["conditions"],
+            [
+                {"kind": "repair_stalled", "since": monitoring.iso(since), "batch_id": str(head["id"])},
+                {"kind": "head_no_progress", "since": monitoring.iso(since), "batch_id": str(head["id"])},
+            ],
+            "an unknown batch is not published, and the alerts add no source_condition",
+        )
+        self.assertNotIn("PRIVATE", json.dumps(value))
+
     def test_a_public_commit_link_cannot_point_to_an_arbitrary_origin(self):
         with self.assertRaises(ValueError):
             monitoring.public_url("https://private.example", "commit", "a" * 40)
@@ -762,6 +794,199 @@ class PublisherCadence(unittest.TestCase):
                     self.assertEqual(monitoring.run(args, stop, None, None, publisher), 0)
                 publisher.publish.assert_called_once()
                 stop.wait.assert_called_once_with(expected_wait)
+
+    def test_receiver_errors_without_a_code_are_not_reported_as_invalid_snapshots(self):
+        import urllib.error
+
+        from tauceti_queue.monitoring_protocol import PublicationRejected
+
+        for status, body, expected in [
+            (500, b"Internal Server Error", "server_error"),
+            (500, b'{"error":"Internal"}', "server_error"),
+            (502, b'{"code":"not_a_known_code"}', "server_error"),
+            (507, b'{"code":"storage_full"}', "storage_full"),
+            (503, b"", "receiver_unavailable"),
+            (400, b"[]", "invalid_snapshot"),
+            (409, b"[]", "invalid_snapshot"),
+            (400, b'{"code":"missing_batch"}', "missing_batch"),
+        ]:
+            with self.subTest(status=status, body=body), tempfile.TemporaryDirectory() as directory:
+                token = Path(directory) / "token"
+                token.write_text("test-telemetry-only-token")
+                args = SimpleNamespace(
+                    interval=10,
+                    follow=False,
+                    status_url="http://status",
+                    database="unused",
+                    worker_root=[],
+                    public_repository=[],
+                    output=None,
+                    publish_url="https://receiver",
+                    token_file=token,
+                )
+                opener = Mock()
+                opener.open.side_effect = urllib.error.HTTPError(
+                    "https://receiver", status, "error", {}, io.BytesIO(body)
+                )
+                raised = []
+
+                def publish(_observation, send, raised=raised):
+                    try:
+                        send({})
+                    except PublicationRejected as error:
+                        raised.append(error)
+                        raise
+
+                publisher = Mock()
+                publisher.publish.side_effect = publish
+                with (
+                    patch.object(monitoring.urllib.request, "urlopen", return_value=io.BytesIO(b"{}")),
+                    patch.object(monitoring, "project", return_value={}),
+                    patch("sys.stderr", new=io.StringIO()) as stderr,
+                ):
+                    self.assertEqual(
+                        monitoring.run(args, Mock(is_set=Mock(return_value=False)), None, opener, publisher), 1
+                    )
+                self.assertEqual([(e.status, e.code) for e in raised], [(status, expected)])
+                self.assertIn(f"HTTP {status} {expected}", stderr.getvalue())
+
+
+class PublicationAlerts(unittest.TestCase):
+    """A publisher whose snapshots stop committing says so once, and once more when they commit again."""
+
+    def health(self, directory, clock, notifier):
+        return monitoring.PublicationHealth(
+            Path(directory) / "publisher-health.json", notifier, threshold=1800, clock=lambda: clock[0]
+        )
+
+    def test_one_alert_per_outage_survives_restarts_and_recovers_once(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()):
+            clock, notifier = [1000.0], Mock()
+            health = self.health(directory, clock, notifier)
+            health.record(True)
+            for _ in range(5):  # 25 minutes of rejected snapshots: below the threshold
+                clock[0] += 300
+                health.record(False, "HTTP 400 invalid_frame")
+            notifier.send.assert_not_called()
+            # A restart (or crash loop) keeps the streak.
+            health = self.health(directory, clock, notifier)
+            clock[0] += 300
+            state = health.record(False, "HTTP 400 invalid_frame")
+            notifier.send.assert_called_once()
+            marker, content = notifier.send.call_args.args
+            self.assertEqual(marker, "tauceti-queue-publication-failing-1000")
+            self.assertIn(marker, content)
+            self.assertIn("No snapshot has committed for 30 min", content)
+            self.assertIn("6 failed attempts in a row; last error: HTTP 400 invalid_frame", content)
+            self.assertIs(notifier.send.call_args.kwargs["reconcile"], True)
+            self.assertEqual(state["incident"], 1000)
+            clock[0] += 300
+            health.record(False, "HTTP 400 invalid_frame")
+            self.assertEqual(notifier.send.call_count, 1)
+            clock[0] += 300
+            state = health.record(True)
+            self.assertEqual(notifier.send.call_count, 2)
+            self.assertEqual(notifier.send.call_args.args[0], "tauceti-queue-publication-recovered-1000")
+            self.assertEqual(set(state), {"last_commit_at"})
+            self.assertEqual(json.loads((Path(directory) / "publisher-health.json").read_text()), state)
+            health.record(True)
+            self.assertEqual(notifier.send.call_count, 2)
+
+    def test_time_without_a_commit_counts_while_the_publisher_was_stopped(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()):
+            clock, notifier = [0.0], Mock()
+            self.health(directory, clock, notifier).record(True)
+            clock[0] = 7200
+            self.assertIn("incident", self.health(directory, clock, notifier).record(False, "OSError"))
+            self.assertIn("for 120 min", notifier.send.call_args.args[1])
+
+    def test_messages_are_queued_before_sending_and_retried_with_backoff(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()) as stderr:
+            clock, notifier = [0.0], Mock()
+            path = Path(directory) / "publisher-health.json"
+            seen = []
+            outcomes = iter([OSError("offline"), None, TypeError("bad reply"), None, None])
+
+            def send(marker, _content, *, reconcile, seen=seen):
+                # The message is on disk before the request, so a lost reply is reconciled, not lost.
+                seen.append((marker, [m["marker"] for m in json.loads(path.read_text())["outbox"]]))
+                outcome = next(outcomes)
+                if outcome:
+                    raise outcome
+
+            notifier.send.side_effect = send
+            health = self.health(directory, clock, notifier)
+            health.record(False, "HTTP 503 receiver_unavailable")
+            clock[0] = 1800
+            self.assertEqual(health.record(False, "HTTP 503 receiver_unavailable")["incident"], 0)
+            clock[0] = 1900  # within the retry backoff: no request
+            health.record(False, "HTTP 503 receiver_unavailable")
+            self.assertEqual(notifier.send.call_count, 1)
+            clock[0] = 2100
+            health.record(False, "HTTP 503 receiver_unavailable")
+            self.assertEqual(notifier.send.call_count, 2)
+            # The recovery fails to send; a new outage still opens its own incident and alert.
+            clock[0] = 2200
+            self.assertNotIn("incident", health.record(True))
+            for minute in range(1, 32):
+                clock[0] = 2200 + 60 * minute
+                health.record(False, "HTTP 400 invalid_frame")
+            self.assertEqual(health.state["incident"], 2200)
+            self.assertNotIn("outbox", health.state)
+            self.assertEqual(
+                [marker for marker, _ in seen],
+                [
+                    "tauceti-queue-publication-failing-0",
+                    "tauceti-queue-publication-failing-0",
+                    "tauceti-queue-publication-recovered-0",
+                    "tauceti-queue-publication-recovered-0",
+                    "tauceti-queue-publication-failing-2200",
+                ],
+            )
+            self.assertIn("alert delivery failed (OSError)", stderr.getvalue())
+            self.assertIn("alert delivery failed (TypeError)", stderr.getvalue())
+
+    def test_unconfigured_alerts_go_to_the_journal_and_a_damaged_record_is_ignored(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()) as stderr:
+            path = Path(directory) / "publisher-health.json"
+            path.write_text('{"failures": "broken", "failing_since": 5}')
+            clock = [0.0]
+            health = self.health(directory, clock, None)
+            self.assertEqual(health.state, {})
+            health.record(False, "ValueError")
+            clock[0] = 1800
+            self.assertIn("incident", health.record(False, "ValueError"))
+            self.assertNotIn("outbox", health.state)
+            self.assertIn("public queue publication is failing", stderr.getvalue())
+
+    def test_the_publish_loop_records_each_iteration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token = Path(directory) / "token"
+            token.write_text("test-telemetry-only-token")
+            args = SimpleNamespace(
+                interval=10,
+                follow=True,
+                status_url="http://status",
+                database="unused",
+                worker_root=[],
+                public_repository=[],
+                output=None,
+                publish_url="https://receiver",
+                token_file=token,
+            )
+            stop = Mock()
+            stop.is_set.return_value = False
+            stop.wait.side_effect = [False, True]
+            publisher, health = Mock(), Mock()
+            publisher.publish.side_effect = [ValueError("rejected"), None]
+            health.record.side_effect = [AttributeError("advisory record broke"), None]
+            with (
+                patch.object(monitoring.urllib.request, "urlopen", return_value=io.BytesIO(b"{}")),
+                patch.object(monitoring, "project", return_value={}),
+                patch("sys.stderr", new=io.StringIO()),
+            ):
+                self.assertEqual(monitoring.run(args, stop, None, None, publisher, health), 0)
+            self.assertEqual([c.args for c in health.record.call_args_list], [(False, "ValueError"), (True, None)])
 
 
 def trim_one_batch_at_a_time(observation, budget):

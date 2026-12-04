@@ -30,9 +30,10 @@ MAX_GAP_CANDIDATES = 64  # importers of an absent source one scan confirms by he
 # One line of a Lean import header naming a project module (POSIX ERE for `git grep`, and the
 # Python form that extracts the module from a matched line).
 IMPORT_LINE_ERE = (
-    r"^[[:space:]]*((public|private|meta)[[:space:]]+)*import[[:space:]]+TauCeti(\.[A-Za-z0-9_']+)+[[:space:]]*$"
+    r"^[[:space:]]*((public|private|meta)[[:space:]]+)*import[[:space:]]+(all[[:space:]]+)?"
+    r"TauCeti(\.[A-Za-z0-9_']+)+[[:space:]]*$"
 )
-IMPORT_LINE = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\s+(TauCeti(?:\.[A-Za-z0-9_']+)+)\s*$")
+IMPORT_LINE = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?(TauCeti(?:\.[A-Za-z0-9_']+)+)\s*$")
 
 
 def imports(text: str) -> list[str]:
@@ -48,7 +49,7 @@ def imports(text: str) -> list[str]:
         line = line.strip()
         if not line or line in ("module", "prelude"):
             continue
-        match = re.fullmatch(r"(?:(?:public|private|meta)\s+)*import\s+([\w.']+)", line)
+        match = re.fullmatch(r"(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?([\w.']+)", line)
         if match:
             out.append(match[1])
         else:
@@ -401,7 +402,7 @@ def prompt_lines(context: dict | None, *, with_file: bool = False) -> list[str]:
         return []
     lines = ["Admission-time knowledge (predictions and navigation; scripted audits remain authoritative):", ""]
     for record in context.get("records", [])[:40]:
-        kind = record["kind"]
+        kind = record.get("kind", "unknown")
         if kind == "declaration_collision":
             owners = ", ".join(f"#{s['pr']} in {s['module']}" for s in record["sources"])
             lines.append(f"- Compiled accepted inputs both add `{record['name']}`: {owners}.")
@@ -417,10 +418,14 @@ def prompt_lines(context: dict | None, *, with_file: bool = False) -> list[str]:
                 + caveat
                 + "."
             )
-        else:
+        elif kind == "import_component" and record.get("members"):
             lines.append(
                 "- Connected import/shared-path component: " + ", ".join(f"#{p}" for p in record["members"]) + "."
             )
+        else:
+            # Other record kinds (for example selection notes without members) are navigation only;
+            # an unfamiliar shape must never stop a repair from composing its prompt.
+            lines.append(f"- Admission note ({kind}); see the retained admission context.")
     if not context.get("complete", True):
         lines.append("This context is incomplete; missing evidence is unknown.")
     if with_file:
