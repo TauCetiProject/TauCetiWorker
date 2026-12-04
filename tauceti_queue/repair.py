@@ -2541,13 +2541,38 @@ def audit_finding_lines(findings: dict, chain: list[ChainCommit], clone: Path) -
     return lines
 
 
+# Seconds one Lean elaboration the agent runs itself may take in a fix turn after the chain builds
+# (``repair_task.RunnerConfig.fix_lean_limit``, ``repair_agent_tools.LEAN_LIMIT_VARIABLE``).
+FIX_LEAN_LIMIT_SECONDS = 600
+
+
+def fix_lean_limit_note(seconds: float) -> str:
+    """What a fix turn after a passing build tells the agent about its Lean command limit."""
+    return (
+        "The chain already builds, and the worker reruns the whole-library build, lint and audit when you "
+        f"return, so this turn needs no whole-library check of your own. Each `lean`, `lake env` or `lake lean` "
+        f"you run here is stopped after {seconds / 60:g} minutes: do not import the whole library, build it, or "
+        "elaborate with `maxHeartbeats 0` to find a slow term. Use "
+        f"`{LISTINGS_DIR}/check-findings` (not limited) to recheck the findings and the modules you edit, keep "
+        "scratch files to the modules involved with a bounded `set_option maxHeartbeats`, and return when they "
+        "pass; the worker's lint is the whole-library check."
+    )
+
+
 def early_lint_prompt(
-    findings: dict, chain: list[ChainCommit], clone: Path, *, base: str, whole_library: bool = False
+    findings: dict,
+    chain: list[ChainCommit],
+    clone: Path,
+    *,
+    base: str,
+    whole_library: bool = False,
+    lean_limit: float | None = None,
 ) -> str:
     """The follow-up turn, in the agent's own session, with the early checks' findings
     (`repair_audit.early_lint`): the chain builds, but the environment lint over the changed modules and
     their neighbours (with the whole library imported when ``whole_library``), or the whole-library
-    duplicate-declaration check, reports these, so the worker's full verification would fail on them."""
+    duplicate-declaration check, reports these, so the worker's full verification would fail on them.
+    ``lean_limit`` adds ``fix_lean_limit_note``: the turn's limit on each Lean command the agent runs."""
     lint = findings["lint"]["findings"] or findings["lint"]["report"]
     audit = audit_finding_lines(findings, chain, clone)
     imported = ", with the whole library imported as in staging's lint," if whole_library else ","
@@ -2583,6 +2608,7 @@ def early_lint_prompt(
         "that the whole-library lint accepts such a declaration; remove the cause (the costly instance search, "
         "unfolding or simp set) rather than relying on that pass.",
         "",
+        *([fix_lean_limit_note(lean_limit), ""] if lean_limit else []),
         f"Then return your summary, with HEAD (detached) at the chain tip, still a linear chain on `{base[:12]}`, "
         "and a clean working tree. The worker runs its full verification next, the whole-library lint included.",
     ]
