@@ -419,6 +419,32 @@ class AllStages(Fixture):
         audit = next(c for c in result["commands"] if c["phase"] == "module-system")
         self.assertNotIn("--scoped", audit["argv"])
 
+    def test_a_narrow_build_is_not_reused_by_a_run_that_needs_the_whole_library(self):
+        with patch.object(verification, "module_system_scopes", return_value=False):
+            first = self.verify(stage="build", lazy_build=True)
+            self.assertEqual(first["phases"]["build"]["lazy"]["mode"], "lazy")
+            self.assertFalse(self.olean("Z"))
+            second = self.verify(stage="all", lazy_build=True)
+        self.assertEqual(second["status"], "success", second.get("error"))
+        self.assertNotIn("reused_from", second["phases"]["build"])
+        self.assertEqual(second["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertTrue(self.olean("Z"))
+        self.assertNotEqual(first["fingerprint"], second["fingerprint"])
+        bound = [json.loads(Path(r["inputs"]["path"]).read_text())["lazy_build"] for r in (first, second)]
+        self.assertEqual([entry["mode"] for entry in bound], ["lazy", "full"])
+        self.assertNotEqual(bound[0]["targets"], bound[1]["targets"])
+
+    def test_a_narrow_build_is_reused_when_the_audit_can_be_scoped(self):
+        os.environ["FIXTURE_NO_TOOLS"] = "1"
+        with patch.object(verification, "module_system_scopes", return_value=True):
+            first = self.verify(stage="build", lazy_build=True)
+            second = self.verify(stage="all", lazy_build=True)
+        self.assertEqual(second["status"], "success", second.get("error"))
+        self.assertEqual(second["phases"]["build"]["reused_from"], first["receipt"])
+        self.assertEqual(second["fingerprint"], first["fingerprint"])
+        self.assertFalse(self.olean("Z"))
+        self.assertEqual(self.audits[0][-1], "--scoped")
+
     def test_installed_tools_scope_the_audit_or_the_build_is_whole(self):
         result = self.verify(stage="all", lazy_build=True)
         self.assertEqual(result["status"], "success", result.get("error"))

@@ -647,9 +647,16 @@ class Verification:
             lint_modules=file_record(Path(self.lint_modules)) if self.lint_modules else None,
         )
         if self.lazy_build:
-            # Only a lazy request adds the key, so the fingerprints of ordinary verification are unchanged
-            # and neither build mode is reused for the other.
-            result["lazy_build"] = dict(service=lazy.SERVICE, max_revs=lazy.max_revs())
+            # Only a lazy request adds the key, so the fingerprints of ordinary verification are unchanged.
+            # The plan this run needs (the whole library when the audit cannot be scoped) is bound with
+            # the modules it builds, so a build that covered fewer is never reused for it.
+            plan = self.lazy_plan()
+            result["lazy_build"] = dict(
+                service=lazy.SERVICE,
+                max_revs=lazy.max_revs(),
+                mode=plan.mode,
+                targets=digest(plan.targets) if plan.mode == "lazy" else None,
+            )
         return result
 
     def phase_commands(self, phase, modules):
@@ -763,7 +770,8 @@ class Verification:
     def lazy_plan(self):
         """The lazy build's plan, made once (None unless one was requested).
 
-        Only the build phase fetches, but the module-system phase must know the plan too: it audits
+        It is made when the inputs are fingerprinted, before any phase can be reused. Only the build
+        phase fetches, but the module-system phase must know the plan too: it audits
         just the changed modules after a lazy build, and a reused build still leaves the other
         modules' outputs unrestored. The lazy build needs Tools that can scope that audit; without
         them the plan is the whole-library build, whose outputs the audit finds.

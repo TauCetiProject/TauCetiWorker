@@ -90,7 +90,9 @@ predates the merge base. A download that hangs is not abandoned by Lake, so a la
 silent for `TAUCETI_VERIFY_LAZY_IDLE_S` seconds (default 1800, `0` for never) is stopped as
 incomplete with reason `stalled`; the verification deadline above also applies. Fetched artifacts are
 kept, so rerunning continues. Lazy and ordinary receipts have different fingerprints, so neither is
-reused for the other.
+reused for the other. The fingerprint also binds the plan this invocation needs, the build mode and a
+digest of the modules it builds, so a `--stage build` run that built a few modules is not reused by a
+default run whose Tools cannot scope the audit and needs the whole library.
 The shim checker receives merge-base source and registry snapshots, strict `--fail-on-available`,
 and `--only-new` for unchanged pins outside bump policy. The base snapshot holds only the registry
 and the sources it tracks, which is all the checker reads there. With unchanged pins outside bump
