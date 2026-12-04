@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO))
 
 from tauceti_queue import chain, diagnostics, feeds  # noqa: E402
 from tauceti_queue.controller import (  # noqa: E402
+    CONTROL_EVIDENCE,
     DEFAULT_SETTINGS,
     LIVE_PROGRESS_SECONDS,
     LOG_GRACE_SECONDS,
@@ -3096,6 +3097,91 @@ class PreRebasedCase(ControllerCase):
         self.controller.tick()  # seals the next head
 
 
+class PreRebaseBeforeDispatch(PreRebasedCase):
+    """A head whose tip passed its own verification lets the next batch be pre-rebased and prepared
+    before its CI request is sent (decision 330)."""
+
+    def watch_send(self, batch):
+        """Patch `_ci` to record, at each send, the open pre-rebased preparations and whether the
+        ref each one names is already on GitHub."""
+        seen = []
+        real = self.controller._ci
+
+        def send(head, now):
+            tasks = [t for t in self.pre_rebased_tasks() if t["batch_id"] == batch["id"]]
+            published = []
+            for task in tasks:
+                ref = f"refs/tauceti-queue/batches/{batch['id']}/pre-rebased/{task['tip']}"
+                try:
+                    published.append(self.repo.rev_parse(ref) == task["tip"])
+                except Exception:  # noqa: BLE001 - an unpublished ref
+                    published.append(False)
+            seen.append((head["id"], [t["onto"] for t in tasks], published, len(self.github.dispatches)))
+            return real(head, now)
+
+        return seen, mock.patch.object(self.controller, "_ci", side_effect=send)
+
+    def test_a_verified_heads_successor_is_prepared_before_its_ci_request_is_sent(self):
+        self.controller.set_setting("publication_enabled", False, "t")
+        batch = self.open_batch()
+        head = self.head()
+        self.assertEqual(self.controller.store.rows("ci_attempts", {"batch_id": head["id"]}), [])
+        self.assertEqual((self.row(batch)["pre_rebase_state"], self.pre_rebased_tasks()), ("", []))
+        not_dispatched = f"head {head['id']} v{head['version']} is not dispatched"
+        self.assertEqual(self.controller._pre_rebase_blocked(head), not_dispatched, "an unverified tip waits")
+        self.verify_head()
+        self.assertEqual(
+            self.controller._pre_rebase_blocked(self.head()), not_dispatched, "nothing moves with publication off"
+        )
+        self.controller.set_setting("publication_enabled", True, "t")
+        self.assertIsNone(self.controller._pre_rebase_blocked(self.head()))
+        seen, patched = self.watch_send(batch)
+        dispatches = len(self.github.dispatches)
+        with patched:
+            self.controller.tick()
+        self.assertEqual(seen[0], (head["id"], [head["tip"]], [True], dispatches), "prepared and published first")
+        self.assertEqual(len(self.github.dispatches), dispatches + 1, "and the head is sent in the same pass")
+        claimed = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertEqual((claimed.kind, claimed.onto), ("prepare", head["tip"]))
+        self.controller.tick()
+        self.assertEqual(len(self.pre_rebased_tasks()), 1, "the later steps add nothing")
+
+    def test_the_preparation_is_not_offered_before_its_ref_is_published(self):
+        batch = self.open_batch()
+        self.verify_head()
+        self.controller.tick()
+        [task] = self.pre_rebased_tasks()
+        key = f"retain:refs/tauceti-queue/batches/{batch['id']}/pre-rebased/{task['tip']}:{task['tip']}"
+        entry = self.controller.store.row("outbox", {"key": key})
+        self.assertEqual(entry["state"], "done")
+        self.controller.store.update("outbox", {"id": entry["id"]}, state="pending")
+        self.assertIsNone(self.controller.claim_task("worker-1", "admin-worker"), "a pending push holds it back")
+        self.controller.store.update("outbox", {"id": entry["id"]}, state="done")
+        claimed = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertEqual((claimed.kind, claimed.task_id), ("prepare", task["id"]))
+
+    def test_a_head_sealed_from_its_prepared_chain_has_its_successor_prepared_before_the_send(self):
+        batch = self.open_batch()
+        self.verify_head()
+        self.controller.tick()
+        task = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertIn("pre_rebased", task.extra)
+        self.controller.release_task(task.task_id, task.claim_token, "prepared_clean")
+        self.approve(301, {"P301.lean": "301\n"})
+        self.approve(302, {"P302.lean": "302\n"})
+        self.controller.tick()
+        behind = self.controller.store.row("batches", {"state": "open"}, order="id DESC")
+        self.assertNotEqual(behind["id"], batch["id"])
+        seen, patched = self.watch_send(behind)
+        with patched:
+            self.land_head()
+        new_head = self.head()
+        self.assertEqual((new_head["id"], new_head["verified_tip"]), (batch["id"], new_head["tip"]))
+        sends = [entry for entry in seen if entry[0] == batch["id"]]
+        self.assertTrue(sends, "the new head was sent")
+        self.assertEqual(sends[0][1:3], ([new_head["tip"]], [True]), "its successor was prepared before the send")
+
+
 class PreRebasedPreparation(PreRebasedCase):
     """A `prepare` task of the next batch's pre-rebased chain on the head's tip, so the head it seals as
     reaches CI with published outputs for its exact tip."""
@@ -4018,6 +4104,17 @@ class Attestation(PreRebasedCase):
         # The tip itself, its ancestors (main), and the batch's own tips land with it.
         clean(tip, head["base"], self.controller._canonical)
         self.assertIsNone(seeded(tip, head["base"], self.controller._canonical))
+        # Outputs a failed staging run published to the unaudited scope never count, even for a revision whose
+        # own worker-built outputs have clean provenance.
+        unaudited = [{"service": "tauceti-unaudited", "revision": tip, "packages": "seed"}]
+        self.assertEqual(
+            self.problem(tip, artifact_pool={"scope": "batch", "batch_id": str(head["id"]), "seeds": unaudited}),
+            f"the artifact pool was seeded with {tip[:12]}'s unaudited staging outputs",
+        )
+        from tauceti_queue import controller as controller_module
+        from tauceti_queue import repair
+
+        self.assertEqual(controller_module.UNAUDITED_SEED_SERVICE, repair.UNAUDITED_SERVICE)
         # Another batch's unlanded tip does not: its outputs may be of members that never land.
         unrelated = run_git(self.repo.scratch, "commit-tree", "-m", "elsewhere", f"{tip}^{{tree}}").strip()
         run_git(self.repo.scratch, "push", "-q", "origin", f"{unrelated}:refs/heads/unrelated")
@@ -4030,6 +4127,42 @@ class Attestation(PreRebasedCase):
         # The tip a batch landed as does count.
         self.controller.store.update("batches", {"id": batch["id"]}, tip=unrelated, state="landed")
         self.assertIsNone(seeded(unrelated))
+
+    def test_operator_seeded_outputs_are_listed_for_their_batch_and_never_attest(self):
+        # Decision 298: an operator's verified build, published to the repair cache, is restored by the
+        # batch's repair tasks and staging runs, but never gives an attestation's pool clean provenance.
+        batch = self.open_batch()
+        head = self.head()
+        tip, seed = head["tip"], "5" * 40
+        refused = self.controller.record_seeded_outputs(head["id"], "not-a-sha", "kim-em")
+        self.assertFalse(refused["seeded"])
+        self.assertFalse(self.controller.record_seeded_outputs(10_000, seed, "kim-em")["seeded"])
+        self.assertFalse(self.controller.record_seeded_outputs(head["id"], seed, "")["seeded"])
+        # Never a revision a batch reached or a worker published: those outputs are the worker's.
+        self.assertFalse(self.controller.record_seeded_outputs(head["id"], tip, "kim-em")["seeded"])
+        answer = self.controller.record_seeded_outputs(head["id"], seed, "kim-em", artifacts=3, note="bump lead")
+        self.assertEqual((answer["seeded"], answer["operator"], answer["repeated"]), (True, "kim-em", False))
+        self.assertTrue(self.controller.record_seeded_outputs(head["id"], seed, "kim-em")["repeated"])
+        row = self.controller.store.row("seeded_outputs", {"batch_id": head["id"], "revision": seed})
+        self.assertEqual((row["operator"], row["artifacts"], row["note"]), ("kim-em", 3, "bump lead"))
+        self.assertIn(seed, self.controller._repair_outputs_revs(head))
+        if batch["id"] != head["id"]:
+            self.assertNotIn(seed, self.controller._repair_outputs_revs(batch), "only the batch it was seeded for")
+        # Even when a worker's own clean outputs exist for the same revision.
+        self.controller.store.execute(
+            "INSERT OR IGNORE INTO output_provenance (tip, batch_id, recorded_at) VALUES (?, ?, 0)", (seed, head["id"])
+        )
+        pool = {
+            "scope": "batch",
+            "batch_id": str(head["id"]),
+            "seeds": [{"service": "tauceti-repair", "revision": seed, "packages": "seed"}],
+        }
+        self.assertEqual(
+            self.problem(tip, artifact_pool=pool),
+            f"the artifact pool was seeded with {seed[:12]}'s operator-seeded outputs",
+        )
+        journal = [row for row in self.controller.store.rows("journal") if row["kind"] == "outputs-seeded"]
+        self.assertEqual(len(journal), 2)
 
     def test_a_submission_records_its_outputs_clean_only_from_a_qualifying_pool(self):
         self.open_batch()
@@ -4300,6 +4433,356 @@ class AttestedLanding(Attestation):
         self.assertEqual(self.controller.status()["head"]["ci"]["kind"], "attested")
 
 
+class PreRebaseBehindNext(PreRebasedCase):
+    """Decision 294: while the next batch is prepared on the head's tip, the batch behind it is pre-rebased
+    onto the next batch's pre-rebased chain, so its conflicts are resolved off the critical path."""
+
+    def setUp(self):
+        super().setUp()
+        # Room for the next batch's preparation and the pre-rebase behind it, plus the head's slot.
+        self.controller.set_setting("repair_concurrency", 3, "t")
+        self.controller.set_setting("background_start_limit", 3, "t")
+        real = self.controller._head_tip_verified
+
+        def verified(head):
+            return real(dict(head, verified_tip=head["tip"]) if head is not None else None)
+
+        patcher = mock.patch.object(self.controller, "_head_tip_verified", side_effect=verified)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def next_and_behind(self, files):
+        """A head on CI, the next batch (201, 202, touching `P201.lean`) sealed for the preparation of its
+        pre-rebased chain, and a batch behind it holding 301 with `files` and 302."""
+        self.approve(101, {"A.lean": "a\n"})
+        self.controller.tick()
+        self.approve(201, {"P201.lean": "201\n"})
+        self.approve(202, {"P202.lean": "202\n"})
+        self.controller.tick()
+        ahead = self.controller.store.row("batches", {"state": "open"})
+        self.assertTrue(self.row(ahead)["sealed"], "sealed by its preparation's snapshot")
+        [prepare] = self.pre_rebased_tasks()
+        self.assertEqual(prepare["batch_id"], ahead["id"])
+        self.approve(301, files)
+        self.approve(302, {"P302.lean": "302\n"})
+        self.controller.tick()
+        [behind] = [
+            b for b in self.controller.store.rows("batches", {"state": "open"}, order="id") if b["id"] != ahead["id"]
+        ]
+        return self.row(ahead), self.row(behind)
+
+    def test_a_clean_batch_behind_is_pre_rebased_onto_the_next_batchs_chain(self):
+        ahead, behind = self.next_and_behind({"P301.lean": "301\n"})
+        self.assertEqual(
+            (behind["pre_rebase_state"], behind["pre_rebase_onto"], behind["pre_rebase_source"]),
+            ("clean", ahead["pre_rebase_tip"], behind["tip"]),
+        )
+        [entry] = [e for e in self.controller.store.journal_entries("pre-rebased") if e["batch_id"] == behind["id"]]
+        self.assertEqual(entry["detail"]["behind_next"], ahead["id"])
+        self.assertTrue(self.clone_file(behind["pre_rebase_tip"], "P201.lean"), "on top of the next batch")
+        status = self.controller.status()["open_batches"][1]["pre_rebase"]
+        self.assertEqual((status["current"], status["behind_next"]), (True, ahead["id"]))
+        self.assertEqual(self.open_tasks_of(behind), [], "no own-base preparation competes with it")
+
+    def clone_file(self, rev, path):
+        return chain.git(self.controller.clone, "show", f"{rev}:{path}")
+
+    def open_tasks_of(self, batch):
+        return self.controller.store.rows("tasks", {"batch_id": batch["id"], "state": "open"}, order="id")
+
+    def test_off_the_batch_behind_waits_until_the_next_batch_is_the_head(self):
+        self.controller.set_setting("pre_rebase_overlap_enabled", False, "t")
+        _, behind = self.next_and_behind({"P301.lean": "301\n"})
+        self.assertEqual(behind["pre_rebase_state"], "")
+
+    def test_a_conflict_behind_becomes_a_pre_rebase_task_onto_the_next_batchs_chain(self):
+        ahead, behind = self.next_and_behind({"P201.lean": "301's version\n"})
+        self.assertEqual(behind["pre_rebase_state"], "conflict")
+        [task] = self.open_tasks_of(behind)
+        self.assertEqual((task["kind"], task["onto"]), ("pre_rebase", ahead["pre_rebase_tip"]))
+        conflict = loads(task["diagnostics"])[0]
+        self.assertEqual((conflict["kind"], conflict["behind_next"]), ("conflict", ahead["id"]))
+        self.assertIn("the next batch's pre-rebased tip", conflict["message"])
+        ref = f"refs/tauceti-queue/batches/{ahead['id']}/pre-rebased/{ahead['pre_rebase_tip']}"
+        self.assertEqual(self.repo.rev_parse(ref), ahead["pre_rebase_tip"], "published for the worker")
+        own = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertEqual((own.kind, own.batch_id), ("prepare", ahead["id"]), "the next batch's preparation first")
+        claimed = self.controller.claim_task("worker-2", "admin-worker")
+        self.assertEqual(
+            (claimed.kind, claimed.task_id, claimed.onto), ("pre_rebase", task["id"], ahead["pre_rebase_tip"])
+        )
+        self.assertIn(ref, claimed.retained_refs)
+
+    def resolver(self, name):
+        return ScriptedAgent(
+            name,
+            "admin-worker",
+            self.repo,
+            self.root / name,
+            lambda _: {f"{PROJECT}#301": Resolution({"P201.lean": "201 and 301\n"}, explanation="Kept both.")},
+        )
+
+    def test_the_resolution_is_ready_when_the_next_batch_seals_so_its_preparation_starts_at_once(self):
+        ahead, behind = self.next_and_behind({"P201.lean": "301's version\n"})
+        preparing = self.controller.claim_task("worker-1", "admin-worker")
+        agent = self.resolver("worker-2")
+        resolving = agent.claim(self.controller)
+        self.assertEqual(resolving.kind, "pre_rebase")
+        tip = agent.produce(resolving)
+        self.assertTrue(self.controller.submit_task(resolving.task_id, resolving.claim_token, tip).accepted)
+        behind = self.row(behind)
+        self.assertEqual((behind["pre_rebase_state"], behind["pre_rebase_tip"]), ("adopted", tip))
+        # The next batch's preparation finds nothing to change; the head lands; the next batch seals as
+        # its prepared tip, which is exactly what the batch behind was resolved onto.
+        self.controller.release_task(preparing.task_id, preparing.claim_token, "prepared_clean")
+        self.land_head()
+        head = self.head()
+        self.assertEqual((head["id"], head["tip"]), (ahead["id"], ahead["pre_rebase_tip"]))
+        self.controller.tick()
+        behind = self.row(behind)
+        self.assertEqual((behind["pre_rebase_onto"], behind["pre_rebase_tip"]), (head["tip"], tip), "no new replay")
+        [prepare] = self.pre_rebased_tasks()
+        self.assertEqual((prepare["batch_id"], prepare["onto"], prepare["tip"]), (behind["id"], head["tip"], tip))
+        self.assertEqual(
+            self.controller.store.rows("tasks", {"batch_id": behind["id"], "kind": "pre_rebase", "state": "open"}),
+            [],
+            "no second conflict resolution after the seal",
+        )
+
+    def test_a_claimed_resolution_is_kept_when_the_next_batchs_chain_moves_and_carried_onto_it(self):
+        ahead, behind = self.next_and_behind({"P201.lean": "301's version\n"})
+        preparing = ScriptedAgent(
+            "worker-1",
+            "admin-worker",
+            self.repo,
+            self.root / "worker-1",
+            lambda _: {f"{PROJECT}#202": Resolution({"P202.lean": "202 fixed\n"}, explanation="Fixed.")},
+            verified=True,
+        )
+        prepare = preparing.claim(self.controller)
+        self.assertEqual((prepare.kind, prepare.batch_id), ("prepare", ahead["id"]))
+        agent = self.resolver("worker-2")
+        resolving = agent.claim(self.controller)
+        self.assertEqual(resolving.onto, ahead["pre_rebase_tip"])
+        # The next batch's preparation is adopted with an edit: its pre-rebased tip moves.
+        prepared = preparing.produce(prepare)
+        self.assertTrue(
+            self.controller.submit_task(
+                prepare.task_id, prepare.claim_token, prepared, worker_notes=preparing.notes(prepared)
+            ).accepted
+        )
+        moved = self.row(ahead)["pre_rebase_tip"]
+        self.assertNotEqual(moved, ahead["pre_rebase_tip"])
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("tasks", {"id": resolving.task_id})["state"], "open", "kept")
+        self.assertEqual(
+            [e["detail"]["behind_next"] for e in self.controller.store.journal_entries("pre-rebase-preserved")],
+            [ahead["id"]],
+        )
+        tip = agent.produce(resolving)
+        self.assertTrue(self.controller.submit_task(resolving.task_id, resolving.claim_token, tip).accepted)
+        self.controller.tick()
+        behind = self.row(behind)
+        self.assertEqual((behind["pre_rebase_state"], behind["pre_rebase_onto"]), ("adopted", moved), "carried")
+        self.assertEqual(self.clone_file(behind["pre_rebase_tip"], "P201.lean"), "201 and 301\n")
+        self.assertEqual(self.clone_file(behind["pre_rebase_tip"], "P202.lean"), "202 fixed\n")
+
+    def assert_retired(self, behind, task_id):
+        task = self.controller.store.row("tasks", {"id": task_id})
+        self.assertEqual((task["state"], task["resolution"]), ("superseded", "behind-next-gone"))
+        self.assertEqual(self.controller._active_claims(behind["id"]), [])
+        self.assertNotIn(str(task_id), self.controller._state("emergency_preserved") or {})
+        [entry] = [
+            e
+            for e in self.controller.store.journal_entries("pre-rebase-discarded")
+            if e["batch_id"] == behind["id"] and e["detail"]["reason"] == "behind-next-gone"
+        ]
+        self.assertEqual(entry["detail"]["tasks_superseded"], 1)
+        record = self.controller._state(f"behind_next:{behind['id']}")
+        # The batch may be pre-rebased afresh in the same pass (a rebuilt head can rebuild the same tip).
+        self.assertTrue(record is None or record["onto"] == self.row(behind)["pre_rebase_onto"])
+
+    def test_when_the_chain_ahead_is_thrown_away_even_preserved_work_behind_it_goes(self):
+        """The chain ahead moves (kept and preserved), then is discarded (a head rebuild): the claimed
+        resolution behind it is superseded, its claim released and its preservation dropped."""
+        ahead, behind = self.next_and_behind({"P201.lean": "301's version\n"})
+        self.controller.claim_task("worker-1", "admin-worker")  # the next batch's preparation
+        resolving = self.resolver("worker-2").claim(self.controller)
+        self.assertEqual(resolving.kind, "pre_rebase")
+        moved = "f" * 40
+        with mock.patch.object(self.controller, "_overlap_onto", return_value=moved):
+            self.controller._supersede_stale_pre_rebase(self.clock())  # the chain ahead moved: preserved
+        self.assertIn(str(resolving.task_id), self.controller._state("emergency_preserved"))
+        self.assertTrue(self.controller.rebuild_head(PROJECT, "kim")["rebuilt"])
+        self.controller.tick()
+        self.assert_retired(behind, resolving.task_id)
+
+    def test_turning_the_overlap_off_retires_it_so_the_batch_behind_is_not_stranded(self):
+        _, behind = self.next_and_behind({"P201.lean": "301's version\n"})
+        [task] = self.open_tasks_of(behind)
+        self.controller.set_setting("pre_rebase_overlap_enabled", False, "t")
+        self.controller.tick()
+        self.assert_retired(behind, task["id"])
+        self.assertEqual(self.row(behind)["pre_rebase_state"], "", "free for own-base preparation again")
+
+    def test_the_pre_rebase_is_kept_when_the_next_batch_becomes_the_head(self):
+        ahead, behind = self.next_and_behind({"P301.lean": "301\n"})
+        preparing = self.controller.claim_task("worker-1", "admin-worker")
+        self.controller.release_task(preparing.task_id, preparing.claim_token, "prepared_clean")
+        self.land_head()
+        self.assertEqual(self.head()["id"], ahead["id"])
+        self.controller.tick()
+        self.assertEqual(self.row(behind)["pre_rebase_onto"], self.head()["tip"])
+        self.assertIsNone(self.controller._state(f"behind_next:{behind['id']}"), "handed over")
+        self.assertEqual(
+            [e for e in self.controller.store.journal_entries("pre-rebase-discarded") if e["batch_id"] == behind["id"]],
+            [],
+        )
+
+
+class PrepareOnUncheckedLaneTip(PreRebasedCase):
+    """Decision 299 C: the next batch may be prepared on a control-file lane head's unchecked tip, a
+    lane-only exception to decision 174; any other head still needs a verified tip."""
+
+    def activate_lane(self):
+        """An active lane needs mixed sources; these cases are about the head's tip, so once the head
+        and the next batch are set up the lane is reported active and its insertion pass (which needs
+        mixed sources) is left out."""
+        for name, value in (("_control_lane_active", True), ("_control_lane_insertion", None)):
+            patcher = mock.patch.object(self.controller, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def lane_head(self):
+        """The head made a control-file lane batch; its tip is not verified."""
+        batch = self.open_batch()
+        self.activate_lane()
+        head = self.head()
+        self.controller.store.update("batches", {"id": head["id"]}, lane="control")
+        for member in self.controller._active_members(head):  # its members are control-file changes
+            row = self.controller.store.row("inputs", {"id": member["input_id"]})
+            evidence = {**loads(row["evidence"], {}), CONTROL_EVIDENCE: True}
+            self.controller.store.update("inputs", {"id": row["id"]}, evidence=json.dumps(evidence))
+        self.assertFalse(self.controller._head_tip_verified(self.head()))
+        self.controller.tick()
+        return self.row(batch), self.head()
+
+    def fail_head(self):
+        run = self.github.runs[-1]
+        self.assertEqual(run.head_sha, self.head()["tip"])
+        run.verdict, run.diagnostics = "fail", [{"kind": "compiler", "module": "A.lean", "message": "boom"}]
+        self.github.complete_runs()
+        self.controller.handle_event("status", {"sha": run.head_sha, "context": "build"})
+        self.controller.tick()
+
+    def test_a_non_lane_head_still_needs_a_verified_tip(self):
+        batch = self.open_batch()
+        self.activate_lane()
+        head = self.head()
+        self.controller.tick()
+        self.assertEqual(self.pre_rebased_tasks(), [])
+        self.assertEqual(
+            self.controller._pre_rebased_prepare_blocked(self.row(batch)),
+            f"head {head['id']}'s tip {head['tip'][:12]} has not passed its own verification",
+        )
+        self.assertEqual(self.controller.store.journal_entries("prepare-on-unchecked-lane-tip"), [])
+
+    def test_the_lane_exception_needs_an_active_lane(self):
+        batch = self.open_batch()
+        self.controller.store.update("batches", {"id": self.head()["id"]}, lane="control")
+        with mock.patch.object(self.controller, "_control_lane_active", return_value=False):
+            self.controller.tick()
+            self.assertEqual(self.pre_rebased_tasks(), [])
+            self.assertIsNotNone(self.controller._pre_rebased_prepare_blocked(self.row(batch)))
+
+    def test_the_next_batch_is_prepared_on_a_lane_tip_and_seals_checked_when_the_lane_lands(self):
+        batch, head = self.lane_head()
+        [task] = self.pre_rebased_tasks()
+        self.assertEqual((task["batch_id"], task["onto"]), (batch["id"], head["tip"]))
+        [entry] = self.controller.store.journal_entries("prepare-on-unchecked-lane-tip")
+        self.assertEqual(
+            (entry["batch_id"], entry["detail"]["task_id"], entry["detail"]["lane_head"]),
+            (batch["id"], task["id"], head["id"]),
+        )
+        self.assertEqual(self.controller.status()["counters"]["prepares_on_unchecked_lane_tip"], 1)
+        self.assertEqual(self.preparation()["unchecked_lane_tip"], head["id"])
+        claimed = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertEqual((claimed.kind, claimed.task_id), ("prepare", task["id"]))
+        self.controller.release_task(claimed.task_id, claimed.claim_token, "prepared_clean")
+        prepared = self.controller.store.journal_entries("prepared")[-1]
+        self.assertEqual(prepared["detail"]["unchecked_lane_tip"], head["id"])
+        self.assertEqual(self.row(batch)["pre_rebase_verified"], batch["pre_rebase_tip"])
+        self.land_head()
+        sealed = self.head()
+        self.assertEqual((sealed["id"], sealed["tip"]), (batch["id"], batch["pre_rebase_tip"]))
+        self.assertTrue(self.controller._head_tip_verified(sealed), "sealed as the tip its worker verified")
+
+    def prepared_on_lane_tip(self):
+        batch, head = self.lane_head()
+        claimed = self.controller.claim_task("worker-1", "admin-worker")
+        self.controller.release_task(claimed.task_id, claimed.claim_token, "prepared_clean")
+        self.assertEqual(self.row(batch)["pre_rebase_prepared"], batch["pre_rebase_tip"])
+        self.assertEqual(self.controller._state("unchecked_lane_tips"), {head["tip"]: head["id"]})
+        return batch, head
+
+    def test_work_on_a_lane_tip_is_dropped_when_the_lane_stops_qualifying_before_it_lands(self):
+        """The lane is turned off (or an emergency takes the lane head out) before its CI verdict: the
+        preparation on its unchecked tip is discarded, and its seal would not adopt it either."""
+        batch, head = self.prepared_on_lane_tip()
+        with mock.patch.object(self.controller, "_control_lane_active", return_value=False):
+            self.assertTrue(self.controller._lane_dependency_broken(head["tip"]))
+            self.controller._discard_unverified_pre_rebase(self.clock())
+        [discarded] = [
+            e for e in self.controller.store.journal_entries("pre-rebase-discarded") if e["batch_id"] == batch["id"]
+        ]
+        self.assertEqual(discarded["detail"]["reason"], "lane-not-landed")
+        row = self.row(batch)
+        self.assertEqual((row["pre_rebase_prepared"], row["pre_rebase_verified"]), (None, None))
+
+    def test_a_lane_batch_with_an_ordinary_member_gets_no_exception(self):
+        batch = self.open_batch()
+        self.activate_lane()
+        head = self.head()
+        self.controller.store.update("batches", {"id": head["id"]}, lane="control")
+        self.assertFalse(self.controller._unchecked_lane_tip(self.head()), "101 is not a control-file change")
+        self.controller.tick()
+        self.assertEqual(self.pre_rebased_tasks(), [])
+        self.assertIsNotNone(self.controller._pre_rebased_prepare_blocked(self.row(batch)))
+
+    def test_a_seal_never_adopts_a_pre_rebase_made_on_a_failed_tip(self):
+        """Even before the cleanup has run: the seal itself checks the parent."""
+        batch, head = self.prepared_on_lane_tip()
+        attempt = self.controller._current_attempt(head)
+        self.controller.store.update("ci_attempts", {"id": attempt["id"]}, outcome="source-failure")
+        sealing = dict(self.row(batch), state="head")
+        self.assertFalse(self.controller._seal_from_pre_rebase(sealing, head["tip"], self.clock()))
+        [unused] = self.controller.store.journal_entries("pre-rebase-unused")
+        self.assertEqual(unused["detail"]["reason"], "parent-not-good")
+
+    def test_when_the_lane_head_fails_the_preparation_on_its_tip_is_discarded(self):
+        batch, head = self.lane_head()
+        agent = ScriptedAgent(
+            "worker-1",
+            "admin-worker",
+            self.repo,
+            self.root / "worker-1",
+            lambda _: {f"{PROJECT}#202": Resolution({"P202.lean": "202 fixed\n"}, explanation="Fixed.")},
+            verified=True,
+        )
+        self.assertTrue(agent.run(self.controller).accepted)
+        self.assertEqual(
+            self.controller.store.journal_entries("pre-rebase-prepared")[-1]["detail"]["unchecked_lane_tip"], head["id"]
+        )
+        self.assertEqual(self.row(batch)["pre_rebase_state"], "adopted")
+        self.fail_head()
+        [discarded] = [
+            e for e in self.controller.store.journal_entries("pre-rebase-discarded") if e["batch_id"] == batch["id"]
+        ]
+        self.assertEqual((discarded["detail"]["reason"], discarded["detail"]["onto"]), ("head-failed", head["tip"]))
+        self.assertFalse(self.controller._unchecked_lane_tip(self.head()), "a failed lane tip is no exception")
+        self.assertEqual(self.pre_rebased_tasks(), [])
+
+
 class ParallelHeadCheck(PreRebasedCase):
     """Decision 174, step 4 (decision 172's A): a head dispatched to staging on a tip no worker verified
     is verified locally at the same time; a clean check makes the tip known-good, errors are repaired
@@ -4464,6 +4947,7 @@ class NextHeadPreparationPriority(ControllerCase):
         batch = self.controller.store.row("batches", {"id": self.successor["id"]})
         tip = batch["pre_rebase_tip"]
         self.controller._retain(self.controller.pre_rebased_ref(batch["id"], tip), tip)
+        self.controller._drain_outbox(self.clock())  # published, as the pass that creates it does
         return self.controller._create_task(
             batch, "prepare", batch["pre_rebase_onto"], [], self.clock(), pre_rebased=(tip, batch["tip"])
         )
@@ -4527,6 +5011,112 @@ class Holds(ControllerCase):
         self.assertIsNone(self.controller.inference_hold())
 
 
+class StatusNotices(ControllerCase):
+    """Decision 263 (b): one status comment per approved head, edited in place as it moves."""
+
+    HUMAN = {"kind": "issue_comment", "actor_login": "kim-em", "command": "bors r+"}
+
+    def notices(self, number=101):
+        return [c for c in self.github.comments if c["number"] == number and c["marker"].startswith("status:")]
+
+    def enable(self):
+        self.controller.set_setting("status_notices_enabled", True, "test")
+
+    def test_off_by_default(self):
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "kim-em", 0, dict(self.HUMAN))
+        self.controller.tick()
+        self.assertEqual(self.notices(), [])
+
+    def test_a_person_s_approval_is_acknowledged_then_followed_to_landing(self):
+        self.enable()
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "kim-em", 0, dict(self.HUMAN))
+        self.controller._drain_outbox(self.clock())
+        (notice,) = self.notices()
+        self.assertEqual(notice["marker"], f"status:{PROJECT}#101:1")
+        self.assertIn(f"kim-em approved `{head[:7]}` (`bors r+`). It waits for a staging batch.", notice["body"])
+        self.assertNotIn("@", notice["body"])
+        self.controller.tick()
+        (notice,) = self.notices()
+        self.assertIn(f"`{head[:7]}` is in staging batch 1 (1 pull request). It is being tested now.", notice["body"])
+        moved = "f" * 40
+        self.controller.handle_event(
+            "pull_request",
+            {"action": "synchronize", "number": 101, "pull_request": {"number": 101, "head": {"sha": moved}}},
+        )
+        self.controller._drain_outbox(self.clock())
+        (notice,) = self.notices()
+        self.assertIn(f"**The head is now `fffffff`, but batch 1 holds `{head[:7]}`.**", notice["body"])
+        self.github.complete_runs()
+        self.controller.handle_event("status", {"sha": self.github.runs[0].head_sha, "context": "build"})
+        self.controller.tick()
+        self.controller.tick()
+        (notice,) = self.notices()
+        self.assertTrue(notice["body"].startswith("**Merge queue (gerat):** landed in batch 1 as `"), notice["body"])
+
+    def test_a_policy_approval_starts_at_insertion_and_a_withdrawal_before_then_is_silent(self):
+        self.enable()
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "policy", 0, {"kind": "admission_policy"})
+        self.controller.unapprove(PROJECT, 101, "tauceti-queue policy")
+        self.controller._drain_outbox(self.clock())
+        self.assertEqual(self.notices(), [])
+
+    def test_a_person_s_approval_withdrawn_by_a_push_says_so(self):
+        self.enable()
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "kim-em", 0, dict(self.HUMAN))
+        self.controller.handle_event(
+            "pull_request",
+            {"action": "synchronize", "number": 101, "pull_request": {"number": 101, "head": {"sha": "e" * 40}}},
+        )
+        self.controller._drain_outbox(self.clock())
+        (notice,) = self.notices()
+        self.assertEqual(
+            notice["body"].splitlines()[0],
+            f"**Merge queue (gerat):** the approval of `{head[:7]}` was withdrawn: a new commit was pushed. "
+            "Approve the new head once its review is green.",
+        )
+
+    def test_the_sweep_catches_changes_no_hook_sees_and_stops_following_final_ones(self):
+        from tauceti_queue import controller as module
+
+        self.enable()
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "kim-em", 0, dict(self.HUMAN))
+        self.controller._drain_outbox(self.clock())
+        self.assertEqual(self.controller._state(module.STATUS_OPEN), [1])
+        # A path without a hook: the input is cancelled directly.
+        self.controller.store.update("inputs", {"id": 1}, state="cancelled", reason="closed")
+        self.clock.advance(module.STATUS_SWEEP_SECONDS + 1)
+        self.controller.tick()
+        (notice,) = self.notices()
+        self.assertIn("was withdrawn: the pull request was closed.", notice["body"])
+        self.assertEqual(self.controller._state(module.STATUS_OPEN), [])
+
+    def test_a_push_back_to_the_accepted_head_clears_the_warning(self):
+        self.enable()
+        head = self.github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(PROJECT, 101, head, "kim-em", 0, dict(self.HUMAN))
+        self.controller.tick()
+        for sha in ("f" * 40, head):
+            self.controller.handle_event(
+                "pull_request",
+                {"action": "synchronize", "number": 101, "pull_request": {"number": 101, "head": {"sha": sha}}},
+            )
+            self.controller._drain_outbox(self.clock())
+        (notice,) = self.notices()
+        self.assertNotIn("The head is now", notice["body"])
+        self.assertIn("use `gerat` instead of `bors`", notice["body"])
+
+    def test_unapprove_reports_the_member_s_batch_and_head(self):
+        head, _ = self.approve(101, {"A.lean": "a\n"})
+        self.controller.tick()
+        result = self.controller.unapprove(PROJECT, 101, "kim-em")
+        self.assertEqual((result["reason"], result["batch_id"], result["head"]), ("member", 1, head))
+
+
 class Comments(ControllerCase):
     def test_member_comment_text(self):
         batch = {"id": 7, "version": 3}
@@ -4557,6 +5147,70 @@ class Comments(ControllerCase):
         self.assertIn("refs/tauceti-queue/batches/7/v3", text)
         self.assertEqual(self.controller._mentioned_prs(f"see {PROJECT}#5, other/repo#6 and #7 and #5", exclude=7), [5])
         self.assertEqual(MERGED_TITLE_PREFIX, "[Merged by Bors] - ")
+
+
+class WithdrawByCommand(ControllerCase):
+    """Decision 263 Q3: a person's `r-`/`cancel` takes a PR out of an unsealed batch."""
+
+    HUMAN = {"kind": "issue_comment", "actor_login": "kim-em", "command": "gerat r+"}
+
+    def open_batch_with(self, *numbers):
+        self.approve(101, {"A.lean": "a\n"})
+        self.controller.tick()  # 101 is the head
+        heads = {}
+        for number in numbers:
+            heads[number] = self.github.create_pr(number, {f"F{number}.lean": f"{number}\n"})
+            self.controller.approve(PROJECT, number, heads[number], "kim-em", 0, dict(self.HUMAN))
+        self.controller.tick()
+        batch = self.controller.store.row("batches", {"state": "open"})
+        self.assertFalse(batch["sealed"])
+        self.assertEqual([m["number"] for m in self.controller.members(batch["id"])], list(numbers))
+        return batch, heads
+
+    def test_a_member_of_an_unsealed_batch_leaves_it_and_the_batch_is_rebuilt(self):
+        self.controller.set_setting("status_notices_enabled", True, "test")
+        batch, heads = self.open_batch_with(102, 103)
+        waiting_head = self.github.create_pr(104, {"F104.lean": "104\n"})
+        self.controller.approve(PROJECT, 104, waiting_head, "kim-em", 0, dict(self.HUMAN))
+        waiting = self.controller.input_for(PROJECT, 104)
+        self.controller.store.update(
+            "inputs", {"id": waiting["id"]}, probe_conflicts=json.dumps({str(batch["id"]): batch["base"]})
+        )
+        result = self.controller.withdraw_by_command(PROJECT, 102, "kim-em", kind="unapprove")
+        self.assertEqual(
+            result, {"withdrawn": True, "reason": "unapproved", "head": heads[102], "batch_id": batch["id"]}
+        )
+        self.assertEqual(json.loads(self.controller.input_for(PROJECT, 104)["probe_conflicts"]), {})
+        after = self.controller.store.row("batches", {"id": batch["id"]})
+        self.assertEqual(after["version"], batch["version"] + 1)
+        (left,) = self.controller.members(after["id"])
+        self.assertEqual((left["number"], left["position"]), (103, 0))
+        tree = run_git(self.controller.clone, "ls-tree", "--name-only", after["tip"]).split()
+        self.assertIn("F103.lean", tree)
+        self.assertNotIn("F102.lean", tree)
+        row = self.controller.input_for(PROJECT, 102)
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "unapproved"))
+        removed = self.controller.store.row("members", {"input_id": row["id"]})
+        self.assertEqual((removed["removed"], removed["removed_reason"]), (1, "unapproved"))
+        self.controller._drain_outbox(self.clock())
+        (notice,) = [c for c in self.github.comments if c["number"] == 102 and c["marker"].startswith("status:")]
+        self.assertEqual(
+            notice["body"],
+            f"**Merge queue (gerat):** the approval of `{heads[102][:7]}` was withdrawn: it was unapproved "
+            f"(`gerat r-`), and it left staging batch {batch['id']}.",
+        )
+        self.assertNotIn("bors-staging", self.github.labels.get(102, set()))
+        self.assertIn("bors-staging", self.github.labels.get(103, set()))
+
+    def test_head_and_sealed_members_and_machine_withdrawals_stay(self):
+        batch, _ = self.open_batch_with(102)
+        refused = self.controller.withdraw_by_command(PROJECT, 101, "kim-em", kind="cancel")
+        self.assertEqual((refused["withdrawn"], refused["reason"], refused["why"]), (False, "member", "sealed"))
+        self.assertEqual(self.controller.unapprove(PROJECT, 102, "eligibility")["reason"], "member")
+        self.assertEqual(len(self.controller.members(batch["id"])), 1, "plain unapprove never removes a member")
+        self.controller.store.update("batches", {"id": batch["id"]}, sealed=1)
+        refused = self.controller.withdraw_by_command(PROJECT, 102, "kim-em")
+        self.assertEqual(refused["why"], "sealed")
 
 
 class NoRepair(ControllerCase):

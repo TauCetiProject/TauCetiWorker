@@ -32,7 +32,7 @@ Once you have settled on a target, derive a short stable id for it and claim it 
   ```
   "__BIN__/claim.sh" acquire "author/<target-roadmap>/<slug>"
   ```
-  Exit `0` = it's yours, proceed. Exit `1` = another agent already holds it — pick a DIFFERENT target and claim that instead. Exit `2` = the claim could not be registered; proceed anyway. (This cooperative claim uses the worker's configured claim namespace, shared with other workers or in your fork. If it cannot be reached, exit 2 remains fail-open; the open-PR scan above, intentions claims, and duplicate sweeper remain the backstops.)
+  Exit `0` = it's yours, proceed. Exit `1` = another agent already holds it — pick a DIFFERENT target and claim that instead. Exit `2` = the claim could not be registered (the worker's claim namespace, shared with other workers or in your fork, is unreachable); stop without building or opening a PR and say so in one line. Every other worker on this host is likely seeing the same error at the same moment, and an unclaimed target is how several of them would author it at once; the worker retries later.
 - **Record it in the PR body** (required — the PR will be rejected without it): include the exact line
   ```
   <!--tauceti-target:v1 {"focus":"<target-roadmap>","id":"<slug>"}-->
@@ -86,6 +86,8 @@ Never downgrade to a lookalike: a weakened statement, a degenerate special case,
 1. Land the largest coherent sorry-free piece that still makes genuine progress towards a milestone, stating in the PR body exactly what remains.
 2. If no such piece exists, release your claim and stop without a PR. Do not substitute unrelated or peripheral work merely to produce an artifact.
 
+If the obstacle is that the roadmap statement or `Suggested.lean` pin is itself wrong, prove the corrected statement instead of a weaker one (and the counterexample where feasible), and say so in the PR body under a `### Roadmap report` heading with one line `<!--tauceti-roadmap-report:v1 {"roadmap":"<folder>","file":"README.md","roadmap_sha":"__ROADMAP_SHA__","anchor":"<quote>","kind":"false-statement","effect":"worked-around"}-->`. Then run `"__BIN__/roadmap-report-check" --roadmaps __ROADMAP_DIR__ <body-file>`: it says what each field must be.__REPORT_ISSUE__
+
 ## Submit
 You author from **your own fork** of TauCetiProject/TauCeti (`__FORK__/TauCeti`): the branch is pushed there, and the PR is opened from your fork to `TauCetiProject/TauCeti:main`. You do not need write access to the canonical repo. (The wrappers are already configured to push to your fork — just run them.)
 - Create a branch `roadmap/<short-slug>-__WORKERID__` off `main` (the `-__WORKERID__` suffix keeps concurrent workers on one account from colliding). Commit (message `feat: <subject>`; end the body with `Co-Authored-By: __AGENT__ <noreply@github.com>`).
@@ -98,7 +100,7 @@ You author from **your own fork** of TauCetiProject/TauCeti (`__FORK__/TauCeti`)
   ```
   "__BIN__/gh-safe-pr-create" --repo TauCetiProject/TauCeti --base main --head __FORK__:roadmap/<short-slug>-__WORKERID__ --title "feat: <subject>" --body-file <file>
   ```
-  Do NOT run a raw `gh pr create`. The PR body opens with a paragraph beginning "This PR …" in imperative present, cites the exact roadmap target, includes a standalone `Roadmap: <target-roadmap>` line (using the canonical top-level directory, never `any`), and, after an upstream switch, a standalone `Consumer roadmap: <designated-roadmap>` line plus the explicit dependency edge. When `.github/pull_request_template.md` has a `Quality pass:` block, the body carries it completed, one line per check in the template's format (the block is a line and a list, not a heading). It **includes the `<!--tauceti-target:v1 …-->` marker from the claim step** (the wrapper rejects the PR without it), names any Mathlib infrastructure you vendored (with attribution), has no section headings, and ends with `🤖 Prepared with __AGENT__`. Title `feat: <subject>`.
+  Do NOT run a raw `gh pr create`. The PR body opens with a paragraph beginning "This PR …" in imperative present, cites the exact roadmap target, includes a standalone `Roadmap: <target-roadmap>` line (using the canonical top-level directory, never `any`), and, after an upstream switch, a standalone `Consumer roadmap: <designated-roadmap>` line plus the explicit dependency edge. When `.github/pull_request_template.md` has a `Quality pass:` block, the body carries it completed, one line per check in the template's format (the block is a line and a list, not a heading). It **includes the `<!--tauceti-target:v1 …-->` marker from the claim step** (the wrapper rejects the PR without it), names any Mathlib infrastructure you vendored (with attribution), has no section headings other than a `### Roadmap report` section, and ends with `🤖 Prepared with __AGENT__`. Title `feat: <subject>`.
 
 ## Report a submitted PR
 After opening a PR, end with a concise summary: the target and target roadmap you chose, the designated milestone it serves, why it was the most effective current step towards that milestone, the file(s) added and line count, the PR number/URL, the rubrics you read, and what your own review of the diff found and changed. Quote the `scope:` line and state that the build and audit you ran were local checks, not CI; CI verifies the pushed PR.

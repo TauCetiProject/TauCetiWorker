@@ -74,7 +74,9 @@ mtime and ctime; every reuse checks that inventory (on macOS a content digest ba
 see [below](#macos-views-made-of-apfs-clones)). Links, special files and hardlink aliases
 are rejected. A damaged published lower is preserved for evidence and writes
 `safety-stop.json`, which blocks every later round until an operator investigates, removes
-the stop file and restores the policy.
+the stop file and restores the policy. An entry that eviction renames into trash while a
+reader is checking its inventory is not damage: that round stops as unavailable and no
+safety stop is written.
 
 ## Views
 
@@ -185,10 +187,13 @@ bytes.
 
 ## Reclaiming
 
-At most two Mathlib versions exist per host. A version is a revision: its source tree and
-every build of it. Admitting a new revision first evicts old-layout builds, then versions
-outside current and previous `main` (plus recent bump pins), then the oldest; rounds holding
-an evicted version are killed and abandoned. Eviction hides the version before deleting it.
+At most two Mathlib versions exist per host, plus the newest bump pin recorded in the last
+seven days, which has a slot of its own and is never evicted by the cap. A version is a
+revision: its source tree and every build of it. Admitting a new revision first evicts
+old-layout builds, then versions outside current and previous `main` (plus recent bump pins),
+then the oldest; rounds holding an evicted version are killed and abandoned. Without the bump
+slot, the hours after a bump lands need three versions (the previous pin for unrebased PRs,
+main's, and the next bump PR's), and rounds on each would evict the others in turn. Eviction hides the version before deleting it.
 Collection reclaims trash and dead staging, entries unused for seven days (or oldest unused
 under disk pressure, keeping the free-space reserve of 10% capped at 20 GiB), and source
 trees with no builds left. Leased state is never collected.

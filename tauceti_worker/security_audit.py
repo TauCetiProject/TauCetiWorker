@@ -57,6 +57,10 @@ MAX_BYTES = 1024 * 1024  # Batch target: about 600k tokens of Lean source, insid
 MAX_BLOB_BYTES = 4 * 1024 * 1024
 # Input tokens one request may carry: the reviewers' context is 1M, leaving room for the output.
 BUDGET_TOKENS = 850_000
+# The most text the API accepts in one request, token count included ("too many total text bytes:
+# N > 32000000"). A request over it can neither be counted nor sent whole, so it is planned in parts
+# without a count.
+API_TEXT_BYTES = 32_000_000
 SHA = re.compile(r"[0-9a-f]{40}")
 # Optional GitHub App for the cursor push and the readiness dispatch, so the audit never depends on
 # a personal account's REST quota. The directory holds `github-app.json` and
@@ -359,26 +363,46 @@ def validate_history(repo: Path, cursor: str, main: str, target: str | None = No
     return order[order.index(cursor) + 1 :]
 
 
+class Uninspectable(Die):
+    """A commit whose library files cannot be shown to a reviewer as text: no inspection input can be
+    built, whatever the batch, so only a human attestation passes it. `sha` is the refused commit
+    (the path named in the message may be in its parent's image)."""
+
+    sha: str | None = None
+
+
 def image(repo: Path, commit: str, path: str) -> str | None:
     entries = git(repo, "ls-tree", "-z", commit, "--", path).split(b"\0")
     entries = [e for e in entries if e]
     if not entries:
         return None
     if len(entries) != 1:
-        raise Die(f"security-audit: ambiguous library path {path}")
+        raise Uninspectable(f"security-audit: ambiguous library path {path} in {commit}")
     metadata, actual_path = entries[0].split(b"\t", 1)
     mode, kind, oid = metadata.split()
-    if actual_path.decode() != path or mode != b"100644" or kind != b"blob" or not path.endswith(".lean"):
-        raise Die(f"security-audit: unexpected library file or executable mode at {commit}:{path}")
+    where = f"{commit}:{path}"
+    if actual_path.decode() != path:
+        raise Uninspectable(f"security-audit: unexpected library path at {where}")
+    if mode == b"100755":
+        raise Uninspectable(
+            f"security-audit: executable library file (mode 100755) at {where}; library files must be mode 100644"
+        )
+    if mode != b"100644" or kind != b"blob":
+        raise Uninspectable(
+            f"security-audit: non-regular library file (mode {mode.decode()}, {kind.decode()}) at {where}; "
+            "library files must be mode 100644 blobs"
+        )
+    if not path.endswith(".lean"):
+        raise Uninspectable(f"security-audit: library file that is not a .lean file at {where}")
     if int(git(repo, "cat-file", "-s", oid.decode())) > MAX_BLOB_BYTES:
-        raise Die(f"security-audit: oversized library file at {commit}:{path}; manual inspection required")
+        raise Uninspectable(f"security-audit: oversized library file at {where}; manual inspection required")
     data = git(repo, "cat-file", "blob", oid.decode())
     if b"\0" in data:
-        raise Die(f"security-audit: binary library content at {commit}:{path}")
+        raise Uninspectable(f"security-audit: binary library content at {where}")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise Die(f"security-audit: invalid UTF-8 at {commit}:{path}") from exc
+        raise Uninspectable(f"security-audit: invalid UTF-8 at {where}") from exc
 
 
 # Every diff shown to the reviewer is a full text diff. Attributes, including a `.gitattributes`
@@ -408,15 +432,21 @@ def commit_input(repo: Path, sha: str) -> dict:
             and p != (os.environ.get("TAUCETI_LEAN_ROOT", "TauCeti") + "/mathlib-shims.json").encode()
         ]
     except UnicodeDecodeError as exc:
-        raise Die(f"security-audit: invalid library filename in {sha}") from exc
+        failure = Uninspectable(f"security-audit: invalid library filename in {sha}")
+        failure.sha = sha
+        raise failure from exc
     files = []
-    for path in paths:
-        before, after = image(repo, parent, path), image(repo, sha, path)
-        diff = git(repo, *TEXT_DIFF, parent, sha, "--", path)
-        # Split on LF only: a CR inside a source line must not start a pseudo-line.
-        if any(line.startswith((b"Binary files ", b"GIT binary patch")) for line in diff.split(b"\n")):
-            raise Die(f"security-audit: git elided the diff of {sha}:{path}; manual inspection required")
-        files.append({"path": path, "before": before, "after": after, "diff": diff.decode("utf-8")})
+    try:
+        for path in paths:
+            before, after = image(repo, parent, path), image(repo, sha, path)
+            diff = git(repo, *TEXT_DIFF, parent, sha, "--", path)
+            # Split on LF only: a CR inside a source line must not start a pseudo-line.
+            if any(line.startswith((b"Binary files ", b"GIT binary patch")) for line in diff.split(b"\n")):
+                raise Uninspectable(f"security-audit: git elided the diff of {sha}:{path}; manual inspection required")
+            files.append({"path": path, "before": before, "after": after, "diff": diff.decode("utf-8")})
+    except Uninspectable as exc:
+        exc.sha = sha
+        raise
     return {"sha": sha, "parent": parent, "files": files}
 
 
@@ -1087,16 +1117,22 @@ def parts_needed(batch: dict, model: str, key: str) -> list[dict] | None:
     if len(batch["commits"]) != 1:
         return None  # A range of several commits over the context is split by commits (audit_pool).
     request = judgment_request(batch, model)
-    if request_size(request) <= BUDGET_TOKENS:
+    bound = request_size(request)
+    if bound <= BUDGET_TOKENS:
         return None
-    try:
-        tokens = count_tokens(request, key)
-    except Exception as exc:  # noqa: BLE001 - nothing was judged; the attempt is retried.
-        raise NotJudged(f"security-audit: token count failed: {exc}") from exc
-    if tokens <= BUDGET_TOKENS:
-        return None
+    if bound > API_TEXT_BYTES:
+        # The API refuses to count it, every time: retrying the count would never end.
+        size_note = f"{bound} bytes, too large to count"
+    else:
+        try:
+            tokens = count_tokens(request, key)
+        except Exception as exc:  # noqa: BLE001 - nothing was judged; the attempt is retried.
+            raise NotJudged(f"security-audit: token count failed: {exc}") from exc
+        if tokens <= BUDGET_TOKENS:
+            return None
+        size_note = f"{tokens} tokens"
     parts = plan_parts(batch)
-    log(f"security-audit: {batch['commits'][0]['sha'][:12]} is {tokens} tokens; reviewing it in {len(parts)} parts")
+    log(f"security-audit: {batch['commits'][0]['sha'][:12]} is {size_note}; reviewing it in {len(parts)} parts")
     return parts
 
 

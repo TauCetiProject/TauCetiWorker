@@ -886,14 +886,34 @@ def _legacy_entries(pool):
     return [e for e in entries.iterdir() if KEY.fullmatch(e.name) and e.is_dir() and not e.is_symlink()]
 
 
+def _bump_slot(pool):
+    """The newest recent bump pin, which holds a version slot of its own, or None.
+
+    Right after a bump lands, open PRs still use the previous pin and main uses the new one; the
+    next bump PR then needs a third Mathlib. Counted against VERSION_CAP, those three evict each
+    other in turn, killing every round on the loser, so no bump round can finish. The newest bump
+    pin therefore sits outside the cap and is never evicted by it: a host holds at most current
+    main, previous main and the next main."""
+    newest = None
+    with contextlib.suppress(OSError):
+        for path in (Path(pool) / "bump-pins").iterdir():
+            with contextlib.suppress(OSError):
+                age = path.stat().st_mtime
+                if time.time() - age < BUMP_PIN_SECONDS and (newest is None or age > newest[0]):
+                    newest = (age, path.name)
+    return newest and newest[1]
+
+
 def _excess(P, pool, keep):
-    others = {r: t for r, t in _versions(P).items() if r != keep}
+    slot = _bump_slot(pool)
+    others = {r: t for r, t in _versions(P).items() if r not in (keep, slot)}
     legacy = _legacy_entries(pool)
-    return len(others) + len(legacy) + 1 - VERSION_CAP, others, legacy
+    return len(others) + len(legacy) + (keep != slot) - VERSION_CAP, others, legacy
 
 
 def enforce_version_cap(P, keep, allowed, env, *, pool=None):
-    """Hold at most VERSION_CAP versions, counting ``keep``, the revision about to be used.
+    """Hold at most VERSION_CAP versions, counting ``keep``, the revision about to be used, plus
+    the newest recent bump pin (``_bump_slot``).
 
     Legacy-layout builds go first, then versions outside ``allowed``, then the oldest. A round
     holding an evicted version is killed and abandoned: keeping a third Mathlib is never the
@@ -1544,8 +1564,33 @@ def _digests(build, files, names):
     return result
 
 
-def entry_intact(entry, ready):
+def _replace_json_at(directory, name, value):
+    """Atomically replace ``name`` inside the open directory ``directory``, durably.
+
+    Everything is relative to the descriptor, so the write lands in that directory wherever it
+    has been renamed to, and never creates a directory: ``atomic_json`` on a path would recreate
+    an entry that eviction had just renamed into trash (``_retire``)."""
+    temporary = f".{name}.{uuid.uuid4().hex}"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(value, out, indent=2, sort_keys=True)
+            out.write("\n")
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+
+
+def entry_intact(entry, ready, directory):
     """Whether ``entry``'s build is the one its ready record ``ready`` describes.
+
+    ``directory`` is a descriptor of the entry directory, opened before ``ready`` was read: the
+    refreshed record is written through it, so it can only land in that directory.
 
     Everywhere: the inventories are equal. The clone backend (macOS) has one more way, because
     there something outside the worker was observed updating the ctime, and only the ctime, of
@@ -1576,7 +1621,7 @@ def entry_intact(entry, ready):
         if digest != digests[name]:
             raise Unavailable(f"content of {name} differs from its published digest")
     try:
-        atomic_json(entry / "ready.json", {**ready, "inventory": current, "content_verified_at": time.time()})
+        _replace_json_at(directory, "ready.json", {**ready, "inventory": current, "content_verified_at": time.time()})
     except OSError as error:  # the next reuse reads the touched files again
         from .config import log
 
@@ -1584,10 +1629,38 @@ def entry_intact(entry, ready):
     return True
 
 
-def ready_entry(entry, key, spec):
-    """Called with a lease. Preserve a damaged published lower for investigation."""
-    if not entry.exists():
+def _same_file(path, identity):
+    """Whether ``path`` still names the file whose (st_dev, st_ino) is ``identity``."""
+    try:
+        info = path.stat()
+    except OSError:
         return False
+    return (info.st_dev, info.st_ino) == identity
+
+
+def ready_entry(entry, key, spec):
+    """Called with a lease. Preserve a damaged published lower for investigation.
+
+    Eviction hides an entry by renaming it into trash before it waits for readers' leases
+    (``_retire``), so a reader verifying the inventory at that moment sees files vanish. That is
+    an eviction, not damage: if ``entry`` no longer names the directory the check started on, the
+    round stops with Unavailable instead of writing a safety stop. That holds on success too, and
+    the directory is held open so that the record refreshed by ``entry_intact`` is written into
+    the directory that was verified and cannot recreate ``entry`` after it was renamed away."""
+    try:
+        directory = os.open(entry, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return False
+    try:
+        return _ready_entry(entry, key, spec, directory)
+    finally:
+        os.close(directory)
+
+
+def _ready_entry(entry, key, spec, directory):
+    """``ready_entry``, with ``directory`` a descriptor of the entry directory the check starts on."""
+    info = os.fstat(directory)
+    identity = (info.st_dev, info.st_ino)
     ready = read_json(entry / "ready.json")
     try:
         valid = (
@@ -1597,14 +1670,21 @@ def ready_entry(entry, key, spec):
             and (entry / "build").is_dir()
             and not (entry / "build").is_symlink()
             and all((entry / "build" / name).is_dir() for name in spec.get("closure", {}))
-            and entry_intact(entry, ready)
+            and entry_intact(entry, ready, directory)
         )
     except (OSError, Unavailable) as error:
+        if not _same_file(entry, identity):
+            raise Unavailable(f"shared Mathlib {key[:12]} was evicted while it was being verified") from error
         raise IntegrityFailure(
             f"snapshot integrity failure for {key}: {error}; lower retained for inspection"
         ) from error
     if not valid:
+        if not _same_file(entry, identity):
+            raise Unavailable(f"shared Mathlib {key[:12]} was evicted while it was being verified")
         raise IntegrityFailure(f"snapshot integrity failure for {key}; lower retained for inspection")
+    # An entry evicted after it verified is not there to use: unavailable, like one evicted earlier.
+    if not _same_file(entry, identity):
+        raise Unavailable(f"shared Mathlib {key[:12]} was evicted while it was being verified")
     return True
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 TOOL_INPUT_LIMIT = 4 * 1024
@@ -113,7 +114,9 @@ def _tool_input(name: str, value: Any) -> str:
     kind = name.rsplit("__", 1)[-1].lower()
     if kind in {
         "edit",
+        "edit_file",
         "write",
+        "write_file",
         "multiedit",
         "multi_edit",
         "notebookedit",
@@ -122,10 +125,20 @@ def _tool_input(name: str, value: Any) -> str:
         "apply_patch",
     }:
         summary: dict[str, Any] = {}
-        for key in ("file_path", "path", "notebook_path", "cell_id", "edit_mode", "replace_all"):
+        for key in (
+            "Path",
+            "file_path",
+            "path",
+            "notebook_path",
+            "cell_id",
+            "edit_mode",
+            "replace_all",
+            "Overwrite",
+            "Append",
+        ):
             if key in value:
                 summary[key] = value[key]
-        for key in ("old_string", "new_string", "content", "new_source", "patch"):
+        for key in ("Target", "Replacement", "Content", "old_string", "new_string", "content", "new_source", "patch"):
             if key in value:
                 summary[f"{key}_bytes"] = _byte_len(value[key])
         edits = value.get("edits")
@@ -174,11 +187,15 @@ class AgentTranscriptRenderer:
     Bubble command whose plain-text bootstrap output precedes the inner agent's JSONL stream.
     """
 
-    def __init__(self, provider: str):
+    def __init__(self, provider: str, on_rate_limit: Callable[[dict[str, Any]], object] | None = None):
         self.provider = provider
+        # Called with each Claude `rate_limit_info.unifiedWindows` object (per window: `utilization`
+        # as a 0-1 fraction and `resetsAt` in unix seconds). Its failure never affects rendering.
+        self._on_rate_limit = on_rate_limit
         self.active = False
         self._tools: dict[str, str] = {}
         self._started: set[str] = set()
+        self._agy_text: dict[int, list[str]] = {}
         self._last_assistant: str | None = None
         self._last_plan: tuple[tuple[str, bool], ...] | None = None
         self.saw_work = False
@@ -196,7 +213,7 @@ class AgentTranscriptRenderer:
         return self._last_assistant
 
     def render_line(self, raw: str) -> str:
-        if self.provider not in {"codex", "claude"}:
+        if self.provider not in {"codex", "claude", "agy"}:
             return raw
         stripped = raw.strip()
         if not stripped.startswith("{"):
@@ -232,7 +249,12 @@ class AgentTranscriptRenderer:
             }
 
         try:
-            rendered = self._render_codex(event) if self.provider == "codex" else self._render_claude(event)
+            if self.provider == "codex":
+                rendered = self._render_codex(event)
+            elif self.provider == "agy":
+                rendered = self._render_agy(event)
+            else:
+                rendered = self._render_claude(event)
         except Exception:
             if self.active:
                 return _line(
@@ -244,7 +266,7 @@ class AgentTranscriptRenderer:
             return rendered
         if not self.active:
             return raw
-        kind = str(event.get("type", "unknown"))
+        kind = str(event.get("event") or event.get("type") or "unknown")
         subtype = event.get("subtype")
         if subtype:
             kind += f"/{subtype}"
@@ -437,6 +459,12 @@ class AgentTranscriptRenderer:
             info = event.get("rate_limit_info") if isinstance(event.get("rate_limit_info"), dict) else {}
             if info.get("status") is not None:
                 self.rate_limit_status = str(info["status"])
+            windows = info.get("unifiedWindows")
+            if self._on_rate_limit is not None and isinstance(windows, dict):
+                try:
+                    self._on_rate_limit(windows)
+                except Exception:
+                    pass  # usage sharing is an optimization, never a transcript failure
             details = [
                 f"{label}={info[key]}"
                 for key, label in (("status", "status"), ("rateLimitType", "type"), ("resetsAt", "resets"))
@@ -571,6 +599,105 @@ class AgentTranscriptRenderer:
             self.terminal_failure_text = None
             self.terminal_failure_final = False
         return "".join(rendered)
+
+    def _render_agy(self, event: dict[str, Any]) -> str | None:
+        ev = event.get("event")
+        if ev == "init":
+            self.active = True
+            init = event.get("init") if isinstance(event.get("init"), dict) else {}
+            detail = f"agy {event.get('conversation_id') or '?'}"
+            if init.get("model"):
+                detail += f" model={init['model']}"
+            return _line("session", detail)
+        if ev == "step_update":
+            self.active = True
+            su = event.get("step_update") if isinstance(event.get("step_update"), dict) else {}
+            step_type = su.get("step_type")
+            state = str(su.get("state") or "").upper()
+            step_idx = su.get("step_index")
+            if step_type == "user_input":
+                return ""
+            if step_type == "agent_response":
+                delta = su.get("text_delta")
+                if isinstance(delta, str) and delta and isinstance(step_idx, int):
+                    self._agy_text.setdefault(step_idx, []).append(delta)
+                if state in {"DONE", "ERROR"} and isinstance(step_idx, int):
+                    text = "".join(self._agy_text.pop(step_idx, []))
+                    if text.strip():
+                        self.saw_work = True
+                        self._last_assistant = text
+                        return _section("assistant", text)
+                return ""
+            if step_type == "tool":
+                self.saw_work = True
+                info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                name = str(su.get("tool_name") or info.get("name") or "unknown")
+                key = f"agy:{step_idx}" if isinstance(step_idx, int) else ""
+                out = ""
+                if not key or key not in self._started:
+                    if key:
+                        self._started.add(key)
+                    out += _section(f"tool {name}", _tool_input(name, info.get("parameters", {})))
+                if state in {"DONE", "ERROR"}:
+                    err = info.get("error")
+                    status = "failed" if state == "ERROR" or err else "completed"
+                    if isinstance(err, dict):
+                        body = str(err.get("message") or _json(err))
+                    elif err:
+                        body = str(err)
+                    else:
+                        body = ""
+                    out += (
+                        _section(f"tool result {name} ({status})", _utf8_head_tail(body, TOOL_RESULT_LIMIT))
+                        if body
+                        else _line(f"tool result {name} ({status})")
+                    )
+                return out
+            return ""
+        if ev == "result":
+            self.active = True
+            res = event.get("result") if isinstance(event.get("result"), dict) else {}
+            raw_u = res.get("usage")
+            if isinstance(raw_u, dict):
+                self.usage = {
+                    key: value
+                    for key, value in (
+                        ("input_tokens", raw_u.get("input_tokens")),
+                        ("output_tokens", raw_u.get("output_tokens")),
+                        ("cache_read_input_tokens", raw_u.get("cache_read_tokens")),
+                        ("reasoning_output_tokens", raw_u.get("thinking_tokens")),
+                    )
+                    if type(value) is int
+                }
+            status = str(res.get("status") or "unknown")
+            turns = res.get("num_turns")
+            duration = res.get("duration_seconds")
+            detail = status
+            if isinstance(turns, int):
+                detail += f"; turns={turns}"
+            if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+                detail += f"; duration={duration:g}s"
+            rendered = [_line("result", detail)]
+            if self.usage:
+                rendered.append(_line("usage", "; ".join(f"{key}={value}" for key, value in self.usage.items())))
+            response = res.get("response")
+            if (
+                isinstance(response, str)
+                and response.strip()
+                and response.strip() != (self._last_assistant or "").strip()
+            ):
+                self._last_assistant = response
+                rendered.insert(0, _section("assistant", response))
+            if status.upper() != "SUCCESS":
+                err = res.get("error") or (response if isinstance(response, str) and response.strip() else "") or status
+                self.terminal_failure_text = str(err)
+                self.terminal_failure_final = True
+                rendered.append(_section("error", self.terminal_failure_text))
+            else:
+                self.terminal_failure_text = None
+                self.terminal_failure_final = False
+            return "".join(rendered)
+        return None
 
 
 __all__ = ["AgentTranscriptRenderer", "TOOL_INPUT_LIMIT", "TOOL_RESULT_LIMIT"]

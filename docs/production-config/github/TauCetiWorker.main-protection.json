@@ -1,0 +1,61 @@
+{
+  "required_status_checks": {
+    "strict": false,
+    "contexts": [
+      "build",
+      "lint",
+      "changes",
+      "test (portable)",
+      "test (native)"
+    ],
+    "checks": [
+      {
+        "context": "build",
+        "app_id": 15368
+      },
+      {
+        "context": "lint",
+        "app_id": 15368
+      },
+      {
+        "context": "changes",
+        "app_id": 15368
+      },
+      {
+        "context": "test (portable)",
+        "app_id": 15368
+      },
+      {
+        "context": "test (native)",
+        "app_id": 15368
+      }
+    ]
+  },
+  "required_signatures": {
+    "enabled": false
+  },
+  "enforce_admins": {
+    "enabled": false
+  },
+  "required_linear_history": {
+    "enabled": false
+  },
+  "allow_force_pushes": {
+    "enabled": false
+  },
+  "allow_deletions": {
+    "enabled": false
+  },
+  "block_creations": {
+    "enabled": false
+  },
+  "required_conversation_resolution": {
+    "enabled": false
+  },
+  "lock_branch": {
+    "enabled": false
+  },
+  "allow_fork_syncing": {
+    "enabled": false
+  }
+}

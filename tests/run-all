@@ -93,6 +93,8 @@ RUN_STDLIB=(
   queue_repair_cache.py
   queue_repair_outputs.py
   queue_repair_upload.py
+  queue_operator_seed.py
+  queue_repair_stream_publish.py
   queue_claude_stdin.py
   expanded_cache.py
   canonical_store.py
@@ -162,6 +164,7 @@ RUN_STDLIB=(
   isolate_home_macos.py
   isolate_home_paths.py
   legacy_data_root.py
+  agy.py
   kiro.py
   local_verification_scope.py
   local_axioms.py
@@ -181,9 +184,12 @@ RUN_STDLIB=(
   pace_per_provider.py
   pr_targeting.py
   preflight_review_lake.py
+  gh_min_version.py
+  workflow_scope.py
   prices.py
   progress_tool_failure_log.py
   progress_generation_retry.py
+  progress_host_lock.py
   progress_publication.py
   process_cleanup.py
   prompt_wrapper_paths.py
@@ -202,6 +208,8 @@ RUN_STDLIB=(
   queue_feeds.py
   queue_landing_receipts.py
   queue_server.py
+  queue_bump_push.py
+  bump_push_routing.py
   queue_eligibility.py
   queue_diagnostics.py
   queue_controller.py
@@ -212,6 +220,8 @@ RUN_STDLIB=(
   queue_ci_requests.py
   queue_forgejo_git.py
   queue_forgejo_team_sync.py
+  queue_forgejo_claims_access.py
+  queue_claims_access.py
   queue_forgejo_source.py
   queue_ci_execution.py
   queue_workflow_token.py
@@ -235,6 +245,7 @@ RUN_STDLIB=(
   queue_monitoring_history.py
   queue_admission_planning.py
   queue_fixture.py
+  queue_safepoint.py
   queue_store.py
   queue_statistics.py
   queue_admission_state.py
@@ -253,6 +264,7 @@ RUN_STDLIB=(
   review_sync_failure.py
   quota_claude_bootstrap.py
   quota_claude_windows.py
+  quota_claude_stream.py
   quota_launch_stage.py
   quota_codex_windows.py
   quota_reason.py
@@ -261,6 +273,8 @@ RUN_STDLIB=(
   review_source_cache.py
   review_diagnostics.py
   review_provider_down.py
+  review_credit_pause.py
+  forge_lease_backoff.py
   review_outcomes.py
   review_runtime.py
   review_app.py
@@ -287,6 +301,7 @@ RUN_STDLIB=(
   security_audit_pool.py
   security_audit_watchdog.py
   security_audit_evidence.py
+  snapshot_tags.py
   shared_build_caches.py
   shared_repositories.py
   source_argument.py
@@ -296,9 +311,11 @@ RUN_STDLIB=(
   extra_roadmap_prompt.py
   spread_candidates.py
   ssl_cert_file.py
+  production_config_check.py
   staging_journal_report.py
   status_labels.py
   target_list.py
+  roadmap_reports.py
   target_landings.py
   target_maintenance.py
   tend_bot_permissions.py
@@ -308,6 +325,7 @@ RUN_STDLIB=(
   worker_scopes.py
   workflow_backstop.py
   live_use.py
+  live_ci_contract.py
   round_worktrees.py
   direct_run_isolation.py
   background_relink.py
@@ -329,7 +347,7 @@ NATIVE_FS=(queue_repair_cache.py cache_storage.py shared_mathlib.py shared_mathl
 # Modules that read README.md, docs/*.md or workers.toml.example and assert on their contents. A
 # change that touches only documentation can break these and nothing else, so CI runs just this
 # group for it. The guard below keeps the list honest.
-DOCS_CONTRACT=(pr_targeting.py review_throttles.py forge_contracts.py target_list.py roadmap_umbrella.py)
+DOCS_CONTRACT=(production_config_check.py pr_targeting.py review_throttles.py forge_contracts.py target_list.py roadmap_umbrella.py)
 # Modules whose code under test scans every process of the user (/proc, pgrep) and fails closed
 # or holds back when another process is busy or uninspectable. Concurrent modules (their sandboxed
 # children, a detached `git gc`) can disturb that scan, so with -j above 1 these run one at a

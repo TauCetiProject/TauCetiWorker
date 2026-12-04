@@ -56,6 +56,14 @@ class Storage(unittest.TestCase):
         os.utime(path / "entry.json", (time.time() - age,) * 2)
         return path
 
+    @property
+    def inventory_record(self):
+        return self.root / "activity/cache-inventory.json"
+
+    def age_inventory(self, **seconds):
+        record = json.loads(self.inventory_record.read_text())
+        atomic_json(self.inventory_record, dict(record, **{key: record[key] - value for key, value in seconds.items()}))
+
     def test_ownership_and_symlinks(self):
         foreign = self.root / "operator"
         foreign.mkdir()
@@ -120,8 +128,11 @@ class Storage(unittest.TestCase):
         self.assertEqual(result["deferred"], ["shared-cache-inventory", "shared-cache-deletion"])
         self.assertEqual(result["removed"], [])
         self.assertTrue(old.exists())
+        self.assertEqual(json.loads(self.inventory_record.read_text())["deferrals"], 1)
+        self.age_inventory(attempted_at=storage.INVENTORY_RETRY)  # the next attempt waits an hour
         self.assertFalse(storage.collect([], deadline=time.monotonic() + 600).get("deferred"))
         self.assertFalse(old.exists())
+        self.assertNotIn("deferrals", json.loads(self.inventory_record.read_text()))
 
     def test_a_deferred_walk_still_deletes_expired_entries(self):
         old = self.entry(age=4 * 86400)
@@ -331,7 +342,8 @@ class Storage(unittest.TestCase):
             atomic_json(state / "cache-generation.json", dict(started_at=index))
             configs.append(SimpleNamespace(wid=str(index), state=state, checkout=state / "checkout"))
         with (
-            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}),
+            # Every collection here is a full inventory, as on a host whose cap is not yet confirmed.
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001", "TAUCETI_CACHE_CAP_INVENTORY_HOURS": "0"}),
             patch.object(storage, "MIN_PRIVATE_RECLAIM", 4096),
         ):
             with (
@@ -405,6 +417,288 @@ class Storage(unittest.TestCase):
         storage.collect([])
         self.assertFalse(pending.exists())
         self.assertEqual((operator / "old.ltar").read_text(), "keep")
+
+    def test_collections_between_full_inventories_reuse_the_last_one(self):
+        storage.collect([])
+        record = json.loads((self.root / "activity/cache-inventory.json").read_text())
+        self.assertEqual(record["pool"], str(self.pool))
+        with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+            result = storage.collect([])
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        self.assertIn("managed_bytes", result)
+        later = time.time() + storage.INVENTORY_INTERVAL
+        with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+            result = storage.collect([], now=later)
+        self.assertEqual((walked.call_count, result["inventory"]["reason"]), (1, "interval"))
+
+    def test_low_free_space_or_growth_past_the_cap_takes_a_full_inventory(self):
+        storage.collect([])
+        total = shutil.disk_usage(self.root).total
+        near = shutil._ntuple_diskusage(total, total - storage.headroom(total, storage.TARGET) + 1, 0)
+        near = near._replace(free=storage.headroom(total, storage.TARGET) - 1)
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=near),
+            patch.object(storage, "inventory", wraps=storage.inventory) as walked,
+        ):
+            result = storage.collect([])
+        self.assertEqual((walked.call_count, result["inventory"]["reason"]), (1, "free space"))
+        record = json.loads((self.root / "activity/cache-inventory.json").read_text())
+        row = next(iter(record["devices"].values()))
+        usage, cap = storage.limits(self.pool)
+        row["used_bytes"] = usage.total - usage.free - cap  # as if the device had since grown by the cap
+        atomic_json(self.root / "activity/cache-inventory.json", record)
+        with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+            result = storage.collect([])
+        self.assertEqual((walked.call_count, result["inventory"]["reason"]), (1, "cap"))
+
+    def test_an_estimated_collection_keeps_entries_linked_outside_the_pool(self):
+        storage.collect([])
+        entry = self.entry(age=4 * 86400)
+        lone = self.entry("b" * 16, age=4 * 86400)
+        private = self.root / "private"
+        os.link(entry / "data", private)
+        result = storage.collect([])
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        self.assertTrue(entry.exists())  # a checkout may still be using it: the full inventory decides
+        self.assertFalse(lone.exists())  # expiry of unlinked entries does not wait
+        storage.collect([], now=time.time() + storage.INVENTORY_INTERVAL)
+        self.assertFalse(entry.exists())
+        self.assertEqual(private.read_bytes(), b"x" * 8192)
+
+    def test_a_deferred_full_inventory_is_retried_after_a_growing_pause(self):
+        storage.collect([])
+        self.age_inventory(at=storage.INVENTORY_INTERVAL, attempted_at=storage.INVENTORY_INTERVAL)
+        deferred = patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline"))
+        with deferred:
+            self.assertEqual(storage.collect([])["inventory"]["mode"], "deferred")
+        with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+            self.assertEqual(storage.collect([])["inventory"]["mode"], "estimated")
+        self.age_inventory(attempted_at=storage.INVENTORY_RETRY)
+        with deferred:
+            self.assertEqual(storage.collect([])["inventory"]["mode"], "deferred")
+        self.age_inventory(attempted_at=storage.INVENTORY_RETRY)  # the second wait is two hours
+        with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+            storage.collect([])
+        self.age_inventory(attempted_at=storage.INVENTORY_RETRY)
+        with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+            storage.collect([])
+        self.assertEqual(walked.call_count, 1)
+
+    def test_entries_linked_outside_the_pool_still_expire_without_a_recent_inventory(self):
+        with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
+            storage.collect([])  # never a complete inventory, as on a host whose walk never fits
+        entry = self.entry(age=4 * 86400)
+        os.link(entry / "data", self.root / "private")
+        with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+            result = storage.collect([])
+        self.assertEqual(result["inventory"]["mode"], "unknown")
+        self.assertFalse(entry.exists())
+        self.inventory_record.unlink()
+        storage.collect([])  # a complete inventory, then only deferred ones for a day
+        self.age_inventory(at=2 * storage.INVENTORY_INTERVAL)
+        atomic_json(self.inventory_record, dict(json.loads(self.inventory_record.read_text()), deferrals=1))
+        stale = self.entry("b" * 16, age=4 * 86400)
+        os.link(stale / "data", self.root / "private2")
+        with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+            self.assertEqual(storage.collect([])["inventory"]["mode"], "estimated")
+        self.assertFalse(stale.exists())
+
+    def test_after_a_deferred_inventory_the_walk_may_use_the_whole_run(self):
+        start = time.monotonic()
+        with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+            storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+        self.assertLess(walked.call_args.kwargs["deadline"], start + 400)  # half the collection's slice
+        with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
+            storage.collect([], now=time.time() + storage.INVENTORY_INTERVAL)
+        self.age_inventory(attempted_at=storage.INVENTORY_RETRY)
+        with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+            result = storage.collect(
+                [], now=time.time() + storage.INVENTORY_INTERVAL, deadline=start + 400, run_deadline=start + 1000
+            )
+        self.assertGreaterEqual(walked.call_args.kwargs["deadline"], start + 940)
+        self.assertEqual(result["inventory"]["mode"], "full")
+        with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
+            storage.collect([], now=time.time() + 2 * storage.INVENTORY_INTERVAL)
+        total = shutil.disk_usage(self.root).total
+        low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET) - 1)
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=low),
+            patch.object(storage, "inventory", wraps=storage.inventory) as walked,
+        ):
+            storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+        self.assertLess(walked.call_args.kwargs["deadline"], start + 400)  # deletion is urgent: no extension
+
+    def test_a_deferred_walk_for_the_cap_alone_may_use_the_whole_run(self):
+        start = time.monotonic()
+        with patch.object(storage, "_plan", return_value=("full", "cap")):
+            with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+                storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+            self.assertLess(walked.call_args.kwargs["deadline"], start + 400)  # no deferral yet: half the slice
+            with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
+                storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+            # After a deferral, with no long walk yet, the first one is due at once.
+            with patch.object(
+                storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")
+            ) as walked:
+                storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+            self.assertGreaterEqual(walked.call_args.kwargs["deadline"], start + 940)
+            # A long walk that missed: short walks, so deletion keeps its time, until the backoff
+            # from it has elapsed, however often they rewrite attempted_at.
+            for _ in range(3):
+                with patch.object(
+                    storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")
+                ) as walked:
+                    storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+                self.assertLess(walked.call_args.kwargs["deadline"], start + 400)
+            wait = storage._retry_wait(json.loads(self.inventory_record.read_text()))
+            self.age_inventory(extended_at=wait)
+            with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+                result = storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+        self.assertGreaterEqual(walked.call_args.kwargs["deadline"], start + 940)
+        self.assertNotIn("extended_at", json.loads(self.inventory_record.read_text()))
+        self.assertTrue(storage._retry_due(dict(deferrals=1, extended_at=10**400), time.time()))
+        self.assertIsNotNone(walked.call_args.kwargs["abort"])  # space running short still stops it
+        self.assertEqual(result["inventory"]["mode"], "full")
+
+    def test_space_running_short_stops_a_long_walk_and_gives_deletion_the_run(self):
+        storage.collect([])
+        with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
+            storage.collect([], now=time.time() + storage.INVENTORY_INTERVAL)
+        self.age_inventory(attempted_at=storage.INVENTORY_RETRY)
+        old = self.entry(age=4 * 86400)
+        total = shutil.disk_usage(self.root).total
+        low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET) - 1)
+        seen = {}
+
+        def walk(*args, abort=None, **kwargs):
+            with patch.object(storage.shutil, "disk_usage", return_value=low):
+                seen["aborted"] = abort is not None and abort()
+            raise storage.InventoryDeferred("disk pressure")
+
+        start = time.monotonic()
+        with (
+            patch.object(storage, "INVENTORY_PRESSURE_CHECK", 0),
+            patch.object(storage, "inventory", side_effect=walk),
+        ):
+            # The collection's own slice is already over, as after a long walk; the run's is not.
+            result = storage.collect(
+                [], now=time.time() + storage.INVENTORY_INTERVAL, deadline=start - 1, run_deadline=start + 600
+            )
+        self.assertTrue(seen["aborted"])
+        self.assertEqual(result["inventory"]["mode"], "deferred")
+        self.assertNotIn("shared-cache-deletion", result["deferred"])
+        self.assertFalse(old.exists())
+
+    def test_a_cap_already_found_exceeded_is_rewalked_only_after_a_pause(self):
+        tiny = patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"})
+        with tiny:
+            first = storage.collect([])
+            self.assertEqual(first["inventory"]["mode"], "full")
+            self.assertGreater(first["inventory"]["names_walked"], 0)
+            for _ in range(3):  # every round start asks for a collection
+                with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+                    result = storage.collect([])
+                self.assertEqual(result["inventory"]["mode"], "estimated")
+                self.assertTrue(result["pressure"])  # still over the cap: deletion stays urgent
+                self.assertNotIn("names_walked", result["inventory"])
+            self.age_inventory(at=storage.CAP_INVENTORY_INTERVAL)
+            with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+                result = storage.collect([])
+            self.assertEqual((walked.call_count, result["inventory"]["reason"]), (1, "cap"))
+            self.age_inventory(at=3600)
+            with (
+                patch.dict(os.environ, {"TAUCETI_CACHE_CAP_INVENTORY_HOURS": "1"}),
+                patch.object(storage, "inventory", wraps=storage.inventory) as walked,
+            ):
+                result = storage.collect([])
+            self.assertEqual((walked.call_count, result["inventory"]["reason"]), (1, "cap"))
+
+    def test_low_free_space_still_walks_at_once_while_the_cap_waits(self):
+        with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}):
+            storage.collect([])
+            total = shutil.disk_usage(self.root).total
+            low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET) - 1)
+            with (
+                patch.object(storage.shutil, "disk_usage", return_value=low),
+                patch.object(storage, "inventory", wraps=storage.inventory) as walked,
+            ):
+                result = storage.collect([])
+        self.assertEqual((walked.call_count, result["inventory"]["reason"]), (1, "free space"))
+
+    def test_an_estimated_collection_over_the_cap_still_deletes_what_only_the_pool_holds(self):
+        with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}):
+            storage.collect([])
+            young = self.entry(age=3600)  # urgent: under the cap, younger entries go too
+            linked = self.entry("b" * 16, age=4 * 86400)
+            os.link(linked / "data", self.root / "private")
+            with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+                result = storage.collect([])
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        self.assertFalse(young.exists())
+        self.assertTrue(linked.exists())  # a checkout may be using it: the next full inventory decides
+
+    def test_an_estimated_collection_keeps_the_last_full_inventorys_reclamation_request(self):
+        state = self.root / "1"
+        private = state / "home/.cache/lake"
+        private.mkdir(parents=True)
+        (private / "unused").write_bytes(b"x" * 8192)
+        atomic_json(state / "cache-generation.json", dict(started_at=1))
+        cfg = SimpleNamespace(wid="1", state=state, checkout=state / "checkout")
+        request = self.root / "activity/cache-pressure.json"
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}),
+            patch.object(storage, "MIN_PRIVATE_RECLAIM", 4096),
+        ):
+            self.assertEqual(storage.collect([cfg])["private_reclamation_worker"], "1")
+            asked = json.loads(request.read_text())
+            with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+                result = storage.collect([cfg])
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        kept = json.loads(request.read_text())
+        self.assertEqual((kept["requested_at"], kept["workers"]), (asked["requested_at"], ["1"]))
+        self.assertGreaterEqual(kept["until"], asked["until"])
+        later = time.time() + 5400  # the selected worker is still in a long round
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}),
+            patch.object(storage, "inventory", side_effect=AssertionError("walked")),
+        ):
+            storage.collect([cfg], now=later)
+        renewed = json.loads(request.read_text())
+        self.assertEqual((renewed["requested_at"], renewed["workers"]), (asked["requested_at"], ["1"]))
+        self.assertGreaterEqual(renewed["until"], later + 7200)
+        storage.collect([cfg])  # under the cap again: the estimate clears the request
+        self.assertEqual(json.loads(request.read_text())["workers"], [])
+
+    def test_a_cap_met_by_deletion_is_not_pressure_in_the_next_estimate(self):
+        old = self.entry(age=4 * 86400)
+        (old / "data").write_bytes(b"x" * 4 * 1024**2)
+        with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": str(1 / 1024)}):  # 1 MiB
+            first = storage.collect([])
+            self.assertEqual(first["inventory"]["mode"], "full")
+            self.assertFalse(old.exists())
+            self.assertFalse(first["pressure"])
+            row = next(iter(json.loads(self.inventory_record.read_text())["devices"].values()))
+            self.assertLessEqual(row["managed_bytes"], 1024**2)
+            with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+                second = storage.collect([])
+        self.assertEqual(second["inventory"]["mode"], "estimated")
+        self.assertFalse(second["pressure"])
+
+    def test_inventory_intervals_come_from_the_environment(self):
+        self.assertEqual(
+            (storage.inventory_interval(), storage.cap_inventory_interval()),
+            (storage.INVENTORY_INTERVAL, storage.CAP_INVENTORY_INTERVAL),
+        )
+        with patch.dict(os.environ, {"TAUCETI_CACHE_INVENTORY_HOURS": "24", "TAUCETI_CACHE_CAP_INVENTORY_HOURS": "48"}):
+            self.assertEqual((storage.inventory_interval(), storage.cap_inventory_interval()), (86400, 86400))
+        for bad in ("-1", "nan", "soon"):
+            with patch.dict(os.environ, {"TAUCETI_CACHE_INVENTORY_HOURS": bad}):
+                self.assertEqual(storage.inventory_interval(), storage.INVENTORY_INTERVAL)
+        self.assertIn("TAUCETI_CACHE_CAP_INVENTORY_HOURS", retention.COLLECTOR_ENV)
+
+    def test_a_dry_run_records_no_inventory(self):
+        storage.collect([], dry=True)
+        self.assertFalse((self.root / "activity/cache-inventory.json").exists())
 
 
 if __name__ == "__main__":

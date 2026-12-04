@@ -185,7 +185,7 @@ class History(unittest.TestCase):
         p.symlink_to("../../scripts/file")
         self.command("add", ".")
         self.command("commit", "-qm", "link")
-        with self.assertRaisesRegex(Die, "unexpected"):
+        with self.assertRaisesRegex(sa.Uninspectable, "non-regular library file"):
             sa.plan_batch(self.repo, self.base, self.command("rev-parse", "HEAD"))
         p.unlink()
         p.write_bytes(b"binary\0content")
@@ -434,6 +434,17 @@ class PrivateAlerts(unittest.TestCase):
         self.assertIn("Source-safety finding", params["content"])
         self.assertIn("Human review required", params["content"])
         self.assertNotIn("secret", params["content"])
+
+    def test_an_uninspectable_commit_asks_for_human_review_naming_its_file(self):
+        reason = "security-audit: executable library file (mode 100755) at " + "b" * 40 + ":TauCeti/X.lean"
+        alerts.notify_block(self.work, {**self.block, "outcome": "uninspectable", "reason": reason})
+        self.http.assert_called_once()
+        content = self.http.call_args.args[2]["content"]
+        self.assertIn("Uninspectable commit", content)
+        self.assertIn("Human review required", content)
+        self.assertIn("mode 100755", content)
+        self.assertIn("TauCeti/X.lean", content)
+        self.assertIn("a" * 40 + "..." + "b" * 40, content)
 
     def test_source_finding_is_reported_as_data_with_evidence(self):
         # A finding bypasses both a fresh delay and damaged operational bookkeeping.
@@ -1260,6 +1271,18 @@ class Parts(unittest.TestCase):
         with patch.object(sa, "count_tokens", side_effect=RuntimeError("overloaded")):
             with self.assertRaises(sa.NotJudged):
                 sa.parts_needed(batch, sa.TRIAGE_MODEL, "k")
+        # Over the API's text limit: the count would be refused every time, so it is not asked for
+        # and the commit is planned in parts directly.
+        size = sa.request_size(sa.judgment_request(batch, sa.TRIAGE_MODEL))
+        with (
+            patch.object(sa, "BUDGET_TOKENS", size - 1),
+            patch.object(sa, "API_TEXT_BYTES", size - 1),
+            patch.object(sa, "count_tokens") as count,
+            patch.object(sa, "plan_parts", return_value=[{"part": 1}, {"part": 2}]) as plan,
+        ):
+            self.assertEqual(sa.parts_needed(batch, sa.TRIAGE_MODEL, "k"), [{"part": 1}, {"part": 2}])
+            count.assert_not_called()
+            plan.assert_called_once_with(batch)
 
     def test_a_file_too_large_alone_is_split_by_hunks_and_a_hunk_too_large_holds(self):
         lines = [f"theorem t{i} : {i} = {i} := rfl" for i in range(6000)]  # About 190 KB.

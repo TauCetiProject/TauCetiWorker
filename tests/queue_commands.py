@@ -277,6 +277,156 @@ def context(body, *, login="alice", review_app=False, kind="issue_comment", revi
     )
 
 
+class ReplyingController(FakeController):
+    """A controller with decision 263's replies switched on and scripted results."""
+
+    def __init__(self, approve_result=None, withdraw_result=None, enabled=True):
+        super().__init__()
+        self.approve_result = approve_result
+        self.withdraw_result = withdraw_result
+        self.enabled = enabled
+
+    def setting(self, key):
+        return {"command_replies_enabled": self.enabled, "status_notice_url": "https://example.test/pr/{number}"}[key]
+
+    def approve(self, *args):
+        super().approve(*args)
+        return self.approve_result
+
+    def unapprove(self, repo, pr, actor=""):
+        super().unapprove(repo, pr, actor)
+        return self.withdraw_result
+
+    def cancel(self, repo, pr, actor=""):
+        super().cancel(repo, pr, actor)
+        return self.withdraw_result
+
+
+class Replies(unittest.TestCase):
+    def run_with(self, body, **kwargs):
+        controller = ReplyingController(**kwargs)
+        adapter = FakeAdapter(pr(), permissions={"alice": "write"})
+        return c.run_comment(controller, adapter, context(body))
+
+    def test_an_accepted_approval_gets_no_reply_its_status_comment_answers(self):
+        self.assertEqual(self.run_with("bors r+", approve_result={"accepted": True, "reason": "approved"}), [])
+
+    def test_a_refused_approval_says_why(self):
+        member = {"accepted": False, "reason": "member", "input": {"batch_id": 1453, "head_sha": "1fa166d" + "0" * 33}}
+        (reply,) = self.run_with("gerat r+", approve_result=member)
+        self.assertIn("already in staging batch 1453 at `1fa166d`", reply)
+        self.assertIn("Live progress: https://example.test/pr/42", reply)
+        (reply,) = self.run_with("gerat r+", approve_result={"accepted": False, "reason": "blocked-label: stacked-pr"})
+        self.assertEqual(
+            reply, ":-1: gerat did not run `gerat r+`: this pull request carries `stacked-pr`, which blocks merging."
+        )
+
+    def test_gerat_runs_the_same_commands_and_replies_in_its_own_name(self):
+        controller = ReplyingController(approve_result={"accepted": False, "reason": "draft"})
+        adapter = FakeAdapter(pr(), permissions={"alice": "write"})
+        (reply,) = c.run_comment(controller, adapter, context("gerat r+"))
+        self.assertEqual(reply, ":-1: gerat did not run `gerat r+`: this pull request is a draft.")
+        self.assertEqual(controller.calls[0][6]["command"], "gerat r+")
+        self.assertEqual([x.trigger for x in c.parse("Gerat: r-\ngerat retry")], ["gerat", "gerat"])
+        self.assertIn("gerat did not run `gerat retry`", c.parse("gerat retry")[0].reply)
+
+    def test_a_reply_to_a_bors_command_says_to_use_gerat(self):
+        (reply,) = self.run_with("bors r+", approve_result={"accepted": False, "reason": "draft"})
+        self.assertEqual(reply, ":-1: bors did not run `bors r+`: this pull request is a draft.\n\n" + c.MIGRATION_HINT)
+        controller = ReplyingController(enabled=False)
+        replies = c.run_comment(controller, FakeAdapter(pr()), context("bors ping"))
+        self.assertEqual(replies, [":pong: pong"], "no hint while replies are off")
+
+    def test_withdrawals_are_answered_either_way(self):
+        (reply,) = self.run_with("gerat r-", withdraw_result={"withdrawn": True, "head": "abcdef1" + "0" * 33})
+        self.assertEqual(
+            reply, ":ok_hand: Approval of `abcdef1` withdrawn; this pull request has left the merge queue."
+        )
+        (reply,) = self.run_with(
+            "gerat cancel", withdraw_result={"withdrawn": False, "reason": "member", "batch_id": 9}
+        )
+        self.assertIn("did not run `gerat cancel`: this pull request is in staging batch 9", reply)
+        (reply,) = self.run_with("gerat r-", withdraw_result={"withdrawn": False, "reason": "not-waiting"})
+        self.assertIn("has no approval waiting in the merge queue", reply)
+
+    def test_a_command_withdrawal_goes_through_withdraw_by_command_and_names_the_batch_it_left(self):
+        calls = []
+
+        class Commanded(ReplyingController):
+            def withdraw_by_command(self, repo, pr, actor="", *, kind, head_sha=""):
+                calls.append((pr, kind))
+                return {"withdrawn": True, "head": "abcdef1" + "0" * 33, "batch_id": 1453}
+
+        controller = Commanded()
+        adapter = FakeAdapter(pr(), permissions={"alice": "write"})
+        (reply,) = c.run_comment(controller, adapter, context("gerat r-"))
+        self.assertEqual(calls, [(42, "unapprove")])
+        self.assertEqual(
+            reply,
+            ":ok_hand: Approval of `abcdef1` withdrawn; this pull request has left staging batch 1453 and the merge queue.",
+        )
+        c.run_comment(controller, adapter, context("gerat cancel"))
+        self.assertEqual(calls[-1], (42, "cancel"))
+
+    def test_member_refusals_say_whether_to_wait_or_ask_an_admin(self):
+        member = {"withdrawn": False, "reason": "member", "batch_id": 9, "head": "1fa166d" + "0" * 33}
+        (reply,) = self.run_with("gerat r-", withdraw_result={**member, "why": "sealed"})
+        self.assertEqual(
+            reply.splitlines()[0],
+            ":-1: gerat did not run `gerat r-`: this pull request is in staging batch 9, which is sealed (or being "
+            "tested), so its membership is fixed, and it will land as `1fa166d` if the batch passes. To keep it out, "
+            "ask a repository admin.",
+        )
+        (reply,) = self.run_with("gerat r-", withdraw_result={**member, "why": "claimed"})
+        self.assertIn("which the merge queue is working on right now, so it could not be taken out", reply)
+
+    def test_nothing_is_said_while_the_setting_is_off(self):
+        refused = {"accepted": False, "reason": "draft"}
+        self.assertEqual(self.run_with("bors r+", approve_result=refused, enabled=False), [])
+        self.assertEqual(self.run_with("bors r-", withdraw_result={"withdrawn": True}, enabled=False), [])
+
+
+class StatusText(unittest.TestCase):
+    def test_a_lane_member_says_where_it_stands_and_that_later_pushes_do_not_land(self):
+        from tauceti_queue import notices
+
+        view = {
+            "url": "https://example.test/pr/47708",
+            "input": {"head": "1fa166d" + "0" * 33, "state": "inserted"},
+            "batch": {"id": 1453, "lane": "control", "size": 2, "state": "open"},
+            "ahead": [1443],
+            "head_batch_id": 1443,
+            "moved_head": "f6e0f60" + "0" * 33,
+        }
+        lines = notices.status_body(view).splitlines()
+        self.assertEqual(
+            lines[0],
+            "**Merge queue (gerat):** `1fa166d` is in staging batch 1453 (control-file lane, 2 pull requests). "
+            "It is next after batch 1443, which is being tested now.",
+        )
+        self.assertEqual(lines[1], "Live progress: https://example.test/pr/47708")
+        self.assertIn("**The head is now `f6e0f60`, but batch 1453 holds `1fa166d`.**", lines[-1])
+        view.update(
+            batch={"id": 1452, "lane": "", "size": 81, "state": "open"}, ahead=[1443, 1453, 1450], moved_head=None
+        )
+        self.assertIn(
+            "It is expected to follow batches 1443, 1453 and 1450. Batch 1443 is being tested now.",
+            notices.status_body(view),
+        )
+
+    def test_a_bad_url_template_falls_back_to_the_default_and_forgejo_says_so(self):
+        from tauceti_queue import notices
+
+        self.assertEqual(notices.progress_url("https://x/{nope}", 5), "https://ci-data.taucetiproject.org/queue/pr/5")
+        self.assertEqual(
+            notices.progress_url(None, 7784, forge="forgejo"),
+            "https://ci-data.taucetiproject.org/queue/pr/7784?forge=forgejo",
+        )
+        self.assertEqual(
+            notices.progress_url("https://x/{number}?f={forge}", 5, forge="forgejo"), "https://x/5?f=forgejo"
+        )
+
+
 class Running(unittest.TestCase):
     def test_prose_touches_nothing(self):
         controller, adapter = FakeController(), FakeAdapter(pr())

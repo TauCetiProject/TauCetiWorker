@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Autonomous worker for the TauCetiProject/TauCeti Lean library"
 requires-python = ">=3.11"
 dependencies = [
-    "tauceti-review @ git+https://github.com/TauCetiProject/TauCetiReview@9f6561e2c2b86813b779de548cc49b6434fd8e58",
+    "tauceti-review @ git+https://github.com/TauCetiProject/TauCetiReview@692f602ea622a137a6371c6aa6e392e020343503",
     "tauceti-tools @ git+https://github.com/TauCetiProject/TauCetiTools@main",
     "rich>=13",
     "textual>=8,<9",
@@ -24,7 +24,7 @@ dependencies = [
 # image) deliberately keep following TauCetiTools main: the shared CI harness and TauCeti's
 # workflows run Tools main, and the queue's admission and result checks must agree with them.
 [tool.tauceti-ci]
-tools-rev = "e4648aa6e6325cfd08a1dbc191d0a610f4124a69"
+tools-rev = "7c2ee974b3fe357424d07f6acdc9afd9f92a4e6f"
 
 [project.scripts]
 tauceti = "tauceti_worker.cli:cli_main"
@@ -49,7 +49,7 @@ packages = ["tauceti_worker", "tauceti_queue"]
 target-version = "py311"
 line-length = 120
 # `tauceti` is the program but has no .py extension, so ruff won't pick it up by default.
-extend-include = ["tauceti", "scripts/tauceti-local-axioms", "scripts/tauceti-local-lint", "scripts/tauceti-local-checks", "scripts/tauceti-lean"]
+extend-include = ["tauceti", "scripts/tauceti-local-axioms", "scripts/tauceti-local-lint", "scripts/tauceti-local-checks", "scripts/tauceti-lean", "scripts/roadmap-report-check"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

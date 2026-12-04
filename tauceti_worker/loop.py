@@ -381,7 +381,9 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                     max(1, retry_at - now + 1) if isinstance(retry_at, (int, float)) and math.isfinite(retry_at) else 5
                 )
                 reason = paused.get("detail") or "GitHub publication recovery pending"
-                log(f"github: {reason} — rechecking after {nap:.1f}s")
+                # A native source survey waits through the same exit status; name the forge it waits on.
+                forge = "forgejo" if paused.get("wait_dependency") == "source-forge" else "github"
+                log(f"{forge}: {reason} — rechecking after {nap:.1f}s")
                 report_runtime(
                     "waiting-github",
                     detail=reason,
@@ -579,7 +581,7 @@ def resolve_work_model(
         return agent
     if ignore_quota and not quota_cmd and agent == "auto":
         raise SystemExit(
-            "--ignore-quota needs an explicit paced --agent (codex/claude); 'auto' can't choose without the pacer"
+            "--ignore-quota needs an explicit paced --agent (codex/claude/agy); 'auto' can't choose without the pacer"
         )
     # The round is deciding what it will actually launch, so the token it hands the agent must be live.
     chosen, snap = choose_model(cfg, agent, quota_cmd, refresh=fresh, renew=True)

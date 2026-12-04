@@ -97,5 +97,66 @@ for name, meta, expected in clean_cases:
     print(f"[{'OK ' if ok else 'XX '}] {name}: got={got!r} want={expected!r}")
     fails += not ok
 
+
+class FakeSource:
+    """A worker source as ReviewState reads its repository: a GitHub name or a qualified ref."""
+
+    def __init__(self, repo="", key=None):
+        self.repo = repo
+        if key is not None:
+            self.repository = type("Ref", (), {"key": key})()
+
+
+class SourceRS(FakeRS):
+    def __init__(self, data, gh):
+        super().__init__(data)
+        self.gh = gh
+
+
+TEN = dict.fromkeys(
+    "correctness reuse scope attribution api-design generality placement naming documentation proof-quality".split(),
+    "green",
+)
+GITHUB = FakeSource("TauCetiProject/TauCeti")
+FORGEJO = FakeSource("TauCeti", key="forgejo:https://git.taucetiproject.org/taucetiproject/tauceti")
+phased_cases = [
+    # A scoreboard from an engine that predates quality-pass leaves a PR above the cutoff unreviewed.
+    ("GitHub PR above the cutoff, no quality-pass", GITHUB, 45830, TEN, ""),
+    ("GitHub PR above the cutoff, quality-pass green", GITHUB, 45830, {**TEN, "quality-pass": "green"}, HEAD),
+    ("GitHub PR at the cutoff keeps its ten rows", GITHUB, 45000, TEN, HEAD),
+    ("a block still defers the missing row", GITHUB, 45830, {**TEN, "scope": "blocking_block"}, HEAD),
+    ("a request does not defer the missing row", GITHUB, 45830, {**TEN, "scope": "blocking_request"}, ""),
+    ("Forgejo PR above its own cutoff", FORGEJO, 301, TEN, ""),
+    ("Forgejo PR below its own cutoff", FORGEJO, 300, TEN, HEAD),
+    ("an unphased repository", FakeSource("someone/else"), 45830, TEN, HEAD),
+]
+for name, gh, pr, states, expected in phased_cases:
+    got = tc.ReviewState.ledger_clean_head(SourceRS({"head_sha": HEAD, "states": states}, gh), pr)
+    ok = got == expected
+    print(f"[{'OK ' if ok else 'XX '}] {name}: got={got!r} want={expected!r}")
+    fails += not ok
+
+run_only = {"head_sha": HEAD, "runs": [{"rubric": r, "verdict": "approve"} for r in TEN]}
+got = tc.ReviewState.ledger_clean_head(SourceRS(run_only, GITHUB), 45830)
+print(f"[{'OK ' if got == '' else 'XX '}] run-only board without quality-pass: got={got!r} want=''")
+fails += got != ""
+
+# The engine checkout reviews run from decides: one that predates the table requires no new row, so
+# a worker never re-reviews a head its own engine would publish unchanged.
+import os
+import tempfile
+
+with tempfile.TemporaryDirectory() as engine:
+    os.makedirs(os.path.join(engine, "runner"))
+    with open(os.path.join(engine, "runner", "admission_policy.py"), "w") as policy:
+        policy.write("def decide_from_comments(*a, **k):\n    return {}\n")
+    os.environ["TAUCETI_REVIEW_ENGINE_DIR"] = engine
+    try:
+        got = tc.ReviewState.ledger_clean_head(SourceRS({"head_sha": HEAD, "states": TEN}, GITHUB), 45830)
+    finally:
+        del os.environ["TAUCETI_REVIEW_ENGINE_DIR"]
+print(f"[{'OK ' if got == HEAD else 'XX '}] engine checkout without the table: got={got!r} want={HEAD!r}")
+fails += got != HEAD
+
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} mismatch(es)")
 sys.exit(1 if fails else 0)

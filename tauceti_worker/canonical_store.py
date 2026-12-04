@@ -26,6 +26,7 @@ this is not yet a security boundary (step 6 of the plan).
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -302,7 +303,8 @@ def open_for_writing():
     """Every `(dev, ino)` some process of this user holds open for writing (Linux `/proc` only).
 
     One scan per relink pass. An fd whose flags cannot be read counts as writable. Where `fdinfo`
-    names the inode, a writable file is `(None, ino)`, busy on any device (see `_descriptor`).
+    names the inode, a writable file is `(None, ino)`, busy on any device, unless it is proven a
+    device node such as a pty (see `_descriptor`).
     """
     if not os.path.isdir("/proc/self/fd"):
         return set()
@@ -323,6 +325,31 @@ def open_for_writing():
     return found
 
 
+MFD_CLOEXEC = getattr(os, "MFD_CLOEXEC", 0x1)  # <linux/memfd.h>
+MFD_HUGETLB = getattr(os, "MFD_HUGETLB", 0x4)
+
+
+def _memfd_create(name, flags):
+    """`os.memfd_create`, or the same libc call where this Python was built without it (uv's
+    CPython 3.14.6 on some Linux hosts): without a memfd probe `_Scan` never learns the internal
+    shmem mount, and every memfd a process holds reads as a busy inode on every device."""
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, flags)
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    create = getattr(libc, "memfd_create", None)  # glibc 2.27 and later, musl 1.1.20 and later
+    if create is None:
+        raise OSError(errno.ENOSYS, "memfd_create is unavailable")
+    create.argtypes = (ctypes.c_char_p, ctypes.c_uint)
+    create.restype = ctypes.c_int
+    fd = create(name.encode(), flags)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
 class _Scan:
     """What one `/proc` scan learns once from descriptors of our own."""
 
@@ -332,11 +359,18 @@ class _Scan:
         self.internal = set()
         self.inodes = False  # Whether fdinfo names the inode and mount (Linux 5.14 and later).
         opened = []
+        # Each probe on its own: a syscall policy that refuses one must not hide the others.
         with contextlib.suppress(OSError, AttributeError):
             opened.extend(os.pipe())
-            pair = socket.socketpair()
-            opened.extend(p.detach() for p in pair)
+        with contextlib.suppress(OSError, AttributeError):
+            opened.extend(p.detach() for p in socket.socketpair())
+        with contextlib.suppress(OSError, AttributeError):
             opened.append(os.eventfd(0))
+        # A memfd lives on the kernel's internal shmem mount, which no path reaches either; a
+        # huge-page memfd on the internal hugetlbfs mount of the default page size.
+        for flags in (MFD_CLOEXEC, MFD_CLOEXEC | MFD_HUGETLB):
+            with contextlib.suppress(OSError, AttributeError):
+                opened.append(_memfd_create("tauceti-scan", flags))
         for fd in opened:
             fields = _fdinfo("/proc/self", str(fd)) or {}
             if fields.get("mnt_id", "").isdigit():
@@ -412,17 +446,21 @@ def _descriptor(process, fd, scan):
     lookups of `fd` may describe different files: stat-then-flags once charged a lock file's
     writable flags to the read-only output it replaced, deferring a relink that nothing blocked.
     The verdict rests on one `fdinfo` read, which describes one open file: its flags, mount and
-    kernel inode. A read-only fd, or one on a kernel-internal mount (pipe, socket, eventfd), is
+    kernel inode. A read-only fd, or one on a kernel-internal mount (pipe, socket, eventfd, memfd), is
     never a file a relink could share. A writable fd is pinned before and after that read (see
     `_pin`); each pin is kept unless its known `(mnt_id, ino)` differs from the read's, which
     proves it another file. A match is not proof of the same file (multi-layer overlayfs
-    without `xino` repeats kernel inodes in one mount), so every other pin counts. `(None, ino)`
-    counts too, which `Guard.busy` matches on any device, for a writer that left this fd
-    unpinned. Pins give the `(st_dev, st_ino)` the guard compares, which NFS and overlayfs may
-    report differently from the kernel inode. Every unproven outcome errs toward busy. An
-    unreadable `fdinfo` counts the file pinned before it, and kernels whose `fdinfo` names no
-    inode (before 5.14) get main's stat-first judgement. Like any snapshot, a writer moved to an
-    already-scanned fd before this fd's `fdinfo` is read is not seen.
+    without `xino` repeats kernel inodes in one mount), so every other pin counts. A proven
+    device node (a pty or other tty) is not a build output and publishes nothing: `(None, ino)`
+    is busy on any device, so `/dev/ptmx`'s small inode collides with a freshly staged ext4 file
+    that nothing has open. Any other writable file keeps `(None, ino)`: overlayfs reports one file
+    with different `st_dev` through its merged and underlying paths, so a regular file's own
+    `(st_dev, st_ino)` does not settle it. Pins give the `(st_dev, st_ino)` the guard
+    compares, which NFS and overlayfs may report differently from the kernel inode. Every
+    unproven outcome errs toward busy. An unreadable `fdinfo` counts the file pinned before it,
+    and kernels whose `fdinfo` names no inode (before 5.14) get main's stat-first judgement.
+    Like any snapshot, a writer moved to an already-scanned fd before this fd's `fdinfo` is read
+    is not seen.
     """
     path = os.path.join(process, "fd", fd)
     if not scan.inodes:
@@ -443,6 +481,17 @@ def _descriptor(process, fd, scan):
     else:
         # Only a pin whose identity is known and differs is proven to be another file.
         pins = [pin for pin in (before, _pin(path)) if pin is not None and pin[:2] in ((mount, ino), (None, None))]
+        # Proven `(mnt_id, ino)` names this fd. A device node must not publish `(None, ino)`:
+        # that key is busy on every device and matches a staged ext4 inode. A pin that could not
+        # be identified is not that device, so its exact key still counts. Anything else, below,
+        # keeps `(None, ino)`.
+        proven = [pin for pin in pins if pin[:2] == (mount, ino)]
+        if proven and all(not stat.S_ISREG(pin[2].st_mode) for pin in proven):
+            return {
+                (pin[2].st_dev, pin[2].st_ino)
+                for pin in pins
+                if pin[:2] == (None, None) and stat.S_ISREG(pin[2].st_mode)
+            }
     found = {(None, int(ino))} if ino.isdigit() and flags is not None else set()
     for pin in pins:
         if pin is not None and stat.S_ISREG(pin[2].st_mode):

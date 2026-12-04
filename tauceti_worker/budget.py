@@ -15,6 +15,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 ESTIMATE_PROVENANCES = {"token-priced", "historical-estimate", "prelaunch-estimate"}
+# Settlements a later native receipt may still correct. An expired no-usage reservation settles
+# at zero (budget_recovery.release_no_inference) but is not an estimate of spending.
+CORRECTABLE_PROVENANCES = ESTIMATE_PROVENANCES | {"expired-no-usage"}
 
 
 class BudgetError(ValueError):
@@ -898,7 +901,7 @@ class Budget:
                 and not (lifecycle.get("external") and external_exit_proved(lifecycle))
             ):
                 raise BudgetError("cannot settle a live native invocation; receipt retained for recovery")
-            if session["status"] == "settled" and session.get("cost_provenance") not in ESTIMATE_PROVENANCES:
+            if session["status"] == "settled" and session.get("cost_provenance") not in CORRECTABLE_PROVENANCES:
                 return
             finished = receipt.get("finished")
             if finished is not None and (

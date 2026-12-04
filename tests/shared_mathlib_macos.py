@@ -374,6 +374,46 @@ class IntegrityTests(MacFixture):
             self.assertTrue(s.ready_entry(self.entry, self.key, self.spec))
         self.assertFalse((self.pool / "safety-stop.json").exists())
 
+    def test_eviction_between_hashing_and_the_refresh_does_not_recreate_the_entry(self):
+        """Eviction renames an entry into trash before it waits for readers' leases (``_retire``).
+
+        If that happens after the touched files were hashed and before the record is refreshed,
+        the refresh must not recreate the entry with only a ``ready.json``, and the reader is
+        told the entry is unavailable, with no safety stop, now and on the next reuse."""
+        self.touch()
+        real_digests = s._digests
+        retired = []
+
+        def evicted_after_hashing(build, files, names):
+            result = real_digests(build, files, names)
+            retired.append(s._hide(self.P, self.key, self.entry))  # what _retire does first
+            return result
+
+        with s.key_lock(self.P, self.key), patch.object(s, "_digests", side_effect=evicted_after_hashing):
+            with self.assertRaisesRegex(s.Unavailable, "evicted while it was being verified") as raised:
+                s.ready_entry(self.entry, self.key, self.spec)
+        self.assertNotIsInstance(raised.exception, s.IntegrityFailure)
+        self.assertEqual(len(retired), 1)
+        self.assertFalse(self.entry.exists())  # not recreated
+        # The refresh went to the directory that was verified, where eviction had moved it.
+        self.assertTrue((retired[0] / "build").is_dir())
+        self.assertIn("content_verified_at", read_json(retired[0] / "ready.json"))
+        self.assertEqual([p.name for p in retired[0].iterdir() if p.name.startswith(".ready.json.")], [])
+        # The next reuse finds no entry: not ready, and still no corruption stop.
+        self.assertFalse(s.ready_entry(self.entry, self.key, self.spec))
+        self.assertFalse((self.pool / "safety-stop.json").exists())
+
+    def test_the_refresh_never_creates_a_directory(self):
+        gone = self.P / "entries" / "no-such-entry"
+        fd = os.open(self.entry, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            s._replace_json_at(fd, "probe.json", {"a": 1})
+            self.assertEqual(read_json(self.entry / "probe.json"), {"a": 1})
+            (self.entry / "probe.json").unlink()
+        finally:
+            os.close(fd)
+        self.assertFalse(gone.exists())
+
     def test_a_round_starts_after_a_ctime_only_change(self):
         for path in (self.entry / "build").rglob("*"):
             if path.is_file():

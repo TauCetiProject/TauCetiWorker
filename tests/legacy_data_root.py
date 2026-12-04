@@ -651,6 +651,54 @@ class LegacyDataRoot(unittest.TestCase):
             with open(lock, "a") as again:
                 fcntl.flock(again, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_macos_lock_observation_is_unknown_when_a_process_cannot_be_read(self):
+        from types import SimpleNamespace
+
+        with tempfile.NamedTemporaryFile() as lock:
+            info = os.stat(lock.name)
+
+            class Error(Exception):
+                pass
+
+            class Gone(Error):
+                pass
+
+            def process(exe, files=None, error=None):
+                def open_files():
+                    if error:
+                        raise error
+                    return [SimpleNamespace(path=lock.name)] if files else []
+
+                return SimpleNamespace(
+                    uids=lambda: SimpleNamespace(real=os.getuid()), open_files=open_files, exe=lambda: exe
+                )
+
+            holder = process("/opt/bin/python3", files=True)
+            failed = RuntimeError("fixture proc_pidinfo(PROC_PIDLISTFDS) 2/2 syscall failed")
+
+            def observe(*processes):
+                api = SimpleNamespace(process_iter=lambda: iter(processes), Error=Error, NoSuchProcess=Gone)
+                real = Path.read_text
+
+                def no_proc_locks(path, *args, **kwargs):
+                    if str(path) == "/proc/locks":
+                        raise OSError("fixture: no /proc/locks")
+                    return real(path, *args, **kwargs)
+
+                with (
+                    patch.dict(sys.modules, psutil=api),
+                    patch.object(sys, "platform", "darwin"),
+                    patch.object(Path, "read_text", no_proc_locks),
+                ):
+                    return paths.held_lock_files()
+
+            self.assertEqual(observe(holder), {(info.st_dev, info.st_ino)})
+            # macOS's own agents may be unreadable; they hold no worker lock.
+            agent = process("/usr/libexec/UserEventAgent", error=failed)
+            self.assertEqual(observe(holder, agent), {(info.st_dev, info.st_ino)})
+            # Any other unreadable process may be an older worker holding its lock: unknown, not free.
+            self.assertIsNone(observe(holder, process("/opt/bin/python3", error=failed)))
+
     def test_purge_stops_services_before_removing_their_units(self):
         from tauceti_worker import purge
 

@@ -57,13 +57,16 @@ requirements apply to repairs, not to a verified supersession closure.
 Use the current review rubric, not an obsolete finding's description of the rules. Repair the
 PR, narrow or split its scope, or answer a mistaken finding with concrete source and rubric
 evidence through the existing review process. A roadmap restriction is a scope constraint:
-choose work supported by the existing roadmaps; do not change roadmaps.
+choose work supported by the existing roadmaps; do not change roadmaps. If the repair shows the
+roadmap statement itself is wrong, do not weaken the PR's statement to fit: prove the corrected
+one and add a `### Roadmap report` section with one marker line to the PR description.
+__ROADMAP_CHECKOUT__
 
 Continue repairs or the existing evidence-based review response process within the bounded
 attempts. When instructed that this is the final resolution attempt, repair and push or close
 your own PR with a concise explanation of the unresolved finding and what a fresh attempt should
 do differently. A finding that only the PR description can answer is repaired by updating the
-description and replying on its thread. Preserve the branch. Re-read the live author, starting head and hold labels before
+description and replying on its thread.__DESCRIPTION_COMMAND__ Preserve the branch. Re-read the live author, starting head and hold labels before
 commenting and closing, using the same checks above. Close only after re-reading the PR and seeing
 your explanation comment posted, as above, then confirm closure succeeded.
 The closure authority above applies here too; never close somebody else's PR or a specially

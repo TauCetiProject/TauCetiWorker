@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import re
 import shutil
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 from .config import Die, NoProgress, log, max_open_prs, positive_integer
@@ -25,6 +27,8 @@ LABEL = "mathlib-overlap"
 DEFAULT_BATCH = 160  # calibrated with nine inspected Codex scans; see docs/mathlib-overlap-calibration.md
 MARKER = re.compile(r"<!--tauceti-mathlib-overlap:v1 ([0-9a-f]{64})-->")
 HOLDS = {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}
+DEFAULT_RECLAIM_DAYS = 5
+AWAITING_AUTHOR = "awaiting-author"
 
 
 class HistoryRangeError(Die):
@@ -33,6 +37,15 @@ class HistoryRangeError(Die):
 
 def batch_size() -> int:
     return positive_integer(os.environ.get("TAUCETI_OVERLAP_BATCH_COMMITS", DEFAULT_BATCH))
+
+
+def reclaim_days() -> int:
+    """Days a contributor's `awaiting-author` fix PR may sit without a push before overlap-fix
+    reclaims its issue. 0 turns reclaiming off."""
+    value = os.environ.get("TAUCETI_OVERLAP_RECLAIM_DAYS", "").strip() or str(DEFAULT_RECLAIM_DAYS)
+    if not re.fullmatch(r"[0-9]+", value):
+        raise Die("TAUCETI_OVERLAP_RECLAIM_DAYS must be a non-negative integer")
+    return int(value)
 
 
 def state_for(cfg) -> State:
@@ -162,10 +175,13 @@ def pinned_sources(repo: Path, pin: str) -> Path:
 
 def issues(gh: GitHub, *, fresh=False) -> list[dict]:
     def fetch():
+        # A fresh inventory never asked the state service, so its outage does not pace it.
+        paced = contextlib.nullcontext()
         if not fresh:
-            from .github_state import read
+            from .github_state import fallback, read
 
             available, rows = read(TAUCETI, "open_issues")
+            paced = fallback()
             if available:
                 return [
                     {**row, "state": row.get("state", "").lower(), "created_at": row.get("createdAt", "")}
@@ -173,9 +189,10 @@ def issues(gh: GitHub, *, fresh=False) -> list[dict]:
                     if LABEL in {label["name"] for label in row.get("labels", [])}
                 ]
         # REST pagination has no fixed 200-issue ceiling. Decode all pages before caching.
-        result = gh._gh(
-            ["api", "--paginate", "--slurp", f"repos/{TAUCETI}/issues?labels={LABEL}&state=all&per_page=100"]
-        )
+        with paced:
+            result = gh._gh(
+                ["api", "--paginate", "--slurp", f"repos/{TAUCETI}/issues?labels={LABEL}&state=all&per_page=100"]
+            )
         if result.returncode:
             raise Die("overlap: issue inventory failed: " + ends(result.stderr, 300))
         pages = json.loads(result.stdout)
@@ -191,13 +208,17 @@ def overlap_prs(gh, *, fresh=False):
     """Only body/ownership are needed here; do not spend GraphQL on CI/review state."""
 
     def fetch():
+        # A fresh inventory never asked the state service, so its outage does not pace it.
+        paced = contextlib.nullcontext()
         if not fresh:
-            from .github_state import read
+            from .github_state import fallback, read
 
             available, rows = read(TAUCETI, "open_prs")
+            paced = fallback()
             if available:
                 return rows
-        result = gh._gh(["api", "--paginate", "--slurp", f"repos/{TAUCETI}/pulls?state=open&per_page=100"])
+        with paced:
+            result = gh._gh(["api", "--paginate", "--slurp", f"repos/{TAUCETI}/pulls?state=open&per_page=100"])
         if result.returncode:
             raise Die("overlap: open PR inventory failed: " + ends(result.stderr, 300))
         pages = json.loads(result.stdout)
@@ -209,6 +230,7 @@ def overlap_prs(gh, *, fresh=False):
                 "body": row.get("body"),
                 "isDraft": row.get("draft", False),
                 "author": row.get("user", {}),
+                "labels": [{"name": label.get("name", "")} for label in row.get("labels") or []],
             }
             for page in pages
             for row in page
@@ -216,6 +238,169 @@ def overlap_prs(gh, *, fresh=False):
 
     with read_context(fresh=fresh):
         return shared_read(["overlap_prs", TAUCETI], fetch, ttl=120)
+
+
+_PR_ACTIVITY_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      number state createdAt headRefOid
+      author { login __typename }
+      labels(first: 50) { nodes { name } }
+      commits(last: 1) { nodes { commit { oid committedDate checkSuites(first: 20) { nodes { createdAt } } } } }
+      pushes: timelineItems(last: 20, itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {
+        nodes {
+          __typename
+          ... on PullRequestCommit { commit { committedDate } }
+          ... on HeadRefForcePushedEvent { createdAt }
+        }
+      }
+      labelled: timelineItems(last: 100, itemTypes: [LABELED_EVENT]) {
+        nodes { ... on LabeledEvent { createdAt label { name } } }
+      }
+    }
+  }
+}
+"""
+
+
+def _instant(text) -> float | None:
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _bot_or_mine(author: dict, mine: str) -> bool:
+    login = author.get("login") or ""
+    return (
+        bool(author.get("is_bot"))
+        or author.get("__typename") == "Bot"
+        or login.startswith("app/")
+        or login.endswith("[bot]")
+        or login == mine
+    )
+
+
+def pr_activity(gh, number: int, *, fresh=False) -> dict:
+    """Author, labels, head, and the newest push and `awaiting-author` labelling of one PR.
+
+    A push is the newest commit date or force push; GitHub keeps no push time for an ordinary
+    push, and a rebase or new commit moves the commit date."""
+
+    def fetch():
+        owner, _, name = TAUCETI.partition("/")
+        result = gh._gh(
+            [
+                "api",
+                "graphql",
+                "-F",
+                f"owner={owner}",
+                "-F",
+                f"repo={name}",
+                "-F",
+                f"number={number}",
+                "-f",
+                f"query={_PR_ACTIVITY_QUERY}",
+            ]
+        )
+        if result.returncode:
+            raise Die(f"overlap: PR #{number} activity query failed: " + ends(result.stderr, 300))
+        try:
+            node = json.loads(result.stdout)["data"]["repository"]["pullRequest"]
+        except (ValueError, TypeError, KeyError) as error:
+            raise Die(f"overlap: PR #{number} activity query returned no pull request") from error
+        if not node:
+            raise Die(f"overlap: PR #{number} activity query returned no pull request")
+        # GitHub keeps no time for an ordinary push. CI creates the head commit's check suites when
+        # it arrives, so their creation dates it even when the pushed commit itself is old.
+        pushes = [node.get("createdAt")]
+        for head in (node.get("commits") or {}).get("nodes") or []:
+            commit = (head or {}).get("commit") or {}
+            pushes.append(commit.get("committedDate"))
+            pushes += [suite.get("createdAt") for suite in (commit.get("checkSuites") or {}).get("nodes") or []]
+        for item in (node.get("pushes") or {}).get("nodes") or []:
+            kind = (item or {}).get("__typename")
+            if kind == "PullRequestCommit":
+                pushes.append((item.get("commit") or {}).get("committedDate"))
+            elif kind == "HeadRefForcePushedEvent":
+                pushes.append(item.get("createdAt"))
+        labelled = [
+            item.get("createdAt")
+            for item in (node.get("labelled") or {}).get("nodes") or []
+            if ((item or {}).get("label") or {}).get("name") == AWAITING_AUTHOR
+        ]
+        stamps = [t for t in map(_instant, pushes) if t is not None]
+        labels = [t for t in map(_instant, labelled) if t is not None]
+        return {
+            "number": node.get("number", number),
+            "state": node.get("state", ""),
+            "head": node.get("headRefOid", ""),
+            "author": node.get("author") or {},
+            "labels": [label.get("name", "") for label in (node.get("labels") or {}).get("nodes") or []],
+            "last_push": max(stamps, default=None),
+            "awaiting_since": max(labels, default=None),
+        }
+
+    with read_context(fresh=fresh):
+        return shared_read(["overlap_pr_activity", TAUCETI, number], fetch, ttl=600)
+
+
+def stalled(gh, holders: list[dict], *, fresh=False, now: float | None = None) -> list[dict] | None:
+    """The fix PRs holding an overlap issue, when every one is a contributor's stalled PR.
+
+    A holder is stalled when it is open, labelled `awaiting-author`, and neither pushed nor
+    relabelled `awaiting-author` for `reclaim_days()`. Our own and App-authored PRs never count:
+    their owners' fix phases tend them. Any holder that is not stalled keeps the issue held, so a
+    push to the contributor's PR, or our own reclaiming PR, ends the reclaim. Returns None
+    when the issue stays held."""
+    days = reclaim_days()
+    if not days or not holders:
+        return None
+    mine = me()
+    for pr in holders:
+        labels = {label.get("name") for label in pr.get("labels") or []}
+        if _bot_or_mine(pr.get("author") or {}, mine) or AWAITING_AUTHOR not in labels:
+            return None  # cheap inventory check before any per-PR query
+    now = time.time() if now is None else now
+    result = []
+    for pr in holders:
+        activity = pr_activity(gh, int(pr["number"]), fresh=fresh)
+        if activity["last_push"] is None or activity["awaiting_since"] is None:
+            return None  # incomplete evidence holds the issue
+        clock = max(activity["last_push"], activity["awaiting_since"])
+        if (
+            activity["state"] != "OPEN"
+            or _bot_or_mine(activity["author"], mine)
+            or AWAITING_AUTHOR not in activity["labels"]
+            or now - clock < days * 86400
+        ):
+            return None
+        result.append({**activity, "idle_days": (now - clock) / 86400})
+    return result
+
+
+def reclaim_note(prs: list[dict]) -> str:
+    """Prompt text for a reclaimed issue; empty when nothing is reclaimed."""
+    if not prs:
+        return ""
+    numbers = [f"#{pr['number']}" for pr in prs]
+    authors = sorted({"@" + (pr["author"].get("login") or "unknown") for pr in prs})
+    them = "that one doesn't" if len(prs) == 1 else "they don't"
+    idle = min(int(pr["idle_days"]) for pr in prs)
+    heads = ", ".join(f"#{pr['number']} at {pr['head'] or 'unknown'}" for pr in prs)
+    return (
+        f"Reclaimed issue: open repair PR(s) {', '.join(numbers)} by {', '.join(authors)} already carry this "
+        f"issue's marker, but each has been labelled `{AWAITING_AUTHOR}` with no push for at least {idle} "
+        "days, so the host has reclaimed the issue for a new repair PR of your own. Never comment on, review, "
+        "push to, edit, label or close those PRs, and do not post on the issue about them. Read their diffs "
+        "and review threads and reuse whatever is sound, crediting it. Your PR body must contain this line "
+        f"verbatim: `Supersedes {' and '.join(numbers)} if {them} move; credit to {' and '.join(authors)} "
+        "for the earlier work.` Immediately before publishing, check each of them with `gh pr view NUMBER "
+        f"--repo {TAUCETI} --json headRefOid,labels,state`. The host saw "
+        f"{heads}. If any head has moved, lost `{AWAITING_AUTHOR}`, or the PR is no longer open, its author "
+        "has resumed: do not publish, and stop.\n"
+    )
 
 
 def issue_id(finding: dict) -> str:
@@ -406,14 +591,31 @@ def survey_overlaps(cfg, gh, sv, *, repair=True):
             return
         rows = issues(gh)
         prs = overlap_prs(gh)
-        in_flight = {m.group(1) for pr in prs for m in MARKER.finditer(pr.get("body") or "")}
+        holders: dict[str, list[dict]] = {}
+        for pr in prs:
+            for fingerprint in {m.group(1) for m in MARKER.finditer(pr.get("body") or "")}:
+                holders.setdefault(fingerprint, []).append(pr)
         mine = sum(not pr.get("isDraft") and (pr.get("author") or {}).get("login") == me() for pr in prs)
         for row in sorted(rows, key=lambda row: (row.get("created_at", ""), row["number"])):
             match = MARKER.search(row.get("body") or "")
             labels = {label["name"].lower() for label in row.get("labels", [])}
-            if row.get("state") != "open" or not match or labels & HOLDS or match.group(1) in in_flight:
+            if row.get("state") != "open" or not match or labels & HOLDS:
                 continue
+            reclaimed = None
+            if match.group(1) in holders:
+                if mine >= max_open_prs():
+                    continue  # held, and nothing could be reclaimed now: skip the activity queries
+                try:
+                    reclaimed = stalled(gh, holders[match.group(1)])
+                except (Die, OSError, ValueError, subprocess.SubprocessError) as error:
+                    log(f"overlap-fix: issue #{row['number']} stays held: {error}")
+                    continue
+                if reclaimed is None:
+                    continue
             candidate = Candidate(0, str(row["number"]), f"issue #{row['number']}: {row['title']}")
+            if reclaimed:
+                stale = ", ".join(f"#{pr['number']} idle {pr['idle_days']:.1f}d" for pr in reclaimed)
+                candidate.reason += f" (reclaim: stalled contributor PR {stale})"
             if mine >= max_open_prs():
                 candidate.reason = f"authoring backpressure: {mine}/{max_open_prs()} open PRs; {candidate.reason}"
                 sv.overlap_fix.suppressed.append(candidate)
@@ -571,7 +773,7 @@ def do_fix(w, sv, c, opts, bubble):
         run_in_bubble,
         wrapper_bin,
     )
-    from .work_units import _effective_authoring_profile
+    from .work_units import _agent_never_ran, _effective_authoring_profile
 
     require_shared()
     number = int(c.head)
@@ -585,8 +787,11 @@ def do_fix(w, sv, c, opts, bubble):
         if not row or row["state"] != "open" or not match or labels & HOLDS:
             return None
         prs = overlap_prs(w.gh, fresh=True)
-        if any(match.group(0) in (pr.get("body") or "") for pr in prs):
+        holders = [pr for pr in prs if match.group(0) in (pr.get("body") or "")]
+        reclaimed = stalled(w.gh, holders, fresh=True) if holders else []
+        if reclaimed is None:
             return None
+        held = {pr["number"] for pr in holders}
         if sum(not pr.get("isDraft") and (pr.get("author") or {}).get("login") == me() for pr in prs) >= max_open_prs():
             raise NoProgress("overlap-fix: authoring backpressure")
         fork = ensure_fork()
@@ -594,6 +799,7 @@ def do_fix(w, sv, c, opts, bubble):
             HERE / "prompts" / "overlap-fix.md",
             ISSUE=str(number),
             BODY=row["body"],
+            RECLAIM=reclaim_note(reclaimed),
             FORK=fork,
             FORK_OWNER=fork.split("/", 1)[0],
             BIN=wrapper_bin(bubble=bubble),
@@ -628,12 +834,14 @@ def do_fix(w, sv, c, opts, bubble):
                     cancel_event=getattr(lease, "lost", None),
                     quota_cfg=w.cfg,
                 )
-        if rc:
+        if rc := _agent_never_ran("overlap-fix", rc):
             return rc
         lease.require()
         with read_context(fresh=True):
             prs = overlap_prs(w.gh, fresh=True)
             current = next((r for r in issues(w.gh, fresh=True) if r["number"] == number), None)
-        if any(match.group(0) in (pr.get("body") or "") for pr in prs) or (current and current["state"] == "closed"):
+        if any(match.group(0) in (pr.get("body") or "") and pr.get("number") not in held for pr in prs) or (
+            current and current["state"] == "closed"
+        ):
             return 0
         raise NoProgress("overlap-fix: no associated PR or explained issue closure; see conversation log")

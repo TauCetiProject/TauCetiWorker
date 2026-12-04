@@ -71,6 +71,32 @@ class Sources(unittest.TestCase):
             with self.assertRaises(OSError):
                 load_source()
 
+    def test_native_branch_leases_use_the_shared_lease_repository(self):
+        from tauceti_tools import claims
+
+        from tauceti_worker.source_claims import lease
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        self.source.api.repository.side_effect = lambda ref: {"id": 11, "full_name": ref.name}
+        with patch("tauceti_tools.claims.ForgejoGitClaim") as claim, patch.dict(os.environ):
+            os.environ.pop("TAUCETI_FORGEJO_CLAIM_REPO", None)
+            lease(self.source, self.cfg, "branch/5")
+            self.assertEqual(claim.call_args.args[0], self.identity, "other content repositories lease in themselves")
+            tauceti = RepositoryIdentity(RepositoryRef(self.repo.forge, "TauCetiProject/TauCeti"), 1)
+            self.source.identity = tauceti
+            lease(self.source, self.cfg, "branch/5")
+        shared = RepositoryIdentity(RepositoryRef(self.repo.forge, "TauCetiProject/tauceti-claims"), 11)
+        self.assertEqual(claim.call_args.args[0], shared, "as the review engine's leases")
+        self.assertEqual(claim.call_args.kwargs["source"], tauceti, "the key stays qualified by the PR's repository")
+        self.assertEqual(claim.call_args.kwargs["legacy"], tauceti, "old clients' leases in TauCeti are still read")
+        self.assertEqual(claim.call_args.kwargs["cache_base"], self.cfg.state / "claims")
+        claims._lease_repository_ids.clear()
+        self.source.api.repository.side_effect = OSError("unreachable")
+        unavailable = lease(self.source, self.cfg, "branch/5")
+        self.assertEqual(unavailable.acquire(), 2, "an unreachable lease repository is an unavailable lease")
+        self.assertIn("lease repository unavailable", unavailable.last_error)
+
     def test_native_author_claim_uses_shared_github_namespace_resolution(self):
         from tauceti_worker.source_claims import main
 
@@ -594,7 +620,7 @@ ci="one/project"
                 numbers=(),
                 count_all_roadmaps=True,
             )
-        proof.assert_called_once_with(source, cfg.state, 1, "a" * 40)
+        proof.assert_called_once_with(source, cfg.state, 1, "a" * 40, shared=True)
 
     def test_authoring_has_no_pull_request_for_the_native_source_to_authorize(self):
         worker = self.native_worker()
@@ -839,6 +865,79 @@ ci="one/project"
             self.assertEqual(run_round(None, options), 0)
         self.assertEqual(execute.call_count, 2)
         self.assertEqual(execute.call_args.args[1].only, ["review"])
+
+    def outage_round(self, *, github=None, forgejo=None, new_pr_forge="github"):
+        """Run one multi-source round over fake observations; return the executed (source, stage)."""
+        import contextlib
+
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts
+
+        observations = []
+        if github is not None:
+            observations.append(
+                ("github", SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project")), github)
+            )
+        if forgejo is not None:
+            observations.append(("forgejo", SimpleNamespace(cfg=self.cfg, gh=self.source), forgejo))
+        executed = []
+
+        def execute(worker, opts, prepared_survey):
+            executed.append((next(name for name, w, _ in observations if w is worker), opts.only))
+            return 0
+
+        options = RoundOpts(
+            only=["fix", "review", "roadmap"], agent="auto", work_model="auto", sandbox_host=True, dry_run=True
+        )
+        with (
+            patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": new_pr_forge}),
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+            patch("tauceti_worker.work_units.run_round", side_effect=execute),
+        ):
+            return run_round(None, options, use_fleet_focus=False), executed
+
+    def forgejo_without_refs(self):
+        # The observed outage: the native inventory lists PRs whose head SHA is empty.
+        return self.native_survey([self.row(head="")])
+
+    def github_with_fix(self):
+        survey = Survey(worker_id="test")
+        survey.kind("fix").actionable.append(Candidate(1, "a" * 40))
+        return survey
+
+    def test_mixed_worker_continues_github_work_through_a_forgejo_outage(self):
+        down = self.forgejo_without_refs()
+        self.assertTrue(down.github_failed)
+        self.assertEqual(down.dependency_wait["dependency"], "source-forge")
+        self.assertEqual(self.outage_round(github=self.github_with_fix(), forgejo=down), (0, [("github", ["fix"])]))
+
+    def test_mixed_worker_continues_forgejo_work_through_a_github_outage(self):
+        down = Survey(worker_id="test", github_failed=True)
+        down.errors.append("GitHub discovery unavailable (Die)")
+        native = Survey(worker_id="test")
+        native.reviewable.actionable.append(Candidate(2, "b" * 40))
+        result = self.outage_round(github=down, forgejo=native, new_pr_forge="forgejo")
+        self.assertEqual(result, (0, [("forgejo", ["review"])]))
+
+    def test_partial_inventory_waits_instead_of_authoring(self):
+        # Open Forgejo PRs' targets are unknown, so new GitHub authoring could duplicate them.
+        from tauceti_worker.config import SharedStateUnavailable
+
+        with self.assertRaises(SharedStateUnavailable) as raised:
+            self.outage_round(github=Survey(worker_id="test"), forgejo=self.forgejo_without_refs())
+        self.assertEqual(raised.exception.dependency, "source-forge")
+
+    def test_single_source_outage_still_waits(self):
+        from tauceti_worker.config import NoProgress, SharedStateUnavailable
+
+        with self.assertRaises(SharedStateUnavailable) as raised:
+            self.outage_round(forgejo=self.forgejo_without_refs(), new_pr_forge="forgejo")
+        self.assertEqual(raised.exception.dependency, "source-forge")
+        self.assertIn("inventory_projection", str(raised.exception))
+        down = Survey(worker_id="test", github_failed=True)
+        with self.assertRaisesRegex(NoProgress, "all selected source surveys are unavailable"):
+            self.outage_round(github=down)
 
     def test_rereviews_on_either_source_come_before_any_fix(self):
         import contextlib
@@ -1913,7 +2012,7 @@ ci="one/project"
         self.assertTrue(work.is_dir())
         self.assertEqual(json.loads(receipt.read_text())["threads"][0]["body"], "paid finding")
         receipt.write_text(json.dumps(dict(state="published")))
-        with patch("tauceti_worker.live_use.live_users", return_value=[]):
+        with patch("tauceti_worker.live_use.process_references", return_value=[]):
             collect_review_scratch(self.cfg, fresh_report())
         self.assertFalse(work.exists())
 

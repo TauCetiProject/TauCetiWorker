@@ -56,11 +56,20 @@ CALL_SITES = {
     "pr-outcome.md": dict(
         PR=123,
         HEAD="a" * 40,
+        ROADMAP_CHECKOUT="The roadmaps are checked out read-only.",
         CLOSE_AUTHORITY="Closure authority is pinned by the worker.",
+        DESCRIPTION_COMMAND=" (description command)",
     ),
     "overlap-scan.md": dict(BATCH="/tmp/batch.json", RESULT="/tmp/result.json"),
     "overlap-fix.md": dict(
-        ISSUE=123, BODY="Evidence", FORK="alice/TauCeti", FORK_OWNER="alice", BIN="/bin", **VERIFY, **QUALITY
+        ISSUE=123,
+        BODY="Evidence",
+        RECLAIM="",
+        FORK="alice/TauCeti",
+        FORK_OWNER="alice",
+        BIN="/bin",
+        **VERIFY,
+        **QUALITY,
     ),
     "fix.md": FIXLIKE,
     "fix-ci.md": FIXLIKE,
@@ -76,6 +85,8 @@ CALL_SITES = {
         FORK="alice",
         WORKERID="worker5",
         ROADMAP_DIR="/opt/roadmap/TauCetiRoadmap",
+        ROADMAP_SHA="b" * 40,
+        REPORT_ISSUE="",
         REVIEW_DIR="/opt/review",
         RUBRICS="/opt/rubrics/rubrics.md",
         SOURCE_GUIDANCE="",
@@ -323,6 +334,25 @@ def main():
             f"pr-outcome.md: comment exit {comment_exit}, {visible} visible marker(s) -> close={closes}",
             ran.returncode == 0 and ("CLOSED" in ran.stdout) == closes,
         )
+
+    # 11) An agent whose `gh` cannot edit the description posts its quality-pass report in its thread
+    # reply, which the rubric accepts; only GitHub rounds are told so.
+    from types import SimpleNamespace
+    from unittest import mock
+
+    forge = lambda kind: SimpleNamespace(repository=SimpleNamespace(forge=SimpleNamespace(kind=kind)))  # noqa: E731
+    with mock.patch("tauceti_worker.worker_sources.current", return_value=forge("github")):
+        command = tc.agents.description_command(123)
+    check(
+        "description command: the whole quality-pass block in the thread reply, no maintainer",
+        "put the whole updated `Quality pass:` block, every line, in your reply on the finding's thread" in command
+        and "<!--tauceti-description" not in command
+        and "do not ask a maintainer" in command,
+    )
+    with mock.patch("tauceti_worker.worker_sources.current", return_value=forge("forgejo")):
+        check("description command: none on Forgejo", tc.agents.description_command(123) == "")
+    filled = fill_prompt(PROMPTS / "pr-outcome.md", **{**CALL_SITES["pr-outcome.md"], "DESCRIPTION_COMMAND": command})
+    check("pr-outcome.md: carries the description command", command in filled)
 
     print("FAIL" if fails else "PASS")
     return 1 if fails else 0

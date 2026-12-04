@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import shutil
 import stat
@@ -16,6 +17,48 @@ LOW = 0.15
 TARGET = 0.20
 CRITICAL = 0.05
 MIN_PRIVATE_RECLAIM = 256 * 1024**2
+# The full inventory stats every file of the pool and of every worker's build trees (tens of
+# millions on a fleet host), which keeps that much filesystem metadata cached, so the kernel
+# reports the memory as unavailable. Collections in between reuse the last complete inventory,
+# grown by the device's own growth since, and do a full one at once when free space nears the
+# target or that estimate reaches the cap.
+INVENTORY_INTERVAL = 12 * 3600
+# A full inventory that itself finds the caches over their cap is repeated for the cap alone only
+# this often. Where workers' own build trees hold most of the bytes, deletion cannot get under the
+# cap, so a walk every run (every 20 minutes on a busy host) only confirms it again while keeping
+# the metadata of every walked name cached (tauchonki, December 2026: about 150M names per walk).
+# Free space nearing the target still takes a full inventory at once.
+CAP_INVENTORY_INTERVAL = 6 * 3600
+INVENTORY_PRESSURE_CHECK = 30  # seconds between free-space checks during a walk that may use the whole run
+INVENTORY_RETRY = 3600  # after a full inventory that did not finish within its run's deadline
+
+
+def _hours(name, default):
+    """Seconds from an hours setting in the environment; ``default`` when unset or invalid."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw) * 3600
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        from .config import log
+
+        log(f"cache storage: ignoring {name}={raw!r}; it must be a non-negative number of hours")
+        return default
+    return value
+
+
+def inventory_interval():
+    """Seconds between full inventories (``TAUCETI_CACHE_INVENTORY_HOURS``, default 12)."""
+    return _hours("TAUCETI_CACHE_INVENTORY_HOURS", INVENTORY_INTERVAL)
+
+
+def cap_inventory_interval():
+    """Seconds between full inventories the cap alone asks for once one has found it exceeded
+    (``TAUCETI_CACHE_CAP_INVENTORY_HOURS``, default 6), never more than ``inventory_interval``."""
+    return min(_hours("TAUCETI_CACHE_CAP_INVENTORY_HOURS", CAP_INVENTORY_INTERVAL), inventory_interval())
 
 
 def headroom(total, fraction):
@@ -75,11 +118,14 @@ INVENTORY_CHECK_EVERY = 4096  # entries between deadline checks: cheap, yet well
 class _Clock:
     """One deadline counter for a whole inventory, across every root it walks."""
 
-    def __init__(self, deadline):
-        self.deadline, self.entries = deadline, 0
+    def __init__(self, deadline, abort=None):
+        self.deadline, self.entries, self.abort = deadline, 0, abort
+        self.names = 0  # directory entries the walk listed, for the report
 
     def check(self, *, now=False):
         self.entries += 1
+        if (now or self.entries % INVENTORY_CHECK_EVERY == 0) and self.abort is not None and self.abort():
+            raise InventoryDeferred("disk pressure")
         if (now or self.entries % INVENTORY_CHECK_EVERY == 0) and self.deadline is not None:
             if time.monotonic() >= self.deadline:
                 raise InventoryDeferred("inventory deadline")
@@ -124,6 +170,7 @@ def _scan(root, clock):
                         break
                     except OSError:
                         break  # an unreadable listing: skip the rest of it, as os.walk does
+                    clock.names += 1
                     clock.check()
                     try:
                         found = entry.stat(follow_symlinks=False)
@@ -147,7 +194,7 @@ def _overlapping(roots):
     return len(unique) < len(resolved) or any(parent in unique for root in unique for parent in root.parents)
 
 
-def inventory(paths, *, protected=(), owners=None, details=None, private=None, deadline=None):
+def inventory(paths, *, protected=(), owners=None, details=None, private=None, deadline=None, abort=None, walked=None):
     """Allocated bytes, deduplicated by inode across both pool and private hard links.
 
     `named_bytes` counts every name, as `du --count-links` would: hard-linked files count once per
@@ -160,10 +207,19 @@ def inventory(paths, *, protected=(), owners=None, details=None, private=None, d
     [bytes, names seen, links, protected, {owner: names}]. ``private`` receives, per
     (device, owner), the bytes of that owner's unprotected single-link files that were not
     remembered. Raises InventoryDeferred once ``deadline`` (time.monotonic) has passed, checked
-    before, during and after the walk."""
+    before, during and after the walk. ``walked`` receives ``names``: the entries listed, also when
+    the walk is deferred."""
     seen, result = {}, {}
     owners = owners or {}
-    clock = _Clock(deadline)
+    clock = _Clock(deadline, abort)
+    try:
+        return _inventory(paths, protected, owners, details, private, clock, seen, result)
+    finally:
+        if walked is not None:
+            walked["names"] = clock.names
+
+
+def _inventory(paths, protected, owners, details, private, clock, seen, result):
     clock.check(now=True)
     roots = [root for root in paths if root.is_dir() and not root.is_symlink()]
     remember_all = _overlapping(roots)
@@ -260,7 +316,73 @@ def admit(cfg):
                 marker.unlink(missing_ok=True)
 
 
-def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
+_INVENTORY_KEYS = ("managed_bytes", "externally_linked_bytes", "protected_bytes", "named_bytes", "unique_inodes")
+
+
+def _recorded_at(record):
+    from .retention import _stamp
+
+    return _stamp(record.get("at")) if isinstance(record, dict) else 0
+
+
+def _retry_wait(record):
+    """After consecutive full inventories that missed their deadline: 1, 2, 4... hours, up to the
+    interval. A host whose walk never fits its run's budget must not repeat the futile walk hourly."""
+    deferrals = record.get("deferrals", 0) if isinstance(record, dict) else 0
+    if isinstance(deferrals, bool) or not isinstance(deferrals, int) or deferrals <= 0:
+        return 0
+    return min(inventory_interval(), INVENTORY_RETRY * 2 ** min(deferrals - 1, 16))
+
+
+def _retry_due(record, now):
+    """Whether a retried walk may have the whole run: the backoff counts from the last such long
+    walk (``extended_at``), not from ``attempted_at``. Short walks for the cap run every run and
+    rewrite ``attempted_at``, so counting from it would never let the backoff elapse."""
+    from .retention import _stamp
+
+    extended = _stamp(record.get("extended_at")) if isinstance(record, dict) else 0
+    return now - extended >= _retry_wait(record)
+
+
+def _plan(record, pool, observed, now):
+    """("full", why), ("estimated", per-device totals) or ("unknown", None).
+
+    Estimated totals come from the last complete inventory: a device's cache can have grown by at
+    most the device's own growth since, unless other data on it shrank meanwhile; the interval
+    bounds how long such an underestimate can last. "unknown" is a deferred inventory's view: no
+    totals, and a full inventory is retried only after _retry_wait."""
+    from .retention import _stamp
+
+    if any(usage.free < headroom(usage.total, TARGET) for _, usage, _ in observed.values()):
+        return "full", "free space"
+    attempted = _stamp(record.get("attempted_at")) if isinstance(record, dict) else 0
+    waiting = now - attempted < _retry_wait(record)
+    at = _recorded_at(record)
+    if not at or record.get("pool") != str(pool) or not isinstance(record.get("devices"), dict):
+        return ("unknown", None) if waiting else ("full", "no inventory")
+    estimate = {}
+    for device, (_, usage, cap) in observed.items():
+        row = record["devices"].get(str(device))
+        if not isinstance(row, dict) or not all(
+            isinstance(row.get(key), int) and not isinstance(row.get(key), bool)
+            for key in (*_INVENTORY_KEYS, "used_bytes")
+        ):
+            return ("unknown", None) if waiting else ("full", "new filesystem")
+        growth = max(0, usage.total - usage.free - row["used_bytes"])
+        estimate[device] = dict({key: row[key] for key in _INVENTORY_KEYS}, managed_bytes=row["managed_bytes"] + growth)
+        if estimate[device]["managed_bytes"] > cap:
+            # Growth since an inventory that was under the cap may have crossed it: look now. One
+            # that already found it over is repeated for the cap alone only after a pause.
+            if row["managed_bytes"] <= cap or now - at >= cap_inventory_interval():
+                return "full", "cap"
+    if now - at >= inventory_interval() and not waiting:
+        return "full", "interval"
+    return "estimated", estimate
+
+
+def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None):
+    """``deadline`` bounds this collection; ``run_deadline`` (both time.monotonic()), the whole
+    collector run, which a full inventory may use up once a shorter one has missed its deadline."""
     from .retention import LIFETIME, cache_roots, fresh_report, note, open_files, past, remove, workspace_idle
 
     now = time.time() if now is None else now
@@ -292,31 +414,109 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
     # Pool copies are deleted only while no process holds them open (open fds add no link).
     guard = Guard(opened=opened or ())
     details, private_candidates = {}, {}
-    # The walk gets half the time, so deletion always has the rest.
-    walk = None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2
-    try:
-        before = inventory(
-            paths, protected=protected, owners=owners, details=details, private=private_candidates, deadline=walk
-        )
-    except InventoryDeferred:
-        # Without the full picture, still delete oldest-first: each candidate's own link counts and
-        # locks decide, and urgency comes from free space alone. Private reclamation waits for a
-        # complete walk.
+    # Free space is observed before any walk, so growth during the walk counts as later growth.
+    observed = {}
+    for path in paths:
+        if not path.exists():
+            continue
+        device = path.stat().st_dev
+        if device not in observed:
+            observed[device] = (path, *limits(path))
+    record_path = activity_root() / "cache-inventory.json"
+    record = read_json(record_path)
+    if not isinstance(record, dict):
+        record = {}
+    mode, plan = _plan(record, pool, observed, now)
+    reason = plan if mode == "full" else None
+    if mode == "estimated":
+        before = plan
+        # Entries a checkout links are kept until a full inventory tells busy from idle checkouts,
+        # but only while one is recent: where full inventories keep missing their deadline, expiry
+        # falls back to each candidate's own links, as a deferred inventory's does.
+        conservative = now - _recorded_at(record) < 2 * inventory_interval()
+    elif mode == "unknown":
         report.setdefault("deferred", []).append("shared-cache-inventory")
-        before, details, private_candidates = {}, {}, {}
+        before, conservative = {}, False
+    else:
+        conservative = False
+        # The walk gets half the time, so deletion always has the rest. A cold walk can need more,
+        # and a full inventory is rare: after a deferred one it may use the whole run but a minute,
+        # leaving this run's deletions and per-worker phases to the next run. Never when free space
+        # is short: then deletion, which needs no inventory, must not wait. A cap exceeded with
+        # space to spare also extends, but only once the retry backoff has elapsed: a walk for the
+        # cap does not wait for it, and one that never fits must not take every run from deletion.
+        # Space running short still stops a long walk (``abort``).
+        walk = None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2
+        abort, pressured_walk, walked, extended = None, [], {}, False
+        if (
+            walk is not None
+            and run_deadline is not None
+            and _retry_wait(record)
+            and reason != "free space"
+            and _retry_due(record, now)
+        ):
+            walk = max(walk, run_deadline - min(60.0, max(0.0, run_deadline - time.monotonic()) / 20))
+            extended = True
+            checked = [time.monotonic()]
+
+            def abort():
+                # Space can run short during a long walk: stop it, and deletion gets the run's rest.
+                if time.monotonic() - checked[0] < INVENTORY_PRESSURE_CHECK:
+                    return False
+                checked[0] = time.monotonic()
+                for path, _, _ in observed.values():
+                    with contextlib.suppress(OSError):
+                        usage = shutil.disk_usage(path)
+                        if usage.free < headroom(usage.total, TARGET):
+                            pressured_walk.append(path)
+                            return True
+                return False
+
+        started = time.monotonic()
+        try:
+            before = inventory(
+                paths,
+                protected=protected,
+                owners=owners,
+                details=details,
+                private=private_candidates,
+                deadline=walk,
+                abort=abort,
+                walked=walked,
+            )
+            recorded = dict(at=now, attempted_at=now, pool=str(pool), devices={})
+            for device, (_, usage, _) in observed.items():
+                row = before.get(device, {})
+                row = {key: row.get(key, 0) for key in _INVENTORY_KEYS}
+                recorded["devices"][str(device)] = dict(row, used_bytes=usage.total - usage.free)
+        except InventoryDeferred:
+            # Without the full picture, still delete oldest-first: each candidate's own link counts and
+            # locks decide, and urgency comes from free space alone. Private reclamation waits for a
+            # complete walk.
+            report.setdefault("deferred", []).append("shared-cache-inventory")
+            mode, before, details, private_candidates = "deferred", {}, {}, {}
+            deferrals = record.get("deferrals", 0)
+            deferrals = deferrals if isinstance(deferrals, int) and not isinstance(deferrals, bool) else 0
+            recorded = dict(record, attempted_at=now, deferrals=max(0, deferrals) + 1)
+            if extended:
+                recorded["extended_at"] = now
+            if pressured_walk:
+                deadline = max(deadline, run_deadline)
+        if not dry:
+            try:
+                atomic_json(record_path, recorded)
+            except OSError as error:
+                note(report, "errors", f"{record_path}: {error}")
+    report["inventory"] = dict(mode=mode, reason=reason, at=now if mode == "full" else _recorded_at(record))
+    if mode in ("full", "deferred"):
+        report["inventory"].update(names_walked=walked.get("names", 0), seconds=round(time.monotonic() - started, 1))
     for (device, _), (size, _, _, busy, labels) in details.items():
         if not busy and labels:
             for worker in labels:
                 key = device, worker
                 private_candidates[key] = private_candidates.get(key, 0) + size // len(labels)
     devices = {}
-    for path in paths:
-        if not path.exists():
-            continue
-        device = path.stat().st_dev
-        if device in devices:
-            continue
-        usage, cap = limits(path)
+    for device, (path, usage, cap) in observed.items():
         devices[device] = dict(
             before[device] if device in before else dict(managed_bytes=0),
             device=device,
@@ -410,10 +610,20 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
                 # deleting a pool name, so don't churn warm entries.
                 from .canonical_store import pool_aliases, release
 
+                aliases = [len(pool_aliases(pool, p.name, i)) for p, i in zip(payload, infos, strict=True)]
+                if (
+                    conservative
+                    and not disposable_stage
+                    and any(i.st_nlink > 1 + count for i, count in zip(infos, aliases, strict=True))
+                ):
+                    # Without this run's inventory a checkout's link cannot be told busy from idle:
+                    # keep the entry until the next full inventory decides.
+                    note(report, "protected", f"{entry}: linked outside the pool; the next full inventory decides")
+                    continue
                 reclaimable = sum(
                     i.st_blocks * 512
-                    for p, i in zip(payload, infos, strict=True)
-                    if i.st_nlink <= (1 if entry.is_dir() else 0) + max(1, len(pool_aliases(pool, p.name, i)))
+                    for i, count in zip(infos, aliases, strict=True)
+                    if i.st_nlink <= (1 if entry.is_dir() else 0) + max(1, count)
                 )
                 if not disposable_stage and urgent and now - stamp((clock, entry, key)) < LIFETIME and not reclaimable:
                     continue
@@ -502,6 +712,21 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
                 reclaimed_bytes=max(0, usage.free - row["free_before"]),
             )
         )
+    if not dry and mode in ("full", "estimated") and any(removed_bytes.values()):
+        # Later estimates start from the last inventory: carry this run's known removals into it,
+        # with the device's use measured after them, so a cap deletion met is not pressure again.
+        stored = read_json(record_path)
+        rows = stored.get("devices") if isinstance(stored, dict) else None
+        if isinstance(rows, dict) and stored.get("pool") == str(pool):
+            for row in report["filesystems"]:
+                kept = rows.get(str(row["device"]))
+                if isinstance(kept, dict) and row["device"] in after:
+                    kept["managed_bytes"] = row["managed_bytes"]
+                    kept["used_bytes"] = row["total"] - row["free_bytes"]
+            try:
+                atomic_json(record_path, stored)
+            except OSError as error:
+                note(report, "errors", f"{record_path}: {error}")
     report["managed_bytes"] = sum(row["managed_bytes"] for row in report["filesystems"])
     report["named_bytes"] = sum(row.get("named_bytes", 0) for row in report["filesystems"])
     report["unique_inodes"] = sum(row.get("unique_inodes", 0) for row in report["filesystems"])
@@ -513,7 +738,16 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
         if row["managed_bytes"] > row["limit_bytes"] or row["free_bytes"] < headroom(row["total"], LOW)
     ]
     report["pressure"] = bool(pressured)
-    if not dry:
+    # Only a full inventory knows each worker's private bytes. Under pressure, an estimated
+    # collection keeps the last full one's request open, as its selected worker may be in a long
+    # round, rather than cancel it or let it lapse before the next full inventory.
+    if not dry and mode == "estimated" and pressured:
+        asked = read_json(request)
+        until = asked.get("until") if isinstance(asked, dict) else None
+        if asked.get("workers") and isinstance(until, (int, float)) and not isinstance(until, bool) and until > now:
+            with contextlib.suppress(OSError):
+                atomic_json(request, dict(asked, until=max(until, now + 7200)))
+    elif not dry:
         busy_workers = set()
         for cfg in configs if pressured else ():
             try:

@@ -212,6 +212,42 @@ class AdmissionTests(unittest.TestCase):
             self.assertTrue(exempt)
             self.assertEqual(diff_guard.violations(repo, base, head, large_refactor=exempt), ())
 
+    def test_diff_guards_reject_executable_lean_files(self):
+        # Main's security audit refuses library files whose mode is not 100644, so the shared guard
+        # admission, repair and staging run must stop an executable .lean file before it lands.
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", temp, "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            git("init", "--quiet")
+            (repo / "TauCeti").mkdir()
+            (repo / "TauCeti/A.lean").write_text("-- a\n")
+            git("add", "--all")
+            git("commit", "--quiet", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            (repo / "TauCeti/B.lean").write_text("-- b\n")
+            git("add", "--all")
+            # Set the bit in the index, which does not depend on the filesystem's core.fileMode.
+            git("update-index", "--chmod=+x", "TauCeti/A.lean", "TauCeti/B.lean")
+            git("commit", "--quiet", "-m", "executable")
+            head = git("rev-parse", "HEAD")
+            (violation,) = diff_guard.violations(repo, base, head)
+            self.assertIn("TauCeti/A.lean is executable (mode 100755)", violation)
+            self.assertIn("TauCeti/B.lean is executable (mode 100755)", violation)
+            self.assertEqual(diff_guard.violations(repo, base, head, large_refactor=True), (violation,))
+            git("update-index", "--chmod=-x", "TauCeti/A.lean", "TauCeti/B.lean")
+            git("commit", "--quiet", "-m", "clear the executable bit")
+            self.assertEqual(diff_guard.violations(repo, base, git("rev-parse", "HEAD")), ())
+
     def test_repair_reads_the_large_refactor_exemption_from_the_admitted_head(self):
         from tauceti_queue.controller import Controller
 
@@ -392,6 +428,65 @@ class AdmissionTests(unittest.TestCase):
         self.intake.run_once()
         self.assertEqual(self.controller.inputs()[0]["state"], "cancelled")
         self.assertEqual(self.controller.inputs()[0]["reason"], "review-unsafe")
+
+    def withdrawn_comments(self):
+        rows = self.controller.store.rows("outbox", {"kind": "comment"})
+        return [json.loads(row["payload"]) for row in rows if "withdrawal:" in json.loads(row["payload"])["marker"]]
+
+    def test_a_withdrawn_human_approval_is_explained_once_per_head_when_enabled(self):
+        head = self.github.create_pr(1, {"TauCeti/P1.lean": "-- 1\n"})
+        self.review(rubrics=["correctness"])  # a scoreboard without the `reuse` row
+        self.ready_statuses(head)
+        self.controller.set_setting("withdrawal_comment_enabled", True, "test")
+        self.controller.approve(REPO, 1, head, "kim-em", evidence={"kind": "issue_comment"})
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
+        [comment] = self.withdrawn_comments()
+        self.assertEqual(comment["marker"], f"<!-- tauceti-queue withdrawal:{head} -->")
+        self.assertIn(f"withdrew the approval of `{head[:7]}`", comment["body"])
+        self.assertIn(f"https://github.com/{REPO}/pull/1#issuecomment-10", comment["body"])
+        self.assertIn("- Missing: `reuse`.", comment["body"])
+        self.assertNotIn("Not green", comment["body"])
+        # A second approval of the same head that is withdrawn again posts nothing new.
+        self.controller.approve(REPO, 1, head, "kim-em", evidence={"kind": "issue_comment"})
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
+        self.assertEqual(len(self.withdrawn_comments()), 1)
+
+    def test_a_withdrawal_names_the_rows_that_are_not_green(self):
+        head = self.ready()
+        self.review(state="blocking_request", rubrics=["correctness"])
+        self.controller.set_setting("withdrawal_comment_enabled", True, "test")
+        self.controller.approve(REPO, 1, head, "kim-em", evidence={"kind": "issue_comment"})
+        self.intake.run_once()
+        [comment] = self.withdrawn_comments()
+        self.assertIn("- Not green: `correctness` (blocking_request).", comment["body"])
+        self.assertIn("- Missing: `reuse`.", comment["body"])
+
+    def test_withdrawals_stay_silent_by_default_and_for_machine_approvals(self):
+        head = self.github.create_pr(1, {"TauCeti/P1.lean": "-- 1\n"})
+        self.review(rubrics=["correctness"])
+        self.ready_statuses(head)
+        self.controller.approve(REPO, 1, head, "kim-em", evidence={"kind": "issue_comment"})
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
+        self.assertEqual(self.withdrawn_comments(), [])
+        # Enabled, an approval a machine made is still withdrawn silently.
+        self.controller.set_setting("withdrawal_comment_enabled", True, "test")
+        self.controller.approve(REPO, 1, head, "eligibility", evidence={"kind": "eligibility_check"})
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
+        self.assertEqual(self.withdrawn_comments(), [])
+        self.controller.set_setting("withdrawal_comment_enabled", True, "test")
+        self.ready()
+        self.intake.invalidate(1)
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "waiting")
+        self.review(state="blocking_block", round=2)
+        self.intake.invalidate(1)
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
+        self.assertEqual(self.withdrawn_comments(), [])
 
     def test_cancel_survives_restart_ci_change_incidental_review_edit_and_late_legacy_check(self):
         head = self.ready()

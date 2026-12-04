@@ -4,7 +4,8 @@
 `branch/<pr>` is keyed on the canonical PR number, so every worker contending for that PR must write
 to the SAME place for the claim to mean anything; a claim in the head repository is one only its owner
 can push. The push arbiter is unaffected and still targets the head repo (that CAS, not the claim, is
-the hard guard). The claim remains cooperative and fail-open. These tests stub only process execution
+the hard guard). The claim remains cooperative, but a claim error defers the work rather than
+running a paid agent unclaimed. These tests stub only process execution
 and the namespace resolver, so they can pin repository selection without touching GitHub.
 """
 
@@ -23,6 +24,7 @@ from types import SimpleNamespace
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from tauceti_worker import claim_outage  # noqa: E402
 from tauceti_worker import github as gh_mod  # noqa: E402
 from tauceti_worker import round as round_mod  # noqa: E402
 
@@ -81,7 +83,8 @@ class Harness:
 
         round_mod.subprocess.run = fake_run
         round_mod.Claims.start_heartbeat = fake_heartbeat
-        self.claims = round_mod.Claims(SimpleNamespace(), FakeContext())
+        self.state = Path(tempfile.mkdtemp())
+        self.claims = round_mod.Claims(SimpleNamespace(state=self.state), FakeContext())
 
     def __enter__(self):
         return self
@@ -166,18 +169,51 @@ def skipped_candidate_does_not_leak():
         assert h.released_from == [CLAIMS]
 
 
-def acquire_error_fails_open():
+def acquire_error_defers_before_any_agent():
     with Harness([2]) as h:
-        assert h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        try:
+            h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        except round_mod.GitHubUnavailable as error:
+            assert error.retry_at and error.retry_at > time.time()
+        else:
+            raise AssertionError("a claim error must defer the PR, not run its agent unclaimed")
         assert h.acquired_from == [CLAIMS]
         assert h.heartbeats == []
         assert h.claims.held is None
-        # No claim key means git-safe-push has no lease to fail closed on: an unreachable claim
-        # namespace must not be able to block a finished round from pushing.
-        assert "TAUCETI_CLAIM_KEY" not in os.environ
-        assert "TAUCETI_CLAIM_REPO" not in os.environ
-        assert "CLAIM_REPO" not in os.environ
-        assert os.environ["TAUCETI_PUSH_EXPECT"] == "abc"
+        # Nothing is armed for a push that will not happen.
+        for key in ("TAUCETI_CLAIM_KEY", "TAUCETI_CLAIM_REPO", "TAUCETI_PUSH_EXPECT", "TAUCETI_PUSH_REF"):
+            assert key not in os.environ, key
+
+
+def unreadable_namespace_is_an_error_not_an_absent_claim():
+    """An origin that cannot be listed (GitHub unreachable or refusing) is exit 2 for acquire and
+    renew. Read as "no ref", acquire would push a create the outage then rejects, and renew would
+    report a live lease lost and cancel its agent."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": f"url.{root / 'missing.git'}.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/fixture/claims",
+            "GIT_CONFIG_KEY_1": "protocol.file.allow",
+            "GIT_CONFIG_VALUE_1": "always",
+            "CLAIM_REPO": "fixture/claims",
+            "TAUCETI_WORKER_ID": "only",
+            "CLAIM_GITDIR": str(root / "scratch.git"),
+        }
+        for verb in ("acquire", "renew"):
+            result = subprocess.run(
+                [REPO / "scripts/claim.sh", verb, "branch/123", "1500"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert result.returncode == 2, (verb, result.returncode, result.stderr)
+            assert "unexpected push error" not in result.stderr, (verb, result.stderr)
 
 
 def simultaneous_claim_creates_select_one_worker():
@@ -225,8 +261,8 @@ def simultaneous_claim_creates_select_one_worker():
         assert sorted(result.returncode for result in results) == [0, 1], [
             (result.returncode, result.stderr) for result in results
         ]
-        # A rejected write without a live peer is still an infrastructure error;
-        # the existing worker path remains free to proceed unclaimed.
+        # A rejected write without a live peer is still an infrastructure error,
+        # which the worker defers on rather than treating as contention.
         hook.write_text("#!/bin/sh\nexit 1\n")
         rejected = acquire("third", "branch/456")
         assert rejected.returncode == 2, rejected.stderr
@@ -290,17 +326,18 @@ def safe_push_scopes_claim_repo():
         assert claim_log.read_text().splitlines() == [f"{CLAIMS}|holds"]
 
 
-def run_heartbeat(renewals, ttl=1500, durations=None, started=None):
+def run_heartbeat(renewals, ttl=1500, durations=None, started=None, key="branch/143", native=False):
     """Drive cmd_heartbeat with a fake wall clock: each sleep advances it, each renewal returns the
-    next code after taking its duration. Returns (exit code, renewal start times)."""
+    next code after taking its duration. `native` binds a Forgejo source, as a native round does.
+    Returns (exit code, renewal start times)."""
     clock = [1000.0]
     attempts = []
     codes = iter(renewals)
     spans = iter(durations or [])
     real = (round_mod._renew, round_mod.time.sleep, round_mod.time.time, round_mod.log)
 
-    def fake_renew(key):
-        assert key == "branch/143"
+    def fake_renew(renewed_key):
+        assert renewed_key == key
         attempts.append(clock[0] - 1000)
         code = next(codes)
         clock[0] += next(spans, 0)
@@ -315,11 +352,14 @@ def run_heartbeat(renewals, ttl=1500, durations=None, started=None):
     round_mod.time.sleep = fake_sleep
     round_mod.time.time = lambda: clock[0]
     round_mod.log = lambda _message: None
-    saved = {k: os.environ.get(k) for k in ("CLAIM_TTL", "CLAIM_LEASE_STARTED")}
+    saved = {k: os.environ.get(k) for k in ("CLAIM_TTL", "CLAIM_LEASE_STARTED", "TAUCETI_SOURCE_BINDING")}
+    os.environ.pop("TAUCETI_SOURCE_BINDING", None)
+    if native:
+        os.environ["TAUCETI_SOURCE_BINDING"] = '{"forge": "https://git.example.org"}'
     os.environ["CLAIM_TTL"] = str(ttl)
     os.environ["CLAIM_LEASE_STARTED"] = repr(1000.0 if started is None else 1000.0 + started)
     try:
-        rc = round_mod.cmd_heartbeat(SimpleNamespace(key="branch/143", ppipe=None))
+        rc = round_mod.cmd_heartbeat(SimpleNamespace(key=key, ppipe=None))
     finally:
         round_mod._renew, round_mod.time.sleep, round_mod.time.time, round_mod.log = real
         round_mod.signal.signal(round_mod.signal.SIGTERM, real_sigterm)
@@ -342,6 +382,38 @@ def heartbeat_retries_a_renewal_error_while_the_lease_lasts():
     rc, attempts = run_heartbeat([2, "timeout", 0, 1])
     assert rc == round_mod.HEARTBEAT_LOST
     assert attempts == [300, 330, 360, 660], attempts
+
+
+def heartbeat_backs_off_failed_forgejo_renewals():
+    # Decision 317: a native forge's failed renewals wait 30, 60, 120 and then 240 s; a success
+    # returns to the regular heartbeat and restarts the back-off.
+    rc, attempts = run_heartbeat([2, 2, "timeout", 2, 2, 0, 2, 0, 1], native=True)
+    assert rc == round_mod.HEARTBEAT_LOST
+    assert attempts == [300, 330, 390, 510, 750, 990, 1290, 1320, 1620], attempts
+
+
+def heartbeat_keeps_github_renewal_retries_flat():
+    # GitHub leases, including an author lease taken during a native round, retry every 30 s.
+    rc, attempts = run_heartbeat([2, 2, 2, 0, 1])
+    assert rc == round_mod.HEARTBEAT_LOST
+    assert attempts == [300, 330, 360, 390, 690], attempts
+    rc, attempts = run_heartbeat([2, 2, 2, 0, 1], key="author/Algebra/a", native=True)
+    assert attempts == [300, 330, 360, 390, 690], attempts
+
+
+def renew_retry_interval_doubles_to_its_cap_on_forgejo_only():
+    saved = os.environ.get("TAUCETI_SOURCE_BINDING")
+    try:
+        os.environ["TAUCETI_SOURCE_BINDING"] = "{}"
+        assert [round_mod.renew_retry_interval("branch/1", n) for n in range(1, 7)] == [30, 60, 120, 240, 240, 240]
+        assert round_mod.renew_retry_interval("author/a/b", 5) == round_mod.RENEW_ERROR_RETRY_S
+        os.environ.pop("TAUCETI_SOURCE_BINDING")
+        assert round_mod.renew_retry_interval("branch/1", 5) == round_mod.RENEW_ERROR_RETRY_S
+    finally:
+        if saved is None:
+            os.environ.pop("TAUCETI_SOURCE_BINDING", None)
+        else:
+            os.environ["TAUCETI_SOURCE_BINDING"] = saved
 
 
 def heartbeat_gives_up_before_an_unrenewed_lease_can_expire():
@@ -434,6 +506,136 @@ def source_claim_setup_failure_is_unavailable_not_lost():
         source_claims._main = real
 
 
+class FakeClock:
+    """claim_outage's wall clock, and its warnings, under test control."""
+
+    def __init__(self, start=1_000_000.0):
+        self.now = start
+        self.warnings = []
+        self.real = (claim_outage.time, claim_outage.warn_red)
+
+    def __enter__(self):
+        claim_outage.time = SimpleNamespace(time=lambda: self.now)
+        claim_outage.warn_red = self.warnings.append
+        return self
+
+    def __exit__(self, *_exc):
+        claim_outage.time, claim_outage.warn_red = self.real
+
+
+def defers(claims, pr=143):
+    try:
+        claims.begin_branch_work(pr, "abc", "feature", "alice", "TauCeti")
+    except round_mod.GitHubUnavailable as error:
+        return error
+    raise AssertionError("expected the claim error to defer the work")
+
+
+def blip_shorter_than_the_bound_waits_then_claims():
+    with Harness([2, 2, 0, 2]) as h, FakeClock() as clock:
+        assert defers(h.claims).retry_at
+        clock.now += 60
+        defers(h.claims)
+        clock.now += 60
+        # The namespace answers: the work is claimed as usual and the outage record is gone.
+        assert h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        assert h.heartbeats == [("branch/143", CLAIMS)]
+        assert os.environ["TAUCETI_CLAIM_KEY"] == "branch/143"
+        assert not (h.state / claim_outage.STATE_FILE).exists()
+        assert clock.warnings == []
+        h.claims.release()
+        # A later blip waits the full bound again, however long ago the first one was.
+        clock.now += claim_outage.DEFAULT_WAIT_S
+        defers(h.claims)
+
+
+def outage_longer_than_the_bound_proceeds_unclaimed():
+    with Harness([2, 2]) as h, FakeClock() as clock:
+        defers(h.claims)
+        clock.now += claim_outage.DEFAULT_WAIT_S
+        assert h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        # Unclaimed: no lease to renew or release, but the branch CAS is still armed.
+        assert h.claims.held is None and h.heartbeats == []
+        assert "TAUCETI_CLAIM_KEY" not in os.environ and "TAUCETI_CLAIM_REPO" not in os.environ
+        assert os.environ["TAUCETI_PUSH_EXPECT"] == "abc"
+        assert os.environ["TAUCETI_PUSH_REMOTE"] == "https://github.com/alice/TauCeti"
+        assert len(clock.warnings) == 1 and "UNCLAIMED" in clock.warnings[0], clock.warnings
+
+
+def retries_do_not_reset_the_bound():
+    with Harness([2] * 12) as h, FakeClock() as clock:
+        start = clock.now
+        for _ in range(10):
+            # Each retry is a new round: a fresh Claims, as a new round process would build.
+            h.claims = round_mod.Claims(SimpleNamespace(state=h.state), FakeContext())
+            error = defers(h.claims)
+            # The retry never overshoots the bound by more than a second.
+            assert error.retry_at <= start + claim_outage.DEFAULT_WAIT_S + 1, error.retry_at - start
+            clock.now += 59
+        assert clock.now - start < claim_outage.DEFAULT_WAIT_S
+        clock.now = start + claim_outage.DEFAULT_WAIT_S
+        # Another candidate does not start a fresh wait: the outage belongs to the namespace.
+        assert h.claims.begin_branch_work(144, "def", "other", "bob", "TauCeti")
+        assert h.claims.held is None
+        assert len(clock.warnings) == 1, clock.warnings
+
+
+def a_stale_outage_record_is_forgotten():
+    with Harness([2, 2]) as h, FakeClock() as clock:
+        defers(h.claims)
+        clock.now += claim_outage.FORGET_S + 1
+        # No failure for half an hour: this is a new outage, which waits again.
+        defers(h.claims)
+
+
+def unrecordable_outage_proceeds_unclaimed():
+    with Harness([2]) as h, FakeClock() as clock:
+        h.state.rmdir()
+        h.state.write_text("not a directory")
+        # Without a durable record the wait could never end, so the work runs unclaimed.
+        assert h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        assert h.claims.held is None
+        assert len(clock.warnings) == 1
+
+
+def wait_bound_is_configurable():
+    with Harness([2]) as h, FakeClock() as clock:
+        os.environ["TAUCETI_CLAIM_UNREACHABLE_WAIT_S"] = "0"
+        assert h.claims.begin_branch_work(143, "abc", "feature", "alice", "TauCeti")
+        assert len(clock.warnings) == 1
+    for raw, expected in (("", 600), ("90", 90), ("-1", 600), ("soon", 600)):
+        os.environ["TAUCETI_CLAIM_UNREACHABLE_WAIT_S"] = raw
+        assert claim_outage.wait_bound() == expected, (raw, claim_outage.wait_bound())
+    os.environ.pop("TAUCETI_CLAIM_UNREACHABLE_WAIT_S")
+
+
+def collisions_do_not_reset_the_bound():
+    # A revoked push permission: the namespace is readable (peer-held candidates collide) but no
+    # claim can be written. Collisions between the failures must not restart the wait.
+    with Harness([1, 2] * 10 + [2]) as h, FakeClock() as clock:
+        start = clock.now
+        while clock.now - start < claim_outage.DEFAULT_WAIT_S:
+            assert not h.claims.begin_branch_work(1, "a", "one", "alice", "TauCeti")
+            defers(h.claims, pr=2)
+            clock.now += 60
+        assert h.claims.begin_branch_work(2, "b", "two", "bob", "TauCeti")
+        assert h.claims.held is None
+
+
+def rotating_keys_keep_the_outage_dated_from_its_first_failure():
+    # A different candidate fails every minute for longer than the forgetting interval: the outage
+    # still dates from its first failure, so a longer configured bound is reached too.
+    with Harness([2] * 200) as h, FakeClock() as clock:
+        os.environ["TAUCETI_CLAIM_UNREACHABLE_WAIT_S"] = str(claim_outage.FORGET_S + 600)
+        start, pr = clock.now, 1000
+        while clock.now - start < claim_outage.FORGET_S + 600:
+            defers(h.claims, pr=pr)
+            pr += 1
+            clock.now += 60
+        assert h.claims.begin_branch_work(pr, "abc", "feature", "alice", "TauCeti")
+        assert len(clock.warnings) == 1
+
+
 fails = sum(
     check(name, case)
     for name, case in (
@@ -442,7 +644,25 @@ fails = sum(
         ("the PR head repository never becomes the claim repository", head_repository_is_never_the_claim_repository),
         ("explicit CLAIM_REPO remains authoritative", explicit_override),
         ("a skipped candidate cannot leak into the next candidate", skipped_candidate_does_not_leak),
-        ("claim errors still proceed unclaimed under branch CAS", acquire_error_fails_open),
+        ("a claim error defers the PR before any agent runs", acquire_error_defers_before_any_agent),
+        ("a blip shorter than the bound waits, then claims", blip_shorter_than_the_bound_waits_then_claims),
+        (
+            "an outage longer than the bound proceeds unclaimed with a warning",
+            outage_longer_than_the_bound_proceeds_unclaimed,
+        ),
+        ("retries and new rounds do not reset the bound", retries_do_not_reset_the_bound),
+        ("collisions do not reset the bound", collisions_do_not_reset_the_bound),
+        (
+            "rotating candidates keep the outage dated from its first failure",
+            rotating_keys_keep_the_outage_dated_from_its_first_failure,
+        ),
+        ("an outage record with no recent failure is forgotten", a_stale_outage_record_is_forgotten),
+        ("an outage that cannot be recorded proceeds unclaimed", unrecordable_outage_proceeds_unclaimed),
+        ("the bound is configurable", wait_bound_is_configurable),
+        (
+            "an unreadable claim namespace is an error, not an absent claim",
+            unreadable_namespace_is_an_error_not_an_absent_claim,
+        ),
         ("simultaneous claim creation has one winner and one collision", simultaneous_claim_creates_select_one_worker),
         ("heartbeat child inherits the selected repository", heartbeat_child_uses_selected_repo),
         ("git-safe-push scopes its lease check to the selected repository", safe_push_scopes_claim_repo),
@@ -456,6 +676,12 @@ fails = sum(
             heartbeat_gives_up_before_an_unrenewed_lease_can_expire,
         ),
         ("a heartbeat dates the lease from its acquisition", heartbeat_dates_the_lease_from_its_acquisition),
+        ("a heartbeat backs off failed Forgejo renewals", heartbeat_backs_off_failed_forgejo_renewals),
+        ("a heartbeat keeps GitHub renewal retries flat", heartbeat_keeps_github_renewal_retries_flat),
+        (
+            "the renewal retry doubles to its cap on Forgejo only",
+            renew_retry_interval_doubles_to_its_cap_on_forgejo_only,
+        ),
         ("a claim-source setup failure is unavailable, not lost", source_claim_setup_failure_is_unavailable_not_lost),
         ("a renewal that times out is killed with its children", renewal_timeout_kills_its_process_group),
         ("a terminated heartbeat kills its renewal", terminated_heartbeat_kills_its_renewal),

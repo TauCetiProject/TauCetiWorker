@@ -134,6 +134,10 @@ class FakeController(FakeSource):
         self.calls.append(("request_emergency", repo, pr, actor, surface, reason))
         return {"accepted": True, "reason": "accepted", "behind": None}
 
+    def record_seeded_outputs(self, batch_id, revision, operator, *, toolchain="", artifacts=0, note=""):
+        self.calls.append(("record_seeded_outputs", batch_id, revision, operator, toolchain, artifacts, note))
+        return {"seeded": True, "batch_id": batch_id, "revision": revision, "operator": operator}
+
     def cancel_emergency(self, repo, pr, actor, *, surface):
         self.calls.append(("cancel_emergency", repo, pr, actor, surface))
         return {"cancelled": True, "reason": "cancelled"}
@@ -240,6 +244,33 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/health")[0], 200)
         self.assertEqual(self.request("GET", "/nope")[0], 404)
         self.assertEqual(self.request("POST", "/nope", {})[0], 404)
+
+    def test_the_bors_hostname_says_bors_is_retired_and_points_to_the_live_views(self):
+        def fetch(method, path):
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            connection.request(method, path)
+            response = connection.getresponse()
+            result = (response.status, dict(response.getheaders()), response.read())
+            connection.close()
+            return result
+
+        for path in ("/", "/repositories/1", "/repositories/1/"):
+            status, headers, body = fetch("GET", path)
+            self.assertEqual((status, headers["Content-Type"]), (200, "text/html; charset=utf-8"), path)
+            self.assertIn(b"Bors is retired", body)
+            self.assertIn(b"<code>gerat r+</code>", body)
+            self.assertIn(server.LIVE_QUEUE_URL.encode(), body)
+        status, headers, body = fetch("HEAD", "/")
+        self.assertEqual((status, body), (200, b""))
+        status, headers, _ = fetch("GET", "/batches/1453")
+        self.assertEqual((status, headers["Location"]), (302, "https://taucetiproject.org/ci/#queue?batch=1453"))
+        self.assertEqual(fetch("GET", "/batches/x")[0], 404)
+        self.assertEqual(fetch("GET", "/repositories/1/other")[0], 404)
+        # The feeds keep their JSON and gain only a help link.
+        for path in ("/repositories/1/active-batches?base=main", "/repositories/1/candidates?base=main"):
+            status, headers, body = fetch("GET", path)
+            self.assertEqual((status, headers["Link"]), (200, server.FEED_HELP_LINK), path)
+            self.assertIsInstance(json.loads(body), dict)
 
     def test_status(self):
         status, body = self.request("GET", "/status")
@@ -649,6 +680,24 @@ class ServerTest(unittest.TestCase):
         )
         self.assertEqual((status, reply["cancelled"]), (200, True))
         self.assertEqual(self.controller.calls[-1], ("cancel_emergency", TAUCETI, 42, "kim-em", "endpoint"))
+
+    def test_seed_outputs_needs_an_admin_and_records_the_login(self):
+        body = {"batch_id": 1492, "revision": "5" * 40, "toolchain": "leanprover/lean4:v4.37.0-rc1", "artifacts": 3}
+        self.assertEqual(self.request("POST", "/admin/seed-outputs", body)[0], 401)
+        self.assertEqual(self.request("POST", "/admin/seed-outputs", body, self.bearer("ghp_worker"))[0], 403)
+        for bad in ({"batch_id": "1492"}, {"batch_id": True}, {"batch_id": 0}, {"revision": 5}, {"artifacts": "3"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(
+                    self.request("POST", "/admin/seed-outputs", dict(body, **bad), self.bearer("ghp_kim"))[0], 400
+                )
+        status, reply = self.request(
+            "POST", "/admin/seed-outputs", dict(body, note="bump lead"), self.bearer("ghp_kim")
+        )
+        self.assertEqual((status, reply["seeded"], reply["operator"]), (200, True, "kim-em"))
+        self.assertEqual(
+            self.controller.calls[-1],
+            ("record_seeded_outputs", 1492, "5" * 40, "kim-em", "leanprover/lean4:v4.37.0-rc1", 3, "bump lead"),
+        )
 
     def test_import_bors_and_reconcile_approvals_endpoints(self):
         feed = {"schema": "tauceti-bors.observation/v1", "repo": TAUCETI, "batches": []}

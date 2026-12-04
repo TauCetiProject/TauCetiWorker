@@ -353,12 +353,12 @@ other top-level key is an error, as is any unrecognized field inside a
 | --- | --- | --- | --- |
 | `id` | string | required | `[a-z0-9-]+`, at most 40 characters; namespaces the worker's state, checkout, review store, and logs |
 | `enabled` | bool | `true` | Desired running state. `false` stops the worker without forgetting it |
-| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `kiro`, `deepseek`, or `minimax` |
+| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax` |
 | `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token |
 | `max_open_prs` | positive integer | `32` | Open-PR cutoff for roadmap authoring. CLI `--max-open-prs` and `TAUCETI_MAX_OPEN_PRS` also configure it. Science-account workers use `128`. |
 | `github_state_url` | string | public Tau Ceti mirror | Shared GitHub state service. Clients use its newest available data, with direct fallback on unavailable coverage or transport. See [service operations](../services/github-state/README.md). |
 | `github_state_token_file` | string | unset | Private client-token file for the service; installation credentials stay on the server. |
-| `only` | string list | `[]` | Work phases: `rebase`, `bump`, `progress`, `fix-ci`, `fix`, `review`, `roadmap`, `lint-repair`, `overlap-scan`, `overlap-fix`. Empty means the automatic cascade. Set `TAUCETI_OVERLAP_BATCH_COMMITS` through `env` to override the calibrated 160-commit scan batch. |
+| `only` | string list | `[]` | Work phases: `rebase`, `bump`, `progress`, `fix-ci`, `fix`, `review`, `roadmap`, `lint-repair`, `overlap-scan`, `overlap-fix`. Empty means the automatic cascade. Set `TAUCETI_OVERLAP_BATCH_COMMITS` through `env` to override the calibrated 160-commit scan batch. `TAUCETI_OVERLAP_RECLAIM_DAYS` (default 5) sets when overlap-fix reclaims an issue from a stalled contributor PR. |
 | `claude_billing` | string | `"subscription"` | `"api"` requires `agent = "claude"`; API mode bypasses subscription quota polling |
 | `budget` | bool | `false` | Admit API sessions through the shared local grant ledger; active sessions are never cut off by funding |
 | `anthropic_api_key_file` | string | unset | Private key-file path for API mode; otherwise use `ANTHROPIC_API_KEY`; never store a raw key in config |
@@ -373,9 +373,9 @@ other top-level key is an error, as is any unrecognized field inside a
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
-| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, or Kiro. Requires an explicit `agent` |
+| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, or Kiro. Requires an explicit `agent` |
 | `pace` | string | unset | Pacing curve as `time%:budget%` points, for example `0:10,50:70,90:90`; rejected by `apply --check` if malformed |
-| `pace_claude`, `pace_codex` | string | unset | Pacing curve for that provider's windows only, in the form `pace` takes and checked the same way. A provider without one follows `pace`; meant for an `auto` worker whose two subscriptions should be spent at different rates |
+| `pace_claude`, `pace_codex`, `pace_agy` | string | unset | Pacing curve for that provider's windows only, in the form `pace` takes and checked the same way. A provider without one follows `pace` |
 | `stream` | bool | `false` | Keep the agent transcript in the console log instead of a separate file |
 | `isolate_home` | bool | `false` | Force credential isolation for the id `default`; every other id already enables it |
 | `restart` | string | `"always"` | `always` after any exit, `on-failure` after a nonzero exit, or `never`; explicit restart and re-enable still work |
@@ -644,6 +644,14 @@ The collector measures allocated bytes across shared and worker-private caches, 
 hard-linked inodes once. Its eviction target defaults to 25% of filesystem capacity;
 `TAUCETI_CACHE_MAX_GIB` sets an explicit target instead. Pressure collection begins when
 that target is exceeded or free space falls below 15%, and aims to restore 20% free space.
+The full measurement walks every name in the shared pool and in every worker's build trees, which
+keeps their filesystem metadata cached, so collections in between reuse the last one, grown by the
+device's growth since. A full measurement runs every 12 hours (`TAUCETI_CACHE_INVENTORY_HOURS`),
+at once when free space nears 20% or growth may have crossed the target, and, once one has found
+the target exceeded, again for the target alone only every 6 hours
+(`TAUCETI_CACHE_CAP_INVENTORY_HOURS`): where workers' own build trees hold most of the bytes,
+deletion cannot meet the target, and walking again every run only confirms it. The cleanup report's
+`inventory` field shows which kind each run did, with the names walked and the walk's seconds.
 Entries use explicit last-reuse timestamps. Unused entries expire after 72 hours; abandoned
 publication/download staging can be removed after four hours when its publisher lock is free.
 After pool eviction, the collector can request private-store reclamation from one older worker
@@ -652,6 +660,30 @@ build tree warm, and has a 12-hour per-worker cooldown. Live build artifacts are
 a target larger than the reclaimable data does not trigger a fleet-wide cache wipe.
 Mathlib's own `cache clean` runs at most daily in the private archive store, removing stale links
 for dependency trees no longer in use so those archives cannot be perpetually re-promoted.
+
+### Capping each worker's Lake store
+
+Lake never evicts from its artifact store, and a worker's store is private (it is not safe to
+share: Lake rewrites `outputs/` mappings in place, and other workers must not restore a PR's
+outputs another worker's agent built). Most of a store is hard links into the host's build pool,
+which cost nothing, but the rest grows: outputs Lake copied because a hard link could not cross the
+shared-Mathlib overlay, what agents built, and pool artifacts the pool has since evicted, which the
+store's links keep on disk. On a host whose disk is shared with other work, set a cap:
+
+```json
+{"cap_gib": 12}
+```
+
+in `lake-store.json` in the workers state directory (`~/.local/state/tauceti/workers/` on Linux),
+or `TAUCETI_LAKE_STORE_CAP_GIB` in the environment, which overrides the file; `0` or `off` means no
+cap, the default. At a round boundary, at most every 30 minutes, retention measures the bytes of
+inodes whose every link lies in the worker's default store (what deleting it would free), in a walk
+bounded to 60 seconds. Past the cap, it deletes the store as the pressure path does, keeping the
+warm build tree; the next preparation links the pool's artifacts back in. The result is recorded in
+`<worker state>/lake-store-size.json`. `lake-store` and `round-storage` are reserved worker ids,
+so these policy files are never listed as workers. An operator-supplied `LAKE_CACHE_DIR` is never
+measured or deleted. The cap bounds the store between rounds, not within one: a cold worker's first
+round can still write several GiB before the next boundary.
 
 Below 5% free space, new rounds enter `waiting-storage`, without consuming repair attempts
 or escalating failure backoff. Existing rounds continue; admission resumes automatically above
@@ -740,9 +772,9 @@ entry with `enabled = true`.
 | `--extra-roadmap-prompt TEXT` | `extra_roadmap_prompt` |
 | `--source PATH_OR_URL` | `source`; also requires `roadmap` in `--only` and a non-empty `--roadmap-only` |
 | `--author-model MODEL` | `author_model` |
-| `--author-effort EFFORT` | `author_effort`; Codex, Claude, or Kiro only |
+| `--author-effort EFFORT` | `author_effort`; Codex, Claude, Antigravity, or Kiro only |
 | `--pace CURVE` | `pace` |
-| `--pace-claude CURVE`, `--pace-codex CURVE` | `pace_claude`, `pace_codex` |
+| `--pace-claude CURVE`, `--pace-codex CURVE`, `--pace-agy CURVE` | `pace_claude`, `pace_codex`, `pace_agy` |
 | `--stream` | `stream` |
 | `--isolate-home` | `isolate_home`; useful when the id is `default` |
 
@@ -982,11 +1014,18 @@ edited is kept rather than replaced.
 
 Every round starts the cleanup collector (`tauceti cleanup --all-data-roots`) in
 the background, at most once an hour per data root, at low CPU and I/O priority
-and for at most 15 minutes, unless the systemd timer installed by `workers
+and for at most 40 minutes, unless the systemd timer installed by `workers
 service install` already collects that data root. The collector expires logs
 and verification runs older than three days, idle checkouts, and shared build
 pools, and deletes the data roots of earlier installations once no worker or
-round holds their locks. It also deletes, for every worker and at every round
+round holds their locks. Sizing the shared build pools means stating every file
+in them and in every worker's build trees, so the collector does that at most
+every 12 hours, or at once when free space nears its target or the pools may
+have reached their cap; runs in between estimate the pools' size from that
+inventory and the disk's growth since, and keep any expired pool entry that a
+checkout still links until the next full inventory. With the systemd service
+installed, rounds start it at most every 20 minutes, and every 5 minutes while
+disk headroom is low. It also deletes, for every worker and at every round
 start, the recovery records, retained checkouts, cleanup queues, verification
 checkpoints and continuation state that older releases kept: rounds are
 all-or-nothing, so this legacy data is deleted, never migrated.
