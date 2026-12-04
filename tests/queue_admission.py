@@ -234,10 +234,10 @@ class AdmissionTests(unittest.TestCase):
             git("add", "--all")
             git("commit", "--quiet", "-m", "base")
             base = git("rev-parse", "HEAD")
-            (repo / "TauCeti/A.lean").chmod(0o755)
             (repo / "TauCeti/B.lean").write_text("-- b\n")
-            (repo / "TauCeti/B.lean").chmod(0o755)
             git("add", "--all")
+            # Set the bit in the index, which does not depend on the filesystem's core.fileMode.
+            git("update-index", "--chmod=+x", "TauCeti/A.lean", "TauCeti/B.lean")
             git("commit", "--quiet", "-m", "executable")
             head = git("rev-parse", "HEAD")
             (violation,) = diff_guard.violations(repo, base, head)
