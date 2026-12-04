@@ -1551,6 +1551,14 @@ def admission_verification(task: Task, tip: str, outcome: dict, stream_findings:
 
 
 ARTIFACT_ANCESTORS = 50  # first-parent ancestors of the build revision asked for a published cache mapping
+# The task kinds whose verification runs the early changed-module lint (`repair_audit.early_lint`) after
+# its green build and hands its findings to the agent's own session before the audit (ref 330, item 2):
+# a prepare's batch is new, and 5 of 9 prepares on 3 and 4 Dec 2026 failed their first verification
+# on lint findings that compile, mostly cross-member `simpNF`. ``EARLY_LINT_HANDOFFS`` bounds those
+# turns per task; after them the verification runs as without the early lint.
+EARLY_LINT_KINDS = ("prepare",)
+EARLY_LINT_HANDOFFS = 2
+
 # The session-start style and dot-notation lints (``repair_audit.source_lints``): 70 to 160 s and 20 to 35 s
 # in the checks on tauchonki2. A lint past this is stopped; the checks after the session run it again.
 SOURCE_LINT_TIMEOUT_SECONDS = 900
@@ -3719,6 +3727,8 @@ def _run_task(
         verify_rounds = 0
         explanation_resubmits = 0
         resubmit = False
+        early_handoffs = 0
+        early_prompt: str | None = None  # the early lint's findings, for the agent's own session
         agent_records: list[dict] = list(outcome.get("agent", []))
         agent = {"status": "ok"}
         if parallel_check_task(task) and not pending_delivery:
@@ -3777,6 +3787,7 @@ def _run_task(
                         skip_agent = True
             if (
                 attempt == 1
+                and not early_handoffs
                 and not resuming
                 and not continuation
                 and task.kind in ("repair", "prepare")
@@ -3806,6 +3817,32 @@ def _run_task(
             outcome["observed_duplicate_names"] = sorted(observed)
             if resubmit:
                 resubmit = False  # the explanation turn already ran; check and submit its result
+            elif early_prompt is not None:
+                # The early lint's findings, in the session that wrote the chain: it knows the edits.
+                follow = run_repair_agent(
+                    cfg,
+                    task,
+                    worktree,
+                    early_prompt,
+                    logdir,
+                    cancel,
+                    state,
+                    env_lake,
+                    resume=agent.get("session"),
+                    resume_provider=agent.get("provider"),
+                    label=f"attempt-{attempt}-early-lint-{early_handoffs}",
+                )
+                early_prompt = None
+                agent_records.append(follow)
+                outcome["agent"] = agent_records
+                if follow["status"] == "cancelled":
+                    return cancelled("the early lint turn was cancelled")
+                if follow["status"] in RELEASED_AGENT_STATUSES:
+                    return release_task(
+                        cfg, client, task, state, follow["status"], follow.get("reason"), outcome, lease
+                    )
+                if follow.get("session"):  # a later turn resumes the latest session, continued or not
+                    agent = {**agent, "session": follow["session"], "provider": follow["provider"]}
             elif skip_agent:
                 skip_agent = False  # every group folded and the verification build passed; check and submit
             elif rebasing:
@@ -4010,11 +4047,42 @@ def _run_task(
                     lake=tuple(cfg.lake),
                     timeout=cfg.build_timeout,
                     audits=True,
+                    early=(
+                        task.kind in EARLY_LINT_KINDS
+                        and early_handoffs < EARLY_LINT_HANDOFFS
+                        and bool(agent.get("session"))
+                        and not rebasing
+                    ),
                     cancel=cancel,
                 )
                 if cancel.is_set():
                     # Stopped or the claim lost, perhaps while waiting for the host's heavy-check lock.
                     return cancelled("cancelled while verifying")
+                if "early_lint" in verification:
+                    outcome.setdefault("early_lint", []).append(
+                        verification["early_lint"]
+                        | {"tip": tip, "build_seconds": (verification.get("build") or {}).get("seconds")}
+                    )
+                if verification.get("stopped") == "early_lint":
+                    # The chain builds and its changed modules have lint findings: back to the same session
+                    # with them, then verify again. This is not a failed verification.
+                    early_handoffs += 1
+                    findings = repair.findings_from_diagnostics(verification["diagnostics"])
+                    from tauceti_queue import repair_targeted
+
+                    repair_targeted.write(worktree / repair.LISTINGS_DIR, candidate=tip, findings=findings)
+                    early_prompt = repair.early_lint_prompt(
+                        findings,
+                        read_chain(cfg.clone, task.validation_base, tip),
+                        cfg.clone,
+                        base=task.validation_base,
+                    )
+                    log(
+                        f"task {task.task_id}: the early changed-module lint found "
+                        f"{len(verification['diagnostics'])} finding(s); handing them to the agent's session"
+                    )
+                    attempt -= 1  # the follow-up turn continues this attempt
+                    continue
                 outcome.setdefault("verification", []).append(
                     {k: v for k, v in verification.items() if k != "diagnostics"}
                     | {"tip": tip, "findings": len(verification["diagnostics"])}

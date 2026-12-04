@@ -675,7 +675,21 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    elements, and a changed-only run that ends in a `lint-env.sh` driver failure (`LINT-ENV: FAIL` naming `driver failure`) with no finding
    naming a module (`driver_failure`), whatever the other checks found. A finding outside
    the changed modules, such as a new simp lemma breaking an unchanged declaration's simp normal
-   form, therefore surfaces in that final lint and costs another round. Beside the changed-only lint, the
+   form, therefore surfaces in that final lint and costs another round. A `prepare` task's verification
+   also runs the changed-only lint once more, alone, right after its green build and before the checks
+   (`repair_audit.early_lint`, `verify(early=True)`; ref 330, item 2): cross-member `simpNF` findings
+   compile, so the streaming build never shows them, and 5 of 9 prepares on 3 and 4 Dec 2026 failed
+   their first verification on such findings, each costing about 8 minutes. When it reports findings
+   the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
+   to the agent's own session (`repair.early_lint_prompt`, with `check-findings` retargeted at them),
+   and the verification starts again; at most `EARLY_LINT_HANDOFFS` (2) times per task, after which it
+   runs as before. It takes the heavy-check lock but waits at most `EARLY_LINT_LOCK_WAIT_SECONDS`
+   (120) for it and stops the lint after `EARLY_LINT_TIMEOUT_SECONDS` (300; it took 24 to 40 s and
+   10 to 14 GB on tauchonki2). It fails open: a busy lock, a timeout, a driver failure, no changed
+   module, too many or any error leaves it `unavailable` with a `reason`, and the checks run exactly as
+   without it. Each run is in the outcome's `early_lint` list, with its tip, and its log is
+   `early-lint-env.log`. The checks' own changed-only and whole-library lints are unchanged and stay
+   authoritative. Beside the changed-only lint, the
    first round also runs the whole-library lint's docstring scan and `@[nolint]` ratchet
    (`lint-env.sh --docscan-only` with the whole library's sealed inputs, `checks.docscan`, its log
    `lint-env-docscan.log`; decision 292, option C), so a new docstring violation comes with the other

@@ -7360,6 +7360,126 @@ class WorkerAudits(Fixture):
         self.assertEqual((self.stub_dir / "lint-sealed.log").read_text().split(), ["sealed"] * 3)
         self.assertIs(outcome["verification"][-1]["checks"]["lint_inputs_sealed"], True)
 
+    def simp_nf_finding(self) -> None:
+        location = {"linter": "simpNF", "declaration": "two", "path": "TauCeti/Two.lean", "line": 1, "column": 0}
+        self.findings("lint-findings", "LINT-ENV-LOCATIONS " + json.dumps({"version": 1, "findings": [location]}))
+
+    def test_a_prepare_hands_the_early_lint_findings_to_the_same_session_before_the_audit(self):
+        """Ref 330, item 2: once the prepare's chain builds, the changed-module lint runs before the audit,
+        and its findings go back to the agent's own session; the one verification that follows is complete."""
+        self.service.tasks[1]["kind"] = "prepare"
+        self.simp_nf_finding()
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        early, again = outcome["early_lint"]
+        self.assertEqual((early["status"], early["findings"], early["modules"]), ("failed", 1, 3))
+        self.assertEqual(again["status"], "passed")
+        self.assertEqual(again["tip"], outcome["tip"])
+        # Not a failed verification: the only one recorded is the complete pass.
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        self.assertEqual(verification["checks"]["lint"]["scope"], "full")
+        calls = self.agent_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["resume"], "sess-1", "the findings go to the session that wrote the chain")
+        prompt = calls[1]["prompt"]
+        self.assertIn("staging's environment lint (`#lint`) on the modules this chain changes", prompt)
+        self.assertIn("- linter `simpNF`: `two` in `TauCeti/Two.lean` (PR #2's commit", prompt)
+        self.assertNotIn(repair.AGENT_INSTRUCTION, prompt)
+        # The early lint, the early lint again on the new tip, then the checks' own two stages; the audit
+        # ran once, in the complete verification.
+        self.assertEqual(
+            (self.stub_dir / "lint-runs.log").read_text().splitlines(),
+            [
+                "1 TauCeti.One TauCeti.Three TauCeti.Two",
+                "1 TauCeti.One TauCeti.Three TauCeti.Two",
+                "1 TauCeti.One TauCeti.Three TauCeti.Two",
+                "0 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two",
+            ],
+        )
+        self.assertEqual(len((self.stub_dir / "audit-runs.log").read_text().splitlines()), 1)
+        self.assertEqual((self.stub_dir / "lint-sealed.log").read_text().split(), ["sealed"] * 4)
+        lints = [c["argv"] for c in self.bwrap_calls() if any(a.endswith("/lint-env.sh") for a in c["argv"])]
+        early_scripts = lints[0][-1]
+        self.assertIn(f"/{repair_audit.VERIFIER_DIR}/early-lint-", early_scripts)
+        self.assertEqual(list((cfg.root / repair_audit.TOOLS_DIR / repair_audit.VERIFIER_DIR).iterdir()), [])
+
+    def test_a_repair_verifies_without_the_early_lint(self):
+        self.simp_nf_finding()
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertNotIn("early_lint", outcome)
+        self.assertEqual(outcome["verification"][0]["checks"]["lint"]["scope"], "changed")
+
+    def test_the_early_lint_handoffs_are_bounded(self):
+        self.service.tasks[1]["kind"] = "prepare"
+        self.simp_nf_finding()
+        cfg = self.config()
+        with patch.object(repair_task, "EARLY_LINT_HANDOFFS", 0):
+            outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertNotIn("early_lint", outcome)
+        first, second = outcome["verification"]
+        self.assertEqual((first["ok"], first["checks"]["lint"]["scope"]), (False, "changed"))
+        self.assertTrue(second["ok"])
+        self.assertIsNone(self.agent_calls()[1]["resume"], "a failed verification starts a fresh session as before")
+
+    def test_an_early_lint_that_cannot_run_leaves_the_verification_as_before(self):
+        """Fail open: a changed-only driver failure (or any error) in the early lint is recorded, and the
+        checks run unchanged, here falling back to the whole-library lint."""
+        self.service.tasks[1]["kind"] = "prepare"
+        self.findings("lint-driver-failure", "LINT-ENV: FAIL \u2014 driver failure: report parsing failed")
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [early] = outcome["early_lint"]
+        self.assertEqual(early["status"], "unavailable")
+        self.assertIn("driver failed", early["reason"])
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        self.assertEqual(len(self.agent_calls()), 1)
+        with patch.object(repair_audit, "pinned_scripts", side_effect=OSError("no pin")):
+            record = repair_audit.early_lint(
+                self.content.clone,
+                repair.lake_env(cfg.root),
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+            )
+        self.assertEqual((record["status"], record["findings"]), ("unavailable", 0))
+        self.assertIn("no pin", record["reason"])
+
+    def test_the_early_lint_does_not_wait_long_for_the_host_lock(self):
+        lock = self.root / "shared" / "heavy-checks.lock"
+        lock.parent.mkdir(parents=True)
+        env = {**repair.lake_env(self.config().root), repair_audit.HEAVY_LOCK_VARIABLE: str(lock)}
+        holder = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        self.addCleanup(fcntl.flock, holder, fcntl.LOCK_UN)
+        self.simp_nf_finding()
+        worktree = self.root / "wt"
+        repair.create_worktree(self.content.clone, self.content.tip, worktree)
+        with (
+            patch.object(repair_audit, "HEAVY_LOCK_POLL_SECONDS", 0.05),
+            patch.object(repair_audit, "EARLY_LINT_LOCK_WAIT_SECONDS", 0.3),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            record = repair_audit.early_lint(
+                worktree,
+                env,
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+            )
+        self.assertEqual(record["status"], "unavailable", record)
+        self.assertIn("LockBusy", record["reason"])
+        self.assertGreaterEqual(record["heavy_lock"]["waited_seconds"], 0.3)
+        self.assertFalse((self.stub_dir / "lint-runs.log").exists(), "the lint never ran")
+        self.assertFalse((self.root / "logs" / "heavy-lock-wait.json").exists())
+
     def test_a_changed_only_driver_failure_falls_back_to_the_whole_library_lint(self):
         # Batch 465's tip: the changed-only docstring-scan driver could not compile its module list.
         self.findings(
@@ -7890,6 +8010,10 @@ class StreamAudits(WorkerAudits):
     test_a_changed_only_driver_failure_falls_back_to_the_whole_library_lint = None
     test_the_driver_failure_fallback_runs_even_when_another_check_fails = None
     test_a_changed_lint_too_large_for_the_driver_runs_the_whole_library_lint_instead = None
+    test_a_prepare_hands_the_early_lint_findings_to_the_same_session_before_the_audit = None
+    test_a_repair_verifies_without_the_early_lint = None
+    test_the_early_lint_handoffs_are_bounded = None
+    test_an_early_lint_that_cannot_run_leaves_the_verification_as_before = None
 
 
 class SessionStartLints(Fixture):
