@@ -2656,6 +2656,9 @@ class ToolchainBumpWithoutArtifacts(Fixture):
         self.assertTrue(priority(task("repair")))
         self.assertTrue(priority(task("rebase_conflict")))
         self.assertFalse(priority(task("repair", [check])))
+        self.assertFalse(priority(task("repair", [{"kind": "admission_predictions", "proactive": True}])))
+        converted = {"kind": "admission_predictions", "proactive": False, "was_proactive": True}
+        self.assertTrue(priority(task("repair", [converted])), "staging failed the tip: the head's required repair")
         self.assertFalse(priority(task("prepare", background=True)))
         self.assertFalse(priority(task("pre_rebase", background=True)))
         self.assertFalse(priority(task("repair", background=True)), "an evicted batch's retained repair")
@@ -7771,6 +7774,19 @@ class WorkerAudits(Fixture):
         check.assert_not_called()
         self.assertEqual((record["ok"], record["stopped"]), (False, "cancelled"), record)
         self.assertEqual(record["early_lint"]["status"], "unavailable")
+
+    def test_cancelled_checks_are_no_verdict(self):
+        """Checks stopped by a cancel (`checks.cancelled`) never read as a passed verification."""
+        cancelled = {"status": "unavailable", "cancelled": True, "reason": "cancelled", "diagnostics": []}
+        with patch.object(repair_audit, "check", return_value=cancelled):
+            record = repair_audit.verify(
+                self.content.clone,
+                repair.lake_env(self.config().root),
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+            )
+        self.assertEqual((record["ok"], record["stopped"]), (False, "cancelled"), record)
 
     def test_the_early_lint_does_not_follow_a_link_left_for_the_audit_work_directory(self):
         target = self.root / "elsewhere"

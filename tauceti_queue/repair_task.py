@@ -1434,11 +1434,16 @@ def heavy_check_priority(task: Task) -> bool:
     (``repair_audit.heavy_lock``): it is on the queue's critical path. That is the preparation of the
     next head's pre-rebased chain (`pre_rebased`), which staging runs as soon as the head lands, and the
     head's own repair or rebase conflict, which the queue waits for, but not the head's proactive
-    parallel check (`parallel_check_task`), which runs while staging checks the same tip and is
-    superseded when staging passes it. Everything else waits in turn, as before."""
+    parallel check (`parallel_check_task`) or proactive prediction repair, which run while staging
+    checks the same tip and are superseded when staging passes it. Everything else waits in turn, as
+    before. The claim fixes the answer: a proactive task the controller converts to the required
+    repair while it runs (staging failed the tip) keeps waiting without priority, as all tasks did."""
     if pre_rebased(task) is not None:
         return True
-    return task.kind in HEAD_KINDS and not background_task(task) and not parallel_check_task(task)
+    proactive = parallel_check_task(task) or bool(
+        (task_findings(task).get("admission_predictions") or {}).get("proactive")
+    )
+    return task.kind in HEAD_KINDS and not background_task(task) and not proactive
 
 
 def driver_failure_only(task: Task) -> bool:

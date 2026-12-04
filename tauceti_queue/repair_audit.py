@@ -1867,6 +1867,9 @@ def verify(
                 record["checks"] = {k: v for k, v in checks.items() if k != "diagnostics"}
                 record["diagnostics"] = checks["diagnostics"]
                 record["ok"] = checks["status"] != "failed"
+                if checks.get("cancelled"):
+                    # Stopped or the claim lost while waiting for the lock or running the checks: no verdict.
+                    record.update(ok=False, stopped="cancelled")
         if record["diagnostics"]:
             append_errors(worktree / repair_tools.TOOLS_DIR, record["diagnostics"])
     finally:
