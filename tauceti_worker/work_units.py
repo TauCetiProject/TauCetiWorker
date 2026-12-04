@@ -3206,7 +3206,8 @@ CI_MAIN_MERGE_INSTRUCTION = (
     "unmerged branch. If you cannot make CI green, still push through git-safe-push either the "
     "clean merge commit alone or, if the branch already contained current `{base}`, an empty commit "
     "`chore: re-run CI on current {base}`, after posting any evidence comment required above. "
-    "CI then re-runs this PR on current `{base}`. This overrides the earlier rules against "
+    "CI then re-runs this PR on current `{base}`. Do not close this PR because CI is still red: "
+    "the worker decides that from the pushed head's own CI result. This overrides the earlier rules against "
     "pushing red, against empty retry commits and against pushing after a resource-blocked exit, "
     "for this attempt only.\n"
 )
@@ -3226,7 +3227,7 @@ def do_fix_ci(w, sv, c, opts, bubble) -> int | None:
         )
     finally:
         if main:
-            _record_ci_main_merge(w, pr, head, main)
+            _record_ci_main_merge(w, c, main)
 
 
 def _base_branch() -> str:
@@ -3254,20 +3255,25 @@ def _ci_closure_base(w, sv, c) -> str:
     return main if isinstance(main, str) and re.fullmatch(r"[0-9a-f]{40}", main) else ""
 
 
-def _record_ci_main_merge(w, pr, start, main) -> None:
+def _record_ci_main_merge(w, c, main) -> None:
     """Record the head a last fix-ci attempt pushed, if it contains the base tip read before launch.
 
-    Only a failure on that head is evidence for closing the PR (`ci_failure_recurred_after_main_merge`)."""
+    Only a failure on that head is evidence for closing the PR (`ci_failure_recurred_after_main_merge`).
+    The head must be this round's own scoped push (`git-safe-push`'s receipt), still live: a peer's
+    push, or a round without a receipt, is never recorded."""
     from .github_transport import read_context
 
+    pr, start = c.pr, c.head
     record = getattr(w.counters, "record_ci_main_merge", None)
-    if record is None:
+    published = str((getattr(c, "progress", None) or {}).get("published") or "")
+    if record is None or not re.fullmatch(r"[0-9a-f]{40}", published) or published == start:
         return
     try:
         with read_context(fresh=True, direct=True, retry=False):
             live = w.gh.pr_view(pr, ["headRefOid", "state"]) or {}
             head = live.get("headRefOid") or ""
-            if live.get("state") != "OPEN" or not re.fullmatch(r"[0-9a-f]{40}", head) or head == start:
+            if live.get("state") != "OPEN" or head != published:
+                log(f"fix-ci #{pr}: live head is not this round's push {published[:12]}; not recorded")
                 return
             if w.gh.api_jq(f"repos/{TAUCETI}/compare/{main}...{head}", ".status") not in {"ahead", "identical"}:
                 log(f"fix-ci #{pr}: pushed head {head[:12]} does not contain base {main[:12]}; not recorded")

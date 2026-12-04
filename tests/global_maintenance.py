@@ -1055,7 +1055,7 @@ class GlobalMaintenance(unittest.TestCase):
                     mutation.assert_not_called()
                     self.w.claims.begin_branch_work.assert_not_called()
 
-    def ci_attempt(self, *, before, pushed, compare="ahead", owner="science"):
+    def ci_attempt(self, *, before, pushed, compare="ahead", owner="science", published=None):
         """Run do_fix_ci with the agent replaced: it moves the live head to `pushed`."""
         from tauceti_worker.survey import Counters
 
@@ -1075,9 +1075,13 @@ class GlobalMaintenance(unittest.TestCase):
         self.w.gh = SimpleNamespace(api_jq=api_jq, pr_view=lambda *_: dict(live))
         prompts = []
 
-        def agent(*args, extra_prompt="", **kwargs):
+        def agent(_w, _sv, c, *args, extra_prompt="", **kwargs):
             prompts.append(extra_prompt)
             live["headRefOid"] = pushed
+            if published is None and pushed != HEAD:
+                c.progress = {"published": pushed}  # this round's git-safe-push receipt
+            elif published:
+                c.progress = {"published": published}
             return 0
 
         with patch.object(work, "_do_fixlike", side_effect=agent):
@@ -1107,6 +1111,13 @@ class GlobalMaintenance(unittest.TestCase):
                 self.assertEqual(self.w.counters.ci_main_merge_head(10), recorded)
                 if recorded:
                     self.assertIn(f"compare/{main}...{pushed}", reads[-1])
+
+    def test_last_fix_ci_attempt_records_only_its_own_live_push(self):
+        # A peer's fresh head is not this round's push: no receipt, or a receipt the peer overtook.
+        for name, published in (("no receipt", ""), ("overtaken", "e" * 40)):
+            with self.subTest(name):
+                self.ci_attempt(before={"ci-pr-10": 4}, pushed="d" * 40, published=published)
+                self.assertEqual(self.w.counters.ci_main_merge_head(10), "")
 
     def test_last_fix_ci_attempt_on_another_authors_pr_does_not_merge_main(self):
         extra, reads, _ = self.ci_attempt(before={"ci-pr-10": 4}, pushed="d" * 40, owner="peer")
