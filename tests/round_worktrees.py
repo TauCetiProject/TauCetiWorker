@@ -262,10 +262,26 @@ def persistent_rounds(root, origin, seed):
     check("round end keeps the worktree", rw.owns(one.checkout))
     check(".lake stays in place", (one.checkout / ".lake/build/A.olean").is_file())
     check("nothing is parked", not rw.parked_lake(one).exists())
+    # The round's agent added trees of its own: one beside the checkout, two under the temporary
+    # directory (one of them long enough ago that no live round can be using it).
+    clone = rw.host_clone()
+    beside, recent, old = one.checkout.parent / "47534-main-audit", root / "side-recent", root / "side-old"
+    for side in (beside, recent, old):
+        git(clone, "worktree", "add", "-q", "--detach", str(side), main_oid)
+        (side / ".lake/build").mkdir(parents=True)
+        (side / ".lake/build/A.olean").write_text("a second build of main")
+    then = time.time() - tc.constants.ROUND_TIMEOUT - 60
+    os.utime(rw._admin(old) / "gitdir", (then, then))
     log = io.StringIO()
     with contextlib.redirect_stderr(log), contextlib.redirect_stdout(log):
         check("the next round resets it", agents.prepare_checkout(one, work="fix", pr=1))
     check("reset, not re-added", "worktrees: reset checkout at" in log.getvalue())
+    check("an agent's tree beside the checkout is removed at the worker's next round", not beside.exists())
+    check("one elsewhere is removed once no round can still be using it", not old.exists())
+    check("and kept until then", (recent / ".lake/build/A.olean").is_file())
+    check("the removals are logged", log.getvalue().count("worktrees: removed an agent's side tree") == 2)
+    check("the checkout is not one of them", rw.owns(one.checkout))
+    rw._remove(recent)
     check("detached at origin/main", git(one.checkout, "rev-parse", "HEAD").strip() == main_oid)
     check("no branch is checked out", not git(one.checkout, "symbolic-ref", "-q", "HEAD", check_rc=False).strip())
     check("tracked files are main's", (one.checkout / "A.lean").read_text() == "theorem a : True := trivial\n")
