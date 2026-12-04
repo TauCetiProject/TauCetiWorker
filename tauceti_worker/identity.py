@@ -102,7 +102,9 @@ def await_credentials(account: str | None, wait: AuthenticationWait) -> str | No
         attempt += 1
         try:
             login = pin_github_account(account, wait_for_reset=True, recheck=True, fresh=True) if account else None
-            verify_forgejo_identity()
+            if verify_forgejo_identity() is False:
+                log("Forgejo credential recheck unanswered")
+                continue
         except AuthenticationWait as again:
             wait = again
             continue

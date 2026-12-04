@@ -38,7 +38,8 @@ args = sys.argv[1:]
 with open(os.environ["TEST_GH_LOG"], "a") as out:
     out.write(json.dumps(args) + "\\n")
 if args[:2] == ["auth", "token"]:
-    stored = os.environ.get("TEST_GH_STORED")
+    hosts = os.path.join(os.environ.get("GH_CONFIG_DIR") or os.path.join(os.environ["HOME"], ".config", "gh"), "hosts")
+    stored = hosts if os.path.exists(hosts) else os.environ.get("TEST_GH_STORED")
     print(open(stored).read().strip() if stored and os.path.exists(stored) else "test-alice")
     sys.exit(0)
 mode = open(os.environ["TEST_GH_MODE"]).read().strip()
@@ -231,6 +232,15 @@ class IdentityHaltTests(unittest.TestCase):
         self.assertEqual(github.pin_github_account("alice", recheck=True, fresh=True), "alice")
         self.assertEqual(os.environ["GH_TOKEN"], "test-alice-2")
         self.assertEqual(os.environ["GIT_CONFIG_COUNT"], helpers)
+
+        # A login made after HOME isolation lands in the operator's gh configuration, which the
+        # fresh lookup reads even though this process's HOME has moved.
+        os.environ["HOME"] = str(self.root / "isolated")
+        hosts = self.root / ".config" / "gh" / "hosts"
+        hosts.parent.mkdir(parents=True)
+        hosts.write_text("test-alice-3")
+        self.assertEqual(github.pin_github_account("alice", recheck=True, fresh=True), "alice")
+        self.assertEqual(os.environ["GH_TOKEN"], "test-alice-3")
 
     def wait_clock(self, *modes):
         """Patch the credential wait's clock: each nap sets /user's next answer from `modes`."""
@@ -679,6 +689,25 @@ class ForgejoHaltTests(unittest.TestCase):
         self.forgejo.answer = {"id": 4, "login": "other"}
         self.assertEqual(self.run_cli(*argv), (EX_HALTED, False))
         self.assertEqual(json.loads(self.halt.read_text())["reason"], "forgejo:identity-mismatch")
+
+    def test_a_forgejo_loop_waits_until_its_token_is_accepted(self):
+        answers = [503, {"id": 3, "login": "worker"}]
+        naps = []
+
+        def sleep(nap):
+            naps.append(nap)
+            self.forgejo.answer = answers.pop(0)
+
+        clock = SimpleNamespace(time=time.time, sleep=sleep, strftime=time.strftime, gmtime=time.gmtime)
+        self.enterContext(patch.object(identity, "time", clock))
+        self.forgejo.answer = 401
+        argv = ("work", "--loop", "--worker-id", "w1", "--no-github", "--forgejo")
+        # An unanswered recheck is not an acceptance: the wait continues until the token answers.
+        self.assertEqual(self.run_cli(*argv), (0, True))
+        self.assertEqual(naps, [60, 120])
+        self.assertEqual(len(self.forgejo.requests), 3)
+        self.assertFalse(self.halt.exists())
+        self.assertIsNone(self.published()["auth_reason"])
 
     def serve(self, *users):
         """Answer the repository binding, and /user with each of `users` in turn (the last repeats)."""

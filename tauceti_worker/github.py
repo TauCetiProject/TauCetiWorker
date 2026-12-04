@@ -53,6 +53,9 @@ def validate_github_account(value: str) -> str:
 
 
 _SELECTION_BASE = "_TAUCETI_GITHUB_BASE_ENV"
+# gh's configuration directory as the first selection saw it, before HOME isolation; a fresh lookup
+# after a rejected credential reads the operator's stored logins there.
+_GH_CONFIG_BASE = "_TAUCETI_GH_CONFIG_DIR"
 _SELECTION_KEYS = (
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -80,6 +83,7 @@ def unselected_github_env(env: dict[str, str] | None = None) -> dict[str, str]:
     result.pop("TAUCETI_GITHUB_ACCOUNT", None)
     result.pop("_TAUCETI_PINNED_GITHUB_ACCOUNT", None)
     result.pop("_TAUCETI_PINNED_GITHUB_SCOPE", None)
+    result.pop(_GH_CONFIG_BASE, None)
     return result
 
 
@@ -137,9 +141,14 @@ def pin_github_account(
         log(f"GitHub account {account}: identity recheck unanswered; continuing on this loop's verification")
         return os.environ["_TAUCETI_PINNED_GITHUB_ACCOUNT"]
 
+    if _GH_CONFIG_BASE not in os.environ:
+        xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        os.environ[_GH_CONFIG_BASE] = os.environ.get("GH_CONFIG_DIR") or os.path.join(xdg, "gh")
     lookup_env = dict(os.environ)
     for name in ("GH_TOKEN", "GITHUB_TOKEN"):
         lookup_env.pop(name, None)
+    if fresh:
+        lookup_env["GH_CONFIG_DIR"] = os.environ[_GH_CONFIG_BASE]
     try:
         if not token:
             credential = subprocess.run(

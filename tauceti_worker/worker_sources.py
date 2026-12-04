@@ -206,7 +206,8 @@ def forgejo_identity():
 
 
 def verify_forgejo_identity():
-    """Ask the Forgejo source which account its credential belongs to, once.
+    """Ask the Forgejo source which account its credential belongs to, once; True once it answers
+    as the configured user, False when the check went unanswered, None without a configured user.
 
     A wrong user raises `Halted`. HTTP 401 and HTTP 403 raise `AuthenticationWait`: Forgejo answers
     `GET /user` with 403 for a suspended, login-prohibited or unactivated account and for a token
@@ -223,11 +224,11 @@ def verify_forgejo_identity():
 
     expected = forgejo_identity()
     if expected is None:
-        return
+        return None
     try:
         source = native_source(SimpleNamespace(home=Path.home()))
     except (Die, ValueError, OSError):
-        return
+        return False
     origin = source.repository.forge.url
     if source.anonymous_discovery:
         raise Die(f"no Forgejo credential for user {expected} at {origin}; set TAUCETI_FORGEJO_TOKEN_FILE")
@@ -247,9 +248,10 @@ def verify_forgejo_identity():
                 "prohibited from login or not activated, or the token lacks read:user",
                 forge="forgejo",
             ) from None
-        return
+        return False
     if str(row["id"]) != expected:
         raise _forgejo_mismatch(origin, expected, row["login"], row["id"])
+    return True
 
 
 def _forgejo_mismatch(origin, expected, login, user_id):
