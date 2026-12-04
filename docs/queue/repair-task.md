@@ -605,7 +605,15 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    started it. Long builds run in the foreground: the task
    sets `TAUCETI_SHELL_LIMIT_SECONDS` to `RunnerConfig.shell_limit` (two hours;
    `repair.SHELL_LIMIT_SECONDS`) for the agent's shell limit, where the fleet's authoring rounds
-   default to an hour per command, and the prompt says so. The prompt states the aim (every constituent PR's mathematics
+   default to an hour per command, and the prompt says so. In a fix turn after the chain already builds
+   (the early lint's turn, or a verification that built the chain and failed only on lint or audit) the
+   task also sets `TAUCETI_AGENT_LEAN_LIMIT_SECONDS` to `RunnerConfig.fix_lean_limit` (ten minutes;
+   `repair.FIX_LEAN_LIMIT_SECONDS`, 0 turns it off): the shims stop each `lean`, `lake env` or `lake lean`
+   the agent runs at that limit, exit 124, with a message pointing at `.tauceti-repair/check-findings`,
+   and the turn's prompt says so (`repair.fix_lean_limit_note`). `lake build` (unless an argument is
+   exactly `env` or `lean`), `check-findings` and the worker's own checks are not limited, and a value the shim cannot read leaves the command unlimited.
+   Task 1985's fix agent once spent 58 of its session's 60 minutes in one `lake env lean` of a scratch
+   profiler with `maxHeartbeats 0`. The prompt states the aim (every constituent PR's mathematics
    lands as its author intended, compiled and checked) before the hard rules (no `sorry`, no
    `native_decide`, no new axioms, no `set_option`, no silenced linters), and asks for a closing
    summary of what changed in which PR's commit and the exit status of the final build. The

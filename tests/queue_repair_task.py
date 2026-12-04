@@ -291,7 +291,7 @@ launch = {
 }
 started = time.time()
 with calls.open("a") as handle:
-    handle.write(json.dumps({"call": call, "agent": agent, "mode": mode, "resume": resume, "started": started, "argv": args[:1] + [a for a in args[1:] if a != prompt], "prompt": prompt, "prompt_via": prompt_via, "prompt_chars": len(prompt), "cwd": os.getcwd(), "launch": launch, "env": {k: os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_TOKEN", "TAUCETI_QUEUE_TOKEN", "GIT_CONFIG_VALUE_0", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "TAUCETI_CLAUDE_BILLING", "BASH_MAX_TIMEOUT_MS", "TAUCETI_SHELL_LIMIT_SECONDS", "LAKE_CACHE_KEY", "TAUCETI_PR_CACHE_MISS", "TAUCETI_PR_CACHE_INSTALLED", "TAUCETI_REPAIR_LEAN_JOBS")}, "claude_credentials": bool(config_dir) and os.path.exists(os.path.join(config_dir, ".credentials.json")), "codex_credentials": bool(codex_home) and os.path.exists(os.path.join(codex_home, "auth.json"))}) + "\n")
+    handle.write(json.dumps({"call": call, "agent": agent, "mode": mode, "resume": resume, "started": started, "argv": args[:1] + [a for a in args[1:] if a != prompt], "prompt": prompt, "prompt_via": prompt_via, "prompt_chars": len(prompt), "cwd": os.getcwd(), "launch": launch, "env": {k: os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_TOKEN", "TAUCETI_QUEUE_TOKEN", "GIT_CONFIG_VALUE_0", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "TAUCETI_CLAUDE_BILLING", "BASH_MAX_TIMEOUT_MS", "TAUCETI_SHELL_LIMIT_SECONDS", "TAUCETI_AGENT_LEAN_LIMIT_SECONDS", "LAKE_CACHE_KEY", "TAUCETI_PR_CACHE_MISS", "TAUCETI_PR_CACHE_INSTALLED", "TAUCETI_REPAIR_LEAN_JOBS")}, "claude_credentials": bool(config_dir) and os.path.exists(os.path.join(config_dir, ".credentials.json")), "codex_credentials": bool(codex_home) and os.path.exists(os.path.join(codex_home, "auth.json"))}) + "\n")
 fcntl.flock(call_lock, fcntl.LOCK_UN)
 call_lock.close()
 session = ("sess-" if agent == "claude" else "thread-") + str(call)
@@ -7126,6 +7126,12 @@ class WorkerAudits(Fixture):
         prompt = self.agent_calls()[-1]["prompt"]
         self.assertIn(tip[:12], prompt)
         self.assertIn("unused argument", prompt)
+        # The retained chain compiled: its lint fix turn gets the Lean limit, the first repair turn did not.
+        self.assertIsNone(self.agent_calls()[0]["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"])
+        self.assertEqual(
+            self.agent_calls()[-1]["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"], str(repair.FIX_LEAN_LIMIT_SECONDS)
+        )
+        self.assertIn(repair.fix_lean_limit_note(repair.FIX_LEAN_LIMIT_SECONDS), prompt)
 
     def test_submission_preflight_failure_defers_before_inference(self):
         cfg = self.config()
@@ -7368,6 +7374,65 @@ class WorkerAudits(Fixture):
         # Every lint read the scope sealed on the host before it ran: the changed one twice, then the full one.
         self.assertEqual((self.stub_dir / "lint-sealed.log").read_text().split(), ["sealed"] * 3)
         self.assertIs(outcome["verification"][-1]["checks"]["lint_inputs_sealed"], True)
+
+    def test_a_fix_turn_after_a_passing_build_limits_the_agents_lean_commands(self):
+        """Ref 330: task 1985's fix agent spent 58 of 60 minutes in one scratch `lake env lean`. A turn that
+        fixes lint or audit findings of a chain that builds gets the shims' Lean limit and is told so."""
+        if not self.BROKEN:
+            self.skipTest("a green streamed build hands its findings to the first turn, which is not limited")
+        self.simp_nf_finding()
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        first, fix = self.agent_calls()
+        self.assertIsNone(first["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"], "the first repair turn waits on builds")
+        self.assertNotIn("is stopped after", first["prompt"])
+        self.assertEqual(fix["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"], str(repair.FIX_LEAN_LIMIT_SECONDS))
+        self.assertIn(repair.fix_lean_limit_note(repair.FIX_LEAN_LIMIT_SECONDS), fix["prompt"])
+        self.assertIn("is stopped after 10 minutes", fix["prompt"])
+        self.assertIn("`.tauceti-repair/check-findings` (not limited)", fix["prompt"])
+
+    def test_the_early_lint_turn_limits_the_agents_lean_commands(self):
+        if not self.BROKEN:
+            self.skipTest("a green streamed build hands its findings to the first turn, which is not limited")
+        self.service.tasks[1]["kind"] = "prepare"
+        self.simp_nf_finding()
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        first, early = self.agent_calls()
+        self.assertIsNone(first["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"])
+        self.assertEqual(early["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"], str(repair.FIX_LEAN_LIMIT_SECONDS))
+        self.assertIn(repair.fix_lean_limit_note(repair.FIX_LEAN_LIMIT_SECONDS), early["prompt"])
+
+    def test_a_zero_fix_lean_limit_leaves_fix_turns_unlimited(self):
+        self.service.tasks[1]["kind"] = "prepare"
+        self.simp_nf_finding()
+        cfg = self.config(fix_lean_limit=0)
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        for call in self.agent_calls():
+            self.assertIsNone(call["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"])
+            self.assertNotIn("is stopped after", call["prompt"])
+
+    def test_a_fractional_fix_lean_limit_reaches_the_shims_as_set(self):
+        if not self.BROKEN:
+            self.skipTest("a green streamed build hands its findings to the first turn, which is not limited")
+        self.service.tasks[1]["kind"] = "prepare"
+        self.simp_nf_finding()
+        cfg = self.config(fix_lean_limit=0.5)
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertEqual(self.agent_calls()[-1]["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"], "0.5")
+
+    def test_only_a_built_chain_failing_on_lint_or_audit_is_a_built_fix(self):
+        built = repair_task.built_lint_or_audit_failure
+        lint, audit = {"kind": "lint"}, {"kind": "audit"}
+        self.assertTrue(built({"build": {"rc": 0}, "diagnostics": [lint, audit]}))
+        self.assertFalse(built({"build": {"rc": 1}, "diagnostics": [lint]}), "the build failed")
+        self.assertFalse(built({"build": {"rc": 0}, "diagnostics": [lint, {"kind": "error"}]}))
+        self.assertFalse(built({"build": {"rc": 0}, "diagnostics": []}))
+        self.assertFalse(built({"diagnostics": [lint]}), "no build record")
 
     def simp_nf_finding(self) -> None:
         location = {"linter": "simpNF", "declaration": "two", "path": "TauCeti/Two.lean", "line": 1, "column": 0}
