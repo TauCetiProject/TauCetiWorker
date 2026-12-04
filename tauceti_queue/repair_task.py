@@ -1429,6 +1429,18 @@ def parallel_check_task(task: Task) -> bool:
     return isinstance(check, dict) and bool(check.get("proactive"))
 
 
+def heavy_check_priority(task: Task) -> bool:
+    """Whether the task's checks go ahead of other workers' for the host's heavy-check lock
+    (``repair_audit.heavy_lock``): it is on the queue's critical path. That is the preparation of the
+    next head's pre-rebased chain (`pre_rebased`), which staging runs as soon as the head lands, and the
+    head's own repair or rebase conflict, which the queue waits for, but not the head's proactive
+    parallel check (`parallel_check_task`), which runs while staging checks the same tip and is
+    superseded when staging passes it. Everything else waits in turn, as before."""
+    if pre_rebased(task) is not None:
+        return True
+    return task.kind in HEAD_KINDS and not background_task(task) and not parallel_check_task(task)
+
+
 def driver_failure_only(task: Task) -> bool:
     """Every source finding is a check whose driver failed without naming a module or file.
 
@@ -4088,6 +4100,7 @@ def _run_task(
                         and not rebasing
                     ),
                     cancel=cancel,
+                    priority=heavy_check_priority(task),
                 )
                 if cancel.is_set():
                     # Stopped or the claim lost, perhaps while waiting for the host's heavy-check lock.

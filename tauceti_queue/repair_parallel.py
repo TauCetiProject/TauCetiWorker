@@ -948,6 +948,8 @@ def repair_groups(
                     if stream is not None:
                         record["stream_publication"] = stream.stop()
                 if build["rc"] == 0 and getattr(cfg, "worker_audits", False) and task.kind == "repair":
+                    from tauceti_queue.repair_task import heavy_check_priority
+
                     # Staging's audits and lints over the green build, still under the lock.
                     checks = repair_audit.check(
                         worktree,
@@ -958,6 +960,7 @@ def repair_groups(
                         lake=tuple(cfg.lake),
                         timeout=cfg.build_timeout,
                         cancel=cancel,
+                        priority=heavy_check_priority(task),
                     )
                     record["checks"] = {k: v for k, v in checks.items() if k != "diagnostics"}
                     check_findings = checks["diagnostics"]

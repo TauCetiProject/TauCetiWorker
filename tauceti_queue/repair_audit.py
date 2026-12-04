@@ -145,6 +145,10 @@ HEAVY_LOCK_VARIABLE = "TAUCETI_QUEUE_HEAVY_CHECK_LOCK"
 HEAVY_LOCK_FILE = "heavy-checks.lock"
 HEAVY_LOCK_POLL_SECONDS = 5.0
 HEAVY_LOCK_REPORT_SECONDS = 300.0
+# Beside the lock: priority waiters hold a shared flock on it while they wait (`heavy_lock`).
+HEAVY_LOCK_WAITERS_SUFFIX = ".priority"
+HEAVY_LOCK_PROBES = 3
+HEAVY_LOCK_PROBE_INTERVAL = 0.05
 
 
 class Unavailable(RuntimeError):
@@ -494,22 +498,90 @@ def _say(message: str) -> None:
     print(f"[repair-audit] {message}", flush=True)
 
 
+class HeavyLock:
+    """The held heavy-check lock, as `heavy_lock` yields it. `yield_to_priority` lets a priority waiter
+    run between two of the holder's phases."""
+
+    def __init__(self, descriptor=None, waiters=None, acquire=None, info: dict | None = None):
+        self._descriptor = descriptor
+        self._waiters = waiters
+        self._acquire = acquire
+        self._info = info if info is not None else {}
+
+    def priority_waiting(self) -> bool:
+        """Whether a priority task waits for the lock (`heavy_lock`'s ``priority``). False when this holder
+        is one itself, or when there is no lock or no waiter file to tell."""
+        if self._descriptor is None or self._waiters is None or self._info.get("priority"):
+            return False
+        # A waiter without priority holds the file exclusively for the two system calls of an attempt
+        # (`heavy_lock`'s ``take``); only a registered priority waiter keeps it from us for longer.
+        for _ in range(HEAVY_LOCK_PROBES):
+            try:
+                fcntl.flock(self._waiters, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(HEAVY_LOCK_PROBE_INTERVAL)
+                continue
+            except OSError:
+                return False
+            fcntl.flock(self._waiters, fcntl.LOCK_UN)
+            return False
+        return True
+
+    def yield_to_priority(self, phase: str) -> bool:
+        """Between two phases of a holder without priority: when a priority task waits, release the lock
+        and wait to take it again (as `heavy_lock` waits; `Cancelled` when cancelled meanwhile), so that
+        task runs its checks first. The next phase starts only once this worker holds the lock again, so
+        still one worker at a time runs heavy checks. Whether it yielded."""
+        if not self.priority_waiting():
+            return False
+        fcntl.flock(self._descriptor, fcntl.LOCK_UN)
+        _say(f"released {self._info['path']} before {phase}: a task on the queue's critical path waits for it")
+        yielded = {"phase": phase}
+        self._info.setdefault("yielded", []).append(yielded)
+        self._acquire(yielded)
+        return True
+
+
+def _heavy_lock_waiters(path: Path):
+    """The descriptor of the file beside the lock where priority waiters register (a shared flock while
+    they wait), or None when it cannot be opened: then nobody has priority, as before it existed."""
+    try:
+        return os.open(
+            path.with_name(path.name + HEAVY_LOCK_WAITERS_SUFFIX),
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
+    except OSError:
+        return None
+
+
 @contextlib.contextmanager
-def heavy_lock(env: dict, record: dict, logdir: Path, cancel=None, max_wait: float | None = None):
+def heavy_lock(
+    env: dict, record: dict, logdir: Path, cancel=None, max_wait: float | None = None, *, priority: bool = False
+):
     """Hold the host-wide heavy-check lock (``heavy_lock_path``) for the block, waiting for as long as
     another worker holds it, or until ``cancel`` (an event) is set, which raises `Cancelled`, or for at
-    most ``max_wait`` seconds when given, which raises `LockBusy`.
+    most ``max_wait`` seconds when given, which raises `LockBusy`. Yields a `HeavyLock`.
     ``record["heavy_lock"]`` gets its path, the seconds waited and held, and the wait is printed to the
     worker's log when it starts, every few minutes and when it ends, and written to
     ``logdir/heavy-lock-wait.json`` while it lasts, so a waiting task is visible. A lock file that
     cannot be opened is logged and recorded, and the checks run without it: a broken lock path must
-    not stop every repair."""
+    not stop every repair.
+
+    A ``priority`` waiter (a task on the queue's critical path, ``repair_task.heavy_check_priority``)
+    holds a shared flock on the waiters file beside the lock while it waits. A waiter without priority
+    takes the lock only while it can take that file exclusively, so it never starts its checks ahead of
+    a waiting priority task, and a holder without priority releases the lock between its phases for one
+    (`HeavyLock.yield_to_priority`). A running check is never stopped for it. When the waiters file
+    cannot be opened, every waiter is treated alike, as before."""
     path = heavy_lock_path(env)
     if path is None:
         record["heavy_lock"] = {"skipped": "no lock path"}
-        yield
+        yield HeavyLock()
         return
     info: dict = {"path": str(path)}
+    if priority:
+        info["priority"] = True
     record["heavy_lock"] = info
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -517,34 +589,66 @@ def heavy_lock(env: dict, record: dict, logdir: Path, cancel=None, max_wait: flo
     except OSError as error:
         info["skipped"] = f"cannot open the lock: {error}"
         _say(f"heavy checks run without the host lock: {info['skipped']}")
-        yield
+        yield HeavyLock()
         return
+    waiters = _heavy_lock_waiters(path)
     marker = logdir / "heavy-lock-wait.json"
-    try:
-        waited_from = time.monotonic()
-        waiting = False
-        reported = waited_from
-        while True:
+
+    def take() -> bool:
+        if waiters is None or priority:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
+                return True
             except BlockingIOError:
+                return False
+        # Holding the waiters file exclusively while taking the lock: a priority waiter that registers
+        # meanwhile waits for this attempt, and a registered one makes it fail.
+        try:
+            fcntl.flock(waiters, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        finally:
+            fcntl.flock(waiters, fcntl.LOCK_UN)
+
+    def acquire(slot: dict, limit: float | None = None) -> None:
+        """Wait for the lock as the docstring says; ``slot["waited_seconds"]`` is the wait."""
+        waited_from = time.monotonic()
+        waiting = False
+        registered = False
+        reported = waited_from
+        try:
+            while True:
+                if priority and waiters is not None and not registered:
+                    # Fails only during another waiter's attempt, which lasts two system calls.
+                    with contextlib.suppress(BlockingIOError):
+                        fcntl.flock(waiters, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        registered = True
+                if take():
+                    break
                 now = time.monotonic()
                 if cancel is not None and cancel.is_set():
-                    info["waited_seconds"] = round(now - waited_from, 1)
+                    slot["waited_seconds"] = round(now - waited_from, 1)
                     _say(f"stopped waiting for {path}: the task was cancelled")
                     with contextlib.suppress(OSError):
                         marker.unlink(missing_ok=True)
                     raise Cancelled(f"cancelled while waiting for the heavy-check lock {path}") from None
-                if max_wait is not None and now - waited_from >= max_wait:
-                    info["waited_seconds"] = round(now - waited_from, 1)
-                    _say(f"stopped waiting for {path} after {info['waited_seconds']}s")
+                if limit is not None and now - waited_from >= limit:
+                    slot["waited_seconds"] = round(now - waited_from, 1)
+                    _say(f"stopped waiting for {path} after {slot['waited_seconds']}s")
                     with contextlib.suppress(OSError):
                         marker.unlink(missing_ok=True)
-                    raise LockBusy(f"the heavy-check lock {path} was still held after {round(max_wait)}s") from None
+                    raise LockBusy(f"the heavy-check lock {path} was still held after {round(limit)}s") from None
                 if not waiting:
                     waiting = True
-                    _say(f"waiting for {path}: another repair worker is running its heavy checks")
+                    _say(
+                        f"waiting for {path}: another repair worker is running its heavy checks"
+                        + (" (this task has priority)" if registered else "")
+                    )
                     with contextlib.suppress(OSError):
                         logdir.mkdir(parents=True, exist_ok=True)
                         marker.write_text(json.dumps({"path": str(path), "since": time.time()}) + "\n")
@@ -555,22 +659,32 @@ def heavy_lock(env: dict, record: dict, logdir: Path, cancel=None, max_wait: flo
                     cancel.wait(HEAVY_LOCK_POLL_SECONDS)
                 else:
                     time.sleep(HEAVY_LOCK_POLL_SECONDS)
-        info["waited_seconds"] = round(time.monotonic() - waited_from, 1)
+        finally:
+            if registered:
+                fcntl.flock(waiters, fcntl.LOCK_UN)
+        slot["waited_seconds"] = round(time.monotonic() - waited_from, 1)
         if waiting:
-            _say(f"took {path} after waiting {info['waited_seconds']}s")
+            _say(f"took {path} after waiting {slot['waited_seconds']}s")
             with contextlib.suppress(OSError):
                 marker.unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             os.ftruncate(descriptor, 0)
             os.write(descriptor, f"{os.getpid()}\n".encode())
+
+    try:
+        acquire(info, max_wait)
         held_from = time.monotonic()
+        handle = HeavyLock(descriptor, waiters, acquire, info)
         try:
-            yield
+            yield handle
         finally:
-            info["held_seconds"] = round(time.monotonic() - held_from, 1)
+            rewaited = sum(y.get("waited_seconds") or 0 for y in info.get("yielded", []))
+            info["held_seconds"] = round(time.monotonic() - held_from - rewaited, 1)
             fcntl.flock(descriptor, fcntl.LOCK_UN)
     finally:
         os.close(descriptor)
+        if waiters is not None:
+            os.close(waiters)
 
 
 def _driver_key(worktree: Path, ref: str) -> str:
@@ -1094,6 +1208,7 @@ def check(
     lake: tuple[str, ...] = ("lake",),
     timeout: float | None = None,
     cancel=None,
+    priority: bool = False,
 ) -> dict:
     """Staging's checks over the environment already built in ``worktree``, all at once; the caller
     holds the build lock. These are the audit driver (import, duplicates, axioms), the module-system
@@ -1101,8 +1216,10 @@ def check(
     the modules changed since ``base`` first and the whole library once nothing else is found, so
     ``lint.scope`` is ``changed`` only on a failed round. ``status`` is ``passed``, ``failed``
     (``diagnostics`` lists every check's findings in the controller's shape) or ``unavailable``
-    (``reason``). ``cancel``, an event, ends a wait for the host-wide heavy-check lock (`heavy_lock`)
-    with ``unavailable`` and ``cancelled`` set."""
+    (``reason``). ``cancel``, an event, ends a wait for the host-wide heavy-check lock (`heavy_lock`),
+    or stops the running checks, with ``unavailable`` and ``cancelled`` set: the task is stopped or its
+    claim lost, so nobody reads their result. ``priority`` is `heavy_lock`'s: without it the check
+    releases the lock to a waiting priority task before the whole-library lint, then waits for it again."""
     verifier_root = tools_root / VERIFIER_DIR
     verifier_root.mkdir(parents=True, exist_ok=True)
     verifier = Path(tempfile.mkdtemp(prefix="check-", dir=verifier_root))
@@ -1117,6 +1234,7 @@ def check(
             timeout=timeout,
             verifier=verifier,
             cancel=cancel,
+            priority=priority,
         )
     finally:
         remove_tree(verifier)
@@ -1133,6 +1251,7 @@ def _check(
     timeout: float | None,
     verifier: Path,
     cancel=None,
+    priority: bool = False,
 ) -> dict:
     """`check`, with ``verifier`` the host-only directory for this check's scripts and scope files."""
     started = time.monotonic()
@@ -1267,7 +1386,7 @@ def _check(
     docscan_reused = False
     # The audit and the lints together, then the whole-library lint: one worker on the host at a time.
     try:
-        with heavy_lock(env, record, logdir, cancel):
+        with heavy_lock(env, record, logdir, cancel, priority=priority) as held:
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs) + 1) as pool:
                 futures = [
                     pool.submit(
@@ -1281,6 +1400,7 @@ def _check(
                         read_only_build=read_only,
                         ro_binds=(verifier, drivers),
                         cap_jobs=False,
+                        cancel=cancel,
                     )
                     for _, _, argv, extra, log, read_only in jobs
                 ]
@@ -1299,10 +1419,12 @@ def _check(
                         rw_binds=(docscan_dir,),
                         cap_jobs=False,
                         pipe_output=True,
+                        cancel=cancel,
                     )
                 runs = {job[0]: future.result() for job, future in zip(jobs, futures, strict=True)}
                 if docscan_future is not None:
                     runs["docscan"] = docscan_future.result()
+            _stop_if_cancelled(cancel)
             # Read the markers through the host-only hard link in the log directory, never through the path under
             # `.lake`: candidate code could have replaced that with a link to any host file meanwhile.
             record["audit_phases"] = audit_phases(phase_record, runs["audit"])
@@ -1326,6 +1448,9 @@ def _check(
                     reuse, refused = sealed_docscan(verifier, runs.get("docscan"))
                     if refused:
                         record["docscan_not_reused"] = refused
+                    # A task on the critical path waiting for the lock runs its checks before this one's
+                    # whole-library lint (`HeavyLock.yield_to_priority`).
+                    held.yield_to_priority("the whole-library lint")
                     runs["lint"] = _sandboxed(
                         ["bash", scripts / "lint-env.sh"],
                         worktree,
@@ -1336,7 +1461,9 @@ def _check(
                         read_only_build=True,
                         ro_binds=(verifier, drivers),
                         cap_jobs=False,
+                        cancel=cancel,
                     )
+                    _stop_if_cancelled(cancel)
                     found["lint"] = findings_of("lint", "lint-env", runs["lint"])
                     docscan_reused = bool(reuse)
                     if reuse and docscan_rejected(runs["lint"], found["lint"]):
@@ -1352,11 +1479,13 @@ def _check(
                             read_only_build=True,
                             ro_binds=(verifier, drivers),
                             cap_jobs=False,
+                            cancel=cancel,
                         )
+                        _stop_if_cancelled(cancel)
                         found["lint"] = findings_of("lint", "lint-env", runs["lint"])
                         docscan_reused = False
                     scope = "full"
-    except Cancelled as error:  # raised only while waiting, before any check started
+    except Cancelled as error:  # while waiting for the lock, or once a running check was stopped
         record.update(
             status="unavailable", reason=str(error), cancelled=True, seconds=round(time.monotonic() - started, 1)
         )
@@ -1391,6 +1520,14 @@ def _check(
     return record
 
 
+def _stop_if_cancelled(cancel) -> None:
+    """`Cancelled` once ``cancel`` is set: `_sandboxed` stopped the checks running then (rc 124), and their
+    result must not read as a timeout finding."""
+    if cancel is not None and cancel.is_set():
+        _say("stopped the heavy checks: the task was cancelled")
+        raise Cancelled("cancelled while running the heavy checks")
+
+
 def lint_env_imports_all(scripts: Path) -> bool:
     """Whether the pinned ``lint-env.sh`` takes ``LINT_IMPORT_ALL`` (TauCetiTools #457); an older one ignores it."""
     try:
@@ -1409,6 +1546,7 @@ def early_lint(
     lake: tuple[str, ...] = ("lake",),
     timeout: float | None = None,
     cancel=None,
+    priority: bool = False,
 ) -> dict:
     """Two quick checks on the environment already built in ``worktree`` (the caller holds the build
     lock), run together before the audit so their findings reach the agent minutes sooner:
@@ -1428,7 +1566,7 @@ def early_lint(
     many, a busy heavy-check lock, a timeout, a driver failure, an error) is ``unavailable`` with a
     ``reason``, and the caller runs `check` as before, whose own lints and audit stay authoritative.
     ``status`` is ``failed`` when either check has findings naming a module (``diagnostics``), else
-    ``passed`` when both passed, else ``unavailable``."""
+    ``passed`` when both passed, else ``unavailable``. ``priority`` is `heavy_lock`'s."""
     started = time.monotonic()
     record: dict = {"status": "passed", "diagnostics": []}
     verifier = None
@@ -1493,7 +1631,7 @@ def early_lint(
         if lint_env is not None:
             lint_env["LINT_DRIVER_EXE"] = drivers / "lint-env-driver"
             jobs["lint"] = (["bash", scripts / "lint-env.sh"], lint_env, logdir / "early-lint-env.log")
-        with heavy_lock(env, record, logdir, cancel, max_wait=EARLY_LINT_LOCK_WAIT_SECONDS):
+        with heavy_lock(env, record, logdir, cancel, max_wait=EARLY_LINT_LOCK_WAIT_SECONDS, priority=priority):
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
                 futures = {
                     name: pool.submit(
@@ -1652,6 +1790,7 @@ def verify(
     audits: bool = True,
     early: bool = False,
     cancel=None,
+    priority: bool = False,
 ) -> dict:
     """The worker's verification: hold the build lock, run the whole-library ``lake build --iofail`` in
     the sandbox and, when it is green and ``audits``, ``check``. ``ok`` is false when the build failed or a
@@ -1662,7 +1801,8 @@ def verify(
     ``early_lint``): when it reports findings the verification stops there, without ``check``, with
     ``ok`` false, those findings as ``diagnostics`` and ``stopped`` set to ``early_lint``, so the caller
     can hand them to the agent at once; when ``cancel`` was set meanwhile it stops with ``stopped`` set to
-    ``cancelled``. Otherwise ``check`` runs exactly as without it."""
+    ``cancelled``. Otherwise ``check`` runs exactly as without it. ``priority`` (a task on the queue's
+    critical path, ``repair_task.heavy_check_priority``) goes to both: see `heavy_lock`."""
     started = time.monotonic()
     record: dict = {"ok": True, "diagnostics": []}
     lock = lock or worktree / repair_tools.TOOLS_DIR / repair_tools.LOCK_DIR
@@ -1703,6 +1843,7 @@ def verify(
                     lake=lake,
                     timeout=timeout,
                     cancel=cancel,
+                    priority=priority,
                 )
                 record["early_lint"] = {k: v for k, v in found.items() if k != "diagnostics"}
                 if found["status"] == "failed":
@@ -1721,6 +1862,7 @@ def verify(
                     lake=lake,
                     timeout=timeout,
                     cancel=cancel,
+                    priority=priority,
                 )
                 record["checks"] = {k: v for k, v in checks.items() if k != "diagnostics"}
                 record["diagnostics"] = checks["diagnostics"]
