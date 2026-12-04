@@ -1,0 +1,697 @@
+[
+  {
+    "slug": "chatgpt-codex-connector",
+    "app_id": 1144995,
+    "name": "ChatGPT Codex Connector",
+    "owner": "openai",
+    "homepage": "https://www.chatgpt.com",
+    "app_permissions": {
+      "actions": "write",
+      "checks": "read",
+      "contents": "write",
+      "emails": "read",
+      "issues": "write",
+      "metadata": "read",
+      "pull_requests": "write",
+      "statuses": "read",
+      "workflows": "write"
+    },
+    "app_events": [
+      "check_run",
+      "check_suite",
+      "commit_comment",
+      "issues",
+      "issue_comment",
+      "pull_request",
+      "pull_request_review",
+      "pull_request_review_comment",
+      "pull_request_review_thread",
+      "repository",
+      "status",
+      "sub_issues"
+    ],
+    "installation_id": 159899339,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "actions": "write",
+      "checks": "read",
+      "contents": "write",
+      "issues": "write",
+      "metadata": "read",
+      "pull_requests": "write",
+      "statuses": "read",
+      "workflows": "write"
+    },
+    "installation_events": [
+      "check_run",
+      "check_suite",
+      "commit_comment",
+      "issues",
+      "issue_comment",
+      "pull_request",
+      "pull_request_review",
+      "pull_request_review_comment",
+      "pull_request_review_thread",
+      "repository",
+      "status",
+      "sub_issues"
+    ],
+    "suspended_at": null
+  },
+  {
+    "slug": "cloudflare-workers-and-pages",
+    "app_id": 85455,
+    "name": "Cloudflare Workers and Pages",
+    "owner": "cloudflare",
+    "homepage": "https://developers.cloudflare.com/workers/ci-cd/builds/",
+    "app_permissions": {
+      "administration": "write",
+      "checks": "write",
+      "contents": "write",
+      "deployments": "write",
+      "metadata": "read",
+      "pull_requests": "write"
+    },
+    "app_events": [
+      "pull_request",
+      "push"
+    ],
+    "installation_id": 167440984,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "administration": "write",
+      "checks": "write",
+      "contents": "write",
+      "deployments": "write",
+      "metadata": "read",
+      "pull_requests": "write"
+    },
+    "installation_events": [
+      "pull_request",
+      "push"
+    ],
+    "suspended_at": null
+  },
+  {
+    "slug": "namespace-for-github",
+    "app_id": 384776,
+    "name": "Namespace for GitHub",
+    "owner": "namespacelabs",
+    "homepage": "https://namespace.so",
+    "app_permissions": {
+      "checks": "write",
+      "contents": "read",
+      "metadata": "read",
+      "pull_requests": "write",
+      "statuses": "write"
+    },
+    "app_events": [],
+    "installation_id": 161565062,
+    "repository_selection": "all",
+    "installation_permissions": {
+      "checks": "write",
+      "contents": "read",
+      "metadata": "read",
+      "pull_requests": "write",
+      "statuses": "write"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  },
+  {
+    "slug": "namespace-managed-runners",
+    "app_id": 309735,
+    "name": "Namespace Managed Runners",
+    "owner": "namespacelabs",
+    "homepage": "https://namespace.so",
+    "app_permissions": {
+      "actions": "write",
+      "administration": "write",
+      "metadata": "read",
+      "organization_self_hosted_runners": "write"
+    },
+    "app_events": [
+      "workflow_job",
+      "workflow_run"
+    ],
+    "installation_id": 161565193,
+    "repository_selection": "all",
+    "installation_permissions": {
+      "actions": "write",
+      "administration": "write",
+      "metadata": "read",
+      "organization_self_hosted_runners": "write"
+    },
+    "installation_events": [
+      "workflow_job",
+      "workflow_run"
+    ],
+    "suspended_at": null
+  },
+  {
+    "slug": "tau-ceti-bors",
+    "app_id": 5172678,
+    "name": "Tau Ceti bors",
+    "owner": "TauCetiProject",
+    "homepage": "https://bors.taucetiproject.org/",
+    "app_permissions": {
+      "actions": "write",
+      "actions_variables": "write",
+      "checks": "write",
+      "contents": "write",
+      "issues": "write",
+      "members": "read",
+      "metadata": "read",
+      "pull_requests": "write",
+      "statuses": "write",
+      "workflows": "write"
+    },
+    "app_events": [
+      "check_run",
+      "check_suite",
+      "issue_comment",
+      "member",
+      "membership",
+      "organization",
+      "pull_request",
+      "pull_request_review",
+      "pull_request_review_comment",
+      "repository",
+      "status",
+      "team"
+    ],
+    "installation_id": 167441900,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "actions": "write",
+      "actions_variables": "write",
+      "checks": "write",
+      "contents": "write",
+      "issues": "write",
+      "members": "read",
+      "metadata": "read",
+      "pull_requests": "write",
+      "statuses": "write",
+      "workflows": "write"
+    },
+    "installation_events": [
+      "check_run",
+      "check_suite",
+      "issue_comment",
+      "member",
+      "membership",
+      "organization",
+      "pull_request",
+      "pull_request_review",
+      "pull_request_review_comment",
+      "repository",
+      "status",
+      "team"
+    ],
+    "suspended_at": "2026-11-04T22:55:55Z"
+  },
+  {
+    "slug": "tau-ceti-claim-bot",
+    "app_id": 4112717,
+    "name": "tau-ceti-claim-bot",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/leanprover-community/claim-bot",
+    "app_permissions": {
+      "issues": "write",
+      "metadata": "read",
+      "organization_projects": "write",
+      "pull_requests": "write",
+      "repository_projects": "write"
+    },
+    "app_events": [],
+    "installation_id": 143500712,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "issues": "write",
+      "metadata": "read",
+      "organization_projects": "write",
+      "pull_requests": "write",
+      "repository_projects": "write"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  },
+  {
+    "slug": "tau-ceti-review",
+    "app_id": 5467924,
+    "name": "Tau Ceti Review",
+    "owner": "CBirkbeck",
+    "homepage": "https://cbirkbeck.github.io/tauceti-reviewed-by-test/",
+    "app_permissions": {
+      "issues": "write",
+      "metadata": "read"
+    },
+    "app_events": [],
+    "installation_id": 184024714,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "issues": "write",
+      "metadata": "read"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  },
+  {
+    "slug": "tau-ceti-roadmap-sync",
+    "app_id": 4158112,
+    "name": "tau-ceti-roadmap-sync",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/FormalFrontier/TauCetiRoadmap",
+    "app_permissions": {
+      "contents": "write",
+      "metadata": "read",
+      "pull_requests": "write"
+    },
+    "app_events": [],
+    "installation_id": 143500754,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "contents": "write",
+      "metadata": "read",
+      "pull_requests": "write"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-claims-access",
+    "app_id": 4591426,
+    "name": "tauceti-claims-access",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/TauCetiProject/tauceti-claims",
+    "app_permissions": {
+      "administration": "write",
+      "contents": "write",
+      "metadata": "read"
+    },
+    "app_events": [],
+    "installation_id": 153641043,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "administration": "write",
+      "contents": "write",
+      "metadata": "read"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-fleet",
+    "app_id": 5419123,
+    "name": "tauceti-fleet",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/TauCetiProject/TauCetiFleet",
+    "app_permissions": {
+      "actions": "read",
+      "metadata": "read",
+      "organization_self_hosted_runners": "write",
+      "statuses": "read"
+    },
+    "app_events": [],
+    "installation_id": 173945187,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "actions": "read",
+      "metadata": "read",
+      "organization_self_hosted_runners": "write",
+      "statuses": "read"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-github-state",
+    "app_id": 5280936,
+    "name": "tauceti-github-state",
+    "owner": "TauCetiProject",
+    "homepage": "https://github-state.taucetiproject.org",
+    "app_permissions": {
+      "actions": "read",
+      "checks": "read",
+      "contents": "read",
+      "issues": "read",
+      "merge_queues": "read",
+      "metadata": "read",
+      "pull_requests": "read",
+      "statuses": "read"
+    },
+    "app_events": [
+      "check_run",
+      "check_suite",
+      "create",
+      "delete",
+      "issues",
+      "issue_comment",
+      "label",
+      "merge_group",
+      "milestone",
+      "pull_request",
+      "pull_request_review",
+      "pull_request_review_comment",
+      "pull_request_review_thread",
+      "push",
+      "repository",
+      "status",
+      "workflow_job",
+      "workflow_run"
+    ],
+    "installation_id": 170456887,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "actions": "read",
+      "checks": "read",
+      "contents": "read",
+      "issues": "read",
+      "merge_queues": "read",
+      "metadata": "read",
+      "pull_requests": "read",
+      "statuses": "read"
+    },
+    "installation_events": [
+      "check_run",
+      "check_suite",
+      "create",
+      "delete",
+      "issues",
+      "issue_comment",
+      "label",
+      "merge_group",
+      "milestone",
+      "pull_request",
+      "pull_request_review",
+      "pull_request_review_comment",
+      "pull_request_review_thread",
+      "push",
+      "repository",
+      "status",
+      "workflow_job",
+      "workflow_run"
+    ],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-github-state-test",
+    "app_id": 5281042,
+    "name": "tauceti-github-state-test",
+    "owner": "TauCetiProject",
+    "homepage": "https://github-state-test.taucetiproject.org",
+    "app_permissions": {
+      "actions": "read",
+      "checks": "read",
+      "contents": "read",
+      "issues": "read",
+      "merge_queues": "read",
+      "metadata": "read",
+      "pull_requests": "read",
+      "statuses": "read"
+    },
+    "app_events": [
+      "check_run",
+      "check_suite",
+      "create",
+      "delete",
+      "issues",
+      "issue_comment",
+      "label",
+      "merge_group",
+      "milestone",
+      "pull_request",
+      "pull_request_review",
+      "pull_request_review_comment",
+      "pull_request_review_thread",
+      "push",
+      "repository",
+      "status",
+      "workflow_job",
+      "workflow_run"
+    ],
+    "installation_id": 170462246,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "actions": "read",
+      "checks": "read",
+      "contents": "read",
+      "issues": "read",
+      "merge_queues": "read",
+      "metadata": "read",
+      "pull_requests": "read",
+      "statuses": "read"
+    },
+    "installation_events": [
+      "check_run",
+      "check_suite",
+      "create",
+      "delete",
+      "issues",
+      "issue_comment",
+      "label",
+      "merge_group",
+      "milestone",
+      "pull_request",
+      "pull_request_review",
+      "pull_request_review_comment",
+      "pull_request_review_thread",
+      "push",
+      "repository",
+      "status",
+      "workflow_job",
+      "workflow_run"
+    ],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-live-ci",
+    "app_id": 5374491,
+    "name": "tauceti-live-ci",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/TauCetiProject/TauCetiCI",
+    "app_permissions": {
+      "actions": "read",
+      "contents": "read",
+      "metadata": "read",
+      "statuses": "write"
+    },
+    "app_events": [
+      "push",
+      "workflow_job",
+      "workflow_run"
+    ],
+    "installation_id": 172863344,
+    "repository_selection": "all",
+    "installation_permissions": {
+      "actions": "read",
+      "contents": "read",
+      "metadata": "read",
+      "statuses": "write"
+    },
+    "installation_events": [
+      "push",
+      "workflow_job",
+      "workflow_run"
+    ],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-queue",
+    "app_id": 5607007,
+    "name": "TauCeti Queue",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/TauCetiProject/TauCetiWorker/blob/main/docs/queue/operations.md",
+    "app_permissions": {
+      "actions": "write",
+      "checks": "write",
+      "contents": "write",
+      "issues": "write",
+      "metadata": "read",
+      "pull_requests": "write",
+      "statuses": "write",
+      "workflows": "write"
+    },
+    "app_events": [
+      "check_run",
+      "check_suite",
+      "issue_comment",
+      "pull_request",
+      "pull_request_review",
+      "push",
+      "status",
+      "workflow_run"
+    ],
+    "installation_id": 178451644,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "actions": "write",
+      "checks": "write",
+      "contents": "write",
+      "issues": "write",
+      "metadata": "read",
+      "pull_requests": "write",
+      "statuses": "write",
+      "workflows": "write"
+    },
+    "installation_events": [
+      "check_run",
+      "check_suite",
+      "issue_comment",
+      "pull_request",
+      "pull_request_review",
+      "push",
+      "status",
+      "workflow_run"
+    ],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-redteam",
+    "app_id": 5630465,
+    "name": "tauceti-redteam",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/TauCetiProject/TauCeti",
+    "app_permissions": {
+      "checks": "read",
+      "contents": "write",
+      "issues": "write",
+      "metadata": "read",
+      "pull_requests": "write"
+    },
+    "app_events": [],
+    "installation_id": 178986834,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "checks": "read",
+      "contents": "write",
+      "issues": "write",
+      "metadata": "read",
+      "pull_requests": "write"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-review-bot",
+    "app_id": 3947238,
+    "name": "tauceti-review-bot",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/FormalFrontier/TauCeti",
+    "app_permissions": {
+      "actions_variables": "read",
+      "checks": "write",
+      "contents": "write",
+      "issues": "write",
+      "members": "write",
+      "metadata": "read",
+      "pull_requests": "write",
+      "workflows": "write"
+    },
+    "app_events": [],
+    "installation_id": 143500674,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "actions_variables": "read",
+      "checks": "write",
+      "contents": "write",
+      "issues": "write",
+      "members": "write",
+      "metadata": "read",
+      "pull_requests": "write",
+      "workflows": "write"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-review-poster",
+    "app_id": 5902648,
+    "name": "tauceti-review-poster",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/TauCetiProject/TauCetiWorker/blob/main/docs/review-app.md",
+    "app_permissions": {
+      "checks": "read",
+      "contents": "read",
+      "issues": "write",
+      "metadata": "read",
+      "pull_requests": "write",
+      "statuses": "read"
+    },
+    "app_events": [],
+    "installation_id": 185344723,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "checks": "read",
+      "contents": "read",
+      "issues": "write",
+      "metadata": "read",
+      "pull_requests": "write",
+      "statuses": "read"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-roadmap-app",
+    "app_id": 5660989,
+    "name": "tauceti-roadmap-app",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/TauCetiProject/TauCetiRoadmap",
+    "app_permissions": {
+      "contents": "read",
+      "issues": "write",
+      "metadata": "read",
+      "pull_requests": "read"
+    },
+    "app_events": [],
+    "installation_id": 179695219,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "contents": "read",
+      "issues": "write",
+      "metadata": "read",
+      "pull_requests": "read"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-runner-inventory",
+    "app_id": 5843973,
+    "name": "tauceti-runner-inventory",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/TauCetiProject/TauCeti",
+    "app_permissions": {
+      "organization_self_hosted_runners": "read"
+    },
+    "app_events": [],
+    "installation_id": 183925982,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "organization_self_hosted_runners": "read"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  },
+  {
+    "slug": "tauceti-security-audit",
+    "app_id": 5842160,
+    "name": "tauceti-security-audit",
+    "owner": "TauCetiProject",
+    "homepage": "https://github.com/TauCetiProject/TauCeti",
+    "app_permissions": {
+      "contents": "write",
+      "metadata": "read"
+    },
+    "app_events": [],
+    "installation_id": 183882275,
+    "repository_selection": "selected",
+    "installation_permissions": {
+      "contents": "write",
+      "metadata": "read"
+    },
+    "installation_events": [],
+    "suspended_at": null
+  }
+]

@@ -154,6 +154,58 @@ with patch.object(w, "run_in_bubble", return_value=0) as launch:
     assert "CI red" in prompt
     assert "You may NOT close this PR" in prompt
 
+# A repair round gets the roadmaps read-only in Bubble, for a roadmap report; without them it still repairs.
+roadmap_state = Path(tempfile.mkdtemp(prefix="automatic-bump-roadmap-"))
+worker.cfg = SimpleNamespace(state=roadmap_state)
+
+
+def staged_roadmap(repo, dest):
+    dest = Path(dest)
+    if (dest / ".git").exists():  # already staged by an earlier round of this test
+        return True
+    (dest / "TauCetiRoadmap" / "Topology").mkdir(parents=True, exist_ok=True)
+    (dest / "TauCetiRoadmap" / "Topology" / "README.md").write_text("# Topology\n")
+    git = ["git", "-C", str(dest), "-c", "user.name=t", "-c", "user.email=t@example.org"]
+    for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "roadmap"]):
+        __import__("subprocess").run([*git, *args], check=True)
+    return True
+
+
+def unreachable(repo, dest):
+    raise OSError("no network")
+
+
+repair = (worker, sv, sv.needs_fix.actionable[0], SimpleNamespace(agent_name="Codex"), True)
+with patch.object(w, "run_in_bubble", return_value=0) as launch, patch.object(w, "fetch_ref", staged_roadmap):
+    assert w._do_fixlike(*repair, prompt_file="fix.md", label="fix") == 0
+    sha = w.roadmap_head(roadmap_state / "refs" / "roadmap")
+    assert launch.call_args.kwargs["mounts"] == [f"{roadmap_state / 'refs' / 'roadmap'}:/opt/roadmap:ro"]
+    prompt = launch.call_args.args[2]
+    assert "checked out read-only at `/opt/roadmap/TauCetiRoadmap`" in prompt
+    assert f'"roadmap_sha":"{sha}"' in prompt
+    assert '"/opt/round/roadmap-report-check" --roadmaps /opt/roadmap/TauCetiRoadmap <file>' in prompt
+    assert "gh api repos/TauCetiProject/TauCetiRoadmap" not in prompt
+    assert "post the section and marker on the open issue" not in prompt  # no collecting label configured
+# The comment-only repair fallback (a GitHub workspace whose gh cannot edit the description) has a
+# working path for a roadmap report: the collecting issue, which review and the job board both read.
+with (
+    patch.object(w, "run_in_bubble", return_value=0) as launch,
+    patch.object(w, "fetch_ref", staged_roadmap),
+    patch.dict(os.environ, {"TAUCETI_ROADMAP_REPORT_LABEL": "roadmap-reports"}),
+):
+    assert w._do_fixlike(*repair, prompt_file="fix.md", label="fix") == 0
+    prompt = launch.call_args.args[2]
+    assert "If `gh pr edit` refuses to change the description" in prompt
+    route = prompt[prompt.index(" If your workspace cannot edit the description, post the section and marker") :]
+    assert "gh api repos/TauCetiProject/TauCeti/issues/$n/comments -F body=@<file>" in route
+    assert "link that comment in your reply on the finding's thread" in route
+    assert "blocked" not in route.split("\n")[0]  # a repair proves the corrected statement: worked-around
+for fetch in (unreachable, lambda repo, dest: False):
+    with patch.object(w, "run_in_bubble", return_value=0) as launch, patch.object(w, "fetch_ref", fetch):
+        assert w._do_fixlike(*repair, prompt_file="fix.md", label="fix") == 0
+        assert launch.call_args.kwargs["mounts"] == []
+        assert "No roadmap checkout is staged this round" in launch.call_args.args[2]
+
 # Comment-only activity cannot classify an automatic repair as productive.
 worker.gh.pr_progress_state = lambda _: {"head": HEAD, "ncomments": 2}
 pre = {"head": HEAD, "ncomments": 1, "require_push": True}

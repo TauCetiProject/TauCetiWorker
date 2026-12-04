@@ -2420,13 +2420,7 @@ def compose_prompt(context: PromptContext, findings: dict, chain: list[ChainComm
     if findings["lint"]["findings"] or findings["lint"]["report"]:
         lines.append("Lint findings (new violations against the grandfathered baselines; CI runs these lints):")
         lines.append("")
-        for finding in findings["lint"]["findings"]:
-            path = finding.get("path") or (
-                declaration_module(finding["declaration"]) if finding.get("declaration") else None
-            )
-            owners = owners_of(clone, chain, path) if path else []
-            where_text = f" in `{path}` ({_owner_text(owners, chain)})" if path else ""
-            lines.append(f"- linter `{finding.get('linter')}`: `{finding.get('declaration')}`{where_text}")
+        lines += lint_finding_lines(findings["lint"]["findings"], chain, clone)
         if findings["lint"]["report"]:
             lines.append("")
             lines.append("Lint report excerpt:")
@@ -2525,6 +2519,49 @@ def resolution_explanation_prompt(source_pr: str) -> str:
         "missing or empty. Write a very concise explanation of what you changed to resolve the conflict and why to "
         "that file. Change nothing else, then stop."
     )
+
+
+def lint_finding_lines(found: list[dict], chain: list[ChainCommit], clone: Path) -> list[str]:
+    """One line per lint finding: the linter, the declaration and the file with the member that owns it."""
+    lines = []
+    for finding in found:
+        path = finding.get("path") or (
+            declaration_module(finding["declaration"]) if finding.get("declaration") else None
+        )
+        owners = owners_of(clone, chain, path) if path else []
+        where_text = f" in `{path}` ({_owner_text(owners, chain)})" if path else ""
+        lines.append(f"- linter `{finding.get('linter')}`: `{finding.get('declaration')}`{where_text}")
+    return lines
+
+
+def early_lint_prompt(findings: dict, chain: list[ChainCommit], clone: Path, *, base: str) -> str:
+    """The follow-up turn, in the agent's own session, with the early changed-module lint's findings
+    (`repair_audit.early_lint`): the chain builds, but the environment lint over the changed modules
+    reports these, so the worker's full verification would fail on them."""
+    lines = [
+        "The worker built the whole library from your chain, and it builds. Before its full verification, it ran "
+        "staging's environment lint (`#lint`) on the modules this chain changes, and that lint reports these "
+        "findings:",
+        "",
+        *lint_finding_lines(findings["lint"]["findings"], chain, clone),
+    ]
+    if findings["lint"]["report"]:
+        lines += ["", "Lint report excerpt:", "", *[f"    {text}" for text in findings["lint"]["report"][:40]]]
+    lines += [
+        "",
+        "They compile, so no build showed them. In a batch they usually come from two members together: a "
+        "`simpNF` finding often means one member's new `@[simp]` lemma now rewrites another member's simp lemma "
+        "(its left-hand side is no longer in simp normal form, or `simp` proves it from the other lemma). Fix "
+        "each one in the commit of the member that owns the reported declaration, or in the member whose lemma "
+        "caused it when that is the better fix, with the same rules as before: keep every constituent commit, its "
+        "message as a prefix and its trailers, and append a concise explanation to each message whose content "
+        f"you change. They are also appended to `{LISTINGS_DIR}/errors.jsonl`, and `{LISTINGS_DIR}/check-findings` "
+        "now runs these linters on their modules and the modules you edit.",
+        "",
+        f"Then return your summary, with HEAD (detached) at the chain tip, still a linear chain on `{base[:12]}`, "
+        "and a clean working tree. The worker runs its full verification next, the whole-library lint included.",
+    ]
+    return "\n".join(lines)
 
 
 def explanation_prompt(unexplained: list[str], chain: list[ChainCommit], *, base: str | None = None) -> str:
