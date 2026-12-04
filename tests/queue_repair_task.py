@@ -7217,6 +7217,24 @@ class WorkerAudits(Fixture):
         self.assertLess(events.index("urgent done"), len(events) - 1 - events[::-1].index("lint-env.sh"))
         self.assertEqual([y["phase"] for y in checks["heavy_lock"]["yielded"]], ["the whole-library lint"])
 
+    def test_the_agents_build_helper_checks_with_the_tasks_priority(self):
+        """A cold head repair's agent runs the checks through `.tauceti-repair/build` (`helper_checks`):
+        they wait with the priority the worker wrote into its settings, and without it when none is."""
+        worktree = self.root / "helper-worktree"
+        worktree.mkdir()
+        for priority in (True, False):
+            with self.subTest(priority=priority):
+                repair_audit.write_settings(
+                    worktree, base=self.content.base, tools_root=self.root / "tools", priority=priority
+                )
+                passed = {"status": "passed", "diagnostics": []}
+                with (
+                    patch.object(repair_audit, "check", return_value=passed) as check,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(repair_audit.helper_checks(worktree), 0)
+                self.assertIs(check.call_args.kwargs["priority"], priority)
+
     def test_a_claim_lost_during_the_checks_stops_them(self):
         """A task whose claim is lost (superseded) while its checks run stops them and gives the lock
         back, rather than finishing a whole-library lint nobody reads (task 1989, 4 Dec)."""

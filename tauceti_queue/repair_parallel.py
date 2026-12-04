@@ -812,12 +812,15 @@ def repair_groups(
         if ownership is not None and hasattr(ownership, "members"):
             repair_context.write_files(ownership, path)
         repair_tools.write_build_script(path / repair_tools.TOOLS_DIR, lock=lock)
+        from tauceti_queue.repair_task import heavy_check_priority
+
         repair_audit.write_settings(
             path,
             base=base,
             tools_root=cfg.root / repair_audit.TOOLS_DIR,
             lake=tuple(cfg.lake),
             policy_commit=task.extra.get("policy_commit"),
+            priority=heavy_check_priority(task),
         )
         group.worktree = str(path)
         return path

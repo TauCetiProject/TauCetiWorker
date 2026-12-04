@@ -180,11 +180,14 @@ def write_settings(
     lake: tuple[str, ...] = ("lake",),
     logdir: Path | None = None,
     policy_commit: str | None = None,
+    priority: bool = False,
 ) -> Path:
     """``.tauceti-repair/audit.json``: the base the lint scope is taken against, where the TauCetiTools
     checkouts live and the Lake command, for ``.tauceti-repair/build``; and the ``policy_commit``
     (the queue's canonical commit when the task was claimed) whose ``tauceti.toml`` and ``scripts/``
-    the checks take their TauCetiTools pin and policy files from, as staging takes them from ``main``."""
+    the checks take their TauCetiTools pin and policy files from, as staging takes them from ``main``;
+    and ``priority``, the task's for the heavy-check lock (`heavy_lock`). The agent can edit the file, so
+    at worst it moves its own checks ahead in the lock's queue: the lock still runs one at a time."""
     path = worktree / repair_tools.TOOLS_DIR / SETTINGS_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     settings = {"base": base, "tools_root": str(tools_root), "lake": list(lake)}
@@ -192,6 +195,8 @@ def write_settings(
         settings["logdir"] = str(logdir)
     if policy_commit and SHA.match(policy_commit):
         settings["policy_commit"] = policy_commit
+    if priority:
+        settings["priority"] = True
     path.write_text(json.dumps(settings))
     return path
 
@@ -1904,6 +1909,7 @@ def helper_checks(root: Path) -> int:
         tools_root=Path(settings["tools_root"]),
         logdir=logdir,
         lake=tuple(settings.get("lake") or ("lake",)),
+        priority=settings.get("priority") is True,
     )
     if result["status"] == "unavailable":
         print(f"audits: could not run ({result['reason']})", flush=True)

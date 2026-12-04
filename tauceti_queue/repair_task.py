@@ -3666,6 +3666,7 @@ def _run_task(
                 lake=tuple(cfg.lake),
                 logdir=logdir,
                 policy_commit=task.extra.get("policy_commit"),
+                priority=heavy_check_priority(task),
             )
         if streaming and (outcome.get("artifacts") or {}).get("available"):
             stream = repair_stream.start_build(
