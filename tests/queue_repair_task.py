@@ -7688,6 +7688,15 @@ class WorkerAudits(Fixture):
             repair_audit.lint_neighbours(repo, "0" * 40, changed, 10)
         with patch.object(repair_audit, "NEIGHBOUR_SECONDS", -1), self.assertRaises(repair_audit.Unavailable):
             repair_audit.lint_neighbours(repo, base, changed, 10)
+        # Bounded reads of the candidate's diff and sources.
+        with patch.object(repair_audit, "NEIGHBOUR_DIFF_BYTES", 64), self.assertRaises(repair_audit.Unavailable):
+            repair_audit.lint_neighbours(repo, base, changed, 10)
+        with patch.object(repair_audit, "NEIGHBOUR_READ_BYTES", 64), self.assertRaises(repair_audit.Unavailable):
+            repair_audit.lint_neighbours(repo, base, changed, 10)
+        # With one wanted, only New and the first of its imports are read: Near is enough.
+        new_and_near = sum(len((repo / f"TauCeti/{m}.lean").read_bytes()) for m in ("New", "Base/Near"))
+        with patch.object(repair_audit, "NEIGHBOUR_READ_BYTES", new_and_near):
+            self.assertEqual(repair_audit.lint_neighbours(repo, base, changed, 1), ["TauCeti.Base.Near"])
 
     def test_lint_neighbours_pass_through_changed_modules_and_read_imports_past_comments(self):
         repo = self.root / "through"
@@ -8269,6 +8278,7 @@ class StreamAudits(WorkerAudits):
     test_the_early_lint_handoffs_are_bounded = None
     test_an_early_lint_that_cannot_run_leaves_the_verification_as_before = None
     test_two_early_handoffs_then_the_verification_runs_as_before = None
+    test_a_prepare_hands_an_early_duplicate_declaration_to_the_same_session = None
 
 
 class SessionStartLints(Fixture):

@@ -76,6 +76,9 @@ EARLY_LINT_NEIGHBOUR_DEPTH = 2
 # The sources are the candidate's: `lint_neighbours` reads at most this much of each, all in linear time,
 # and gives up (the changed modules alone are linted) past this many seconds. It took 0.3 s at task 1964's tip.
 NEIGHBOUR_SOURCE_BYTES = 4 << 20
+NEIGHBOUR_READ_BYTES = 256 << 20  # all sources read together
+NEIGHBOUR_DIFF_BYTES = 256 << 20  # the diff since the base, read line by line
+NEIGHBOUR_LINE_BYTES = 1 << 20  # a longer diff line is read in pieces of this size
 NEIGHBOUR_SECONDS = 30
 # The openers of a simp attribute: `@[simp]`, `@[simps]`, `@[reassoc (attr := simp)]`, `attribute [simp] ...`
 # (`has_simp_attribute`). Only the attribute's first line is read.
@@ -946,56 +949,79 @@ def header_imports(text: str) -> list[str]:
     return found
 
 
+def _simp_seeds(worktree: Path, base: str, changed: set[str], deadline: float) -> list[str]:
+    """The ``changed`` modules whose diff since ``base`` adds a line with a simp attribute, reading the
+    diff line by line within ``NEIGHBOUR_DIFF_BYTES`` and ``deadline``. Raises ``Unavailable``."""
+    argv = ["git", "-C", str(worktree), "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
+    argv += ["-U0", "--diff-filter=d", base, "HEAD", "--", "TauCeti"]
+    seeds: set[str] = set()
+    read = 0
+    try:
+        with tempfile.TemporaryFile() as stderr, subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=stderr) as proc:
+            try:
+                current = None
+                while chunk := proc.stdout.readline(NEIGHBOUR_LINE_BYTES):
+                    read += len(chunk)
+                    if read > NEIGHBOUR_DIFF_BYTES or time.monotonic() > deadline:
+                        raise Unavailable(
+                            f"the lint neighbours: the diff since {base[:12]} is over {NEIGHBOUR_DIFF_BYTES} bytes "
+                            f"or took over {NEIGHBOUR_SECONDS}s"
+                        )
+                    line = chunk.decode(errors="replace")
+                    if line.startswith("+++ "):
+                        path = line[4:].rstrip("\n").removeprefix("b/")
+                        current = path[: -len(".lean")].replace("/", ".") if MODULE_PATH.match(path) else None
+                    elif current in changed and current not in seeds and line.startswith("+"):
+                        if has_simp_attribute(line[1:]):
+                            seeds.add(current)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+            if proc.returncode != 0:
+                stderr.seek(0)
+                message = _tail(stderr.read(1 << 16).decode(errors="replace"))
+                raise Unavailable(f"the lint neighbours: git diff {base[:12]} HEAD: {message}")
+    except OSError as error:
+        raise Unavailable(f"the lint neighbours: git diff {base[:12]} HEAD: {error}") from None
+    return sorted(seeds)
+
+
 def lint_neighbours(worktree: Path, base: str, modules: list[str], limit: int) -> list[str]:
     """Unchanged TauCeti modules for the early lint to take beside the changed ``modules``: those at most
     ``EARLY_LINT_NEIGHBOUR_DEPTH`` project import steps (through changed modules or not) from a changed
     module whose diff since ``base`` adds a simp attribute, that declare simp lemmas themselves
     (`has_simp_attribute`), nearest first and in name order, at most ``limit``. Reads the checked-out
-    sources, at most ``NEIGHBOUR_SOURCE_BYTES`` of each; a module without one is skipped. Raises
-    ``Unavailable`` when git fails or it takes longer than ``NEIGHBOUR_SECONDS``."""
+    sources, at most ``NEIGHBOUR_SOURCE_BYTES`` of each and ``NEIGHBOUR_READ_BYTES`` in all, and keeps only
+    their imports and whether they declare simp lemmas; a module without a source is skipped. Raises
+    ``Unavailable`` when git fails or a budget, or ``NEIGHBOUR_SECONDS``, runs out."""
     if limit <= 0:
         return []
     deadline = time.monotonic() + NEIGHBOUR_SECONDS
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(worktree), "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
-            + ["-U0", "--diff-filter=d", base, "HEAD", "--", "TauCeti"],
-            capture_output=True,
-            timeout=NEIGHBOUR_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise Unavailable(f"the lint neighbours: git diff {base[:12]} HEAD: {error}") from None
-    if proc.returncode != 0:
-        stderr = _tail(proc.stderr.decode(errors="replace"))
-        raise Unavailable(f"the lint neighbours: git diff {base[:12]} HEAD: {stderr}")
     changed = set(modules)
-    added: dict[str, list[str]] = {}
-    current = None
-    for line in proc.stdout.decode(errors="replace").splitlines():
-        if line.startswith("+++ "):
-            path = line[4:].removeprefix("b/")
-            current = path[: -len(".lean")].replace("/", ".") if MODULE_PATH.match(path) else None
-        elif current in changed and line.startswith("+"):
-            added.setdefault(current, []).append(line[1:])
-    seeds = sorted(m for m, lines in added.items() if has_simp_attribute("\n".join(lines)))
+    seeds = _simp_seeds(worktree, base, changed, deadline)
+    facts: dict[str, tuple[list[str], bool] | None] = {}
+    budget = [NEIGHBOUR_READ_BYTES]
 
-    texts: dict[str, str | None] = {}
-
-    def source(module: str) -> str | None:
-        if time.monotonic() > deadline:
-            raise Unavailable(f"the lint neighbours took longer than {NEIGHBOUR_SECONDS}s")
-        if module not in texts:
+    def fact(module: str) -> tuple[list[str], bool] | None:
+        """The module's header imports and whether it declares simp lemmas, or None without a source."""
+        if module not in facts:
+            if time.monotonic() > deadline:
+                raise Unavailable(f"the lint neighbours took longer than {NEIGHBOUR_SECONDS}s")
             path = worktree / (module.replace(".", "/") + ".lean")
+            facts[module] = None
             try:
                 if path.is_file() and not path.is_symlink():
                     with path.open("rb") as handle:
-                        texts[module] = handle.read(NEIGHBOUR_SOURCE_BYTES).decode(errors="replace")
-                else:
-                    texts[module] = None
+                        data = handle.read(min(NEIGHBOUR_SOURCE_BYTES, budget[0] + 1))
+                    budget[0] -= len(data)
+                    if budget[0] < 0:
+                        raise Unavailable(f"the lint neighbours read over {NEIGHBOUR_READ_BYTES} bytes")
+                    text = data.decode(errors="replace")
+                    facts[module] = (header_imports(text), has_simp_attribute(text))
             except OSError:
-                texts[module] = None
-        return texts[module]
+                pass
+        return facts[module]
 
     found: list[str] = []
     seen = set(seeds)
@@ -1003,13 +1029,17 @@ def lint_neighbours(worktree: Path, base: str, modules: list[str], limit: int) -
     for _ in range(EARLY_LINT_NEIGHBOUR_DEPTH):
         step: set[str] = set()
         for module in frontier:
-            for imported in header_imports(source(module) or ""):
+            for imported in (fact(module) or ([], False))[0]:
                 if imported not in seen:
                     seen.add(imported)
                     step.add(imported)
-        frontier = sorted(m for m in step if source(m) is not None)
-        for module in frontier:
-            if module not in changed and has_simp_attribute(source(module) or ""):
+        frontier = []
+        for module in sorted(step):
+            known = fact(module)
+            if known is None:
+                continue
+            frontier.append(module)
+            if module not in changed and known[1]:
                 found.append(module)
                 if len(found) >= limit:
                     return found
