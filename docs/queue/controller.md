@@ -645,12 +645,14 @@ commit lands), the seal replays the prepared chain onto the new `main`, and the 
 outputs a worker published and whose tree differs only in what `main` added, would otherwise be
 listed nowhere: staging then rebuilt the batch's whole dependency closure (batch 1525, 5 December).
 So between the batch's previous tips and the landed heads' tips, the dispatch also lists, newest first
-and at most `REPAIR_OUTPUTS_PREVIOUS_TIPS`, the tips adopted preparations of the batch's pre-rebased
-chain published (`pre-rebase-prepared` journal entries, `Controller._prepared_tips`) whose outputs
+and at most `REPAIR_OUTPUTS_PREVIOUS_TIPS`, the tips preparations of the batch's pre-rebased chain
+published, adopted submissions (`pre-rebase-prepared` journal entries) and clean releases (`prepared`
+with `pre_rebased`), by `Controller._prepared_tips`, whose outputs
 have this batch's clean provenance (`output_provenance`) and whose `onto` lands with the head's tip:
 an ancestor of it, or the tip a `landed` batch landed as. Such a tip holds only the batch's own
 members on landed code, like its own `batch_tips`, so `_pool_problem` accepts it as a seed by the
-same rule. Every task kind but `pre_rebase` names them in `warm_revs` after the batch's previous
+same rule, after the cheaper landed-batch check and with at most one `git merge-base` per distinct
+`onto`. Every task kind but `pre_rebase` names them in `warm_revs` after the batch's previous
 tips, by the same rule against the task's tip.
 
 Staging never builds on a `main` revision whose Lake cache is not published. Before any dispatch

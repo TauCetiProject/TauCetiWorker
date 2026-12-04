@@ -4020,38 +4020,58 @@ class Controller:
                 tips.append(row["tip"])
         return tips
 
-    def _prepared_tips(self, batch: dict[str, Any], tip: str, *, limit: int | None = None) -> list[str]:
-        """The tips adopted preparations of the batch's pre-rebased chain published outputs for that land
-        with `tip`, newest first, without repeats, at most `limit`.
+    def _prepared_tips(
+        self, batch: dict[str, Any], tip: str, *, limit: int | None = None, only: str | None = None
+    ) -> list[str]:
+        """The tips adopted or clean preparations of the batch's pre-rebased chain published outputs for
+        that land with `tip`, newest first, without repeats, at most `limit`; with `only`, at most that
+        revision.
 
-        A prepared pre-rebased chain (`pre-rebase-prepared`) becomes the batch's tip, and so a
-        `batch_tips` entry, only when the head it was prepared on lands as that tip and `main` stays
-        there. When `main` moves first (a control-file lane batch or a direct commit lands), the seal
-        replays the prepared chain onto it (`_seal_from_pre_rebase`) and the prepared tip, whose
-        outputs a worker published and whose tree differs only in what `main` added, is recorded
-        nowhere else. Listed only when it holds nothing that does not land with `tip`, by the rule
-        `_pool_problem` applies to an attestation's pool (decision 202): the head it was prepared on
-        (`onto`) is an ancestor of `tip` or the tip a `landed` batch landed as, so the chain is the
-        batch's own members on landed code, as its own `batch_tips` are; and its outputs came from this
-        batch's own clean pool (`output_provenance` with this batch's ID). A preparation on a head
-        tip that never landed is never listed."""
+        A prepared pre-rebased chain becomes the batch's tip, and so a `batch_tips` entry, only when the
+        head it was prepared on lands as that tip and `main` stays there. When `main` moves first (a
+        control-file lane batch or a direct commit lands), the seal replays the prepared chain onto it
+        (`_seal_from_pre_rebase`) and the prepared tip, whose outputs a worker published and whose tree
+        differs only in what `main` added, is recorded nowhere else. A preparation is an adopted
+        submission (`pre-rebase-prepared`) or a clean release (`prepared` with `pre_rebased`), whose
+        `onto` is its task's. Listed only when it holds nothing that does not land with `tip`, by the
+        rule `_pool_problem` applies to an attestation's pool (decision 202): the head it was prepared
+        on (`onto`) is `tip`, an ancestor of it or the tip a `landed` batch landed as, so the chain is
+        the batch's own members on landed code, as its own `batch_tips` are; and its outputs came from
+        this batch's own clean pool (`output_provenance` with this batch's ID). A preparation on a head
+        tip that never landed is never listed. The database rules come first, and each distinct `onto`
+        is checked against `tip` with at most one `git merge-base`."""
+        entries = self.store.journal_entries("pre-rebase-prepared", batch["id"]) + [
+            entry
+            for entry in self.store.journal_entries("prepared", batch["id"])
+            if entry["detail"].get("pre_rebased") and entry["detail"].get("clean")
+        ]
+        entries.sort(key=lambda entry: entry["id"], reverse=True)
         tips: list[str] = []
-        for entry in reversed(self.store.journal_entries("pre-rebase-prepared", batch["id"])):
+        seen: set[str] = set()
+        lands: dict[str, bool] = {}
+        for entry in entries:
             if limit is not None and len(tips) >= limit:
                 break
-            prepared, onto = entry["detail"].get("tip"), entry["detail"].get("onto")
-            if not isinstance(prepared, str) or not isinstance(onto, str) or prepared in tips:
+            prepared = entry["detail"].get("tip")
+            if not isinstance(prepared, str) or prepared in seen or (only is not None and prepared != only):
                 continue
-            if not re.fullmatch(r"[0-9a-f]{40}", prepared) or not re.fullmatch(r"[0-9a-f]{40}", onto):
+            seen.add(prepared)
+            if not re.fullmatch(r"[0-9a-f]{40}", prepared):
                 continue
             if self.store.row("output_provenance", {"tip": prepared, "batch_id": batch["id"]}) is None:
                 continue
-            if onto != tip and not (
-                self.store.row("batches", {"repository": self.repository, "tip": onto, "state": BATCH_LANDED})
-                or chain._git(self.clone, "merge-base", "--is-ancestor", onto, tip).returncode == 0
-            ):
+            onto = entry["detail"].get("onto")
+            if onto is None and entry["kind"] == "prepared":
+                onto = (self.store.row("tasks", {"id": entry["detail"].get("task_id")}) or {}).get("onto")
+            if not isinstance(onto, str) or not re.fullmatch(r"[0-9a-f]{40}", onto):
                 continue
-            tips.append(prepared)
+            if onto not in lands:
+                lands[onto] = onto == tip or bool(
+                    self.store.row("batches", {"repository": self.repository, "tip": onto, "state": BATCH_LANDED})
+                    or chain._git(self.clone, "merge-base", "--is-ancestor", onto, tip).returncode == 0
+                )
+            if lands[onto]:
+                tips.append(prepared)
         return tips
 
     def _landed_tips(self, exclude: int | None = None) -> list[str]:
@@ -7833,10 +7853,10 @@ class Controller:
                 return f"the artifact pool was seeded with {revision[:12]}'s outputs, whose own pool is not known clean"
             if revision == tip or self.store.row("batch_tips", {"batch_id": batch_id, "tip": revision}) is not None:
                 continue
-            if revision in self._prepared_tips({"id": batch_id}, tip):
-                continue  # the batch's own prepared chain on code that lands with `tip`
             if self.store.row("batches", {"repository": self.repository, "tip": revision, "state": BATCH_LANDED}):
                 continue
+            if self._prepared_tips({"id": batch_id}, tip, only=revision):
+                continue  # the batch's own prepared chain on code that lands with `tip`
             if chain._git(self.clone, "merge-base", "--is-ancestor", revision, tip).returncode == 0:
                 continue
             return f"the artifact pool was seeded with {revision[:12]}'s outputs, which do not land with this tip"
@@ -8736,6 +8756,7 @@ class Controller:
                 task["batch_id"],
                 task_id=task["id"],
                 tip=task["tip"],
+                onto=task["onto"],
                 clean=True,
                 pre_rebased=True,
                 **({"unchecked_lane_tip": lane} if (lane := self._unchecked_lane_onto(task["onto"])) else {}),

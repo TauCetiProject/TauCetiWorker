@@ -431,7 +431,7 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    that base. Every kind also lists the tips the last two landed heads landed as
    (`Controller._landed_tips`, see controller.md) after those batch tips and before the base, and
    every kind but `pre_rebase` lists, right after the batch's previous tips, the tips the batch's
-   adopted pre-rebased preparations published that land with the task's tip
+   adopted or clean pre-rebased preparations published that land with the task's tip
    (`Controller._prepared_tips`, see controller.md), which a seal onto a moved `main` leaves out of
    `batch_tips`. No
    other batch's earlier tip is listed: it can hold outputs of members that never land, and the
