@@ -1231,6 +1231,11 @@ def early_lint(
         verifier_root = tools_root / VERIFIER_DIR
         verifier_root.mkdir(parents=True, exist_ok=True)
         verifier = Path(tempfile.mkdtemp(prefix="early-lint-", dir=verifier_root))
+        # As in `_check`: candidate code can write `.lake`, and the fallback driver build writes under it.
+        work = worktree / WORK_DIR
+        if work.is_symlink():
+            work.unlink()
+        work.mkdir(parents=True, exist_ok=True)
         scripts, ref = pinned_scripts(worktree, tools_root, verifier, record)
         modules = changed_modules(worktree, base)
         record["modules"] = len(modules)
@@ -1405,7 +1410,8 @@ def verify(
     With ``early``, `early_lint` runs between the green build and ``check`` (its record is
     ``early_lint``): when it reports findings the verification stops there, without ``check``, with
     ``ok`` false, those findings as ``diagnostics`` and ``stopped`` set to ``early_lint``, so the caller
-    can hand them to the agent at once. Otherwise ``check`` runs exactly as without it."""
+    can hand them to the agent at once; when ``cancel`` was set meanwhile it stops with ``stopped`` set to
+    ``cancelled``. Otherwise ``check`` runs exactly as without it."""
     started = time.monotonic()
     record: dict = {"ok": True, "diagnostics": []}
     lock = lock or worktree / repair_tools.TOOLS_DIR / repair_tools.LOCK_DIR
@@ -1451,6 +1457,9 @@ def verify(
                 if found["status"] == "failed":
                     # Back to the agent before the audit runs; the caller verifies again afterwards.
                     record.update(ok=False, stopped="early_lint", diagnostics=found["diagnostics"])
+                elif cancel is not None and cancel.is_set():
+                    # Stopped or the claim lost during the early lint: start none of the checks.
+                    record.update(ok=False, stopped="cancelled")
             if record.get("stopped") is None:
                 checks = check(
                     worktree,

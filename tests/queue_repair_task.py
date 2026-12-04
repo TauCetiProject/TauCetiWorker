@@ -7451,6 +7451,72 @@ class WorkerAudits(Fixture):
         self.assertEqual((record["status"], record["findings"]), ("unavailable", 0))
         self.assertIn("no pin", record["reason"])
 
+    def test_two_early_handoffs_then_the_verification_runs_as_before(self):
+        self.service.tasks[1]["kind"] = "prepare"
+        finding = {"kind": "lint", "module": "TauCeti.Two", "path": "TauCeti/Two.lean", "linter": "simpNF"}
+        finding |= {"declaration": "two", "message": "simpNF: two"}
+        failed = {"status": "failed", "diagnostics": [finding], "findings": 1}
+        cfg = self.config()
+        with patch.object(repair_audit, "early_lint", return_value=failed) as early:
+            outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertEqual(early.call_count, repair_task.EARLY_LINT_HANDOFFS)
+        self.assertEqual([e["status"] for e in outcome["early_lint"]], ["failed", "failed"])
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        self.assertEqual(verification["checks"]["lint"]["scope"], "full")
+        calls = self.agent_calls()
+        self.assertEqual([c["resume"] for c in calls], [None, "sess-1", "sess-2"])
+        notes = json.loads(self.service.results[0]["worker_notes"])
+        self.assertEqual(notes["local_verification"], {"tip": outcome["tip"], "checks_passed": True})
+        self.assertEqual(notes["attestation"]["lint_scope"], "full", "attested from the complete checks")
+
+    def test_a_cancel_during_the_early_lint_starts_no_check(self):
+        cancel = threading.Event()
+
+        def early(*args, **kwargs):
+            cancel.set()
+            return {"status": "unavailable", "reason": "Cancelled: stopped", "diagnostics": [], "findings": 0}
+
+        with (
+            patch.object(repair_audit, "early_lint", side_effect=early),
+            patch.object(repair_audit, "check") as check,
+        ):
+            record = repair_audit.verify(
+                self.content.clone,
+                repair.lake_env(self.config().root),
+                base=self.content.base,
+                tools_root=self.root / "tools",
+                logdir=self.root / "logs",
+                early=True,
+                cancel=cancel,
+            )
+        check.assert_not_called()
+        self.assertEqual((record["ok"], record["stopped"]), (False, "cancelled"), record)
+        self.assertEqual(record["early_lint"]["status"], "unavailable")
+
+    def test_the_early_lint_does_not_follow_a_link_left_for_the_audit_work_directory(self):
+        target = self.root / "elsewhere"
+        target.mkdir()
+        (target / "drivers").mkdir()
+        (target / "drivers" / "keep").write_text("worker-owned\n")
+        worktree = self.root / "wt"
+        repair.create_worktree(self.content.clone, self.content.tip, worktree)
+        work = worktree / repair_audit.WORK_DIR
+        shutil.rmtree(work, ignore_errors=True)
+        work.parent.mkdir(parents=True, exist_ok=True)
+        work.symlink_to(target)
+        record = repair_audit.early_lint(
+            worktree,
+            repair.lake_env(self.config().root),
+            base=self.content.base,
+            tools_root=self.root / "tools",
+            logdir=self.root / "logs",
+        )
+        self.assertEqual(record["status"], "passed", record)
+        self.assertFalse(work.is_symlink())
+        self.assertEqual((target / "drivers" / "keep").read_text(), "worker-owned\n")
+
     def test_the_early_lint_does_not_wait_long_for_the_host_lock(self):
         lock = self.root / "shared" / "heavy-checks.lock"
         lock.parent.mkdir(parents=True)
@@ -8014,6 +8080,7 @@ class StreamAudits(WorkerAudits):
     test_a_repair_verifies_without_the_early_lint = None
     test_the_early_lint_handoffs_are_bounded = None
     test_an_early_lint_that_cannot_run_leaves_the_verification_as_before = None
+    test_two_early_handoffs_then_the_verification_runs_as_before = None
 
 
 class SessionStartLints(Fixture):
