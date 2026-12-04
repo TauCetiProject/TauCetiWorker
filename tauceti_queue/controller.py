@@ -2532,8 +2532,10 @@ class Controller:
             if self._pre_rebased_prepare(task):
                 # An offer made while the head's CI ran is not newly claimed once it passed (`_head_landing`);
                 # an owner already holding it finishes.
-                if self._pre_rebased_prepare_current(task, batch) and not (
-                    task["onto"] == (self._head() or {}).get("tip") and self._head_landing(self._head())
+                if (
+                    self._pre_rebased_prepare_current(task, batch)
+                    and not (task["onto"] == (self._head() or {}).get("tip") and self._head_landing(self._head()))
+                    and not self._ref_publishing(self.pre_rebased_ref(task["batch_id"], task["tip"]), task["tip"])
                 ):
                     found.append((task, batch))
                 continue
@@ -2564,6 +2566,13 @@ class Controller:
             )
         )
         return found
+
+    def _ref_publishing(self, ref: str, sha: str) -> bool:
+        """`_retain` queued `ref` at `sha` for GitHub and the push has not succeeded yet. A worker fetches
+        a pre-rebased preparation's chain from that ref, so the task is not offered before it is there
+        (decision 330: it can now be created while a head's CI send keeps the pass busy for minutes)."""
+        entry = self.store.row("outbox", {"key": f"retain:{ref}:{sha}"})
+        return entry is not None and entry["state"] == "pending"
 
     def _active_task_claims(self) -> list[dict[str, Any]]:
         """Every worker's live task claim, on any batch: what `repair_concurrency` bounds."""
@@ -7092,6 +7101,9 @@ class Controller:
                 f"head {head['id']} waits for an authorized worker to claim {task['kind']} task {task['id']}"
             )
             return
+        if not self._successor_before_dispatch(head, now):
+            return
+        head = self._head() or head
         self._ci(head, now)
         self._schedule_predicted_repair(head, now)
         head = self._head() or head
@@ -7567,9 +7579,11 @@ class Controller:
         Only a head whose chain is submitted and validated and is waiting for (or has) its CI verdict
         qualifies: it is based on the canonical commit (rebased, or adopted from a task), has no open
         task and no claim, and its current version has a dispatched attempt that has not failed on
-        the source. Before that the head's own conflicts and build are unsettled, and a replay onto
-        it would inherit them; after a source failure its tip is about to change. The stacked pair is
-        never built here, and nothing done to the open batch is a CI verdict.
+        the source, or its tip passed its own verification and only the send is outstanding
+        (`_verified_awaiting_dispatch`, decision 330). Before that the head's own conflicts and build
+        are unsettled, and a replay onto it would inherit them; after a source failure its tip is
+        about to change. The stacked pair is never built here, and nothing done to the open batch is a
+        CI verdict.
         """
         if head is None:
             return "no head"
@@ -7589,10 +7603,53 @@ class Controller:
             or attempt["head_sha"] != head["tip"]
             or attempt["dispatch_state"] in {"prepared", "rejected"}
         ):
+            if self._verified_awaiting_dispatch(head, attempt):
+                return None
             return f"head {head['id']} v{head['version']} is not dispatched"
         if attempt["outcome"] not in (OUTCOME_PENDING, OUTCOME_PASS, OUTCOME_INFRASTRUCTURE):
             return f"head {head['id']} CI attempt {attempt['id']} is {attempt['outcome']}"
         return None
+
+    def _verified_awaiting_dispatch(self, head: dict[str, Any], attempt: dict[str, Any] | None) -> bool:
+        """The head's tip passed its own verification (`_head_tip_verified`) and only its CI request is
+        still to be sent: no attempt for the tip yet, or one prepared and not yet sent.
+
+        Such a head's chain and build are settled, so `_pre_rebase_blocked` lets the next batch be
+        replayed and prepared on its tip without waiting for the send (decision 330). The send takes
+        minutes of source and GitHub I/O (4 to 8 min per head in Dec 2026), the tip does not change at
+        it, and the next batch's preparation is the long pole of each landing cycle. A tip no worker
+        verified (an unchecked lane tip, a rebased head) still waits for its dispatch, as does a
+        rejected send and everything while `publication_enabled` is off."""
+        if not self.setting("publication_enabled") or not self._head_tip_verified(head):
+            return False
+        current = attempt is not None and attempt["head_sha"] == head["tip"]
+        return not current or attempt["dispatch_state"] == "prepared"
+
+    def _successor_before_dispatch(self, head: dict[str, Any], now: float) -> bool:
+        """Run the next batch's pre-rebase and the preparation of its pre-rebased chain before `_ci`
+        sends the CI request of a head that `_verified_awaiting_dispatch` allows; False when the head
+        changed meanwhile and the send should wait for the next pass.
+
+        `_reconcile_head` calls it once the head is based on the canonical commit, which is when a
+        head sealed from its prepared pre-rebase gets its verified tip (`_seal_from_pre_rebase`). The
+        send runs in the same pass and the pass waits for it, so without this the successor's
+        `prepare` task would be created, and claimed, only once the send returned. The outbox is
+        drained when anything was created, so the refs a worker fetches for the task are on GitHub
+        before the send starts. The later steps of the pass run as before and find nothing more to do."""
+        if not self._verified_awaiting_dispatch(head, self._current_attempt(head)):
+            return True
+        before = self.store.row("tasks", {"repository": self.repository}, order="id DESC")
+        self._discard_unverified_pre_rebase(now)
+        self._pre_rebase(now)
+        self._prepare_pre_rebased(now)
+        after = self.store.row("tasks", {"repository": self.repository}, order="id DESC")
+        if (after or {}).get("id") == (before or {}).get("id"):
+            return True
+        self._drain_outbox(self.clock())
+        current = self._head()
+        return current is not None and all(
+            current[key] == head[key] for key in ("id", "state", "version", "tip", "base")
+        )
 
     def _pre_rebase_target(self) -> str | None:
         """What the oldest open batch is pre-rebased onto: the head's tip, or `main` when no head is left."""
@@ -8518,8 +8575,9 @@ class Controller:
 
         Nothing is created until `_pre_rebased_prepare_blocked` allows it. `_pre_rebase` must first
         have replayed the batch onto the head's current tip, covering the batch's tip, and that replay
-        waits for the head to be based on `main` and dispatched to CI, with no open task or claim of its
-        own (a speculative check of the head excepted, `_pre_rebase_blocked`). A worker must also have
+        waits for the head to be based on `main` and dispatched to CI (or verified with only the send
+        outstanding, `_verified_awaiting_dispatch`), with no open task or claim of its own (a
+        speculative check of the head excepted, `_pre_rebase_blocked`). A worker must also have
         verified exactly the head's tip clean (`_head_tip_verified`: the head's own task, or the
         preparation it sealed from; a CI pass alone does not count), and the head's current CI attempt
         must not have passed (`_head_landing`). So the batch is prepared while the head waits for its CI

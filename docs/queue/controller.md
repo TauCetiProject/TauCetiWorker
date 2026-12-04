@@ -169,7 +169,11 @@ I/O, below):
    evidence (the worker replays the chain itself and resolves each conflict in turn,
    docs/queue/repair-task.md, "Rebase conflicts: one commit at a time");
    a head with an open task waits for a worker; otherwise CI (below) and, on a pass, promotion
-   through the outbox.
+   through the outbox. Before sending the CI request of a head whose tip passed its own
+   verification (`_verified_awaiting_dispatch`, which a head sealed from its prepared pre-rebase
+   meets once based on the canonical commit), step 6's pre-rebase and step 7's pre-rebased
+   preparation run here, and the outbox is drained so the new task's refs are on GitHub: the send
+   takes minutes, and the next batch's preparation should not wait for it (decision 330).
 6. Pre-rebase (below): supersede stale `pre_rebase` tasks; once the head's chain is submitted and
    waits for its verdict, replay the oldest open batch onto the head's tip, creating a `pre_rebase`
    task for a conflict only once the batch is prepared (below).
@@ -311,7 +315,8 @@ pre_rebase task T`), and each open batch's status carries `background` (below).
 Pre-rebase (item 9 of "Pipeline acceleration behind the head" in the plan): once the head's chain is
 submitted and validated and waits for its CI verdict (`_pre_rebase_blocked` is None: the head is based
 on the canonical commit, has no open task and no claim, and its current version has a dispatched
-attempt that is pending, passed, or failed on infrastructure), the oldest open batch is replayed onto
+attempt that is pending, passed, or failed on infrastructure, or its tip passed its own verification
+and only the send of its CI request is outstanding, decision 330), the oldest open batch is replayed onto
 the head's tip with `chain.replay`, never earlier, since the head's unsettled conflicts and build
 would leak into the replay; `pre_rebase_enabled` turns it off. The batch stays open on its own base
 and keeps its own chain (insertion appends there); the result is recorded beside it
