@@ -73,12 +73,15 @@ EARLY_LINT_LOCK_WAIT_SECONDS = 120
 # in `WalkingAdjunction/BotOrdinal.lean` (two steps). There, two steps added 620 modules to the 574
 # changed ones; the scope stops at `CHANGED_LINT_MODULE_LIMIT`, nearest modules first.
 EARLY_LINT_NEIGHBOUR_DEPTH = 2
-# A line that gives a declaration a simp attribute: `@[simp]`, `@[simps]`, `@[reassoc (attr := simp)]`,
-# `attribute [simp] ...`. Only the attribute's first line is read.
-SIMP_ATTRIBUTE = re.compile(r"(?:@\[|\battribute\s*\[)[^\]\n]*\bsimps?\b")
-PROJECT_IMPORT = re.compile(
-    r"^\s*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?(TauCeti(?:\.[A-Za-z_][A-Za-z0-9_']*)+)\s*$", re.M
-)
+# The sources are the candidate's: `lint_neighbours` reads at most this much of each, all in linear time,
+# and gives up (the changed modules alone are linted) past this many seconds. It took 0.3 s at task 1964's tip.
+NEIGHBOUR_SOURCE_BYTES = 4 << 20
+NEIGHBOUR_SECONDS = 30
+# The openers of a simp attribute: `@[simp]`, `@[simps]`, `@[reassoc (attr := simp)]`, `attribute [simp] ...`
+# (`has_simp_attribute`). Only the attribute's first line is read.
+ATTRIBUTE_OPENER = re.compile(r"@\[|\battribute[ \t]*\[")
+SIMP_WORD = re.compile(r"\bsimps?\b")
+PROJECT_MODULE = re.compile(r"TauCeti(?:\.[A-Za-z_][A-Za-z0-9_']*)+")
 DRIVER_FAILURE = "LINT-ENV: FAIL \u2014 driver failure"  # lint-env.sh's fail() line for its own drivers
 # Driver processes for the whole-library lint (lint-env.sh's LINT_SHARDS; scoped lints ignore it).
 # Each imports the whole library and lints every second declaration. On chungus2 two shards took
@@ -892,61 +895,121 @@ def changed_modules(worktree: Path, base: str) -> list[str]:
     return sorted({f[: -len(".lean")].replace("/", ".") for f in files})
 
 
+def has_simp_attribute(text: str) -> bool:
+    """Whether a line of ``text`` opens an attribute list naming ``simp`` or ``simps`` before it closes.
+    Linear in ``text``: each ``]``-delimited stretch of a line is searched once, from its first opener."""
+    for line in text.splitlines():
+        for stretch in line.split("]"):
+            opener = ATTRIBUTE_OPENER.search(stretch)
+            if opener and SIMP_WORD.search(stretch, opener.end()):
+                return True
+    return False
+
+
+def header_imports(text: str) -> list[str]:
+    """The TauCeti modules a Lean file's header imports: its leading ``module``, ``prelude`` and
+    ``[public] [meta] import [all] M`` commands, past comments (nested ``/- -/`` and ``--``), up to the
+    first other token."""
+    found: list[str] = []
+    i, n = 0, len(text)
+    expect_module = False
+    while i < n:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("--", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end + 1
+        elif text.startswith("/-", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("/-", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("-/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        else:
+            j = i
+            while j < n and not text[j].isspace() and not text.startswith("--", j) and not text.startswith("/-", j):
+                j += 1
+            token, i = text[i:j], j
+            if expect_module:
+                if token == "all":
+                    continue
+                if PROJECT_MODULE.fullmatch(token):
+                    found.append(token)
+                expect_module = False
+            elif token == "import":
+                expect_module = True
+            elif token not in ("module", "prelude", "public", "meta"):
+                break
+    return found
+
+
 def lint_neighbours(worktree: Path, base: str, modules: list[str], limit: int) -> list[str]:
     """Unchanged TauCeti modules for the early lint to take beside the changed ``modules``: those at most
-    ``EARLY_LINT_NEIGHBOUR_DEPTH`` project import steps from a changed module whose diff since ``base``
-    adds a simp attribute, that declare simp lemmas themselves (`SIMP_ATTRIBUTE`), nearest first and in
-    name order, at most ``limit``. Reads the checked-out sources; a module without one is skipped."""
+    ``EARLY_LINT_NEIGHBOUR_DEPTH`` project import steps (through changed modules or not) from a changed
+    module whose diff since ``base`` adds a simp attribute, that declare simp lemmas themselves
+    (`has_simp_attribute`), nearest first and in name order, at most ``limit``. Reads the checked-out
+    sources, at most ``NEIGHBOUR_SOURCE_BYTES`` of each; a module without one is skipped. Raises
+    ``Unavailable`` when git fails or it takes longer than ``NEIGHBOUR_SECONDS``."""
     if limit <= 0:
         return []
+    deadline = time.monotonic() + NEIGHBOUR_SECONDS
     try:
         proc = subprocess.run(
             ["git", "-C", str(worktree), "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
             + ["-U0", "--diff-filter=d", base, "HEAD", "--", "TauCeti"],
             capture_output=True,
-            timeout=120,
+            timeout=NEIGHBOUR_SECONDS,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise Unavailable(f"the lint neighbours: git diff {base[:12]} HEAD: {error}") from None
     if proc.returncode != 0:
-        raise Unavailable(
-            f"the lint neighbours: git diff {base[:12]} HEAD: {_tail(proc.stderr.decode(errors='replace'))}"
-        )
+        stderr = _tail(proc.stderr.decode(errors="replace"))
+        raise Unavailable(f"the lint neighbours: git diff {base[:12]} HEAD: {stderr}")
     changed = set(modules)
-    seeds: set[str] = set()
+    added: dict[str, list[str]] = {}
     current = None
     for line in proc.stdout.decode(errors="replace").splitlines():
         if line.startswith("+++ "):
             path = line[4:].removeprefix("b/")
             current = path[: -len(".lean")].replace("/", ".") if MODULE_PATH.match(path) else None
-        elif current in changed and line.startswith("+") and SIMP_ATTRIBUTE.search(line):
-            seeds.add(current)
+        elif current in changed and line.startswith("+"):
+            added.setdefault(current, []).append(line[1:])
+    seeds = sorted(m for m, lines in added.items() if has_simp_attribute("\n".join(lines)))
 
     texts: dict[str, str | None] = {}
 
     def source(module: str) -> str | None:
+        if time.monotonic() > deadline:
+            raise Unavailable(f"the lint neighbours took longer than {NEIGHBOUR_SECONDS}s")
         if module not in texts:
             path = worktree / (module.replace(".", "/") + ".lean")
             try:
-                texts[module] = path.read_text(errors="replace") if path.is_file() and not path.is_symlink() else None
+                if path.is_file() and not path.is_symlink():
+                    with path.open("rb") as handle:
+                        texts[module] = handle.read(NEIGHBOUR_SOURCE_BYTES).decode(errors="replace")
+                else:
+                    texts[module] = None
             except OSError:
                 texts[module] = None
         return texts[module]
 
     found: list[str] = []
-    seen = set(changed)
-    frontier = sorted(seeds)
+    seen = set(seeds)
+    frontier = seeds
     for _ in range(EARLY_LINT_NEIGHBOUR_DEPTH):
         step: set[str] = set()
         for module in frontier:
-            for imported in PROJECT_IMPORT.findall(source(module) or ""):
+            for imported in header_imports(source(module) or ""):
                 if imported not in seen:
                     seen.add(imported)
                     step.add(imported)
         frontier = sorted(m for m in step if source(m) is not None)
         for module in frontier:
-            if SIMP_ATTRIBUTE.search(source(module) or ""):
+            if module not in changed and has_simp_attribute(source(module) or ""):
                 found.append(module)
                 if len(found) >= limit:
                     return found

@@ -7686,6 +7686,53 @@ class WorkerAudits(Fixture):
         self.assertEqual(repair_audit.lint_neighbours(repo, base, changed, 0), [])
         with self.assertRaises(repair_audit.Unavailable):
             repair_audit.lint_neighbours(repo, "0" * 40, changed, 10)
+        with patch.object(repair_audit, "NEIGHBOUR_SECONDS", -1), self.assertRaises(repair_audit.Unavailable):
+            repair_audit.lint_neighbours(repo, base, changed, 10)
+
+    def test_lint_neighbours_pass_through_changed_modules_and_read_imports_past_comments(self):
+        repo = self.root / "through"
+        repo.mkdir()
+        sh(repo, "init", "--quiet", "-b", "main")
+        sh(repo, "config", "user.name", "Fixture")
+        sh(repo, "config", "user.email", "fixture@example.invalid")
+        simp = "@[simp] theorem t : True := trivial\n"
+        base = commit(
+            repo,
+            "base",
+            {
+                "TauCeti/Helper.lean": "import TauCeti.Old\ntheorem h : True := trivial\n",
+                "TauCeti/Old.lean": simp,
+                "TauCeti/Commented.lean": simp,
+                "TauCeti/Hidden.lean": simp,
+            },
+        )
+        commit(
+            repo,
+            "batch",
+            {
+                "TauCeti/Helper.lean": "import TauCeti.Old\ntheorem h : True := by trivial\n",
+                "TauCeti/New.lean": "/- a /- nested -/ comment\nimport TauCeti.Hidden -/\nmodule\n"
+                "public import TauCeti.Helper -- the helper\nimport /- inline -/ TauCeti.Commented\n"
+                "-- import TauCeti.Hidden\n" + simp + "import TauCeti.Hidden\n",
+            },
+        )
+        changed = repair_audit.changed_modules(repo, base)
+        self.assertEqual(changed, ["TauCeti.Helper", "TauCeti.New"])
+        # Helper changed without adding a simp lemma: Old is still reached through it, and Helper is not
+        # returned; Hidden is imported only in comments and after the header.
+        self.assertEqual(repair_audit.lint_neighbours(repo, base, changed, 10), ["TauCeti.Commented", "TauCeti.Old"])
+
+    def test_the_simp_attribute_scan_is_linear_on_unclosed_openers(self):
+        self.assertTrue(repair_audit.has_simp_attribute("@[reassoc (attr := simp)] theorem x"))
+        self.assertTrue(repair_audit.has_simp_attribute("attribute [local simp] foo"))
+        self.assertTrue(repair_audit.has_simp_attribute("@[simps] def x"))
+        self.assertFalse(repair_audit.has_simp_attribute("@[ext] theorem x := by simp"))
+        self.assertFalse(repair_audit.has_simp_attribute("@[simprocs] def x"))
+        text = "-- " + "@[" * 200_000 + "\n"
+        started = time.monotonic()
+        self.assertFalse(repair_audit.has_simp_attribute(text))
+        self.assertEqual(repair_audit.header_imports("import TauCeti.A\n" + text), ["TauCeti.A"])
+        self.assertLess(time.monotonic() - started, 2)
 
     def test_a_changed_only_driver_failure_falls_back_to_the_whole_library_lint(self):
         # Batch 465's tip: the changed-only docstring-scan driver could not compile its module list.
