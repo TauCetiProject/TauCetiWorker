@@ -192,33 +192,89 @@ Deploy the matching repair runner before enabling mixed admission. CI validates 
 existing per-member scope/dependency gates; landing rechecks original heads,
 targets, holds and current review authority.
 
-Human-approved GitHub control-file changes keep their existing GitHub-only CI
-path. Source-candidate CI refuses any batch whose diff leaves the native path
-policy (paths under the policy's prefix plus its allow list), so such a PR can
-never share a batch with a Forgejo PR. Under Forgejo primary every batch goes
-through source-candidate CI, and these changes wait with an explicit reason
-(`require GitHub primary and a GitHub-only batch`); switch temporarily to GitHub
-primary to land them. A primary change to Forgejo refuses pending batches
-containing these changes.
+A GitHub PR whose own diff leaves the native path policy (paths under the
+policy's prefix plus its allow list: `.github/`, `scripts/`, docs, `README.md`,
+`AGENTS.md` and so on) is a control-file change. It needs a repository admin's
+approval of its head, as GitHub's `scope` check has always required. Under GitHub
+primary such an approval only authorizes the scope: the PR then joins ordinary
+batches, Forgejo members included, like any other approved PR (decision 344,
+"Admin scope grants in ordinary batches" below). Without one, a batch with a
+Forgejo member refuses it and it goes into a GitHub-only batch in its turn, whose
+GitHub CI checks the approval. Under Forgejo primary every batch goes through
+source-candidate CI and lands on Forgejo first, and these changes wait with an
+explicit reason (`require GitHub primary and a GitHub-only batch`); switch
+temporarily to GitHub primary to land them. A primary change to Forgejo refuses
+pending batches containing these changes.
+
+### Admin scope grants in ordinary batches
+
+Under GitHub primary with mixed sources admitted, each waiting GitHub input is
+classified once before routing (`_classify_control_inputs`): its own paths
+outside the native path policy, from its merge base with `main` to its accepted
+head, are stored in `evidence.control_paths` with that merge base
+(`evidence.control_merge_base`) and `evidence.control_files`, and a control-file
+input gets `no_repair`, which no label event clears. A push makes a new input,
+which is classified again. An input is not probed until it is classified (status
+reason `control-lane: waits for its head to be classified`).
+
+The input holds a **grant** (`_scope_grant`) when the admin approval the Bors
+feed publishes for it (`feeds._admin_scope`: the original `gerat r+`/`bors r+`
+evidence or `evidence.admin_reapproval`) names exactly its accepted head and that
+merge base. `lakefile.toml` and `lakefile.lean` are never granted: their own
+attestation accepts only a narrow class of changes, so such a PR keeps the
+GitHub-only route (or `bors emergency`). A grant never carries over to another
+head, and a Forgejo PR never holds one.
+
+A chain may change a path outside the policy only through a grant
+(`scope_grants.violations`), checked before insertion, on every repair
+submission and again at promotion:
+
+- each first-parent commit that changes such a path is a single-parent queue
+  commit whose `Source-PR` and `Accepted-Head` trailers name a member holding a
+  grant, and the member's own diff changes each of those paths;
+- each of those paths has in the commit exactly the tree entry it has at the
+  member's accepted head, so neither a replay nor a repair changes what the admin
+  approved. A repair may never edit the member itself (`no_repair`), nor add such
+  a path to another member's commit.
+
+Source-candidate CI applies the same rule from the immutable candidate
+(TauCetiTools `ci_candidate_workflow.member_scope_approval`, in `member-policy`):
+it reads the approvals from the queue's feed (the record GitHub's batch `scope`
+check reads), requires the approver to be a repository admin now, and only then
+treats the candidate's restricted paths as approved. A feed or permission it
+cannot read makes `scope` an infrastructure result to retry, not a failure to
+repair. Promotion rechecks each grant on the member's input and asks GitHub,
+through the admin cache, whether the approver is still an admin; a refusal holds
+the promotion (`reconciliation-required`), and an unreadable answer defers it.
+
+To land such a PR sooner, use the separate commands, never the approval:
+`gerat r+ p=10` (or `gerat p=10` once approved) puts it ahead of lower
+priorities in the insertion window, so it normally joins the next ordinary batch
+without overtaking any batch, and `gerat emergency` lands it next in a batch of
+its own ([operations.md](operations.md), "Landing a PR
+urgently").
 
 ### The control-file lane
 
-Without help, a control-file PR blocks Forgejo PRs in both directions: probed
-into a batch with Forgejo members it is refused, and once it is in a GitHub-only
-batch every Forgejo PR probed there is refused (`native candidate needs a
-compatible batch or changes within the native path policy`) until that batch
-lands. The `control_lane_enabled` setting (off by default) gives these PRs a lane
-of their own. It applies only while mixed sources are admitted under GitHub
-primary; otherwise every rule below is off.
+Decision 344 replaced the lane with the grants above: an admin's approval of a
+control-file PR should authorize its scope, not jump the queue. The lane remains
+as the rollback, behind `control_lane_enabled` (off by default, and off in
+production since 6 Dec 2026). With it on, every rule in this section applies and
+control-file inputs never enter ordinary batches, granted or not.
 
-- **Eligibility.** Each waiting GitHub input is classified once, before routing:
-  it is a control-file change when its own diff, from its merge base with `main`
-  to its accepted head, leaves the native path policy (exactly what
-  source-candidate CI refuses). This covers `.github/`, `scripts/`, lakefiles,
-  docs and any other path outside the policy. A PR that also touches native paths
-  goes to the lane whole. The classification is stored in the input's
-  `evidence.control_files`; a push makes a new input, which is classified again.
-  Forgejo PRs are never lane members: one outside the policy keeps today's wait.
+Before grants, a control-file PR blocked Forgejo PRs in both directions: probed
+into a batch with Forgejo members it was refused, and once it was in a GitHub-only
+batch every Forgejo PR probed there was refused (`native candidate needs a
+compatible batch or changes within the native path policy`) until that batch
+landed. The `control_lane_enabled` setting gives these PRs a lane of their own.
+It applies only while mixed sources are admitted under GitHub primary; otherwise
+every rule below is off.
+
+- **Eligibility.** Every control-file input (classified as above) goes to the
+  lane, whether or not it holds a grant. This covers `.github/`, `scripts/`,
+  lakefiles, docs and any other path outside the policy. A PR that also touches
+  native paths goes to the lane whole. Forgejo PRs are never lane members: one
+  outside the policy keeps today's wait.
 - **The lane batch.** At most one open lane batch (`batches.lane = 'control'`)
   exists. It is created on `main` when a control-file input waits, takes every
   waiting control-file input first in first out, and is removed when it is empty
@@ -272,8 +328,8 @@ primary; otherwise every rule below is off.
   for every restricted path. A lane head that changes `lakefile.*` or Lean files
   under `scripts/` changes Lake build inputs: it gets no cache hit and the next
   head waits for its base cache to be published.
-- **No repair.** A control-file input gets `no_repair`, which no label event
-  clears. Repair agents never edit it: a failing lane head goes to repair like
+- **No repair.** A control-file input has `no_repair`, as in ordinary batches.
+  Repair agents never edit it: a failing lane head goes to repair like
   any other, and a repair may only empty a member, which the queue then
   withdraws as `problem-anticipated`. The
   withdrawal comment says the queue does not edit control files.
@@ -290,7 +346,8 @@ the waiting GitHub inputs and opens the lane batch.
 
 **Disabling.** Set it to `false`. A live lane batch is then staged as an ordinary
 open batch, oldest first, and nothing else needs cleaning up. Inputs already
-classified keep `no_repair`.
+classified keep `no_repair`; those classified before decision 344 are classified
+again to record their paths, and then follow the grant rules.
 
 **A batch that already carries a control-file PR.** Enabling the lane does not
 move members inserted before it: membership of a batch is fixed, and the queue

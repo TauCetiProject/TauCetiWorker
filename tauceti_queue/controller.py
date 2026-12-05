@@ -114,6 +114,12 @@ LANE_CONTROL = "control"
 CONTROL_EVIDENCE = "control_files"
 # `inputs.last_probe` of a GitHub input the lane could not classify yet (its head is unavailable).
 CONTROL_UNCLASSIFIED = "control-lane: waits for its head to be classified"
+# Beside `CONTROL_EVIDENCE`: the input's own paths outside the native path policy (None when more than
+# `CONTROL_PATHS_LIMIT`) and the merge base they were read from (None when there was none), which an
+# admin approval must name for the input to join ordinary batches (`_scope_grant`, decision 344).
+CONTROL_PATHS = "control_paths"
+CONTROL_MERGE_BASE = "control_merge_base"
+CONTROL_PATHS_LIMIT = 1000
 MERGED_TITLE_PREFIX = "[Merged by Bors] - "  # what bors-ng writes when it closes a squash-landed member
 # Approvals whose status comment starts at approval (a person's `bors` or `gerat` command); an
 # approval by review policy gets its first status comment when it enters staging.
@@ -349,7 +355,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # The control-file lane (`_control_lane_active`, docs/queue/mixed-sources.md): with mixed sources
     # admitted under GitHub primary, a GitHub PR whose own diff leaves the native path policy is staged
     # in its own batch, which becomes the head ahead of every ordinary open batch, and is never repaired.
-    # Off: every lane rule is off and a live lane batch is staged as an ordinary open batch.
+    # Off (decision 344): such a PR joins ordinary batches once a repository admin approved its head
+    # (`_scope_grant`), is still never repaired, and a live lane batch is staged as an ordinary open batch.
     "control_lane_enabled": False,
     # Decision 330 B: when the head slot frees, the control-file lane batch waits one turn behind the
     # next ordinary batch if that batch has a finished or claimed preparation on `main`
@@ -2882,9 +2889,9 @@ class Controller:
                 self.mixed is not None
                 and self.mixed.mode == "admit"
                 and self._candidate_coordinator(batch_id=batch["id"]) is not None
-                and not self.mixed.supports_candidate(task["onto"], tip_sha)
+                and not self._scope_supported(task["onto"], tip_sha, self._batch_grants(batch))
             ):
-                # Source-candidate CI would pass this chain and promotion would then refuse it
+                # Source-candidate CI would refuse this chain's scope, and promotion would refuse it too
                 # (`MixedCandidateCI.verify_promotion`), holding the head: refuse it here instead.
                 self._count("chain_validation_failures")
                 violations = [
@@ -2892,7 +2899,8 @@ class Controller:
                         "source-ci-scope",
                         "the chain changes files outside the native path policy, which a batch with a "
                         "Forgejo member cannot land: leave control files (`.github/`, the lakefile, "
-                        "scripts and other files outside the project's sources) as the members have them",
+                        "scripts and other files outside the project's sources) as the members have them; "
+                        "only a member a repository admin approved may change them, exactly as approved",
                     )
                 ]
                 self.store.journal(
@@ -3709,17 +3717,20 @@ class Controller:
 
     # --- the control-file lane ---------------------------------------------------------------------
 
-    def _control_lane_active(self) -> bool:
-        """Whether the control-file lane applies: on, with mixed sources admitted under GitHub primary
-        and no source-candidate CI for GitHub batches. Under Forgejo primary every batch goes through
-        source-candidate CI, which cannot authorize control files, so such a PR keeps waiting there."""
+    def _control_routing_active(self) -> bool:
+        """Whether control-file inputs are classified and routed: mixed sources admitted under GitHub
+        primary and no source-candidate CI for GitHub batches. Under Forgejo primary every batch goes
+        through source-candidate CI and lands on Forgejo first, so such a PR keeps waiting there."""
         return bool(
-            self.setting("control_lane_enabled")
-            and self.mixed is not None
+            self.mixed is not None
             and self.mixed.mode == "admit"
             and self.mixed.primary == "github"
             and self.candidate_ci is None
         )
+
+    def _control_lane_active(self) -> bool:
+        """Whether the control-file lane applies: `control_lane_enabled` and `_control_routing_active`."""
+        return bool(self.setting("control_lane_enabled") and self._control_routing_active())
 
     @staticmethod
     def _control_input(row: dict[str, Any]) -> bool:
@@ -3786,63 +3797,160 @@ class Controller:
                 request()
 
     def _ordinary_waiting(self) -> list[dict[str, Any]]:
-        """`_waiting` without the inputs the active lane takes, which ordinary insertion never probes: a
-        GitHub input enters an ordinary batch only once it is classified as not a control-file change
-        (one approved while the tick ran is classified in the next)."""
+        """`_waiting` without the inputs ordinary insertion never probes. While control-file inputs are
+        routed, a GitHub input enters an ordinary batch only once it is classified (one approved while
+        the tick ran is classified in the next), so its admin grant is known when it is probed; with the
+        lane on, the lane takes every control-file input instead.
+
+        With the lane off, a control-file input is probed like any other: with a `_scope_grant` it may
+        share a batch with Forgejo members (decision 344); without one, a batch with a Forgejo member
+        refuses it (`source-ci-scope`) and it goes into a GitHub-only batch in its turn, whose GitHub CI
+        checks the admin approval of every restricted path."""
         rows = self._sprint_inputs([row for row in self._waiting() if not self._label_blocked(row)])
         if not self.setting("forgejo_placement_enabled"):
             rows = [row for row in rows if not isinstance(row["number"], SourceNumber)]
-        if not self._control_lane_active():
+        if not self._control_routing_active():
             return rows
-        return [
-            row
-            for row in rows
-            if isinstance(row["number"], SourceNumber) or loads(row["evidence"], {}).get(CONTROL_EVIDENCE) is False
-        ]
+        lane = self._control_lane_active()
 
-    def _control_change(self, number: Any, head: str, canonical: str) -> bool | None:
-        """Whether a GitHub PR's own diff (its head against its merge base with `canonical`) leaves the
-        native path policy, the paths source-candidate CI refuses; None when that cannot be read now.
-        Run without the lock: it may fetch the head."""
+        def ordinary(row: dict[str, Any]) -> bool:
+            if isinstance(row["number"], SourceNumber):
+                return True
+            control = loads(row["evidence"], {}).get(CONTROL_EVIDENCE)
+            return control is False or (control is True and not lane)
+
+        return [row for row in rows if ordinary(row)]
+
+    def _control_change(self, number: Any, head: str, canonical: str) -> tuple[list[str] | None, str | None] | None:
+        """A GitHub PR's own paths outside the native path policy (its head against its merge base with
+        `canonical`), the paths source-candidate CI refuses without an admin grant, with that merge base;
+        the paths are None beyond `CONTROL_PATHS_LIMIT`, the merge base None when there is none (the
+        whole difference from `canonical` then counts). None when this cannot be read now. Run without
+        the lock: it may fetch the head."""
         if not self._fetch_head(number, head):
             return None
+        merge_base: str | None
         try:
-            base = chain.git(self.clone, "merge-base", canonical, head).strip()
+            merge_base = chain.git(self.clone, "merge-base", canonical, head).strip() or None
         except chain.ChainError:
-            base = canonical  # no merge base: the whole difference from `main` counts
+            merge_base = None
         try:
-            return not self.mixed.supports_candidate(base, head)
+            paths = self.mixed.restricted_paths(merge_base or canonical, head)
         except chain.ChainError as error:
             self.log.warning("control-file classification of #%s failed: %s", number, error)
             return None
+        return (paths if len(paths) <= CONTROL_PATHS_LIMIT else None), merge_base
 
     def _classify_control_inputs(self, now: float) -> None:
-        """Classify each waiting GitHub input once, before routing: a control-file change goes to the lane
-        and is never repaired (`inputs.no_repair`, durable, see `_no_repair_event`). An input row is one
-        accepted head (a push makes a new row), so the classification never needs to change."""
+        """Classify each waiting GitHub input once, before routing: a control-file change is never
+        repaired (`inputs.no_repair`, durable, see `_no_repair_event`) and goes to the lane, or with the
+        lane off to ordinary insertion (`_ordinary_waiting`). An input row is one accepted head (a push
+        makes a new row), so the classification never needs to change; one classified before its paths
+        were recorded is classified again."""
         canonical = self._canonical
-        if canonical is None or not self._control_lane_active():
+        if canonical is None or not self._control_routing_active():
             return
         for row in self._waiting():
-            if isinstance(row["number"], SourceNumber) or CONTROL_EVIDENCE in loads(row["evidence"], {}):
+            if isinstance(row["number"], SourceNumber):
+                continue
+            recorded = loads(row["evidence"], {})
+            if CONTROL_EVIDENCE in recorded and (recorded[CONTROL_EVIDENCE] is False or CONTROL_PATHS in recorded):
                 continue
             with self._lock.unlocked():
-                control = self._control_change(row["number"], row["head_sha"], canonical)
+                classified = self._control_change(row["number"], row["head_sha"], canonical)
             fresh = self.store.row("inputs", {"id": row["id"]})
             if fresh is None or fresh["state"] not in (INPUT_WAITING, INPUT_RESERVED):
                 continue
-            if control is None:
+            if classified is None:
                 if fresh["last_probe"] != CONTROL_UNCLASSIFIED:
                     self.store.update("inputs", {"id": row["id"]}, last_probe=CONTROL_UNCLASSIFIED)
                 continue
+            paths, merge_base = classified
+            control = paths is None or bool(paths)
             evidence = loads(fresh["evidence"], {})
+            first = CONTROL_EVIDENCE not in evidence
             evidence[CONTROL_EVIDENCE] = control
+            if control:
+                evidence[CONTROL_PATHS] = paths
+                evidence[CONTROL_MERGE_BASE] = merge_base
             with self.store.transaction():
                 self.store.update(
                     "inputs", {"id": row["id"]}, evidence=dumps(evidence), **({"no_repair": 1} if control else {})
                 )
-                if control:
+                if control and first:
                     self.store.journal(now, "control-classified", number=row["number"], head=row["head_sha"])
+
+    def _scope_grant(self, row: dict[str, Any], *, live_admin: bool = False) -> frozenset[str] | None:
+        """The paths outside the native path policy a repository admin's approval lets this GitHub input
+        carry into an ordinary batch (decision 344), or None. The approval must be recorded for the
+        input's own accepted head (`feeds._admin_scope`, the record the Bors feed and GitHub's scope
+        check read) and name the merge base its paths were classified against; lakefile changes are
+        never granted (`scope_grants.UNGRANTED_PATHS`). `live_admin` also asks GitHub (through the admin
+        cache) whether the approver is an admin now, as landing does, and raises `GitHubUnavailable` when
+        that cannot be read, so landing waits rather than refusing."""
+        from . import scope_grants
+        from .feeds import _admin_scope
+
+        if isinstance(row.get("number"), SourceNumber) or not row.get("head_sha"):
+            return None
+        evidence = loads(row.get("evidence"), {})
+        paths, merge_base = evidence.get(CONTROL_PATHS), evidence.get(CONTROL_MERGE_BASE)
+        if evidence.get(CONTROL_EVIDENCE) is not True or not isinstance(paths, list) or not merge_base:
+            return None
+        if not scope_grants.grantable(paths):
+            return None
+        grant = _admin_scope(evidence, row["head_sha"])
+        if (
+            grant is None
+            or grant.get("head_sha") != row["head_sha"]
+            or grant.get("merge_base_sha") != merge_base
+            or type(grant.get("actor_id")) is not int
+        ):
+            return None
+        if live_admin:
+            admin = self._repository_admin(str(grant.get("actor_login") or ""))
+            if admin is None:
+                raise GitHubUnavailable(f"cannot read whether {grant.get('actor_login')} is a repository admin")
+            if not admin:
+                return None
+        return frozenset(paths)
+
+    def _scope_grants(
+        self, rows: Sequence[dict[str, Any]], *, live_admin: bool = False
+    ) -> dict[tuple[str, str], frozenset[str]]:
+        """`_scope_grant` of each of `rows` (input rows), keyed as a chain commit names its member:
+        `(Source-PR, Accepted-Head)`. Empty unless control-file inputs are routed."""
+        if not self._control_routing_active():
+            return {}
+        grants = {}
+        for row in rows:
+            grant = self._scope_grant(row, live_admin=live_admin)
+            if grant is not None:
+                key = f"{self._member_repository(row['number'])}#{int(row['number'])}"
+                grants[(key, row["head_sha"])] = grant
+        return grants
+
+    def _batch_grants(
+        self, batch: dict[str, Any] | None, row: dict[str, Any] | None = None
+    ) -> dict[tuple[str, str], frozenset[str]]:
+        """`_scope_grants` of the batch's active members' inputs, and of `row` (a prospective member)."""
+        rows = []
+        if batch is not None:
+            for member in self._active_members(batch):
+                found = self.store.row("inputs", {"id": member["input_id"]})
+                if found is not None:
+                    rows.append(found)
+        if row is not None:
+            rows.append(row)
+        return self._scope_grants(rows)
+
+    def _scope_supported(self, base: str, tip: str, grants: dict[tuple[str, str], frozenset[str]]) -> bool:
+        """Whether source-candidate CI's scope check accepts `base..tip`: no path outside the native path
+        policy, or each such change made by a member holding a grant (`scope_grants.violations`)."""
+        problems = self.mixed.scope_violations(base, tip, grants)
+        if problems:
+            self.log.info("source-candidate scope refuses %s..%s: %s", base[:12], tip[:12], "; ".join(problems[:3]))
+        return not problems
 
     def _lane_probe_eligible(self, row: dict[str, Any], batch: dict[str, Any]) -> bool:
         """`_probe_eligible` for the lane batch. A `source-ci-scope` refusal says nothing about this
@@ -3854,9 +3962,9 @@ class Controller:
     def _control_lane_insertion(self, now: float, probed: set[tuple[int, int]], started: float, budget: float) -> None:
         """Probe the waiting control-file inputs into the lane batch, first in first out, creating it on
         the canonical commit when none is open. Shares the tick's probe budget and `probed` set."""
+        self._classify_control_inputs(now)
         if not self._control_lane_active():
             return
-        self._classify_control_inputs(now)
         canonical = self._canonical
         rows = self._sprint_inputs(
             [row for row in self._waiting() if self._control_input(row) and not self._label_blocked(row)]
@@ -5057,12 +5165,15 @@ class Controller:
         scan_unavailable: str | None = None
         scope_supported = True
         held: str | None = None
+        grants = self._batch_grants(batch, row)
         try:
             with self._lock.unlocked():
                 if not self._fetch_head(row["number"], row["head_sha"]):
                     raise chain.ChainError(f"accepted head {row['head_sha']} is not available")
                 result = chain.build(self.clone, batch["tip"], [member], chain_id=chain_id)
-                gaps, scan_unavailable, scope_supported = self._replay_preflight(batch["base"], batch["tip"], result)
+                gaps, scan_unavailable, scope_supported = self._replay_preflight(
+                    batch["base"], batch["tip"], result, grants
+                )
                 check = getattr(self.admission, "insertion_check", None)
                 if result.status == chain.CLEAN and callable(check):
                     held = check(row["number"], row["head_sha"])
@@ -5377,17 +5488,18 @@ class Controller:
         return True
 
     def _replay_preflight(
-        self, base: str, tip: str, result: chain.ChainResult
+        self, base: str, tip: str, result: chain.ChainResult, grants: dict[tuple[str, str], frozenset[str]]
     ) -> tuple[list[tuple[str, str]], str | None, bool]:
         """The checks a clean replay onto `tip` (on `base`) gets before insertion, run without the lock:
         the new import gaps, why the import scan was unavailable, and whether the source-candidate scope
-        supports the candidate (`_source_ci_required` says whether that applies)."""
+        supports the candidate under the members' admin `grants` (`_source_ci_required` says whether that
+        applies)."""
         if result.status != chain.CLEAN:
             return [], None, True
         gaps, scan_unavailable = self._new_import_gaps(tip, result)
         scope_supported = True
         if self.mixed is not None and self.mixed.mode == "admit":
-            scope_supported = self.mixed.supports_candidate(base, result.tip)
+            scope_supported = self._scope_supported(base, result.tip, grants)
         return gaps, scan_unavailable, scope_supported
 
     def _source_ci_required(self, number: Any, batch: dict[str, Any] | None) -> bool:
@@ -6177,12 +6289,13 @@ class Controller:
         result: chain.ChainResult | None = None
         gaps: list[tuple[str, str]] = []
         scope_supported = True
+        grants = self._batch_grants(None, row)
         try:
             with self._lock.unlocked():
                 if not self._fetch_head(row["number"], row["head_sha"]):
                     raise chain.ChainError(f"accepted head {row['head_sha']} is not available")
                 result = chain.build(self.clone, canonical, [member], chain_id=chain_id)
-                gaps, _, scope_supported = self._replay_preflight(canonical, canonical, result)
+                gaps, _, scope_supported = self._replay_preflight(canonical, canonical, result, grants)
         except chain.ChainError as error:
             failure = error
         finally:
