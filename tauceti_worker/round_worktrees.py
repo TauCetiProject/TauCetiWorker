@@ -263,27 +263,19 @@ def _round_lock(tree: Path) -> Path | None:
 
 
 def _sweep_side_trees(current: Path):
-    """Remove worktrees an agent added for itself (a second tree of main to build and compare with).
+    """Remove worktrees an agent of this worker added beside its checkout (a second tree of main to
+    build and compare with). Nothing else removes one, and a build in it is tens of GB.
 
-    Nothing else removes one: it is no worker's checkout, and a build in it is tens of GB. A tree
-    beside this worker's checkout is from this worker's earlier rounds, which are over. One under
-    the temporary directory may be another worker's live round's until that round's time limit."""
-    import tempfile
-
-    from .constants import ROUND_TIMEOUT
-
-    temporary = Path(tempfile.gettempdir()).resolve()
+    Only the directory holding `current`: a checkout's directory is its worker's alone (a source's
+    checkout has its own), so a tree there is from this worker's earlier rounds, which are over now
+    that it prepares another. A tree anywhere else has no owner this worker can name, and may be
+    a live round's whose time limit is not this process's: it is left."""
+    here = current.resolve()
     for tree in _worktrees():
         try:
             path = tree.resolve()
-            if path == current.resolve() or not tree.is_dir():
+            if path == here or path.parent != here.parent or not tree.is_dir():
                 continue
-            if path.parent != current.resolve().parent:
-                if (
-                    not path.is_relative_to(temporary)
-                    or time.time() - (_admin(tree) / "gitdir").stat().st_mtime < ROUND_TIMEOUT
-                ):
-                    continue
             _remove(tree)
         except InUse as error:
             log(f"worktrees: kept an agent's side tree for now: {error}")
