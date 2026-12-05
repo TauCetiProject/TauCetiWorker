@@ -350,7 +350,9 @@ def paused(state: Path):
 
 
 def main(state_dir: str) -> int:
-    """The child: relink each requested tree while holding the lock, until done or stopped."""
+    """The child: relink each requested tree while holding the lock, until done or stopped.
+
+    Then, still holding it, prune the worker's private Lake store (`lake_prune`)."""
     from . import canonical_store
 
     state = worker_state(state_dir)
@@ -389,6 +391,19 @@ def main(state_dir: str) -> int:
         report = canonical_store.between_rounds(Path(checkout), lake, env, stop=lambda: bool(stopping))
         if report is None or not (report.get("incomplete") or report.get("skipped")):
             done.append(checkout)
+    if not stopping:
+        # Still holding the lock: prune the worker's private Lake store (it serves all its trees).
+        from . import lake_prune
+
+        env = dict(os.environ)
+        for row in rows.values():
+            if isinstance(row, dict) and isinstance(row.get("env"), dict):
+                env.update({k: str(v) for k, v in row["env"].items() if k in CARRIED})
+                break
+        try:
+            lake_prune.prune(state, env, stop=lambda: bool(stopping))
+        except Exception as error:  # noqa: BLE001 - maintenance; the next pass retries
+            log(f"lake store prune deferred ({type(error).__name__}: {error})")
     if done:
         rows = read_json(path)
         rows = rows if isinstance(rows, dict) else {}

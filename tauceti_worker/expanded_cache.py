@@ -465,17 +465,11 @@ SEED_RECENT = 4  # newest pool maps, for a revision CI published after this host
 NAMED_ARCHIVE = re.compile(r'"([0-9a-f]{16}\.ltar)"')
 
 
-def named_archives(pool, cwd, env):
-    """The archive names this round's `lake cache get` can want, or None to seed every archive.
+def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT):
+    """The pool revision maps a fetch from `cwd` can pick, or None when no walk finds one.
 
-    Seeding hard-links each candidate into a throwaway download directory, and the directory's
-    removal unlinks it again. Linking the whole pool (137,924 archives on tauchonki) cost 276,000
-    metadata operations a round, serialised on XFS's per-user quota record. The fetch only reads
-    archives that the revision map it picks names: the first published revision walking back from
-    HEAD, then from the base branch (`warm_host_build_caches`). Pool maps for the nearest revisions
-    on those walks name nearly all of them; the newest pool maps cover a revision CI published since
-    this host last fetched. An archive this misses is a download Lake makes, never a wrong result.
-    None (no git history, or no pool map on either walk) keeps the old seed of everything.
+    The nearest `SEED_PER_WALK` published revisions walking back from HEAD and from the base
+    branch, then the `recent` newest maps (a revision CI published after this host last fetched).
     """
     revisions = pool / "revisions/TauCeti"
     maps = {p.stem: p for p in revisions.glob("*.jsonl") if REVISION.fullmatch(p.stem)}
@@ -495,9 +489,42 @@ def named_archives(pool, cwd, env):
         chosen.extend(hits[:SEED_PER_WALK])
     if not chosen:
         return None
-    chosen.extend(sorted(maps.values(), key=revision_mtime, reverse=True)[:SEED_RECENT])
+    chosen.extend(sorted(maps.values(), key=revision_mtime, reverse=True)[:recent])
+    return list(dict.fromkeys(chosen))
+
+
+def revision_inputs(path):
+    """The input hashes a pool revision map lists (`[input hash, archive]` rows after a header)."""
+    keys = set()
+    try:
+        lines = path.read_text().splitlines()[1:]
+    except FileNotFoundError:
+        return keys  # Another preparation trimmed this revision hint.
+    for line in lines:
+        with contextlib.suppress(ValueError, TypeError, IndexError):
+            key = json.loads(line)[0]
+            if isinstance(key, str) and HASH.fullmatch(key):
+                keys.add(key)
+    return keys
+
+
+def named_archives(pool, cwd, env):
+    """The archive names this round's `lake cache get` can want, or None to seed every archive.
+
+    Seeding hard-links each candidate into a throwaway download directory, and the directory's
+    removal unlinks it again. Linking the whole pool (137,924 archives on tauchonki) cost 276,000
+    metadata operations a round, serialised on XFS's per-user quota record. The fetch only reads
+    archives that the revision map it picks names: the first published revision walking back from
+    HEAD, then from the base branch (`warm_host_build_caches`). Pool maps for the nearest revisions
+    on those walks name nearly all of them; the newest pool maps cover a revision CI published since
+    this host last fetched. An archive this misses is a download Lake makes, never a wrong result.
+    None (no git history, or no pool map on either walk) keeps the old seed of everything.
+    """
+    chosen = likely_revisions(pool, cwd, env)
+    if not chosen:
+        return None
     names = set()
-    for path in dict.fromkeys(chosen):
+    for path in chosen:
         try:
             names.update(NAMED_ARCHIVE.findall(path.read_text()))
         except FileNotFoundError:
