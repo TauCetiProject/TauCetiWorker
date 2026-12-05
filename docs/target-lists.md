@@ -128,8 +128,9 @@ it, the file's rule and the commit of the roadmap checkout the agent is given:
 Markers are read with or without these fields. A merged complete marker that
 records a fingerprint completes a `held:` item only when it is the item's own
 fingerprint under the same rule, so an earlier landing for a slug that now names
-other text does not release the item. A marker without one counts as before, and
-items without `held:` are unaffected.
+other text does not release the item, and neither does a marker without one,
+whose basis is unknown; record `[x]` for a held item an earlier landing is known
+to complete. Items without `held:` are unaffected.
 
 The overlay only moves an item forward: `[x]` in the file stays done and `[~]`
 stays in flight until the file changes. The merged side reads, on each forge,

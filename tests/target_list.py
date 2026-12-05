@@ -1423,7 +1423,7 @@ class MarkerBasis(unittest.TestCase):
             (marker("Probability", "P.2.1", fp="456789abcdef", fp_rule=2), False),
             (marker("Probability", "P.2.1", partial=True, fp="456789abcdef", fp_rule=1), False),
             (own, True),
-            (marker("Probability", "P.2.1"), True),
+            (marker("Probability", "P.2.1"), False),
         ):
             with self.subTest(body=body):
                 self.assertEqual(("Probability", "P.2.1") in t.landed([held], self.merged(body)), done)
@@ -1438,7 +1438,11 @@ class MarkerBasis(unittest.TestCase):
         self.assertEqual(status(live)["P.2.1"], "inflight")
         with self.assertRaisesRegex(tc.NoEligibleTarget, "wait on needs"):
             t.candidates(live, "auto", [])
-        live = t.live_targets(self.listed, github(merged=[(41, done)], older=[(43, marker("Probability", "P.2.1"))]))
+        unknown = marker("Probability", "P.2.1")
+        live = t.live_targets(self.listed, github(merged=[(41, done)], older=[(43, unknown)]))
+        self.assertEqual(status(live)["P.2.1"], "inflight")
+        own = marker("Probability", "P.2.1", fp="456789abcdef", fp_rule=1)
+        live = t.live_targets(self.listed, github(merged=[(41, done)], older=[(43, own)]))
         self.assertEqual(status(live)["P.2.1"], "done")
         self.assertEqual([it.slug for it in t.candidates(live, "auto", [])], ["P.2.2"])
 
