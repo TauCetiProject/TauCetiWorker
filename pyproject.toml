@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Autonomous worker for the TauCetiProject/TauCeti Lean library"
 requires-python = ">=3.11"
 dependencies = [
-    "tauceti-review @ git+https://github.com/TauCetiProject/TauCetiReview@8852d058927389a4b6a54b3f0bb52b6d5f91b49c",
+    "tauceti-review @ git+https://github.com/TauCetiProject/TauCetiReview@ff459f4d5edf05f752b21f82f3e430fd308fef21",
     "tauceti-tools @ git+https://github.com/TauCetiProject/TauCetiTools@main",
     "rich>=13",
     "textual>=8,<9",
