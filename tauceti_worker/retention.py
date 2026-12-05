@@ -557,7 +557,7 @@ def collect_review_scratches(configs, report, *, dry=False, deadline=None, trim=
                     trim.left -= 1
                 for target in targets:
                     remove(target, path if partial else parent, report, dry=dry, check_users=False, mounts=mounts)
-                if partial and not dry and not any(target.exists() for target in targets):
+                if partial and not dry and not _review_inputs(path):  # Staged copies count as left.
                     report["abandoned_review_work"] = report.get("abandoned_review_work", 0) + 1
         except (BlockingIOError, FileNotFoundError):
             continue

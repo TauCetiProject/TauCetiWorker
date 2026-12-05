@@ -1019,6 +1019,18 @@ class Retention(unittest.TestCase):
         self.assertFalse((legacy / "mathlib.retention-deleting").exists())
         self.assert_trimmed(legacy)
 
+    def test_a_failed_trim_is_not_counted(self):
+        legacy = self._legacy_review("review-legacy")
+        report = retention.fresh_report()
+        with (
+            patch.object(live_use, "process_references", return_value=[]),
+            patch.object(shared_mathlib, "remove_tree", side_effect=OSError("busy")),
+        ):
+            retention.collect_review_scratches([self.cfg], report, trim=retention.ReviewTrim(8))
+        self.assertTrue((legacy / "mathlib.retention-deleting").exists())
+        self.assertNotIn("abandoned_review_work", report)
+        self.assertTrue(report["errors"])
+
     def test_unreconcilable_review_inputs_referenced_by_a_process_are_kept(self):
         legacy = self._legacy_review("review-legacy")
         inventory = [("4242", None, "4242", [str(legacy / "mathlib/Sub/Input.lean")])]
