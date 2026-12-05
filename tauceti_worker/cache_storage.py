@@ -335,10 +335,13 @@ def _retry_wait(record):
 
 
 def _retry_due(record, now):
+    """Whether a retried walk may have the whole run: the backoff counts from the last such long
+    walk (``extended_at``), not from ``attempted_at``. Short walks for the cap run every run and
+    rewrite ``attempted_at``, so counting from it would never let the backoff elapse."""
     from .retention import _stamp
 
-    attempted = _stamp(record.get("attempted_at")) if isinstance(record, dict) else 0
-    return now - attempted >= _retry_wait(record)
+    extended = _stamp(record.get("extended_at")) if isinstance(record, dict) else 0
+    return now - extended >= _retry_wait(record)
 
 
 def _plan(record, pool, observed, now):
@@ -444,7 +447,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         # cap does not wait for it, and one that never fits must not take every run from deletion.
         # Space running short still stops a long walk (``abort``).
         walk = None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2
-        abort, pressured_walk, walked = None, [], {}
+        abort, pressured_walk, walked, extended = None, [], {}, False
         if (
             walk is not None
             and run_deadline is not None
@@ -453,6 +456,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             and _retry_due(record, now)
         ):
             walk = max(walk, run_deadline - min(60.0, max(0.0, run_deadline - time.monotonic()) / 20))
+            extended = True
             checked = [time.monotonic()]
 
             def abort():
@@ -494,6 +498,8 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             deferrals = record.get("deferrals", 0)
             deferrals = deferrals if isinstance(deferrals, int) and not isinstance(deferrals, bool) else 0
             recorded = dict(record, attempted_at=now, deferrals=max(0, deferrals) + 1)
+            if extended:
+                recorded["extended_at"] = now
             if pressured_walk:
                 deadline = max(deadline, run_deadline)
         if not dry:

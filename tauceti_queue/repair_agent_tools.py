@@ -32,6 +32,15 @@ need the agent itself in a sandbox, with builds requested from outside it.
 
 ``TAUCETI_QUEUE_SANDBOX=0`` makes the shims run the real commands unsandboxed, as the worker's own
 builds do, with the same logged warning.
+
+In a fix turn after the chain already builds (the early lint's findings, or a verification that failed
+only on lint or audit), the worker sets ``TAUCETI_AGENT_LEAN_LIMIT_SECONDS``: the shims then stop a Lean
+elaboration the agent runs itself (``lean ...``, ``lake env ...``, ``lake lean ...``) at that many
+seconds, with a message pointing at ``check-findings``. An agent once spent 58 minutes of a 60-minute
+session in one ``lake env lean`` of a scratch file with ``maxHeartbeats 0``. ``lake build`` is not
+limited (unless an argument is exactly ``env`` or ``lean``), and nothing the worker or
+``check-findings`` runs goes through the shims. An unset, empty or unreadable value, or any error
+setting the limit up, runs the command unlimited as before.
 """
 
 from __future__ import annotations
@@ -50,6 +59,13 @@ GUARD = "shell-guard.sh"
 COMMANDS = ("elan", "lake", "lean", "leanc", "leanchecker", "leanmake", "leanpkg")
 PROJECT_MARKERS = ("lakefile.toml", "lakefile.lean", "lean-toolchain")
 TOOLS_VARIABLE = "TAUCETI_AGENT_TOOLS"
+# Seconds one agent-run Lean elaboration may take in a fix turn after the build passed; unset: no limit.
+LEAN_LIMIT_VARIABLE = "TAUCETI_AGENT_LEAN_LIMIT_SECONDS"
+LIMIT_EXIT = 124  # what timeout(1) exits with
+# Lake's subcommands that elaborate Lean the agent chose. Lake's options change between releases
+# (some take a value, some do not), so these are found anywhere among the arguments rather than by
+# parsing the options: an argument that is exactly ``env`` or ``lean`` is one of them.
+LAKE_ELABORATIONS = frozenset({"env", "lean"})
 
 
 def elan_home(env: dict | None = None) -> Path:
@@ -252,6 +268,87 @@ def project_root(directory: Path) -> Path | None:
     return None
 
 
+def elaboration(name: str, args: list[str]) -> bool:
+    """Whether a shimmed command elaborates Lean the agent chose: ``lean`` itself, or ``lake env``
+    and ``lake lean`` (wherever the subcommand falls among Lake's options and elan's ``+toolchain``).
+    ``lake build`` and Lake's other subcommands are not, unless an argument is exactly ``env`` or
+    ``lean``: no TauCeti target is named so, and the cost of a wrong match is only the limit."""
+    if name == "lean":
+        return True
+    return name == "lake" and any(arg in LAKE_ELABORATIONS for arg in args)
+
+
+def lean_limit(name: str, args: list[str], env: dict) -> float | None:
+    """The seconds this command may run (``LEAN_LIMIT_VARIABLE``), or None to run it unlimited."""
+    value = (env.get(LEAN_LIMIT_VARIABLE) or "").strip()
+    if not value or not elaboration(name, args):
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return None
+    return seconds if 0 < seconds < float("inf") else None
+
+
+def limit_message(name: str, args: list[str], seconds: float) -> str:
+    shown = shlex.join([name, *args])
+    shown = shown if len(shown) <= 160 else shown[:157] + "..."
+    return (
+        f"tauceti repair: stopped `{shown}` after {seconds / 60:g} min, the limit for one Lean command in this "
+        "turn. The chain already builds, and the worker runs the whole-library build, lint and audit itself "
+        "when you return, so do not import the whole library, build it, or elaborate with `maxHeartbeats 0` "
+        "here. Run `.tauceti-repair/check-findings` (it rechecks the findings and the modules you edited), "
+        "keep scratch files small with a bounded `set_option maxHeartbeats`, or return and let the worker "
+        "check.\n"
+    )
+
+
+def run_limited(wrapped: list[str], env: dict, seconds: float, name: str, args: list[str]) -> int:
+    """Run ``wrapped`` for at most ``seconds``; on expiry stop its process group, say why, exit 124.
+
+    The sandbox's ``bwrap`` runs with ``--die-with-parent``, so a shim killed some other way still takes
+    the sandboxed command with it. A signal to the shim is passed on to the command's group."""
+    import signal
+    import subprocess
+
+    process = subprocess.Popen(wrapped, env=env, start_new_session=True)
+
+    def signal_group(signum: int) -> None:
+        try:
+            os.killpg(process.pid, signum)
+        except OSError:  # the group is gone
+            pass
+
+    def stop(signum: int = signal.SIGTERM) -> None:
+        """``signum`` to the group, up to 10 s for its leader, then SIGKILL to whatever is left of the
+        group, whether or not the leader exited: a descendant may ignore ``signum``."""
+        signal_group(signum)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        signal_group(signal.SIGKILL)
+        process.wait()
+
+    def forward(signum, _frame):
+        stop(signum)
+        raise SystemExit(128 + signum)
+
+    handled = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    previous = {signum: signal.signal(signum, forward) for signum in handled}
+    try:
+        rc = process.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        stop()
+        sys.stderr.write(limit_message(name, args, seconds))
+        sys.stderr.flush()
+        return LIMIT_EXIT
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    return 128 - rc if rc < 0 else rc  # a signal's status as a shell reports it
+
+
 def shim_main(argv: list[str]) -> int:
     from tauceti_queue import repair_sandbox
 
@@ -285,4 +382,10 @@ def shim_main(argv: list[str]) -> int:
     except repair_sandbox.SandboxUnavailable as error:
         print(f"{name}: the build sandbox is unavailable: {error}", file=sys.stderr)
         return 127
+    try:
+        seconds = lean_limit(name, argv[1:], env)
+    except Exception:  # a limit that cannot be set up leaves the command as it was
+        seconds = None
+    if seconds is not None:
+        return run_limited(wrapped, env, seconds, name, argv[1:])
     os.execvpe(wrapped[0], wrapped, env)

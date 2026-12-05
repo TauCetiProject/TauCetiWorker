@@ -483,7 +483,8 @@ in `artifact_pool.seeds` ran with the read-only seed packages (`packages: "seed"
 candidate-writable packages loads configurations and Mathlib's cache executable that candidate code
 may have written, which could fetch anything into the pool; and every repair-cache revision seeded
 into it both lands with the tip or already has (the tip, one of its ancestors, one of the batch's
-own `batch_tips`, or the tip a `landed` batch landed as) and has clean provenance itself. Another
+own `batch_tips`, a prepared tip of its own pre-rebased chain whose `onto` lands with the tip
+(`_prepared_tips`), or the tip a `landed` batch landed as) and has clean provenance itself. Another
 batch's unlanded tip (a head's earlier tip, a landed batch's superseded one) can hold outputs of
 members that never land. Provenance is the `output_provenance` table (`_record_provenance`): when a
 submission or clean release of a tip carries an `artifact_pool` that passes the same rule, the tip's
@@ -637,6 +638,22 @@ between the head's own previous tips and its `base_sha` the controller appends t
 hold outputs of members that never landed (decision 202).
 Every task's `warm_revs` (`Controller._warm_revs`) names the same tips after the batch tips it lists
 and before the base.
+
+A prepared pre-rebased chain becomes a `batch_tips` entry only when the head it was prepared on lands
+as that tip and `main` stays there. When `main` moves first (a control-file lane batch or a direct
+commit lands), the seal replays the prepared chain onto the new `main`, and the prepared tip, whose
+outputs a worker published and whose tree differs only in what `main` added, would otherwise be
+listed nowhere: staging then rebuilt the batch's whole dependency closure (batch 1525, 5 December).
+So between the batch's previous tips and the landed heads' tips, the dispatch also lists, newest first
+and at most `REPAIR_OUTPUTS_PREVIOUS_TIPS`, the tips preparations of the batch's pre-rebased chain
+published, adopted submissions (`pre-rebase-prepared` journal entries) and clean releases (`prepared`
+with `pre_rebased`), by `Controller._prepared_tips`, whose outputs
+have this batch's clean provenance (`output_provenance`) and whose `onto` lands with the head's tip:
+an ancestor of it, or the tip a `landed` batch landed as. Such a tip holds only the batch's own
+members on landed code, like its own `batch_tips`, so `_pool_problem` accepts it as a seed by the
+same rule, after the cheaper landed-batch check and with at most one `git merge-base` per distinct
+`onto`. Every task kind but `pre_rebase` names them in `warm_revs` after the batch's previous
+tips, by the same rule against the task's tip.
 
 Staging never builds on a `main` revision whose Lake cache is not published. Before any dispatch
 (after a live run is re-adopted, which needs none) the controller asks the public revision endpoint
