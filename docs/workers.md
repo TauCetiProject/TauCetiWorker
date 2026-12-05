@@ -677,9 +677,8 @@ directories deepest first, never `.git` and never through a symlink, at most 200
 command (`TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN`; `0` keeps them) and within 3 minutes, and only
 while no process references the clone and no archive sync holds `.git/tauceti-archive-sync.lock`. A later command finishes a tree a command left half removed.
 The cleanup report counts the names removed (`review_data_tree_names`) and the trees finished
-(`review_data_trees_removed`). Activity attribution reads review round records from a clone's Git objects, never
-from its files (a tree may be half removed) (one read-only `git cat-file --batch`, never a fetch) and from the files while a tree
-is still there.
+(`review_data_trees_removed`). Activity attribution reads review round records from a clone's Git objects (one read-only
+`git cat-file --batch`, never a fetch), never from its files, since a tree may be half removed.
 
 ### Capping each worker's Lake store
 

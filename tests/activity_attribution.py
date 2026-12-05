@@ -379,6 +379,19 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual(self.archive_count(1), expected[1])
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_archive_checks WHERE complete").fetchone()[0], 0)
 
+    def test_a_clone_missing_its_object_store_decides_nothing(self):
+        self.example()
+        self.prepare()
+        expected = {n: self.archive_count(n) for n in (1, 2)}
+        self.treeless_archive()
+        shutil.rmtree(self.root / "archive" / ".git" / "objects")
+        (self.root / "archive" / "records" / "rounds" / "2").mkdir(parents=True)  # leftover tree
+        self.assertTrue(attr.git_backed(self.root / "archive"))
+        self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
+        attr.prepare_reviews(self.db, self.now + 301)
+        self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_archive_checks WHERE complete").fetchone()[0], 0)
+
     def test_an_oversized_record_is_never_buffered(self):
         self.example()
         directory = self.root / "archive" / "records" / "rounds" / "1"

@@ -215,7 +215,10 @@ def git_backed(clone):
 
     Always for a real repository: archive sync no longer checks a tree out, and the cleanup command
     removes old trees while attribution may be reading, so files are never authoritative there."""
-    return (clone / ".git").is_dir() and (clone / ".git" / "objects").is_dir()
+    git = clone / ".git"
+    # A repository's config or object store marks it, so a clone missing its objects is read from
+    # Git, and comes out incomplete, never from its leftover files.
+    return git.is_dir() and ((git / "config").is_file() or (git / "objects").is_dir())
 
 
 def epoch(value):
