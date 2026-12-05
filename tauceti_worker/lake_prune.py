@@ -99,7 +99,9 @@ def trees(state: Path, requested=()):
     from .background_relink import parked
 
     checkouts = [primary_checkout(state), *(Path(c) for c in requested)]
-    with contextlib.suppress(OSError):
+    # Missing means none; any other listing failure propagates and defers the pass, since a
+    # checkout it hides would leave its mappings unprotected.
+    with contextlib.suppress(FileNotFoundError):
         checkouts += sorted(p / "checkout" for p in (state / "sources").iterdir() if p.is_dir() and not p.is_symlink())
     found = []
     for checkout in dict.fromkeys(checkouts):
@@ -262,7 +264,8 @@ def _local(path):
     except AttributeError:
         return True
     if isinstance(data, str):
-        return False  # A raw CI mapping to an archive.
+        # A raw CI mapping names its archive; any other single artifact (a native object) Lake built here.
+        return not data.endswith(".ltar")
     return not isinstance(data, dict) or "l" not in data
 
 
@@ -400,10 +403,19 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
             report["skipped"] = f"Lake or Lean processes {busy} name {checkout}"
             return _finish(state, _carry(report, previous), started)
     pool = expanded_cache.root(env)
+    if not (pool / "owner.json").is_file() or not any((pool / "revisions" / PACKAGE).glob("*.jsonl")):
+        # Checked before the slot, whose lock files would make an uninitialized pool nonempty.
+        report["skipped"] = "no pool revision index"
+        return _finish(state, _carry(report, previous), started)
     slots = int(_number(env, "TAUCETI_LAKE_PRUNE_SLOTS", SLOTS))
     with slot(pool / "lake-prune", count=max(1, slots), wait=SLOT_WAIT_S, stop=stop) as held:
         if not held:
-            report["skipped"] = f"{slots} prunes already running on this host"
+            if stop():
+                # The round came while this waited: the relinks go first next time, as after any stop.
+                report["stopped"] = True
+                report["skipped"] = "the next round wanted the tree while waiting for a prune slot"
+            else:
+                report["skipped"] = f"{slots} prunes already running on this host"
             return _finish(state, _carry(report, previous), started)
         return _pruning(state, env, store, outputs, found, pool, budget, report, previous, started, now)
 

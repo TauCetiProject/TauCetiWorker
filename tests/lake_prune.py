@@ -52,6 +52,7 @@ class Prune(unittest.TestCase):
         self.outputs.mkdir(parents=True)
         (self.store / "artifacts").mkdir()
         (self.pool / "revisions/TauCeti").mkdir(parents=True)
+        (self.pool / "owner.json").write_text(json.dumps(dict(version=1, uid=os.getuid())))
         self.checkout = self.state / "sources" / "s1" / "checkout"
         self.lib = self.checkout / ".lake/build/lib/lean/TauCeti"
         self.lib.mkdir(parents=True)
@@ -288,6 +289,47 @@ class Prune(unittest.TestCase):
         self.assertIn("PermissionError", report["error"])
         self.assertEqual(self.left(), [key(n) for n in range(1, 4)])
 
+    def test_a_round_arriving_during_the_slot_wait_counts_as_a_stop(self):
+        self.revision("a" * 40, [1], age=DAY)
+        self.mapping(2)
+
+        @contextlib.contextmanager
+        def busy(*a, **k):
+            yield False
+
+        with contextlib.redirect_stdout(io.StringIO()), patch("tauceti_worker.canonical_store.slot", busy):
+            report = lake_prune.prune(self.state, self.env, stop=lambda: True, now=NOW)
+        self.assertTrue(report["stopped"])
+        self.assertTrue(lake_prune.relink_first(self.state))
+        with contextlib.redirect_stdout(io.StringIO()), patch("tauceti_worker.canonical_store.slot", busy):
+            report = lake_prune.prune(self.state, self.env, stop=lambda: False, now=NOW)
+        self.assertIn("prunes already running", report["skipped"])
+        self.assertFalse(report.get("stopped"))
+
+    def test_an_unlistable_sources_directory_defers_the_pass(self):
+        self.revision("a" * 40, [1], age=DAY)
+        self.mapping(2)
+        (self.state / "sources").mkdir(exist_ok=True)
+        real = Path.iterdir
+
+        def iterdir(path):
+            if path == self.state / "sources":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+
+        with patch.object(Path, "iterdir", iterdir), self.assertRaises(PermissionError):
+            self.prune()
+        self.assertEqual(self.left(), [key(2)])
+
+    def test_a_native_object_built_here_keeps_the_local_age(self):
+        self.revision("a" * 40, [1], age=DAY)
+        for n, value in ((2, f"{2:015x}d.o"), (3, f"{3:015x}c.ltar")):
+            path = self.outputs / (key(n) + ".json")
+            cache.atomic_json(path, dict(schemaVersion=cache.SCHEMA, service=None, data=value))
+            os.utime(path, (NOW - 6 * 3600, NOW - 6 * 3600))
+        self.prune()
+        self.assertEqual(self.left(), [key(2)])
+
     def test_an_artifact_linked_recently_is_kept(self):
         self.revision("a" * 40, [1], age=DAY)
         old = self.store / "artifacts" / ("e" * 16 + ".olean")
@@ -377,7 +419,13 @@ class Prune(unittest.TestCase):
 
     def test_never_prunes_without_evidence_or_ownership(self):
         self.mapping(2)
-        self.assertEqual(self.prune()["skipped"], "no pool revision index: the next preparation's inputs are unknown")
+        self.assertEqual(self.prune()["skipped"], "no pool revision index")
+        # A pool nobody initialized stays empty: the prune makes no slot files there.
+        (self.pool / "owner.json").unlink()
+        self.revision("b" * 40, [1], age=DAY)
+        self.assertEqual(self.prune()["skipped"], "no pool revision index")
+        self.assertFalse((self.pool / "lake-prune").exists())
+        (self.pool / "owner.json").write_text(json.dumps(dict(version=1, uid=os.getuid())))
         self.revision("a" * 40, [1], age=DAY)
         marker = self.lib.parent.parent.parent.parent / ".tauceti-round-in-progress"
         marker.touch()
