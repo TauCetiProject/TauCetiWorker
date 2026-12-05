@@ -696,6 +696,37 @@ class Storage(unittest.TestCase):
                 self.assertEqual(storage.inventory_interval(), storage.INVENTORY_INTERVAL)
         self.assertIn("TAUCETI_CACHE_CAP_INVENTORY_HOURS", retention.COLLECTOR_ENV)
 
+    def test_reclaim_cooldown_comes_from_the_environment(self):
+        self.assertEqual(storage.reclaim_cooldown(), storage.RECLAIM_COOLDOWN)
+        with patch.dict(os.environ, {"TAUCETI_CACHE_RECLAIM_COOLDOWN_HOURS": "3"}):
+            self.assertEqual(storage.reclaim_cooldown(), 3 * 3600)
+        with patch.dict(os.environ, {"TAUCETI_CACHE_RECLAIM_COOLDOWN_HOURS": "0"}):
+            self.assertEqual(storage.reclaim_cooldown(), 0)
+        for bad in ("-1", "nan", "soon"):
+            with patch.dict(os.environ, {"TAUCETI_CACHE_RECLAIM_COOLDOWN_HOURS": bad}):
+                self.assertEqual(storage.reclaim_cooldown(), storage.RECLAIM_COOLDOWN)
+        self.assertIn("TAUCETI_CACHE_RECLAIM_COOLDOWN_HOURS", retention.COLLECTOR_ENV)
+
+    def test_a_shorter_reclaim_cooldown_allows_the_same_worker_again(self):
+        configs = []
+        for index in (1, 2):
+            state = self.root / str(index)
+            private = state / "home/.cache/lake"
+            private.mkdir(parents=True)
+            (private / "unused").write_bytes(b"x" * 8192)
+            generation = dict(started_at=index)
+            if index == 1:
+                generation["last_pressure_at"] = time.time() - 4 * 3600
+            atomic_json(state / "cache-generation.json", generation)
+            configs.append(SimpleNamespace(wid=str(index), state=state, checkout=state / "checkout"))
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001", "TAUCETI_CACHE_CAP_INVENTORY_HOURS": "0"}),
+            patch.object(storage, "MIN_PRIVATE_RECLAIM", 4096),
+        ):
+            self.assertEqual(storage.collect(configs)["private_reclamation_worker"], "2")
+            with patch.dict(os.environ, {"TAUCETI_CACHE_RECLAIM_COOLDOWN_HOURS": "3"}):
+                self.assertEqual(storage.collect(configs)["private_reclamation_worker"], "1")
+
     def test_a_dry_run_records_no_inventory(self):
         storage.collect([], dry=True)
         self.assertFalse((self.root / "activity/cache-inventory.json").exists())

@@ -656,7 +656,7 @@ Entries use explicit last-reuse timestamps. Unused entries expire after 72 hours
 publication/download staging can be removed after four hours when its publisher lock is free.
 After pool eviction, the collector can request private-store reclamation from one older worker
 with substantial unused artifacts. This runs at an ordinary round boundary, keeps the current
-build tree warm, and has a 12-hour per-worker cooldown. Live build artifacts are protected;
+build tree warm, and has a 12-hour per-worker cooldown (`TAUCETI_CACHE_RECLAIM_COOLDOWN_HOURS`). Live build artifacts are protected;
 a target larger than the reclaimable data does not trigger a fleet-wide cache wipe.
 Mathlib's own `cache clean` runs at most daily in the private archive store, removing stale links
 for dependency trees no longer in use so those archives cannot be perpetually re-promoted.
