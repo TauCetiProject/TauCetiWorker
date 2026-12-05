@@ -101,6 +101,7 @@ class Prune(unittest.TestCase):
         self.assertEqual(self.left(), [key(n) for n in (1, 2, 3, 6, 7)])
         self.assertEqual(report["mappings_deleted"], 4)
         self.assertEqual(report["mappings_left"], 5)
+        self.assertEqual(report["mappings_examined"], 9)
         self.assertTrue((self.store / "outputs/mathlib" / (key(10) + ".json")).exists())
         # Artifacts of deleted mappings go; those a kept mapping, a trace or another package names stay.
         kept = set()
@@ -185,12 +186,36 @@ class Prune(unittest.TestCase):
         self.assertEqual(cursors[:2], [key(6) + ".json", key(7) + ".json"])
         self.assertEqual(self.left(), [key(n) for n in range(1, 6)])
 
+    def test_a_cycle_completes_across_passes_that_run_out_of_time(self):
+        self.revision("a" * 40, range(1, 4), age=DAY)
+        for n in range(1, 7):
+            self.mapping(n)  # 1 to 3 kept, 4 to 6 deletable
+        clock = [0.0]
+
+        def monotonic():
+            clock[0] += 1.0  # every look at the clock costs a second
+            return clock[0]
+
+        reports = []
+        with patch.object(lake_prune.time, "monotonic", monotonic), patch.object(lake_prune, "CHECK_EVERY", 1):
+            for _ in range(10):
+                reports.append(self.prune(TAUCETI_LAKE_PRUNE_BUDGET_S="3"))
+                if not reports[-1].get("incomplete"):
+                    break
+        self.assertFalse(reports[-1].get("incomplete"), reports)
+        self.assertGreater(len(reports), 1)  # no single pass had the time
+        self.assertEqual(self.left(), [key(n) for n in range(1, 4)])
+
     def test_a_failed_revision_walk_skips_the_pass(self):
         self.revision("a" * 40, [1], age=DAY)
         (self.checkout / ".git").mkdir()
         self.mapping(2)
         with patch.object(cache, "likely_revisions", side_effect=subprocess.TimeoutExpired("git", 1)):
             report = self.prune()
+        self.assertIn("revision walk failed", report["skipped"])
+        self.assertEqual(self.left(), [key(2)])
+        # A HEAD Git cannot walk (here: no repository at all) fails the same way.
+        report = self.prune()
         self.assertIn("revision walk failed", report["skipped"])
         self.assertEqual(self.left(), [key(2)])
 

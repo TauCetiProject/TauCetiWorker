@@ -490,6 +490,9 @@ def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT, timeout=60, strict=F
                 raise
             return None
         if walk.returncode != 0:
+            if strict and (ref == "HEAD" or _ref_exists(cwd, ref, timeout)):
+                # Only an absent base branch is an ordinary miss; a broken walk proves nothing.
+                raise subprocess.CalledProcessError(walk.returncode, walk.args, walk.stdout, walk.stderr)
             continue
         hits = [maps[revision] for revision in walk.stdout.split() if revision in maps]
         chosen.extend(hits[:SEED_PER_WALK])
@@ -497,6 +500,13 @@ def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT, timeout=60, strict=F
         return None
     chosen.extend(sorted(maps.values(), key=revision_mtime, reverse=True)[:recent])
     return list(dict.fromkeys(chosen))
+
+
+def _ref_exists(cwd, ref, timeout):
+    found = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], cwd=cwd, capture_output=True, timeout=timeout
+    )
+    return found.returncode == 0
 
 
 def revision_inputs(path):

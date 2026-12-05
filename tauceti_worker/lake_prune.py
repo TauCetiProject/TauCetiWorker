@@ -35,6 +35,7 @@ from __future__ import annotations
 import bisect
 import contextlib
 import json
+import math
 import os
 import re
 import stat
@@ -106,12 +107,14 @@ def trees(state: Path, requested=()):
 class Budget:
     def __init__(self, limit, seconds, stop):
         self.limit, self.seconds, self.stop = limit, seconds, stop
-        self.deadline = time.monotonic() + seconds
+        # Reading what to keep is bounded by the trees and stops only for the next round: a time
+        # limit there could stop every pass before it deletes anything.
+        self.deadline = math.inf
         self.used = 0
         self.checks = 0
 
     def restart(self):
-        """Give deleting its whole time: reading what to keep must not starve it on every pass."""
+        """Start the time limit: it bounds each deleting phase (the unlink limit is per pass)."""
         self.deadline = time.monotonic() + self.seconds
 
     def spent(self):
@@ -128,18 +131,19 @@ class Budget:
 
 
 def scan(directory, valid, cursor, budget, decide, deleted):
-    """Visit `directory`'s valid names in sorted order, starting after `cursor` and wrapping round.
+    """Visit `directory`'s valid names in sorted order, from just after `cursor` to the last name.
 
     `decide(name)` returns `(path, info)` to delete, or None; `deleted(info)` follows each unlink.
-    Returns `(done, cursor)`: done once every
-    name was visited; otherwise the last name visited, where the next pass resumes, so a pass that
-    runs out of time or unlinks still moves the scan forward.
+    Returns `(done, cursor)`: done once the scan reached the last name, which completes a cycle that
+    earlier passes may have begun (the next one starts from the first name again); otherwise the
+    last name visited, where the next pass resumes, so a pass that runs out of time or unlinks
+    still moves the cycle forward.
     """
     with os.scandir(directory) as entries:
         names = sorted(e.name for e in entries if valid(e.name))
     start = bisect.bisect_right(names, cursor) if cursor else 0
     last = cursor
-    for name in names[start:] + names[:start]:
+    for name in names[start:]:
         try:
             budget.check()
         except Stopped:
@@ -239,8 +243,9 @@ def prune_mappings(outputs, keep, budget, report, *, now, grace, local_age, curs
         return name.endswith(".json") and bool(expanded_cache.HASH.fullmatch(name[:-5]))
 
     done, cursor = scan(outputs, valid, cursor, budget, decide, deleted)
-    if done:
-        report["mappings_left"] = listed - report["mappings_deleted"]
+    report["mappings_examined"] = listed
+    with contextlib.suppress(OSError), os.scandir(outputs) as entries:
+        report["mappings_left"] = sum(1 for e in entries if valid(e.name))  # names only, no inodes
     return done, cursor
 
 
@@ -372,7 +377,9 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
         due = pending or now - report["artifacts_complete_at"] >= every
         if converged and due and not budget.spent():
             try:
+                budget.deadline = math.inf  # Reading what to keep stops only for the next round.
                 named = named_by_mappings(store, budget)
+                budget.restart()
             except OSError as error:
                 report["artifacts_deferred"] = f"a mapping could not be read: {error}"
                 report["artifacts_pending"] = bool(pending)
