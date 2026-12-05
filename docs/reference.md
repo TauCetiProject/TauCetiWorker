@@ -458,6 +458,7 @@ Most variables are tuning knobs with sane defaults.
 | `LAKE_CACHE_DIR` | `<worker state>/.cache/lake` | Lake's own build-output cache. Per-worker: unlike a toolchain install it is written throughout a build. |
 | `TAUCETI_LAKE_STORE_CAP_GIB` | unset (no cap) | Cap on the bytes a worker's default `LAKE_CACHE_DIR` holds alone; overrides `cap_gib` in `<workers state>/lake-store.json`. See [workers](workers.md), "Capping each worker's Lake store". |
 | `TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN` | `8` | Unreconcilable review scratch directories (no publication receipt or review context, last record 7 days old) whose inputs one cleanup command removes; `0` keeps them. See [workers](workers.md). |
+| `TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN` | `200000` | Names of old TauCetiData working trees (left by review engines before archive sync stopped checking one out) that one cleanup command removes, index first; `0` keeps them. See [workers](workers.md). |
 | `LAKE_CACHE_MAX_REVS` | `100` | Maximum revision history searched for published TauCeti artifacts; `0` searches all history. Host coding rounds warm both their selected branch and current main, and wait rather than start when the revision found has different dependencies (see [workers](workers.md), "Waiting for a matching TauCeti cache"). |
 | `LAKE_ARTIFACT_CACHE` | `1` | Keep local build outputs in Lake's artifact store so later rounds can reuse them. |
 | `LAKE_RESTORE_ARTIFACTS` | `1` | Copy artifact-store hits into the build directory for TauCeti's post-build audits. |

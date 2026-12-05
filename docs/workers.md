@@ -669,6 +669,17 @@ record is 7 days old, oldest first, at most 8 directories per command
 (`TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN`; `0` keeps them) and within 3 minutes, still only when no
 process uses them. The rendered output itself (the plan, scoreboard and thread bodies) stays. The
 cleanup report's `abandoned_review_work` field counts the directories trimmed.
+Each worker's TauCetiData clone (`<worker home>/.cache/tauceti-review/data/TauCetiProject__TauCetiData`)
+kept a working tree of about 255k files until the review engine's archive sync stopped checking one
+out (TauCetiReview #277); new clones have none. Once a worker's engine has that sync, the cleanup
+command removes the old tree: `.git/index` first, so no sync checks it out again, then the files and
+directories deepest first, never `.git` and never through a symlink, at most 200,000 names per
+command (`TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN`; `0` keeps them) and within 3 minutes, and only
+while no process references the clone. A later command finishes a tree a command left half removed.
+The cleanup report counts the names removed (`review_data_tree_names`) and the trees finished
+(`review_data_trees_removed`). Activity attribution reads review round records from such a clone's
+Git objects (one read-only `git cat-file --batch`, never a fetch) and from the files while a tree
+is still there.
 
 ### Capping each worker's Lake store
 

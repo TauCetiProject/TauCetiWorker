@@ -1070,6 +1070,84 @@ class Retention(unittest.TestCase):
             retention.collect_review_scratches([self.cfg], retention.fresh_report(), trim=retention.ReviewTrim(2))
         self.assert_trimmed(works[1])
 
+    def _review_data_clone(self, *, plumbing=True):
+        clone = self.state / "home/.cache/tauceti-review/data/TauCetiProject__TauCetiData"
+        for rel in (".git/objects/pack/pack-1.pack", ".git/HEAD", ".git/index"):
+            (clone / rel).parent.mkdir(parents=True, exist_ok=True)
+            (clone / rel).write_text("x")
+        for rel in ("records/rounds/1/a.json", "records/rounds/2/b.json", "records/runs/1/c.json", "README.md"):
+            (clone / rel).parent.mkdir(parents=True, exist_ok=True)
+            (clone / rel).write_text("{}")
+        outside = self.root / "outside"
+        outside.mkdir(exist_ok=True)
+        (outside / "keep.txt").write_text("keep")
+        if not (clone / "records" / "linked").is_symlink():
+            (clone / "records" / "linked").symlink_to(outside)
+        archive = self.state / "refs/review-engine/runner/archive.py"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_text("def _checked_out(data_dir):\n    pass\n" if plumbing else "def sync():\n    pass\n")
+        return clone
+
+    def tree_left(self, clone):
+        return sorted(str(p.relative_to(clone)) for p in clone.rglob("*") if not p.is_relative_to(clone / ".git"))
+
+    def test_old_review_data_trees_go_index_first_a_slice_per_command(self):
+        clone = self._review_data_clone(plumbing=False)
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.remove_review_data_trees([self.cfg], report, allowance=retention.TreeRemoval(100))
+        self.assertTrue((clone / ".git/index").exists(), "an engine that still checks out keeps its tree")
+        self.assertIn(f"{clone}: the review engine still checks out a working tree", report["protected"])
+        self._review_data_clone()
+        total = len(self.tree_left(clone))
+        # In use: kept.
+        inventory = [("4242", None, "4242", [str(clone / "records/rounds/1/a.json")])]
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=inventory):
+            retention.remove_review_data_trees([self.cfg], report, allowance=retention.TreeRemoval(100))
+        self.assertTrue((clone / ".git/index").exists())
+        # A dry run and a zero allowance remove nothing.
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.remove_review_data_trees(
+                [self.cfg], retention.fresh_report(), dry=True, allowance=retention.TreeRemoval(100)
+            )
+            retention.remove_review_data_trees([self.cfg], retention.fresh_report(), allowance=retention.TreeRemoval(0))
+        self.assertTrue((clone / ".git/index").exists())
+        self.assertEqual(len(self.tree_left(clone)), total)
+        # A slice: the index first, then the deepest names.
+        report = retention.fresh_report()
+        allowance = retention.TreeRemoval(3)
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.remove_review_data_trees([self.cfg], report, allowance=allowance)
+        self.assertFalse((clone / ".git/index").exists())
+        self.assertEqual(report["review_data_tree_names"], 3)
+        self.assertNotIn("review_data_trees_removed", report)
+        self.assertEqual(len(self.tree_left(clone)), total - 2)
+        # The next command finishes it; `.git` and anything a symlink points at stay.
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.remove_review_data_trees([self.cfg], report, allowance=retention.TreeRemoval(100))
+        self.assertEqual(self.tree_left(clone), [])
+        self.assertEqual(report["review_data_trees_removed"], 1)
+        self.assertEqual(sorted(p.name for p in clone.iterdir()), [".git"])
+        self.assertTrue((clone / ".git/objects/pack/pack-1.pack").is_file())
+        self.assertEqual((self.root / "outside" / "keep.txt").read_text(), "keep")
+        # Nothing left: later commands pass it by.
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.remove_review_data_trees([self.cfg], report, allowance=retention.TreeRemoval(100))
+        self.assertNotIn("review_data_tree_names", report)
+
+    def test_review_data_tree_limit(self):
+        self.assertEqual(retention.review_data_tree_limit({}), retention.REVIEW_DATA_TREE_UNLINKS)
+        self.assertEqual(retention.review_data_tree_limit({"TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN": "0"}), 0)
+        for bad in ("-1", "many"):
+            self.assertEqual(
+                retention.review_data_tree_limit({"TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN": bad}),
+                retention.REVIEW_DATA_TREE_UNLINKS,
+            )
+        self.assertIn("TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN", retention.COLLECTOR_ENV)
+
     def test_abandoned_review_limit(self):
         self.assertEqual(retention.abandoned_review_limit({}), retention.ABANDONED_REVIEW_PER_RUN)
         self.assertEqual(retention.abandoned_review_limit({"TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN": "0"}), 0)

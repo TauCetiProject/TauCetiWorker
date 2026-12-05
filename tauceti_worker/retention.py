@@ -41,6 +41,13 @@ ABANDONED_REVIEW_PER_RUN = 8
 ABANDONED_REVIEW_SECONDS = 180.0
 # The review engine's copies of its inputs; everything else in a review directory is its output.
 REVIEW_INPUTS = ("code", "mathlib", "roadmap")
+# A worker's TauCetiData clone kept a working tree of about 255k files until the review engine's archive
+# sync stopped checking one out (TauCetiReview #277). Once the worker's engine has that sync, the cleanup
+# command removes the old tree, `.git/index` first so no sync checks it out again, at most this many
+# names per command and for at most this long. `TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN` overrides
+# the count (0: keep them).
+REVIEW_DATA_TREE_UNLINKS = 200_000
+REVIEW_DATA_TREE_SECONDS = 180.0
 LAKE_STORE_MARKER = "lake-store-size.json"
 GIB = 1024**3
 
@@ -467,6 +474,135 @@ class ReviewTrim:
         if self.until is None:
             self.until = time.monotonic() + self.seconds
         return not past(self.until)
+
+
+def review_data_tree_limit(env=None):
+    """How many names of old TauCetiData working trees one cleanup command removes."""
+    env = os.environ if env is None else env
+    raw = env.get("TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN")
+    if raw is None:
+        return REVIEW_DATA_TREE_UNLINKS
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        log(f"retention: ignoring TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN={raw!r}; it must be a count (0: none)")
+        return REVIEW_DATA_TREE_UNLINKS
+    return value
+
+
+class TreeRemoval(ReviewTrim):
+    """One cleanup command's allowance of unlinks for old TauCetiData working trees."""
+
+    def __init__(self, count, seconds=None):
+        super().__init__(count, REVIEW_DATA_TREE_SECONDS if seconds is None else seconds)
+
+
+def review_data_clone(cfg):
+    """(the worker's TauCetiData clone, its anchor), or None. Never the login home's."""
+    located = worker_home(cfg)
+    if located is None:
+        return None
+    home, anchor = located
+    data = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData").replace("/", "__")
+    return home / ".cache" / "tauceti-review" / "data" / data, anchor
+
+
+def engine_syncs_without_tree(cfg):
+    """Whether this worker's review engine builds archive commits without a working tree."""
+    from .review_runtime import engine_directory
+
+    try:
+        return "def _checked_out(" in (engine_directory(cfg) / "runner" / "archive.py").read_text()
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def _tree_entries(clone):
+    """Names in the clone's working tree, deepest first, never inside `.git` or a symlink."""
+    for top in sorted(clone.iterdir()):
+        if top.name == ".git":
+            continue
+        if top.is_symlink() or not top.is_dir():
+            yield top, False
+            continue
+        for base, dirs, files in os.walk(top, topdown=False, followlinks=False):
+            for name in files:
+                yield Path(base) / name, False
+            for name in dirs:
+                path = Path(base) / name
+                yield path, not path.is_symlink()
+        yield top, True
+
+
+def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allowance=None):
+    """Remove old TauCetiData working trees within one command's `TreeRemoval` allowance.
+
+    Only for a worker whose review engine no longer checks the tree out, only when no process
+    references the clone and nothing is mounted inside it. `.git/index` goes first: a sync that
+    finds no index never checks out again, so a tree left half removed stays half removed until a
+    later command finishes it. `.git` itself is never touched."""
+    if allowance is None or allowance.left <= 0:
+        return
+    references = ProcessReferences()
+    for cfg in configs:
+        if past(deadline):
+            break
+        located = review_data_clone(cfg)
+        if located is None:
+            continue
+        clone, anchor = located
+        try:
+            if clone.is_symlink() or not clone.is_dir() or not (clone / ".git").is_dir():
+                continue
+            if (clone / ".git").is_symlink() or not safe(clone, anchor):
+                continue
+            index = clone / ".git" / "index"
+            if not index.exists() and all(p.name == ".git" for p in clone.iterdir()):
+                continue  # Already without a working tree.
+            if not engine_syncs_without_tree(cfg):
+                note(report, "protected", f"{clone}: the review engine still checks out a working tree")
+                continue
+            mounts = mount_points()
+            resolved = clone.resolve()
+            if mounts is None or any(m == resolved or m.is_relative_to(resolved) for m in mounts):
+                note(report, "protected", str(clone))
+                continue
+            if references.users(clone):
+                note(report, "protected", f"{clone}: in use")
+                continue
+            if not allowance.allows(deadline):
+                note(report, "protected", f"{clone}: old working tree deferred to a later run")
+                break
+            if dry:
+                continue
+            removed = 0
+            if index.exists() and not index.is_symlink():
+                index.unlink()  # First: no sync checks this tree out again.
+                allowance.left -= 1
+                removed += 1
+            finished = True
+            for path, directory in _tree_entries(clone):
+                if not allowance.allows(deadline):
+                    finished = False
+                    break
+                try:
+                    if directory:
+                        os.rmdir(path)
+                    else:
+                        os.unlink(path)
+                except FileNotFoundError:
+                    continue
+                allowance.left -= 1
+                removed += 1
+            report["review_data_tree_names"] = report.get("review_data_tree_names", 0) + removed
+            if finished:
+                report["review_data_trees_removed"] = report.get("review_data_trees_removed", 0) + 1
+            else:
+                break
+        except OSError as error:
+            note(report, "errors", f"{clone}: {error}")
 
 
 def _review_scratch_deletable(path, report, *, trim=False, now=None):
@@ -951,10 +1087,21 @@ def remaining(deadline, cap):
     return cap if deadline is None else max(0.0, min(cap, deadline - time.monotonic()))
 
 
-def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_configs=None, deadline=None, trim=None):
+def sweep(
+    *,
+    dry=False,
+    now=None,
+    diagnostics_only=False,
+    shared=True,
+    shared_configs=None,
+    deadline=None,
+    trim=None,
+    trees=None,
+):
     """``deadline`` (time.monotonic()) bounds the whole sweep: each phase checks it before
     starting and the remaining phases are reported as deferred to the next run.
-    ``trim`` (a `ReviewTrim`) lets one command share its review trimming allowance across roots."""
+    ``trim`` (a `ReviewTrim`) lets one command share its review trimming allowance across roots,
+    and ``trees`` (a `TreeRemoval`) its allowance for old TauCetiData working trees."""
     from . import activity, shared_mathlib
 
     now = time.time() if now is None else now
@@ -1013,6 +1160,9 @@ def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_co
     if diagnostics_only or trim is None:
         trim = ReviewTrim(0 if diagnostics_only else abandoned_review_limit())
     collect_review_scratches(configs, report, dry=dry, deadline=deadline, trim=trim)
+    if diagnostics_only or trees is None:
+        trees = TreeRemoval(0 if diagnostics_only else review_data_tree_limit())
+    remove_review_data_trees(configs, report, dry=dry, deadline=deadline, allowance=trees)
     for cfg in configs:
         if defer(f"worker {cfg.wid}"):
             continue
@@ -1154,6 +1304,7 @@ COLLECTOR_ENV = frozenset(
         "TAUCETI_GITHUB_SHARED_DIR",
         "TAUCETI_WORKERS_STATE_DIR",
         "TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN",
+        "TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN",
         "XDG_STATE_HOME",
         "PATH",
         "TAUCETI_BUILD_CACHE_ROOT",
@@ -1917,10 +2068,13 @@ def run_all(*, dry=False, deadline=None):
                 configs.extend(worker_configs())
             initial = {path: dict(free_before_bytes=free_bytes(path)) for path in paths}
             trim = ReviewTrim(abandoned_review_limit())
+            trees = TreeRemoval(review_data_tree_limit())
             for index, path in enumerate(paths):
                 os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(path)
                 try:
-                    result = sweep(dry=dry, shared=index == 0, shared_configs=configs, deadline=deadline, trim=trim)
+                    result = sweep(
+                        dry=dry, shared=index == 0, shared_configs=configs, deadline=deadline, trim=trim, trees=trees
+                    )
                 except Exception as error:
                     result = fresh_report()
                     note(result, "errors", str(error))
@@ -1933,10 +2087,9 @@ def run_all(*, dry=False, deadline=None):
                 except (OSError, ValueError, TypeError) as error:
                     note(result, "errors", f"free-space report: {error}")
                 merge_report(report, result)
-                if result.get("abandoned_review_work"):
-                    report["abandoned_review_work"] = (
-                        report.get("abandoned_review_work", 0) + result["abandoned_review_work"]
-                    )
+                for key in ("abandoned_review_work", "review_data_tree_names", "review_data_trees_removed"):
+                    if result.get(key):
+                        report[key] = report.get(key, 0) + result[key]
         finally:
             if previous is None:
                 os.environ.pop("TAUCETI_LEGACY_DATA_ROOT", None)

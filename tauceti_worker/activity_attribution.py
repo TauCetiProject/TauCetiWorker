@@ -1,12 +1,18 @@
 """Local cost shares, using existing receipts and already-synced review records.
 
-No network, subprocesses, transcript scans, or new collector. Archive work has
-both a per-pass record budget and a wall-clock budget; warm records are cached.
+No network, transcript scans, or new collector. Archive work has both a per-pass
+record budget and a wall-clock budget; warm records are cached. A TauCetiData
+clone without a working tree (archive sync no longer checks one out) is read
+from its local Git objects by one read-only `git cat-file --batch`; nothing is
+ever fetched.
 """
 
+import contextlib
 import hashlib
 import json
 import os
+import select
+import subprocess
 import time
 from datetime import datetime
 from decimal import Decimal
@@ -110,6 +116,106 @@ def archive_fetch(root):
         return None
 
 
+class GitObjects:
+    """Read-only object reads from one local clone through one `git cat-file --batch`.
+
+    Every read is bounded by a monotonic deadline; past it the process is killed and the read
+    raises `TimeoutError`, which leaves the scan incomplete like any other interrupted read.
+    """
+
+    def __init__(self, clone):
+        self.clone = clone
+        self.process = None
+
+    def _start(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+        self.process = subprocess.Popen(
+            ["git", "-C", str(self.clone), "cat-file", "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        self.buffer = b""
+
+    def _fill(self, deadline):
+        out = self.process.stdout
+        wait = deadline - time.monotonic()
+        if wait <= 0 or not select.select([out], [], [], wait)[0]:
+            self.close()
+            raise TimeoutError("git cat-file read timed out")
+        chunk = os.read(out.fileno(), 1 << 16)
+        if not chunk:
+            self.close()
+            raise OSError("git cat-file ended")
+        self.buffer += chunk
+
+    def _read(self, size, deadline):
+        while len(self.buffer) < size:
+            self._fill(deadline)
+        data, self.buffer = self.buffer[:size], self.buffer[size:]
+        return data
+
+    def _line(self, deadline):
+        while b"\n" not in self.buffer:
+            self._fill(deadline)
+        line, _, self.buffer = self.buffer.partition(b"\n")
+        return line.decode()
+
+    def get(self, spec, deadline, limit=None):
+        """`(object id, type, bytes)` for `spec`, or None when missing. Bytes are None past `limit`."""
+        if self.process is None:
+            self._start()
+        try:
+            self.process.stdin.write(spec.encode() + b"\n")
+            self.process.stdin.flush()
+        except OSError:
+            self.close()
+            raise
+        header = self._line(deadline).split()
+        if len(header) != 3:
+            return None  # "<spec> missing" (or ambiguous)
+        oid, kind, size = header[0], header[1], int(header[2])
+        if limit is not None and size > limit:
+            self._read(size + 1, deadline)  # skip it, keeping the stream in step
+            return oid, kind, None
+        data = self._read(size + 1, deadline)[:-1]
+        return oid, kind, data
+
+    def tree(self, spec, deadline):
+        """`(tree id, {name: (mode, object id)})` for a tree, or None when missing or not a tree."""
+        found = self.get(spec, deadline)
+        if found is None or found[1] != "tree":
+            return None
+        oid, _, data = found
+        width = len(oid) // 2
+        entries, index = {}, 0
+        while index < len(data):
+            space = data.index(b" ", index)
+            nul = data.index(b"\0", space)
+            mode, name = data[index:space].decode(), data[space + 1 : nul].decode(errors="replace")
+            entries[name] = (mode, data[nul + 1 : nul + 1 + width].hex())
+            index = nul + 1 + width
+        return oid, entries
+
+    def close(self):
+        if self.process is not None:
+            with contextlib.suppress(OSError):
+                self.process.kill()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                self.process.wait(timeout=5)
+            for stream in (self.process.stdin, self.process.stdout):
+                with contextlib.suppress(OSError):
+                    stream.close()
+            self.process = None
+
+
+def treeless(clone):
+    """A TauCetiData clone whose records live only in Git objects (no `records/rounds` files)."""
+    return (clone / ".git").is_dir() and not (clone / "records" / "rounds").is_dir()
+
+
 def epoch(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
@@ -120,6 +226,15 @@ def read_record(path):
     if len(raw) > MAX_RECORD_BYTES:
         raise ValueError("review round record too large")
     return json.loads(raw)
+
+
+def read_blob(reader, oid, deadline):
+    found = reader.get(oid, deadline, limit=MAX_RECORD_BYTES)
+    if found is None or found[1] != "blob":
+        raise ValueError("review round record missing")
+    if found[2] is None:
+        raise ValueError("review round record too large")
+    return json.loads(found[2])
 
 
 def round_work(row, repo, number):
@@ -263,11 +378,39 @@ def prepare_reviews(db, now, priority=()):
     # Every normal data clone contains the canonical history. Read the freshest
     # consistent clone and union local outboxes, rather than reading N copies.
     selected = {root for root, full in roots.items() if not full}
+    objects = {}  # records root -> (GitObjects, commit) for a clone without a working tree
     if snapshots:
-        selected.add(max(snapshots)[1])
-    roots = sorted(p / "records" / "rounds" for p in selected if (p / "records" / "rounds").is_dir())
+        fresh = max(snapshots)[1]
+        selected.add(fresh)
+        if treeless(fresh):
+            objects[fresh / "records" / "rounds"] = GitObjects(fresh)
+    roots = sorted({p / "records" / "rounds" for p in selected if (p / "records" / "rounds").is_dir()} | set(objects))
     if not roots:
         return
+    try:
+        _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched)
+    finally:
+        for reader in objects.values():
+            reader.close()
+
+
+def _listing(root, number, objects, commits, deadline):
+    """`{name: object id}` of the PR's records in a treeless root, or None if it has none."""
+    reader = objects[root]
+    if root not in commits:
+        head = reader.get("HEAD^{commit}", deadline)
+        commits[root] = head[0] if head is not None and head[1] == "commit" else None
+    if commits[root] is None:
+        return None
+    found = reader.tree(f"{commits[root]}:records/rounds/{number}", deadline)
+    if found is None:
+        return None
+    return found[0], {
+        name: oid for name, (mode, oid) in found[1].items() if name.endswith(".json") and mode.startswith("100")
+    }
+
+
+def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
     pending = [
         tuple(key)
         for key in priority
@@ -284,6 +427,7 @@ def prepare_reviews(db, now, priority=()):
     ]
     pending = list(dict.fromkeys(pending))[:MAX_PRS]
     deadline, remaining = time.monotonic() + MAX_SECONDS, MAX_RECORDS
+    commits = {}
     for repo, number in pending:
         counts = db.execute(
             "SELECT head,count,observed FROM pr_review_counts WHERE repo=? AND number=?", (repo, number)
@@ -306,14 +450,21 @@ def prepare_reviews(db, now, priority=()):
         ):
             db.execute("UPDATE review_archive_checks SET checked=1e99 WHERE repo=? AND number=?", (repo, number))
             continue
-        fingerprints = []
-        for root in roots:
-            try:
-                stat = (root / str(number)).stat()
-                stamp = [stat.st_ino, stat.st_mtime_ns]
-            except FileNotFoundError:
-                stamp = None
-            fingerprints.append([str(root), stamp])
+        fingerprints, listings = [], {}
+        try:
+            for root in roots:
+                if root in objects:
+                    listing = listings[root] = _listing(root, number, objects, commits, deadline)
+                    stamp = ["git", listing[0]] if listing else None
+                else:
+                    try:
+                        stat = (root / str(number)).stat()
+                        stamp = [stat.st_ino, stat.st_mtime_ns]
+                    except FileNotFoundError:
+                        stamp = None
+                fingerprints.append([str(root), stamp])
+        except (OSError, ValueError, TimeoutError):
+            break  # The clone's objects could not be read in time: nothing is decided this pass.
         fingerprint = json.dumps(fingerprints)
         prior = db.execute(
             "SELECT complete,fingerprint,checked FROM review_archive_checks WHERE repo=? AND number=?", (repo, number)
@@ -346,15 +497,24 @@ def prepare_reviews(db, now, priority=()):
             continue
         complete, found = True, set()
         for root in roots:
-            for path in sorted((root / str(number)).glob("*.json")):
+            if root in objects:
+                listing = listings.get(root)
+                paths = [root / str(number) / name for name in sorted(listing[1])] if listing else []
+            else:
+                paths = sorted((root / str(number)).glob("*.json"))
+            for path in paths:
                 if time.monotonic() >= deadline:
                     complete = False
                     break
                 key = str(path)
                 found.add(key)
                 try:
-                    stat = path.stat()
-                    stamp = json.dumps([stat.st_ino, stat.st_size, stat.st_mtime_ns])
+                    if root in objects:
+                        oid = listings[root][1][path.name]
+                        stamp = json.dumps(["git", oid])
+                    else:
+                        stat = path.stat()
+                        stamp = json.dumps([stat.st_ino, stat.st_size, stat.st_mtime_ns])
                     previous = db.execute(
                         "SELECT signature FROM review_archive_records WHERE path=? AND repo=? AND number=?",
                         (key, repo, number),
@@ -365,7 +525,8 @@ def prepare_reviews(db, now, priority=()):
                         complete = False
                         break
                     remaining -= 1
-                    row = round_work(read_record(path), repo, number)
+                    record = read_record(path) if root not in objects else read_blob(objects[root], oid, deadline)
+                    row = round_work(record, repo, number)
                     db.execute(
                         "INSERT OR REPLACE INTO review_archive_records VALUES (?,?,?,?,?)",
                         (key, stamp, repo, number, json.dumps(row)),

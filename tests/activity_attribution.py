@@ -8,6 +8,8 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -264,6 +266,75 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual(self.archive_count(1), 3)
         with patch.object(attr, "read_record", side_effect=AssertionError("warm record reparsed")):
             attr.prepare_reviews(self.db, self.now + 602)
+
+    def git_archive(self, *args):
+        env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        return subprocess.run(
+            ["git", "-C", str(self.root / "archive"), *args], check=True, capture_output=True, text=True, env=env
+        ).stdout.strip()
+
+    def treeless_archive(self):
+        """Commit the archive's records, then drop its working tree as archive sync now leaves it."""
+        archive = self.root / "archive"
+        if not (archive / ".git" / "objects").is_dir():
+            shutil.rmtree(archive / ".git")
+            self.git_archive("init", "-q", "-b", "main")
+        elif not (archive / ".git" / "index").exists():
+            self.git_archive("read-tree", "HEAD")  # keep the earlier records; only add new ones
+        self.git_archive("add", "--ignore-removal", "records")
+        self.git_archive("commit", "-q", "--allow-empty", "-m", "records")
+        head = self.git_archive("rev-parse", "HEAD")
+        (archive / ".git" / "FETCH_HEAD").write_text(head + "\tbranch main\n")
+        os.utime(archive / ".git" / "FETCH_HEAD", (self.now, self.now))
+        shutil.rmtree(archive / "records")
+        (archive / ".git" / "index").unlink()
+
+    def test_a_clone_without_a_working_tree_is_read_from_its_git_objects(self):
+        self.example()
+        self.prepare()
+        expected = {n: self.archive_count(n) for n in (1, 2)}
+        keys = sorted(r[0] for r in self.db.execute("SELECT path FROM review_archive_records"))
+        self.assertTrue(keys)
+        self.db.execute("DELETE FROM review_archive_records")
+        self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
+        self.treeless_archive()
+        self.assertFalse((self.root / "archive" / "records").exists())
+        self.assertTrue(attr.treeless(self.root / "archive"))
+        with patch.object(attr, "read_record", side_effect=AssertionError("read a file")):
+            attr.prepare_reviews(self.db, self.now + 301)
+        self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
+        # Same keys as the file path: switching a clone to no working tree never duplicates a record.
+        self.assertEqual(sorted(r[0] for r in self.db.execute("SELECT path FROM review_archive_records")), keys)
+        # Warm records are not reread; an unchanged PR tree is not even listed.
+        self.db.execute("UPDATE review_archive_checks SET checked=0")
+        with patch.object(attr, "read_blob", side_effect=AssertionError("warm record reread")):
+            attr.prepare_reviews(self.db, self.now + 602)
+        # A record synced later is picked up from the new commit; nothing is ever fetched.
+        directory = self.root / "archive" / "records" / "rounds" / "1"
+        directory.mkdir(parents=True)
+        row = dict(repo=REPO, pr=1, arm="production", run_ids=["1-run-new"])
+        row["ts"] = datetime.fromtimestamp(self.now - 190, UTC).isoformat()
+        (directory / "later.json").write_text(json.dumps(row))
+        self.treeless_archive()
+        self.db.execute("UPDATE review_archive_checks SET checked=0")
+        attr.prepare_reviews(self.db, self.now + 903)
+        self.assertEqual(self.archive_count(1), expected[1] + 1)
+
+    def test_a_git_read_past_the_deadline_decides_nothing(self):
+        self.example()
+        self.treeless_archive()
+        with patch.object(attr, "MAX_SECONDS", 0):
+            attr.prepare_reviews(self.db, self.now)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_archive_records").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_archive_checks WHERE complete").fetchone()[0], 0)
 
     def test_ambiguous_old_rounds_are_unattributed_and_exact_context_wins(self):
         self.example()
