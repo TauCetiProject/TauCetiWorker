@@ -1085,6 +1085,7 @@ def _relative(value):
     return (
         isinstance(value, str)
         and value
+        and "\0" not in value
         and not value.startswith("/")
         and ".." not in value.split("/")
         and "" not in value.split("/")
@@ -1108,7 +1109,7 @@ def _valid(row):
         for field in ("d", "u"):
             names = record.get(field)
             if not isinstance(names, list) or not all(
-                isinstance(n, str) and n and "/" not in n and n != ".." for n in names
+                isinstance(n, str) and n and "/" not in n and "\0" not in n and n not in (".", "..") for n in names
             ):
                 return False
         pending = record.get("p")
