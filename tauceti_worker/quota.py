@@ -3342,15 +3342,28 @@ class Quota:
         if getattr(self, "_cache_only", False):
             raise LocalUsageUnavailable
         self._usage_attempted = getattr(self, "_usage_attempted", set()) | {"agy"}
-        from .agents import agy_process_env
+        from .agents import _agy_auth_dir, _safe_exists, agy_process_env
 
         env = agy_process_env(dict(os.environ))
+        env_home = Path(env.get("HOME") or str(self.cfg.home))
+        iso_agy = _agy_auth_dir(env_home)
+        if _safe_exists(iso_agy / ".tauceti-creds-source") and not _safe_exists(iso_agy / "antigravity-oauth-token"):
+            # Do not launch `agy -p /usage` in an isolated HOME without a seeded token: print mode
+            # triggers an interactive browser OAuth flow and blocks until the 30s timeout kills it.
+            return Provider(
+                "agy",
+                False,
+                None,
+                error="agy authentication required (no OAuth token seeded into isolated worker home; sign in with `agy`)",
+            )
         raw_cmd = os.environ.get("TAUCETI_AGY_CMD")
         base = shlex.split(raw_cmd if raw_cmd is not None else AGY_CMD) or ["agy"]
+        self.cfg.state.mkdir(parents=True, exist_ok=True)
         observed_at = time.time()
         try:
             r = subprocess.run(
                 [*base, "-p", "/usage", "--output-format", "json"],
+                cwd=self.cfg.state,
                 env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
