@@ -1032,7 +1032,11 @@ class Handler(BaseHTTPRequestHandler):
         controller = self.server.controller
         if action == "renew":
             self._call(
-                lambda: _renewal(tid, controller.renew_task(tid, token, **self._source_task_kwargs(refresh=True)))
+                lambda: _renewal(
+                    tid,
+                    controller.renew_task(tid, token, **self._source_task_kwargs(refresh=True)),
+                    getattr(controller, "lean_budget", None),
+                )
             )
         elif action == "release":
             self._call(
@@ -1313,8 +1317,16 @@ class Handler(BaseHTTPRequestHandler):
         self._call(revoke)
 
 
-def _renewal(task_id, result) -> dict:  # noqa: E302
-    return dict(result) if isinstance(result, dict) else {"task_id": task_id, "expires_at": result}
+def _renewal(task_id, result, lean_budget=None) -> dict:  # noqa: E302
+    """The renewal response; with the controller's current Lean job budget settings when it has them
+    (`Controller.lean_budget`), which the worker applies to the running task (`repair_lean_budget`)."""
+    response = dict(result) if isinstance(result, dict) else {"task_id": task_id, "expires_at": result}
+    if lean_budget is not None:
+        try:
+            response.setdefault("lean_budget", lean_budget())
+        except Exception:  # a renewal never fails for this
+            log.exception("lean budget settings unavailable for the renewal of task %s", task_id)
+    return response
 
 
 def server_config(config, *, adapter=None, app=None, controller=None) -> ServerConfig:

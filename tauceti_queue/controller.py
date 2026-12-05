@@ -320,6 +320,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # same normalized error (and no submission in between) is stalled too: a worker failing the same way
     # before it can submit. The queue alerts once and keeps offering the task. 0: off.
     "repair_stall_releases": 4,
+    # The host-wide Lean job budget of the repair workers (decision 330 A, `repair_lean_budget`): the
+    # next head's pre-rebased preparation builds at up to this many Lean jobs while the other workers'
+    # builds share what it leaves of `repair_lean_job_budget`, with memory watched. Sent in every claim
+    # and renewal, so a change reaches running tasks. At most the workers' per-build cap (16), or a
+    # budget of 0: every build at the per-build cap, as before.
+    "critical_lean_jobs": 32,
+    "repair_lean_job_budget": 48,
     # A head whose version, tip, base, CI attempt and open task have all stayed the same this long has
     # made no progress: one alert, and one message when it moves again. 0: off.
     "head_progress_alert_seconds": 10800,
@@ -939,6 +946,14 @@ class Controller:
         if key not in DEFAULT_SETTINGS:
             raise ControllerError("unknown-setting", key)
         return self.store.get_setting(key, DEFAULT_SETTINGS[key])
+
+    def lean_budget(self) -> dict[str, int]:
+        """The repair workers' host-wide Lean job budget settings, as claims and renewals carry them
+        (`repair_lean_budget.settings`)."""
+        return {
+            "critical_jobs": int(self.setting("critical_lean_jobs")),
+            "host_jobs": int(self.setting("repair_lean_job_budget")),
+        }
 
     def effective_settings(self) -> dict[str, Any]:
         return {key: self.setting(key) for key in DEFAULT_SETTINGS}
@@ -3463,6 +3478,7 @@ class Controller:
                 }
                 refs.append(checkpoint["retained_ref"])
                 warm_revs = list(dict.fromkeys([tip, *warm_revs]))
+        extra["lean_budget"] = self.lean_budget()
         if task["kind"] in BACKGROUND_TASKS or batch["state"] == BATCH_OPEN:
             extra["renew_after"] = HANDOFF_RENEW_SECONDS
             extra["background"] = True  # work for a later batch: its builds yield the CPU to the head's

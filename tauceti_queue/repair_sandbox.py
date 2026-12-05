@@ -74,6 +74,8 @@ DEFAULT_LEAN_JOBS = 16
 # The serial build keeps the per-build cap and the helpers share the rest (``repair_lookahead.plan``),
 # so the default, 24, is the serial build's 16 plus 8 helpers at 1 job each. 0 turns it off.
 LEAN_JOB_BUDGET_VARIABLE = "TAUCETI_REPAIR_LEAN_JOB_BUDGET"
+# A boosted build's slot directory for the compiler wrapper (``repair_lean_budget.SLOTS_VARIABLE``).
+LEAN_SLOTS_VARIABLE = "TAUCETI_LEAN_SLOTS"
 DEFAULT_LEAN_JOB_BUDGET = 24
 
 # Read-only system roots, bound when present. A symlinked root (``/bin -> usr/bin``) is recreated as
@@ -189,9 +191,15 @@ def lean_job_budget(env: dict | None = None) -> int | None:
 
 
 def jobs_env(env: dict | None = None) -> dict[str, str]:
-    """``LEAN_NUM_THREADS`` set to the cap (:func:`lean_jobs`), or nothing when uncapped."""
+    """``LEAN_NUM_THREADS`` set to the cap (:func:`lean_jobs`), or nothing when uncapped. While this
+    process runs a task in the host-wide budget (``repair_lean_budget``), the build's grant instead:
+    wider for the critical prepare (with the compiler wrapper's slot variables), narrower for others."""
     jobs = lean_jobs(env)
-    return {"LEAN_NUM_THREADS": str(jobs)} if jobs else {}
+    if not jobs:
+        return {}
+    from tauceti_queue import repair_lean_budget
+
+    return repair_lean_budget.build_env(jobs)
 
 
 def _capped(env: dict | None, extra_env: dict | None, cap_jobs: bool, network: bool) -> dict[str, str]:
@@ -536,6 +544,10 @@ def sandbox_argv(
     packages = lake_dir / "packages"
     if packages.is_symlink():  # the shared extracted Mathlib (--seed-packages), read-only for every build
         args += _packages_binds(packages, worktree, read_only, env)
+    capped = _capped(env, extra_env, cap_jobs, network)
+    if capped.get(LEAN_SLOTS_VARIABLE):
+        # A boosted build's slot files (``repair_lean_budget``), which the compiler wrapper only locks.
+        args += ["--ro-bind", capped[LEAN_SLOTS_VARIABLE], capped[LEAN_SLOTS_VARIABLE]]
     args += _credential_masks(_binds(args), env)
     args += ["--remount-ro", "/"]
     args += ["--setenv", "PATH", _inside_path(env, elan), "--setenv", "HOME", home]
@@ -546,7 +558,7 @@ def sandbox_argv(
     for key in PASSED_ENV + ((*NETWORK_ENV, MATHLIB_CACHE_VARIABLE) if network else ()):
         if env.get(key):
             args += ["--setenv", key, env[key]]
-    for key, value in _capped(env, extra_env, cap_jobs, network).items():
+    for key, value in capped.items():
         args += ["--setenv", key, value]
     for key, value in (extra_env or {}).items():
         args += ["--setenv", key, str(value)]
