@@ -3182,20 +3182,22 @@ def do_progress(w, sv, c, opts, bubble) -> int | None:
     # window so `apply` reconciles with whatever already exists. The claim stops two workers paying a
     # model (and the account's GraphQL quota) for the same report, and a progress report is never
     # urgent, so a claim error skips the round rather than proceeding unclaimed.
-    # One progress round per HOST, whatever the claim says. On 29 Nov chungus4 lost its route to
+    # One worker per HOST choosing, whatever the claim says. On 29 Nov chungus4 lost its route to
     # GitHub just as the fleet-wide claim freed: all 36 idle workers (reviews paused on a credit
     # refusal) got a claim error in the same second, proceeded unclaimed, and ran `plan` together,
     # each reading every roadmap's full closed-PR history (about 300 GraphQL pages), spending the
     # account's hourly GraphQL quota twice. The lock is taken before the claim so a busy host does not
-    # race the claim ref either.
-    host_lock = _progress_host_lock()
-    if host_lock is None:
-        log("progress: another worker on this host is preparing a progress report — skipping")
+    # race the claim ref either. It covers what that incident was about, the planner's reads: a round
+    # gives it up with `progress` once it has its roadmap, and the host's other workers then choose
+    # and write other roadmaps (_ProgressClaim).
+    host_lock = _HostLock(_progress_host_lock())
+    if host_lock.fd is None:
+        log("progress: another worker on this host is choosing a progress report — skipping")
         return None
     try:
-        return _do_progress_claimed(w, opts)
+        return _do_progress_claimed(w, opts, host_lock)
     finally:
-        os.close(host_lock)
+        host_lock.close()
 
 
 def progress_host_dir() -> Path:
@@ -3223,15 +3225,34 @@ def _progress_host_lock() -> int | None:
 
 # A report is written under `progress-report/<roadmap>`. The namespace is git refs, where `progress`
 # and `progress/<roadmap>` cannot both exist.
+class _HostLock:
+    """The host's progress lock as a round holds it: while it chooses, and again for a replan."""
+
+    def __init__(self, fd):
+        self.fd = fd
+
+    def take(self) -> bool:
+        if self.fd is None:
+            self.fd = _progress_host_lock()
+        return self.fd is not None
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
 PROGRESS_REPORT_CLAIMS = "progress-report"
 _PROGRESS_AREA_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # scripts/claim.sh require_key, without `/`
 
 
 class _ProgressClaim:
     """The leases a progress round holds: `progress` whenever `plan` chooses a roadmap, and
-    `progress-report/<roadmap>` from then on, so the next worker can choose while this one writes."""
+    `progress-report/<roadmap>` from then on, so the next worker can choose while this one writes.
+    The host's progress lock is held exactly while `progress` is."""
 
-    def __init__(self):
+    def __init__(self, host_lock=None):
+        self.host_lock = host_lock
         # claim.sh lets equal owner strings renew and delete each other's leases, and a worker id
         # (`worker1`) is unique only on its host: the round owns its leases under a token of its own.
         owner = f"{os.environ.get('TAUCETI_WORKER_ID') or socket.gethostname()}.{uuid.uuid4().hex}"
@@ -3244,6 +3265,8 @@ class _ProgressClaim:
     def acquire(self, key: str) -> int:
         """claim.sh's verdict, asked every time. A lease in `held` is renewed, never taken anew: one
         that lapsed and is another worker's, or was that worker's and is released, is lost and dropped."""
+        if key == "progress" and key not in self.held and self.host_lock and not self.host_lock.take():
+            return 1  # a sibling on this host is choosing
         rc = self._run("renew" if key in self.held else "acquire", key, str(CLAIM_TTL_S)).returncode
         if rc == 0 and key not in self.held:
             self.held.append(key)
@@ -3259,6 +3282,8 @@ class _ProgressClaim:
         for key in [key for key in self.held if key != keep]:
             self._run("release", key)
             self.held.remove(key)
+        if self.host_lock and "progress" not in self.held:
+            self.host_lock.close()
 
     def narrow(self, area: str) -> int:
         """Exchange the held leases for `area`'s, taking the new one first. claim.sh's verdict: on 0
@@ -3296,8 +3321,8 @@ class _ProgressClaim:
         return sorted(areas)
 
 
-def _do_progress_claimed(w, opts) -> int | None:
-    claim = _ProgressClaim()
+def _do_progress_claimed(w, opts, host_lock=None) -> int | None:
+    claim = _ProgressClaim(host_lock)
     rc_claim = claim.acquire("progress")
     if rc_claim == 1:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
