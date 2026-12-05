@@ -126,6 +126,26 @@ class Budget:
     def remaining(self):
         return max(0.0, self.deadline - time.monotonic())
 
+    def run(self, command, *, timeout, **kw):
+        """`subprocess.run` that kills its command once the next round wants the tree."""
+        kw.pop("capture_output", None)
+        text = kw.pop("text", False)
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text, **kw) as process:
+            ends = time.monotonic() + timeout
+            while True:
+                try:
+                    out, err = process.communicate(timeout=0.2)
+                    return subprocess.CompletedProcess(command, process.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    if self.stop():
+                        process.kill()
+                        process.communicate()
+                        raise Stopped from None
+                    if time.monotonic() >= ends:
+                        process.kill()
+                        process.communicate()
+                        raise subprocess.TimeoutExpired(command, timeout) from None
+
     def check(self, *, now=False, timed=True):
         """Raise once the round wants the tree or (if `timed`) the time is up, every few calls."""
         self.checks += 1
@@ -211,7 +231,9 @@ def wanted(pool, checkouts, env, recent, budget):
         budget.check(now=True)
         if (checkout / ".git").exists():
             timeout = max(1.0, min(60.0, budget.remaining()))
-            walked = expanded_cache.likely_revisions(pool, checkout, env, recent=recent, timeout=timeout, strict=True)
+            walked = expanded_cache.likely_revisions(
+                pool, checkout, env, recent=recent, timeout=timeout, strict=True, run=budget.run
+            )
             chosen += walked or []
     keys = set()
     for path in dict.fromkeys(chosen):
@@ -318,7 +340,11 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
     if os.path.abspath(configured) != os.path.abspath(store) or store.is_symlink():
         return None  # Only the default store under the worker's own home is ours to prune.
     outputs = store / "outputs" / PACKAGE
-    if not outputs.is_dir() or outputs.is_symlink():
+    # Never through a link: a redirected directory could be shared, and our keep set is not its.
+    for directory in (store / "outputs", outputs, store / "artifacts"):
+        if directory.is_symlink():
+            return None
+    if not outputs.is_dir():
         return None
     from .canonical_store import interrupted, writers
 
@@ -396,6 +422,8 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
             except OSError as error:
                 report["artifacts_deferred"] = f"a mapping could not be read: {error}"
                 report["artifacts_pending"] = bool(pending)
+                if isinstance(previous.get("artifact_cursor"), str):
+                    report["artifact_cursor"] = previous["artifact_cursor"]
             else:
                 cursor = previous.get("artifact_cursor")
                 done, cursor = prune_artifacts(

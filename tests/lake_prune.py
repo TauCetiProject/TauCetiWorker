@@ -281,6 +281,32 @@ class Prune(unittest.TestCase):
             pass
         self.assertEqual(list((self.store / "artifacts").iterdir()), [])
 
+    def test_redirected_store_directories_are_never_pruned(self):
+        self.revision("a" * 40, [1], age=DAY)
+        self.mapping(2)
+        shared = self.root / "shared"
+        for name in ("artifacts", "outputs"):
+            real = self.store / name
+            moved = shared / name
+            moved.parent.mkdir(exist_ok=True)
+            real.rename(moved)
+            real.symlink_to(moved)
+            self.assertIsNone(self.prune())
+            real.unlink()
+            moved.rename(real)
+        self.assertEqual(self.left(), [key(2)])
+        self.assertEqual(self.prune()["mappings_deleted"], 1)
+
+    def test_a_slow_revision_walk_stops_for_the_next_round(self):
+        self.revision("a" * 40, [1], age=DAY)
+        (self.checkout / ".git").mkdir()
+        self.mapping(2)
+        budget = lake_prune.Budget(10, 10, lambda: True)
+        started = time.monotonic()
+        with self.assertRaises(lake_prune.Stopped):
+            budget.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=60)
+        self.assertLess(time.monotonic() - started, 5)
+
     def test_a_failed_revision_walk_skips_the_pass(self):
         self.revision("a" * 40, [1], age=DAY)
         (self.checkout / ".git").mkdir()

@@ -465,10 +465,11 @@ SEED_RECENT = 4  # newest pool maps, for a revision CI published after this host
 NAMED_ARCHIVE = re.compile(r'"([0-9a-f]{16}\.ltar)"')
 
 
-def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT, timeout=60, strict=False):
+def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT, timeout=60, strict=False, run=subprocess.run):
     """The pool revision maps a fetch from `cwd` can pick, or None when no walk finds one.
 
-    A walk that cannot run gives None too, or raises with `strict`.
+    A walk that cannot run gives None too, or raises with `strict`. `run` stands in for
+    `subprocess.run` (a caller that must stop promptly passes an interruptible one).
 
     The nearest `SEED_PER_WALK` published revisions walking back from HEAD and from the base
     branch, then the `recent` newest maps (a revision CI published after this host last fetched).
@@ -482,15 +483,13 @@ def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT, timeout=60, strict=F
     chosen = []
     for ref in ("HEAD", "origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")):
         try:
-            walk = subprocess.run(
-                ["git", "rev-list", *count, ref], cwd=cwd, capture_output=True, text=True, timeout=timeout
-            )
+            walk = run(["git", "rev-list", *count, ref], cwd=cwd, capture_output=True, text=True, timeout=timeout)
         except (OSError, subprocess.SubprocessError):
             if strict:
                 raise
             return None
         if walk.returncode != 0:
-            if strict and (ref == "HEAD" or _ref_exists(cwd, ref, timeout)):
+            if strict and (ref == "HEAD" or _ref_exists(cwd, ref, timeout, run)):
                 # Only an absent base branch is an ordinary miss; a broken walk proves nothing.
                 raise subprocess.CalledProcessError(walk.returncode, walk.args, walk.stdout, walk.stderr)
             continue
@@ -502,8 +501,8 @@ def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT, timeout=60, strict=F
     return list(dict.fromkeys(chosen))
 
 
-def _ref_exists(cwd, ref, timeout):
-    found = subprocess.run(
+def _ref_exists(cwd, ref, timeout, run=subprocess.run):
+    found = run(
         ["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], cwd=cwd, capture_output=True, timeout=timeout
     )
     return found.returncode == 0
