@@ -213,6 +213,7 @@ class Prune(unittest.TestCase):
         self.prune(TAUCETI_LAKE_PRUNE_PER_PASS="1")
         marker = self.checkout / ".lake/.tauceti-round-in-progress"
         marker.touch()
+        os.utime(marker, (NOW, NOW))
         self.assertIn("interrupted", self.prune()["skipped"])
         marker.unlink()
         saved = json.loads((self.state / lake_prune.STATE).read_text())
@@ -294,6 +295,13 @@ class Prune(unittest.TestCase):
             self.assertIsNone(self.prune())
             real.unlink()
             moved.rename(real)
+        # A redirected ancestor of the store counts too.
+        cache = self.state / "home/.cache"
+        cache.rename(shared / ".cache")
+        cache.symlink_to(shared / ".cache")
+        self.assertIsNone(self.prune())
+        cache.unlink()
+        (shared / ".cache").rename(cache)
         self.assertEqual(self.left(), [key(2)])
         self.assertEqual(self.prune()["mappings_deleted"], 1)
 
@@ -334,8 +342,14 @@ class Prune(unittest.TestCase):
         self.mapping(2)
         self.assertEqual(self.prune()["skipped"], "no pool revision index: the next preparation's inputs are unknown")
         self.revision("a" * 40, [1], age=DAY)
-        (self.lib.parent.parent.parent.parent / ".tauceti-round-in-progress").touch()
+        marker = self.lib.parent.parent.parent.parent / ".tauceti-round-in-progress"
+        marker.touch()
+        os.utime(marker, (NOW, NOW))
         self.assertIn("interrupted", self.prune()["skipped"])
+        # A day later, a tree nobody went back to no longer holds up the shared store.
+        os.utime(marker, (NOW - 2 * DAY, NOW - 2 * DAY))
+        self.assertNotIn("skipped", self.prune(TAUCETI_LAKE_PRUNE_PER_PASS="0"))
+        os.utime(marker, (NOW, NOW))
         (self.lib.parent.parent.parent.parent / ".tauceti-round-in-progress").unlink()
         self.assertIsNone(self.prune(LAKE_CACHE_DIR=str(self.root / "operator")))
         self.assertIsNone(self.prune(TAUCETI_LAKE_PRUNE="0"))
@@ -389,6 +403,16 @@ class Child(unittest.TestCase):
             ):
                 background.main(str(state))
             self.assertEqual(calls, [("prune", "/s", ["/nowhere"]), ("relink",)])
+            # After a prune the next round stopped, the relinks go first.
+            (state / lake_prune.STATE).write_text(json.dumps({"stopped": True}))
+            (state / background.REQUESTS).write_text(json.dumps(rows))
+            calls.clear()
+            with (
+                patch.object(lake_prune, "prune", lambda s, env, stop, requested: calls.append(("prune",))),
+                patch.object(background, "_idle_lake", lambda *a: calls.append(("relink",))),
+            ):
+                background.main(str(state))
+            self.assertEqual(calls, [("relink",), ("prune",)])
 
 
 if __name__ == "__main__":

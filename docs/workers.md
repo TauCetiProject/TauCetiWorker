@@ -675,8 +675,9 @@ cleanup report's `abandoned_review_work` field counts the directories trimmed.
 Every preparation writes a private `outputs/TauCeti/<input hash>.json` mapping for each module a
 newer main revision changed (about 18k a round on tauchonki), so without pruning a worker's store
 reaches hundreds of thousands of mappings, one inode each, before its 3-day generation recycle.
-Before its relinks, holding `<state>/build-tree.lock`, the between-rounds child prunes the
-worker's default store (`tauceti_worker/lake_prune.py`). It keeps a TauCeti mapping that a module
+Holding `<state>/build-tree.lock`, the between-rounds child prunes the worker's default store
+(`tauceti_worker/lake_prune.py`), before its relinks, or after them when the next round stopped
+the last prune. At most 2 workers of a host prune at once (`TAUCETI_LAKE_PRUNE_SLOTS`). It keeps a TauCeti mapping that a module
 trace of one of the worker's build trees names (in place, or parked even without its checkout), that a pool revision map the
 next preparation can fetch lists (the nearest published revisions on each tree's HEAD and base
 branch walks, and the 4 newest maps, `TAUCETI_LAKE_PRUNE_REVISIONS`), that is younger than 2 hours
@@ -689,8 +690,10 @@ A pass deletes at most 50,000 names (`TAUCETI_LAKE_PRUNE_PER_PASS`) in 120 secon
 (`TAUCETI_LAKE_PRUNE_BUDGET_S`, for each of the two deleting phases, after it has read what to keep), stops when the next round
 wants the tree, and the next pass resumes after the last name it examined; after a pass that left nothing to delete, passes rest for 30 minutes
 (`TAUCETI_LAKE_PRUNE_REST_MIN`). It skips a worker with no pool revision index, a pass whose revision
-walk fails, an interrupted round's tree, or a Lake or Lean process naming a tree, and never touches an operator-supplied
-`LAKE_CACHE_DIR`. `TAUCETI_LAKE_PRUNE=0` turns it off. The last pass's counts, including
+walk fails, a tree a round was interrupted on in the last day, or a Lake or Lean process naming a tree, and never touches an operator-supplied
+`LAKE_CACHE_DIR` or a store reached through a symbolic link. `TAUCETI_LAKE_PRUNE=0` turns it off.
+With `TAUCETI_PERSISTENT_WORKTREES=0`, a released worktree has no Git history to walk, so only its
+traces and the newest maps protect its mappings. The last pass's counts, including
 `mappings_left`, are in `<worker state>/lake-store-prune.json`. A pruned mapping only costs a cache
 miss: a preparation that fetches it hydrates it again from the pool, or Lake rebuilds the module.
 

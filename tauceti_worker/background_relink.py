@@ -387,7 +387,13 @@ def main(state_dir: str) -> int:
     path = state / REQUESTS
     rows = read_json(path)
     rows = rows if isinstance(rows, dict) else {}
-    _prune(state, rows, stop=lambda: bool(stopping))
+    from .lake_prune import relink_first
+
+    # The prune goes first (it shrinks what the relinks sweep), unless the next round stopped it
+    # last time: then the relinks get this window, so neither starves the other.
+    later = relink_first(state)
+    if not later:
+        _prune(state, rows, stop=lambda: bool(stopping))
     done = []
     for checkout, row in rows.items():
         if stopping:
@@ -408,6 +414,8 @@ def main(state_dir: str) -> int:
         report = canonical_store.between_rounds(Path(checkout), lake, env, stop=lambda: bool(stopping))
         if report is None or not (report.get("incomplete") or report.get("skipped")):
             done.append(checkout)
+    if later and not stopping:
+        _prune(state, rows, stop=lambda: bool(stopping))
     if done:
         rows = read_json(path)
         rows = rows if isinstance(rows, dict) else {}

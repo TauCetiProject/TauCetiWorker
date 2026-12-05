@@ -57,6 +57,9 @@ BUDGET_S = 120.0
 ARTIFACT_HOURS = 6.0
 # After a pass that left nothing to delete, the next ones rest this long: each reads every trace.
 REST_MIN = 30.0
+# Host-wide: at most this many workers prune at once (each queues up to SLOT_WAIT_S for a slot).
+SLOTS = 2
+SLOT_WAIT_S = 30.0
 STATE = "lake-store-prune.json"
 PACKAGE = "TauCeti"
 CHECK_EVERY = 1024
@@ -337,8 +340,11 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
         return None
     store = state / "home" / ".cache" / "lake"
     configured = Path(env["LAKE_CACHE_DIR"])
-    if os.path.abspath(configured) != os.path.abspath(store) or store.is_symlink():
-        return None  # Only the default store under the worker's own home is ours to prune.
+    if os.path.abspath(configured) != os.path.abspath(store) or os.path.realpath(store) != os.path.join(
+        os.path.realpath(state), "home", ".cache", "lake"
+    ):
+        # Only the default store under the worker's own home, reached through no link at all.
+        return None
     outputs = store / "outputs" / PACKAGE
     # Never through a link: a redirected directory could be shared, and our keep set is not its.
     for directory in (store / "outputs", outputs, store / "artifacts"):
@@ -346,12 +352,9 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
             return None
     if not outputs.is_dir():
         return None
-    from .canonical_store import interrupted, writers
+    from .canonical_store import IN_PROGRESS, interrupted, slot, writers
 
     now = time.time() if now is None else now
-    grace = _number(env, "TAUCETI_LAKE_PRUNE_GRACE_H", GRACE / 3600) * 3600
-    local_age = _number(env, "TAUCETI_LAKE_PRUNE_LOCAL_AGE_H", LOCAL_AGE / 3600) * 3600
-    recent = int(_number(env, "TAUCETI_LAKE_PRUNE_REVISIONS", REVISIONS))
     budget = Budget(
         int(_number(env, "TAUCETI_LAKE_PRUNE_PER_PASS", PER_PASS)),
         _number(env, "TAUCETI_LAKE_PRUNE_BUDGET_S", BUDGET_S),
@@ -378,16 +381,38 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
     started = time.monotonic()
     found = trees(state, requested)
     for checkout, lake in found:
-        if interrupted(lake):
+        # A recently interrupted round may have left its agent's processes behind; after a day,
+        # a tree the worker has not used again must not hold up the store every tree shares.
+        if interrupted(lake) and _younger((lake / IN_PROGRESS), now, LOCAL_AGE):
             report["skipped"] = f"the last round on {lake} was interrupted"
             return _finish(state, _carry(report, previous), started)
         if busy := sorted(set(writers(checkout)) | set(writers(lake))):
             report["skipped"] = f"Lake or Lean processes {busy} name {checkout}"
             return _finish(state, _carry(report, previous), started)
+    pool = expanded_cache.root(env)
+    slots = int(_number(env, "TAUCETI_LAKE_PRUNE_SLOTS", SLOTS))
+    with slot(pool / "lake-prune", count=max(1, slots), wait=SLOT_WAIT_S, stop=stop) as held:
+        if not held:
+            report["skipped"] = f"{slots} prunes already running on this host"
+            return _finish(state, _carry(report, previous), started)
+        return _pruning(state, env, store, outputs, found, pool, budget, report, previous, started, now)
+
+
+def _younger(path, now, age):
+    try:
+        return now - path.stat().st_mtime < age
+    except FileNotFoundError:
+        return False
+
+
+def _pruning(state, env, store, outputs, found, pool, budget, report, previous, started, now):
+    grace = _number(env, "TAUCETI_LAKE_PRUNE_GRACE_H", GRACE / 3600) * 3600
+    local_age = _number(env, "TAUCETI_LAKE_PRUNE_LOCAL_AGE_H", LOCAL_AGE / 3600) * 3600
+    recent = int(_number(env, "TAUCETI_LAKE_PRUNE_REVISIONS", REVISIONS))
     try:
         keys, traced_names = traced([lake for _, lake in found], budget)
         try:
-            revision_keys = wanted(expanded_cache.root(env), [checkout for checkout, _ in found], env, recent, budget)
+            revision_keys = wanted(pool, [checkout for checkout, _ in found], env, recent, budget)
         except (OSError, subprocess.SubprocessError) as error:
             report["skipped"] = (
                 f"a revision walk failed ({type(error).__name__}): the next preparation's inputs are unknown"
@@ -457,6 +482,11 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
         report["error"] = f"{type(error).__name__}: {error}"
         _carry(report, previous)
     return _finish(state, report, started)
+
+
+def relink_first(state):
+    """Whether the next round stopped the last prune: the between-rounds child relinks first."""
+    return bool(read_json(Path(state) / STATE).get("stopped"))
 
 
 def _carry(report, previous):
