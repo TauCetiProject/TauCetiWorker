@@ -515,9 +515,17 @@ def engine_syncs_without_tree(cfg):
     the archive sync lock across each attempt, so removing a tree under that lock cannot race it."""
     from .review_runtime import engine_directory
 
+    # Every engine checkout the worker has, whatever revision its own environment selects (the
+    # collector does not see `TAUCETI_REVIEW_REF`): any older one could still run a sync.
+    engines = {engine_directory(cfg)}
+    with contextlib.suppress(OSError):
+        engines.update(p for p in (cfg.state / "refs").glob("review-engine*") if p.is_dir())
     try:
-        text = (engine_directory(cfg) / "runner" / "archive.py").read_text()
-        return "def _checked_out(" in text and ARCHIVE_SYNC_LOCK in text
+        for engine in engines:
+            text = (engine / "runner" / "archive.py").read_text()
+            if "def _checked_out(" not in text or ARCHIVE_SYNC_LOCK not in text:
+                return False
+        return True
     except (OSError, UnicodeDecodeError):
         return False
 

@@ -397,16 +397,28 @@ def prepare_reviews(db, now, priority=()):
 
 
 def _listing(root, number, objects, commits, deadline):
-    """`(tree id, {name: object id})` of the PR's records in a Git-backed root, or None if it has none."""
+    """`(tree id, {name: object id})` of the PR's records in a Git-backed root, or None if absent.
+
+    Walks the trees from HEAD by object id, so an entry that is absent means no records, while an
+    object that cannot be read raises and decides nothing."""
     reader = objects[root]
     if root not in commits:
         head = reader.get("HEAD^{commit}", deadline)
-        commits[root] = head[0] if head is not None and head[1] == "commit" else None
-    if commits[root] is None:
-        raise ValueError("the clone's HEAD is not a commit")  # never read as an empty archive
-    found = reader.tree(f"{commits[root]}:records/rounds/{number}", deadline)
+        if head is None or head[1] != "commit" or not head[2].startswith(b"tree "):
+            raise ValueError("the clone's HEAD is not a commit")  # never read as an empty archive
+        commits[root] = head[2].split(b"\n", 1)[0].split()[1].decode()
+    oid = commits[root]
+    for part in ("records", "rounds", str(number)):
+        found = reader.tree(oid, deadline)
+        if found is None:
+            raise ValueError(f"tree {oid} is unavailable")
+        entry = found[1].get(part)
+        if entry is None or entry[0] != "40000":
+            return None  # absent (or not a directory): no records
+        oid = entry[1]
+    found = reader.tree(oid, deadline)
     if found is None:
-        return None
+        raise ValueError(f"tree {oid} is unavailable")
     return found[0], {
         name: oid for name, (mode, oid) in found[1].items() if name.endswith(".json") and mode.startswith("100")
     }

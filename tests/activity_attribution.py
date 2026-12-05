@@ -366,6 +366,19 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_archive_checks WHERE complete").fetchone()[0], 0)
 
+    def test_an_unavailable_tree_object_decides_nothing(self):
+        self.example()
+        self.prepare()
+        expected = {n: self.archive_count(n) for n in (1, 2)}
+        self.treeless_archive()
+        tree = self.git_archive("rev-parse", "HEAD:records/rounds/1")
+        objects = self.root / "archive" / ".git" / "objects"
+        (objects / tree[:2] / tree[2:]).unlink()  # a corrupt clone: the PR's tree object is gone
+        self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
+        attr.prepare_reviews(self.db, self.now + 301)
+        self.assertEqual(self.archive_count(1), expected[1])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_archive_checks WHERE complete").fetchone()[0], 0)
+
     def test_an_oversized_record_is_never_buffered(self):
         self.example()
         directory = self.root / "archive" / "records" / "rounds" / "1"

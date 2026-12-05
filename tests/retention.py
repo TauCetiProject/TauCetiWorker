@@ -1107,6 +1107,16 @@ class Retention(unittest.TestCase):
             )
         self.assertTrue((clone / ".git/index").exists())
         self._review_data_clone()
+        # A worker that also keeps an engine pinned to an older revision may still sync with it.
+        pinned = self.state / "refs" / ("review-engine-" + "a" * 40) / "runner" / "archive.py"
+        pinned.parent.mkdir(parents=True)
+        pinned.write_text("def sync():\n    pass\n")
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.remove_review_data_trees(
+                [self.cfg], retention.fresh_report(), allowance=retention.TreeRemoval(100)
+            )
+        self.assertTrue((clone / ".git/index").exists())
+        pinned.write_text((self.state / "refs/review-engine/runner/archive.py").read_text())
         total = len(self.tree_left(clone))
         # In use: kept.
         inventory = [("4242", None, "4242", [str(clone / "records/rounds/1/a.json")])]
