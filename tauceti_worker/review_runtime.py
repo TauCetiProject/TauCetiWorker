@@ -41,6 +41,37 @@ def engine_directory(cfg) -> Path:
     return cfg.state / "refs" / ("review-engine" + ("-" + revision if revision else ""))
 
 
+# A lock-aware engine creates this file in the TauCetiData clone's `.git` and holds it across each
+# archive sync; retention removes an old working tree only under it.
+ARCHIVE_SYNC_LOCK = "tauceti-archive-sync.lock"
+
+
+def takes_sync_lock(directory) -> bool:
+    """Whether the engine checkout at `directory` syncs the archive without a working tree, under
+    the archive sync lock. Unreadable means no."""
+    try:
+        text = (Path(directory) / "runner" / "archive.py").read_text()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return "def _checked_out(" in text and ARCHIVE_SYNC_LOCK in text
+
+
+def _lock_era(cfg) -> bool:
+    """Whether a lock-aware engine has synced this worker's TauCetiData clone, so retention may be
+    removing its working tree. An engine that ignores the lock must then never run a sync."""
+    from .retention import review_data_clone
+
+    clones = set()
+    located = review_data_clone(cfg)
+    if located:
+        clones.add(located[0])
+    home = os.environ.get("HOME")
+    if home:
+        data = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData").replace("/", "__")
+        clones.add(Path(home) / ".cache" / "tauceti-review" / "data" / data)
+    return any(os.path.lexists(clone / ".git" / ARCHIVE_SYNC_LOCK) for clone in clones)
+
+
 def resolve(cfg):
     from .agents import fetch_ref
     from .constants import REVIEW
@@ -86,6 +117,8 @@ def resolve(cfg):
                 raise NoProgress("review engine could not be prepared")
     if not (directory / "runner/cli.py").is_file() or not (directory / "rubrics").is_dir():
         raise NoProgress("review engine checkout is incomplete")
+    if not takes_sync_lock(directory) and _lock_era(cfg):
+        raise NoProgress("review engine predates the archive sync lock this worker's TauCetiData clone uses")
     current = subprocess.run(["git", "-C", str(directory), "rev-parse", "HEAD"], capture_output=True, text=True)
     return ReviewRuntime(directory, current.stdout.strip() if current.returncode == 0 else "")
 

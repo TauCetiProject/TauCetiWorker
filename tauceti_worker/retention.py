@@ -20,6 +20,7 @@ from pathlib import Path
 
 from .config import Config, Die, legacy_project, log, worker_state_root
 from .paths import DATA_PARTS, HERE, PLATFORM_EXECUTABLES, canonical_candidate, legacy_data_root, self_env
+from .review_runtime import ARCHIVE_SYNC_LOCK
 from .runtime_status import atomic_json, read_json
 
 LIFETIME = 3 * 86400
@@ -48,7 +49,6 @@ REVIEW_INPUTS = ("code", "mathlib", "roadmap")
 # the count (0: keep them).
 REVIEW_DATA_TREE_UNLINKS = 200_000
 REVIEW_DATA_TREE_SECONDS = 180.0
-ARCHIVE_SYNC_LOCK = "tauceti-archive-sync.lock"
 LAKE_STORE_MARKER = "lake-store-size.json"
 GIB = 1024**3
 
@@ -512,22 +512,21 @@ def review_data_clone(cfg):
 
 def engine_syncs_without_tree(cfg):
     """Whether this worker's review engine builds archive commits without a working tree and holds
-    the archive sync lock across each attempt, so removing a tree under that lock cannot race it."""
-    from .review_runtime import engine_directory
+    the archive sync lock across each attempt, so removing a tree under that lock cannot race it.
+
+    The collector cannot see a worker's own engine override, so this checks every engine checkout
+    it can see; `review_runtime.resolve` covers the rest by refusing any engine that ignores the
+    lock once the clone has a lock file, which removal also requires."""
+    from .review_runtime import engine_directory, takes_sync_lock
 
     # Every engine checkout the worker has, whatever revision its own environment selects (the
     # collector does not see `TAUCETI_REVIEW_REF`): any older one could still run a sync.
     engines = {engine_directory(cfg)}
-    with contextlib.suppress(OSError):
-        engines.update(p for p in (cfg.state / "refs").glob("review-engine*") if p.is_dir())
     try:
-        for engine in engines:
-            text = (engine / "runner" / "archive.py").read_text()
-            if "def _checked_out(" not in text or ARCHIVE_SYNC_LOCK not in text:
-                return False
-        return True
-    except (OSError, UnicodeDecodeError):
+        engines.update(p for p in (cfg.state / "refs").glob("review-engine*") if p.is_dir())
+    except OSError:
         return False
+    return all(takes_sync_lock(engine) for engine in engines)
 
 
 def _tree_entries(clone):

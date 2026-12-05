@@ -676,6 +676,8 @@ command removes the old tree: `.git/index` first, so no sync checks it out again
 directories deepest first, never `.git` and never through a symlink, at most 200,000 names per
 command (`TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN`; `0` keeps them) and within 3 minutes, and only
 while no process references the clone and no archive sync holds `.git/tauceti-archive-sync.lock`. A later command finishes a tree a command left half removed.
+Only a lock-aware sync creates that lock file, and once it exists a worker refuses to run a review
+engine that ignores the lock, so an engine override the cleanup command cannot see never races it.
 The cleanup report counts the names removed (`review_data_tree_names`) and the trees finished
 (`review_data_trees_removed`). Activity attribution reads review round records from a clone's Git objects (one read-only
 `git cat-file --batch`, never a fetch), never from its files, since a tree may be half removed.

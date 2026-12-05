@@ -494,8 +494,11 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
         except (OSError, TimeoutError):
             break  # The clone's objects could not be read in time: nothing is decided this pass.
         except ValueError:
-            # An unreadable object: this PR waits for a later pass, the others go on.
-            db.execute("UPDATE review_archive_checks SET checked=? WHERE repo=? AND number=?", (now, repo, number))
+            # An unreadable object: this PR waits for a later pass, the others go on. Its cached
+            # records stay, but no longer count as verified against the newer fetch.
+            db.execute(
+                "UPDATE review_archive_checks SET checked=?, complete=0 WHERE repo=? AND number=?", (now, repo, number)
+            )
             db.execute("INSERT OR IGNORE INTO review_archive_checks VALUES (?,?,?,0,'')", (repo, number, now))
             continue
         fingerprint = json.dumps(fingerprints)

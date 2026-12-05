@@ -374,7 +374,8 @@ class AttributionTests(unittest.TestCase):
         tree = self.git_archive("rev-parse", "HEAD:records/rounds/1")
         objects = self.root / "archive" / ".git" / "objects"
         (objects / tree[:2] / tree[2:]).unlink()  # a corrupt clone: the PR's tree object is gone
-        self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
+        # Both PRs were verified before; the failed rescan must not leave PR 1 looking verified.
+        self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
         attr.prepare_reviews(self.db, self.now + 301)
         self.assertEqual(self.archive_count(1), expected[1])
         rows = dict(self.db.execute("SELECT number, complete FROM review_archive_checks"))
