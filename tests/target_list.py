@@ -191,6 +191,155 @@ class LiveView(unittest.TestCase):
             self.assertEqual(status(live), {"old": "done", "next": "open"})
             self.assertEqual([it.slug for it in t.candidates(live, "auto", ())], ["next"])
 
+    def test_prerequisite_searches_are_bounded_and_start_with_those_ready_to_land(self):
+        lines = ["<!-- tauceti-targets:v1 -->", "## Algebra", "- [x] `base` — done", "- [ ] `root` — open"]
+        for i in range(60):
+            lines.append(f"- [ ] `blocked{i}` — waits (needs: root)")
+            lines.append(f"- [ ] `child{i}` — result (needs: blocked{i})")
+        lines.append("- [ ] `ready` — may have landed (needs: base)")
+        lines.append("- [ ] `last` — result (needs: ready)")
+        listed = t.parse_targets("\n".join(lines) + "\n")
+        source = github(
+            merged=[(500 + i, marker("Algebra", f"unrelated{i}")) for i in range(200)],
+            older=[(7, marker("Algebra", "ready"))],
+        )
+        source.merged_prs = Mock(wraps=source.merged_prs)
+        with patch.object(t, "log") as logged:
+            live = t.live_targets(listed, source)
+        self.assertEqual(status(live)["ready"], "done")
+        self.assertEqual(source.merged_prs.call_count, 1 + t.PREREQUISITE_SEARCHES)
+        self.assertIn("62 unresolved prerequisite(s)", logged.call_args[0][0])
+
+    def test_remembered_prerequisite_landings_unlock_an_item_with_more_needs_than_one_round_searches(self):
+        needs = [f"dep{i}" for i in range(t.PREREQUISITE_SEARCHES + 1)]
+        lines = ["<!-- tauceti-targets:v1 -->", "## Algebra", *(f"- [ ] `{d}` — part" for d in needs)]
+        lines.append(f"- [ ] `goal` — result (needs: {', '.join(needs)})")
+        listed = t.parse_targets("\n".join(lines) + "\n")
+        source = github(
+            merged=[(500 + i, marker("Algebra", f"unrelated{i}")) for i in range(200)],
+            older=[(7 + i, marker("Algebra", d)) for i, d in enumerate(needs)],
+        )
+        source.merged_prs = Mock(wraps=source.merged_prs)
+
+        def unlocked(**memory):
+            return "goal" in [it.slug for it in t.candidates(t.live_targets(listed, source, **memory), "auto", ())]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(t, "log"):
+            memory = Path(tmp) / t.PREREQUISITES_FILE
+            self.assertEqual([unlocked() for _ in range(3)], [False] * 3)
+            self.assertEqual([unlocked(memory=memory) for _ in range(2)], [False, True])
+            source.merged_prs.reset_mock()
+            t.live_targets(listed, source, memory=memory)
+            self.assertEqual(source.merged_prs.call_count, 1)  # every landing is remembered
+
+    def test_remembered_landing_is_invalidated_by_its_item_and_revalidated_with_time(self):
+        text = "<!-- tauceti-targets:v1 -->\n## Algebra\n- [ ] `old` — prerequisite{}\n- [ ] `next` — result (needs: old)\n"
+        recent = [(500 + i, marker("Algebra", f"unrelated{i}")) for i in range(200)]
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = Path(tmp) / t.PREREQUISITES_FILE
+            found = github(merged=recent, older=[(7, marker("Algebra", "old"))])
+            self.assertEqual(
+                status(t.live_targets(t.parse_targets(text.format("")), found, memory=memory))["old"], "done"
+            )
+            gone = github(merged=recent)
+            gone.merged_prs = Mock(wraps=gone.merged_prs)
+            listed = t.parse_targets(text.format(""))
+            self.assertEqual(status(t.live_targets(listed, gone, memory=memory))["old"], "done")
+            self.assertEqual(gone.merged_prs.call_count, 1)
+            excused = t.parse_targets(text.format(" (partial: #7)"))
+            self.assertEqual(status(t.live_targets(excused, found, memory=memory))["old"], "open")
+            self.assertEqual(status(t.live_targets(listed, found, memory=memory))["old"], "done")
+            later = __import__("time").time() + t.REVALIDATE_S + 1
+            with patch.object(t.time, "time", return_value=later):
+                self.assertEqual(status(t.live_targets(listed, gone, memory=memory))["old"], "open")
+            self.assertEqual(status(t.live_targets(listed, gone, memory=memory))["old"], "open")
+
+    def test_an_unreadable_prerequisite_record_searches_as_without_one(self):
+        listed = t.parse_targets(
+            "<!-- tauceti-targets:v1 -->\n## Algebra\n- [ ] `old` — prerequisite\n- [ ] `next` — result (needs: old)\n"
+        )
+        source = github(
+            merged=[(500 + i, marker("Algebra", f"unrelated{i}")) for i in range(200)],
+            older=[(7, marker("Algebra", "old"))],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for junk in ("{not json", '{"searched": [1], "landed": 3}', '{"landed": {"Algebra/old": {"print": 1}}}'):
+                memory = Path(tmp) / t.PREREQUISITES_FILE
+                memory.write_text(junk)
+                with patch.object(t, "log"):
+                    self.assertEqual(status(t.live_targets(listed, source, memory=memory))["old"], "done")
+                self.assertIn("Algebra/old", json.loads(memory.read_text())["landed"])
+            blocked = Path(tmp) / "file"
+            blocked.write_text("")
+            with patch.object(t, "log") as logged:
+                live = t.live_targets(listed, source, memory=blocked / t.PREREQUISITES_FILE)
+            self.assertEqual(status(live)["old"], "done")
+            self.assertIn("cannot record", logged.call_args[0][0])
+
+    def test_a_blocked_prerequisite_is_searched_while_ready_ones_remain(self):
+        lines = ["<!-- tauceti-targets:v1 -->", "## Algebra", "- [x] `base` — done", "- [ ] `root` — open"]
+        for i in range(3 * t.PREREQUISITE_SEARCHES):
+            lines.append(f"- [ ] `ready{i}` — never lands (needs: base)")
+            lines.append(f"- [ ] `user{i}` — result (needs: ready{i})")
+        lines.append("- [ ] `blocked` — landed long ago (needs: root)")
+        lines.append("- [ ] `last` — result (needs: blocked)")
+        listed = t.parse_targets("\n".join(lines) + "\n")
+        source = github(
+            merged=[(500 + i, marker("Algebra", f"unrelated{i}")) for i in range(200)],
+            older=[(7, marker("Algebra", "blocked"))],
+        )
+        source.merged_prs = Mock(wraps=source.merged_prs)
+        with patch.object(t, "log"):
+            live = t.live_targets(listed, source)
+        self.assertEqual(status(live)["blocked"], "done")
+        self.assertEqual(source.merged_prs.call_count, 1 + t.PREREQUISITE_SEARCHES)
+
+    def test_remembered_search_times_rotate_through_every_pending_prerequisite(self):
+        count = 3 * t.PREREQUISITE_SEARCHES
+        lines = ["<!-- tauceti-targets:v1 -->", "## Algebra"]
+        for i in range(count):
+            lines += [f"- [ ] `p{i}` — never lands", f"- [ ] `u{i}` — result (needs: p{i})"]
+        listed = t.parse_targets("\n".join(lines) + "\n")
+        source = github(merged=[(500 + i, marker("Algebra", f"unrelated{i}")) for i in range(200)])
+        searched = []
+        source.merged_prs = Mock(side_effect=lambda search, limit: searched.append(search) or [])
+        clock = iter(range(1_000_000, 1_000_010))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(t, "log"):
+            for _ in range(3):
+                with patch.object(t.time, "time", return_value=next(clock)):
+                    t.live_targets(listed, source, memory=Path(tmp) / t.PREREQUISITES_FILE)
+        items = [s for s in searched if "sort:updated-desc" not in s]
+        self.assertEqual(len(items), count)
+        self.assertEqual(len(set(items)), count)
+
+    def test_a_long_area_is_assigned_with_the_item_and_its_needs_only(self):
+        lines = ["<!-- tauceti-targets:v1 -->", "Goal: one theorem.", "## Algebra", "- [x] `base` — the foundation"]
+        lines += [f"- [ ] `filler{i}` — {'x' * 60} (needs: base)" for i in range(600)]
+        lines.append("- [ ] `goal` — the result (needs: base, filler0)")
+        listed = t.parse_targets("\n".join(lines) + "\n")
+        text = t.render_assignment(listed, listed.find("goal"))
+        self.assertLess(len(text.encode()), 4000)
+        self.assertIn("Goal: one theorem.", text)
+        self.assertIn("- [ ] `goal` — the result (needs: `base` [x], `filler0` [ ])", text)
+        self.assertIn("- [x] `base` — the foundation (needs: none)", text)
+        self.assertNotIn("filler1`", text)
+        self.assertIn("the entries it needs follow, out of 602 for `Algebra`", text)
+        short = t.parse_targets(EXAMPLE)
+        item = next(iter(short.items()))
+        whole = t.render_assignment(short, item)
+        self.assertIn(f"The list's entries for `{item.area}` follow", whole)
+        for it in short.areas[item.area]:
+            self.assertIn(f"`{it.slug}`", whole)
+
+    def test_an_item_with_too_many_needs_is_assigned_alone(self):
+        lines = ["<!-- tauceti-targets:v1 -->", "## Algebra"]
+        lines += [f"- [x] `dep{i}` — {'x' * 200}" for i in range(400)]
+        lines.append("- [ ] `goal` — the result (needs: " + ", ".join(f"dep{i}" for i in range(400)) + ")")
+        listed = t.parse_targets("\n".join(lines) + "\n")
+        text = t.render_assignment(listed, listed.find("goal"))
+        self.assertIn("The entry for `goal` follows, out of 401 for `Algebra`", text)
+        self.assertNotIn("xxxx", text)
+
     def test_old_partial_or_other_base_does_not_unlock_children(self):
         listed = t.parse_targets(
             "<!-- tauceti-targets:v1 -->\n## Algebra\n- [ ] `old` — prerequisite\n- [ ] `next` — result (needs: old)\n"
