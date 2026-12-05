@@ -1085,7 +1085,8 @@ class Retention(unittest.TestCase):
             (clone / "records" / "linked").symlink_to(outside)
         archive = self.state / "refs/review-engine/runner/archive.py"
         archive.parent.mkdir(parents=True, exist_ok=True)
-        archive.write_text("def _checked_out(data_dir):\n    pass\n" if plumbing else "def sync():\n    pass\n")
+        lock = f"LOCK = {retention.ARCHIVE_SYNC_LOCK!r}\n"
+        archive.write_text(lock + "def _checked_out(data_dir):\n    pass\n" if plumbing else "def sync():\n    pass\n")
         return clone
 
     def tree_left(self, clone):
@@ -1098,6 +1099,13 @@ class Retention(unittest.TestCase):
             retention.remove_review_data_trees([self.cfg], report, allowance=retention.TreeRemoval(100))
         self.assertTrue((clone / ".git/index").exists(), "an engine that still checks out keeps its tree")
         self.assertIn(f"{clone}: the review engine still checks out a working tree", report["protected"])
+        # A plumbing sync that does not take the lock could check the tree out mid-removal: kept too.
+        (self.state / "refs/review-engine/runner/archive.py").write_text("def _checked_out(d):\n    pass\n")
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.remove_review_data_trees(
+                [self.cfg], retention.fresh_report(), allowance=retention.TreeRemoval(100)
+            )
+        self.assertTrue((clone / ".git/index").exists())
         self._review_data_clone()
         total = len(self.tree_left(clone))
         # In use: kept.

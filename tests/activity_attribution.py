@@ -307,7 +307,7 @@ class AttributionTests(unittest.TestCase):
         self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
         self.treeless_archive()
         self.assertFalse((self.root / "archive" / "records").exists())
-        self.assertTrue(attr.treeless(self.root / "archive"))
+        self.assertTrue(attr.git_backed(self.root / "archive"))
         with patch.object(attr, "read_record", side_effect=AssertionError("read a file")):
             attr.prepare_reviews(self.db, self.now + 301)
         self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
@@ -337,6 +337,19 @@ class AttributionTests(unittest.TestCase):
         (self.root / "archive" / "records" / "rounds" / "2").mkdir(parents=True)
         self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
         attr.prepare_reviews(self.db, self.now + 301)
+        self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
+
+    def test_a_clone_with_its_tree_is_still_read_from_git(self):
+        """A tree the cleanup command may be removing mid-pass is never read as the archive."""
+        self.example()
+        self.prepare()
+        expected = {n: self.archive_count(n) for n in (1, 2)}
+        self.treeless_archive()
+        self.git_archive("checkout", "-q", "-f", "main")  # tree and index back
+        shutil.rmtree(self.root / "archive" / "records" / "rounds" / "1")  # removal under way
+        self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
+        with patch.object(attr, "read_record", side_effect=AssertionError("read a file")):
+            attr.prepare_reviews(self.db, self.now + 301)
         self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
 
     def test_an_oversized_record_is_never_buffered(self):

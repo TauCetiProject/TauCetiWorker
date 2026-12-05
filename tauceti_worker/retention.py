@@ -511,11 +511,13 @@ def review_data_clone(cfg):
 
 
 def engine_syncs_without_tree(cfg):
-    """Whether this worker's review engine builds archive commits without a working tree."""
+    """Whether this worker's review engine builds archive commits without a working tree and holds
+    the archive sync lock across each attempt, so removing a tree under that lock cannot race it."""
     from .review_runtime import engine_directory
 
     try:
-        return "def _checked_out(" in (engine_directory(cfg) / "runner" / "archive.py").read_text()
+        text = (engine_directory(cfg) / "runner" / "archive.py").read_text()
+        return "def _checked_out(" in text and ARCHIVE_SYNC_LOCK in text
     except (OSError, UnicodeDecodeError):
         return False
 

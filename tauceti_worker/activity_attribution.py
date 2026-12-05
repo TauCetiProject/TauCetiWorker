@@ -2,9 +2,8 @@
 
 No network, transcript scans, or new collector. Archive work has both a per-pass
 record budget and a wall-clock budget; warm records are cached. A TauCetiData
-clone without a working tree (archive sync no longer checks one out) is read
-from its local Git objects by one read-only `git cat-file --batch`; nothing is
-ever fetched.
+clone is read from its local Git objects (archive sync no longer checks a tree
+out) by one read-only `git cat-file --batch`; nothing is ever fetched.
 """
 
 import contextlib
@@ -211,13 +210,12 @@ class GitObjects:
             self.process = None
 
 
-def treeless(clone):
-    """A TauCetiData clone read from its Git objects: a repository with no index.
+def git_backed(clone):
+    """Whether to read this TauCetiData clone from its Git objects rather than its files.
 
-    Archive sync clones without a checkout (no index), and removing an old tree deletes the index
-    before any file, so a half-removed tree is never mistaken for the whole archive."""
-    git = clone / ".git"
-    return git.is_dir() and (git / "objects").is_dir() and not (git / "index").exists()
+    Always for a real repository: archive sync no longer checks a tree out, and the cleanup command
+    removes old trees while attribution may be reading, so files are never authoritative there."""
+    return (clone / ".git").is_dir() and (clone / ".git" / "objects").is_dir()
 
 
 def epoch(value):
@@ -382,11 +380,11 @@ def prepare_reviews(db, now, priority=()):
     # Every normal data clone contains the canonical history. Read the freshest
     # consistent clone and union local outboxes, rather than reading N copies.
     selected = {root for root, full in roots.items() if not full}
-    objects = {}  # records root -> (GitObjects, commit) for a clone without a working tree
+    objects = {}  # records root -> GitObjects, for a clone read from its Git objects
     if snapshots:
         fresh = max(snapshots)[1]
         selected.add(fresh)
-        if treeless(fresh):
+        if git_backed(fresh):
             objects[fresh / "records" / "rounds"] = GitObjects(fresh)
     roots = sorted({p / "records" / "rounds" for p in selected if (p / "records" / "rounds").is_dir()} | set(objects))
     if not roots:
@@ -399,7 +397,7 @@ def prepare_reviews(db, now, priority=()):
 
 
 def _listing(root, number, objects, commits, deadline):
-    """`{name: object id}` of the PR's records in a treeless root, or None if it has none."""
+    """`(tree id, {name: object id})` of the PR's records in a Git-backed root, or None if it has none."""
     reader = objects[root]
     if root not in commits:
         head = reader.get("HEAD^{commit}", deadline)
