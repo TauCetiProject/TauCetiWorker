@@ -32,12 +32,15 @@ LAKE_STORE_CHECK_SECONDS = 1800
 LAKE_STORE_WALK_SECONDS = 60.0
 LAKE_STORE_POLICY = "lake-store.json"
 # Review scratch whose rendered output no code path can reconcile (a plan, but neither a publication
-# receipt nor a review context; see `_unreconcilable`) is deleted once untouched this long, a few
-# directories per cleanup run: each holds about 50k files, and a burst of unlinks churns the host's
-# filesystem metadata. `TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN` overrides the count (0: keep them).
+# receipt nor a review context; see `_unreconcilable`) keeps that output, but loses its review inputs
+# once untouched this long, a few directories per cleanup command: the inputs are about 50k files a
+# directory, and a burst of unlinks churns the host's filesystem metadata.
+# `TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN` overrides the count (0: keep them).
 ABANDONED_REVIEW_AGE = 7 * 86400
 ABANDONED_REVIEW_PER_RUN = 8
 ABANDONED_REVIEW_SECONDS = 180.0
+# The review engine's copies of its inputs; everything else in a review directory is its output.
+REVIEW_INPUTS = ("code", "mathlib", "roadmap")
 LAKE_STORE_MARKER = "lake-store-size.json"
 GIB = 1024**3
 
@@ -396,14 +399,16 @@ class ProcessReferences:
         return live_use.referenced_users(path, self.value)
 
 
-def _unreconcilable(path, now):
-    """Rendered review output that no code path can ever reconcile, untouched for
-    ``ABANDONED_REVIEW_AGE``. Review engines before durable publication (TauCetiReview #229, 11 Nov
-    2026) wrote a plan and posted in the same run, with neither ``publication.json`` nor
-    ``review-context.json``. ``review_runtime.recover`` needs one of those records to republish,
-    and ``pending_reviews`` withholds a head only for one, so such a directory is kept forever by
-    the reconciliation check below and used by nothing. Current engines write the context before
-    any inference, so live work never matches."""
+def _unreconcilable(path, owner, now):
+    """Rendered review output that no code path can reconcile, from a run that finished and has
+    been untouched for ``ABANDONED_REVIEW_AGE``. Review engines before durable publication
+    (TauCetiReview #229, 11 Nov 2026) wrote a plan and posted in the same run, with neither
+    ``publication.json`` nor ``review-context.json``. ``review_runtime.recover`` needs one of those
+    records to republish and ``pending_reviews`` withholds a head only for one, so such a directory
+    is kept for ever and nothing reads it. Its output may still be unpublished (a failed post), so
+    only its inputs go. Current engines write the context before any inference."""
+    if owner.get("finished") is not True:
+        return False
     names = ("publication.json", "review-context.json")
     if any((path / name).exists() or (path / name).is_symlink() for name in names):
         return False
@@ -421,8 +426,18 @@ def _review_stamp(path):
     return max(stamps, default=None)
 
 
+def _review_inputs(path):
+    """The input copies left in a review directory, including an interrupted deletion of one."""
+    found = []
+    for name in REVIEW_INPUTS:
+        for candidate in (path / name, path / (name + ".retention-deleting")):
+            if candidate.is_symlink() or candidate.exists():
+                found.append(candidate)
+    return found
+
+
 def abandoned_review_limit(env=None):
-    """How many unreconcilable review directories one cleanup run deletes."""
+    """How many unreconcilable review directories one cleanup command trims."""
     env = os.environ if env is None else env
     raw = env.get("TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN")
     if raw is None:
@@ -437,25 +452,34 @@ def abandoned_review_limit(env=None):
     return value
 
 
-def _review_scratch_deletable(path, report, *, abandoned=False, now=None):
-    """Under ``path``'s live.lock: (mount points to pass to ``remove``, whether the directory is
-    deletable only as unreconcilable output), or None (noted). ``abandoned`` admits the latter."""
+class ReviewTrim:
+    """One cleanup command's allowance for trimming unreconcilable review directories: a count,
+    and ``ABANDONED_REVIEW_SECONDS`` from the first trim, shared by every data root it sweeps."""
+
+    def __init__(self, count, seconds=None):
+        self.left = count
+        self.seconds = ABANDONED_REVIEW_SECONDS if seconds is None else seconds
+        self.until = None
+
+    def allows(self, deadline):
+        if self.left <= 0 or past(deadline):
+            return False
+        if self.until is None:
+            self.until = time.monotonic() + self.seconds
+        return not past(self.until)
+
+
+def _review_scratch_deletable(path, report, *, trim=False, now=None):
+    """Under ``path``'s live.lock: (mount points to pass to ``remove``, the paths to remove), or
+    None (noted). The paths are ``[path]``, or with ``trim`` an unreconcilable directory's inputs."""
     from . import live_use
 
-    if path.name.endswith(".retention-deleting"):
-        # A deletion this collector already decided and was interrupted in, perhaps after
-        # owner.json was gone: finish it, still subject to the mount and process checks.
-        mounts = mount_points()
-        if mounts is None or any(p == path.resolve() or p.is_relative_to(path.resolve()) for p in mounts):
-            note(report, "protected", str(path))
-            return None
-        return mounts, False
     owner = read_json(path / "owner.json")
     if not (owner.get("finished") or live_use.owner_stopped(owner.get("process"))):
         note(report, "protected", str(path))
         return None
     publication = read_json(path / "publication.json")
-    unreconciled = False
+    targets = [path]
     if ((path / "publication.json").exists() and publication.get("state") not in {"published", "superseded"}) or (
         not publication
         and any(
@@ -463,31 +487,33 @@ def _review_scratch_deletable(path, report, *, abandoned=False, now=None):
             for name in ("post_plan.json", "plan.json")
         )
     ):
-        if not (abandoned and _unreconcilable(path, time.time() if now is None else now)):
+        targets = (
+            _review_inputs(path) if trim and _unreconcilable(path, owner, time.time() if now is None else now) else []
+        )
+        if not targets:
             note(report, "protected", f"{path}: rendered review output awaits reconciliation")
             return None
-        unreconciled = True
     mounts = mount_points()
     if mounts is None or any(p == path.resolve() or p.is_relative_to(path.resolve()) for p in mounts):
         note(report, "protected", str(path))
         return None
-    return mounts, unreconciled
+    return mounts, targets
 
 
 def collect_review_scratch(cfg, report, *, dry=False):
     collect_review_scratches([cfg], report, dry=dry)
 
 
-def collect_review_scratches(configs, report, *, dry=False, deadline=None, abandoned=0, now=None):
+def collect_review_scratches(configs, report, *, dry=False, deadline=None, trim=None, now=None):
     """Only worker-owned review inputs; review results and outboxes live elsewhere.
 
     Two passes share one process inventory: the first selects directories whose owner has
     finished or stopped, the second rechecks each under its lock against an inventory begun
     after the selection, and deletes it only if no process references it.
 
-    ``abandoned`` (the cleanup run only, never a round's own collection) also admits up to that
-    many unreconcilable directories (`_unreconcilable`), oldest first, within
-    ``ABANDONED_REVIEW_SECONDS``; the rest wait for a later run."""
+    ``trim`` (a `ReviewTrim`: the cleanup command only, never a round's own collection) also
+    removes the inputs of unreconcilable directories (`_unreconcilable`), oldest first, while it
+    allows; their output stays. The rest wait for a later command."""
     candidates = []
     for cfg in configs:
         if past(deadline):
@@ -498,9 +524,10 @@ def collect_review_scratches(configs, report, *, dry=False, deadline=None, aband
                 continue
             try:
                 with locked(path / "live.lock", dry=dry):
-                    found = _review_scratch_deletable(path, report, abandoned=abandoned > 0, now=now)
+                    found = _review_scratch_deletable(path, report, trim=trim is not None and trim.left > 0, now=now)
                     if found is not None:
-                        candidates.append((found[1], _review_stamp(path) if found[1] else 0, path, parent))
+                        partial = found[1] != [path]
+                        candidates.append((partial, (_review_stamp(path) or 0) if partial else 0, path, parent))
             except (BlockingIOError, FileNotFoundError):
                 continue
             except OSError as error:
@@ -509,26 +536,29 @@ def collect_review_scratches(configs, report, *, dry=False, deadline=None, aband
     candidates.sort(key=lambda item: (item[0], item[1]))
     selected = time.monotonic()
     references = ProcessReferences()
-    budget, stop = abandoned, None
-    for unreconciled, _, path, parent in candidates:
-        if unreconciled:
-            if stop is None:
-                stop = time.monotonic() + ABANDONED_REVIEW_SECONDS
-            if budget <= 0 or past(deadline) or past(stop):
-                note(report, "protected", f"{path}: unreconcilable review output, deferred to a later run")
-                continue
+    for partial, _, path, parent in candidates:
+        if partial and not trim.allows(deadline):
+            note(report, "protected", f"{path}: unreconcilable review inputs, deferred to a later run")
+            continue
         try:
             with locked(path / "live.lock", dry=dry):
-                found = _review_scratch_deletable(path, report, abandoned=unreconciled, now=now)
+                found = _review_scratch_deletable(path, report, trim=partial, now=now)
                 if found is None:
                     continue
+                mounts, targets = found
                 if references.users(path, after=selected):
                     note(report, "protected", str(path))
                     continue
-                if found[1]:
-                    budget -= 1
+                if partial:
+                    # The inventory may have taken the slice: check again just before deleting.
+                    if not trim.allows(deadline):
+                        note(report, "protected", f"{path}: unreconcilable review inputs, deferred to a later run")
+                        continue
+                    trim.left -= 1
+                for target in targets:
+                    remove(target, path if partial else parent, report, dry=dry, check_users=False, mounts=mounts)
+                if partial and not dry and not any(target.exists() for target in targets):
                     report["abandoned_review_work"] = report.get("abandoned_review_work", 0) + 1
-                remove(path, parent, report, dry=dry, check_users=False, mounts=found[0])
         except (BlockingIOError, FileNotFoundError):
             continue
         except OSError as error:
@@ -921,9 +951,10 @@ def remaining(deadline, cap):
     return cap if deadline is None else max(0.0, min(cap, deadline - time.monotonic()))
 
 
-def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_configs=None, deadline=None):
+def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_configs=None, deadline=None, trim=None):
     """``deadline`` (time.monotonic()) bounds the whole sweep: each phase checks it before
-    starting and the remaining phases are reported as deferred to the next run."""
+    starting and the remaining phases are reported as deferred to the next run.
+    ``trim`` (a `ReviewTrim`) lets one command share its review trimming allowance across roots."""
     from . import activity, shared_mathlib
 
     now = time.time() if now is None else now
@@ -979,9 +1010,9 @@ def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_co
                 note(report, "errors", f"shared cache cleanup: {error}")
 
     # Before the per-worker phases, so one process inventory serves every worker's review scratch.
-    collect_review_scratches(
-        configs, report, dry=dry, deadline=deadline, abandoned=0 if diagnostics_only else abandoned_review_limit()
-    )
+    if diagnostics_only or trim is None:
+        trim = ReviewTrim(0 if diagnostics_only else abandoned_review_limit())
+    collect_review_scratches(configs, report, dry=dry, deadline=deadline, trim=trim)
     for cfg in configs:
         if defer(f"worker {cfg.wid}"):
             continue
@@ -1122,6 +1153,7 @@ COLLECTOR_ENV = frozenset(
         "TAUCETI_SHARED_REPOSITORIES_DIR",
         "TAUCETI_GITHUB_SHARED_DIR",
         "TAUCETI_WORKERS_STATE_DIR",
+        "TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN",
         "XDG_STATE_HOME",
         "PATH",
         "TAUCETI_BUILD_CACHE_ROOT",
@@ -1884,10 +1916,11 @@ def run_all(*, dry=False, deadline=None):
                 os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(path)
                 configs.extend(worker_configs())
             initial = {path: dict(free_before_bytes=free_bytes(path)) for path in paths}
+            trim = ReviewTrim(abandoned_review_limit())
             for index, path in enumerate(paths):
                 os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(path)
                 try:
-                    result = sweep(dry=dry, shared=index == 0, shared_configs=configs, deadline=deadline)
+                    result = sweep(dry=dry, shared=index == 0, shared_configs=configs, deadline=deadline, trim=trim)
                 except Exception as error:
                     result = fresh_report()
                     note(result, "errors", str(error))
@@ -1900,6 +1933,10 @@ def run_all(*, dry=False, deadline=None):
                 except (OSError, ValueError, TypeError) as error:
                     note(result, "errors", f"free-space report: {error}")
                 merge_report(report, result)
+                if result.get("abandoned_review_work"):
+                    report["abandoned_review_work"] = (
+                        report.get("abandoned_review_work", 0) + result["abandoned_review_work"]
+                    )
         finally:
             if previous is None:
                 os.environ.pop("TAUCETI_LEGACY_DATA_ROOT", None)
