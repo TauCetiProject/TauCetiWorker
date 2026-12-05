@@ -1379,5 +1379,80 @@ class Goal(unittest.TestCase):
         self.assertEqual(self.prompts, [])
 
 
+class MarkerBasis(unittest.TestCase):
+    """Markers record the fingerprint, its rule and the roadmap commit; a held item is released only
+    by a marker for its own fingerprint, or by one that records none."""
+
+    def setUp(self):
+        self.listed = t.parse_targets(GOAL)
+
+    def merged(self, *bodies):
+        return [{"number": 40 + n, "body": body, "baseRefName": "main"} for n, body in enumerate(bodies)]
+
+    def test_the_list_supplies_fingerprint_rule_and_hold(self):
+        held, law = self.listed.find("P.2.1"), self.listed.find("P.2.2")
+        self.assertEqual((held.fp, held.fp_rule, held.held), ("456789abcdef", 1, True))
+        self.assertEqual((law.fp, law.fp_rule, law.held), ("cdef01234567", 1, False))
+        self.assertNotIn("fingerprint-rule", self.listed.preamble)
+        plain = t.parse_targets(EXAMPLE).find("strong-law")
+        self.assertEqual((plain.fp, plain.fp_rule, plain.held), (None, None, False))
+
+    def test_markers_carry_the_basis_and_still_read_as_the_item(self):
+        sha = "a" * 40
+        complete, partial = t.target_markers(self.listed.find("MT.1.2"), sha)
+        self.assertEqual(
+            complete,
+            '<!--tauceti-target:v1 {"focus":"MeasureTheory","id":"MT.1.2","fp":"89abcdef0123","fp_rule":1,'
+            f'"roadmap_sha":"{sha}"}}-->',
+        )
+        self.assertTrue(partial.endswith(f'"roadmap_sha":"{sha}","partial":true}}-->'))
+        self.assertEqual(t.marker_keys(complete), ({("MeasureTheory", "MT.1.2")}, set()))
+        self.assertEqual(t.marker_keys(partial)[1], {("MeasureTheory", "MT.1.2")})
+        self.assertIn("MT.1.2", t.search_id(t.search_phrases(t._item_search(self.listed.find("MT.1.2")))))
+        self.assertTrue(t.body_matches(complete, ['"id":"MT.1.2"']))
+        unmarked = t.parse_targets(EXAMPLE).find("strong-law")
+        self.assertEqual(
+            t.target_markers(unmarked, sha)[0], '<!--tauceti-target:v1 {"focus":"Probability","id":"strong-law"}-->'
+        )
+
+    def test_an_old_landing_for_a_reused_slug_does_not_release_a_held_item(self):
+        held = self.listed.find("P.2.1")
+        own = marker("Probability", "P.2.1", fp="456789abcdef", fp_rule=1)
+        for body, done in (
+            (marker("Probability", "P.2.1", fp="000000000000", fp_rule=1, roadmap_sha="b" * 40), False),
+            (marker("Probability", "P.2.1", fp="456789abcdef", fp_rule=2), False),
+            (marker("Probability", "P.2.1", partial=True, fp="456789abcdef", fp_rule=1), False),
+            (own, True),
+            (marker("Probability", "P.2.1"), True),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(("Probability", "P.2.1") in t.landed([held], self.merged(body)), done)
+        unheld = self.listed.find("MT.1.2")
+        other = marker("MeasureTheory", "MT.1.2", fp="000000000000", fp_rule=1)
+        self.assertIn(("MeasureTheory", "MT.1.2"), t.landed([unheld], self.merged(other)))
+
+    def test_the_dependent_of_a_held_item_waits_through_the_live_view(self):
+        stale = marker("Probability", "P.2.1", fp="000000000000", fp_rule=1)
+        done = marker("MeasureTheory", "MT.1.2", fp="89abcdef0123", fp_rule=1)
+        live = t.live_targets(self.listed, github(merged=[(41, done), (42, stale)]))
+        self.assertEqual(status(live)["P.2.1"], "inflight")
+        with self.assertRaisesRegex(tc.NoEligibleTarget, "wait on needs"):
+            t.candidates(live, "auto", [])
+        live = t.live_targets(self.listed, github(merged=[(41, done)], older=[(43, marker("Probability", "P.2.1"))]))
+        self.assertEqual(status(live)["P.2.1"], "done")
+        self.assertEqual([it.slug for it in t.candidates(live, "auto", [])], ["P.2.2"])
+
+    def test_a_goal_round_marks_the_roadmap_checkout_it_was_given(self):
+        goal_round = Goal("test_the_goal_file_of_the_checkout_assigns_the_item")
+        goal_round.setUp()
+        self.addCleanup(goal_round.doCleanups)
+        with patch.object(work, "roadmap_head", return_value="c" * 40):
+            prompt = goal_round.author()
+        complete, partial = os.environ["TAUCETI_TARGET_MARKER"].splitlines()
+        self.assertIn('"fp":"89abcdef0123","fp_rule":1,"roadmap_sha":"' + "c" * 40 + '"}-->', complete)
+        self.assertEqual(prompt.count(complete), 1)
+        self.assertEqual(prompt.count(partial), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -89,6 +89,11 @@ first `## ` heading is shown to the agent with the items of its area.
   with no parentheses inside. `needs:` is a comma list of slugs from any area,
   or `none`. `partial: #N, #M` names merged GitHub pull requests that did not
   complete the item; a Forgejo pull request is named by its URL, in any case. Every other clause is passed to the agent as written.
+- `fp: <hex>` is the section fingerprint the list was generated with, under the
+  rule a `<!-- fingerprint-rule: N -->` line gives once for the file. `held:
+  <reason>` on a `[~]` item says the list's author keeps it from being assigned.
+  Both are passed to the agent like any other clause; see below for what they
+  change.
 - Malformed item lines, empty/invalid or duplicate slugs, undefined `needs:`
   references and dependency cycles reject the list before any model starts.
   Prerequisites may appear later in the file or in another area.
@@ -116,6 +121,15 @@ The marks in the file go stale between edits, so each round overlays them:
   completion; they do not stall the whole source. Per-item searches remain bounded
   (30 matching PRs), so exceptionally long partial-PR histories may likewise need
   an explicit operator completion. Source response bounds remain enforced.
+
+When the item has an `fp:` clause, the marker the worker asks for also records
+it, the file's rule and the commit of the roadmap checkout the agent is given:
+`{"focus":"<Area>","id":"<slug>","fp":"<hex>","fp_rule":1,"roadmap_sha":"<sha>"}`.
+Markers are read with or without these fields. A merged complete marker that
+records a fingerprint completes a `held:` item only when it is the item's own
+fingerprint under the same rule, so an earlier landing for a slug that now names
+other text does not release the item. A marker without one counts as before, and
+items without `held:` are unaffected.
 
 The overlay only moves an item forward: `[x]` in the file stays done and `[~]`
 stays in flight until the file changes. The merged side reads, on each forge,
