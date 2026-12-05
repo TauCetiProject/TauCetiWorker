@@ -43,12 +43,13 @@ ABANDONED_REVIEW_SECONDS = 180.0
 # The review engine's copies of its inputs; everything else in a review directory is its output.
 REVIEW_INPUTS = ("code", "mathlib", "roadmap")
 # A worker's TauCetiData clone kept a working tree of about 255k files until the review engine's archive
-# sync stopped checking one out (TauCetiReview #277). Once the worker's engine has that sync, the cleanup
-# command removes the old tree, `.git/index` first so no sync checks it out again, at most this many
-# names per command and for at most this long. `TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN` overrides
+# sync stopped checking one out (TauCetiReview #277). Once a lock-aware sync has used the clone, the
+# cleanup command moves the old tree aside under the sync lock, `.git/index` first so no sync checks
+# it out again, then removes it at most this many names per command and for at most this long. `TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN` overrides
 # the count (0: keep them).
 REVIEW_DATA_TREE_UNLINKS = 200_000
 REVIEW_DATA_TREE_SECONDS = 180.0
+OLD_TREE = "tauceti-old-tree"  # in the clone's `.git`, where no archive sync looks
 LAKE_STORE_MARKER = "lake-store-size.json"
 GIB = 1024**3
 
@@ -510,27 +511,8 @@ def review_data_clone(cfg):
     return home / ".cache" / "tauceti-review" / "data" / data, anchor
 
 
-def engine_syncs_without_tree(cfg):
-    """Whether this worker's review engine builds archive commits without a working tree and holds
-    the archive sync lock across each attempt, so removing a tree under that lock cannot race it.
-
-    The collector cannot see a worker's own engine override, so this checks every engine checkout
-    it can see; `review_runtime.resolve` covers the rest by refusing any engine that ignores the
-    lock once the clone has a lock file, which removal also requires."""
-    from .review_runtime import engine_directory, takes_sync_lock
-
-    # Every engine checkout the worker has, whatever revision its own environment selects (the
-    # collector does not see `TAUCETI_REVIEW_REF`): any older one could still run a sync.
-    engines = {engine_directory(cfg)}
-    try:
-        engines.update(p for p in (cfg.state / "refs").glob("review-engine*") if p.is_dir())
-    except OSError:
-        return False
-    return all(takes_sync_lock(engine) for engine in engines)
-
-
 def _tree_entries(clone):
-    """Names in the clone's working tree, deepest first, never inside `.git` or a symlink."""
+    """Names under `clone`, deepest first, never inside a top-level `.git` or through a symlink."""
     for top in sorted(clone.iterdir()):
         if top.name == ".git":
             continue
@@ -549,10 +531,12 @@ def _tree_entries(clone):
 def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allowance=None):
     """Remove old TauCetiData working trees within one command's `TreeRemoval` allowance.
 
-    Only for a worker whose review engine no longer checks the tree out, only when no process
-    references the clone and nothing is mounted inside it. `.git/index` goes first: a sync that
-    finds no index never checks out again, so a tree left half removed stays half removed until a
-    later command finishes it. `.git` itself is never touched."""
+    Only for a clone a lock-aware archive sync has used (its `.git/tauceti-archive-sync.lock`
+    exists: no other engine creates it, and once it exists a worker never launches a sync with an
+    engine that ignores it), only when no process references the clone and nothing is mounted in
+    it. Under that lock, `.git/index` goes first and then each top-level tree entry is renamed into
+    `.git/tauceti-old-tree`, so no sync ever sees a half-removed tree; that directory, which no
+    engine reads, is then removed a slice per command. `.git` itself is never touched otherwise."""
     if allowance is None or allowance.left <= 0:
         return
     references = ProcessReferences()
@@ -568,12 +552,12 @@ def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allow
                 continue
             if (clone / ".git").is_symlink() or not safe(clone, anchor):
                 continue
-            index = clone / ".git" / "index"
-            if not index.exists() and all(p.name == ".git" for p in clone.iterdir()):
+            index, trash = clone / ".git" / "index", clone / ".git" / OLD_TREE
+            tree = index.exists() or any(p.name != ".git" for p in clone.iterdir())
+            if not tree and not os.path.lexists(trash):
                 continue  # Already without a working tree.
-            # Only a lock-aware sync creates the lock file: without one, no such engine syncs here yet.
-            if not engine_syncs_without_tree(cfg) or not (clone / ".git" / ARCHIVE_SYNC_LOCK).is_file():
-                note(report, "protected", f"{clone}: the review engine still checks out a working tree")
+            if tree and not (clone / ".git" / ARCHIVE_SYNC_LOCK).is_file():
+                note(report, "protected", f"{clone}: no lock-aware archive sync has used this clone yet")
                 continue
             mounts = mount_points()
             resolved = clone.resolve()
@@ -587,17 +571,24 @@ def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allow
                 if references.users(clone):
                     note(report, "protected", f"{clone}: in use")
                 continue
-            # The archive sync's lock (TauCetiReview's `runner/archive.py`), so a sync that read
-            # the index before it went cannot check the tree out again while it is removed.
-            try:
-                with sync_lock(clone / ".git" / ARCHIVE_SYNC_LOCK):
-                    if references.users(clone, after=time.monotonic()):
-                        note(report, "protected", f"{clone}: in use")
-                        continue
-                    finished, removed = _remove_tree(clone, index, allowance, deadline)
-            except BlockingIOError:
-                note(report, "protected", f"{clone}: archive sync running")
+            if tree:
+                # The archive sync's lock (TauCetiReview's `runner/archive.py`): no sync runs while
+                # the tree is moved aside, and the next one finds no tree and no index.
+                try:
+                    with sync_lock(clone / ".git" / ARCHIVE_SYNC_LOCK):
+                        if references.users(clone, after=time.monotonic()):
+                            note(report, "protected", f"{clone}: in use")
+                            continue
+                        if trash.is_symlink() or (trash.exists() and not trash.is_dir()):
+                            note(report, "protected", f"{trash}: not a directory")
+                            continue
+                        _move_tree_aside(clone, index, trash)
+                except BlockingIOError:
+                    note(report, "protected", f"{clone}: archive sync running")
+                    continue
+            if trash.is_symlink() or not trash.is_dir():
                 continue
+            finished, removed = _remove_tree(trash, allowance, deadline)
             report["review_data_tree_names"] = report.get("review_data_tree_names", 0) + removed
             if finished:
                 report["review_data_trees_removed"] = report.get("review_data_trees_removed", 0) + 1
@@ -615,16 +606,20 @@ def sync_lock(path):
         yield
 
 
-def _remove_tree(clone, index, allowance, deadline):
-    """`.git/index` first, then the tree deepest first, within the allowance: (finished, removed)."""
-    removed = 0
-    if index.exists() and not index.is_symlink():
-        if not allowance.allows(deadline):
-            return False, removed
+def _move_tree_aside(clone, index, trash):
+    """Under the sync lock: `.git/index`, then every top-level entry but `.git` into `trash`."""
+    if index.exists() or index.is_symlink():
         index.unlink()  # First: no sync checks this tree out again.
-        allowance.left -= 1
-        removed += 1
-    for path, directory in _tree_entries(clone):
+    trash.mkdir(exist_ok=True)
+    for entry in clone.iterdir():
+        if entry.name != ".git":
+            os.rename(entry, trash / f"{time.monotonic_ns()}-{entry.name}")
+
+
+def _remove_tree(top, allowance, deadline):
+    """`top` deepest first, itself last, within the allowance: (finished, removed)."""
+    removed = 0
+    for path, directory in _tree_entries(top):
         if not allowance.allows(deadline):
             return False, removed
         try:
@@ -636,6 +631,9 @@ def _remove_tree(clone, index, allowance, deadline):
             continue
         allowance.left -= 1
         removed += 1
+    if not allowance.allows(deadline):
+        return False, removed
+    os.rmdir(top)
     return True, removed
 
 

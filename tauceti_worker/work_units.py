@@ -2461,7 +2461,7 @@ def _sync_review_outbox(w: Worker, pr: int) -> int:
     archive_repo = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData")
     if not archive_repo:
         return 0
-    from .review_runtime import resolve
+    from .review_runtime import resolve, sync_refused
     from .worker_sources import shared_github_environment
 
     # Archive permissions belong to the archive's forge. A selected content
@@ -2474,6 +2474,13 @@ def _sync_review_outbox(w: Worker, pr: int) -> int:
             )
             return 0
         runtime = getattr(w, "review_runtime", None) or resolve(w.cfg)
+        if sync_refused(runtime.directory, w.cfg):
+            # Retention may be removing this clone's old tree under the lock this engine ignores.
+            log(
+                f"  review #{pr}: TauCetiData sync REFUSED: the review engine ignores the archive sync "
+                f"lock; records kept in {outbox}"
+            )
+            return 1
         argv = runtime.command(pr, "--sync-only", "--store", w.cfg.store_dir)
         # Capture sync details; keep a diagnostic log on failure.
         if os.environ.get("TAUCETI_STREAM"):

@@ -69,23 +69,27 @@ class ReviewRuntime(unittest.TestCase):
                 review_runtime.resolve(SimpleNamespace(state=state))
                 self.assertEqual(os.environ["TAUCETI_SOURCE_BINDING"], "native")
 
-    def test_an_engine_ignoring_the_sync_lock_never_runs_once_the_clone_has_the_lock(self):
+    def test_an_engine_ignoring_the_sync_lock_never_syncs_once_a_clone_has_the_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             root = self.engine(state / "external")
-            clone = state / "home/.cache/tauceti-review/data/TauCetiProject__TauCetiData"
-            (clone / ".git").mkdir(parents=True)
             cfg = SimpleNamespace(state=state)
-            env = {"TAUCETI_REVIEW_ENGINE_DIR": str(root), "TAUCETI_REVIEW_REF": "", "HOME": str(state / "away")}
+            worker = state / "home/.cache/tauceti-review/data/TauCetiProject__TauCetiData/.git"
+            engine = state / "xdg/tauceti-review/data/TauCetiProject__TauCetiData/.git"
+            env = {"HOME": str(state / "away"), "XDG_CACHE_HOME": str(state / "xdg")}
             with patch.dict(os.environ, env):
-                review_runtime.resolve(cfg)  # no lock file yet: no tree removal can be under way
-                (clone / ".git" / review_runtime.ARCHIVE_SYNC_LOCK).touch()
-                with self.assertRaisesRegex(NoProgress, "archive sync lock"):
-                    review_runtime.resolve(cfg)
+                os.environ.pop("TAUCETI_DATA_REPO", None)
+                self.assertFalse(review_runtime.sync_refused(root, cfg), "no lock-aware sync has run yet")
+                for git in (worker, engine):
+                    git.mkdir(parents=True)
+                    (git / review_runtime.ARCHIVE_SYNC_LOCK).touch()
+                    self.assertTrue(review_runtime.sync_refused(root, cfg))
+                    (git / review_runtime.ARCHIVE_SYNC_LOCK).unlink()
+                (engine / review_runtime.ARCHIVE_SYNC_LOCK).touch()
                 (root / "runner/archive.py").write_text(
                     f"SYNC_LOCK = {review_runtime.ARCHIVE_SYNC_LOCK!r}\ndef _checked_out(data_dir): pass\n"
                 )
-                self.assertEqual(review_runtime.resolve(cfg).directory, root)
+                self.assertFalse(review_runtime.sync_refused(root, cfg), "a lock-aware engine syncs")
 
     def test_invalid_configured_revision_is_rejected_before_fetch(self):
         with patch.dict(os.environ, {"TAUCETI_REVIEW_REF": "floating-branch"}), self.assertRaises(NoProgress):
@@ -100,7 +104,7 @@ class ReviewRuntime(unittest.TestCase):
             record.write_text("{}")
             runtime = review_runtime.ReviewRuntime(root / "engine", "a" * 40)
             worker = SimpleNamespace(
-                cfg=SimpleNamespace(store_dir=root / "store", logdir=root / "logs"), review_runtime=runtime
+                cfg=SimpleNamespace(store_dir=root / "store", logdir=root / "logs", state=root), review_runtime=runtime
             )
             with (
                 patch("tauceti_worker.review_runtime.resolve", side_effect=AssertionError("engine resolved twice")),

@@ -491,16 +491,17 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
                     except FileNotFoundError:
                         stamp = None
                 fingerprints.append([str(root), stamp])
-        except (OSError, TimeoutError):
-            break  # The clone's objects could not be read in time: nothing is decided this pass.
-        except ValueError:
-            # An unreadable object: this PR waits for a later pass, the others go on. Its cached
-            # records stay, but no longer count as verified against the newer fetch.
+        except (OSError, TimeoutError, ValueError) as error:
+            # This PR's records could not be read: its cached records stay, but no longer count as
+            # verified against the newer fetch, and it goes to the back of the queue. An unreadable
+            # object stops only this PR; a failed or slow reader stops the pass.
             db.execute(
                 "UPDATE review_archive_checks SET checked=?, complete=0 WHERE repo=? AND number=?", (now, repo, number)
             )
             db.execute("INSERT OR IGNORE INTO review_archive_checks VALUES (?,?,?,0,'')", (repo, number, now))
-            continue
+            if isinstance(error, ValueError):
+                continue
+            break
         fingerprint = json.dumps(fingerprints)
         prior = db.execute(
             "SELECT complete,fingerprint,checked FROM review_archive_checks WHERE repo=? AND number=?", (repo, number)
