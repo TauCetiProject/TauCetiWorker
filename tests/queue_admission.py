@@ -212,6 +212,42 @@ class AdmissionTests(unittest.TestCase):
             self.assertTrue(exempt)
             self.assertEqual(diff_guard.violations(repo, base, head, large_refactor=exempt), ())
 
+    def test_diff_guards_reject_executable_lean_files(self):
+        # Main's security audit refuses library files whose mode is not 100644, so the shared guard
+        # admission, repair and staging run must stop an executable .lean file before it lands.
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", temp, "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            git("init", "--quiet")
+            (repo / "TauCeti").mkdir()
+            (repo / "TauCeti/A.lean").write_text("-- a\n")
+            git("add", "--all")
+            git("commit", "--quiet", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            (repo / "TauCeti/B.lean").write_text("-- b\n")
+            git("add", "--all")
+            # Set the bit in the index, which does not depend on the filesystem's core.fileMode.
+            git("update-index", "--chmod=+x", "TauCeti/A.lean", "TauCeti/B.lean")
+            git("commit", "--quiet", "-m", "executable")
+            head = git("rev-parse", "HEAD")
+            (violation,) = diff_guard.violations(repo, base, head)
+            self.assertIn("TauCeti/A.lean is executable (mode 100755)", violation)
+            self.assertIn("TauCeti/B.lean is executable (mode 100755)", violation)
+            self.assertEqual(diff_guard.violations(repo, base, head, large_refactor=True), (violation,))
+            git("update-index", "--chmod=-x", "TauCeti/A.lean", "TauCeti/B.lean")
+            git("commit", "--quiet", "-m", "clear the executable bit")
+            self.assertEqual(diff_guard.violations(repo, base, git("rev-parse", "HEAD")), ())
+
     def test_repair_reads_the_large_refactor_exemption_from_the_admitted_head(self):
         from tauceti_queue.controller import Controller
 

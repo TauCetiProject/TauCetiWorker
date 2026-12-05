@@ -3366,6 +3366,197 @@ class PreRebasedPreparation(PreRebasedCase):
         self.assertIn("Fixed P202.", members[202]["explanation"])
         self.assertEqual(self.github.runs[-1].head_sha, tip)
 
+    def main_moves_after_preparation(self, prepare):
+        """Batch 1525 (5 December): its pre-rebased chain was prepared and published on the head's tip,
+        the head landed, then `main` moved again before the seal. The seal replayed the prepared chain
+        onto the new `main`, and the prepared tip, a nearly identical tree, was named neither to staging
+        nor to the head's repair task, so staging rebuilt the batch's whole closure. `prepare(batch,
+        pool)` prepares the chain with a clean pool and returns the prepared tip."""
+        batch = self.open_batch()
+        pool = {"scope": "batch", "batch_id": str(batch["id"]), "seeds": []}
+        prepared = prepare(batch, pool)
+        self.assertEqual(self.row(batch)["pre_rebase_prepared"], prepared)
+        self.assertIsNotNone(self.controller.store.row("output_provenance", {"tip": prepared}))
+        # The head lands, then `main` moves (a direct commit) before the batch behind it seals.
+        self.github.complete_runs()
+        for context in VERDICT_CONTEXTS:
+            self.controller.handle_event("status", {"sha": self.github.runs[-1].head_sha, "context": context})
+        self.controller.tick()  # observes the verdict and promotes
+        moved = self.repo.advance_main({"docbuild/Z.txt": "z\n"})
+        self.controller.tick()  # seals the batch behind it onto the moved `main`
+        self.controller.tick()
+        head = self.head()
+        self.assertEqual(head["id"], batch["id"])
+        self.assertEqual(head["base"], moved)
+        self.assertNotEqual(head["tip"], prepared, "replayed onto the moved main")
+        recorded = {row["tip"] for row in self.controller.store.rows("batch_tips", {"batch_id": batch["id"]})}
+        self.assertNotIn(prepared, recorded, "the prepared tip is never one of the batch's tips")
+        self.assertEqual(self.github.runs[-1].head_sha, head["tip"])
+        revs = self.github.dispatches[-1]["client_payload"]["repair_outputs_revs"]
+        self.assertIn(prepared, revs, "staging may restore the prepared tip's published outputs")
+        self.assertLess(revs.index(prepared), revs.index(head["base"]))
+        self.assertEqual(self.controller._repair_outputs_revs(head), revs)
+        # The head's repair task warms from it too, and a pool seeded with it keeps its clean provenance.
+        repair = {"kind": "repair", "tip": head["tip"], "onto": head["base"], "base": head["base"]}
+        self.assertIn(prepared, self.controller._warm_revs(repair, head))
+        seeded = {
+            "scope": "batch",
+            "batch_id": str(batch["id"]),
+            "seeds": [{"revision": prepared, "packages": "seed"}],
+        }
+        self.assertIsNone(self.controller._pool_problem(seeded, head["tip"], batch["id"]))
+        self.assertIsNotNone(
+            self.controller._pool_problem(dict(seeded, batch_id=str(batch["id"] + 1)), head["tip"], batch["id"] + 1),
+            "never another batch's",
+        )
+
+    def test_main_moving_after_an_adopted_preparation_still_offers_its_outputs(self):
+        def submit(batch, pool):
+            agent = ScriptedAgent(
+                "preparer",
+                "admin-worker",
+                self.repo,
+                self.root / "preparer",
+                lambda task: {
+                    f"{PROJECT}#202": Resolution({"P202.lean": "fixed on the head\n"}, explanation="Fixed P202.")
+                },
+            )
+            task = agent.claim(self.controller)
+            self.assertIn("pre_rebased", task.extra)
+            prepared = agent.produce(task)
+            notes = json.dumps({"artifact_pool": pool})
+            result = self.controller.submit_task(task.task_id, task.claim_token, prepared, worker_notes=notes)
+            self.assertTrue(result.accepted, result)
+            return prepared
+
+        self.main_moves_after_preparation(submit)
+
+    def test_main_moving_after_a_clean_preparation_still_offers_its_outputs(self):
+        def release(batch, pool):
+            task = self.controller.claim_task("worker-1", "admin-worker")
+            self.assertIn("pre_rebased", task.extra)
+            self.controller.release_task(
+                task.task_id, task.claim_token, "prepared_clean", notes={"artifact_pool": pool}
+            )
+            return task.tip
+
+        self.main_moves_after_preparation(release)
+
+    def test_only_preparations_on_code_that_lands_with_the_tip_are_offered(self):
+        batch = self.open_batch()
+        task = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertIn("pre_rebased", task.extra)
+        self.controller.release_task(task.task_id, task.claim_token, "prepared_clean")
+        pool = {"scope": "batch", "batch_id": str(batch["id"]), "seeds": []}
+        clone, main = self.repo.clone, self.repo.main_sha()
+
+        def commit(parent, message):
+            return run_git(clone, "commit-tree", f"{parent}^{{tree}}", "-p", parent, "-m", message).strip()
+
+        def published(onto, message):
+            prepared = commit(onto, message)
+            self.controller.store.journal(
+                self.clock(), "pre-rebase-prepared", batch["id"], task_id=task.task_id, onto=onto, tip=prepared
+            )
+            self.controller._record_provenance({"artifact_pool": pool}, prepared, batch["id"], self.clock())
+            return prepared
+
+        # A preparation onto a head tip that never lands (neither an ancestor of the batch's tip nor
+        # a landed batch's tip): its outputs may hold the head's members, which never land with this
+        # batch (decision 202).
+        unlanded = commit(main, "a head tip that never lands")
+        refused = published(unlanded, "prepared on it")
+        current = self.row(batch)
+        self.assertFalse(chain.is_ancestor(clone, unlanded, current["tip"]))
+        self.assertEqual(self.controller._prepared_tips(current, current["tip"]), [])
+        self.assertNotIn(refused, self.controller._repair_outputs_revs(current))
+        seeded = {"scope": "batch", "batch_id": str(batch["id"]), "seeds": [{"revision": refused, "packages": "seed"}]}
+        self.assertIn("do not land", self.controller._pool_problem(seeded, current["tip"], batch["id"]) or "")
+        # Without this batch's clean provenance, never.
+        ancestor = published(current["base"], "prepared on an ancestor")
+        self.controller.store.execute(
+            "UPDATE output_provenance SET batch_id = ? WHERE tip = ?", (batch["id"] + 1, ancestor)
+        )
+        self.assertEqual(self.controller._prepared_tips(current, current["tip"]), [])
+        # On a landed batch's final tip, even one that is not an ancestor: offered, and a clean seed.
+        landed = self.controller.store.row("batches", {"state": "head"})
+        self.controller.store.update("batches", {"id": landed["id"]}, state="landed", tip=unlanded)
+        self.assertEqual(self.controller._prepared_tips(current, current["tip"]), [refused])
+        self.assertIsNone(self.controller._pool_problem(seeded, current["tip"], batch["id"]))
+
+    def test_a_clean_preparation_journaled_without_onto_takes_its_tasks(self):
+        """`prepared` entries written before they named `onto` take it from their task; none without one."""
+        batch = self.open_batch()
+        task = self.controller.claim_task("worker-1", "admin-worker")
+        pool = {"scope": "batch", "batch_id": str(batch["id"]), "seeds": []}
+        self.controller.release_task(task.task_id, task.claim_token, "prepared_clean", notes={"artifact_pool": pool})
+        [entry] = [
+            e for e in self.controller.store.journal_entries("prepared", batch["id"]) if e["detail"].get("pre_rebased")
+        ]
+        self.assertEqual(entry["detail"]["onto"], task.onto)
+        legacy = {k: v for k, v in entry["detail"].items() if k != "onto"}
+        self.controller.store.update("journal", {"id": entry["id"]}, detail=json.dumps(legacy))
+        self.assertEqual(self.controller._prepared_tips(self.row(batch), task.onto), [task.tip])
+        self.controller.store.update(
+            "journal", {"id": entry["id"]}, detail=json.dumps(dict(legacy, task_id=task.task_id + 1000))
+        )
+        self.assertEqual(self.controller._prepared_tips(self.row(batch), task.onto), [], "no task: not listed")
+
+    def test_prepared_tips_check_each_onto_once_and_landed_seeds_need_no_git(self):
+        batch = self.open_batch()
+        task = self.controller.claim_task("worker-1", "admin-worker")
+        self.controller.release_task(task.task_id, task.claim_token, "prepared_clean")
+        pool = {"scope": "batch", "batch_id": str(batch["id"]), "seeds": []}
+        onto = "e" * 40
+        for n in range(20):
+            prepared = f"{n:040x}"
+            self.controller.store.journal(
+                self.clock(), "pre-rebase-prepared", batch["id"], task_id=task.task_id, onto=onto, tip=prepared
+            )
+            self.controller._record_provenance({"artifact_pool": pool}, prepared, batch["id"], self.clock())
+        current = self.row(batch)
+        real = chain._git
+        calls = []
+
+        def counted(repo, *args, **kwargs):
+            calls.append(args)
+            return real(repo, *args, **kwargs)
+
+        with mock.patch.object(chain, "_git", side_effect=counted):
+            self.assertEqual(self.controller._prepared_tips(current, current["tip"]), [])
+            self.assertEqual(len(calls), 1, "one ancestry check for the one distinct onto")
+            calls.clear()
+            landed = self.controller.store.row("batches", {"state": "head"})
+            self.controller.store.update("batches", {"id": landed["id"]}, state="landed")
+            self.controller.store.execute(
+                "INSERT OR IGNORE INTO output_provenance (tip, batch_id, recorded_at) VALUES (?, ?, ?)",
+                (landed["tip"], landed["id"], self.clock()),
+            )
+            seeds = [{"revision": landed["tip"], "packages": "seed"}] * 4
+            self.assertIsNone(
+                self.controller._pool_problem(
+                    {"scope": "batch", "batch_id": str(batch["id"]), "seeds": seeds}, current["tip"], batch["id"]
+                )
+            )
+            self.assertEqual(calls, [], "a landed batch's tip is accepted before any preparation is examined")
+            # One preparation among many on other ontos: checking it as a seed examines only its own.
+            for n in range(5):
+                other = f"{n + 1:x}" * 40
+                self.controller.store.journal(
+                    self.clock(),
+                    "pre-rebase-prepared",
+                    batch["id"],
+                    task_id=task.task_id,
+                    onto=other,
+                    tip=f"{n + 100:040x}",
+                )
+                self.controller._record_provenance(
+                    {"artifact_pool": pool}, f"{n + 100:040x}", batch["id"], self.clock()
+                )
+            calls.clear()
+            self.assertEqual(self.controller._prepared_tips(current, current["tip"], only=f"{3:040x}"), [])
+            self.assertEqual(len(calls), 1, "only the seed's own preparation is checked")
+
     def test_a_clean_release_marks_the_chain_prepared_and_a_failure_is_not_retried(self):
         batch = self.open_batch()
         task = self.controller.claim_task("worker-1", "admin-worker")
