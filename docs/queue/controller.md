@@ -1039,6 +1039,8 @@ and reported in status:
 | `sealed_successor_min_members` | 100 | seal oldest unsealed batches at this size until two active batches are sealed in total, including the head; 0 disables new successor sealing |
 | `repair_concurrency` | 1 | maximum live task claims in total; background tasks hold at most one fewer, so 1 allows no background claims |
 | `background_start_limit` | 2 | a non-head task may start only while the total live claim count is below this limit; with repair concurrency 3, only a head task can increase the total from two to three |
+| `critical_lean_jobs` | 32 | Lean jobs of the next head's pre-rebased preparation's builds within the repair workers' host-wide budget ([repair-task.md](repair-task.md), "Host-wide Lean job budget"); at most the per-build cap (16) turns the budget off. Sent in every claim's `extra.lean_budget` and renewal, so it reaches running tasks |
+| `repair_lean_job_budget` | 48 | the host's Lean jobs the critical preparation and the other repair workers' builds share; 0 turns the budget off |
 | `stall_interval_seconds` | 900 | build silence after which status raises a stall |
 | `publication_enabled` | false | shadow mode when false: no dispatch, promotion, comment, label, close or ref push; status says what would happen |
 | `claim_ttl_seconds` | 900 | claim lifetime between renewals |
@@ -1080,6 +1082,7 @@ and reported in status:
 | `emergency_enabled` | false | accept emergency requests (`bors emergency`, `POST /admin/emergency`); off refuses them `disabled`, and a request already accepted keeps running |
 | `emergency_evict` | false | the emergency batch takes the head from a running ordinary head unless it is about to land or publishing its final oleans (`_evict`); off, it waits for the running head to land |
 | `control_lane_enabled` | false | with mixed sources admitted under GitHub primary, stage GitHub PRs whose own diff leaves the native path policy in the control-file lane batch, sealed next after the emergency batch and never repaired ([mixed-sources.md](mixed-sources.md), "The control-file lane"); off stages a live lane batch as an ordinary one |
+| `control_lane_yields_to_prepared` | true | when the head lands, the lane batch lets the next ordinary batch go first once if that batch's preparation on `main` is finished or claimed, and goes right after it (`_lane_yields_to`, decision 330 B; [mixed-sources.md](mixed-sources.md), "The control-file lane"); off, the lane batch always goes first |
 | `sprint_label` | empty | sprint mode: only waiting inputs whose PR carries this label (case-insensitive, `inputs.labels`) enter batches; setting it dissolves every open batch but the emergency batch and a head it evicted, returning members to waiting with their approvals (`_dissolve_open_batches`); the head is untouched ([operations.md](operations.md), "Sprint mode") |
 | `no_repair_labels` | `["dont-repair-in-queue"]` | labels (case-insensitive) by which an author opts a PR out of agent edits; such a member is only ever emptied and withdrawn as `problem-anticipated` |
 | `main_integration_enabled` | false | the main-integration backfill (below): build queued members of unsealed batches on the current canonical commit while PR CI is idle |

@@ -233,6 +233,40 @@ primary; otherwise every rule below is off.
   `pre_rebase` and pre-rebased `prepare` work on the ordinary successor survives
   a lane head as it does an emergency head, and a pre-rebase made on the previous
   head's tip is carried onto `main` by replay when the successor seals.
+- **Yielding to a prepared batch (decision 330 B).** A lane head that goes ahead
+  of the next ordinary batch makes that batch's preparation useless: it was
+  verified on the tip `main` is at now, so after the lane lands it is carried
+  onto the lane by replay and verified again, about one prepare's time (1504 lost
+  62 minutes for one PR on 4 Dec; on 6 Dec lane batch 1554, one doc PR, took the
+  slot from 1549, whose 100-PR preparation had run 65 minutes, and lane batch
+  1555 followed it). So with `control_lane_yields_to_prepared` on (the default),
+  the lane batch lets the oldest ordinary open batch go first when that batch's
+  preparation on `main` is finished (`pre_rebase_prepared` is its pre-rebased
+  tip, or it was prepared on its own base and that is still `main`) or claimed by
+  a worker; while a claimed one runs, the slot stays empty
+  for it, as it would without a lane batch (status reason: `control-file lane
+  batch N goes after open batch M, whose preparation on main it would
+  discard`). A preparation counts once it is claimed, with no minimum progress:
+  it starts before the previous head is sent, so by the time that head lands it
+  has normally run for that head's whole CI round, most of a prepare. An
+  unclaimed task, or a preparation on an older tip, has nothing left to lose, and
+  the lane goes first. The lane yields at most once (`state:control_lane_yielded`,
+  cleared when it becomes the head): it is the next head after the batch it let
+  through (after any emergency batch), whatever has been prepared since, and
+  until then the batch after that one is not prepared on the running head's tip,
+  which the lane would discard in turn (`control-file lane batch N goes after
+  head M` in its pre-rebase status); it is prepared on the
+  lane head's tip instead ([controller.md](controller.md), "Unchecked control-file
+  lane tips"). So a lane PR waits at most one more cycle. The journal records
+  `control-lane-yielded` (`to`: the batch it let through) in the same transaction
+  as that batch's seal, and the counter `control_lane_yields`.
+
+  **Urgent control-file fixes.** To land one PR now (a fix for a broken `main` or
+  for staging), use `bors emergency` ([operations.md](operations.md), "Landing a
+  PR urgently"): the emergency batch goes ahead of both, and with
+  `emergency_evict` on it takes the head from a running head. To restore the old
+  order for the whole lane, run
+  `uv run tauceti-queue settings set control_lane_yields_to_prepared false`.
 - **CI.** A lane head has only GitHub members, so it is dispatched through
   GitHub-native `pr-build.yml`, whose `scope` status checks the admin approval
   for every restricted path. A lane head that changes `lakefile.*` or Lean files

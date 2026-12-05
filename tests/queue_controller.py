@@ -1731,6 +1731,16 @@ class PreRebase(ControllerCase):
         self.assertIsNone(self.controller.claim_task("w4", "admin-worker"), "the slot kept for head work stays free")
         self.assertEqual(len(self.controller.store.journal_entries("pre-rebase-first")), 1)
 
+    def test_claims_carry_the_lean_job_budget_settings(self):
+        self.conflicting_batch()
+        self.assertEqual((DEFAULT_SETTINGS["critical_lean_jobs"], DEFAULT_SETTINGS["repair_lean_job_budget"]), (32, 48))
+        task = self.controller.claim_task("w", "admin-worker")
+        self.assertEqual(task.extra["lean_budget"], {"critical_jobs": 32, "host_jobs": 48})
+        self.controller.set_setting("critical_lean_jobs", 0, "kim")
+        self.assertEqual(self.controller.lean_budget(), {"critical_jobs": 0, "host_jobs": 48}, "renewals carry it")
+        with self.assertRaises(ControllerError):
+            self.controller.set_setting("repair_lean_job_budget", -1, "kim")
+
     def test_background_checks_yield_when_the_predecessor_lands(self):
         self.conflicting_batch()
         task = self.controller.claim_task("w", "admin-worker")
@@ -4972,6 +4982,190 @@ class PrepareOnUncheckedLaneTip(PreRebasedCase):
         self.assertEqual((discarded["detail"]["reason"], discarded["detail"]["onto"]), ("head-failed", head["tip"]))
         self.assertFalse(self.controller._unchecked_lane_tip(self.head()), "a failed lane tip is no exception")
         self.assertEqual(self.pre_rebased_tasks(), [])
+
+
+class LaneAfterPreparedSuccessor(PreRebasedCase):
+    """Decision 330 B: when the head lands, a control-file lane batch lets the next ordinary batch go
+    first if that batch's preparation on `main` is finished or claimed, and goes right after it."""
+
+    def activate_lane(self):
+        """As in `PrepareOnUncheckedLaneTip`: the lane is reported active once the ordinary batches are
+        set up, and its insertion pass (which needs mixed sources) is left out."""
+        for name, value in (("_control_lane_active", True), ("_control_lane_insertion", None)):
+            patcher = mock.patch.object(self.controller, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def open_lane(self, number=401):
+        """A lane batch on the canonical commit holding control-file PR `number`."""
+        self.activate_lane()
+        self.approve(number, {"scripts/control.py": f"{number}\n"})
+        row = self.controller.input_for(PROJECT, number)
+        evidence = {**loads(row["evidence"], {}), CONTROL_EVIDENCE: True}
+        self.controller.store.update("inputs", {"id": row["id"]}, evidence=json.dumps(evidence), no_repair=1)
+        with self.controller._lock:
+            lane = self.controller._create_open_batch(self.repo.main_sha(), self.clock())
+            self.controller.store.update("batches", {"id": lane["id"]}, lane="control")
+            lane = self.row(lane)
+            self.assertTrue(self.controller._probe(self.controller.input_for(PROJECT, number), lane, self.clock()))
+        lane = self.row(lane)
+        self.assertEqual(self.controller._lane_ready()["id"], lane["id"])
+        return lane
+
+    def claimed_preparation(self):
+        """B (201, 202) is pre-rebased onto the verified head's tip and a worker claims its preparation."""
+        batch = self.open_batch()
+        self.verify_head()
+        self.controller.tick()
+        claimed = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertEqual((claimed.kind, claimed.onto), ("prepare", self.head()["tip"]))
+        self.assertIn("pre_rebased", claimed.extra)
+        return batch, claimed
+
+    def test_the_lane_goes_after_a_prepared_successor_and_then_next(self):
+        batch, claimed = self.claimed_preparation()
+        self.controller.release_task(claimed.task_id, claimed.claim_token, "prepared_clean")
+        lane = self.open_lane()
+        ahead = self.head()
+        self.land_head()
+        head = self.head()
+        self.assertEqual(head["id"], batch["id"], "the prepared batch keeps its turn")
+        self.assertEqual(head["verified_tip"], head["tip"], "sealed as the tip its worker verified")
+        self.assertEqual(self.row(lane)["state"], "open")
+        [entry] = self.controller.store.journal_entries("control-lane-yielded")
+        self.assertEqual((entry["batch_id"], entry["detail"]["to"]), (lane["id"], batch["id"]))
+        self.assertEqual(self.controller._state("control_lane_yielded"), {"lane": lane["id"], "to": batch["id"]})
+        self.assertEqual(self.controller.status()["counters"]["control_lane_yields"], 1)
+        self.assertNotEqual(head["id"], ahead["id"])
+        # The batch behind is not prepared on the new head's tip, which the lane would discard in turn.
+        self.ordinary(301, 302)
+        self.controller.tick()
+        behind = self.controller.store.row("batches", {"state": "open", "lane": ""}, order="id DESC")
+        self.assertEqual(
+            self.controller._pre_rebased_prepare_blocked(self.row(behind)),
+            f"control-file lane batch {lane['id']} goes after head {head['id']}",
+        )
+        self.assertEqual([t for t in self.pre_rebased_tasks() if t["batch_id"] == behind["id"]], [])
+        # It yields once: a preparation finished on `main` behind it would not hold it again.
+        canonical = self.controller._canonical
+        self.controller.store.update(
+            "batches",
+            {"id": behind["id"]},
+            pre_rebase_state="clean",
+            pre_rebase_onto=canonical,
+            pre_rebase_tip=behind["tip"],
+            pre_rebase_prepared=behind["tip"],
+        )
+        self.assertIsNone(self.controller._lane_yields_to(self.row(lane)))
+        self.controller.store.update("batches", {"id": behind["id"]}, pre_rebase_state="", pre_rebase_prepared=None)
+        self.land_head()
+        self.assertEqual(self.head()["id"], lane["id"], "the lane goes next")
+        self.assertIsNone(self.controller._state("control_lane_yielded"))
+        self.assertEqual(len(self.controller.store.journal_entries("control-lane-yielded")), 1)
+
+    def ordinary(self, *numbers):
+        """Approve `numbers` as ordinary (classified as no control-file change) PRs."""
+        for number in numbers:
+            self.approve(number, {f"P{number}.lean": f"{number}\n"})
+            row = self.controller.input_for(PROJECT, number)
+            evidence = {**loads(row["evidence"], {}), CONTROL_EVIDENCE: False}
+            self.controller.store.update("inputs", {"id": row["id"]}, evidence=json.dumps(evidence))
+
+    def test_an_emergency_head_after_the_yield_does_not_let_the_batch_behind_prepare(self):
+        batch, claimed = self.claimed_preparation()
+        self.controller.release_task(claimed.task_id, claimed.claim_token, "prepared_clean")
+        lane = self.open_lane()
+        self.land_head()
+        self.assertEqual(self.head()["id"], batch["id"])
+        self.ordinary(301, 302)
+        self.controller.tick()
+        behind = self.controller.store.row("batches", {"state": "open", "lane": ""}, order="id DESC")
+        self.controller.set_setting("emergency_enabled", True, "t")
+        self.approve(501, {"E501.lean": "501\n"})
+        self.assertTrue(self.controller.request_emergency(PROJECT, 501, "admin-worker", surface="test")["accepted"])
+        self.controller.tick()
+        self.land_head()
+        emergency = self.head()
+        self.assertEqual(emergency["urgent"], 2, self.controller._reasons)
+        self.verify_head()
+        self.controller.tick()
+        self.assertEqual(
+            self.controller._pre_rebased_prepare_blocked(self.row(behind)),
+            f"control-file lane batch {lane['id']} goes after head {emergency['id']}",
+        )
+        self.assertEqual([t for t in self.pre_rebased_tasks() if t["batch_id"] == behind["id"]], [])
+        self.land_head()
+        self.assertEqual(self.head()["id"], lane["id"], "the lane goes next after the emergency batch")
+
+    def test_a_batch_prepared_on_its_own_base_on_main_holds_the_lane(self):
+        batch = self.open_batch()
+        lane = self.open_lane()
+        batch = self.row(batch)
+        self.assertEqual((batch["base"], batch["prepared_version"]), (self.controller._canonical, batch["version"]))
+        self.assertEqual(self.controller._lane_yields_to(lane)["id"], batch["id"])
+        self.controller.store.update("batches", {"id": batch["id"]}, prepared_version=None)
+        self.assertIsNone(self.controller._lane_yields_to(lane))
+
+    def test_the_yield_is_recorded_with_the_seal_or_not_at_all(self):
+        batch, claimed = self.claimed_preparation()
+        self.controller.release_task(claimed.task_id, claimed.claim_token, "prepared_clean")
+        lane = self.open_lane()
+        ahead = self.head()
+        with mock.patch.object(self.controller, "_record_lane_yield", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.land_head()
+        self.assertEqual(self.row(batch)["state"], "open", "the seal was rolled back with the yield")
+        self.assertEqual(self.controller.store.row("batches", {"id": ahead["id"]})["state"], "landed")
+        self.controller.tick()
+        self.assertEqual(self.head()["id"], batch["id"])
+        self.assertEqual(self.controller._state("control_lane_yielded"), {"lane": lane["id"], "to": batch["id"]})
+
+    def test_the_lane_waits_for_a_claimed_preparation(self):
+        batch, claimed = self.claimed_preparation()
+        lane = self.open_lane()
+        self.land_head()
+        self.assertIsNone(self.head(), "the claimed batch waits for its worker; the lane does not take the slot")
+        self.assertIn(
+            f"control-file lane batch {lane['id']} goes after open batch {batch['id']}, "
+            f"whose preparation on main it would discard",
+            self.controller._reasons,
+        )
+        self.assertEqual(self.controller.store.journal_entries("emergency-preserved"), [])
+        self.controller.release_task(claimed.task_id, claimed.claim_token, "prepared_clean")
+        self.controller.tick()
+        self.assertEqual(self.head()["id"], batch["id"])
+        [entry] = self.controller.store.journal_entries("control-lane-yielded")
+        self.assertEqual(entry["detail"]["to"], batch["id"])
+
+    def test_the_lane_goes_first_when_the_successor_has_no_preparation(self):
+        batch = self.open_batch()  # the head's tip is not verified: nothing is prepared on it
+        lane = self.open_lane()
+        self.land_head()
+        self.assertEqual(self.head()["id"], lane["id"])
+        self.assertEqual(self.row(batch)["state"], "open")
+        self.assertEqual(self.controller.store.journal_entries("control-lane-yielded"), [])
+
+    def test_an_unclaimed_preparation_does_not_hold_the_lane(self):
+        batch = self.open_batch()
+        self.verify_head()
+        self.controller.tick()
+        [task] = self.pre_rebased_tasks()
+        lane = self.open_lane()
+        self.land_head()
+        self.assertEqual(self.head()["id"], lane["id"])
+        self.assertEqual(self.controller.store.journal_entries("control-lane-yielded"), [])
+        self.assertEqual(self.row(batch)["state"], "open")
+        self.assertEqual(self.controller._active_claims(batch["id"], task_id=task["id"]), [])
+
+    def test_turning_the_yield_off_lets_the_lane_overtake_a_prepared_successor(self):
+        batch, claimed = self.claimed_preparation()
+        self.controller.release_task(claimed.task_id, claimed.claim_token, "prepared_clean")
+        lane = self.open_lane()
+        self.controller.set_setting("control_lane_yields_to_prepared", False, "operator")
+        self.land_head()
+        self.assertEqual(self.head()["id"], lane["id"], "the override restores the old order")
+        self.assertEqual(self.row(batch)["state"], "open")
+        self.assertEqual(self.controller.store.journal_entries("control-lane-yielded"), [])
 
 
 class ParallelHeadCheck(PreRebasedCase):

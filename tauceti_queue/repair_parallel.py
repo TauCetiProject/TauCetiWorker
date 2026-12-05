@@ -60,6 +60,7 @@ from tauceti_queue import (
     repair,
     repair_audit,
     repair_context,
+    repair_lean_budget,
     repair_publish,
     repair_sandbox,
     repair_stream,
@@ -844,12 +845,13 @@ def repair_groups(
             "state_dir": str(group_dir),
             "result": str(result_path),
             "label": group.name,
-            "env_lake": env_lake,
+            # The task's share of the host-wide Lean job budget (``repair_lean_budget.child_env``).
+            "env_lake": repair_lean_budget.child_env(env_lake) if env_lake is not None else None,
             "providers": list(providers),
         }
         job_path = group_dir / "job.json"
         job_path.write_text(json.dumps(job, default=str))
-        env = dict(os.environ)
+        env = repair_lean_budget.child_env(dict(os.environ))
         if cfg.api_key:
             env[API_KEY_ENV] = cfg.api_key
         cancelled, returncode = run_child(
