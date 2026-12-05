@@ -2754,17 +2754,19 @@ def _parse_agy_token_json(raw: str) -> str | None:
 
 
 _GO_KEYRING_B64_PREFIX = "go-keyring-base64:"
+_GO_KEYRING_HEX_PREFIX = "go-keyring-encoded:"  # older go-keyring releases wrote hex
 
 
 def _decode_agy_keyring_value(raw: str) -> str:
-    """Decode Antigravity's OS keyring payload, including go-keyring's base64 wrapper on macOS."""
+    """Decode Antigravity's OS keyring payload, including go-keyring's macOS wrappers."""
     text = (raw or "").strip()
-    if text.startswith(_GO_KEYRING_B64_PREFIX):
-        encoded = text[len(_GO_KEYRING_B64_PREFIX) :].strip()
-        try:
-            return base64.b64decode(encoded, validate=True).decode("utf-8")
-        except (ValueError, UnicodeDecodeError):
-            return ""
+    try:
+        if text.startswith(_GO_KEYRING_B64_PREFIX):
+            return base64.b64decode(text[len(_GO_KEYRING_B64_PREFIX) :].strip(), validate=True).decode("utf-8")
+        if text.startswith(_GO_KEYRING_HEX_PREFIX):
+            return bytes.fromhex(text[len(_GO_KEYRING_HEX_PREFIX) :].strip()).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return ""
     return text
 
 

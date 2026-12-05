@@ -1737,6 +1737,20 @@ with tempfile.TemporaryDirectory() as d:
     ):
         check("_agy_keyring_token rejects malformed go-keyring-base64 payload", agents._agy_keyring_token() is None)
 
+    with (
+        patch.object(agents.sys, "platform", "darwin"),
+        patch.object(
+            agents.subprocess,
+            "run",
+            return_value=SimpleNamespace(
+                returncode=0, stdout="go-keyring-encoded:" + raw_tok.encode("utf-8").hex() + "\n", stderr=""
+            ),
+        ),
+    ):
+        check(
+            "_agy_keyring_token decodes legacy go-keyring-encoded hex wrapper", agents._agy_keyring_token() == raw_tok
+        )
+
     # Isolated worker home without a seeded token fails closed without spawning `agy -p /usage`.
     iso_no_tok = Path(d) / "iso_no_tok"
     (iso_no_tok / ".gemini" / "antigravity-cli").mkdir(parents=True)
@@ -1757,6 +1771,21 @@ with tempfile.TemporaryDirectory() as d:
         and "authentication required" in (prov_no_tok.error or "")
         and not marker_ran.exists(),
         f"prov={prov_no_tok!r} ran={marker_ran.exists()}",
+    )
+
+    # An empty (e.g. interrupted copy) token file in the isolated home also fails closed.
+    (iso_no_tok / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("")
+    with (
+        patch.dict(os.environ, {"HOME": str(iso_no_tok), "TAUCETI_AGY_CMD": str(trap_agy)}, clear=False),
+        patch.object(agents, "_agy_keyring_token", return_value=None),
+    ):
+        prov_empty_tok = quota.Quota(cfg_no_tok).agy(refresh=True)
+    check(
+        "Quota.agy fails closed without running agy -p /usage when the isolated token file is empty",
+        not prov_empty_tok.available
+        and "authentication required" in (prov_empty_tok.error or "")
+        and not marker_ran.exists(),
+        f"prov={prov_empty_tok!r} ran={marker_ran.exists()}",
     )
 
     # Quota.agy runs `agy -p /usage` with cwd=cfg.state rather than the caller's cwd.
