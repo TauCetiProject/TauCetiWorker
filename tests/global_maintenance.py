@@ -1156,8 +1156,11 @@ class GlobalMaintenance(unittest.TestCase):
         from tauceti_worker.survey import ci_failure_signature
 
         self.assertEqual(ci_failure_signature("failure", VERDICT), VERDICT)
+        # Bors staging appends a note on repair outputs, which varies from run to run.
+        self.assertEqual(ci_failure_signature("failure", VERDICT + "; reused 12 repair outputs"), VERDICT)
         self.assertEqual(
-            ci_failure_signature("FAILURE", "  a pre-build source check   failed "), "a pre-build source check failed"
+            ci_failure_signature("FAILURE", "a pre-build source check   failed; see the failed guard step"),
+            "a pre-build source check failed",
         )
         for state, description in (
             ("error", VERDICT),
@@ -1170,6 +1173,11 @@ class GlobalMaintenance(unittest.TestCase):
             ("failure", "build not run \u2014 tested H/B/T identity missing or invalid"),
             ("failure", "build not run \u2014 see the scope check"),
             ("failure", "dot-notation lint did not complete; re-run pr-build"),
+            # The probe can fail to execute (Lean unable to inspect Mathlib), not only reject sources.
+            ("failure", "shim expiry probe failed \u2014 see failed checker step"),
+            ("failure", "Mathlib replacements landed \u2014 autonomous shim migration required"),
+            ("failure", "integration with captured main conflicts; the PR needs a rebase onto main, see H/B in run"),
+            ("failure", "a description PR CI does not use yet"),
         ):
             with self.subTest(state=state, description=description):
                 self.assertEqual(ci_failure_signature(state, description), "")
@@ -1181,6 +1189,10 @@ class GlobalMaintenance(unittest.TestCase):
             "different verdict": ({"state": "failure", "description": other}, True),
             "infrastructure as FAILURE": ({"state": "failure", "description": infra}, True),
             "build never ran": ({"state": "failure", "description": "build not run \u2014 see the scope check"}, True),
+            "shim probe error": (
+                {"state": "failure", "description": "shim expiry probe failed \u2014 see failed checker step"},
+                True,
+            ),
             # Not a completed failure: no evidence either way, so the head is not declined for good.
             "unreadable": ({}, False),
             "pending re-run": ({"state": "pending", "description": VERDICT}, False),
@@ -1195,6 +1207,14 @@ class GlobalMaintenance(unittest.TestCase):
                     self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="fix-ci"))
                 mutation.assert_not_called()
                 self.assertEqual(self.declined, [(10, HEAD)] if declined else [])
+
+    def test_spent_fix_ci_closure_ignores_the_repair_output_note(self):
+        sv, c, live = self.ci_fixture()
+        self.build_status = {"state": "failure", "description": VERDICT + "; no repair outputs"}
+        with patch.object(work, "gh_run", side_effect=lambda *a, **k: live.update(state="CLOSED")) as mutation:
+            self.assertEqual(work._close_spent_pr(self.w, sv, c, stage="fix-ci"), 0)
+        self.assertIn(f"still fails the same way ({VERDICT})", mutation.call_args.args[0][-1])
+        self.assertEqual(self.declined, [])
 
     def test_last_fix_ci_attempt_without_a_verdict_does_not_merge_main(self):
         # An infrastructure failure, a build that never ran or a re-run in progress is no failure to

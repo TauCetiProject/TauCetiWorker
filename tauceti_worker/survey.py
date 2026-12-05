@@ -83,25 +83,31 @@ def ci_failure_recurred_after_main_merge(counters, pr: int, head: str) -> bool:
     return bool(head) and recorded is not None and recorded(pr) == head
 
 
-# Words in PR CI's `build` status description (TauCetiTools' pr-build.yml) that mark a failure as not
-# being a verdict on the head: a build that never ran, an infrastructure failure, or a check that asks
-# for a re-run. `tauceti_tools.self_tested.red_build` already excludes the exact infrastructure texts;
-# these catch the rest, and any future description phrased the same way.
-NOT_A_VERDICT = ("build not run", "infrastructure", "re-run", "did not complete")
+# PR CI's `build` status descriptions (TauCetiTools' pr-build.yml) that are a completed verdict on the
+# head's own sources. Anything else is not evidence for closing a PR: infrastructure, a build that never
+# ran, a check that did not complete or asks for a re-run, a probe that may have failed to execute (the
+# shim expiry probe), and any description PR CI adds later. A description may carry a suffix after
+# "; " (bors staging's repair-output note), so each is matched as a prefix and the suffix ignored.
+CI_FAILURE_VERDICTS = (
+    "sandboxed build, audit, or simp-NF lint failed",
+    "a pre-build source check failed",
+    "import header preflight failed",
+    "shim expiry metadata invalid",
+)
 
 
 def ci_failure_signature(state, description) -> str:
-    """What failed, as PR CI's `build` status describes it, if it is a completed verdict on the head.
+    """What failed, as PR CI's `build` status names it, if it is a completed verdict on the head.
 
-    "" for anything else: a state other than failure, no description, or a description that names
-    infrastructure or a build that never ran. Two heads failing with the same signature failed in the
-    same stage of the same check; an empty signature is never evidence for closing a PR."""
+    The matching `CI_FAILURE_VERDICTS` entry, or "" for anything else (a state other than failure, or a
+    description not on that list). Two heads with the same signature failed in the same stage of the
+    same check; an empty signature is never evidence for closing a PR."""
     from tauceti_tools.self_tested import red_build
 
     text = " ".join(str(description or "").split())
-    if str(state or "").lower() != "failure" or not text or not red_build(state, text):
+    if str(state or "").lower() != "failure" or not red_build(state, text):
         return ""
-    return "" if any(marker in text.lower() for marker in NOT_A_VERDICT) else text
+    return next((verdict for verdict in CI_FAILURE_VERDICTS if text.startswith(verdict)), "")
 
 
 class Counters:
