@@ -48,6 +48,7 @@ REVIEW_INPUTS = ("code", "mathlib", "roadmap")
 # the count (0: keep them).
 REVIEW_DATA_TREE_UNLINKS = 200_000
 REVIEW_DATA_TREE_SECONDS = 180.0
+ARCHIVE_SYNC_LOCK = "tauceti-archive-sync.lock"
 LAKE_STORE_MARKER = "lake-store-size.json"
 GIB = 1024**3
 
@@ -569,33 +570,24 @@ def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allow
             if mounts is None or any(m == resolved or m.is_relative_to(resolved) for m in mounts):
                 note(report, "protected", str(clone))
                 continue
-            if references.users(clone):
-                note(report, "protected", f"{clone}: in use")
-                continue
             if not allowance.allows(deadline):
                 note(report, "protected", f"{clone}: old working tree deferred to a later run")
                 break
             if dry:
+                if references.users(clone):
+                    note(report, "protected", f"{clone}: in use")
                 continue
-            removed = 0
-            if index.exists() and not index.is_symlink():
-                index.unlink()  # First: no sync checks this tree out again.
-                allowance.left -= 1
-                removed += 1
-            finished = True
-            for path, directory in _tree_entries(clone):
-                if not allowance.allows(deadline):
-                    finished = False
-                    break
-                try:
-                    if directory:
-                        os.rmdir(path)
-                    else:
-                        os.unlink(path)
-                except FileNotFoundError:
-                    continue
-                allowance.left -= 1
-                removed += 1
+            # The archive sync's lock (TauCetiReview's `runner/archive.py`), so a sync that read
+            # the index before it went cannot check the tree out again while it is removed.
+            try:
+                with sync_lock(clone / ".git" / ARCHIVE_SYNC_LOCK):
+                    if references.users(clone, after=time.monotonic()):
+                        note(report, "protected", f"{clone}: in use")
+                        continue
+                    finished, removed = _remove_tree(clone, index, allowance, deadline)
+            except BlockingIOError:
+                note(report, "protected", f"{clone}: archive sync running")
+                continue
             report["review_data_tree_names"] = report.get("review_data_tree_names", 0) + removed
             if finished:
                 report["review_data_trees_removed"] = report.get("review_data_trees_removed", 0) + 1
@@ -603,6 +595,36 @@ def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allow
                 break
         except OSError as error:
             note(report, "errors", f"{clone}: {error}")
+
+
+@contextlib.contextmanager
+def sync_lock(path):
+    """The archive sync's exclusive flock, without waiting (BlockingIOError while a sync holds it)."""
+    with path.open("a+") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _remove_tree(clone, index, allowance, deadline):
+    """`.git/index` first, then the tree deepest first, within the allowance: (finished, removed)."""
+    removed = 0
+    if index.exists() and not index.is_symlink():
+        index.unlink()  # First: no sync checks this tree out again.
+        allowance.left -= 1
+        removed += 1
+    for path, directory in _tree_entries(clone):
+        if not allowance.allows(deadline):
+            return False, removed
+        try:
+            if directory:
+                os.rmdir(path)
+            else:
+                os.unlink(path)
+        except FileNotFoundError:
+            continue
+        allowance.left -= 1
+        removed += 1
+    return True, removed
 
 
 def _review_scratch_deletable(path, report, *, trim=False, now=None):

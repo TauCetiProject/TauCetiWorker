@@ -328,6 +328,31 @@ class AttributionTests(unittest.TestCase):
         attr.prepare_reviews(self.db, self.now + 903)
         self.assertEqual(self.archive_count(1), expected[1] + 1)
 
+    def test_a_half_removed_tree_is_read_from_git_not_from_its_leftover_files(self):
+        self.example()
+        self.prepare()
+        expected = {n: self.archive_count(n) for n in (1, 2)}
+        self.treeless_archive()
+        # Cleanup removed the index, then only some files: one PR's directory is left, empty.
+        (self.root / "archive" / "records" / "rounds" / "2").mkdir(parents=True)
+        self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
+        attr.prepare_reviews(self.db, self.now + 301)
+        self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
+
+    def test_an_oversized_record_is_never_buffered(self):
+        self.example()
+        directory = self.root / "archive" / "records" / "rounds" / "1"
+        (directory / "huge.json").write_text(json.dumps(dict(pad="x" * 4096)))
+        self.treeless_archive()
+        reader = attr.GitObjects(self.root / "archive")
+        self.addCleanup(reader.close)
+        oid = self.git_archive("rev-parse", "HEAD:records/rounds/1/huge.json")
+        deadline = attr.time.monotonic() + 30
+        self.assertEqual(reader.get(oid, deadline, limit=1024), (oid, "blob", None))
+        self.assertIsNone(reader.process)
+        head = self.git_archive("rev-parse", "HEAD")
+        self.assertEqual(reader.get("HEAD", deadline)[:2], (head, "commit"))  # a fresh reader
+
     def test_a_git_read_past_the_deadline_decides_nothing(self):
         self.example()
         self.treeless_archive()

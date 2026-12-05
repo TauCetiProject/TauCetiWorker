@@ -178,7 +178,7 @@ class GitObjects:
             return None  # "<spec> missing" (or ambiguous)
         oid, kind, size = header[0], header[1], int(header[2])
         if limit is not None and size > limit:
-            self._read(size + 1, deadline)  # skip it, keeping the stream in step
+            self.close()  # never buffer it: the next read starts a fresh process
             return oid, kind, None
         data = self._read(size + 1, deadline)[:-1]
         return oid, kind, data
@@ -212,8 +212,12 @@ class GitObjects:
 
 
 def treeless(clone):
-    """A TauCetiData clone whose records live only in Git objects (no `records/rounds` files)."""
-    return (clone / ".git").is_dir() and not (clone / "records" / "rounds").is_dir()
+    """A TauCetiData clone read from its Git objects: a repository with no index.
+
+    Archive sync clones without a checkout (no index), and removing an old tree deletes the index
+    before any file, so a half-removed tree is never mistaken for the whole archive."""
+    git = clone / ".git"
+    return git.is_dir() and (git / "objects").is_dir() and not (git / "index").exists()
 
 
 def epoch(value):
