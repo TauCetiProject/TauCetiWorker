@@ -634,12 +634,14 @@ its cursor next time. It holds `<state>/build-tree.lock` while it works. The nex
 lock before it prepares any checkout: it asks the pass to stop at its next file, and kills it after
 20 s. Retention takes the same lock before deleting the worker's caches.
 `TAUCETI_BACKGROUND_RELINK=0` turns the between-rounds pass off, leaving only the round-end pass.
-The between-rounds pass reads only what changed since its last complete pass on the tree. Lake
-never writes a build output in place (it removes a module's outputs before rebuilding, and Lean
-writes by rename), so a build directory whose inode, mtime and ctime are unchanged still holds the
-outputs that were shared then; its traces are not read and its outputs not examined. Outputs left
-unshared are examined every pass, and when the private Lake store changed, its entries already
-settled (by name and inode, from the directory listing) are skipped without a `stat`. The record
+The between-rounds pass reads only what changed since its last complete pass on the tree. Lake's
+module rebuild removes the module's outputs before writing new ones (Lean writes `.olean` by
+rename; traces, `.ilean` and C files are written in place, but only after that removal), so a build
+directory whose inode, mtime and ctime are unchanged still holds the outputs that were shared then;
+its traces are not read and its outputs not examined. Outputs left unshared are examined every
+pass. When the private Lake store changed, entries already found shared (by name and inode, from
+the directory listing) are skipped without a `stat`; Lake's private-only metadata is examined
+whenever the store changed, and at least every 6 hours otherwise. The record
 is `manifests/<checkout>.json` and `.private` in the canonical store. A full pass still runs when
 there is no record, when `rejected.list` changed (an integrity failure anywhere on the host),
 when the checkout's lease is gone, and once the last full one is older than

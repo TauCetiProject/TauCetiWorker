@@ -684,6 +684,8 @@ class Pass:
         self.private_only = set()  # Private-store names with no object, left out of the work items.
         self.suspects_checked = set()  # Suspect names whose private alias this pass re-examined.
         self.published = set()  # Names this pass gave an object: their private aliases converge too.
+        # Stamped first: a rejection appended while the set is read shows as a change next time.
+        self.rejected_stamp = _file_stamp(self.directory / "rejected.list")
         self.rejected = rejected(self.pool)  # Snapshots earlier passes proved wrong.
         for name in ("objects", "meta", "locks", "uses", "cursors", "hashes", "manifests"):
             (self.directory / name).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1042,6 +1044,7 @@ def relink(
 
 MANIFEST_VERSION = 1
 FULL_HOURS = 24.0
+PRIVATE_RESCAN_HOURS = 6.0
 
 
 def incremental_enabled(env) -> bool:
@@ -1077,22 +1080,80 @@ def _settled_key(name, ino):
     return int.from_bytes(hashlib.blake2b(f"{name}:{ino}".encode(), digest_size=8).digest(), "little")
 
 
+def _relative(value):
+    """A path relative to the build directory that cannot leave it."""
+    return (
+        isinstance(value, str)
+        and value
+        and not value.startswith("/")
+        and ".." not in value.split("/")
+        and "" not in value.split("/")
+    )
+
+
+def _ints(value, count):
+    return isinstance(value, list) and len(value) == count and all(type(v) is int for v in value)
+
+
+def _valid(row):
+    """Every field a pass trusts has the shape it was saved with; anything else means a full pass."""
+    dirs = row.get("dirs")
+    if not isinstance(dirs, dict) or "" not in dirs:
+        return False
+    for relative, record in dirs.items():
+        if not (relative == "" or _relative(relative)) or not isinstance(record, dict):
+            return False
+        if not _ints(record.get("s"), 3):
+            return False
+        for field in ("d", "u"):
+            names = record.get(field)
+            if not isinstance(names, list) or not all(
+                isinstance(n, str) and n and "/" not in n and n != ".." for n in names
+            ):
+                return False
+        pending = record.get("p")
+        if not isinstance(pending, list):
+            return False
+        for item in pending:
+            if not (
+                isinstance(item, list)
+                and len(item) == 3
+                and _relative(item[0])
+                and isinstance(item[1], str)
+                and expanded_cache.ARTIFACT.fullmatch(item[1])
+                and _relative(item[2])
+            ):
+                return False
+    private = row.get("private")
+    if private is not None and not (
+        isinstance(private, dict)
+        and _ints(private.get("s"), 3)
+        and isinstance(private.get("at"), (int, float))
+        and isinstance(private.get("p"), list)
+        and all(isinstance(n, str) and expanded_cache.ARTIFACT.fullmatch(n) for n in private["p"])
+    ):
+        return False
+    return True
+
+
 class Manifest:
     """What the last complete between-rounds pass on a checkout saw, so the next reads only changes.
 
-    Lake never writes a build output in place: it removes a module's outputs before rebuilding it,
-    Lean writes each `.olean` by rename, and restores create new files. So a build directory whose
-    stamp (`_stamp`) is unchanged holds the same outputs as when it was read, and the outputs that
-    were then shared still are, short of an object being evicted for its integrity, which adds to
+    Lake's module rebuild removes the module's outputs (in `lib/` and `ir/`) before writing new
+    ones, Lean writes each `.olean` by rename, and restores create new files. Traces, `.ilean` and
+    C files are written in place, but only after that removal. So a build directory whose stamp
+    (`_stamp`) is unchanged holds the same outputs as when it was read, and the outputs that were
+    then shared still are, short of bytes written into a shared inode outside a rebuild (which the
+    store's read-only modes refuse) or an object evicted for its integrity, which adds to
     `rejected.list`. A directory is re-read when it or its `ir/` twin changed; outputs that were
     not shared when read (`pending`) are re-examined every pass, since another worker may have
     published their object since. The private Lake store is one flat directory; when it changed,
-    entries whose name and inode a pass already settled (shared, or Lake's private metadata) are
-    skipped without a `stat`.
+    entries whose name and inode a pass already found shared are skipped without a `stat`; Lake's
+    private-only metadata is examined whenever the store changed, and at least every
+    `PRIVATE_RESCAN_HOURS` otherwise, since another worker may publish its object.
 
     What this can miss until the next full pass: bytes written in place into a shared inode (a
-    full pass, on any worker of the host, notices that by fingerprint), and a pool copy appearing
-    for a private-only name. So the pass is full when there is no usable manifest, when
+    full pass, on any worker of the host, notices that by fingerprint). So the pass is full when there is no usable manifest, when
     `rejected.list` changed, when the checkout's lease is gone, and once the last full pass is older
     than `TAUCETI_RELINK_FULL_HOURS` (default 24).
     """
@@ -1103,7 +1164,7 @@ class Manifest:
         self.keys_path = self.path.with_suffix(".private")
         self.lease = work.directory / "uses" / (key + ".list")
         self.build = build
-        self.rejected = _file_stamp(work.directory / "rejected.list")
+        self.rejected = work.rejected_stamp  # What `work.rejected` was read under.
         self.previous = self._previous()
 
     def _previous(self):
@@ -1115,7 +1176,7 @@ class Manifest:
         full_at = row.get("full_at")
         if not isinstance(full_at, (int, float)) or not 0 <= time.time() - full_at < full_seconds(self.work.env):
             return None
-        if row.get("rejected") != self.rejected or not self.lease.is_file() or not isinstance(row.get("dirs"), dict):
+        if row.get("rejected") != self.rejected or not self.lease.is_file() or not _valid(row):
             return None
         return row
 
@@ -1132,8 +1193,8 @@ class Manifest:
         return found
 
     def save(self, dirs, private, keys, *, full):
-        """After a complete pass. Without its keys file the private record is dropped, so a
-        missing or stale keys file only costs a full private scan."""
+        """After a complete pass. The keys file only lets a scan of a changed private store skip
+        entries: when it is missing or unreadable, that scan `stat`s every entry."""
         if keys is not None:
             data = array.array("Q", sorted(set(keys))).tobytes()
             with tempfile.NamedTemporaryFile(dir=self.keys_path.parent, delete=False) as out:
@@ -1333,7 +1394,12 @@ def _relink(work, build, sweep_private, delete_setup, limit, incremental=False):
     if sweep_private and work.private is not None and work.private.is_dir():
         old = (previous or {}).get("private")
         stamp = _stamp(work.private.lstat())  # Before reading, like `_walk`.
-        if manifest is not None and isinstance(old, dict) and old.get("s") == stamp:
+        if (
+            manifest is not None
+            and isinstance(old, dict)
+            and old.get("s") == stamp
+            and 0 <= time.time() - old["at"] < PRIVATE_RESCAN_HOURS * 3600
+        ):
             # Unchanged since the last complete pass: only what it left unsettled, and the names
             # this pass sees in the checkout or found suspect, which the full sweep also re-examines.
             names = {n for n in old.get("p") or () if isinstance(n, str)} | set(by_name) | work.suspect
@@ -1343,7 +1409,9 @@ def _relink(work, build, sweep_private, delete_setup, limit, incremental=False):
                     if stat.S_ISREG(info.st_mode) and _private_item(work, name, info, by_name):
                         private_names.add(name)
             report["private_scanned"] = False
+            scanned_at = old["at"]
         else:
+            scanned_at = time.time()
             keys = manifest.keys() if manifest is not None and previous is not None and old else None
             settled = [] if manifest is not None else None
             for index, entry in enumerate(os.scandir(work.private)):
@@ -1369,11 +1437,11 @@ def _relink(work, build, sweep_private, delete_setup, limit, incremental=False):
                     continue
                 if _private_item(work, entry.name, info, by_name):
                     private_names.add(entry.name)
-                elif settled is not None:
-                    settled.append(key_)
+                elif settled is not None and entry.name not in work.private_only:
+                    settled.append(key_)  # Shared: only a rejection, which forces a full pass, unshares it.
             if manifest is not None:
                 report["private_scanned"] = True
-        private_record = dict(s=stamp, p=sorted(private_names))
+        private_record = dict(s=stamp, at=scanned_at, p=sorted(private_names))
     elif work.private is not None:
         for name in by_name:
             with contextlib.suppress(FileNotFoundError):

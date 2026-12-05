@@ -1367,7 +1367,8 @@ class Canonical(unittest.TestCase):
         with patch.object(canonical, "_private_item", item):
             report = self.incremental(checkout)
         self.assertTrue(report["private_scanned"])
-        self.assertEqual(stats, [ilean])  # The settled entries were skipped by name and inode.
+        # The shared entry was skipped by name and inode; Lake's private-only metadata is examined.
+        self.assertEqual(sorted(stats), sorted([ilean, "f" * 16 + ".olean"]))
         self.assertEqual(report["relinked_private"], 1)
         self.assertEqual(
             (artifacts / ilean).stat().st_ino, (canonical.store(self.pool) / "objects" / ilean).stat().st_ino
@@ -1379,6 +1380,51 @@ class Canonical(unittest.TestCase):
         self.assertTrue(report["private_scanned"])
         report = self.incremental(checkout)
         self.assertFalse(report["private_scanned"])
+        # Private-only metadata may gain an object from another worker: rescanned within hours.
+        manifest = next((canonical.store(self.pool) / "manifests").glob("*.json"))
+        row = json.loads(manifest.read_text())
+        row["private"]["at"] -= canonical.PRIVATE_RESCAN_HOURS * 3600 + 1
+        manifest.write_text(json.dumps(row))
+        self.assertTrue(self.incremental(checkout)["private_scanned"])
+        self.assertFalse(self.incremental(checkout)["private_scanned"])
+
+    def test_a_rejection_appended_while_a_pass_reads_the_set_forces_the_next_full_pass(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        self.incremental(checkout)
+        self.assertFalse(self.incremental(checkout)["full"])
+        real = canonical.rejected
+
+        def racing(pool):
+            found = real(pool)
+            canonical.reject(pool, (self.root / "w").stat())  # Another worker, just after the read.
+            return found
+
+        with patch.object(canonical, "rejected", racing):
+            self.assertFalse(self.incremental(checkout)["full"])
+        self.assertTrue(self.incremental(checkout)["full"])  # It saved the stamp it read under.
+        self.assertFalse(self.incremental(checkout)["full"])
+
+    def test_a_malformed_manifest_means_a_full_pass(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        self.incremental(checkout)
+        manifest = next((canonical.store(self.pool) / "manifests").glob("*.json"))
+        good = json.loads(manifest.read_text())
+        self.assertFalse(self.incremental(checkout)["full"])
+        good = json.loads(manifest.read_text())
+        broken = [
+            lambda row: row["dirs"][""].pop("d"),
+            lambda row: row["dirs"]["lib/lean"].update(p=[["../x", "0" * 16 + ".olean", "lib/lean/A.trace"]]),
+            lambda row: row["dirs"]["lib/lean"].update(s=["1", 2, 3]),
+            lambda row: row["dirs"].update({"/abs": row["dirs"][""]}),
+            lambda row: row.update(private=dict(s=[1, 2, 3], p=[])),
+        ]
+        for damage in broken:
+            row = json.loads(json.dumps(good))
+            damage(row)
+            manifest.write_text(json.dumps(row))
+            self.assertTrue(self.incremental(checkout)["full"], damage)
+            self.assertFalse(self.incremental(checkout)["full"])
+            good = json.loads(manifest.read_text())
 
     def test_between_rounds_is_incremental_unless_switched_off(self):
         checkout = self.checkout("w", "TauCeti.A")
