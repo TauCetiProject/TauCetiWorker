@@ -1039,6 +1039,8 @@ and reported in status:
 | `sealed_successor_min_members` | 100 | seal oldest unsealed batches at this size until two active batches are sealed in total, including the head; 0 disables new successor sealing |
 | `repair_concurrency` | 1 | maximum live task claims in total; background tasks hold at most one fewer, so 1 allows no background claims |
 | `background_start_limit` | 2 | a non-head task may start only while the total live claim count is below this limit; with repair concurrency 3, only a head task can increase the total from two to three |
+| `critical_lean_jobs` | 32 | Lean jobs of the next head's pre-rebased preparation's builds within the repair workers' host-wide budget ([repair-task.md](repair-task.md), "Host-wide Lean job budget"); at most the per-build cap (16) turns the budget off. Sent in every claim's `extra.lean_budget` and renewal, so it reaches running tasks |
+| `repair_lean_job_budget` | 48 | the host's Lean jobs the critical preparation and the other repair workers' builds share; 0 turns the budget off |
 | `stall_interval_seconds` | 900 | build silence after which status raises a stall |
 | `publication_enabled` | false | shadow mode when false: no dispatch, promotion, comment, label, close or ref push; status says what would happen |
 | `claim_ttl_seconds` | 900 | claim lifetime between renewals |
