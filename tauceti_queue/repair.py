@@ -2396,27 +2396,7 @@ def compose_prompt(context: PromptContext, findings: dict, chain: list[ChainComm
     if findings["failed_modules"] and not findings["compiler_errors"]:
         lines.append("Modules CI failed to build: " + ", ".join(f"`{m}`" for m in findings["failed_modules"]) + ".")
         lines.append("")
-    if findings["duplicate_declarations"]:
-        lines.append("Audit findings (duplicate declarations across modules; the audit rejects a name declared twice):")
-        lines.append("")
-        for duplicate in findings["duplicate_declarations"]:
-            modules = [module_to_path(m) for m in duplicate["modules"]]
-            lines.append(
-                f"- `{duplicate['declaration']}` is declared in both "
-                + " and ".join(f"`{m}` ({_owner_text(owners_of(clone, chain, m), chain)})" for m in modules)
-            )
-        lines.append("")
-    if findings["import_collisions"]:
-        lines.append("Audit findings (import collisions):")
-        lines.append("")
-        for collision in findings["import_collisions"]:
-            module, other = module_to_path(collision["module"]), module_to_path(collision["other_module"])
-            lines.append(
-                f"- importing `{module}` ({_owner_text(owners_of(clone, chain, module), chain)}) "
-                f"failed: the environment already contains `{collision['declaration']}` from `{other}` "
-                f"({_owner_text(owners_of(clone, chain, other), chain)})"
-            )
-        lines.append("")
+    lines += audit_finding_lines(findings, chain, clone)
     if findings["lint"]["findings"] or findings["lint"]["report"]:
         lines.append("Lint findings (new violations against the grandfathered baselines; CI runs these lints):")
         lines.append("")
@@ -2534,30 +2514,101 @@ def lint_finding_lines(found: list[dict], chain: list[ChainCommit], clone: Path)
     return lines
 
 
-def early_lint_prompt(findings: dict, chain: list[ChainCommit], clone: Path, *, base: str) -> str:
-    """The follow-up turn, in the agent's own session, with the early changed-module lint's findings
-    (`repair_audit.early_lint`): the chain builds, but the environment lint over the changed modules
-    reports these, so the worker's full verification would fail on them."""
+def audit_finding_lines(findings: dict, chain: list[ChainCommit], clone: Path) -> list[str]:
+    """The duplicate-declaration and import-collision findings, with the members that own their modules."""
+    lines = []
+    if findings["duplicate_declarations"]:
+        lines.append("Audit findings (duplicate declarations across modules; the audit rejects a name declared twice):")
+        lines.append("")
+        for duplicate in findings["duplicate_declarations"]:
+            modules = [module_to_path(m) for m in duplicate["modules"]]
+            lines.append(
+                f"- `{duplicate['declaration']}` is declared in both "
+                + " and ".join(f"`{m}` ({_owner_text(owners_of(clone, chain, m), chain)})" for m in modules)
+            )
+        lines.append("")
+    if findings["import_collisions"]:
+        lines.append("Audit findings (import collisions):")
+        lines.append("")
+        for collision in findings["import_collisions"]:
+            module, other = module_to_path(collision["module"]), module_to_path(collision["other_module"])
+            lines.append(
+                f"- importing `{module}` ({_owner_text(owners_of(clone, chain, module), chain)}) "
+                f"failed: the environment already contains `{collision['declaration']}` from `{other}` "
+                f"({_owner_text(owners_of(clone, chain, other), chain)})"
+            )
+        lines.append("")
+    return lines
+
+
+# Seconds one Lean elaboration the agent runs itself may take in a fix turn after the chain builds
+# (``repair_task.RunnerConfig.fix_lean_limit``, ``repair_agent_tools.LEAN_LIMIT_VARIABLE``).
+FIX_LEAN_LIMIT_SECONDS = 600
+
+
+def fix_lean_limit_note(seconds: float) -> str:
+    """What a fix turn after a passing build tells the agent about its Lean command limit."""
+    return (
+        "The chain already builds, and the worker reruns the whole-library build, lint and audit when you "
+        f"return, so this turn needs no whole-library check of your own. Each `lean`, `lake env` or `lake lean` "
+        f"you run here is stopped after {seconds / 60:g} minutes: do not import the whole library, build it, or "
+        "elaborate with `maxHeartbeats 0` to find a slow term. Use "
+        f"`{LISTINGS_DIR}/check-findings` (not limited) to recheck the findings and the modules you edit, keep "
+        "scratch files to the modules involved with a bounded `set_option maxHeartbeats`, and return when they "
+        "pass; the worker's lint is the whole-library check."
+    )
+
+
+def early_lint_prompt(
+    findings: dict,
+    chain: list[ChainCommit],
+    clone: Path,
+    *,
+    base: str,
+    whole_library: bool = False,
+    lean_limit: float | None = None,
+) -> str:
+    """The follow-up turn, in the agent's own session, with the early checks' findings
+    (`repair_audit.early_lint`): the chain builds, but the environment lint over the changed modules and
+    their neighbours (with the whole library imported when ``whole_library``), or the whole-library
+    duplicate-declaration check, reports these, so the worker's full verification would fail on them.
+    ``lean_limit`` adds ``fix_lean_limit_note``: the turn's limit on each Lean command the agent runs."""
+    lint = findings["lint"]["findings"] or findings["lint"]["report"]
+    audit = audit_finding_lines(findings, chain, clone)
+    imported = ", with the whole library imported as in staging's lint," if whole_library else ","
     lines = [
         "The worker built the whole library from your chain, and it builds. Before its full verification, it ran "
-        "staging's environment lint (`#lint`) on the modules this chain changes, and that lint reports these "
-        "findings:",
+        "two quick checks: staging's environment lint (`#lint`) on the modules this chain changes and the "
+        f"unchanged modules with simp lemmas that those adding simp lemmas import{imported} and the audit's "
+        "duplicate-declaration check over the whole library. They report these findings:",
         "",
-        *lint_finding_lines(findings["lint"]["findings"], chain, clone),
     ]
-    if findings["lint"]["report"]:
-        lines += ["", "Lint report excerpt:", "", *[f"    {text}" for text in findings["lint"]["report"][:40]]]
+    if lint:
+        lines += ["Lint findings:", "", *lint_finding_lines(findings["lint"]["findings"], chain, clone)]
+        if findings["lint"]["report"]:
+            lines += ["", "Lint report excerpt:", "", *[f"    {text}" for text in findings["lint"]["report"][:40]]]
+        lines.append("")
+    lines += audit
     lines += [
-        "",
         "They compile, so no build showed them. In a batch they usually come from two members together: a "
-        "`simpNF` finding often means one member's new `@[simp]` lemma now rewrites another member's simp lemma "
-        "(its left-hand side is no longer in simp normal form, or `simp` proves it from the other lemma). Fix "
-        "each one in the commit of the member that owns the reported declaration, or in the member whose lemma "
-        "caused it when that is the better fix, with the same rules as before: keep every constituent commit, its "
-        "message as a prefix and its trailers, and append a concise explanation to each message whose content "
-        f"you change. They are also appended to `{LISTINGS_DIR}/errors.jsonl`, and `{LISTINGS_DIR}/check-findings` "
-        "now runs these linters on their modules and the modules you edit.",
+        "`simpNF` finding often means one member's new `@[simp]` lemma now rewrites another simp lemma (its "
+        "left-hand side is no longer in simp normal form, or `simp` proves it from the other lemma), and a "
+        "duplicate declaration means two members declare the same name in different modules, which only "
+        "collides when the whole library is imported together. Fix each one in the commit of the member that "
+        "owns the reported declaration, or in the member that caused it when that is the better fix (for a "
+        "duplicate, keep one canonical declaration and import its module where the other was, or rename one), "
+        "with the same rules as before: keep every constituent commit, its message as a prefix and its "
+        "trailers, and append a concise explanation to each message whose content you change. They are also "
+        f"appended to `{LISTINGS_DIR}/errors.jsonl`, and `{LISTINGS_DIR}/check-findings` now runs these checks "
+        "on their modules and the modules you edit.",
         "",
+        "A lint finding that says `LINTER FAILED` with a `(deterministic) timeout` (for example at `typeclass` "
+        "or `whnf`) can depend on what else is imported: with the whole library loaded there are more instances "
+        "and simp lemmas to try. `check-findings` imports only the modules it lints, so its pass does not show "
+        "that the whole-library lint accepts such a declaration; remove the cause (the costly instance search, "
+        "unfolding or simp set) rather than relying on that pass.",
+        "",
+        *([fix_lean_limit_note(lean_limit), ""] if lean_limit else []),
         f"Then return your summary, with HEAD (detached) at the chain tip, still a linear chain on `{base[:12]}`, "
         "and a clean working tree. The worker runs its full verification next, the whole-library lint included.",
     ]

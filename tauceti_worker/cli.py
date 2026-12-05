@@ -195,6 +195,8 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_AUTHORING_CLAUDE_MODEL / _EFFORT exact Claude authoring profile
   TAUCETI_STREAM=1       same as --stream
   TAUCETI_AUTO_REFRESH=1 same as --auto-refresh (renew an expired Claude token; see --auto-refresh)
+  TAUCETI_CODEX_AUTO_REFRESH=1  renew an expired Codex token (only if nothing else uses auth.json; docs/quota.md)
+  TAUCETI_CODEX_REFRESH_PLANS  comma-separated Codex plans that may be renewed beyond the built-in list (see docs/quota.md)
   TAUCETI_CLAUDE_USAGE_CREDENTIALS  a second Claude login read for usage only (agents on a setup-token)
   TAUCETI_FULL_QUALITY=1 same as --full-quality
   TAUCETI_ACCOUNT        default for --account (require a specific Codex account)
@@ -493,7 +495,8 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "unavailable until a human runs `claude` again. ONLY safe when nothing else uses the same "
         "credential file: the refresh token is single-use, so an interactive `claude`, a second "
         "refresher, or a copy of the credential on another host can be logged out by the rotation. "
-        "Off by default; sets $TAUCETI_AUTO_REFRESH=1 (inherited by loop children)",
+        "Off by default; sets $TAUCETI_AUTO_REFRESH=1 (inherited by loop children). Codex has its own "
+        "opt-in, $TAUCETI_CODEX_AUTO_REFRESH=1",
     )
     p.add_argument(
         "--ignore-quota",
@@ -1093,6 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from .config import max_open_prs
     from .overlaps import batch_size
+    from .quota import codex_auto_refresh, codex_refresh_plans
 
     for field, variable in (
         ("overlap_batch_commits", "TAUCETI_OVERLAP_BATCH_COMMITS"),
@@ -1103,6 +1107,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         batch_size()
         max_open_prs()
+        codex_auto_refresh(os.environ.get("TAUCETI_CODEX_AUTO_REFRESH"))
+        codex_refresh_plans(os.environ.get("TAUCETI_CODEX_REFRESH_PLANS"))
     except ValueError as error:
         raise Die(str(error)) from None
 
@@ -1905,7 +1911,7 @@ def cmd_host_doctor(args) -> int:
     rows.append(("lake", _have("lake"), "host authoring (the default) builds with it"))
     from . import shared_mathlib
 
-    shared_ok, shared_note = shared_mathlib.capability()
+    shared_ok, shared_note = shared_mathlib.pool_capability()
     rows.append(
         (
             "shared Mathlib",

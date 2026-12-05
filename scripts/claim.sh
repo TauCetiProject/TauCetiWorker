@@ -20,7 +20,7 @@
 #   claim.sh release <key>                 # 0 released (or wasn't mine / already gone)
 #   claim.sh holds   <key>                 # 0 I hold it and it's unexpired · 1 otherwise
 #   claim.sh read    <key>                 # print the lease JSON (empty if unclaimed)
-#   claim.sh list    [--full]              # list live claim refs (--full fetches each lease)
+#   claim.sh list    [--full] [prefix]     # list live claim refs, all or those under prefix/ (--full fetches each lease)
 #   claim.sh gc                            # CAS-delete expired claims
 #
 # Env: CLAIM_REPO (default TauCetiProject/TauCeti), TAUCETI_WORKER_ID (default host-pid),
@@ -166,10 +166,19 @@ cmd_read() {
 }
 
 cmd_list() {
+    local full="" under=""
+    if [[ "${1:-}" == "--full" ]]; then full=1; shift; fi
+    if [[ -n "${1:-}" ]]; then
+        if [[ "$1" == *..* || "$1" == /* || "$1" == refs/* || "$1" == */ || ! "$1" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "claim: '$1' is not a claim key prefix — refusing" >&2
+            exit 2
+        fi
+        under="$1/"
+    fi
     ensure_repo
-    g ls-remote origin "$NS/*" 2>/dev/null | while read -r oid ref; do
+    g ls-remote origin "$NS/$under*" 2>/dev/null | while read -r oid ref; do
         local key="${ref#"$NS"/}"
-        if [[ "${1:-}" == "--full" ]]; then
+        if [[ -n "$full" ]]; then
             printf '%s\t%s\n' "$key" "$(lease_json "$oid" "$ref" | tr -d '\n')"
         else
             printf '%s\t%s\n' "$key" "$oid"

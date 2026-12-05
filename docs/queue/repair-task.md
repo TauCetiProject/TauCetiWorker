@@ -429,7 +429,11 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    the batch's own tips (the one the pre-rebase covers first); for a `prepare` on its own base, the
    batch's previous tips (newest first, up to `REPAIR_OUTPUTS_PREVIOUS_TIPS`, from `batch_tips`), then
    that base. Every kind also lists the tips the last two landed heads landed as
-   (`Controller._landed_tips`, see controller.md) after those batch tips and before the base. No
+   (`Controller._landed_tips`, see controller.md) after those batch tips and before the base, and
+   every kind but `pre_rebase` lists, right after the batch's previous tips, the tips the batch's
+   adopted or clean pre-rebased preparations published that land with the task's tip
+   (`Controller._prepared_tips`, see controller.md), which a seal onto a moved `main` leaves out of
+   `batch_tips`. No
    other batch's earlier tip is listed: it can hold outputs of members that never land, and the
    batch's pool is the batch's own (decision 202, "Artifact pools" below). Before the agent runs, the worker fetches the repair namespace's outputs for every one
    of them, then for the task's `tip`, `onto` and `base` (`repair_publish.warm`, without repeats). All
@@ -605,7 +609,15 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    started it. Long builds run in the foreground: the task
    sets `TAUCETI_SHELL_LIMIT_SECONDS` to `RunnerConfig.shell_limit` (two hours;
    `repair.SHELL_LIMIT_SECONDS`) for the agent's shell limit, where the fleet's authoring rounds
-   default to an hour per command, and the prompt says so. The prompt states the aim (every constituent PR's mathematics
+   default to an hour per command, and the prompt says so. In a fix turn after the chain already builds
+   (the early lint's turn, or a verification that built the chain and failed only on lint or audit) the
+   task also sets `TAUCETI_AGENT_LEAN_LIMIT_SECONDS` to `RunnerConfig.fix_lean_limit` (ten minutes;
+   `repair.FIX_LEAN_LIMIT_SECONDS`, 0 turns it off): the shims stop each `lean`, `lake env` or `lake lean`
+   the agent runs at that limit, exit 124, with a message pointing at `.tauceti-repair/check-findings`,
+   and the turn's prompt says so (`repair.fix_lean_limit_note`). `lake build` (unless an argument is
+   exactly `env` or `lean`), `check-findings` and the worker's own checks are not limited, and a value the shim cannot read leaves the command unlimited.
+   Task 1985's fix agent once spent 58 of its session's 60 minutes in one `lake env lean` of a scratch
+   profiler with `maxHeartbeats 0`. The prompt states the aim (every constituent PR's mathematics
    lands as its author intended, compiled and checked) before the hard rules (no `sorry`, no
    `native_decide`, no new axioms, no `set_option`, no silenced linters), and asks for a closing
    summary of what changed in which PR's commit and the exit status of the final build. The
@@ -676,18 +688,33 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    naming a module (`driver_failure`), whatever the other checks found. A finding outside
    the changed modules, such as a new simp lemma breaking an unchanged declaration's simp normal
    form, therefore surfaces in that final lint and costs another round. A `prepare` task's verification
-   also runs the changed-only lint once more, alone, right after its green build and before the checks
-   (`repair_audit.early_lint`, `verify(early=True)`; ref 330, item 2): cross-member `simpNF` findings
-   compile, so the streaming build never shows them, and 5 of 9 prepares on 3 and 4 Dec 2026 failed
-   their first verification on such findings, each costing about 8 minutes. When it reports findings
-   the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
+   also runs two quick checks together right after its green build and before the checks
+   (`repair_audit.early_lint`, `verify(early=True)`; ref 330, item 2): the changed-only lint once more,
+   widened to the unchanged modules with simp lemmas within `EARLY_LINT_NEIGHBOUR_DEPTH` (2) project
+   import steps of a changed module whose diff adds a simp attribute (`lint_neighbours`, up to
+   `CHANGED_LINT_MODULE_LIMIT` modules in all, nearest first) and run with the whole library imported
+   (`LINT_IMPORT_ALL=1`, TauCetiTools #457, when the pin's `lint-env.sh` takes it), and the whole-library
+   duplicate-declaration check (`audit-driver --duplicates-only`, its log `early-duplicates.log`).
+   The whole-library import matters because some verdicts depend on it: every finding the early lint
+   missed in tasks 1972 and 1982 (4 Dec 2026) was a `simpNF` or `checkType` heartbeat timeout
+   (`(deterministic) timeout at typeclass` or `whnf`) that the scope's own import closure does not
+   reach, so it passed there and failed the final lint. The early-lint prompt also tells the agent
+   that `check-findings`, which imports only the modules it lints, can pass such a finding.
+   Cross-member `simpNF` findings and a name two members declare in different modules compile, so the
+   streaming build never shows them: 5 of 9 prepares on 3 and 4 Dec 2026 failed their first
+   verification on such lint findings, each costing about 8 minutes, and batch 1514's prepare (task
+   1964) failed twice more, on a duplicate name and on a new simp lemma breaking two unchanged ones one
+   and two imports away. When either reports findings the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
    to the agent's own session (`repair.early_lint_prompt`, with `check-findings` retargeted at them),
    and the verification starts again; at most `EARLY_LINT_HANDOFFS` (2) times per task, after which it
    runs as before. It takes the heavy-check lock but waits at most `EARLY_LINT_LOCK_WAIT_SECONDS`
-   (120) for it and stops the lint after `EARLY_LINT_TIMEOUT_SECONDS` (300; it took 24 to 40 s and
-   10 to 14 GB on tauchonki2). It fails open: a busy lock, a timeout, a driver failure, no changed
-   module, too many or any error leaves it `unavailable` with a `reason`, and the checks run exactly as
-   without it. Each run is in the outcome's `early_lint` list, with its tip, and its log is
+   (120) for it and stops the lint after `EARLY_LINT_TIMEOUT_SECONDS` (300; in its own closure it took
+   24 to 75 s and 10 to 14 GB on tauchonki2; with the whole library imported it needs about one
+   whole-library lint shard's memory, the two shards together peaking at 88 GB). It fails open: a busy lock, a timeout, a driver failure, no changed
+   module, too many or any error leaves that check `unavailable` with a `reason`, and the checks run
+   exactly as without it. Each run is in the outcome's `early_lint` list, with its tip, the `lint` and
+   `duplicates` records (the `lint` record's `imported_all` is true when the lint said it imported every
+   module), `lint_import_all`, `modules` and `neighbour_modules`, and the lint's log is
    `early-lint-env.log`. The checks' own changed-only and whole-library lints are unchanged and stay
    authoritative. Beside the changed-only lint, the
    first round also runs the whole-library lint's docstring scan and `@[nolint]` ratchet
@@ -1211,8 +1238,18 @@ worker that has to wait says so in its log (`[repair-audit] waiting for ...`, ev
 while it waits, and when it takes the lock) and in `heavy-lock-wait.json` in the task's log
 directory while it waits; `checks.heavy_lock` in the verification record (and `checks-timing.json`)
 gives the lock path and the seconds waited and held. A task stopped or losing its claim while it
-waits stops waiting and runs no check (`checks.cancelled`). A lock file that cannot be opened is
-logged and recorded, and the checks then run without it rather than stop every repair.
+waits stops waiting and runs no check (`checks.cancelled`); one stopped or losing its claim while its
+checks run stops them and releases the lock, since nobody reads their result. A lock file that cannot
+be opened is logged and recorded, and the checks then run without it rather than stop every repair.
+
+Tasks on the queue's critical path wait with priority (`repair_task.heavy_check_priority`, ref 330):
+the preparation of the next head's pre-rebased chain and the head's own repair or rebase conflict,
+but not the head's proactive parallel check or an own-base preparation. A priority waiter holds a
+shared flock on `heavy-checks.lock.priority` beside the lock while it waits; a waiter without
+priority takes the lock only while it can lock that file exclusively, and a holder without priority
+releases the lock before its whole-library lint while a priority task waits, then waits to take it
+again (`checks.heavy_lock.yielded`). A running check is never stopped for a priority task, so still
+one worker at a time runs heavy checks. Without the priority file every waiter is treated alike.
 
 The worker tests submission Git access before inference. A verified tip whose push/submission fails
 stays in the existing `delivery_pending` checkpoint and retained ref; polling renews its claim and

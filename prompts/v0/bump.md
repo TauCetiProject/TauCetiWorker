@@ -5,7 +5,10 @@ You are adapting TauCetiProject/TauCeti, an AIs-welcome Lean 4 library downstrea
 - For a difficult API migration, preserve completed source repairs and describe the remaining root failure so the next session can continue. Never revert the target or gut the library.
 
 ## Reproduce and adapt
-Read the failing CI log first and reproduce the stage that failed, not every check. The usual
+Read the failing CI log first and reproduce the stage that failed, not every check. If this head's
+build is still running, do not wait for it: read the newest failed build of an earlier head of this
+PR (`gh run list --repo TauCetiProject/TauCeti --branch "$(gh pr view __PR__ --repo TauCetiProject/TauCeti --json headRefName -q .headRefName)" --status failure --limit 10`,
+skipping runs that stopped before building); its error list usually still applies. The usual
 failure is the build: preparation already provided the bumped Mathlib, so run `lake build --iofail`
 (not `lake exe cache get` or `lake update`). If the expired-shim check failed, run the shared phase:
 ```
