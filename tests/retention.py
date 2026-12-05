@@ -1155,6 +1155,16 @@ class Retention(unittest.TestCase):
         self.assertTrue((clone / ".git/index").exists())
         self.assertIn(f"{clone}: archive sync running", report["protected"])
 
+    def test_a_legacy_engine_sync_keeps_its_tree(self):
+        clone = self._review_data_clone()
+        with (clone / ".git" / retention.LEGACY_SYNC_LOCK).open("a") as held:
+            retention.fcntl.flock(held, retention.fcntl.LOCK_EX)
+            report = retention.fresh_report()
+            with patch.object(live_use, "process_references", return_value=[]):
+                retention.remove_review_data_trees([self.cfg], report, allowance=retention.TreeRemoval(100))
+        self.assertTrue((clone / ".git/index").exists())
+        self.assertIn(f"{clone}: archive sync running", report["protected"])
+
     def test_review_data_tree_limit(self):
         self.assertEqual(retention.review_data_tree_limit({}), retention.REVIEW_DATA_TREE_UNLINKS)
         self.assertEqual(retention.review_data_tree_limit({"TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN": "0"}), 0)

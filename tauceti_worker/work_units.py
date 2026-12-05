@@ -2461,7 +2461,7 @@ def _sync_review_outbox(w: Worker, pr: int) -> int:
     archive_repo = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData")
     if not archive_repo:
         return 0
-    from .review_runtime import resolve, sync_refused
+    from .review_runtime import legacy_sync, resolve
     from .worker_sources import shared_github_environment
 
     # Archive permissions belong to the archive's forge. A selected content
@@ -2474,18 +2474,19 @@ def _sync_review_outbox(w: Worker, pr: int) -> int:
             )
             return 0
         runtime = getattr(w, "review_runtime", None) or resolve(w.cfg)
-        if sync_refused(runtime.directory, w.cfg):
-            # Retention may be removing this clone's old tree under the lock this engine ignores.
-            log(
-                f"  review #{pr}: TauCetiData sync REFUSED: the review engine ignores the archive sync "
-                f"lock; records kept in {outbox}"
-            )
-            return 1
         argv = runtime.command(pr, "--sync-only", "--store", w.cfg.store_dir)
-        # Capture sync details; keep a diagnostic log on failure.
-        if os.environ.get("TAUCETI_STREAM"):
-            return subprocess.run(argv).returncode
-        p = subprocess.run(argv, capture_output=True, text=True)
+        with legacy_sync(runtime.directory, w.cfg) as admitted:
+            if not admitted:
+                # This engine ignores the archive sync lock and the clone has no working tree left.
+                log(
+                    f"  review #{pr}: TauCetiData sync REFUSED: the review engine needs a working tree "
+                    f"this clone no longer has; records kept in {outbox}"
+                )
+                return 1
+            # Capture sync details; keep a diagnostic log on failure.
+            if os.environ.get("TAUCETI_STREAM"):
+                return subprocess.run(argv).returncode
+            p = subprocess.run(argv, capture_output=True, text=True)
     if p.returncode == 0:
         m = re.search(r"synced (\d+) file", (p.stdout or "") + (p.stderr or ""))
         log(f"  review #{pr}: synced {m.group(1) if m else '?'} record(s) to TauCetiData")

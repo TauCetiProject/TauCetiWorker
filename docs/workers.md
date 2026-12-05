@@ -678,9 +678,11 @@ is mounted in it, it unlinks `.git/index` (so no sync checks the tree out again)
 top-level entry except `.git` into `.git/tauceti-old-tree`, which no sync reads. It then removes
 that directory deepest first, never through a symlink, at most 200,000 names per command
 (`TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN`; `0` keeps the trees) and within 3 minutes; a later
-command finishes it. Once a clone has the lock file, a worker never launches an archive sync with a
-review engine that ignores the lock (its records stay in the outbox), so an engine override the
-cleanup command cannot see never syncs that clone. The cleanup report counts the names removed
+command finishes it. A worker runs an archive sync by a review engine that ignores that lock only
+while holding `.git/tauceti-legacy-sync.lock` in each clone the engine may open, which the cleanup
+command also takes before moving a tree, and only while each such clone still has its index;
+otherwise the sync is refused and its records stay in the outbox. So an engine override the cleanup
+command cannot see never syncs a tree being moved, nor a clone without one. The cleanup report counts the names removed
 (`review_data_tree_names`) and the trees finished (`review_data_trees_removed`). Activity attribution
 reads review round records from a clone's Git objects (one read-only `git cat-file --batch`, never a
 fetch), never from its files.

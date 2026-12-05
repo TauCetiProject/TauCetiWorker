@@ -7,6 +7,8 @@ neither needs another distribution/pin in the launcher's inline dependencies.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import re
 import subprocess
@@ -44,6 +46,8 @@ def engine_directory(cfg) -> Path:
 # A lock-aware engine creates this file in the TauCetiData clone's `.git` and holds it across each
 # archive sync; retention removes an old working tree only under it.
 ARCHIVE_SYNC_LOCK = "tauceti-archive-sync.lock"
+# What the worker holds around a sync by an engine that ignores ARCHIVE_SYNC_LOCK.
+LEGACY_SYNC_LOCK = "tauceti-legacy-sync.lock"
 
 
 def takes_sync_lock(directory) -> bool:
@@ -56,12 +60,17 @@ def takes_sync_lock(directory) -> bool:
     return "def _checked_out(" in text and ARCHIVE_SYNC_LOCK in text
 
 
-def sync_refused(directory, cfg) -> bool:
-    """Whether the engine at `directory` must not sync TauCetiData: it ignores the archive sync lock,
-    and a lock-aware sync has already used a clone it would open, so retention may be removing that
-    clone's old working tree under the lock."""
+@contextlib.contextmanager
+def legacy_sync(directory, cfg):
+    """Admit an archive sync by the engine at `directory`: yields whether it may run.
+
+    A lock-aware engine coordinates with retention itself. One that ignores the archive sync lock
+    runs holding `LEGACY_SYNC_LOCK` in every clone it may open, which retention also takes before it
+    moves an old tree aside, and only while each such clone still has its index: without one the
+    tree is gone (or was never checked out), and such an engine would rebuild or commit from it."""
     if takes_sync_lock(directory):
-        return False
+        yield True
+        return
     from .retention import review_data_clone
 
     data = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData").replace("/", "__")
@@ -72,7 +81,17 @@ def sync_refused(directory, cfg) -> bool:
     # Where the engine itself opens the clone (TauCetiReview `runner/cli.py` CACHE_DIR).
     cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
     clones.add(Path(cache) / "tauceti-review" / "data" / data)
-    return any(os.path.lexists(clone / ".git" / ARCHIVE_SYNC_LOCK) for clone in clones)
+    with contextlib.ExitStack() as held:
+        for clone in sorted(clones):
+            git = clone / ".git"
+            if git.is_symlink() or not git.is_dir():
+                continue  # No clone yet: this engine makes one with a tree, which retention leaves.
+            stream = held.enter_context((git / LEGACY_SYNC_LOCK).open("a"))
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            if not (git / "index").exists():
+                yield False
+                return
+        yield True
 
 
 def resolve(cfg):

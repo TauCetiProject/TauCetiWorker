@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .config import Config, Die, legacy_project, log, worker_state_root
 from .paths import DATA_PARTS, HERE, PLATFORM_EXECUTABLES, canonical_candidate, legacy_data_root, self_env
-from .review_runtime import ARCHIVE_SYNC_LOCK
+from .review_runtime import ARCHIVE_SYNC_LOCK, LEGACY_SYNC_LOCK
 from .runtime_status import atomic_json, read_json
 
 LIFETIME = 3 * 86400
@@ -575,7 +575,10 @@ def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allow
                 # The archive sync's lock (TauCetiReview's `runner/archive.py`): no sync runs while
                 # the tree is moved aside, and the next one finds no tree and no index.
                 try:
-                    with sync_lock(clone / ".git" / ARCHIVE_SYNC_LOCK):
+                    with (
+                        sync_lock(clone / ".git" / ARCHIVE_SYNC_LOCK),
+                        sync_lock(clone / ".git" / LEGACY_SYNC_LOCK, create=True),
+                    ):
                         if references.users(clone, after=time.monotonic()):
                             note(report, "protected", f"{clone}: in use")
                             continue
@@ -599,9 +602,10 @@ def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allow
 
 
 @contextlib.contextmanager
-def sync_lock(path):
-    """The archive sync's exclusive flock, without waiting (BlockingIOError while a sync holds it)."""
-    with path.open("r") as stream:  # never created here: its presence is the engine's evidence
+def sync_lock(path, *, create=False):
+    """An archive sync's exclusive flock, without waiting (BlockingIOError while a sync holds it).
+    The engine's own lock is never created here: its presence is the engine's evidence."""
+    with path.open("a" if create else "r") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
 
