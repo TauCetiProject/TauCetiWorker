@@ -112,13 +112,14 @@ class Budget:
         self.deadline = math.inf
         self.used = 0
         self.checks = 0
+        self.halted = False  # the next round asked for the tree: no further deleting this pass
 
     def restart(self):
         """Start the time limit: it bounds each deleting phase (the unlink limit is per pass)."""
         self.deadline = time.monotonic() + self.seconds
 
     def spent(self):
-        return self.used >= self.limit or time.monotonic() >= self.deadline
+        return self.halted or self.used >= self.limit or time.monotonic() >= self.deadline
 
     def remaining(self):
         return max(0.0, self.deadline - time.monotonic())
@@ -149,14 +150,14 @@ def scan(directory, valid, cursor, budget, decide, deleted):
             if valid(entry.name):
                 names.append(entry.name)
     names.sort()
+    budget.restart()  # Listing is done: the time limit bounds what follows.
     start = bisect.bisect_right(names, cursor) if cursor else 0
     last = cursor
     for name in names[start:]:
         try:
             budget.check()
         except Stopped:
-            if budget.stop():
-                raise
+            budget.halted = budget.halted or bool(budget.stop())
             return False, last, len(names)
         target = decide(name)
         if target is not None:
@@ -414,7 +415,9 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
             report["artifacts_pending"] = True
             if isinstance(previous.get("artifact_cursor"), str):
                 report["artifact_cursor"] = previous["artifact_cursor"]
-        if not converged or report.get("artifacts_pending"):
+        if budget.halted:
+            report["stopped"] = True
+        if not converged or report.get("artifacts_pending") or budget.halted:
             report["incomplete"] = True
     except Stopped:
         report["stopped"] = True

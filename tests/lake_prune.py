@@ -234,6 +234,22 @@ class Prune(unittest.TestCase):
         self.assertNotIn("mapping_cursor", report)
         self.assertEqual(self.left(), [key(n) for n in range(2, 6)])
 
+    def test_a_stopped_scan_keeps_its_own_cursor(self):
+        self.revision("a" * 40, range(1, 6), age=DAY)
+        for n in range(1, 9):
+            self.mapping(n)
+        seen = []
+
+        def stop():
+            seen.append(1)
+            return len(seen) > 13  # 2 revision checks, 8 listed names, then a few scanned
+
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(lake_prune, "CHECK_EVERY", 1):
+            report = lake_prune.prune(self.state, self.env, stop=stop, now=NOW)
+        self.assertTrue(report["stopped"])
+        self.assertIn("mapping_cursor", report)
+        self.assertLess(report["mapping_cursor"], key(8) + ".json")
+
     def test_a_failed_revision_walk_skips_the_pass(self):
         self.revision("a" * 40, [1], age=DAY)
         (self.checkout / ".git").mkdir()
