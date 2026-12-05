@@ -340,7 +340,9 @@ class PlanTests(unittest.TestCase):
         self.addCleanup(os.close, sibling[0])
         self.assertIsNone(result)
         self.assertEqual([stage for stage, _ in seen], ["plan", "facts"])
-        self.assertEqual(script.calls.count(("acquire", "progress")), 1)  # the refusal is local: `progress` is not asked for again
+        self.assertEqual(
+            script.calls.count(("acquire", "progress")), 1
+        )  # the refusal is local: `progress` is not asked for again
         self.assert_due_soon()
 
     def test_a_retained_report_whose_roadmap_is_taken_is_not_charged_an_attempt(self):
