@@ -660,6 +660,15 @@ build tree warm, and has a 12-hour per-worker cooldown. Live build artifacts are
 a target larger than the reclaimable data does not trigger a fleet-wide cache wipe.
 Mathlib's own `cache clean` runs at most daily in the private archive store, removing stale links
 for dependency trees no longer in use so those archives cannot be perpetually re-promoted.
+Review scratch (`<worker state>/review-work/review-*`) is deleted when its review ends, except a
+directory holding rendered output that awaits reconciliation. Review engines before durable
+publication left such output with neither a publication receipt nor a review context, which no
+recovery can use, so it was kept for ever with its review inputs (about 50k files). The cleanup
+command removes those inputs (`code`, `mathlib`, `roadmap`) once the run finished and its last
+record is 7 days old, oldest first, at most 8 directories per command
+(`TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN`; `0` keeps them) and within 3 minutes, still only when no
+process uses them. The rendered output itself (the plan, scoreboard and thread bodies) stays. The
+cleanup report's `abandoned_review_work` field counts the directories trimmed.
 
 ### Capping each worker's Lake store
 
