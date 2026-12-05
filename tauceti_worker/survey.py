@@ -76,10 +76,32 @@ def ci_failure_recurred_after_main_merge(counters, pr: int, head: str) -> bool:
     """Whether `head` is the one a fix-ci attempt pushed after merging the base branch.
 
     A red build on that head is a failure that recurred after a repair attempt and a main merge, so
-    it is evidence for closing the PR. A fresh head without such an attempt, or a head whose only
-    failure predates the attempt, is not."""
+    it is evidence for closing the PR, once the closure confirms it is the same failure the attempt
+    set out to repair (`ci_failure_signature`). A fresh head without such an attempt, a head whose
+    only failure predates the attempt, or a head already found to fail differently, is not."""
     recorded = getattr(counters, "ci_main_merge_head", None)
     return bool(head) and recorded is not None and recorded(pr) == head
+
+
+# Words in PR CI's `build` status description (TauCetiTools' pr-build.yml) that mark a failure as not
+# being a verdict on the head: a build that never ran, an infrastructure failure, or a check that asks
+# for a re-run. `tauceti_tools.self_tested.red_build` already excludes the exact infrastructure texts;
+# these catch the rest, and any future description phrased the same way.
+NOT_A_VERDICT = ("build not run", "infrastructure", "re-run", "did not complete")
+
+
+def ci_failure_signature(state, description) -> str:
+    """What failed, as PR CI's `build` status describes it, if it is a completed verdict on the head.
+
+    "" for anything else: a state other than failure, no description, or a description that names
+    infrastructure or a build that never ran. Two heads failing with the same signature failed in the
+    same stage of the same check; an empty signature is never evidence for closing a PR."""
+    from tauceti_tools.self_tested import red_build
+
+    text = " ".join(str(description or "").split())
+    if str(state or "").lower() != "failure" or not text or not red_build(state, text):
+        return ""
+    return "" if any(marker in text.lower() for marker in NOT_A_VERDICT) else text
 
 
 class Counters:
@@ -159,21 +181,43 @@ class Counters:
             json.dumps({"pr": pr, "head": head, "evidence_main": evidence, "integration_main": main}),
         )
 
-    def record_ci_main_merge(self, pr: int, *, start: str, head: str, main: str) -> None:
-        """Remember that a fix-ci attempt launched at head `start` pushed `head`, which contains `main`,
-        the base branch tip read before the attempt started."""
+    def record_ci_main_merge(self, pr: int, *, start: str, head: str, main: str, failure: str) -> None:
+        """Remember that a fix-ci attempt launched at head `start`, failing with `failure` (its
+        `ci_failure_signature`), pushed `head`, which contains `main`, the base branch tip read before
+        the attempt started."""
         self._atomic_write(
-            f"ci-main-merge-{pr}.json", json.dumps({"start": start, "head": head, "main": main, "at": time.time()})
+            f"ci-main-merge-{pr}.json",
+            json.dumps({"start": start, "head": head, "main": main, "failure": failure, "at": time.time()}),
         )
 
-    def ci_main_merge_head(self, pr: int) -> str:
-        """The head a fix-ci attempt produced by merging the base branch, or "" if none is recorded."""
+    def _ci_main_merge(self, pr: int) -> dict:
         try:
             value = json.loads((self.state / f"ci-main-merge-{pr}.json").read_text())
         except (OSError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def ci_main_merge_head(self, pr: int) -> str:
+        """The head a fix-ci attempt produced by merging the base branch, or "" if none is recorded,
+        the record names no failure, or that head was already found to fail differently."""
+        value = self._ci_main_merge(pr)
+        head, failure = value.get("head"), value.get("failure")
+        if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
             return ""
-        head = value.get("head") if isinstance(value, dict) else None
-        return head if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head) else ""
+        if not isinstance(failure, str) or not failure or value.get("declined") == head:
+            return ""
+        return head
+
+    def ci_main_merge_failure(self, pr: int) -> str:
+        """The `ci_failure_signature` the recorded attempt set out to repair, or ""."""
+        failure = self._ci_main_merge(pr).get("failure")
+        return failure if isinstance(failure, str) else ""
+
+    def decline_ci_main_merge(self, pr: int, head: str) -> None:
+        """`head` failed differently from the recorded failure: it is no longer evidence for closing."""
+        value = self._ci_main_merge(pr)
+        if value.get("head") == head:
+            self._atomic_write(f"ci-main-merge-{pr}.json", json.dumps({**value, "declined": head}))
 
     def _rebase_progress(self, pr: int) -> dict | None:
         try:

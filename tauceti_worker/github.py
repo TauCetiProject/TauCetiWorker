@@ -1127,17 +1127,25 @@ class GitHub:
 
     def commit_status(self, sha: str, context: str) -> str:
         """The newest state of one commit-status context on `sha`, fresh; "" when absent or unreadable."""
+        return self.commit_status_detail(sha, context).get("state", "")
+
+    def commit_status_detail(self, sha: str, context: str) -> dict:
+        """The newest row of one commit-status context on `sha`, fresh, as `{"state", "description"}`;
+        {} when absent or unreadable."""
         if not re.fullmatch(r"[0-9a-f]{40}", sha):
-            return ""
+            return {}
         with transport.read_context(fresh=True):
             result = self._gh(["api", f"repos/{self.repo}/commits/{sha}/status?per_page=100"])
         if result.returncode:
-            return ""
+            return {}
         try:
             rows = [s for s in json.loads(result.stdout).get("statuses", []) if s.get("context") == context]
         except (ValueError, AttributeError):
-            return ""
-        return str(max(rows, key=lambda s: s.get("id") or 0).get("state", "")) if rows else ""
+            return {}
+        if not rows:
+            return {}
+        newest = max(rows, key=lambda s: s.get("id") or 0)
+        return {"state": str(newest.get("state", "")), "description": str(newest.get("description") or "")}
 
     def add_label(self, pr: int, name: str) -> bool:
         result = self._gh(["api", "-X", "POST", f"repos/{self.repo}/issues/{int(pr)}/labels", "-f", f"labels[]={name}"])
