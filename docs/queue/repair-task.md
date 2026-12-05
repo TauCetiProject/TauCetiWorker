@@ -552,8 +552,9 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    controller that sends neither, `critical_lean_jobs` at most the per-build cap, or a budget of 0
    leaves every build at the per-build cap.
    - Each worker process holds a lease in `lean-jobs/` beside the task roots (as the heavy-check
-     lock; `TAUCETI_REPAIR_LEAN_BUDGET_DIR` overrides, `off` disables) for as long as it lives, idle
-     or not: it holds the flock of `worker-<pid>.lock`, so the next reader clears a killed worker's
+     lock; `TAUCETI_REPAIR_LEAN_BUDGET_DIR` overrides, `off` disables) from its start for as long as
+     it lives, idle or not (a worker that cannot publish its task's reservation gives its lease up,
+     so no boost runs beside it unseen): it holds the flock of `worker-<pid>.lock`, so the next reader clears a killed worker's
      lease, and `worker-<pid>.json` says whether its task is the critical preparation
      (`repair_task.pre_rebased`) and the task's reservation: the most Lean jobs granted to one of its
      builds plus its lookahead helpers' jobs. The reservation only grows during a task, even when a
@@ -568,12 +569,16 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      never below the cap. Any other task, while a critical lease holds more than the cap (or has
      not built yet), gets half of what that leaves of the budget, no more than the budget has left,
      at least 4 and at most the cap: 32 + 8 + 8 with the defaults, and its lookahead budget shrinks
-     in proportion (with the defaults 4 helpers at 1 job). A worker that was already building at 16
+     in proportion and to what the others' reservations leave (with the defaults 4 helpers at 1 job
+     beside a boost alone). A worker that was already building at 16
      keeps that build; a third worker starting beside a boost and a full build then gets 4, so the
      host's worst case is 52 jobs, against 48 with three 16-job builds. Other commands (`lake env`,
      the source lints), builds capped lower (a lookahead helper's share) and the agent's own builds
-     never boost; the agent takes the task's narrower share when there is one. A boost whose slots
-     or reservation cannot be written gets the cap.
+     never boost; the agent and the parallel repair's group runners take the task's narrower share
+     when there is one. A boost whose slots or reservation cannot be written gets the cap, and a
+     lookahead plan whose reservation cannot be written gets one helper at one job. Boosting off, a
+     fallback or unreadable memory stop new boosts only: another task still narrows beside a boost
+     whose compilers may be running.
    - A boosted build's Lake pool is wider, but each of its Lean processes is as today's: the compiler
      wrapper (`scripts/tauceti-lean`) gives it the per-build cap as its thread count and holds one of
      the lease's `slots-<pid>/slot-<n>` flocks while it runs, taking only `n` below the number in
@@ -584,10 +589,13 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    - While the critical preparation runs, the worker samples memory every 10 s. When it is tight
      (under 8 GiB available, or a cgroup's `full` pressure at 40% over 10 s; systemd-oomd kills a
      repair unit at 80% for 30 s), `limit` drops to the cap at once and `lean-jobs/fallback.json`
-     keeps every worker's builds at the cap for 3 hours. Three samples in a row without memory
-     figures, or `critical_lean_jobs` turned off, narrow the running build the same way, without
-     holding the others back; a lower `critical_lean_jobs` or `repair_lean_job_budget` narrows it to
-     what they now allow.
+     keeps every worker's builds at the cap for 3 hours. Three samples in a row missing either
+     memory figure, `critical_lean_jobs` turned off, the others' reservations unreadable, or another
+     worker without a lease (one that gave it up builds unseen) narrow the
+     running build the same way, without holding the others back; a lower `critical_lean_jobs` or
+     `repair_lean_job_budget` narrows it to what they now allow. A `limit` write that fails is
+     retried at every sample. The compilers already running finish their current modules, so memory
+     recovers as they do, not at once.
 
 4. **Agent.** The prompt (`repair.compose_prompt`) opens with the task's instruction verbatim, then
    says what happened in plain words (for a rebase conflict: the queue is replaying this batch onto the

@@ -155,7 +155,8 @@ def boost_allowed(sample: dict) -> bool:
         and sample["available"] >= BOOST_MIN_AVAILABLE
         and sample.get("pressure60") is not None
         and sample["pressure60"] < BOOST_MAX_PRESSURE
-        and (sample.get("pressure10") or 0.0) < FALLBACK_PRESSURE
+        and sample.get("pressure10") is not None
+        and sample["pressure10"] < FALLBACK_PRESSURE
     )
 
 
@@ -486,8 +487,12 @@ class Lease:
                         self.jobs = previous
                         jobs = min(jobs, base)
             except OSError as error:
+                # Only serial capacity already reserved is reused. Without any, this build is unseen: give
+                # the lease up, so a running boost narrows (`check`) and no new one starts.
                 _say(f"no allocation lock: {error}")
-                jobs = min(base, self.jobs + self.helpers or base)
+                jobs = min(base, self.jobs) if self.jobs else base
+                if not self.jobs:
+                    unregister(self.root)
             self.grants.append(jobs)
             return jobs
 
@@ -501,7 +506,13 @@ class Lease:
                 with allocation(self.root):
                     granted = per_build if self.critical else min(per_build, self._decide())
                     if granted < per_build:
-                        budget = max(granted + 1, budget * granted // per_build)
+                        # Beside a boost: the serial build and the helpers together within what the
+                        # others' reservations leave (at least the serial grant and one helper job).
+                        _, host_jobs = settings(self.task)
+                        host_jobs = host_jobs if host_jobs > 0 else per_build * (OTHER_WORKERS + 1)
+                        held = [lease.get("jobs") for lease in others(self.root, self.pid)]
+                        left = 0 if any(j is None for j in held) else host_jobs - sum(held)
+                        budget = max(granted + 1, min(budget * granted // per_build, left))
                     helpers, jobs = split(granted, budget)
                     previous = self.jobs, self.helpers
                     self.jobs = max(self.jobs, granted)
@@ -611,8 +622,10 @@ class Lease:
             except OSError as error:
                 held = [None]
                 _say(f"no allocation lock for the watch: {error}")
-            if any(jobs is None for jobs in held):
-                self._narrow(base)  # the others' reservations are unknown: no wider than the cap
+            if any(jobs is None for jobs in held) or len(held) < OTHER_WORKERS:
+                # The others' reservations are unknown, or a worker gave its lease up and builds unseen:
+                # no wider than the cap.
+                self._narrow(base)
                 return
             self._narrow(min(critical_jobs, max(base, host_jobs - sum(held))))
 

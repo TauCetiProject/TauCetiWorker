@@ -117,6 +117,7 @@ class Grant(unittest.TestCase):
         self.assertFalse(budget.boost_allowed({**ROOMY, "available": 20 * GIB}))
         self.assertFalse(budget.boost_allowed({**ROOMY, "pressure60": 15.0}))
         self.assertFalse(budget.boost_allowed({**ROOMY, "pressure10": 50.0}))
+        self.assertFalse(budget.boost_allowed({**ROOMY, "pressure10": None}))
         self.assertFalse(budget.boost_allowed({"available": None, "pressure10": None, "pressure60": None}))
         self.assertIsNone(budget.tight(ROOMY))
         self.assertIsNone(budget.tight({"available": None, "pressure10": None, "pressure60": None}))
@@ -428,6 +429,33 @@ class Leases(unittest.TestCase):
             env = budget.child_env({"PATH": "/usr/bin"})
         self.assertEqual(env[repair_sandbox.LEAN_JOBS_VARIABLE], "8")
         self.assertEqual(budget.child_env({"PATH": "/usr/bin"}), {"PATH": "/usr/bin"}, "no lease: unchanged")
+
+    def test_beside_a_boost_the_serial_build_and_helpers_fit_what_is_left(self):
+        from tauceti_queue import repair_lookahead
+
+        self.other(101, critical=True, jobs=32)
+        self.other(102, critical=False, jobs=8)
+        cfg = SimpleNamespace(lookahead_helpers=16)
+        rebase = SimpleNamespace(kind="rebase_conflict", extra={budget.EXTRA_KEY: task().extra[budget.EXTRA_KEY]})
+        with self.lease(rebase, critical=False):
+            self.assertEqual(repair_lookahead.plan(cfg, rebase, {}), (1, 1))
+            self.assertEqual(self.own()["jobs"], 8 + 1)
+
+    def test_a_worker_leaving_the_budget_narrows_a_running_boost(self):
+        self.other(201, critical=False, jobs=0)
+        self.other(202, critical=False, jobs=0)
+        with self.lease(critical=True) as lease:
+            slots = Path(budget.build_env(16)[budget.SLOTS_VARIABLE])
+            (self.root / "worker-202.lock").unlink()
+            lease.check(dict(ROOMY))
+            self.assertEqual((slots / budget.LIMIT_FILE).read_text().strip(), "16")
+
+    def test_an_unreserved_build_without_the_allocation_lock_leaves_the_budget(self):
+        with self.lease(critical=False) as lease:
+            with patch.object(budget, "allocation", side_effect=OSError("no lock")):
+                self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "16"})
+            self.assertFalse((self.root / f"worker-{os.getpid()}.lock").exists())
+            self.assertEqual(lease.jobs, 0)
 
     def test_the_agent_environment_takes_the_share(self):
         self.other(101, critical=True, jobs=32)

@@ -702,14 +702,16 @@ succeeds before then continues the claim.
   `repair_lean_job_budget` (48), with memory watched (decision 330, option A; [repair-task.md](repair-task.md),
   "Host-wide Lean job budget"). Turn it off without a deploy with
   `uv run tauceti-queue settings set critical_lean_jobs 0`: the next renewal (within 15 s for a
-  preparation) narrows a running boosted build to 16, and every later build stays at 16. The workers'
+  preparation) plus the worker's next 10 s memory check lowers a running boosted build's limit to
+  16, its extra compilers finish their current modules, and every later build stays at 16. The workers'
   leases, the boosted build's slot `limit` and any memory fallback (`fallback.json`, with its reason and
   `until`) are in `~/TauCetiQueue-data/lean-jobs/`; deleting `fallback.json` ends a fallback early. The
   worker journals log `[lean-budget]` lines: a critical preparation that builds at 16 and why, a
   fallback and its reason, and each task's grants with the lowest memory available and the highest
   memory pressure its watch saw.
-  A boost starts only once both other repair workers hold leases there, so a live rollout needs no
-  ordering: until all three units run the budget's code, every build stays at 16.
+  Each worker takes its lease when it starts, and a boost starts only once both other repair workers
+  hold leases there, so a live rollout needs no ordering: until all three units run the budget's
+  code, every build stays at 16.
 - The content clone named by `TAUCETI_QUEUE_CLONE` (the installer creates it).
 
 ### Terminal repair worktree cleanup
