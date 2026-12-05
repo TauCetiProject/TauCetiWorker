@@ -313,10 +313,15 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
         # Same keys as the file path: switching a clone to no working tree never duplicates a record.
         self.assertEqual(sorted(r[0] for r in self.db.execute("SELECT path FROM review_archive_records")), keys)
-        # Warm records are not reread; an unchanged PR tree is not even listed.
+        # Warm records are not reread, and each tree object is parsed once per pass, not once per PR.
         self.db.execute("UPDATE review_archive_checks SET checked=0")
-        with patch.object(attr, "read_blob", side_effect=AssertionError("warm record reread")):
+        with (
+            patch.object(attr, "read_blob", side_effect=AssertionError("warm record reread")),
+            patch.object(attr.GitObjects, "get", autospec=True, side_effect=attr.GitObjects.get) as get,
+        ):
             attr.prepare_reviews(self.db, self.now + 602)
+        specs = [call.args[1] for call in get.call_args_list]
+        self.assertEqual(len(specs), len(set(specs)), "an object was read twice in one pass")
         # A record synced later is picked up from the new commit; nothing is ever fetched.
         directory = self.root / "archive" / "records" / "rounds" / "1"
         directory.mkdir(parents=True)
@@ -327,6 +332,26 @@ class AttributionTests(unittest.TestCase):
         self.db.execute("UPDATE review_archive_checks SET checked=0")
         attr.prepare_reviews(self.db, self.now + 903)
         self.assertEqual(self.archive_count(1), expected[1] + 1)
+
+    def test_a_linked_worktree_is_read_from_git_not_from_its_files(self):
+        self.example()
+        self.prepare()
+        expected = {n: self.archive_count(n) for n in (1, 2)}
+        self.treeless_archive()
+        archive = self.root / "archive"
+        self.git_archive("worktree", "add", "-q", "--detach", str(self.root / "linked"), "HEAD")
+        (self.root / "linked" / "records" / "rounds" / "1" / "round-0.json").unlink()  # an edited checkout
+        git = attr.git_dir(self.root / "linked")
+        (git / "FETCH_HEAD").write_text((archive / ".git" / "FETCH_HEAD").read_text())
+        os.utime(git / "FETCH_HEAD", (self.now + 10, self.now + 10))
+        self.assertIsNotNone(attr.archive_state(self.root / "linked"), "a valid snapshot, the freshest")
+        self.assertTrue(attr.git_backed(self.root / "linked"))
+        self.db.execute("INSERT OR IGNORE INTO review_archives VALUES (?,1)", (str(self.root / "linked"),))
+        self.db.execute("DELETE FROM review_archive_records")
+        self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
+        with patch.object(attr, "read_record", side_effect=AssertionError("read a file")):
+            attr.prepare_reviews(self.db, self.now + 301)
+        self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
 
     def test_a_half_removed_tree_is_read_from_git_not_from_its_leftover_files(self):
         self.example()

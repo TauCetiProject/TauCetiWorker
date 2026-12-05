@@ -77,12 +77,18 @@ def archive_fetch(root):
     return None if state is None else state[0]
 
 
+def git_dir(root):
+    """The repository directory of a clone or linked worktree (`.git` may be a `gitdir:` file)."""
+    git = root / ".git"
+    if git.is_file():
+        git = (root / git.read_text().strip().removeprefix("gitdir: ")).resolve()
+    return git
+
+
 def archive_state(root):
     """(fetch time, the commit HEAD names) once HEAD matches what was fetched or pushed, or None."""
     try:
-        git = root / ".git"
-        if git.is_file():
-            git = (root / git.read_text().strip().removeprefix("gitdir: ")).resolve()
+        git = git_dir(root)
         fetch = git / "FETCH_HEAD"
         fetched = fetch.read_text().split()[0]
         head = (git / "HEAD").read_text().strip()
@@ -132,6 +138,7 @@ class GitObjects:
         self.clone = clone
         self.commit = commit  # the commit `archive_state` validated: never a later, unpushed tip
         self.process = None
+        self.trees = {}  # object id -> parsed tree: an object never changes, so parse each once
 
     def _start(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -191,6 +198,8 @@ class GitObjects:
 
     def tree(self, spec, deadline):
         """`(tree id, {name: (mode, object id)})` for a tree, or None when missing or not a tree."""
+        if spec in self.trees:
+            return self.trees[spec]
         found = self.get(spec, deadline)
         if found is None or found[1] != "tree":
             return None
@@ -203,6 +212,7 @@ class GitObjects:
             mode, name = data[index:space].decode(), data[space + 1 : nul].decode(errors="replace")
             entries[name] = (mode, data[nul + 1 : nul + 1 + width].hex())
             index = nul + 1 + width
+        self.trees[spec] = self.trees[oid] = (oid, entries)
         return oid, entries
 
     def close(self):
@@ -222,9 +232,12 @@ def git_backed(clone):
 
     Always for a real repository: archive sync no longer checks a tree out, and the cleanup command
     removes old trees while attribution may be reading, so files are never authoritative there."""
-    git = clone / ".git"
     # A repository's config or object store marks it, so a clone missing its objects is read from
-    # Git, and comes out incomplete, never from its leftover files.
+    # Git, and comes out incomplete, never from its leftover files. A linked worktree's `.git` file
+    # counts too: its files are as mutable as any checkout's.
+    if (clone / ".git").is_file():
+        return True
+    git = clone / ".git"
     return git.is_dir() and ((git / "config").is_file() or (git / "objects").is_dir())
 
 
