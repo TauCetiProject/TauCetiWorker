@@ -508,6 +508,7 @@ for name, files, kwargs, want in (
         0,
     ),
     ("managed_config.toml", {"etc/codex/managed_config.toml": SERVER}, {}, 0),
+    ("a gateway table", {"etc/codex/requirements.toml": '[gateway]\nbase_url = "https://gw.invalid"\n'}, {}, 0),
     ("a named plan", {"etc/codex/requirements.toml": SERVER}, {"plan": "edu_pro", "named": "edu_pro"}, 0),
     ("control: a named plan without one", {}, {"plan": "edu_pro", "named": "edu_pro"}, 1),
     ("control: other requirements", {"etc/codex/requirements.toml": "allowed_login_methods = []\n"}, {}, 1),
@@ -520,26 +521,17 @@ for name, files, kwargs, want in (
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# 6j) An explicit `file` in BOTH user layers outranks every policy default (cloud or configuration
-#     server, both below the user layer), so the plan rule and the server refusal step aside. Layers
-#     above the user's still refuse.
+# 6j) An explicit `file` in both user layers is not enough: a cloud policy or configuration server can
+#     also set the store as a requirement, above the user layer, so the plan rule and the server
+#     refusal still apply.
 BOTH = {SOURCE: FILE, WORKER: FILE}
 for name, files, kwargs, want in (
-    ("an unlisted plan", BOTH, {"plan": "business"}, 1),
-    ("an unlisted plan, 401 path", BOTH, {"plan": "edu_pro", "expires_in": 5 * DAY, "first": UNAUTHORIZED}, 1),
-    ("no plan claim", BOTH, {"plan": None}, 1),
-    ("an enrolled configuration server", {**BOTH, "etc/codex/requirements.toml": SERVER}, {"plan": "business"}, 1),
-    ("a system keyring default", {**BOTH, "etc/codex/config.toml": KEYRING}, {"plan": "business"}, 1),
-    ("only the source explicit", {SOURCE: FILE}, {"plan": "business"}, 0),
-    ("only the worker explicit", {WORKER: FILE}, {"plan": "business"}, 0),
-    ("a non-exact value", {SOURCE: 'cli_auth_credentials_store = "FILE"\n', WORKER: FILE}, {"plan": "business"}, 0),
-    ("only a system file", {"etc/codex/config.toml": FILE}, {"plan": "business"}, 0),
-    ("requirements keyring", {**BOTH, "etc/codex/requirements.toml": KEYRING}, {"plan": "business"}, 0),
-    ("managed_config keyring", {**BOTH, "etc/codex/managed_config.toml": KEYRING}, {"plan": "business"}, 0),
-    ("an unreadable requirements file", {**BOTH, "etc/codex/requirements.toml": "x = [\n"}, {"plan": "business"}, 0),
-    ("a managed preference", {**BOTH, "Managed Preferences/com.openai.codex.plist": ""}, {"plan": "business"}, 0),
-    ("a project layer", {**BOTH, "checkout/.codex/config.toml": FILE}, {"plan": "business"}, 0),
-    ("a malformed plan list", BOTH, {"plan": "business", "named": "a b"}, 0),
+    ("an unlisted plan", BOTH, {"plan": "business"}, 0),
+    ("an unlisted plan, 401 path", BOTH, {"plan": "edu_pro", "expires_in": 5 * DAY, "first": UNAUTHORIZED}, 0),
+    ("no plan claim", BOTH, {"plan": None}, 0),
+    ("an enrolled configuration server", {**BOTH, "etc/codex/requirements.toml": SERVER}, {"plan": "plus"}, 0),
+    ("control: a listed plan", BOTH, {"plan": "plus"}, 1),
+    ("control: a named plan", BOTH, {"plan": "business", "named": "business"}, 1),
 ):
     tmp = Path(tempfile.mkdtemp())
     try:
@@ -575,7 +567,7 @@ for name, files, want in (
 ):
     tmp = Path(tempfile.mkdtemp())
     try:
-        exchanges = renews_with(tmp, files, plan="business", checkout="outer/checkout")
+        exchanges = renews_with(tmp, files, plan="plus", checkout="outer/checkout")
         check(f"project layers, {name}: exchanges", exchanges, want)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -652,6 +644,91 @@ try:
         prov = quota.codex(renew=True)
     check("an unrecoverable 401 is tried once", (post.call_count, len(seen)), (1, 1))
     check("...and stays a hard block with the existing error", (prov.available, prov.error), (False, EXPIRED))
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+# 10) Where the renewal writes. A symlinked auth.json is renewed at its target, so the link survives
+#     and the markers sit beside the target; a hard-linked one, or one that is also the refresh
+#     mirror, is left alone, since replacing one name would strand the consumed token under the other.
+tmp = Path(tempfile.mkdtemp())
+try:
+    quota, src, mirror, stale = setup(tmp)
+    target = tmp / "vault" / "auth.json"
+    target.parent.mkdir()
+    src.replace(target)
+    src.symlink_to(target)
+    seen, usage = usage_seen()
+    with rotates_to(jwt(10 * DAY)) as post, usage:
+        quota.codex(renew=True)
+    check("a symlinked source is renewed", post.call_count, 1)
+    check("...the link survives", src.is_symlink(), True)
+    check("...the target holds the rotated token", tokens(target)["refresh_token"], "rt2")
+    check(
+        "...and the markers sit beside the target", (target.parent / ".auth.json.refresh.last-success").exists(), True
+    )
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+tmp = Path(tempfile.mkdtemp())
+try:
+    quota, src, mirror, stale = setup(tmp)
+    os.link(src, tmp / "other-name.json")
+    seen, usage = usage_seen()
+    with rotates_to(jwt(10 * DAY)) as post, usage:
+        quota.codex(renew=True)
+    check("a hard-linked source is not renewed", post.call_count, 0)
+    check("...and keeps its refresh token", tokens(src)["refresh_token"], "operator-refresh")
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+tmp = Path(tempfile.mkdtemp())
+try:
+    quota, src, mirror, stale = setup(tmp)
+    os.environ["TAUCETI_REFRESH_MIRROR"] = str(src)
+    seen, usage = usage_seen()
+    with rotates_to(jwt(10 * DAY)) as post, usage:
+        quota.codex(renew=True)
+    check("a source that is also the refresh mirror is not renewed", post.call_count, 0)
+    check("...and keeps its refresh token", tokens(src)["refresh_token"], "operator-refresh")
+finally:
+    os.environ.pop("TAUCETI_REFRESH_MIRROR", None)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+# 11) A renewing read waits a bounded time for another process's refresh of the same file, then gives
+#     up for this poll without contacting the endpoint.
+tmp = Path(tempfile.mkdtemp())
+try:
+    import subprocess
+
+    quota, src, mirror, stale = setup(tmp)
+    lock_path = src.with_name(".auth.json.refresh.lock")
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl,sys,time; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX); "
+            "print('held',flush=True); time.sleep(30)",
+            str(lock_path),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        check("another process holds the refresh lock", holder.stdout.readline().strip(), "held")
+        seen, usage = usage_seen()
+        began = time.monotonic()
+        with (
+            patch.object(tc.quota, "CODEX_REFRESH_LOCK_WAIT_S", 0.5),
+            rotates_to(jwt(10 * DAY)) as post,
+            usage,
+        ):
+            prov = quota.codex(renew=True)
+        check("the busy lock is given up on, not waited out", time.monotonic() - began < 10, True)
+        check("...without contacting the endpoint", post.call_count, 0)
+        check("...and the source keeps its refresh token", tokens(src)["refresh_token"], "operator-refresh")
+    finally:
+        holder.kill()
+        holder.wait()
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

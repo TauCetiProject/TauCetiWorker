@@ -157,9 +157,12 @@ The Codex CLI renews its login only while it runs, and the pacer reads usage
 before launching it, so an expired access token parks the worker at
 `codex token expired; refresh left to the operator`. `--auto-refresh` does not
 change that. Codex renewal has its own opt-in, `TAUCETI_CODEX_AUTO_REFRESH=1`,
-because the Codex CLI rewrites `auth.json` without taking TauCeti's lock: a
-`codex` session using the same file and the worker can both spend the same
-single-use refresh token, and whichever exchanges second is logged out. Setting
+because nothing serializes the token exchange between the worker and the Codex
+CLI. Codex rereads `auth.json` before it refreshes and after a 401, so a renewal
+the worker has already saved is picked up; but when both start an exchange with
+the same single-use refresh token, the second is refused as a reused token and
+that side needs the new file reread, or a fresh `codex login`, before it works
+again. Neither TauCeti's lock nor Codex's own locks cover the exchange. Setting
 the variable asserts that the worker is the only process that ever renews that
 `auth.json`: no interactive `codex`, no second refresher, and no copy of the
 file on another machine. Give the worker its own `$CODEX_HOME` and Codex login
@@ -189,31 +192,26 @@ leaves it alone when a project `.codex/config.toml` sets another store (or canno
 be read) in any directory the worker starts Codex from, or in any parent of one:
 the checkout, the state directory and the progress-writer and overlap-scan
 directories inside it, and the temporary directory. A stop signal that arrives
-during the exchange takes effect once the new token is saved. The marker,
+between the wait for TauCeti's refresh lock and the save takes effect once the
+new token is saved; the wait is capped at 20 seconds, after which the poll gives
+up and the next one retries. A symlinked `auth.json` is renewed at its target, so
+the link survives; a hard-linked one, or one that is also the
+`$TAUCETI_REFRESH_MIRROR`, is left alone. The marker,
 placeholder and caller rules of the Claude section above apply unchanged.
 
-Two more sources can set the store's default: a workspace's cloud policy, which
-Codex fetches for business, education and enterprise plans, and a
-`config_server` enrolled in a requirements file in `/etc/codex`, which applies to
-any plan. Both sit below the user's `config.toml`, so how the worker treats them
-depends on that file:
-
-- **Set the store explicitly (preferred).** Put
-  `cli_auth_credentials_store = "file"` in the `config.toml` of both the worker's
-  Codex directory and the one that holds the renewed `auth.json` (the same
-  directory unless the worker is isolated). Codex then uses the file whatever
-  those defaults say, and the worker renews on any plan. Only the layers above
-  the user's file still stop it: requirements files and the legacy
-  `managed_config.toml` in `/etc/codex`, managed `com.openai.codex` preferences,
-  and the project `.codex/config.toml` files described above.
-- **Name the plan.** Without that setting the worker renews only plans that
-  Codex fetches no cloud policy for, plus any named in
-  `$TAUCETI_CODEX_REFRESH_PLANS`, and nothing at all while a `config_server` is
-  enrolled. The variable is a comma-separated list of plan names exactly as
-  Codex's tokens carry them, such as `edu_pro`. It is unset by default and
-  changes only the plan rule: it narrows what the opt-in renews and does
-  nothing without `TAUCETI_CODEX_AUTO_REFRESH=1`. A malformed value stops the
-  worker at startup. Set it per worker through the `env` table in `workers.toml`.
+Two more sources can set the store: a workspace's cloud policy, which Codex
+fetches for business, education and enterprise plans, and a `config_server`
+enrolled in a requirements file in `/etc/codex` (directly or through a
+`[gateway]` table), which applies to any plan. Either can supply a default below
+the user's `config.toml` or a requirement above it, and the worker cannot read
+them, so whatever the user's `config.toml` says, the worker renews only plans
+that Codex fetches no cloud policy for, plus any named in
+`$TAUCETI_CODEX_REFRESH_PLANS`, and nothing at all while a configuration server
+is enrolled. The variable is a comma-separated list of plan names exactly as
+Codex's tokens carry them, such as `edu_pro`. It is unset by default and changes
+only the plan rule: it widens what the opt-in renews and does nothing without
+`TAUCETI_CODEX_AUTO_REFRESH=1`. A malformed value stops the worker at startup.
+Set it per worker through the `env` table in `workers.toml`.
 
 Naming a plan asserts that your workspace's policy leaves Codex on the file store
 for this login, which `codex doctor` on the worker's host reports as the auth

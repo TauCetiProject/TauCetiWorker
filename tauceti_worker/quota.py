@@ -95,9 +95,9 @@ CODEX_REQUIREMENT_FILES = (Path("/etc/codex/requirements.toml"), Path("/etc/code
 CODEX_MANAGED_PREFERENCES = Path("/Library/Managed Preferences")
 # The ChatGPT plans for which Codex fetches no cloud policy (0.160.0 `cloud_config_eligible_auth` in
 # codex-rs/cloud-config/src/service.rs; 0.167.1 `ChatGptSource::auth` in .../chatgpt.rs). That policy
-# can default the store below the user's config.toml and is fetched on demand, so unless both Codex
-# directories set the store explicitly, a credential whose plan is neither listed here nor named in
-# $TAUCETI_CODEX_REFRESH_PLANS is never renewed.
+# can set the store, as a default below the user's config.toml or as a requirement above it, and is
+# fetched on demand, so a credential whose plan is neither listed here nor named in
+# $TAUCETI_CODEX_REFRESH_PLANS is never renewed, whatever the user's config.toml says.
 CODEX_NO_CLOUD_POLICY_PLANS = frozenset(
     {
         "free",
@@ -111,6 +111,35 @@ CODEX_NO_CLOUD_POLICY_PLANS = frozenset(
         "self_serve_business_usage_based",
     }
 )
+
+
+# How long a renewing read waits for another TauCeti process's refresh of the same Codex credential
+# before giving up for this poll. Stop signals are held from the wait to the save, so this bounds how
+# long a stop can be delayed.
+CODEX_REFRESH_LOCK_WAIT_S = 20
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return Path(os.path.abspath(a)) == Path(os.path.abspath(b))
+
+
+def _codex_credential_target(path: Path) -> Path | None:
+    """The file a renewal of `path` must rewrite: its final target when it is a symlink, so the link
+    survives and every alias shares one lock and one set of markers. None, with a log line, for a
+    hard-linked file: replacing one name would leave the consumed refresh token under the others,
+    which is why Codex refuses them too. A missing file passes through; the caller finds it unrenewable."""
+    try:
+        target = path.resolve(strict=True)
+        links = os.stat(target).st_nlink
+    except OSError:
+        return path
+    if links > 1:
+        log(f"codex credential: not renewing ({target} is hard-linked; renewing one name would strand the others)")
+        return None
+    return target
 
 
 def codex_auto_refresh(value: str | None) -> bool:
@@ -1280,7 +1309,8 @@ def _codex_managed_preferences() -> bool:
 def _stop_deferred():
     """Hold SIGTERM and SIGINT until the block ends, then deliver them to the handlers they had. The
     token endpoint retires a refresh token when it answers, so an exchange unwound before its write
-    leaves only the consumed one on disk. The exchange is bounded by its 15-second request timeout."""
+    leaves only the consumed one on disk. The wait for the refresh lock is bounded by the caller's lock
+    timeout and each network operation by the request timeout."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -2493,10 +2523,13 @@ class Quota:
         must pass as well as the worker's, each resolved with Codex's administrator layers, and no
         project layer reachable from a directory the worker launches Codex from may set another store.
 
-        A workspace cloud policy or an enrolled `config_server` can also default the store, at a layer
-        below the user's config.toml. When both directories set `file` there explicitly that default
-        cannot apply; otherwise the plan must be one Codex fetches no cloud policy for, or one the
-        operator names, and no configuration server may be enrolled."""
+        A workspace cloud policy or an enrolled `config_server` (directly or through `[gateway]`) can
+        also set the store, as a default or as a requirement that outranks the user's config.toml, so
+        the plan must be one Codex fetches no cloud policy for, or one the operator names, and no
+        configuration server may be enrolled.
+
+        The credential is renewed where it lives: a symlinked auth.json is renewed at its target, as
+        Codex does, and a hard-linked one or one whose mirror is the same file is left alone."""
         try:
             if not codex_auto_refresh(os.environ.get("TAUCETI_CODEX_AUTO_REFRESH")):
                 return False
@@ -2515,13 +2548,21 @@ class Quota:
         except ValueError as e:
             log(f"codex credential: not renewing ({e})")
             return False
-        explicit = all(_codex_store_setting(d / "config.toml") == "file" for d in (codex_dir(self.cfg.home), source))
-        if not explicit:
-            if not plans or not plans <= CODEX_NO_CLOUD_POLICY_PLANS | named:
-                return False
-            if any("config_server" in _as_dict(_codex_toml(path)) for path in CODEX_REQUIREMENT_FILES):
-                return False
-        prov = credential_refresh.provider("codex", credentials=source / "auth.json")
+        if not plans or not plans <= CODEX_NO_CLOUD_POLICY_PLANS | named:
+            return False
+        if any(
+            key in _as_dict(_codex_toml(path))
+            for path in CODEX_REQUIREMENT_FILES
+            for key in ("config_server", "gateway")
+        ):
+            return False
+        credentials = _codex_credential_target(source / "auth.json")
+        if credentials is None:
+            return False
+        prov = credential_refresh.provider("codex", credentials=credentials)
+        if prov.mirror is not None and _same_file(prov.mirror, credentials):
+            log(f"codex credential: not renewing ({credentials} is also the refresh mirror)")
+            return False
         if not credential_refresh.renewable(prov):
             return False
         if not force:
@@ -2535,6 +2576,7 @@ class Quota:
                     CODEX_REFRESH_SKEW_S,
                     force=force,
                     attempt_interval_seconds=CODEX_REFRESH_RETRY_S,
+                    lock_timeout_seconds=CODEX_REFRESH_LOCK_WAIT_S,
                 )
         except (OSError, RuntimeError, ValueError) as e:
             log(f"codex credential: refresh failed ({e}) — codex stays unavailable until it is renewed")
