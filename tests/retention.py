@@ -1081,6 +1081,8 @@ class Retention(unittest.TestCase):
         outside = self.root / "outside"
         outside.mkdir(exist_ok=True)
         (outside / "keep.txt").write_text("keep")
+        if plumbing:
+            (clone / ".git" / retention.ARCHIVE_SYNC_LOCK).touch()  # a lock-aware sync ran here
         if not (clone / "records" / "linked").is_symlink():
             (clone / "records" / "linked").symlink_to(outside)
         archive = self.state / "refs/review-engine/runner/archive.py"
@@ -1117,6 +1119,15 @@ class Retention(unittest.TestCase):
             )
         self.assertTrue((clone / ".git/index").exists())
         pinned.write_text((self.state / "refs/review-engine/runner/archive.py").read_text())
+        # No lock file yet: no lock-aware sync has run on this clone, so it is left alone.
+        (clone / ".git" / retention.ARCHIVE_SYNC_LOCK).unlink()
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.remove_review_data_trees(
+                [self.cfg], retention.fresh_report(), allowance=retention.TreeRemoval(100)
+            )
+        self.assertTrue((clone / ".git/index").exists())
+        self.assertFalse((clone / ".git" / retention.ARCHIVE_SYNC_LOCK).exists())
+        (clone / ".git" / retention.ARCHIVE_SYNC_LOCK).touch()
         total = len(self.tree_left(clone))
         # In use: kept.
         inventory = [("4242", None, "4242", [str(clone / "records/rounds/1/a.json")])]

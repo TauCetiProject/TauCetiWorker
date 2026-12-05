@@ -572,7 +572,8 @@ def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allow
             index = clone / ".git" / "index"
             if not index.exists() and all(p.name == ".git" for p in clone.iterdir()):
                 continue  # Already without a working tree.
-            if not engine_syncs_without_tree(cfg):
+            # Only a lock-aware sync creates the lock file: without one, no such engine syncs here yet.
+            if not engine_syncs_without_tree(cfg) or not (clone / ".git" / ARCHIVE_SYNC_LOCK).is_file():
                 note(report, "protected", f"{clone}: the review engine still checks out a working tree")
                 continue
             mounts = mount_points()
@@ -610,7 +611,7 @@ def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allow
 @contextlib.contextmanager
 def sync_lock(path):
     """The archive sync's exclusive flock, without waiting (BlockingIOError while a sync holds it)."""
-    with path.open("a+") as stream:
+    with path.open("r") as stream:  # never created here: its presence is the engine's evidence
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
 

@@ -73,6 +73,12 @@ def register_worker_paths(db, worker):
 
 def archive_fetch(root):
     """Read existing Git metadata, without fetching or starting Git."""
+    state = archive_state(root)
+    return None if state is None else state[0]
+
+
+def archive_state(root):
+    """(fetch time, the commit HEAD names) once HEAD matches what was fetched or pushed, or None."""
     try:
         git = root / ".git"
         if git.is_file():
@@ -110,7 +116,7 @@ def archive_fetch(root):
             return None
         if head != fetched and head != remote_head:
             return None  # A fetch/reset/push is still in progress.
-        return fetch.stat().st_mtime
+        return fetch.stat().st_mtime, head
     except (OSError, ValueError, IndexError, StopIteration):
         return None
 
@@ -122,8 +128,9 @@ class GitObjects:
     raises `TimeoutError`, which leaves the scan incomplete like any other interrupted read.
     """
 
-    def __init__(self, clone):
+    def __init__(self, clone, commit):
         self.clone = clone
+        self.commit = commit  # the commit `archive_state` validated: never a later, unpushed tip
         self.process = None
 
     def _start(self):
@@ -369,10 +376,12 @@ def prepare_reviews(db, now, priority=()):
     if explicit := os.environ.get("TAUCETI_ACTIVITY_REVIEW_ARCHIVES"):
         roots = {root: full for root, full in roots.items() if not full}
         roots.update((Path(p).expanduser(), True) for p in explicit.split(os.pathsep) if p)
-    fetched, snapshots = 0, []
+    fetched, snapshots, heads = 0, [], {}
     for root, full in roots.items():
         stamp = archive_fetch(root) if full else None
         if stamp is not None:
+            state = archive_state(root)
+            heads[root] = state[1] if state is not None and state[0] == stamp else None
             snapshots.append((stamp, root))
             fetched = max(fetched, stamp)
             prior = db.execute("SELECT fetched FROM review_archive_sources WHERE path=?", (str(root),)).fetchone()
@@ -387,8 +396,10 @@ def prepare_reviews(db, now, priority=()):
     if snapshots:
         fresh = max(snapshots)[1]
         selected.add(fresh)
-        if git_backed(fresh):
-            objects[fresh / "records" / "rounds"] = GitObjects(fresh)
+        if git_backed(fresh) and heads.get(fresh):
+            objects[fresh / "records" / "rounds"] = GitObjects(fresh, heads[fresh])
+        elif git_backed(fresh):
+            return  # HEAD moved since it was validated: read it on a later pass, never its files.
     roots = sorted({p / "records" / "rounds" for p in selected if (p / "records" / "rounds").is_dir()} | set(objects))
     if not roots:
         return
@@ -406,7 +417,7 @@ def _listing(root, number, objects, commits, deadline):
     object that cannot be read raises and decides nothing."""
     reader = objects[root]
     if root not in commits:
-        head = reader.get("HEAD^{commit}", deadline)
+        head = reader.get(f"{reader.commit}^{{commit}}", deadline)
         if head is None or head[1] != "commit" or not head[2].startswith(b"tree "):
             raise ValueError("the clone's HEAD is not a commit")  # never read as an empty archive
         commits[root] = head[2].split(b"\n", 1)[0].split()[1].decode()
@@ -480,8 +491,13 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
                     except FileNotFoundError:
                         stamp = None
                 fingerprints.append([str(root), stamp])
-        except (OSError, ValueError, TimeoutError):
+        except (OSError, TimeoutError):
             break  # The clone's objects could not be read in time: nothing is decided this pass.
+        except ValueError:
+            # An unreadable object: this PR waits for a later pass, the others go on.
+            db.execute("UPDATE review_archive_checks SET checked=? WHERE repo=? AND number=?", (now, repo, number))
+            db.execute("INSERT OR IGNORE INTO review_archive_checks VALUES (?,?,?,0,'')", (repo, number, now))
+            continue
         fingerprint = json.dumps(fingerprints)
         prior = db.execute(
             "SELECT complete,fingerprint,checked FROM review_archive_checks WHERE repo=? AND number=?", (repo, number)

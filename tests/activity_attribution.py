@@ -377,7 +377,9 @@ class AttributionTests(unittest.TestCase):
         self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
         attr.prepare_reviews(self.db, self.now + 301)
         self.assertEqual(self.archive_count(1), expected[1])
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_archive_checks WHERE complete").fetchone()[0], 0)
+        rows = dict(self.db.execute("SELECT number, complete FROM review_archive_checks"))
+        self.assertEqual(rows[1], 0)
+        self.assertEqual(rows[2], 1, "the unreadable PR defers only itself")
 
     def test_a_clone_missing_its_object_store_decides_nothing(self):
         self.example()
@@ -392,12 +394,33 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_archive_checks WHERE complete").fetchone()[0], 0)
 
+    def test_records_come_from_the_validated_commit_not_a_later_local_tip(self):
+        self.example()
+        self.prepare()
+        expected = {n: self.archive_count(n) for n in (1, 2)}
+        self.treeless_archive()
+        validated = attr.archive_state(self.root / "archive")[1]
+        directory = self.root / "archive" / "records" / "rounds" / "1"
+        directory.mkdir(parents=True)
+        row = dict(repo=REPO, pr=1, arm="production", run_ids=["1-run-unpushed"])
+        row["ts"] = datetime.fromtimestamp(self.now - 190, UTC).isoformat()
+        (directory / "unpushed.json").write_text(json.dumps(row))
+        self.git_archive("read-tree", "HEAD")
+        self.git_archive("add", "--ignore-removal", "records")
+        self.git_archive("commit", "-q", "-m", "unpushed")
+        tip = self.git_archive("rev-parse", "HEAD")
+        self.assertNotEqual(tip, validated)
+        with patch.object(attr, "archive_state", return_value=(self.now, validated)):
+            self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
+            attr.prepare_reviews(self.db, self.now + 301)
+        self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
+
     def test_an_oversized_record_is_never_buffered(self):
         self.example()
         directory = self.root / "archive" / "records" / "rounds" / "1"
         (directory / "huge.json").write_text(json.dumps(dict(pad="x" * 4096)))
         self.treeless_archive()
-        reader = attr.GitObjects(self.root / "archive")
+        reader = attr.GitObjects(self.root / "archive", None)
         self.addCleanup(reader.close)
         oid = self.git_archive("rev-parse", "HEAD:records/rounds/1/huge.json")
         deadline = attr.time.monotonic() + 30
