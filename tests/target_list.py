@@ -300,7 +300,7 @@ class Selection(unittest.TestCase):
             ("auto", ["MeasureTheory"], "every area with an eligible item is in --roadmap-skip: MeasureTheory"),
             ("Topology", [], r"in Topology \(no open items\)"),
         ):
-            with self.assertRaisesRegex(tc.NoProgress, why):
+            with self.assertRaisesRegex(tc.NoEligibleTarget, why):
                 t.candidates(self.listed, only, skip)
 
     def test_file_order_within_an_area(self):
@@ -471,8 +471,9 @@ class Round(unittest.TestCase):
         self.claims.begin_target_work.side_effect = None
         self.claims.begin_target_work.reset_mock(return_value=True)
         self.claims.begin_target_work.return_value = 1
-        with self.assertRaisesRegex(tc.NoProgress, r"none of the 8 eligible target\(s\) of targets.md tried"):
+        with self.assertRaisesRegex(tc.NoProgress, r"none of the 8 eligible target\(s\) of targets.md tried") as scan:
             self.author()
+        self.assertNotIsInstance(scan.exception, tc.NoEligibleTarget)
         self.assertEqual(self.claims.begin_target_work.call_count, work.MAX_TARGET_TRIES)
 
     def test_an_item_that_landed_long_ago_is_not_assigned_again(self):
@@ -484,15 +485,16 @@ class Round(unittest.TestCase):
         self.claims.begin_target_work.assert_called_once_with("Algebra", "new")
 
     def test_nothing_is_authored_without_an_eligible_item_or_a_live_view(self):
-        with self.assertRaisesRegex(tc.NoProgress, "offers nothing to author in Probability"):
+        with self.assertRaisesRegex(tc.NoEligibleTarget, "offers nothing to author in Probability"):
             self.author("Probability")
 
         def unreadable():
             raise tc.GitHubError("HTTP 504")
 
         self.w.gh.open_prs = unreadable
-        with self.assertRaisesRegex(tc.NoProgress, "cannot read pull requests for the target list"):
+        with self.assertRaisesRegex(tc.NoProgress, "cannot read pull requests for the target list") as read:
             self.author()
+        self.assertNotIsInstance(read.exception, tc.NoEligibleTarget)
         self.assertEqual(self.prompts, [])
         self.claims.begin_target_work.assert_not_called()
 
