@@ -250,6 +250,37 @@ class Prune(unittest.TestCase):
         self.assertIn("mapping_cursor", report)
         self.assertLess(report["mapping_cursor"], key(8) + ".json")
 
+    def test_an_artifact_linked_recently_is_kept(self):
+        self.revision("a" * 40, [1], age=DAY)
+        old = self.store / "artifacts" / ("e" * 16 + ".olean")
+        source = self.root / "pool-object"
+        source.write_bytes(b"x")
+        os.utime(source, (time.time() - 3 * DAY, time.time() - 3 * DAY))
+        os.link(source, old)  # an old file, linked into the store just now (its ctime is now)
+        with contextlib.redirect_stdout(io.StringIO()):
+            report = lake_prune.prune(self.state, self.env, now=time.time())
+        self.assertEqual(report["artifacts_deleted"], 0)
+        self.assertTrue(old.exists())
+        self.assertTrue(source.exists())
+
+    def test_the_artifact_phase_resumes_after_a_stop(self):
+        self.revision("a" * 40, [1], age=DAY)
+        for n in range(2, 6):
+            for name in names(outputs(n)):
+                path = self.store / "artifacts" / name
+                path.write_bytes(b"x")
+                os.utime(path, (NOW - DAY, NOW - DAY))
+        report = self.prune(TAUCETI_LAKE_PRUNE_PER_PASS="5")
+        self.assertEqual(report["artifacts_deleted"], 5)
+        self.assertTrue(report["artifacts_pending"])
+        cursor = report["artifact_cursor"]
+        report = self.prune(TAUCETI_LAKE_PRUNE_PER_PASS="5")
+        self.assertEqual(report["artifacts_deleted"], 5)
+        self.assertGreater(report["artifact_cursor"], cursor)
+        while self.prune(TAUCETI_LAKE_PRUNE_PER_PASS="5").get("incomplete"):
+            pass
+        self.assertEqual(list((self.store / "artifacts").iterdir()), [])
+
     def test_a_failed_revision_walk_skips_the_pass(self):
         self.revision("a" * 40, [1], age=DAY)
         (self.checkout / ".git").mkdir()

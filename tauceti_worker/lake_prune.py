@@ -24,8 +24,10 @@ that wants it hydrates it again from the pool, or Lake rebuilds the module. Then
 is left to delete and at most every `ARTIFACT_HOURS`, artifacts are deleted that no remaining
 mapping (of any package) and no tree output names, unless linked or changed within `GRACE`.
 
-Both phases share a budget of `PER_PASS` unlinks and `BUDGET_S` seconds per pass, and stop at the
-next check once the next round wants the tree. After a pass that left nothing to delete, passes
+Both phases share `PER_PASS` unlinks per pass; each gets `BUDGET_S` seconds of deleting, counted
+after it has listed its directory (reading what to keep is bounded by the trees, not by time).
+Everything stops at the next check once the next round wants the tree, and each scan resumes
+after the last name it examined. After a pass that left nothing to delete, passes
 rest for `REST_MIN` minutes. Only the default store under the worker's own home
 is pruned, never an operator-supplied `LAKE_CACHE_DIR`. `TAUCETI_LAKE_PRUNE=0` turns it off.
 """
