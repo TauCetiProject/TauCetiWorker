@@ -123,10 +123,12 @@ class Budget:
     def remaining(self):
         return max(0.0, self.deadline - time.monotonic())
 
-    def check(self, *, now=False):
-        """Raise once the round wants the tree or the time is up (cheaply, every few calls)."""
+    def check(self, *, now=False, timed=True):
+        """Raise once the round wants the tree or (if `timed`) the time is up, every few calls."""
         self.checks += 1
-        if (now or self.checks % CHECK_EVERY == 1) and (self.stop() or time.monotonic() >= self.deadline):
+        if (now or (self.checks - 1) % CHECK_EVERY == 0) and (
+            self.stop() or (timed and time.monotonic() >= self.deadline)
+        ):
             raise Stopped
 
 
@@ -134,30 +136,38 @@ def scan(directory, valid, cursor, budget, decide, deleted):
     """Visit `directory`'s valid names in sorted order, from just after `cursor` to the last name.
 
     `decide(name)` returns `(path, info)` to delete, or None; `deleted(info)` follows each unlink.
-    Returns `(done, cursor)`: done once the scan reached the last name, which completes a cycle that
-    earlier passes may have begun (the next one starts from the first name again); otherwise the
-    last name visited, where the next pass resumes, so a pass that runs out of time or unlinks
-    still moves the cycle forward.
+    Returns `(done, cursor, count)`: done once the scan reached the last name, which completes a
+    cycle that earlier passes may have begun (the next one starts from the first name again);
+    otherwise the last name visited, where the next pass resumes, so a pass that runs out of time
+    or unlinks still moves the cycle forward. `count` is how many valid names the listing held.
+    Listing stops for the next round but not for the time limit, which bounds only deleting.
     """
+    names = []
     with os.scandir(directory) as entries:
-        names = sorted(e.name for e in entries if valid(e.name))
+        for entry in entries:
+            budget.check(timed=False)
+            if valid(entry.name):
+                names.append(entry.name)
+    names.sort()
     start = bisect.bisect_right(names, cursor) if cursor else 0
     last = cursor
     for name in names[start:]:
         try:
             budget.check()
         except Stopped:
-            return False, last
+            if budget.stop():
+                raise
+            return False, last, len(names)
         target = decide(name)
         if target is not None:
             if budget.spent():
-                return False, last
+                return False, last, len(names)
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(target[0])  # Our worker's own Lake store, under its build-tree lock.
                 budget.used += 1
                 deleted(target[1])
         last = name
-    return True, None
+    return True, None, len(names)
 
 
 def traced(lakes, budget):
@@ -242,10 +252,9 @@ def prune_mappings(outputs, keep, budget, report, *, now, grace, local_age, curs
     def valid(name):
         return name.endswith(".json") and bool(expanded_cache.HASH.fullmatch(name[:-5]))
 
-    done, cursor = scan(outputs, valid, cursor, budget, decide, deleted)
+    done, cursor, count = scan(outputs, valid, cursor, budget, decide, deleted)
     report["mappings_examined"] = listed
-    with contextlib.suppress(OSError), os.scandir(outputs) as entries:
-        report["mappings_left"] = sum(1 for e in entries if valid(e.name))  # names only, no inodes
+    report["mappings_left"] = count - report["mappings_deleted"]
     return done, cursor
 
 
@@ -292,7 +301,8 @@ def prune_artifacts(store, keep, budget, report, *, now, grace, cursor=None):
             report["artifact_inodes_freed"] += 1
 
     valid = lambda name: bool(expanded_cache.ARTIFACT.fullmatch(name))  # noqa: E731
-    return scan(artifacts, valid, cursor, budget, decide, deleted)
+    done, cursor, _ = scan(artifacts, valid, cursor, budget, decide, deleted)
+    return done, cursor
 
 
 def prune(state, env, *, stop=lambda: False, now=None, requested=()):
@@ -341,10 +351,10 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
     for checkout, lake in found:
         if interrupted(lake):
             report["skipped"] = f"the last round on {lake} was interrupted"
-            return _finish(state, report, started)
+            return _finish(state, _carry(report, previous), started)
         if busy := sorted(set(writers(checkout)) | set(writers(lake))):
             report["skipped"] = f"Lake or Lean processes {busy} name {checkout}"
-            return _finish(state, report, started)
+            return _finish(state, _carry(report, previous), started)
     try:
         keys, traced_names = traced([lake for _, lake in found], budget)
         try:
@@ -353,10 +363,10 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
             report["skipped"] = (
                 f"a revision walk failed ({type(error).__name__}): the next preparation's inputs are unknown"
             )
-            return _finish(state, report, started)
+            return _finish(state, _carry(report, previous), started)
         if revision_keys is None:
             report["skipped"] = "no pool revision index: the next preparation's inputs are unknown"
-            return _finish(state, report, started)
+            return _finish(state, _carry(report, previous), started)
         report["kept_traced"], report["kept_revisions"] = len(keys), len(revision_keys)
         budget.restart()
         cursor = previous.get("mapping_cursor")
@@ -409,15 +419,19 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
     except Stopped:
         report["stopped"] = True
         report["incomplete"] = True
-        for name in ("mapping_cursor", "artifact_cursor", "artifacts_pending"):
-            if previous.get(name) and name not in report:
-                report[name] = previous[name]
+        _carry(report, previous)
     except OSError as error:
         report["error"] = f"{type(error).__name__}: {error}"
-        for name in ("mapping_cursor", "artifact_cursor", "artifacts_pending"):
-            if previous.get(name) and name not in report:
-                report[name] = previous[name]
+        _carry(report, previous)
     return _finish(state, report, started)
+
+
+def _carry(report, previous):
+    """Keep the saved progress of a pass that did not get to (or through) its scans."""
+    for name in ("mapping_cursor", "artifact_cursor", "artifacts_pending"):
+        if previous.get(name) and name not in report:
+            report[name] = previous[name]
+    return report
 
 
 def _finish(state, report, started):

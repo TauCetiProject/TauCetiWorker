@@ -206,6 +206,34 @@ class Prune(unittest.TestCase):
         self.assertGreater(len(reports), 1)  # no single pass had the time
         self.assertEqual(self.left(), [key(n) for n in range(1, 4)])
 
+    def test_a_skipped_pass_keeps_the_saved_progress(self):
+        self.revision("a" * 40, range(1, 6), age=DAY)
+        for n in range(1, 9):
+            self.mapping(n)
+        self.prune(TAUCETI_LAKE_PRUNE_PER_PASS="1")
+        marker = self.checkout / ".lake/.tauceti-round-in-progress"
+        marker.touch()
+        self.assertIn("interrupted", self.prune()["skipped"])
+        marker.unlink()
+        saved = json.loads((self.state / lake_prune.STATE).read_text())
+        self.assertEqual(saved["mapping_cursor"], key(6) + ".json")
+
+    def test_a_round_wanting_the_tree_stops_the_listing_too(self):
+        self.revision("a" * 40, [1], age=DAY)
+        for n in range(2, 6):
+            self.mapping(n)
+        calls = []
+
+        def stop():
+            calls.append(1)
+            return len(calls) > 2  # after reading what to keep
+
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(lake_prune, "CHECK_EVERY", 1):
+            report = lake_prune.prune(self.state, self.env, stop=stop, now=NOW)
+        self.assertTrue(report.get("stopped"), (report, len(calls)))
+        self.assertNotIn("mapping_cursor", report)
+        self.assertEqual(self.left(), [key(n) for n in range(2, 6)])
+
     def test_a_failed_revision_walk_skips_the_pass(self):
         self.revision("a" * 40, [1], age=DAY)
         (self.checkout / ".git").mkdir()
