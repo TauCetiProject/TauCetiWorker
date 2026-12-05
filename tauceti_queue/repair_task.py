@@ -4924,6 +4924,11 @@ def serve(
 
     require_task_execution(cfg=cfg)
     admin = admin or AdminCheck(cfg)
+    # This worker's lease in the host-wide Lean job budget, idle until it claims: another worker's
+    # critical prepare boosts only once every worker holds one (``repair_lean_budget.grant``).
+    lean_budget_root = repair_lean_budget.directory()
+    if lean_budget_root is not None and repair_sandbox.lean_jobs():
+        repair_lean_budget.register(lean_budget_root)
     summary: dict = {
         "schema": HEARTBEAT_SCHEMA,
         "pid": os.getpid(),

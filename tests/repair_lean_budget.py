@@ -73,6 +73,17 @@ class Grant(unittest.TestCase):
         self.assertEqual(self.grant(True, []), 16)
         self.assertEqual(self.grant(True, [IDLE]), 16, "a worker on older code may be building unseen")
 
+    def test_a_running_boost_is_honoured_after_boosting_stops(self):
+        for critical_jobs, host_jobs in ((0, 48), (16, 48), (32, 0)):
+            self.assertEqual(
+                self.grant(False, [{"critical": True, "jobs": 32}], critical_jobs=critical_jobs, host_jobs=host_jobs), 8
+            )
+            self.assertEqual(
+                self.grant(False, [{"critical": True, "jobs": None}], critical_jobs=critical_jobs, host_jobs=host_jobs),
+                16,
+                "no boost to come while boosting is off",
+            )
+
     def test_the_others_share_what_the_boost_leaves(self):
         self.assertEqual(self.grant(False, []), 16)
         self.assertEqual(self.grant(False, [{"critical": False, "jobs": 16}]), 16)
@@ -369,9 +380,54 @@ class Leases(unittest.TestCase):
         rebase = SimpleNamespace(kind="rebase_conflict", extra={budget.EXTRA_KEY: task().extra[budget.EXTRA_KEY]})
         with self.lease(rebase, critical=False):
             self.assertEqual(repair_lookahead.plan(cfg, rebase, {}), (4, 1))
-            budget.reserve_helpers(4)
-            self.assertEqual(self.own()["jobs"], 8 + 4)
+            self.assertEqual(self.own()["jobs"], 8 + 4, "reserved with the serial grant")
+            with patch.object(budget.Lease, "_publish", side_effect=OSError("disk full")):
+                self.assertEqual(repair_lookahead.plan(cfg, rebase, {}), (1, 1))
         self.assertEqual(repair_lookahead.plan(cfg, rebase, {}), (8, 1), "without a lease, as before")
+
+    def test_a_fallback_keeps_the_others_narrow_while_its_compilers_drain(self):
+        self.other(101, critical=True, jobs=32)
+        (self.root / budget.FALLBACK_FILE).write_text(json.dumps({"until": time.time() + 600, "reason": "x"}))
+        with self.lease(critical=False):
+            self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "8"})
+
+    def test_a_failed_narrowing_is_retried(self):
+        self.idle_others()
+        with self.lease(critical=True) as lease:
+            slots = Path(budget.build_env(16)[budget.SLOTS_VARIABLE])
+            with patch.object(budget, "_write_json_text", side_effect=OSError("read-only")):
+                lease.check(dict(TIGHT))
+            self.assertEqual((slots / budget.LIMIT_FILE).read_text().strip(), "32")
+            lease.check(dict(ROOMY))
+            self.assertEqual((slots / budget.LIMIT_FILE).read_text().strip(), "16")
+
+    def test_either_missing_memory_figure_ends_the_boost(self):
+        self.idle_others()
+        with self.lease(critical=True) as lease:
+            slots = Path(budget.build_env(16)[budget.SLOTS_VARIABLE])
+            for _ in range(budget.UNREAD_SAMPLES):
+                lease.check({**ROOMY, "pressure10": None})
+            self.assertEqual((slots / budget.LIMIT_FILE).read_text().strip(), "16")
+
+    def test_the_watch_narrows_when_the_others_reservations_are_unknown(self):
+        self.idle_others()
+        with self.lease(critical=True) as lease:
+            slots = Path(budget.build_env(16)[budget.SLOTS_VARIABLE])
+            with patch.object(budget, "allocation", side_effect=OSError("no lock")):
+                lease.check(dict(ROOMY))
+            self.assertEqual((slots / budget.LIMIT_FILE).read_text().strip(), "16")
+
+    def test_a_worker_that_cannot_publish_its_task_gives_its_lease_up(self):
+        with patch.object(budget.Lease, "_publish", side_effect=OSError("disk full")), self.lease(critical=False):
+            self.assertFalse((self.root / f"worker-{os.getpid()}.lock").exists())
+            self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "16"})
+
+    def test_group_runners_take_the_tasks_share(self):
+        self.other(101, critical=True, jobs=32)
+        with self.lease(critical=False):
+            env = budget.child_env({"PATH": "/usr/bin"})
+        self.assertEqual(env[repair_sandbox.LEAN_JOBS_VARIABLE], "8")
+        self.assertEqual(budget.child_env({"PATH": "/usr/bin"}), {"PATH": "/usr/bin"}, "no lease: unchanged")
 
     def test_the_agent_environment_takes_the_share(self):
         self.other(101, critical=True, jobs=32)

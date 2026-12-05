@@ -309,26 +309,31 @@ def grant(base: int, critical: bool, critical_jobs: int, host_jobs: int, leases:
     Another task, while a critical lease holds more than ``base`` (or has not said yet), gets
     ``(host_jobs - that) // OTHER_WORKERS``, no more than what the budget has left, at least
     ``MIN_SHARE`` and at most ``base``."""
-    if critical_jobs <= base or host_jobs <= 0:
-        return base
     held = [lease.get("jobs") for lease in leases]
     if critical:
         if (
-            not memory_ok
+            critical_jobs <= base
+            or host_jobs <= 0
+            or not memory_ok
             or len(leases) < OTHER_WORKERS
             or any(jobs is None for jobs in held)
             or any(lease.get("critical") and lease["jobs"] > base for lease in leases)
         ):
             return base
         return min(critical_jobs, max(base, host_jobs - sum(held)))
+    # A boost already granted is honoured while its compilers run, whether boosting is still on or not:
+    # the budget then is today's three builds at the cap. A critical lease that has not built yet
+    # (None) counts as a boost to come only while boosting is on.
+    pending = critical_jobs if critical_jobs > base and host_jobs > 0 else base
+    host_jobs = host_jobs if host_jobs > 0 else base * (OTHER_WORKERS + 1)
     boosts = [
-        critical_jobs if lease.get("jobs") is None else lease["jobs"]
+        pending if lease.get("jobs") is None else lease["jobs"]
         for lease in leases
-        if lease.get("critical") and (lease.get("jobs") is None or lease["jobs"] > base)
+        if lease.get("critical") and (lease.get("jobs") is None and pending > base or (lease.get("jobs") or 0) > base)
     ]
     if not boosts:
         return base
-    left = host_jobs - sum(critical_jobs if jobs is None else jobs for jobs in held)
+    left = host_jobs - sum(pending if jobs is None else jobs for jobs in held)
     share = min((host_jobs - max(boosts)) // OTHER_WORKERS, left)
     return max(1, min(base, max(MIN_SHARE, share)))
 
@@ -376,7 +381,10 @@ class Lease:
                     self._publish()
                 self.active = True
             except OSError as error:
+                # Without its reservation this worker would count as idle beside a boost: give the lease
+                # up, so no other worker boosts until it registers again (its next task).
                 _say(f"no host-wide Lean job budget for this task: {error}")
+                unregister(self.root)
         with _LOCK:
             _ACTIVE = self
         if self.active and self.watch:
@@ -430,11 +438,16 @@ class Lease:
         )
 
     def _decide(self) -> int:
+        """The grant (`grant`) under the allocation lock. Boosting off, a fallback or unreadable memory
+        stop new boosts only; another task still honours a boost whose compilers may be running."""
         base = self.base or 0
         critical_jobs, host_jobs = settings(self.task)
-        if critical_jobs <= base or host_jobs <= 0:
-            return base
-        if self.fallback is not None or fallback_active(self.root) is not None:
+        if self.critical and (
+            critical_jobs <= base
+            or host_jobs <= 0
+            or self.fallback is not None
+            or fallback_active(self.root) is not None
+        ):
             return base
         sample = memory_sample() if self.critical else {}
         jobs = grant(
@@ -474,19 +487,34 @@ class Lease:
                         jobs = min(jobs, base)
             except OSError as error:
                 _say(f"no allocation lock: {error}")
-                jobs = base
+                jobs = min(base, self.jobs + self.helpers or base)
             self.grants.append(jobs)
             return jobs
 
-    def reserve_helpers(self, jobs: int) -> None:
-        """Add the task's lookahead helpers' Lean jobs to its reservation."""
-        if not self.active:
-            return
+    def plan_lookahead(self, per_build: int, budget: int, split) -> tuple[int, int]:
+        """A rebase task's lookahead plan, decided with its serial build's grant and reserved in one
+        allocation: ``split(per_build, budget)`` gives ``(helpers, jobs)``; a narrowed serial grant
+        shrinks the budget in proportion. When the reservation cannot be published: one helper at one
+        job."""
         with self._lock:
-            self.helpers = max(self.helpers, jobs)
-            with contextlib.suppress(OSError):
+            try:
                 with allocation(self.root):
-                    self._publish()
+                    granted = per_build if self.critical else min(per_build, self._decide())
+                    if granted < per_build:
+                        budget = max(granted + 1, budget * granted // per_build)
+                    helpers, jobs = split(granted, budget)
+                    previous = self.jobs, self.helpers
+                    self.jobs = max(self.jobs, granted)
+                    self.helpers = max(self.helpers, helpers * jobs)
+                    try:
+                        self._publish()
+                    except OSError:
+                        self.jobs, self.helpers = previous
+                        raise
+                    return helpers, jobs
+            except OSError as error:
+                _say(f"cannot reserve the lookahead helpers' Lean jobs: {error}")
+                return 1, 1
 
     def _slots(self, jobs: int) -> bool:
         """Create the slot files up to ``jobs`` and set the limit; False when they cannot be made."""
@@ -558,8 +586,11 @@ class Lease:
             self.lowest_available = min(self.lowest_available or sample["available"], sample["available"])
         if sample.get("pressure10") is not None:
             self.highest_pressure = max(self.highest_pressure or 0.0, sample["pressure10"])
-        self.unread = self.unread + 1 if sample.get("available") is None and sample.get("pressure10") is None else 0
-        if self.fallback is not None or self.limit is None:
+        self.unread = self.unread + 1 if sample.get("available") is None or sample.get("pressure10") is None else 0
+        if self.limit is None:
+            return
+        if self.fallback is not None:
+            self._narrow(self.base)  # again, when the first write failed
             return
         reason = tight(sample)
         if reason is not None:
@@ -577,9 +608,11 @@ class Lease:
             try:
                 with allocation(self.root):
                     held = [lease.get("jobs") for lease in others(self.root, self.pid)]
-            except OSError:
-                return
+            except OSError as error:
+                held = [None]
+                _say(f"no allocation lock for the watch: {error}")
             if any(jobs is None for jobs in held):
+                self._narrow(base)  # the others' reservations are unknown: no wider than the cap
                 return
             self._narrow(min(critical_jobs, max(base, host_jobs - sum(held))))
 
@@ -613,19 +646,24 @@ def build_env(jobs: int, *, boost: bool = True) -> dict[str, str]:
     return lease.build_env(jobs)
 
 
-def narrowed(per_build: int | None) -> int | None:
-    """This task's grant for a build at ``per_build`` when it is narrower (another task boosts), else
-    ``per_build``: what a lookahead plan scales the task's budget by."""
+def plan_lookahead(per_build: int, budget: int, split) -> tuple[int, int]:
+    """``split(per_build, budget)``, through this process's lease when it has one (``Lease.plan_lookahead``)."""
     lease = active()
-    if per_build is None or lease is None or not lease.active or lease.critical or per_build != lease.base:
-        return per_build
-    return min(per_build, lease.grant())
+    if lease is None or not lease.active or per_build != lease.base:
+        return split(per_build, budget)
+    return lease.plan_lookahead(per_build, budget, split)
 
 
-def reserve_helpers(jobs: int) -> None:
-    lease = active()
-    if lease is not None:
-        lease.reserve_helpers(jobs)
+def child_env(env: dict) -> dict:
+    """``env`` for a child process that runs this task's agents (``repair_parallel``'s group runners):
+    the task's narrower share as its Lean job cap, since the child holds no lease of its own."""
+    from tauceti_queue import repair_sandbox
+
+    jobs = repair_sandbox.lean_jobs(env)
+    share = agent_jobs(jobs)
+    if jobs is None or share is None or share >= jobs:
+        return env
+    return {**env, repair_sandbox.LEAN_JOBS_VARIABLE: str(share)}
 
 
 def agent_jobs(jobs: int | None) -> int | None:

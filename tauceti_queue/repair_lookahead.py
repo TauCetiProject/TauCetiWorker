@@ -110,15 +110,16 @@ def plan(cfg, task, env: dict | None = None) -> tuple[int, int | None]:
     budget = repair_sandbox.lean_job_budget(env)
     if per_build is None or budget is None:
         return helpers, per_build
-    # While another worker's critical prepare builds wider (``repair_lean_budget``), this task's serial
-    # build is narrowed, and its whole budget shrinks in proportion.
-    narrowed = repair_lean_budget.narrowed(per_build)
-    if narrowed is not None and narrowed < per_build:
-        budget = max(narrowed + 1, budget * narrowed // per_build)
-        per_build = narrowed
-    share = max(1, budget - per_build)
-    helpers = min(helpers, share)
-    return helpers, max(1, min(per_build, share // helpers))
+
+    def split(per_build: int, budget: int) -> tuple[int, int]:
+        share = max(1, budget - per_build)
+        count = min(helpers, share)
+        return count, max(1, min(per_build, share // count))
+
+    # Within the host-wide budget (``repair_lean_budget``): while another worker's critical prepare
+    # builds wider this task's serial build is narrowed and its budget shrinks in proportion, and the
+    # helpers' jobs are reserved with the serial grant in one allocation.
+    return repair_lean_budget.plan_lookahead(per_build, budget, split)
 
 
 def helper_count(cfg, task, env: dict | None = None) -> int:
@@ -168,8 +169,6 @@ class Lookahead:
             if env_lake is not None:
                 self.helper_env_lake = {**env_lake, repair_sandbox.LEAN_JOBS_VARIABLE: str(jobs)}
         log(f"lookahead: {helpers} helper(s), {jobs or 'uncapped'} Lean job(s) per helper build")
-        if jobs is not None:
-            repair_lean_budget.reserve_helpers(helpers * jobs)
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=helpers, thread_name_prefix="lookahead")
         if not cfg.seed_packages:
             self._cache_packages()
