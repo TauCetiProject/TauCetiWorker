@@ -85,14 +85,14 @@ def ci_failure_recurred_after_main_merge(counters, pr: int, head: str) -> bool:
 
 # PR CI's `build` status descriptions (TauCetiTools' pr-build.yml) that are a completed verdict on the
 # head's own sources. Anything else is not evidence for closing a PR: infrastructure, a build that never
-# ran, a check that did not complete or asks for a re-run, a probe that may have failed to execute (the
-# shim expiry probe), and any description PR CI adds later. A description may carry a suffix after
-# "; " (bors staging's repair-output note), so each is matched as a prefix and the suffix ignored.
+# ran, a check that did not complete or asks for a re-run, a check whose description also covers its
+# own failure to execute (the import header preflight, both shim expiry checks), and any description
+# PR CI adds later. The build verdict itself has one residual ambiguity: a Lean process killed in a way
+# CI does not classify as infrastructure (memory, say) is reported the same way. A description may
+# carry a suffix after "; " (bors staging's repair-output note), so each is matched as a prefix.
 CI_FAILURE_VERDICTS = (
     "sandboxed build, audit, or simp-NF lint failed",
     "a pre-build source check failed",
-    "import header preflight failed",
-    "shim expiry metadata invalid",
 )
 
 

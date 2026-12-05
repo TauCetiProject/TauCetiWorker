@@ -1175,6 +1175,10 @@ class GlobalMaintenance(unittest.TestCase):
             ("failure", "dot-notation lint did not complete; re-run pr-build"),
             # The probe can fail to execute (Lean unable to inspect Mathlib), not only reject sources.
             ("failure", "shim expiry probe failed \u2014 see failed checker step"),
+            # These checks report their own failure to execute (a killed Lean driver, a bubblewrap
+            # launch failure) with the same description as a rejection.
+            ("failure", "import header preflight failed \u2014 see importing-file/header diagnostics"),
+            ("failure", "shim expiry metadata invalid \u2014 see failed checker step"),
             ("failure", "Mathlib replacements landed \u2014 autonomous shim migration required"),
             ("failure", "integration with captured main conflicts; the PR needs a rebase onto main, see H/B in run"),
             ("failure", "a description PR CI does not use yet"),
