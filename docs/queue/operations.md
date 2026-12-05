@@ -708,6 +708,8 @@ succeeds before then continues the claim.
   worker journals log `[lean-budget]` lines: a critical preparation that builds at 16 and why, a
   fallback and its reason, and each task's grants with the lowest memory available and the highest
   memory pressure its watch saw.
+  A boost starts only once both other repair workers hold leases there, so a live rollout needs no
+  ordering: until all three units run the budget's code, every build stays at 16.
 - The content clone named by `TAUCETI_QUEUE_CLONE` (the installer creates it).
 
 ### Terminal repair worktree cleanup

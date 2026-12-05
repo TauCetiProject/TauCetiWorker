@@ -31,6 +31,9 @@ MARKER = ".tauceti-lean.json"
 # per-process thread count. Unset (every other caller): no slots.
 SLOTS_VARIABLE = "TAUCETI_LEAN_SLOTS"
 PROCESS_THREADS_VARIABLE = "TAUCETI_LEAN_PROCESS_THREADS"
+# Set in a slot holder's environment: a Lean it starts runs under its slot, never waits for another
+# (all slots held by Leans waiting for their own children would never free one).
+SLOT_HELD_VARIABLE = "TAUCETI_LEAN_SLOT_HELD"
 
 _TRACE = None
 
@@ -209,7 +212,7 @@ def take_slot():
     """Wait for a free slot below the build's current limit and keep its flock across exec, so Lean
     holds it until it exits. No slot directory, an unreadable limit or no slot files: no wait."""
     directory = os.environ.get(SLOTS_VARIABLE)
-    if not directory:
+    if not directory or os.environ.get(SLOT_HELD_VARIABLE) == "1":
         return None
     while True:
         try:
@@ -225,10 +228,15 @@ def take_slot():
             opened += 1
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
+            except BlockingIOError:
                 os.close(descriptor)
                 continue
+            except OSError:
+                # Not contention: the slots cannot work here, so never wait on them.
+                os.close(descriptor)
+                return None
             os.set_inheritable(descriptor, True)
+            os.environ[SLOT_HELD_VARIABLE] = "1"
             return descriptor
         if not opened:
             return None

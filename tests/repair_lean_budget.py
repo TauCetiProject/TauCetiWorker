@@ -28,6 +28,7 @@ budget = repair_lean_budget
 GIB = budget.GIB
 ROOMY = {"available": 80 * GIB, "pressure10": 1.0, "pressure60": 0.5}
 TIGHT = {"available": 4 * GIB, "pressure10": 1.0, "pressure60": 0.5}
+IDLE = {"critical": False, "jobs": 0}
 
 loader = importlib.machinery.SourceFileLoader("lean_budget_wrapper", str(REPO / "scripts/tauceti-lean"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -50,8 +51,8 @@ class Grant(unittest.TestCase):
                 self.assertEqual(self.grant(critical, [], critical_jobs=critical_jobs, host_jobs=host_jobs), 16)
 
     def test_the_critical_prepare_alone_gets_the_boost(self):
-        self.assertEqual(self.grant(True, []), 32)
-        self.assertEqual(self.grant(True, [{"critical": False, "jobs": 16}]), 32)
+        self.assertEqual(self.grant(True, [IDLE, IDLE]), 32)
+        self.assertEqual(self.grant(True, [{"critical": False, "jobs": 16}, IDLE]), 32)
         self.assertEqual(self.grant(True, [{"critical": False, "jobs": 8}, {"critical": False, "jobs": 8}]), 32)
 
     def test_the_boost_shrinks_to_what_the_others_leave_never_below_the_cap(self):
@@ -60,11 +61,17 @@ class Grant(unittest.TestCase):
         self.assertEqual(self.grant(True, [{"critical": False, "jobs": 30}, {"critical": False, "jobs": 16}]), 16)
 
     def test_no_boost_without_memory_beside_another_boost_or_an_unreadable_lease(self):
-        self.assertEqual(self.grant(True, [], memory_ok=False), 16)
-        self.assertEqual(self.grant(True, [{"critical": True, "jobs": 32}]), 16)
-        self.assertEqual(self.grant(True, [{"critical": True, "jobs": None}]), 16)
-        self.assertEqual(self.grant(True, [{"critical": False, "jobs": None}]), 16)
-        self.assertEqual(self.grant(True, [{"critical": True, "jobs": 16}]), 32, "a fallen-back one holds no boost")
+        self.assertEqual(self.grant(True, [IDLE, IDLE], memory_ok=False), 16)
+        self.assertEqual(self.grant(True, [{"critical": True, "jobs": 32}, IDLE]), 16)
+        self.assertEqual(self.grant(True, [{"critical": True, "jobs": None}, IDLE]), 16)
+        self.assertEqual(self.grant(True, [{"critical": False, "jobs": None}, IDLE]), 16)
+        self.assertEqual(
+            self.grant(True, [{"critical": True, "jobs": 16}, IDLE]), 32, "a fallen-back one holds no boost"
+        )
+
+    def test_no_boost_until_every_other_worker_holds_a_lease(self):
+        self.assertEqual(self.grant(True, []), 16)
+        self.assertEqual(self.grant(True, [IDLE]), 16, "a worker on older code may be building unseen")
 
     def test_the_others_share_what_the_boost_leaves(self):
         self.assertEqual(self.grant(False, []), 16)
@@ -87,7 +94,7 @@ class Grant(unittest.TestCase):
             leases: dict[str, dict] = {}
             for name in order:
                 critical = name == "c"
-                others = list(leases.values())
+                others = list(leases.values()) + [IDLE] * (2 - len(leases))
                 leases[name] = {"critical": critical, "jobs": self.grant(critical, others)}
             total = sum(lease["jobs"] for lease in leases.values())
             self.assertLessEqual(total, 48 + budget.MIN_SHARE, order)
@@ -135,6 +142,7 @@ class Leases(unittest.TestCase):
         self.said = self.quiet.start()
 
     def tearDown(self):
+        budget.unregister(self.root)
         self.memory.stop()
         self.quiet.stop()
         for descriptor in self.held:
@@ -151,10 +159,18 @@ class Leases(unittest.TestCase):
             fcntl.flock(descriptor, fcntl.LOCK_EX)
             self.held.append(descriptor)
 
+    def idle_others(self):
+        self.other(201, critical=False, jobs=0)
+        self.other(202, critical=False, jobs=0)
+
+    def own(self):
+        return json.loads((self.root / f"worker-{os.getpid()}.json").read_text())
+
     def lease(self, current=None, *, critical, watch=False):
         return budget.Lease(current or task(), 16, self.root, critical=critical, watch=watch)
 
     def test_a_critical_build_gets_the_boost_with_its_slots(self):
+        self.idle_others()
         with self.lease(critical=True) as lease:
             env = budget.build_env(16)
             self.assertEqual(env["LEAN_NUM_THREADS"], "32")
@@ -166,9 +182,11 @@ class Leases(unittest.TestCase):
             self.assertEqual((record["critical"], record["jobs"]), (True, 32))
             self.assertEqual(budget.build_env(2), {"LEAN_NUM_THREADS": "2"}, "a helper's share is never raised")
             self.assertEqual(budget.agent_jobs(16), 16, "the agent's builds never boost")
-            self.assertEqual(repair_sandbox.jobs_env({}), env | {}, "every worker build goes through the lease")
+            self.assertEqual(repair_sandbox.jobs_env({}, build=True), env, "every worker build goes through the lease")
+            self.assertEqual(repair_sandbox.jobs_env({}), {"LEAN_NUM_THREADS": "16"}, "only a lake build is widened")
             self.assertEqual(lease.grants, [32, 32])
-        self.assertEqual(list(self.root.iterdir()), [], "the lease and its slots go with the task")
+        self.assertEqual(self.own()["jobs"], 0, "the worker's lease stays, idle")
+        self.assertFalse((self.root / f"slots-{os.getpid()}").exists(), "the slots go with the task")
         self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "16"}, "no task: the cap")
 
     def test_a_critical_prepare_waits_for_its_turn_beside_two_full_builds(self):
@@ -176,7 +194,7 @@ class Leases(unittest.TestCase):
         self.other(102, critical=False, jobs=16)
         with self.lease(critical=True):
             self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "16"})
-        self.assertEqual(len(list(self.root.glob("worker-*.lock"))), 2)
+        self.assertEqual(len(list(self.root.glob("worker-*.lock"))), 3)
 
     def test_other_tasks_narrow_while_a_boost_runs(self):
         self.other(101, critical=True, jobs=32)
@@ -192,7 +210,10 @@ class Leases(unittest.TestCase):
         (self.root / "slots-101").mkdir()
         with self.lease(critical=False):
             self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "16"})
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(
+            sorted(p.name for p in self.root.iterdir()),
+            sorted([budget.ALLOCATION_FILE, f"worker-{os.getpid()}.json", f"worker-{os.getpid()}.lock"]),
+        )
 
     def test_no_settings_or_no_directory_is_todays_cap(self):
         with self.lease(task(settings=False), critical=True):
@@ -204,6 +225,7 @@ class Leases(unittest.TestCase):
         self.assertIsNone(budget.directory({}))
 
     def test_without_memory_the_critical_prepare_keeps_the_cap(self):
+        self.idle_others()
         self.memory.stop()
         self.memory = patch.object(budget, "memory_sample", return_value={**ROOMY, "available": 20 * GIB})
         self.memory.start()
@@ -212,6 +234,7 @@ class Leases(unittest.TestCase):
         self.assertIn("critical prepare builds at 16", self.said.call_args_list[0].args[0])
 
     def test_tight_memory_narrows_the_running_build_and_holds_every_worker_back(self):
+        self.idle_others()
         with self.lease(critical=True) as lease:
             slots = Path(budget.build_env(16)[budget.SLOTS_VARIABLE])
             lease.check(dict(ROOMY))
@@ -222,7 +245,7 @@ class Leases(unittest.TestCase):
             record = json.loads((self.root / budget.FALLBACK_FILE).read_text())
             self.assertIn("GiB available", record["reason"])
             self.assertGreater(record["until"], time.time() + budget.FALLBACK_SECONDS - 60)
-            self.assertEqual(json.loads((self.root / f"worker-{os.getpid()}.json").read_text())["jobs"], 16)
+            self.assertEqual(self.own()["jobs"], 32, "its running compilers keep their reservation")
         with self.lease(critical=True):
             self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "16"}, "the next prepare too")
         self.assertIn("fell back", self.said.call_args_list[-2].args[0])
@@ -231,6 +254,7 @@ class Leases(unittest.TestCase):
             self.assertEqual(budget.build_env(16)["LEAN_NUM_THREADS"], "32", "until it lapses")
 
     def test_turning_the_setting_off_narrows_the_running_build_without_holding_others(self):
+        self.idle_others()
         current = task()
         with self.lease(current, critical=True) as lease:
             slots = Path(budget.build_env(16)[budget.SLOTS_VARIABLE])
@@ -252,6 +276,7 @@ class Leases(unittest.TestCase):
             self.assertEqual(lease.lowest_available, ROOMY["available"])
 
     def test_the_sandbox_binds_a_boosted_builds_slots_before_the_root_turns_read_only(self):
+        self.idle_others()
         worktree = Path(self.directory.name) / "worktree"
         worktree.mkdir()
         with (
@@ -264,6 +289,89 @@ class Leases(unittest.TestCase):
         self.assertLess(bind, argv.index("--remount-ro"))
         self.assertIn(budget.SLOTS_VARIABLE, argv)
         self.assertEqual(argv[argv.index("LEAN_NUM_THREADS") + 1], "32")
+
+    def test_only_a_lake_build_is_widened(self):
+        self.assertTrue(repair_sandbox.lake_build(["lake", "build", "--iofail"]))
+        self.assertTrue(repair_sandbox.lake_build(["/home/x/.elan/bin/lake", "build"]))
+        self.assertTrue(repair_sandbox.lake_build(["env", "-u", "X", "lake", "build", "A"]))
+        self.assertFalse(repair_sandbox.lake_build(["lake", "env", "lean", "A.lean"]))
+        self.assertFalse(repair_sandbox.lake_build(["lake"]))
+        self.assertFalse(repair_sandbox.lake_build(["bash", "build"]))
+        worktree = Path(self.directory.name) / "worktree"
+        worktree.mkdir()
+        with (
+            self.lease(critical=True),
+            patch.object(repair_sandbox, "_pressure_executable", return_value=REPO / "scripts/tauceti-lean"),
+        ):
+            argv = repair_sandbox.sandbox_argv(["lake", "env", "lean", "A.lean"], worktree, {}, bwrap="/bin/bwrap")
+            self.assertEqual(argv[argv.index("LEAN_NUM_THREADS") + 1], "16")
+            self.assertNotIn(budget.SLOTS_VARIABLE, argv)
+            argv = repair_sandbox.sandbox_argv(
+                ["lake", "build"], worktree, {}, bwrap="/bin/bwrap", extra_env={"LEAN_NUM_THREADS": "3"}
+            )
+            self.assertNotIn(budget.SLOTS_VARIABLE, argv, "a command that sets its own threads keeps them")
+
+    def test_a_lowered_budget_narrows_the_running_build(self):
+        self.idle_others()
+        current = task()
+        with self.lease(current, critical=True) as lease:
+            slots = Path(budget.build_env(16)[budget.SLOTS_VARIABLE])
+            budget.update_settings(current, {"critical_jobs": 32, "host_jobs": 24})
+            lease.check(dict(ROOMY))
+            self.assertEqual((slots / budget.LIMIT_FILE).read_text().strip(), "24")
+            self.assertEqual(self.own()["jobs"], 32)
+
+    def test_unreadable_memory_figures_end_the_boost(self):
+        self.idle_others()
+        unread = {"available": None, "pressure10": None, "pressure60": None}
+        with self.lease(critical=True) as lease:
+            slots = Path(budget.build_env(16)[budget.SLOTS_VARIABLE])
+            for _ in range(budget.UNREAD_SAMPLES - 1):
+                lease.check(dict(unread))
+            self.assertEqual((slots / budget.LIMIT_FILE).read_text().strip(), "32")
+            lease.check(dict(unread))
+            self.assertEqual((slots / budget.LIMIT_FILE).read_text().strip(), "16")
+        self.assertFalse((self.root / budget.FALLBACK_FILE).exists())
+
+    def test_grants_are_decided_under_the_host_allocation_lock(self):
+        self.idle_others()
+        seen = []
+        real = budget.others
+
+        def probe(root, own_pid=None):
+            descriptor = os.open(root / budget.ALLOCATION_FILE, os.O_RDONLY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                seen.append("free")
+            except BlockingIOError:
+                seen.append("held")
+            finally:
+                os.close(descriptor)
+            return real(root, own_pid)
+
+        with patch.object(budget, "others", side_effect=probe), self.lease(critical=True):
+            budget.build_env(16)
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {"held"})
+
+    def test_no_boost_when_the_reservation_cannot_be_published(self):
+        self.idle_others()
+        with self.lease(critical=True) as lease:
+            with patch.object(lease, "_publish", side_effect=OSError("disk full")):
+                self.assertEqual(budget.build_env(16)["LEAN_NUM_THREADS"], "16")
+            self.assertEqual(lease.jobs, 0)
+
+    def test_a_narrowed_task_shrinks_its_lookahead_and_reserves_it(self):
+        from tauceti_queue import repair_lookahead
+
+        self.other(101, critical=True, jobs=32)
+        cfg = SimpleNamespace(lookahead_helpers=16)
+        rebase = SimpleNamespace(kind="rebase_conflict", extra={budget.EXTRA_KEY: task().extra[budget.EXTRA_KEY]})
+        with self.lease(rebase, critical=False):
+            self.assertEqual(repair_lookahead.plan(cfg, rebase, {}), (4, 1))
+            budget.reserve_helpers(4)
+            self.assertEqual(self.own()["jobs"], 8 + 4)
+        self.assertEqual(repair_lookahead.plan(cfg, rebase, {}), (8, 1), "without a lease, as before")
 
     def test_the_agent_environment_takes_the_share(self):
         self.other(101, critical=True, jobs=32)
@@ -281,6 +389,11 @@ class Wrapper(unittest.TestCase):
             (self.slots / f"slot-{index}").touch()
         self.addCleanup(self.directory.cleanup)
 
+    def take(self):
+        """``take_slot`` as a fresh wrapper process would run it, without an inherited slot."""
+        os.environ.pop(wrapper.SLOT_HELD_VARIABLE, None)
+        return wrapper.take_slot()
+
     def test_no_slots_no_wait(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop(wrapper.SLOTS_VARIABLE, None)
@@ -290,32 +403,52 @@ class Wrapper(unittest.TestCase):
         (self.slots / "limit").write_text("2\n")
         held = []
         with patch.dict(os.environ, {wrapper.SLOTS_VARIABLE: str(self.slots)}):
-            held.append(wrapper.take_slot())
-            held.append(wrapper.take_slot())
+            held.append(self.take())
+            held.append(self.take())
             self.assertTrue(all(isinstance(d, int) and os.get_inheritable(d) for d in held))
 
             def free(_seconds):
                 os.close(held.pop(0))
 
             with patch.object(wrapper.time, "sleep", side_effect=free) as sleep:
-                held.append(wrapper.take_slot())
+                held.append(self.take())
             sleep.assert_called_once()
         for descriptor in held:
             os.close(descriptor)
 
+    def test_a_lean_started_by_a_slot_holder_runs_under_its_slot(self):
+        (self.slots / "limit").write_text("1\n")
+        with patch.dict(os.environ, {wrapper.SLOTS_VARIABLE: str(self.slots)}):
+            os.environ.pop(wrapper.SLOT_HELD_VARIABLE, None)
+            held = self.take()
+            self.assertEqual(os.environ[wrapper.SLOT_HELD_VARIABLE], "1")
+            with patch.object(wrapper.time, "sleep", side_effect=AssertionError("nested Lean waited")):
+                self.assertIsNone(wrapper.take_slot())
+            os.environ.pop(wrapper.SLOT_HELD_VARIABLE, None)
+        os.close(held)
+
     def test_a_lowered_limit_holds_new_leans_back(self):
         (self.slots / "limit").write_text("1\n")
         with patch.dict(os.environ, {wrapper.SLOTS_VARIABLE: str(self.slots)}):
-            first = wrapper.take_slot()
+            first = self.take()
 
             def raise_limit(_seconds):
                 (self.slots / "limit").write_text("2\n")
 
             with patch.object(wrapper.time, "sleep", side_effect=raise_limit):
-                second = wrapper.take_slot()
+                second = self.take()
         self.assertNotEqual(first, second)
         os.close(first)
         os.close(second)
+
+    def test_a_lock_error_other_than_contention_never_waits(self):
+        (self.slots / "limit").write_text("2\n")
+        with (
+            patch.dict(os.environ, {wrapper.SLOTS_VARIABLE: str(self.slots)}),
+            patch.object(wrapper.fcntl, "flock", side_effect=OSError(9, "bad file descriptor")),
+            patch.object(wrapper.time, "sleep", side_effect=AssertionError("waited")),
+        ):
+            self.assertIsNone(self.take())
 
     def test_an_unreadable_limit_or_missing_slots_never_block(self):
         with patch.dict(os.environ, {wrapper.SLOTS_VARIABLE: str(self.slots / "missing")}):

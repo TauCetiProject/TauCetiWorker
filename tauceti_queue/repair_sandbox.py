@@ -190,24 +190,36 @@ def lean_job_budget(env: dict | None = None) -> int | None:
     return budget or None
 
 
-def jobs_env(env: dict | None = None) -> dict[str, str]:
+def jobs_env(env: dict | None = None, *, build: bool = False) -> dict[str, str]:
     """``LEAN_NUM_THREADS`` set to the cap (:func:`lean_jobs`), or nothing when uncapped. While this
-    process runs a task in the host-wide budget (``repair_lean_budget``), the build's grant instead:
-    wider for the critical prepare (with the compiler wrapper's slot variables), narrower for others."""
+    process runs a task in the host-wide budget (``repair_lean_budget``), the command's grant instead:
+    narrower for other tasks while the critical prepare builds wider, and for the critical prepare's
+    ``build`` (a ``lake build``, :func:`lake_build`) wider, with the compiler wrapper's slot variables."""
     jobs = lean_jobs(env)
     if not jobs:
         return {}
     from tauceti_queue import repair_lean_budget
 
-    return repair_lean_budget.build_env(jobs)
+    return repair_lean_budget.build_env(jobs, boost=build)
 
 
-def _capped(env: dict | None, extra_env: dict | None, cap_jobs: bool, network: bool) -> dict[str, str]:
-    """The cap's variables for one command: none for a fetch (``network``) or with ``cap_jobs`` false,
-    and none that ``extra_env`` sets itself, which wins in both the sandboxed and the disabled path."""
-    if not cap_jobs or network:
+def lake_build(argv: list[str]) -> bool:
+    """Whether ``argv`` is a ``lake build`` (``lake`` named by any path, ``build`` its first argument):
+    the one kind of command a wider Lake pool speeds up."""
+    for index, part in enumerate(argv[:-1]):
+        if Path(str(part)).name == "lake":
+            return argv[index + 1] == "build"
+    return False
+
+
+def _capped(
+    env: dict | None, extra_env: dict | None, cap_jobs: bool, network: bool, argv: list[str] = ()
+) -> dict[str, str]:
+    """The cap's variables for one command ``argv``: none for a fetch (``network``) or with ``cap_jobs``
+    false, and none that ``extra_env`` sets itself, which wins in both the sandboxed and the disabled path."""
+    if not cap_jobs or network or "LEAN_NUM_THREADS" in (extra_env or {}):
         return {}
-    return {k: v for k, v in jobs_env(env).items() if k not in (extra_env or {})}
+    return {k: v for k, v in jobs_env(env, build=lake_build(list(argv))).items() if k not in (extra_env or {})}
 
 
 def disabled(env: dict | None = None) -> bool:
@@ -544,7 +556,7 @@ def sandbox_argv(
     packages = lake_dir / "packages"
     if packages.is_symlink():  # the shared extracted Mathlib (--seed-packages), read-only for every build
         args += _packages_binds(packages, worktree, read_only, env)
-    capped = _capped(env, extra_env, cap_jobs, network)
+    capped = _capped(env, extra_env, cap_jobs, network, argv)
     if capped.get(LEAN_SLOTS_VARIABLE):
         # A boosted build's slot files (``repair_lean_budget``), which the compiler wrapper only locks.
         args += ["--ro-bind", capped[LEAN_SLOTS_VARIABLE], capped[LEAN_SLOTS_VARIABLE]]
@@ -604,7 +616,7 @@ def sandboxed_lake(
                 shutil.which("env") or "/usr/bin/env",
                 "-u",
                 "LEAN_SYSROOT",
-                *(f"{key}={value}" for key, value in _capped(env, extra_env, cap_jobs, network).items()),
+                *(f"{key}={value}" for key, value in _capped(env, extra_env, cap_jobs, network, argv).items()),
                 *(
                     f"{key}={value}"
                     for key, value in _pressure_env(worktree, str(_pressure_executable(worktree))).items()

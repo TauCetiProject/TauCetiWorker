@@ -10,15 +10,20 @@ run narrower, so the host's total stays within the same budget:
   ``repair_lean_job_budget`` (default 48, today's three builds at 16) reach the worker in the claim's
   ``extra.lean_budget`` and in every renewal (``TaskClient.renew``), so an operator's change applies
   within one renewal interval, without a deploy. A controller that sends neither leaves the budget off.
-- Each worker registers the task it runs in a lease directory shared by the host's workers
-  (``lean-jobs`` beside the task roots, as the heavy-check lock): ``worker-<pid>.json`` says whether the
-  task is the critical prepare and the most Lean jobs its builds were granted, and ``worker-<pid>.lock``
-  holds this process's flock, so a killed worker's lease counts as gone.
-- At each build start (``repair_sandbox.jobs_env``) a build at the per-build cap is granted:
-  for the critical prepare, ``critical_lean_jobs`` less what the other leases hold beyond the budget,
-  never below the per-build cap; for any other task while a critical prepare holds more than the cap,
-  an equal share of what the critical one leaves (``OTHER_WORKERS``), at least ``MIN_SHARE`` and at most
-  the per-build cap. A build already capped lower (a lookahead helper's share) is never raised.
+- Each worker process holds a lease in a directory shared by the host's workers (``lean-jobs``
+  beside the task roots, as the heavy-check lock) for as long as it lives, idle or not:
+  ``worker-<pid>.lock`` holds its flock, so a killed worker's lease counts as gone, and
+  ``worker-<pid>.json`` says whether its task is the critical prepare and the task's reservation (the
+  most Lean jobs granted to one of its builds, plus its lookahead helpers'; it only grows during the
+  task, since a narrowed build's running compilers keep their memory until they finish). Every
+  worker reads the leases, decides and publishes under one host-wide flock (``ALLOCATION_FILE``).
+- At each ``lake build`` start (``repair_sandbox.jobs_env``) a build at the per-build cap is granted:
+  for the critical prepare, once all ``OTHER_WORKERS`` other workers hold leases (so a worker on older
+  code never builds unseen beside a boost), ``critical_lean_jobs`` less what their reservations take
+  beyond the budget, never below the per-build cap; for any other task while a critical prepare holds
+  more than the cap, an equal share of what the critical one leaves, at least ``MIN_SHARE`` and at
+  most the per-build cap, and its lookahead budget shrinks in proportion. A build already capped lower
+  (a lookahead helper's share) is never raised.
 - Memory is watched. A boost starts only with ``BOOST_MIN_AVAILABLE`` of host memory available and
   the cgroups' memory pressure low. While the critical prepare holds a lease, a thread samples memory
   every ``WATCH_SECONDS``: when memory is tight (``FALLBACK_MIN_AVAILABLE``, ``FALLBACK_PRESSURE``; oomd
@@ -29,10 +34,12 @@ run narrower, so the host's total stays within the same budget:
   count, and the compiler wrapper (``scripts/tauceti-lean``) holds one of the lease's slot files'
   flocks while Lean runs, taking only slots below the number in the slot directory's ``limit``. Lake
   runs at most that many Lean processes for the build, and lowering ``limit`` narrows a running
-  build as its current modules finish.
+  build as its current modules finish. A Lean started by a slot holder runs under its slot
+  (``TAUCETI_LEAN_SLOT_HELD``), so nested compilers never wait for each other.
 
-Anything unreadable (no lease directory, a broken file, no memory figures) gives the per-build cap,
-today's behaviour.
+Anything unreadable (no lease directory, a broken file, missing memory figures, a slot or reservation
+that cannot be written) gives the per-build cap, today's behaviour, and the watch falls back after
+``UNREAD_SAMPLES`` samples in a row without memory figures.
 """
 
 from __future__ import annotations
@@ -74,8 +81,12 @@ FALLBACK_PRESSURE = 40.0
 FALLBACK_SECONDS = 3 * 3600
 WATCH_SECONDS = 10.0
 
+UNREAD_SAMPLES = 3
+ALLOCATION_FILE = "allocation.lock"
+
 _LOCK = threading.Lock()
 _ACTIVE: Lease | None = None
+_REGISTERED: dict[Path, int] = {}  # lease directory -> this process's held lock
 
 
 def _say(message: str) -> None:
@@ -179,9 +190,70 @@ def _write_json(path: Path, value: dict) -> None:
     os.replace(temporary, path)
 
 
+@contextlib.contextmanager
+def allocation(root: Path):
+    """Hold the host's allocation lock (``ALLOCATION_FILE``): every worker reads the leases, decides a
+    grant and publishes it, registers and clears dead workers' leases under it, one at a time."""
+    descriptor = os.open(root / ALLOCATION_FILE, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def register(root: Path) -> bool:
+    """This worker process's lease in ``root``, held for the process's lifetime, so an idle worker counts
+    too and its lease file is never made again while it lives; True when held. A boost waits until the
+    other workers have theirs (`grant`), so a worker on older code, or one that could not register,
+    never runs unseen beside one."""
+    with _LOCK:
+        if root in _REGISTERED:
+            return True
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            with allocation(root):
+                pid = os.getpid()
+                temporary = root / f".worker-{pid}.lock.tmp"
+                descriptor = os.open(
+                    temporary, os.O_CREAT | os.O_TRUNC | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
+                )
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _write_json(root / f"worker-{pid}.json", _idle())
+                    os.replace(temporary, root / f"worker-{pid}.lock")
+                except OSError:
+                    os.close(descriptor)
+                    raise
+        except OSError as error:
+            _say(f"no host-wide Lean job budget for this worker: {error}")
+            return False
+        _REGISTERED[root] = descriptor
+        return True
+
+
+def unregister(root: Path) -> None:
+    """Give up this process's lease in ``root`` (tests; a worker's ends with the process)."""
+    with _LOCK:
+        descriptor = _REGISTERED.pop(root, None)
+    if descriptor is None:
+        return
+    pid = os.getpid()
+    for path in (root / f"worker-{pid}.json", root / f"worker-{pid}.lock"):
+        with contextlib.suppress(OSError):
+            path.unlink()
+    with contextlib.suppress(OSError):
+        os.close(descriptor)
+
+
+def _idle() -> dict:
+    return {"task_id": None, "critical": False, "jobs": 0, "updated": time.time()}
+
+
 def others(root: Path, own_pid: int | None = None) -> list[dict]:
-    """The live leases of other worker processes. A lease whose lock nobody holds is a dead worker's and
-    is removed; an unreadable live lease counts as a critical one holding ``None`` jobs (unknown)."""
+    """The leases of the other live worker processes, read under the allocation lock. A lease whose lock
+    nobody holds is a dead worker's and is removed (its slots too); an unreadable live lease counts as
+    a critical one holding ``None`` jobs (unknown)."""
     leases = []
     try:
         names = sorted(p.name for p in root.glob("worker-*.lock"))
@@ -210,6 +282,7 @@ def others(root: Path, own_pid: int | None = None) -> list[dict]:
         finally:
             os.close(descriptor)
         if not alive:
+            # Registration takes the allocation lock too, so these are still the dead worker's files.
             for path in (lock, root / f"{stem}.json"):
                 with contextlib.suppress(OSError):
                     path.unlink()
@@ -231,19 +304,21 @@ def grant(base: int, critical: bool, critical_jobs: int, host_jobs: int, leases:
     """The Lean jobs of a new build at the per-build cap ``base``, given the other workers' ``leases``.
 
     Off (``critical_jobs`` at most ``base``, or no host budget): ``base``. The critical prepare gets
-    ``critical_jobs`` when ``memory_ok`` and no other lease holds a boost, less what the others hold beyond
-    ``host_jobs``, never below ``base``. Another task, while a critical lease holds more than ``base``
-    (or has not said yet), gets ``(host_jobs - that) // OTHER_WORKERS``, no more than what the budget has
-    left, at least ``MIN_SHARE`` and at most ``base``."""
+    ``critical_jobs`` when ``memory_ok``, every other worker has a lease (``OTHER_WORKERS`` of them, idle
+    or not) and none holds a boost, less what the others hold beyond ``host_jobs``, never below ``base``.
+    Another task, while a critical lease holds more than ``base`` (or has not said yet), gets
+    ``(host_jobs - that) // OTHER_WORKERS``, no more than what the budget has left, at least
+    ``MIN_SHARE`` and at most ``base``."""
     if critical_jobs <= base or host_jobs <= 0:
         return base
     held = [lease.get("jobs") for lease in leases]
     if critical:
-        if not memory_ok or any(
-            lease.get("critical") and (lease.get("jobs") is None or lease["jobs"] > base) for lease in leases
+        if (
+            not memory_ok
+            or len(leases) < OTHER_WORKERS
+            or any(jobs is None for jobs in held)
+            or any(lease.get("critical") and lease["jobs"] > base for lease in leases)
         ):
-            return base
-        if any(jobs is None for jobs in held):
             return base
         return min(critical_jobs, max(base, host_jobs - sum(held)))
     boosts = [
@@ -259,7 +334,12 @@ def grant(base: int, critical: bool, critical_jobs: int, host_jobs: int, leases:
 
 
 class Lease:
-    """One task's place in the host's budget, for the duration of ``with``. See the module docstring."""
+    """One task's use of this worker's lease, for the duration of ``with``. See the module docstring.
+
+    The lease's ``jobs`` is the task's reservation: the most Lean jobs granted to one of its builds at
+    the per-build cap, plus its lookahead helpers' (``reserve_helpers``). It only grows during the task,
+    even when a fallback narrows the slot limit, since the compilers already running keep their memory
+    until they finish; it returns to 0 when the task ends."""
 
     def __init__(self, task, base: int | None, root: Path | None, *, critical: bool, watch: bool = True):
         self.task = task
@@ -267,14 +347,16 @@ class Lease:
         self.root = root
         self.critical = critical
         self.pid = os.getpid()
-        self.jobs = 0  # the most Lean jobs granted to one of this task's builds
+        self.jobs = 0  # the most Lean jobs granted to one of this task's builds at the cap
+        self.helpers = 0  # its lookahead helpers' Lean jobs
         self.limit: int | None = None  # the slot limit of its boosted builds
         self.fallback: dict | None = None
         self.grants: list[int] = []
         self.watch = watch and critical
         self.lowest_available: int | None = None
         self.highest_pressure: float | None = None
-        self._descriptor: int | None = None
+        self.unread = 0  # memory samples in a row without any figure
+        self.active = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -288,23 +370,16 @@ class Lease:
 
     def __enter__(self) -> Lease:
         global _ACTIVE
-        if self.root is not None and self.base:
+        if self.root is not None and self.base and register(self.root):
             try:
-                self.root.mkdir(parents=True, exist_ok=True)
-                # Locked before it gets its name, so no other worker takes it for a dead one's.
-                temporary = self.root / f".worker-{self.pid}.lock.tmp"
-                self._descriptor = os.open(
-                    temporary, os.O_CREAT | os.O_TRUNC | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
-                )
-                fcntl.flock(self._descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._publish()
-                os.replace(temporary, self._stem().with_suffix(".lock"))
+                with allocation(self.root):
+                    self._publish()
+                self.active = True
             except OSError as error:
                 _say(f"no host-wide Lean job budget for this task: {error}")
-                self._close()
         with _LOCK:
             _ACTIVE = self
-        if self._descriptor is not None and self.watch:
+        if self.active and self.watch:
             self._thread = threading.Thread(target=self._watch, name="lean-budget-watch", daemon=True)
             self._thread.start()
         return self
@@ -329,23 +404,16 @@ class Lease:
                 + (f", highest pressure {self.highest_pressure:.1f}%" if self.highest_pressure is not None else "")
                 + (f"; fell back: {self.fallback['reason']}" if self.fallback else "")
             )
-        if self._descriptor is not None:
-            for path in (self._stem().with_suffix(".json"), self._stem().with_suffix(".lock")):
-                with contextlib.suppress(OSError):
-                    path.unlink()
+        if self.active:
+            # The task's builds have ended with it (the stream build is stopped, every command waited for).
+            try:
+                with allocation(self.root):
+                    _write_json(self._stem().with_suffix(".json"), _idle())
+            except OSError as error:
+                _say(f"cannot mark this worker idle: {error}")
             with contextlib.suppress(OSError):
                 shutil.rmtree(self.slots)
-        self._close()
-
-    def _close(self) -> None:
-        if self._descriptor is not None:
-            with contextlib.suppress(OSError):
-                os.close(self._descriptor)
-            self._descriptor = None
-
-    @property
-    def active(self) -> bool:
-        return self._descriptor is not None
+            self.active = False
 
     def _publish(self) -> None:
         _write_json(
@@ -355,42 +423,70 @@ class Lease:
                 "critical": self.critical,
                 # A critical prepare that has not started a build yet: None, which the others read as a
                 # boost to come (`grant`).
-                "jobs": None if self.critical and not self.jobs else self.jobs,
+                "jobs": None if self.critical and not self.jobs else self.jobs + self.helpers,
                 "base": self.base,
                 "updated": time.time(),
             },
         )
 
+    def _decide(self) -> int:
+        base = self.base or 0
+        critical_jobs, host_jobs = settings(self.task)
+        if critical_jobs <= base or host_jobs <= 0:
+            return base
+        if self.fallback is not None or fallback_active(self.root) is not None:
+            return base
+        sample = memory_sample() if self.critical else {}
+        jobs = grant(
+            base,
+            self.critical,
+            critical_jobs,
+            host_jobs,
+            others(self.root, self.pid),
+            boost_allowed(sample) if self.critical else True,
+        )
+        if self.critical and jobs <= base:
+            _say(
+                f"critical prepare builds at {jobs} Lean jobs: {_describe(sample)}, {len(others(self.root, self.pid))} other worker lease(s)"
+            )
+        return jobs
+
     def grant(self) -> int:
-        """The Lean jobs of a build this task starts now at the per-build cap, recorded in the lease."""
+        """The Lean jobs of a build this task starts now at the per-build cap: decided and published
+        under the host's allocation lock. A boost needs its slots and its published reservation; when
+        either cannot be written the build gets the cap."""
         base = self.base or 0
         if not self.active or not base:
             return base
-        critical_jobs, host_jobs = settings(self.task)
         with self._lock:
-            if critical_jobs <= base or host_jobs <= 0:
+            try:
+                with allocation(self.root):
+                    jobs = self._decide()
+                    if jobs > base and not self._slots(jobs):
+                        jobs = base
+                    previous = self.jobs
+                    self.jobs = max(self.jobs, jobs)
+                    try:
+                        self._publish()
+                    except OSError as error:
+                        _say(f"cannot publish this task's reservation: {error}")
+                        self.jobs = previous
+                        jobs = min(jobs, base)
+            except OSError as error:
+                _say(f"no allocation lock: {error}")
                 jobs = base
-            elif self.fallback is not None or fallback_active(self.root) is not None:
-                jobs = base
-            else:
-                sample = memory_sample() if self.critical else {}
-                jobs = grant(
-                    base,
-                    self.critical,
-                    critical_jobs,
-                    host_jobs,
-                    others(self.root, self.pid),
-                    boost_allowed(sample) if self.critical else True,
-                )
-                if self.critical and jobs <= base and critical_jobs > base:
-                    _say(f"critical prepare builds at {jobs} Lean jobs: {_describe(sample)}")
-            if jobs > base and not self._slots(jobs):
-                jobs = base
-            self.jobs = max(self.jobs, jobs)
             self.grants.append(jobs)
-            with contextlib.suppress(OSError):
-                self._publish()
             return jobs
+
+    def reserve_helpers(self, jobs: int) -> None:
+        """Add the task's lookahead helpers' Lean jobs to its reservation."""
+        if not self.active:
+            return
+        with self._lock:
+            self.helpers = max(self.helpers, jobs)
+            with contextlib.suppress(OSError):
+                with allocation(self.root):
+                    self._publish()
 
     def _slots(self, jobs: int) -> bool:
         """Create the slot files up to ``jobs`` and set the limit; False when they cannot be made."""
@@ -398,8 +494,9 @@ class Lease:
             self.slots.mkdir(parents=True, exist_ok=True)
             for index in range(jobs):
                 (self.slots / f"{SLOT_PREFIX}{index}").touch()
-            self.limit = max(self.limit or 0, jobs)
-            _write_json_text(self.slots / LIMIT_FILE, str(self.limit))
+            limit = max(self.limit or 0, jobs)
+            _write_json_text(self.slots / LIMIT_FILE, str(limit))
+            self.limit = limit
             return True
         except OSError as error:
             _say(f"cannot make the build's Lean slots: {error}")
@@ -419,21 +516,25 @@ class Lease:
             PROCESS_THREADS_VARIABLE: str(self.base),
         }
 
+    def _narrow(self, limit: int) -> None:
+        """Lower the boosted builds' slot limit; the reservation stays (the class docstring)."""
+        if self.limit is None or limit >= self.limit:
+            return
+        try:
+            _write_json_text(self.slots / LIMIT_FILE, str(limit))
+            self.limit = limit
+        except OSError as error:
+            _say(f"cannot narrow the build to {limit} Lean jobs: {error}")
+
     def fall_back(self, reason: str, sample: dict, *, latch: bool = True) -> None:
         """Narrow this task's running and later builds to the per-build cap, and with ``latch`` every
         worker's for ``FALLBACK_SECONDS``."""
         with self._lock:
             first = self.fallback is None
             self.fallback = {"reason": reason, "at": time.time(), **{k: sample.get(k) for k in sample}}
-            if self.limit is not None and self.limit != self.base:
-                self.limit = self.base
-                with contextlib.suppress(OSError):
-                    _write_json_text(self.slots / LIMIT_FILE, str(self.base))
-            self.jobs = min(self.jobs, self.base or self.jobs)
-            with contextlib.suppress(OSError):
-                self._publish()
+            self._narrow(self.base)
             if latch:
-                with contextlib.suppress(OSError):
+                try:
                     _write_json(
                         self.root / FALLBACK_FILE,
                         {
@@ -444,30 +545,43 @@ class Lease:
                             "sample": sample,
                         },
                     )
+                except OSError as error:
+                    _say(f"cannot record the memory fallback for the other workers: {error}")
         if first:
             _say(f"task {getattr(self.task, 'task_id', '?')}: back to {self.base} Lean jobs a build: {reason}")
 
     def check(self, sample: dict | None = None) -> None:
-        """One watch step: fall back when memory is tight or the setting is now off."""
+        """One watch step: fall back when memory is tight or unreadable or the setting is now off, and
+        narrow to a lowered setting or budget."""
         sample = memory_sample() if sample is None else sample
         if sample.get("available") is not None:
             self.lowest_available = min(self.lowest_available or sample["available"], sample["available"])
         if sample.get("pressure10") is not None:
             self.highest_pressure = max(self.highest_pressure or 0.0, sample["pressure10"])
+        self.unread = self.unread + 1 if sample.get("available") is None and sample.get("pressure10") is None else 0
         if self.fallback is not None or self.limit is None:
             return
         reason = tight(sample)
         if reason is not None:
             self.fall_back(reason, sample)
             return
+        if self.unread >= UNREAD_SAMPLES:
+            self.fall_back("memory figures unreadable", sample, latch=False)
+            return
+        base = self.base or 0
         critical_jobs, host_jobs = settings(self.task)
-        if critical_jobs <= (self.base or 0) or host_jobs <= 0:
+        if critical_jobs <= base or host_jobs <= 0:
             self.fall_back("critical_lean_jobs is off", sample, latch=False)
-        elif critical_jobs < self.limit:
-            with self._lock:
-                self.limit = critical_jobs
-                with contextlib.suppress(OSError):
-                    _write_json_text(self.slots / LIMIT_FILE, str(critical_jobs))
+            return
+        with self._lock:
+            try:
+                with allocation(self.root):
+                    held = [lease.get("jobs") for lease in others(self.root, self.pid)]
+            except OSError:
+                return
+            if any(jobs is None for jobs in held):
+                return
+            self._narrow(min(critical_jobs, max(base, host_jobs - sum(held))))
 
     def _watch(self) -> None:
         while not self._stop.wait(WATCH_SECONDS):
@@ -488,12 +602,30 @@ def active() -> Lease | None:
         return _ACTIVE
 
 
-def build_env(jobs: int) -> dict[str, str]:
-    """The cap's variables for a build capped at ``jobs`` Lean jobs, through this process's lease."""
+def build_env(jobs: int, *, boost: bool = True) -> dict[str, str]:
+    """The cap's variables for a command capped at ``jobs`` Lean jobs, through this process's lease;
+    only a ``boost`` command (a ``lake build``) of the critical prepare is widened."""
     lease = active()
     if lease is None or not lease.active:
         return {"LEAN_NUM_THREADS": str(jobs)}
+    if not boost and lease.critical:
+        return {"LEAN_NUM_THREADS": str(min(jobs, lease.base or jobs))}
     return lease.build_env(jobs)
+
+
+def narrowed(per_build: int | None) -> int | None:
+    """This task's grant for a build at ``per_build`` when it is narrower (another task boosts), else
+    ``per_build``: what a lookahead plan scales the task's budget by."""
+    lease = active()
+    if per_build is None or lease is None or not lease.active or lease.critical or per_build != lease.base:
+        return per_build
+    return min(per_build, lease.grant())
+
+
+def reserve_helpers(jobs: int) -> None:
+    lease = active()
+    if lease is not None:
+        lease.reserve_helpers(jobs)
 
 
 def agent_jobs(jobs: int | None) -> int | None:
