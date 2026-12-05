@@ -18,6 +18,11 @@ from pathlib import Path
 from . import github_transport as transport
 
 _HOLDERS = {}
+# How long a superseded snapshot nobody holds a lease on is kept. Readers and attached
+# destinations hold file-lock leases, so the age only bounds how fast copies pile up: a review
+# worker refreshes the roadmap every five minutes (`agents.review_roadmap`) and each new
+# commit is a full checkout, which at a day's retention is hundreds of trees per host.
+UNLEASED_SNAPSHOT_AGE = 3600
 
 
 def root() -> Path:
@@ -139,7 +144,7 @@ def snapshot(repo: str, *, ttl: int = 3600, _leases=None) -> Path | None:
                 reader.close()
         try:
             for old in target.parent.iterdir():
-                if old.name == state["sha"] or time.time() - old.stat().st_mtime <= 86400:
+                if old.name == state["sha"] or time.time() - old.stat().st_mtime <= UNLEASED_SNAPSHOT_AGE:
                     continue
                 with _version_lock(base, old.name) as lease:
                     try:
