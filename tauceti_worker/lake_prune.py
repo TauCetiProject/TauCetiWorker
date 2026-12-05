@@ -186,6 +186,9 @@ def scan(directory, valid, cursor, budget, decide, deleted):
             return False, last, len(names)
         target = decide(name)
         if target is not None:
+            if budget.stop():  # Asked between samples: the round must not wait on our unlinks.
+                budget.halted = True
+                return False, last, len(names)
             if budget.spent():
                 return False, last, len(names)
             with contextlib.suppress(FileNotFoundError):
@@ -196,12 +199,19 @@ def scan(directory, valid, cursor, budget, decide, deleted):
     return True, None, len(names)
 
 
+def _unreadable(error):
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
 def traced(lakes, budget):
     """Input hashes and artifact names the module traces of these trees name."""
     keys, names = set(), set()
     for lake in lakes:
         build = lake / "build"
-        for base, dirs, files in os.walk(build, followlinks=False):
+        # A listing that fails (other than a missing tree) aborts the pass: the subtree it hides
+        # may hold the only traces naming some entries, and those must not be deleted.
+        for base, dirs, files in os.walk(build, followlinks=False, onerror=_unreadable):
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(base, d))]
             for file in files:
                 if not file.endswith(".trace"):
@@ -485,8 +495,19 @@ def _pruning(state, env, store, outputs, found, pool, budget, report, previous, 
 
 
 def relink_first(state):
-    """Whether the next round stopped the last prune: the between-rounds child relinks first."""
-    return bool(read_json(Path(state) / STATE).get("stopped"))
+    """Whether the next round stopped the last prune: the between-rounds child relinks first.
+
+    Asking takes that turn: the flag clears, so the window after this one prunes first again even
+    if the next round also stops these relinks, and neither task can keep the other waiting.
+    """
+    path = Path(state) / STATE
+    report = read_json(path)
+    if not (isinstance(report, dict) and report.get("stopped")):
+        return False
+    report["stopped"] = False
+    with contextlib.suppress(OSError):
+        expanded_cache.atomic_json(path, report)
+    return True
 
 
 def _carry(report, previous):

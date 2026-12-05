@@ -251,6 +251,43 @@ class Prune(unittest.TestCase):
         self.assertIn("mapping_cursor", report)
         self.assertLess(report["mapping_cursor"], key(8) + ".json")
 
+    def test_a_round_asking_between_samples_stops_before_the_first_unlink(self):
+        self.revision("a" * 40, [1], age=DAY)
+        for n in range(1, 9):
+            self.mapping(n)
+        listed = []
+        restart = lake_prune.Budget.restart
+
+        def restarted(budget):
+            listed.append(True)
+            restart(budget)
+
+        # The round asks once the listing is done, where the sampled checks would not see it.
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            patch.object(lake_prune.Budget, "restart", restarted),
+        ):
+            report = lake_prune.prune(self.state, self.env, stop=lambda: bool(listed), now=NOW)
+        self.assertTrue(report["stopped"])
+        self.assertEqual(report["mappings_deleted"], 0)
+        self.assertEqual(len(self.left()), 8)
+
+    def test_an_unreadable_build_directory_deletes_nothing(self):
+        self.revision("a" * 40, [1], age=DAY)
+        for n in range(1, 4):
+            self.mapping(n)
+        self.trace(2, "Traced")
+        real = os.walk
+
+        def failing(top, **kw):
+            kw["onerror"](PermissionError(13, "Permission denied", str(top)))
+            yield from real(top, **{k: v for k, v in kw.items() if k != "onerror"})
+
+        with patch.object(lake_prune.os, "walk", failing):
+            report = self.prune()
+        self.assertIn("PermissionError", report["error"])
+        self.assertEqual(self.left(), [key(n) for n in range(1, 4)])
+
     def test_an_artifact_linked_recently_is_kept(self):
         self.revision("a" * 40, [1], age=DAY)
         old = self.store / "artifacts" / ("e" * 16 + ".olean")
@@ -413,6 +450,16 @@ class Child(unittest.TestCase):
             ):
                 background.main(str(state))
             self.assertEqual(calls, [("relink",), ("prune",)])
+            # That window took the relinks' turn: even if the round stopped them, the next
+            # window prunes first again.
+            (state / background.REQUESTS).write_text(json.dumps(rows))
+            calls.clear()
+            with (
+                patch.object(lake_prune, "prune", lambda s, env, stop, requested: calls.append(("prune",))),
+                patch.object(background, "_idle_lake", lambda *a: calls.append(("relink",))),
+            ):
+                background.main(str(state))
+            self.assertEqual(calls, [("prune",), ("relink",)])
 
 
 if __name__ == "__main__":
