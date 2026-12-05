@@ -804,8 +804,9 @@ bootstrap and trusted publisher integration are still required before activation
 labels, publication and fresh repository permissions to the existing controller.
 `NativeAdmissionPolicy` uses the installed Review admission policy exactly as
 GitHub admission does: the newest completed scoreboard for the current head and
-merge base counts, whoever posted it, and the hard boundary is CI, scope, the
-axiom audit and bump-guard. Boards published before this parity, which carry a
+merge base counts if a member of the Forgejo `reviewers` team posted it
+(`forgejo_admission_signers`), and the hard boundary is CI, scope, the axiom
+audit and bump-guard. Boards published before this parity, which carry a
 `tauceti-source:v2` provenance block, still count. `NativePublishers` names
 only the queue's own source accounts, by server-local principal ID: their
 `Merge-queue recovery for head` comments are recovery holds, as the GitHub bot

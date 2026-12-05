@@ -45,9 +45,11 @@ CONFIG_DIR="$HOME/.config/tauceti-queue"
 LONG_RUNNING=(tauceti-queue-monitoring.service tauceti-queue-task-activity.service)
 UNITS=("${LONG_RUNNING[@]}" tauceti-queue-monitoring-history.service tauceti-queue-monitoring-history.timer
        tauceti-queue-forgejo-team-sync.service tauceti-queue-forgejo-team-sync.timer
+       tauceti-queue-forgejo-reviewers-sync.service tauceti-queue-forgejo-reviewers-sync.timer
        tauceti-queue-claims-access.service tauceti-queue-claims-access.timer
        tauceti-queue-forgejo-claims-access.service tauceti-queue-forgejo-claims-access.timer)
-TIMERS=(tauceti-queue-monitoring-history.timer tauceti-queue-forgejo-team-sync.timer tauceti-queue-claims-access.timer
+TIMERS=(tauceti-queue-monitoring-history.timer tauceti-queue-forgejo-team-sync.timer
+        tauceti-queue-forgejo-reviewers-sync.timer tauceti-queue-claims-access.timer
         tauceti-queue-forgejo-claims-access.timer)
 
 ARGS=("$@")

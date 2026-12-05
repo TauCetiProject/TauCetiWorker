@@ -249,6 +249,7 @@ RUN_STDLIB=(
   queue_statistics.py
   queue_admission_state.py
   queue_admission.py
+  queue_signers.py
   queue_admission_evidence.py
   queue_insertion_check.py
   queue_admission_adapter.py
@@ -296,6 +297,7 @@ RUN_STDLIB=(
   rubric_bundle.py
   safe_exists.py
   scoreboard_trust.py
+  review_signers.py
   security_audit.py
   security_audit_pool.py
   security_audit_watchdog.py

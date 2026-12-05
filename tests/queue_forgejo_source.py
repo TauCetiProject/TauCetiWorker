@@ -30,6 +30,7 @@ from tauceti_queue.forgejo_source import (
     NativePullRequest,
 )
 from tauceti_queue.mixed_identity import SourceNumber
+from tauceti_queue.signers import Signers
 from tauceti_queue.store import Store
 from tauceti_queue.task_identity import NATIVE_GIT_REFS
 from tauceti_worker.source_identity import SourceActor
@@ -54,7 +55,9 @@ class NativeSource(unittest.TestCase):
         self.actor = SourceActor.from_native(self.repository.forge, {"id": 7, "login": "reviewer"})
         self.queue = SourceActor.from_native(self.repository.forge, {"id": 8, "login": "queue"})
         self.publishers = NativePublishers(self.identity, frozenset({self.queue.principal}))
-        self.policy = NativeAdmissionPolicy(self.publishers, rubrics=("proof",), prefix="Math/", allow_files=())
+        self.policy = NativeAdmissionPolicy(
+            self.publishers, rubrics=("proof",), prefix="Math/", allow_files=(), signers=Signers.unchecked()
+        )
         self.rows = []
         self.status_rows = []
         self.permission = "write"
@@ -227,7 +230,9 @@ class NativeSource(unittest.TestCase):
         with self.assertRaises(ValueError):
             NativePublishers(self.identity, frozenset({PrincipalRef(self.repository.forge, "0")}))
         other = replace(self.publishers, source=replace(self.identity, native_id=42))
-        changed = NativeAdmissionPolicy(other, rubrics=("proof",), prefix="Math/", allow_files=())
+        changed = NativeAdmissionPolicy(
+            other, rubrics=("proof",), prefix="Math/", allow_files=(), signers=Signers.unchecked()
+        )
         with self.assertRaises(ValueError):
             ForgejoSourceAdapter(self.identity, self.api, self.clone, token="token", admission_policy=changed)
         self.assertNotEqual(self.policy.revision, changed.revision)
@@ -301,7 +306,7 @@ class NativeSource(unittest.TestCase):
         hold = "Merge-queue recovery for head `" + "c" * 40 + "`\n<!--tauceti-rebase:v1 " + "c" * 40 + "-->"
         self.rows = [self.comment(), self.comment(user=(8, "queue"), body=hold, comment_id=2)]
         self.source.admission_policy = MixedNativePolicy(
-            self.publishers, rubrics=("proof",), prefix="Math/", allow_files=()
+            self.publishers, rubrics=("proof",), prefix="Math/", allow_files=(), signers=Signers.unchecked()
         )
         result = self.decide()
         self.assertEqual(result["recovery_heads"], ["c" * 40])
@@ -418,9 +423,16 @@ class NativeSource(unittest.TestCase):
             )
             return policy.evaluate(snapshot)[0]["merge"]
 
-        mixed = MixedNativePolicy(self.publishers, rubrics=("proof",), prefix="Math/", allow_files=())
+        mixed = MixedNativePolicy(
+            self.publishers, rubrics=("proof",), prefix="Math/", allow_files=(), signers=Signers.unchecked()
+        )
         unnamed = NativeAdmissionPolicy(
-            self.publishers, rubrics=("proof",), prefix="Math/", allow_files=(), repository=""
+            self.publishers,
+            rubrics=("proof",),
+            prefix="Math/",
+            allow_files=(),
+            repository="",
+            signers=Signers.unchecked(),
         )
         with patch.object(review_policy, "with_phased_rubrics", with_phased_rubrics, create=True):
             for policy in (self.policy, mixed):

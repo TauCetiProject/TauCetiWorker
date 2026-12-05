@@ -22,6 +22,7 @@ from .admission_state import AdmissionState
 from .controller import COMMENT_MARKER
 from .eligibility import KEEP
 from .github_adapter import RequestDeferred
+from .signers import comment_author, signed_comments
 from .store import dumps, loads
 
 log = logging.getLogger(__name__)
@@ -177,8 +178,15 @@ def withdrawal_comment_body(repo, number, head, reason, comment, meta, rubrics):
     return "\n".join(lines)
 
 
+# A pinned policy older than signers reads every board; the queue then filters them itself.
+POLICY_TAKES_SIGNERS = "signers" in inspect.signature(policy.decide_from_comments).parameters
+
+
 class AdmissionPolicy:
-    def __init__(self, *, rubrics, prefix: str, allow_files, repository: str = ""):
+    def __init__(self, *, rubrics, prefix: str, allow_files, signers, repository: str = ""):
+        """`signers` (tauceti_queue.signers) names whose scoreboards count; boards by anyone else
+        are dropped before the shared policy reads them."""
+        self.signers = signers
         self.rubrics = tuple(rubrics)
         self.repository = repository
         self.prefix = prefix
@@ -195,7 +203,7 @@ class AdmissionPolicy:
                 self.source_revision = commit
         except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
             pass  # unpackaged source still records its exact source digest
-        self.revision = digest(
+        self._revision = digest(
             {
                 "code": source,
                 "rubrics": self.rubrics,
@@ -205,6 +213,10 @@ class AdmissionPolicy:
                 "large_refactor_approval": LARGE_REFACTOR_APPROVAL_VERSION,
             }
         )
+
+    @property
+    def revision(self):
+        return digest({"policy": self._revision, "signers": self.signers.digest()})
 
     def rubrics_for(self, number):
         """The rubrics PR `number` must have green: the configured ones, then any the pinned review
@@ -224,8 +236,13 @@ class AdmissionPolicy:
 
     def evaluate(self, snapshot):
         rubrics = self.rubrics_for(snapshot.pull.number)
+        signers = self.signers.current()
+        comments = signed_comments(snapshot.comments, signers)
+        if signers is None:  # unchecked: every board counts, by the policy's wildcard once it has one
+            anyone = getattr(policy, "ANYONE", None)
+            signers = frozenset({anyone} if anyone else filter(None, map(comment_author, comments)))
         result = policy.decide_from_comments(
-            snapshot.comments,
+            comments,
             snapshot.pull.head_sha,
             set(rubrics),
             snapshot.paths,
@@ -241,6 +258,7 @@ class AdmissionPolicy:
             scope=snapshot.statuses.get("scope", ""),
             merge_base_sha=snapshot.merge_base_sha,
             self_tested=snapshot.self_tested,
+            **({"signers": signers} if POLICY_TAKES_SIGNERS else {}),
         )
         if snapshot.diff_guard:
             # The PR-level diff guards PR CI would have run. A violating head is never admitted;
@@ -255,7 +273,9 @@ class AdmissionPolicy:
         result["recovery_heads"] = sorted(recovery_heads(snapshot.comments))
         if result["review_safe"] and snapshot.pull.head_sha in result["recovery_heads"]:
             result.update(merge=False, reason="waiting on a trusted recovery request for this head")
-        board = policy.latest_current_scoreboard(snapshot.comments, snapshot.pull.head_sha)
+        board = policy.latest_current_scoreboard(
+            comments, snapshot.pull.head_sha, *((signers,) if POLICY_TAKES_SIGNERS else ())
+        )
         comment, meta = board if board else ({}, {})
         states = meta.get("states")
         if not isinstance(states, dict) or not states:
@@ -364,8 +384,15 @@ class AdmissionPoller:
                 self.state.dirty(row["number"], head=row["head_sha"], urgent=True)
 
     def is_current(self, number, head):
+        """Did admission evaluate this head, under a signer listing that still stands? Past the
+        listing's age limit an approval is kept but joins no batch until the team is listed again."""
         work = self.state.get(number)
-        return bool(work and work["head_sha"] == head and work["generation"] == work["evaluated_generation"])
+        return bool(
+            work
+            and work["head_sha"] == head
+            and work["generation"] == work["evaluated_generation"]
+            and self.policy.signers.listed()
+        )
 
     def insertion_check(self, number, head):
         """None when the PR's admission inputs still match those admission evaluated for `head`, else
@@ -386,6 +413,8 @@ class AdmissionPoller:
         work = self.state.get(number)
         if not work or work["head_sha"] != head or work["generation"] != work["evaluated_generation"]:
             return "not evaluated at this head"
+        if not self.policy.signers.listed():
+            return f"scoreboard signers {self.policy.signers.label} not listed within the age limit"
         held = self._insertion_held.get(number)
         if held and held[:2] == (head, work["evaluated_version"]) and self.clock() < held[2]:
             # The last read disagreed with this very evaluation: wait before reading again, so a
@@ -606,6 +635,7 @@ class AdmissionPoller:
             configure_polling(
                 clock=self.clock, refresh_seconds=self.controller.setting("approval_poll_interval_seconds")
             )
+        self.policy.signers.digest()  # refreshes a listing that is due, whether or not a PR is read this pass
         summary = {
             "at": self.clock(),
             "reason": reason,
