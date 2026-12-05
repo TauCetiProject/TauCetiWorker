@@ -6,8 +6,8 @@ changed), so a worker's store reaches 300k to 600k mappings, all private inodes,
 generation recycle deletes it whole (decision 325). Each one costs an inode the host's XFS metadata
 buffers cycle through.
 
-This runs in the between-rounds child (`background_relink.main`) after its relink passes, holding
-the worker's build-tree lock, so no round and no Lake process of this worker uses the store. It
+This runs in the between-rounds child (`background_relink.main`) before its relink passes (it is
+short, and a smaller store shortens their private-store sweep), holding the worker's build-tree lock, so no round and no Lake process of this worker uses the store. It
 keeps a mapping when any of these holds:
 
 - a module trace in one of the worker's build trees names its input hash (`depHash`);
@@ -74,17 +74,26 @@ def _number(env, name, default):
     return value if value >= 0 else default
 
 
-def trees(state: Path):
-    """`(checkout, lake)` for each of the worker's build trees: in place, or parked between rounds."""
+def primary_checkout(state: Path) -> Path:
+    """The worker's main checkout, as `config` places it (TauCeti keeps the legacy layout)."""
+    from .config import legacy_project
+    from .paths import HERE, legacy_data_root
+
+    return legacy_data_root(HERE) / "checkouts" / state.name / "TauCeti" if legacy_project() else state / "checkout"
+
+
+def trees(state: Path, requested=()):
+    """`(checkout, lake)` for each of the worker's build trees: in place, or parked between rounds.
+
+    The main checkout, every per-source checkout and any checkout a relink request names. A parked
+    tree counts even when its checkout is gone (a released per-round worktree)."""
     from .background_relink import parked
 
-    checkouts = [state / "checkout"]
+    checkouts = [primary_checkout(state), *(Path(c) for c in requested)]
     with contextlib.suppress(OSError):
-        checkouts += sorted(
-            p for p in (state / "sources").glob("*/checkout") if not p.is_symlink() and not p.parent.is_symlink()
-        )
+        checkouts += sorted(p / "checkout" for p in (state / "sources").iterdir() if p.is_dir() and not p.is_symlink())
     found = []
-    for checkout in checkouts:
+    for checkout in dict.fromkeys(checkouts):
         for lake in (checkout / ".lake", parked(checkout)):
             if lake.is_dir() and not lake.is_symlink():
                 found.append((checkout, lake))
@@ -100,10 +109,13 @@ class Budget:
     def spent(self):
         return self.used >= self.limit or time.monotonic() >= self.deadline
 
-    def check(self):
+    def remaining(self):
+        return max(0.0, self.deadline - time.monotonic())
+
+    def check(self, *, now=False):
         """Raise once the round wants the tree or the time is up (cheaply, every few calls)."""
         self.checks += 1
-        if self.checks % CHECK_EVERY == 1 and (self.stop() or time.monotonic() >= self.deadline):
+        if (now or self.checks % CHECK_EVERY == 1) and (self.stop() or time.monotonic() >= self.deadline):
             raise Stopped
 
 
@@ -131,7 +143,7 @@ def traced(lakes, budget):
     return keys, names
 
 
-def wanted(pool, checkouts, env, recent):
+def wanted(pool, checkouts, env, recent, budget):
     """Input hashes the pool revision maps a next preparation can fetch list, or None if unknown."""
     maps = sorted(
         (p for p in (pool / "revisions" / PACKAGE).glob("*.jsonl") if expanded_cache.REVISION.fullmatch(p.stem)),
@@ -142,10 +154,13 @@ def wanted(pool, checkouts, env, recent):
         return None  # No revision index: what the next preparation fetches is unknown.
     chosen = maps[:recent]
     for checkout in checkouts:
+        budget.check(now=True)
         if (checkout / ".git").exists():
-            chosen += expanded_cache.likely_revisions(pool, checkout, env, recent=recent) or []
+            timeout = max(1.0, min(60.0, budget.remaining()))
+            chosen += expanded_cache.likely_revisions(pool, checkout, env, recent=recent, timeout=timeout) or []
     keys = set()
     for path in dict.fromkeys(chosen):
+        budget.check(now=True)
         keys |= expanded_cache.revision_inputs(path)
     return keys
 
@@ -238,7 +253,7 @@ def prune_artifacts(store, keep, budget, report, *, now, grace):
     return True
 
 
-def prune(state, env, *, stop=lambda: False, now=None):
+def prune(state, env, *, stop=lambda: False, now=None, requested=()):
     """One bounded pass over `state`'s own Lake store. Returns its report, or None when off."""
     state = Path(state)
     if not enabled(env) or not env.get("LAKE_CACHE_DIR"):
@@ -280,7 +295,7 @@ def prune(state, env, *, stop=lambda: False, now=None):
         artifacts_complete_at=last if isinstance(last, (int, float)) and last <= now else 0,
     )
     started = time.monotonic()
-    found = trees(state)
+    found = trees(state, requested)
     for checkout, lake in found:
         if interrupted(lake):
             report["skipped"] = f"the last round on {lake} was interrupted"
@@ -290,7 +305,7 @@ def prune(state, env, *, stop=lambda: False, now=None):
             return _finish(state, report, started)
     try:
         keys, traced_names = traced([lake for _, lake in found], budget)
-        revision_keys = wanted(expanded_cache.root(env), [checkout for checkout, _ in found], env, recent)
+        revision_keys = wanted(expanded_cache.root(env), [checkout for checkout, _ in found], env, recent, budget)
         if revision_keys is None:
             report["skipped"] = "no pool revision index: the next preparation's inputs are unknown"
             return _finish(state, report, started)

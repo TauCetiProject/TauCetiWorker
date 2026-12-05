@@ -195,9 +195,25 @@ class Prune(unittest.TestCase):
         self.assertEqual(self.left(), [key(2)])
         self.assertEqual(self.prune()["mappings_deleted"], 1)
 
-    def test_parked_trees_count(self):
+    def test_main_and_requested_checkouts_count(self):
         self.revision("a" * 40, [1], age=DAY)
-        parked = background.parked(self.checkout) / "build/lib/lean"
+        main, other = self.root / "main" / "TauCeti", self.root / "elsewhere" / "TauCeti"
+        for n, checkout in ((2, main), (3, other)):
+            (checkout / ".lake/build/lib/lean").mkdir(parents=True)
+            (checkout / ".lake/build/lib/lean/M.trace").write_text(json.dumps(dict(depHash=key(n))))
+            self.mapping(n)
+        self.mapping(4)
+        with (
+            patch.object(lake_prune, "primary_checkout", lambda state: main),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            lake_prune.prune(self.state, self.env, now=NOW, requested=[str(other)])
+        self.assertEqual(self.left(), [key(2), key(3)])
+
+    def test_parked_trees_count_even_without_their_checkout(self):
+        self.revision("a" * 40, [1], age=DAY)
+        released = self.state / "sources" / "s2" / "checkout"
+        parked = background.parked(released) / "build/lib/lean"
         parked.mkdir(parents=True)
         (parked / "P.trace").write_text(json.dumps(dict(depHash=key(2), outputs=outputs(2))))
         self.mapping(2)
@@ -208,7 +224,7 @@ class Prune(unittest.TestCase):
 
 @unittest.skipUnless(background.supported(), "the between-rounds child is Linux only")
 class Child(unittest.TestCase):
-    def test_the_child_prunes_after_its_relinks_unless_stopped(self):
+    def test_the_child_prunes_before_its_relinks(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(os.path.realpath(tmp)) / "w1"
             state.mkdir()
@@ -216,9 +232,16 @@ class Child(unittest.TestCase):
             rows = {"/nowhere": dict(env={"LAKE_CACHE_DIR": "/s"})}
             (state / background.REQUESTS).write_text(json.dumps(rows))
             calls = []
-            with patch.object(lake_prune, "prune", lambda s, env, stop: calls.append((s, env["LAKE_CACHE_DIR"]))):
+            with (
+                patch.object(
+                    lake_prune,
+                    "prune",
+                    lambda s, env, stop, requested: calls.append(("prune", env["LAKE_CACHE_DIR"], requested)),
+                ),
+                patch.object(background, "_idle_lake", lambda *a: calls.append(("relink",))),
+            ):
                 background.main(str(state))
-            self.assertEqual(calls, [(state, "/s")])
+            self.assertEqual(calls, [("prune", "/s", ["/nowhere"]), ("relink",)])
 
 
 if __name__ == "__main__":

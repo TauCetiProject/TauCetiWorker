@@ -465,7 +465,7 @@ SEED_RECENT = 4  # newest pool maps, for a revision CI published after this host
 NAMED_ARCHIVE = re.compile(r'"([0-9a-f]{16}\.ltar)"')
 
 
-def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT):
+def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT, timeout=60):
     """The pool revision maps a fetch from `cwd` can pick, or None when no walk finds one.
 
     The nearest `SEED_PER_WALK` published revisions walking back from HEAD and from the base
@@ -480,7 +480,9 @@ def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT):
     chosen = []
     for ref in ("HEAD", "origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")):
         try:
-            walk = subprocess.run(["git", "rev-list", *count, ref], cwd=cwd, capture_output=True, text=True, timeout=60)
+            walk = subprocess.run(
+                ["git", "rev-list", *count, ref], cwd=cwd, capture_output=True, text=True, timeout=timeout
+            )
         except (OSError, subprocess.SubprocessError):
             return None
         if walk.returncode != 0:

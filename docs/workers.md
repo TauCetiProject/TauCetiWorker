@@ -675,9 +675,9 @@ cleanup report's `abandoned_review_work` field counts the directories trimmed.
 Every preparation writes a private `outputs/TauCeti/<input hash>.json` mapping for each module a
 newer main revision changed (about 18k a round on tauchonki), so without pruning a worker's store
 reaches hundreds of thousands of mappings, one inode each, before its 3-day generation recycle.
-After its relinks, still holding `<state>/build-tree.lock`, the between-rounds child prunes the
+Before its relinks, holding `<state>/build-tree.lock`, the between-rounds child prunes the
 worker's default store (`tauceti_worker/lake_prune.py`). It keeps a TauCeti mapping that a module
-trace of one of the worker's build trees names (in place or parked), that a pool revision map the
+trace of one of the worker's build trees names (in place, or parked even without its checkout), that a pool revision map the
 next preparation can fetch lists (the nearest published revisions on each tree's HEAD and base
 branch walks, and the 4 newest maps, `TAUCETI_LAKE_PRUNE_REVISIONS`), that is younger than 2 hours
 (`TAUCETI_LAKE_PRUNE_GRACE_H`), or that Lake built locally less than a day ago
