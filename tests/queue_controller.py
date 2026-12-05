@@ -3167,11 +3167,8 @@ class PreRebaseBeforeDispatch(PreRebasedCase):
         task = self.controller.claim_task("worker-1", "admin-worker")
         self.assertIn("pre_rebased", task.extra)
         self.controller.release_task(task.task_id, task.claim_token, "prepared_clean")
-        for number in (301, 302):  # classified as ordinary, as the lane's insertion pass would
-            self.approve(number, {f"P{number}.lean": f"{number}\n"})
-            row = self.controller.input_for(PROJECT, number)
-            evidence = {**loads(row["evidence"], {}), CONTROL_EVIDENCE: False}
-            self.controller.store.update("inputs", {"id": row["id"]}, evidence=json.dumps(evidence))
+        self.approve(301, {"P301.lean": "301\n"})
+        self.approve(302, {"P302.lean": "302\n"})
         self.controller.tick()
         behind = self.controller.store.row("batches", {"state": "open"}, order="id DESC")
         self.assertNotEqual(behind["id"], batch["id"])
@@ -5031,11 +5028,7 @@ class LaneAfterPreparedSuccessor(PreRebasedCase):
         self.assertEqual(self.controller.status()["counters"]["control_lane_yields"], 1)
         self.assertNotEqual(head["id"], ahead["id"])
         # The batch behind is not prepared on the new head's tip, which the lane would discard in turn.
-        for number in (301, 302):  # classified as ordinary, as the lane's insertion pass would
-            self.approve(number, {f"P{number}.lean": f"{number}\n"})
-            row = self.controller.input_for(PROJECT, number)
-            evidence = {**loads(row["evidence"], {}), CONTROL_EVIDENCE: False}
-            self.controller.store.update("inputs", {"id": row["id"]}, evidence=json.dumps(evidence))
+        self.ordinary(301, 302)
         self.controller.tick()
         behind = self.controller.store.row("batches", {"state": "open", "lane": ""}, order="id DESC")
         self.assertEqual(
@@ -5059,6 +5052,63 @@ class LaneAfterPreparedSuccessor(PreRebasedCase):
         self.assertEqual(self.head()["id"], lane["id"], "the lane goes next")
         self.assertIsNone(self.controller._state("control_lane_yielded"))
         self.assertEqual(len(self.controller.store.journal_entries("control-lane-yielded")), 1)
+
+    def ordinary(self, *numbers):
+        """Approve `numbers` as ordinary (classified as no control-file change) PRs."""
+        for number in numbers:
+            self.approve(number, {f"P{number}.lean": f"{number}\n"})
+            row = self.controller.input_for(PROJECT, number)
+            evidence = {**loads(row["evidence"], {}), CONTROL_EVIDENCE: False}
+            self.controller.store.update("inputs", {"id": row["id"]}, evidence=json.dumps(evidence))
+
+    def test_an_emergency_head_after_the_yield_does_not_let_the_batch_behind_prepare(self):
+        batch, claimed = self.claimed_preparation()
+        self.controller.release_task(claimed.task_id, claimed.claim_token, "prepared_clean")
+        lane = self.open_lane()
+        self.land_head()
+        self.assertEqual(self.head()["id"], batch["id"])
+        self.ordinary(301, 302)
+        self.controller.tick()
+        behind = self.controller.store.row("batches", {"state": "open", "lane": ""}, order="id DESC")
+        self.controller.set_setting("emergency_enabled", True, "t")
+        self.approve(501, {"E501.lean": "501\n"})
+        self.assertTrue(self.controller.request_emergency(PROJECT, 501, "admin-worker", surface="test")["accepted"])
+        self.controller.tick()
+        self.land_head()
+        emergency = self.head()
+        self.assertEqual(emergency["urgent"], 2, self.controller._reasons)
+        self.verify_head()
+        self.controller.tick()
+        self.assertEqual(
+            self.controller._pre_rebased_prepare_blocked(self.row(behind)),
+            f"control-file lane batch {lane['id']} goes after head {emergency['id']}",
+        )
+        self.assertEqual([t for t in self.pre_rebased_tasks() if t["batch_id"] == behind["id"]], [])
+        self.land_head()
+        self.assertEqual(self.head()["id"], lane["id"], "the lane goes next after the emergency batch")
+
+    def test_a_batch_prepared_on_its_own_base_on_main_holds_the_lane(self):
+        batch = self.open_batch()
+        lane = self.open_lane()
+        batch = self.row(batch)
+        self.assertEqual((batch["base"], batch["prepared_version"]), (self.controller._canonical, batch["version"]))
+        self.assertEqual(self.controller._lane_yields_to(lane)["id"], batch["id"])
+        self.controller.store.update("batches", {"id": batch["id"]}, prepared_version=None)
+        self.assertIsNone(self.controller._lane_yields_to(lane))
+
+    def test_the_yield_is_recorded_with_the_seal_or_not_at_all(self):
+        batch, claimed = self.claimed_preparation()
+        self.controller.release_task(claimed.task_id, claimed.claim_token, "prepared_clean")
+        lane = self.open_lane()
+        ahead = self.head()
+        with mock.patch.object(self.controller, "_record_lane_yield", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.land_head()
+        self.assertEqual(self.row(batch)["state"], "open", "the seal was rolled back with the yield")
+        self.assertEqual(self.controller.store.row("batches", {"id": ahead["id"]})["state"], "landed")
+        self.controller.tick()
+        self.assertEqual(self.head()["id"], batch["id"])
+        self.assertEqual(self.controller._state("control_lane_yielded"), {"lane": lane["id"], "to": batch["id"]})
 
     def test_the_lane_waits_for_a_claimed_preparation(self):
         batch, claimed = self.claimed_preparation()

@@ -6946,17 +6946,18 @@ class Controller:
                 self._seal_successor(now)
             self._reasons.append(reason)
             return
-        self._make_head(batch, now)
-        if yielded_to is not None:
-            self._record_lane_yield(lane, batch, now)
+        with self.store.transaction():  # the yield is recorded with the seal, or neither happens
+            self._make_head(batch, now)
+            if yielded_to is not None:
+                self._record_lane_yield(lane, batch, now)
         self._seal_successor(now)
 
     def _lane_yields_to(self, lane: dict[str, Any]) -> dict[str, Any] | None:
         """The ordinary open batch the ready lane batch lets go first, or None when the lane goes now.
 
         Decision 330 B. A lane head lands on `main` ahead of the next ordinary batch, so that batch's
-        preparation on `main` (the tip the previous head landed as) is carried by replay onto the lane
-        and must be verified again: about one prepare (1504 lost 62 minutes for one PR on 4 Dec, 1554
+        preparation on `main` (the tip the previous head landed as, or its own base when that is
+        still `main`) is carried by replay onto the lane and must be verified again: about one prepare (1504 lost 62 minutes for one PR on 4 Dec, 1554
         overtook a preparation 65 minutes in on 6 Dec). So the lane waits behind the batch when its
         preparation on `main` is finished (`pre_rebase_prepared` is its pre-rebased tip) or claimed by
         a worker. A claimed one has normally run for at least the previous head's CI round (it starts
@@ -6983,9 +6984,14 @@ class Controller:
             and batch["pre_rebase_prepared"] == batch["pre_rebase_tip"]
         ):
             return batch
-        task = self._open_pre_rebased_prepare(batch)
-        if task is not None and task["onto"] == canonical and self._active_claims(batch["id"], task_id=task["id"]):
-            return batch
+        if batch["base"] == canonical and batch["prepared_version"] == batch["version"]:
+            return batch  # prepared on its own base, which is `main` (no head moved it since)
+        for task in (self._open_pre_rebased_prepare(batch), self._open_own_base_prepare(batch)):
+            on_main = task is not None and (
+                task["onto"] == canonical if self._pre_rebased_prepare(task) else batch["base"] == canonical
+            )
+            if on_main and self._active_claims(batch["id"], task_id=task["id"]):
+                return batch
         return None
 
     def _record_lane_yield(self, lane: dict[str, Any], batch: dict[str, Any], now: float) -> None:
@@ -6994,15 +7000,14 @@ class Controller:
         self._count("control_lane_yields")
         self.store.journal(now, "control-lane-yielded", lane["id"], to=batch["id"])
 
-    def _lane_waits_behind(self, head: dict[str, Any] | None) -> dict[str, Any] | None:
-        """The ready lane batch when it yielded to `head` and goes next after it, else None."""
-        if head is None:
+    def _lane_waits_behind(self) -> dict[str, Any] | None:
+        """The ready lane batch when it has used its one yield, so it is the next head after the
+        running one and any emergency batch; else None."""
+        if not self.setting("control_lane_yields_to_prepared"):
             return None
         yielded = self._state("control_lane_yielded") or {}
         lane = self._lane_ready()
-        if lane is None or yielded.get("lane") != lane["id"] or yielded.get("to") != head["id"]:
-            return None
-        if not self.setting("control_lane_yields_to_prepared"):
+        if lane is None or yielded.get("lane") != lane["id"]:
             return None
         return lane
 
@@ -8693,11 +8698,11 @@ class Controller:
             # The head is about to land: a preparation started now would be preserved across the landing
             # and the seal would wait for it with staging idle (510's 1555 after 509, 24 Nov).
             return f"head {head['id']} passed CI and is landing"
-        lane = self._lane_waits_behind(head)
+        lane = self._lane_waits_behind()
         if lane is not None:
-            # Decision 330 B: the lane batch yielded to this head and goes next, so a preparation on
-            # the head's tip would be carried onto the lane and verified again. It starts on the lane
-            # head's tip instead (decision 299 C).
+            # Decision 330 B: the lane batch has yielded once and goes next, so a preparation on the
+            # head's tip (also an emergency head's) would be carried onto the lane and verified again.
+            # It starts on the lane head's tip instead (decision 299 C).
             return f"control-file lane batch {lane['id']} goes after head {head['id']}"
         if batch["pre_rebase_onto"] != self._pre_rebase_target() or batch["pre_rebase_source"] != batch["tip"]:
             return "the pre-rebase is not up to date"

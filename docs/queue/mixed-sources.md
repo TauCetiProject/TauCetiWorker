@@ -242,7 +242,8 @@ primary; otherwise every rule below is off.
   1555 followed it). So with `control_lane_yields_to_prepared` on (the default),
   the lane batch lets the oldest ordinary open batch go first when that batch's
   preparation on `main` is finished (`pre_rebase_prepared` is its pre-rebased
-  tip) or claimed by a worker; while a claimed one runs, the slot stays empty
+  tip, or it was prepared on its own base and that is still `main`) or claimed by
+  a worker; while a claimed one runs, the slot stays empty
   for it, as it would without a lane batch (status reason: `control-file lane
   batch N goes after open batch M, whose preparation on main it would
   discard`). A preparation counts once it is claimed, with no minimum progress:
@@ -251,13 +252,14 @@ primary; otherwise every rule below is off.
   unclaimed task, or a preparation on an older tip, has nothing left to lose, and
   the lane goes first. The lane yields at most once (`state:control_lane_yielded`,
   cleared when it becomes the head): it is the next head after the batch it let
-  through, whatever has been prepared since, and the batch after that one is not
-  prepared on its tip, which the lane would discard in turn (`control-file lane
-  batch N goes after head M` in its pre-rebase status); it is prepared on the
+  through (after any emergency batch), whatever has been prepared since, and
+  until then the batch after that one is not prepared on the running head's tip,
+  which the lane would discard in turn (`control-file lane batch N goes after
+  head M` in its pre-rebase status); it is prepared on the
   lane head's tip instead ([controller.md](controller.md), "Unchecked control-file
   lane tips"). So a lane PR waits at most one more cycle. The journal records
-  `control-lane-yielded` (`to`: the batch it let through) when that batch becomes
-  the head, and the counter `control_lane_yields`.
+  `control-lane-yielded` (`to`: the batch it let through) in the same transaction
+  as that batch's seal, and the counter `control_lane_yields`.
 
   **Urgent control-file fixes.** To land one PR now (a fix for a broken `main` or
   for staging), use `bors emergency` ([operations.md](operations.md), "Landing a
