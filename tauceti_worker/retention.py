@@ -31,6 +31,13 @@ TRANSCRIPT_LIFETIME = 30 * 86400
 LAKE_STORE_CHECK_SECONDS = 1800
 LAKE_STORE_WALK_SECONDS = 60.0
 LAKE_STORE_POLICY = "lake-store.json"
+# Review scratch whose rendered output no code path can reconcile (a plan, but neither a publication
+# receipt nor a review context; see `_unreconcilable`) is deleted once untouched this long, a few
+# directories per cleanup run: each holds about 50k files, and a burst of unlinks churns the host's
+# filesystem metadata. `TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN` overrides the count (0: keep them).
+ABANDONED_REVIEW_AGE = 7 * 86400
+ABANDONED_REVIEW_PER_RUN = 8
+ABANDONED_REVIEW_SECONDS = 180.0
 LAKE_STORE_MARKER = "lake-store-size.json"
 GIB = 1024**3
 
@@ -389,15 +396,66 @@ class ProcessReferences:
         return live_use.referenced_users(path, self.value)
 
 
-def _review_scratch_deletable(path, report):
-    """Under ``path``'s live.lock: the mount points to pass to ``remove``, or None (noted)."""
+def _unreconcilable(path, now):
+    """Rendered review output that no code path can ever reconcile, untouched for
+    ``ABANDONED_REVIEW_AGE``. Review engines before durable publication (TauCetiReview #229, 11 Nov
+    2026) wrote a plan and posted in the same run, with neither ``publication.json`` nor
+    ``review-context.json``. ``review_runtime.recover`` needs one of those records to republish,
+    and ``pending_reviews`` withholds a head only for one, so such a directory is kept forever by
+    the reconciliation check below and used by nothing. Current engines write the context before
+    any inference, so live work never matches."""
+    names = ("publication.json", "review-context.json")
+    if any((path / name).exists() or (path / name).is_symlink() for name in names):
+        return False
+    stamp = _review_stamp(path)
+    return stamp is not None and now - stamp >= ABANDONED_REVIEW_AGE
+
+
+def _review_stamp(path):
+    """When a review directory's run last recorded anything: the owner's finish or a plan. Not the
+    directory's own mtime, which taking ``live.lock`` for the first time moves."""
+    stamps = []
+    for name in ("owner.json", "post_plan.json", "plan.json"):
+        with contextlib.suppress(FileNotFoundError):
+            stamps.append((path / name).lstat().st_mtime)
+    return max(stamps, default=None)
+
+
+def abandoned_review_limit(env=None):
+    """How many unreconcilable review directories one cleanup run deletes."""
+    env = os.environ if env is None else env
+    raw = env.get("TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN")
+    if raw is None:
+        return ABANDONED_REVIEW_PER_RUN
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        log(f"retention: ignoring TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN={raw!r}; it must be a count (0: none)")
+        return ABANDONED_REVIEW_PER_RUN
+    return value
+
+
+def _review_scratch_deletable(path, report, *, abandoned=False, now=None):
+    """Under ``path``'s live.lock: (mount points to pass to ``remove``, whether the directory is
+    deletable only as unreconcilable output), or None (noted). ``abandoned`` admits the latter."""
     from . import live_use
 
+    if path.name.endswith(".retention-deleting"):
+        # A deletion this collector already decided and was interrupted in, perhaps after
+        # owner.json was gone: finish it, still subject to the mount and process checks.
+        mounts = mount_points()
+        if mounts is None or any(p == path.resolve() or p.is_relative_to(path.resolve()) for p in mounts):
+            note(report, "protected", str(path))
+            return None
+        return mounts, False
     owner = read_json(path / "owner.json")
     if not (owner.get("finished") or live_use.owner_stopped(owner.get("process"))):
         note(report, "protected", str(path))
         return None
     publication = read_json(path / "publication.json")
+    unreconciled = False
     if ((path / "publication.json").exists() and publication.get("state") not in {"published", "superseded"}) or (
         not publication
         and any(
@@ -405,25 +463,31 @@ def _review_scratch_deletable(path, report):
             for name in ("post_plan.json", "plan.json")
         )
     ):
-        note(report, "protected", f"{path}: rendered review output awaits reconciliation")
-        return None
+        if not (abandoned and _unreconcilable(path, time.time() if now is None else now)):
+            note(report, "protected", f"{path}: rendered review output awaits reconciliation")
+            return None
+        unreconciled = True
     mounts = mount_points()
     if mounts is None or any(p == path.resolve() or p.is_relative_to(path.resolve()) for p in mounts):
         note(report, "protected", str(path))
         return None
-    return mounts
+    return mounts, unreconciled
 
 
 def collect_review_scratch(cfg, report, *, dry=False):
     collect_review_scratches([cfg], report, dry=dry)
 
 
-def collect_review_scratches(configs, report, *, dry=False, deadline=None):
+def collect_review_scratches(configs, report, *, dry=False, deadline=None, abandoned=0, now=None):
     """Only worker-owned review inputs; review results and outboxes live elsewhere.
 
     Two passes share one process inventory: the first selects directories whose owner has
     finished or stopped, the second rechecks each under its lock against an inventory begun
-    after the selection, and deletes it only if no process references it."""
+    after the selection, and deletes it only if no process references it.
+
+    ``abandoned`` (the cleanup run only, never a round's own collection) also admits up to that
+    many unreconcilable directories (`_unreconcilable`), oldest first, within
+    ``ABANDONED_REVIEW_SECONDS``; the rest wait for a later run."""
     candidates = []
     for cfg in configs:
         if past(deadline):
@@ -434,24 +498,37 @@ def collect_review_scratches(configs, report, *, dry=False, deadline=None):
                 continue
             try:
                 with locked(path / "live.lock", dry=dry):
-                    if _review_scratch_deletable(path, report) is not None:
-                        candidates.append((path, parent))
+                    found = _review_scratch_deletable(path, report, abandoned=abandoned > 0, now=now)
+                    if found is not None:
+                        candidates.append((found[1], _review_stamp(path) if found[1] else 0, path, parent))
             except (BlockingIOError, FileNotFoundError):
                 continue
             except OSError as error:
                 note(report, "errors", f"{path}: {error}")
+    # Ordinary scratch first, then unreconcilable output oldest first.
+    candidates.sort(key=lambda item: (item[0], item[1]))
     selected = time.monotonic()
     references = ProcessReferences()
-    for path, parent in candidates:
+    budget, stop = abandoned, None
+    for unreconciled, _, path, parent in candidates:
+        if unreconciled:
+            if stop is None:
+                stop = time.monotonic() + ABANDONED_REVIEW_SECONDS
+            if budget <= 0 or past(deadline) or past(stop):
+                note(report, "protected", f"{path}: unreconcilable review output, deferred to a later run")
+                continue
         try:
             with locked(path / "live.lock", dry=dry):
-                mounts = _review_scratch_deletable(path, report)
-                if mounts is None:
+                found = _review_scratch_deletable(path, report, abandoned=unreconciled, now=now)
+                if found is None:
                     continue
                 if references.users(path, after=selected):
                     note(report, "protected", str(path))
                     continue
-                remove(path, parent, report, dry=dry, check_users=False, mounts=mounts)
+                if found[1]:
+                    budget -= 1
+                    report["abandoned_review_work"] = report.get("abandoned_review_work", 0) + 1
+                remove(path, parent, report, dry=dry, check_users=False, mounts=found[0])
         except (BlockingIOError, FileNotFoundError):
             continue
         except OSError as error:
@@ -902,7 +979,9 @@ def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_co
                 note(report, "errors", f"shared cache cleanup: {error}")
 
     # Before the per-worker phases, so one process inventory serves every worker's review scratch.
-    collect_review_scratches(configs, report, dry=dry, deadline=deadline)
+    collect_review_scratches(
+        configs, report, dry=dry, deadline=deadline, abandoned=0 if diagnostics_only else abandoned_review_limit()
+    )
     for cfg in configs:
         if defer(f"worker {cfg.wid}"):
             continue
