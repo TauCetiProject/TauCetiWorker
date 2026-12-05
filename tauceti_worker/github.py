@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 
 from . import github_transport as transport
-from .config import Die, log, one_line
+from .config import AuthenticationWait, Die, Halted, log, one_line
 from .constants import (
     _GH_PRIMARY_RE,
     _GH_SECONDARY_RE,
@@ -34,6 +34,7 @@ from .constants import (
     OPEN_PR_PAGE,
     TAUCETI,
 )
+from .identity import ACCOUNT_HALT, IDENTITY_MISMATCH, INVALID_CREDENTIALS
 
 
 def fallback():
@@ -52,6 +53,9 @@ def validate_github_account(value: str) -> str:
 
 
 _SELECTION_BASE = "_TAUCETI_GITHUB_BASE_ENV"
+# gh's configuration directory as the first selection saw it, before HOME isolation; a fresh lookup
+# after a rejected credential reads the operator's stored logins there.
+_GH_CONFIG_BASE = "_TAUCETI_GH_CONFIG_DIR"
 _SELECTION_KEYS = (
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -79,26 +83,72 @@ def unselected_github_env(env: dict[str, str] | None = None) -> dict[str, str]:
     result.pop("TAUCETI_GITHUB_ACCOUNT", None)
     result.pop("_TAUCETI_PINNED_GITHUB_ACCOUNT", None)
     result.pop("_TAUCETI_PINNED_GITHUB_SCOPE", None)
+    result.pop(_GH_CONFIG_BASE, None)
     return result
 
 
-def pin_github_account(account: str, *, wait_for_reset: bool = False) -> str:
+# GitHub answers a suspended account with 403 "Sorry. Your account was suspended." Rate limits, missing
+# scopes, SSO enforcement and blocked repositories are also 403s, and none of them names an account state.
+_ACCOUNT_STATE_RE = re.compile(r"\baccount\b[^\n]{0,40}\b(?:suspended|locked)\b", re.I)
+
+
+def _identity_verdict(result) -> str | None:
+    """Why a failed `/user` read will not succeed on an immediate retry, or None when it still might.
+
+    INVALID_CREDENTIALS (HTTP 401) waits for a new credential; ACCOUNT_HALT halts the worker."""
+    text = (result.stderr or "") + "\n" + (result.stdout or "")
+    if _gh_rate_kind(text):
+        return None
+    statuses = {record.get("status") for record in getattr(result, "github_records", ())}
+    if 401 in statuses or "HTTP 401" in text:
+        return INVALID_CREDENTIALS
+    if (403 in statuses or "HTTP 403" in text) and _ACCOUNT_STATE_RE.search(text):
+        return ACCOUNT_HALT
+    return None
+
+
+def pin_github_account(
+    account: str, *, wait_for_reset: bool = False, recheck: bool = False, fresh: bool = False
+) -> str:
     """Select an account without changing gh's active login, before HOME isolation.
 
     Children reuse the parent's credential and verify its identity. A fresh worker prefers the
     named stored credential; a token-only/headless launch may supply GH_TOKEN/GITHUB_TOKEN instead.
     No credential is persisted, included in argv, or copied into worker configuration.
+
+    `recheck` asks GitHub once more instead of reusing a verification from the last hour. A wrong
+    login and a suspended or locked account raise `Halted`; a rejected credential (HTTP 401) raises
+    `AuthenticationWait`; an unanswered recheck of the credential this process tree already verified
+    returns that login. `fresh` looks the credential up again as a first selection would, ignoring
+    the token this process pinned, so a credential fixed after a 401 is picked up.
     """
     try:
         validate_github_account(account)
     except ValueError as e:
         raise Die(f"--github-account: {e}") from None
     inherited = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    pinned = os.environ.get("_TAUCETI_PINNED_GITHUB_ACCOUNT", "").lower() == account.lower()
+    was_pinned = os.environ.get("_TAUCETI_PINNED_GITHUB_ACCOUNT", "").lower() == account.lower()
+    pinned = was_pinned and not fresh
+    if fresh and _SELECTION_BASE in os.environ:
+        # The pinned GH_TOKEN was rejected; only a token the operator launched with may stand in.
+        base = json.loads(os.environ[_SELECTION_BASE])
+        inherited = base.get("GH_TOKEN") or base.get("GITHUB_TOKEN")
     token = inherited if pinned else None
+    # Only the credential this process tree already verified may outlive an unanswered recheck.
+    carried = recheck and pinned and os.environ.get("_TAUCETI_PINNED_GITHUB_SCOPE") == transport.scope()
+
+    def unanswered() -> str:
+        log(f"GitHub account {account}: identity recheck unanswered; continuing on this loop's verification")
+        return os.environ["_TAUCETI_PINNED_GITHUB_ACCOUNT"]
+
+    if _GH_CONFIG_BASE not in os.environ:
+        xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        os.environ[_GH_CONFIG_BASE] = os.environ.get("GH_CONFIG_DIR") or os.path.join(xdg, "gh")
     lookup_env = dict(os.environ)
     for name in ("GH_TOKEN", "GITHUB_TOKEN"):
         lookup_env.pop(name, None)
+    if fresh:
+        lookup_env["GH_CONFIG_DIR"] = os.environ[_GH_CONFIG_BASE]
     try:
         if not token:
             credential = subprocess.run(
@@ -144,14 +194,16 @@ def pin_github_account(account: str, *, wait_for_reset: bool = False) -> str:
             verified = transport.shared_read(
                 ["identity", "github.com"],
                 verify,
-                ttl=3600 if pinned else 0,
+                ttl=3600 if pinned and not recheck else 0,
                 identity=transport.scope(env),
                 immutable=True,
             )
             identity = attempts[-1] if attempts else subprocess.CompletedProcess([], 0, verified or "", "")
+            if identity.returncode != 0 and _identity_verdict(identity):
+                break
             if verified is None and transport.observed_budget(env).get("core", (1,))[0] == 0:
                 identity.stderr = "API rate limit exceeded"
-            if identity.returncode == 0:
+            if identity.returncode == 0 or carried:
                 break
             error = (identity.stderr or "") + "\n" + (identity.stdout or "")
             kind = _gh_rate_kind(error)
@@ -185,11 +237,28 @@ def pin_github_account(account: str, *, wait_for_reset: bool = False) -> str:
             waited += nap
             attempt += 1
     except (OSError, subprocess.TimeoutExpired):
+        if carried:
+            return unanswered()
         raise Die(
             f"could not authenticate GitHub account {account}; check gh installation, login, and connectivity"
         ) from None
     if identity.returncode != 0:
         # gh's stderr can contain credential material when debugging is enabled. Do not log it.
+        reason = _identity_verdict(identity)
+        if reason == INVALID_CREDENTIALS:
+            raise AuthenticationWait(
+                reason,
+                f"GitHub rejected the credential for account {account} (HTTP 401); log in again",
+                forge="github",
+            )
+        if reason == ACCOUNT_HALT:
+            raise Halted(
+                reason,
+                f"GitHub reports the account behind {account}'s credential as suspended or locked (HTTP 403)",
+                forge="github",
+            )
+        if carried:
+            return unanswered()
         if _gh_rate_kind((identity.stderr or "") + "\n" + (identity.stdout or "")) == "primary":
             raise Die(f"GitHub API rate limit exceeded while verifying account {account}; waiting for the hourly reset")
         raise Die(f"could not verify GitHub account {account}; check its credential and GitHub connectivity")
@@ -202,7 +271,11 @@ def pin_github_account(account: str, *, wait_for_reset: bool = False) -> str:
     except (ValueError, TypeError, KeyError):
         raise Die(f"could not read the authenticated GitHub identity for {account}") from None
     if login.lower() != account.lower():
-        raise Die(f"requested GitHub account {account}, but the credential belongs to {login}; log in as {account}")
+        raise Halted(
+            IDENTITY_MISMATCH,
+            f"requested GitHub account {account}, but the credential belongs to {login}; log in as {account}",
+            forge="github",
+        )
     if _SELECTION_BASE not in os.environ:
         os.environ[_SELECTION_BASE] = json.dumps(
             {key: value for key, value in os.environ.items() if key in _SELECTION_KEYS or key.startswith("GIT_CONFIG_")}
@@ -214,7 +287,7 @@ def pin_github_account(account: str, *, wait_for_reset: bool = False) -> str:
     os.environ["_TAUCETI_PINNED_GITHUB_ACCOUNT"] = login
     os.environ["_TAUCETI_PINNED_GITHUB_SCOPE"] = transport.scope()
     transport.register_principal(user_id, login)
-    _pin_git_identity(login, user_id, configure_helper=not pinned)
+    _pin_git_identity(login, user_id, configure_helper=not was_pinned)
     # These caches describe a credential, not a host or worker id. In particular the dashboard
     # must never retain a previous identity/fork after selecting an account in the same process.
     for cached in (me, ensure_fork, _resolve_claims_repo):
