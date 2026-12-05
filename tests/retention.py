@@ -1122,6 +1122,10 @@ class Retention(unittest.TestCase):
             retention.remove_review_data_trees([self.cfg], retention.fresh_report(), allowance=retention.TreeRemoval(0))
         self.assertTrue((clone / ".git/index").exists())
         self.assertEqual(len(self.tree_left(clone)), total)
+        # A run past its deadline does not even remove the index.
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention._remove_tree(clone, clone / ".git/index", retention.TreeRemoval(100), 0)
+        self.assertTrue((clone / ".git/index").exists())
         # A slice: the index first, then the deepest names.
         report = retention.fresh_report()
         allowance = retention.TreeRemoval(3)

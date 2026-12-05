@@ -403,7 +403,7 @@ def _listing(root, number, objects, commits, deadline):
         head = reader.get("HEAD^{commit}", deadline)
         commits[root] = head[0] if head is not None and head[1] == "commit" else None
     if commits[root] is None:
-        return None
+        raise ValueError("the clone's HEAD is not a commit")  # never read as an empty archive
     found = reader.tree(f"{commits[root]}:records/rounds/{number}", deadline)
     if found is None:
         return None

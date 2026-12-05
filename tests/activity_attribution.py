@@ -352,6 +352,20 @@ class AttributionTests(unittest.TestCase):
             attr.prepare_reviews(self.db, self.now + 301)
         self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
 
+    def test_a_clone_without_a_head_commit_decides_nothing(self):
+        self.example()
+        self.prepare()
+        expected = {n: self.archive_count(n) for n in (1, 2)}
+        self.treeless_archive()
+        (self.root / "archive" / ".git" / "refs" / "heads" / "main").write_text("0" * 40 + "\n")
+        head = "0" * 40
+        (self.root / "archive" / ".git" / "FETCH_HEAD").write_text(head + "\tbranch main\n")
+        os.utime(self.root / "archive" / ".git" / "FETCH_HEAD", (self.now, self.now))
+        self.db.execute("UPDATE review_archive_checks SET checked=0,complete=0,fingerprint=''")
+        attr.prepare_reviews(self.db, self.now + 301)
+        self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_archive_checks WHERE complete").fetchone()[0], 0)
+
     def test_an_oversized_record_is_never_buffered(self):
         self.example()
         directory = self.root / "archive" / "records" / "rounds" / "1"

@@ -611,6 +611,8 @@ def _remove_tree(clone, index, allowance, deadline):
     """`.git/index` first, then the tree deepest first, within the allowance: (finished, removed)."""
     removed = 0
     if index.exists() and not index.is_symlink():
+        if not allowance.allows(deadline):
+            return False, removed
         index.unlink()  # First: no sync checks this tree out again.
         allowance.left -= 1
         removed += 1
