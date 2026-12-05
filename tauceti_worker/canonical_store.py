@@ -13,7 +13,9 @@ Objects live under the owned build-cache pool (`expanded_cache.root()`) in a ver
 - `meta/<prefix>/<lakehash>.<ext>.json`: `{sha256, size, provenance, published_at, ino}`;
 - `locks/obj-<prefix>.lock`: sharded object locks: shared to link, exclusive to publish or evict;
 - `slots/slot-<n>.lock`: a host-wide bound on concurrent relinks;
-- `uses/<checkout>.list`: the names a checkout linked at its last relink; a lease for the collector.
+- `uses/<checkout>.list`: the names a checkout linked at its last relink; a lease for the collector;
+- `manifests/<checkout>.json` (and `.private`): what the last complete between-rounds pass saw, so
+  the next one reads only directories that changed since (`Manifest`).
 
 Lake's 64-bit name is not an integrity check, so convergence requires equal sha256 and size.
 A build file or private-store file whose bytes differ from an established object is stale build
@@ -25,11 +27,14 @@ this is not yet a security boundary (step 6 of the plan).
 
 from __future__ import annotations
 
+import array
+import bisect
 import contextlib
 import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import secrets
 import socket
@@ -680,7 +685,7 @@ class Pass:
         self.suspects_checked = set()  # Suspect names whose private alias this pass re-examined.
         self.published = set()  # Names this pass gave an object: their private aliases converge too.
         self.rejected = rejected(self.pool)  # Snapshots earlier passes proved wrong.
-        for name in ("objects", "meta", "locks", "uses", "cursors", "hashes"):
+        for name in ("objects", "meta", "locks", "uses", "cursors", "hashes", "manifests"):
             (self.directory / name).mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def count(self, key, amount=1):
@@ -976,6 +981,7 @@ def relink(
     report=None,
     lake=None,
     stop=None,
+    incremental=False,
 ):
     """Converge `checkout/.lake/build` (and the private Lake store) on canonical objects.
 
@@ -984,7 +990,8 @@ def relink(
     after `limit` names, or once `stop()` is true), keeping a per-checkout cursor so the next pass
     continues where this one stopped. `lake` names the checkout's `.lake` when it is not inside
     the checkout (parked between rounds); the cursor stays the checkout's. Missing build
-    directories are a no-op. Raises `Unavailable` only for link failures.
+    directories are a no-op. Raises `Unavailable` only for link failures. `incremental` reads only
+    what changed since the last complete pass (`Manifest`), with a full pass at least daily.
     """
     checkout = Path(checkout)
     report = {} if report is None else report
@@ -1026,66 +1033,347 @@ def relink(
             stop=stop,
         )
         try:
-            _relink(work, build, sweep_private, delete_setup, limit)
+            _relink(work, build, sweep_private, delete_setup, limit, incremental=incremental)
         except Stopped:
             report["stopped"] = report["incomplete"] = True  # Stopped before converging anything.
         report["seconds"] = round(time.monotonic() - started, 3)
         return report
 
 
-def _relink(work, build, sweep_private, delete_setup, limit):
+MANIFEST_VERSION = 1
+FULL_HOURS = 24.0
+
+
+def incremental_enabled(env) -> bool:
+    """On by default; `TAUCETI_RELINK_INCREMENTAL=0` makes every between-rounds pass a full one."""
+    return env.get("TAUCETI_RELINK_INCREMENTAL", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def full_seconds(env) -> float:
+    """How old the last full pass may be before an incremental pass is a full one again."""
+    try:
+        hours = float(env.get("TAUCETI_RELINK_FULL_HOURS", FULL_HOURS))
+    except ValueError:
+        hours = FULL_HOURS
+    return max(0.0, hours if math.isfinite(hours) else FULL_HOURS) * 3600
+
+
+def _stamp(info):
+    """A directory's identity and last change: any entry created, removed or renamed in it moves
+    its mtime and ctime; a directory deleted and recreated has a new inode."""
+    return [info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _file_stamp(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return [info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _settled_key(name, ino):
+    """A private-store entry (name and inode) the last pass found needs nothing; 64 bits."""
+    return int.from_bytes(hashlib.blake2b(f"{name}:{ino}".encode(), digest_size=8).digest(), "little")
+
+
+class Manifest:
+    """What the last complete between-rounds pass on a checkout saw, so the next reads only changes.
+
+    Lake never writes a build output in place: it removes a module's outputs before rebuilding it,
+    Lean writes each `.olean` by rename, and restores create new files. So a build directory whose
+    stamp (`_stamp`) is unchanged holds the same outputs as when it was read, and the outputs that
+    were then shared still are, short of an object being evicted for its integrity, which adds to
+    `rejected.list`. A directory is re-read when it or its `ir/` twin changed; outputs that were
+    not shared when read (`pending`) are re-examined every pass, since another worker may have
+    published their object since. The private Lake store is one flat directory; when it changed,
+    entries whose name and inode a pass already settled (shared, or Lake's private metadata) are
+    skipped without a `stat`.
+
+    What this can miss until the next full pass: bytes written in place into a shared inode (a
+    full pass, on any worker of the host, notices that by fingerprint), and a pool copy appearing
+    for a private-only name. So the pass is full when there is no usable manifest, when
+    `rejected.list` changed, when the checkout's lease is gone, and once the last full pass is older
+    than `TAUCETI_RELINK_FULL_HOURS` (default 24).
+    """
+
+    def __init__(self, work, key, build):
+        self.work = work
+        self.path = work.directory / "manifests" / (key + ".json")
+        self.keys_path = self.path.with_suffix(".private")
+        self.lease = work.directory / "uses" / (key + ".list")
+        self.build = build
+        self.rejected = _file_stamp(work.directory / "rejected.list")
+        self.previous = self._previous()
+
+    def _previous(self):
+        row = read_json(self.path)
+        # Keyed by checkout, with paths relative to the build directory: parking the `.lake` beside
+        # a removed worktree renames it but keeps every directory's stamp.
+        if not isinstance(row, dict) or row.get("version") != MANIFEST_VERSION:
+            return None
+        full_at = row.get("full_at")
+        if not isinstance(full_at, (int, float)) or not 0 <= time.time() - full_at < full_seconds(self.work.env):
+            return None
+        if row.get("rejected") != self.rejected or not self.lease.is_file() or not isinstance(row.get("dirs"), dict):
+            return None
+        return row
+
+    def keys(self):
+        """The settled private-store keys, sorted, or None."""
+        try:
+            data = self.keys_path.read_bytes()
+        except FileNotFoundError:
+            return None
+        found = array.array("Q")
+        if len(data) % found.itemsize:
+            return None
+        found.frombytes(data)
+        return found
+
+    def save(self, dirs, private, keys, *, full):
+        """After a complete pass. Without its keys file the private record is dropped, so a
+        missing or stale keys file only costs a full private scan."""
+        if keys is not None:
+            data = array.array("Q", sorted(set(keys))).tobytes()
+            with tempfile.NamedTemporaryFile(dir=self.keys_path.parent, delete=False) as out:
+                out.write(data)
+            os.replace(out.name, self.keys_path)
+        elif private is None:
+            self.keys_path.unlink(missing_ok=True)
+        expanded_cache.atomic_json(
+            self.path,
+            dict(
+                version=MANIFEST_VERSION,
+                full_at=time.time() if full else self.previous["full_at"],
+                rejected=self.rejected,
+                dirs=dirs,
+                private=private,
+            ),
+        )
+
+
+def _has(keys, key):
+    index = bisect.bisect_left(keys, key)
+    return index < len(keys) and keys[index] == key
+
+
+def _walk(build, previous, stop):
+    """Every directory under `build` as `{relative: {s: stamp, d: subdirectories, u: setup files,
+    p: pending outputs}}`, and the set of those read now. A directory whose stamp matches its
+    `previous` record is not read again; its record, with its subdirectories, carries over."""
+    records, read = {}, set()
+    stack = [""]
+    while stack:
+        if len(records) % 256 == 0 and stop is not None and stop():
+            raise Stopped
+        relative = stack.pop()
+        path = build / relative if relative else build
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        old = (previous or {}).get(relative)
+        if isinstance(old, dict) and old.get("s") == _stamp(info):
+            record = old
+        else:
+            # Stamped before reading: a change while reading shows as a changed stamp next time.
+            dirs, setups = [], []
+            try:
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            dirs.append(entry.name)
+                        elif entry.name.endswith(".setup.json"):
+                            setups.append(entry.name)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            record = dict(s=_stamp(info), d=sorted(dirs), u=sorted(setups), p=[])
+            read.add(relative)
+        records[relative] = record
+        stack.extend(f"{relative}/{name}" if relative else name for name in record.get("d") or ())
+    return records, read
+
+
+def _module_outputs(build, trace):
+    """`[(path, name), ...]` a module trace lists, or None when it is not a module trace."""
+    lib, ir = build / "lib/lean", build / "ir"
+    relative = trace.parent.relative_to(lib)
+    try:
+        names = expanded_cache.descriptions(read_json(trace).get("outputs"))
+    except ValueError:
+        return None  # Not a module trace, or an interrupted one.
+    module = trace.name[: -len(".trace")]
+    return [
+        ((lib if name.split(".", 1)[1] in LIBRARY else ir) / relative / (module + "." + name.split(".", 1)[1]), name)
+        for name in dict.fromkeys(names)
+    ]
+
+
+def _changed_outputs(build, records, read, previous, stop):
+    """Module outputs of the library directories to re-read, setup files of the directories read,
+    and the pending outputs `(path, name, trace)` carried over from the others."""
+    modules, setups, carried = {}, [], []
+    for relative in read:
+        base = build / relative if relative else build
+        setups.extend(base / name for name in records[relative].get("u") or ())
+    for relative, record in records.items():
+        if stop is not None and stop():
+            raise Stopped
+        if relative != "lib/lean" and not relative.startswith("lib/lean/"):
+            continue
+        rest = relative[len("lib/lean") :]
+        twin = "ir" + rest
+        if previous is None or relative in read or twin in read or (twin in previous and twin not in records):
+            directory = build / relative
+            try:
+                with os.scandir(directory) as entries:
+                    traces = [
+                        entry.name
+                        for entry in entries
+                        if entry.name.endswith(".trace")
+                        and not entry.name.endswith(".ir.trace")
+                        and not entry.is_dir(follow_symlinks=False)
+                    ]
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            for name in sorted(traces):
+                found = _module_outputs(build, directory / name)
+                if found is not None:
+                    modules[directory / name] = found
+            record["p"] = None  # Recomputed by the pass.
+        else:
+            for item in record.get("p") or ():
+                with contextlib.suppress(TypeError, ValueError):
+                    path, name, trace = item
+                    carried.append((build / path, name, build / trace))
+    return modules, setups, carried
+
+
+def _shared(work, path, name):
+    """Whether a checkout output is its canonical object, as the sidecar still records it."""
+    try:
+        info = path.lstat()
+        return (
+            stat.S_ISREG(info.st_mode)
+            and (work.objects / name).stat().st_ino == info.st_ino
+            and recorded(work.directory, name, info)
+        )
+    except FileNotFoundError:
+        return False
+
+
+def _private_item(work, name, info, by_name):
+    """Whether a private-store file is a work item; if not, it is shared or Lake's own metadata.
+
+    No object, no pool copy to adopt, and no checkout output of the name that this pass may
+    publish: `publish` leaves Lake's private metadata alone unless its bytes were rejected or its
+    name turns suspect (re-examined after the work items)."""
+    try:
+        return (work.objects / name).stat().st_ino != info.st_ino
+    except FileNotFoundError:
+        if (
+            name not in by_name
+            and name not in work.suspect
+            and not legacy(work.pool, name).exists()
+            and fingerprint(info) not in work.rejected
+        ):
+            work.private_only.add(name)
+            return False
+        return True
+
+
+def _relink(work, build, sweep_private, delete_setup, limit, incremental=False):
     report = work.report
-    modules, setups = outputs(build, work.stopped)
+    key = hashlib.sha256(str(work.checkout.resolve()).encode()).hexdigest()[:16]
+    manifest = Manifest(work, key, build) if incremental else None
+    previous = manifest.previous if manifest is not None else None
+    carried = []
+    if manifest is None:
+        modules, setups = outputs(build, work.stopped)
+    else:
+        records, read = _walk(build, previous and previous["dirs"], work.stopped)
+        modules, setups, carried = _changed_outputs(build, records, read, previous and previous["dirs"], work.stopped)
+        report["full"] = previous is None
+        report["directories_read"] = len(read)
+        report["outputs_carried"] = len(carried)
+    pending = {}  # Library directory: outputs not shared when examined, for the manifest.
     by_name = {}
     found = 0
-    for trace, pairs in modules.items():
-        if work.stopped():
+    examined = [(path, name, trace) for trace, pairs in modules.items() for path, name in pairs] + carried
+    for index, (path, name, trace) in enumerate(examined):
+        if index % 4096 == 0 and work.stopped():
             raise Stopped
-        for path, name in pairs:
-            found += 1
-            work.trace_of[path] = trace
-            try:
-                info = path.lstat()
-                if not stat.S_ISREG(info.st_mode):
-                    continue
-                # Shortcut only while the sidecar still describes this exact inode.
-                if (work.objects / name).stat().st_ino == info.st_ino and recorded(work.directory, name, info):
-                    work.count("in_place")
-                    continue
-            except FileNotFoundError:
-                pass
-            by_name.setdefault(name, []).append(path)
+        found += 1
+        work.trace_of[path] = trace
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            # Shortcut only while the sidecar still describes this exact inode.
+            if (work.objects / name).stat().st_ino == info.st_ino and recorded(work.directory, name, info):
+                work.count("in_place")
+                continue
+        except FileNotFoundError:
+            pass
+        by_name.setdefault(name, []).append(path)
+        if manifest is not None:
+            pending.setdefault(str(trace.parent.relative_to(build)), []).append(
+                [str(path.relative_to(build)), name, str(trace.relative_to(build))]
+            )
     report["outputs"] = found
-    key = hashlib.sha256(str(work.checkout.resolve()).encode()).hexdigest()[:16]
     cursor_path = work.directory / "cursors" / (key + ".json")
     cursor = read_json(cursor_path)
     # Names an interrupted pass found bad but had not yet re-examined in the private store.
     work.suspect.update(name for name in cursor.get("suspect") or () if isinstance(name, str))
     private_names = set()
+    private_record = settled = None
     if sweep_private and work.private is not None and work.private.is_dir():
-        for index, entry in enumerate(os.scandir(work.private)):
-            if index % 4096 == 0 and work.stopped():
-                raise Stopped
-            if not expanded_cache.ARTIFACT.fullmatch(entry.name) or not entry.is_file(follow_symlinks=False):
-                continue
-            try:
-                if (work.objects / entry.name).stat().st_ino == entry.stat(follow_symlinks=False).st_ino:
-                    continue
-            except FileNotFoundError:
-                # No object, no pool copy to adopt, and no checkout output of the name that this pass
-                # may publish: `publish` leaves Lake's private metadata alone unless its bytes were
-                # rejected or its name turns suspect (re-examined after the work items).
+        old = (previous or {}).get("private")
+        stamp = _stamp(work.private.lstat())  # Before reading, like `_walk`.
+        if manifest is not None and isinstance(old, dict) and old.get("s") == stamp:
+            # Unchanged since the last complete pass: only what it left unsettled, and the names
+            # this pass sees in the checkout or found suspect, which the full sweep also re-examines.
+            names = {n for n in old.get("p") or () if isinstance(n, str)} | set(by_name) | work.suspect
+            for name in sorted(names):
                 with contextlib.suppress(FileNotFoundError):
-                    info = entry.stat(follow_symlinks=False)
+                    info = (work.private / name).lstat()
+                    if stat.S_ISREG(info.st_mode) and _private_item(work, name, info, by_name):
+                        private_names.add(name)
+            report["private_scanned"] = False
+        else:
+            keys = manifest.keys() if manifest is not None and previous is not None and old else None
+            settled = [] if manifest is not None else None
+            for index, entry in enumerate(os.scandir(work.private)):
+                if index % 4096 == 0 and work.stopped():
+                    raise Stopped
+                if not expanded_cache.ARTIFACT.fullmatch(entry.name) or not entry.is_file(follow_symlinks=False):
+                    continue
+                if settled is not None:
+                    # The inode number comes with the directory listing: no `stat`.
+                    key_ = _settled_key(entry.name, entry.inode())
                     if (
-                        entry.name not in by_name
+                        keys is not None
+                        and entry.name not in by_name
                         and entry.name not in work.suspect
-                        and not legacy(work.pool, entry.name).exists()
-                        and fingerprint(info) not in work.rejected
+                        and _has(keys, key_)
                     ):
-                        work.private_only.add(entry.name)
+                        settled.append(key_)
                         continue
-            private_names.add(entry.name)
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    private_names.add(entry.name)
+                    continue
+                if _private_item(work, entry.name, info, by_name):
+                    private_names.add(entry.name)
+                elif settled is not None:
+                    settled.append(key_)
+            if manifest is not None:
+                report["private_scanned"] = True
+        private_record = dict(s=stamp, p=sorted(private_names))
     elif work.private is not None:
         for name in by_name:
             with contextlib.suppress(FileNotFoundError):
@@ -1240,11 +1528,32 @@ def _relink(work, build, sweep_private, delete_setup, limit):
                     report["setup_bytes"] = report.get("setup_bytes", 0) + info.st_blocks * 512
                     removed += 1
         report["setup_removed"] = removed
-    used = sorted({name for pairs in modules.values() for _, name in pairs})
+    used = {name for pairs in modules.values() for _, name in pairs} | {name for _, name, _ in carried}
     lease = work.directory / "uses" / (key + ".list")
-    with tempfile.NamedTemporaryFile("w", dir=lease.parent, delete=False) as out:
-        out.write("\n".join(used) + ("\n" if used else ""))
-    os.replace(out.name, lease)  # Our lease file; no build output.
+    if previous is not None:
+        # Unchanged directories' names are in the last lease. Names of outputs since removed stay
+        # until the next full pass rewrites the lease exactly: a lease only delays eviction.
+        with contextlib.suppress(FileNotFoundError):
+            before = set(lease.read_text().split())
+            if used <= before:
+                os.utime(lease)  # Its age is what the collector reads.
+                used = None
+            else:
+                used |= before
+    if used is not None:
+        with tempfile.NamedTemporaryFile("w", dir=lease.parent, delete=False) as out:
+            out.write("\n".join(sorted(used)) + ("\n" if used else ""))
+        os.replace(out.name, lease)  # Our lease file; no build output.
+    if manifest is not None and complete:
+        for relative, items in list(pending.items()):
+            # What this pass shared needs no second look.
+            pending[relative] = [item for item in items if not _shared(work, build / item[0], item[1])]
+        for relative, record in records.items():
+            if record.get("p") is None or relative in pending:
+                record["p"] = pending.get(relative, [])
+            elif relative.startswith("lib/lean") and record.get("p"):
+                record["p"] = []  # Carried items that were shared this time.
+        manifest.save(records, private_record, settled, full=previous is None)
 
 
 def pool_aliases(pool, name, info):
@@ -1417,7 +1726,8 @@ def between_rounds(checkout, lake, env, *, stop=None):
 
     The caller holds the worker's build-tree lock, so no round uses the tree; `stop()` turning
     true (the next round wants it) ends the pass at the next file, keeping its cursor. It also
-    sweeps the private Lake store and deletes setup files once the tree has converged.
+    sweeps the private Lake store and deletes setup files once the tree has converged. It reads
+    only what changed since the last complete pass (`Manifest`), and everything at least daily.
     """
     if _switched_off(env):
         return None
@@ -1436,6 +1746,7 @@ def between_rounds(checkout, lake, env, *, stop=None):
             slot_wait=budget,
             lake=lake,
             stop=stop,
+            incremental=incremental_enabled(env),
         ),
     )
 

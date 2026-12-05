@@ -634,6 +634,17 @@ its cursor next time. It holds `<state>/build-tree.lock` while it works. The nex
 lock before it prepares any checkout: it asks the pass to stop at its next file, and kills it after
 20 s. Retention takes the same lock before deleting the worker's caches.
 `TAUCETI_BACKGROUND_RELINK=0` turns the between-rounds pass off, leaving only the round-end pass.
+The between-rounds pass reads only what changed since its last complete pass on the tree. Lake
+never writes a build output in place (it removes a module's outputs before rebuilding, and Lean
+writes by rename), so a build directory whose inode, mtime and ctime are unchanged still holds the
+outputs that were shared then; its traces are not read and its outputs not examined. Outputs left
+unshared are examined every pass, and when the private Lake store changed, its entries already
+settled (by name and inode, from the directory listing) are skipped without a `stat`. The record
+is `manifests/<checkout>.json` and `.private` in the canonical store. A full pass still runs when
+there is no record, when `rejected.list` changed (an integrity failure anywhere on the host),
+when the checkout's lease is gone, and once the last full one is older than
+`TAUCETI_RELINK_FULL_HOURS` (default 24): that is what notices bytes written in place into a
+shared inode. `TAUCETI_RELINK_INCREMENTAL=0` makes every pass a full one.
 It runs only on Linux. A round marks its tree in use (`.lake/.tauceti-round-in-progress`) before
 its agent starts, and its round-end pass clears the mark once the agent's processes are gone. A
 round that is killed, or whose agent's cleanup is incomplete, leaves the mark: no between-rounds

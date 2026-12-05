@@ -1249,6 +1249,146 @@ class Canonical(unittest.TestCase):
         self.assertFalse(copy.exists())
         self.assertEqual(report["stale_store_files"], 1)
 
+    def incremental(self, checkout, **kwargs):
+        return canonical.relink(
+            checkout, self.root / (checkout.name + "-store"), self.pool, sweep_private=True, incremental=True, **kwargs
+        )
+
+    def test_an_unchanged_tree_is_not_read_again(self):
+        checkout = self.checkout("w", "TauCeti.A", "TauCeti.Sub.B")
+        (self.root / "w-store/artifacts").mkdir(parents=True)
+        first = self.incremental(checkout)
+        self.assertTrue(first["full"])
+        self.assertEqual(first["published_local"], 10)
+        lease = next((canonical.store(self.pool) / "uses").glob("*.list"))
+        os.utime(lease, (1, 1))
+        second = self.incremental(checkout)  # Setup removal changed the `ir` directories: read once more.
+        self.assertFalse(second["full"])
+        self.assertEqual(second["in_place"], 10)
+        with (
+            patch.object(cache, "native", side_effect=AssertionError("no Lake hashing")),
+            patch.object(canonical, "recorded", side_effect=AssertionError("no sidecar reads")),
+            patch.object(canonical, "read_json", wraps=canonical.read_json) as reads,
+        ):
+            third = self.incremental(checkout)
+        self.assertEqual((third["directories_read"], third["outputs"], third["outputs_carried"]), (0, 0, 0))
+        self.assertFalse(third["private_scanned"])
+        self.assertFalse(third.get("incomplete"))
+        # No trace is read: only the manifest, the cursor and the hash cache.
+        self.assertFalse([c for c in reads.call_args_list if str(c.args[0]).endswith(".trace")])
+        self.assertGreater(lease.stat().st_mtime, 1)  # The lease stays fresh for the collector.
+        self.assertEqual(sorted(lease.read_text().split()), sorted(n for _, n in paths(checkout)))
+        # Parking the `.lake` beside a removed worktree keeps every stamp.
+        parked = checkout.with_name(checkout.name + ".lake-between-rounds")
+        os.rename(checkout / ".lake", parked)
+        report = canonical.relink(
+            checkout, self.root / "w-store", self.pool, sweep_private=True, incremental=True, lake=parked
+        )
+        self.assertEqual((report["full"], report["directories_read"]), (False, 0))
+
+    def test_only_changed_directories_are_read(self):
+        checkout = self.checkout("w", "TauCeti.A", "TauCeti.Sub.B")
+        self.incremental(checkout)
+        self.incremental(checkout)
+        module(checkout, "TauCeti.Sub.C", "new")
+        report = self.incremental(checkout)
+        self.assertFalse(report["full"])
+        # lib/lean/TauCeti/Sub and ir/TauCeti/Sub; A's directories are not read.
+        self.assertEqual(report["directories_read"], 2)
+        self.assertEqual(report["published_local"], 5)
+        self.assertEqual(report["in_place"], 5)  # B, read again beside C.
+        self.assert_one_inode(checkout)
+        lease = next((canonical.store(self.pool) / "uses").glob("*.list")).read_text().split()
+        self.assertEqual(sorted(lease), sorted(n for _, n in paths(checkout)))
+        # A rebuilt `ir` output (Lake removes it first) re-reads its library directory's traces.
+        self.incremental(checkout)
+        c_file = checkout / ".lake/build/ir/TauCeti/A.c"
+        c_file.unlink()
+        c_file.write_bytes(b"interrupted rebuild")
+        report = self.incremental(checkout)
+        self.assertEqual(report["invalidated_outputs"], 1)
+        self.assertFalse(c_file.exists())
+
+    def test_outputs_left_unshared_are_examined_again_while_their_directory_is_unchanged(self):
+        checkout = self.root / "w"
+        module(checkout, "TauCeti.A", "same", setup=False)  # Removing it would change the directory.
+        with patch.object(cache, "native", side_effect=OSError("no helper")):
+            first = self.incremental(checkout)
+        self.assertNotIn("published_local", first)
+        self.assertFalse(first.get("incomplete"))
+        report = self.incremental(checkout)
+        self.assertEqual((report["directories_read"], report["outputs_carried"]), (0, 5))
+        self.assertEqual(report["published_local"], 5)
+        self.assert_one_inode(checkout)
+        report = self.incremental(checkout)
+        self.assertEqual(report["outputs_carried"], 0)
+
+    def test_a_full_pass_runs_daily_after_a_rejection_and_without_a_lease(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        self.incremental(checkout)
+        self.assertFalse(self.incremental(checkout)["full"])
+        manifest = next((canonical.store(self.pool) / "manifests").glob("*.json"))
+        row = json.loads(manifest.read_text())
+        manifest.write_text(json.dumps(dict(row, full_at=time.time() - 25 * 3600)))
+        self.assertTrue(self.incremental(checkout)["full"])
+        self.assertFalse(self.incremental(checkout)["full"])
+        with patch.dict(os.environ, TAUCETI_RELINK_FULL_HOURS="0"):
+            self.assertTrue(self.incremental(checkout, env=dict(os.environ))["full"])
+        self.assertFalse(self.incremental(checkout)["full"])
+        canonical.reject(
+            self.pool, (self.root / "w-store").stat() if (self.root / "w-store").exists() else manifest.stat()
+        )
+        self.assertTrue(self.incremental(checkout)["full"])
+        self.assertFalse(self.incremental(checkout)["full"])
+        next((canonical.store(self.pool) / "uses").glob("*.list")).unlink()
+        self.assertTrue(self.incremental(checkout)["full"])
+        manifest.write_text("{")
+        self.assertTrue(self.incremental(checkout)["full"])
+
+    def test_a_changed_private_store_skips_entries_already_settled(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        artifacts = self.root / "w-store/artifacts"
+        artifacts.mkdir(parents=True)
+        (artifacts / ("f" * 16 + ".olean")).write_bytes(b"lake metadata")
+        self.incremental(checkout)
+        name = next(n for p, n in paths(checkout) if p.name == "A.olean")
+        os.link(canonical.store(self.pool) / "objects" / name, artifacts / name)
+        self.incremental(checkout)  # The store changed: scanned, and both entries settled.
+        # A new private copy of a published name, written by Lake (a new file).
+        ilean = next(n for p, n in paths(checkout) if p.name == "A.ilean")
+        shutil.copyfile(canonical.store(self.pool) / "objects" / ilean, artifacts / ilean)
+        stats = []
+        real = canonical._private_item
+
+        def item(work, entry_name, info, by_name):
+            stats.append(entry_name)
+            return real(work, entry_name, info, by_name)
+
+        with patch.object(canonical, "_private_item", item):
+            report = self.incremental(checkout)
+        self.assertTrue(report["private_scanned"])
+        self.assertEqual(stats, [ilean])  # The settled entries were skipped by name and inode.
+        self.assertEqual(report["relinked_private"], 1)
+        self.assertEqual(
+            (artifacts / ilean).stat().st_ino, (canonical.store(self.pool) / "objects" / ilean).stat().st_ino
+        )
+        self.assertEqual((artifacts / ("f" * 16 + ".olean")).stat().st_nlink, 1)
+        # Unchanged since: not listed at all.
+        os.utime(artifacts, ns=(time.time_ns(),) * 2)  # Only mtime: the ctime still moves.
+        report = self.incremental(checkout)
+        self.assertTrue(report["private_scanned"])
+        report = self.incremental(checkout)
+        self.assertFalse(report["private_scanned"])
+
+    def test_between_rounds_is_incremental_unless_switched_off(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        env = dict(os.environ, LAKE_CACHE_DIR=str(self.root / "w-store"))
+        self.assertTrue(canonical.between_rounds(checkout, checkout / ".lake", env)["full"])
+        self.assertFalse(canonical.between_rounds(checkout, checkout / ".lake", env)["full"])
+        report = canonical.between_rounds(checkout, checkout / ".lake", dict(env, TAUCETI_RELINK_INCREMENTAL="0"))
+        self.assertNotIn("full", report)
+        self.assertEqual(report["in_place"], 5)
+
     def test_an_interrupted_round_gets_the_full_pass_before_the_next_agent(self):
         checkout = self.checkout("w", "TauCeti.A")
         env = dict(os.environ, LAKE_CACHE_DIR=str(self.root / "w-store"))
