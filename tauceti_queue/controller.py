@@ -344,6 +344,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # in its own batch, which becomes the head ahead of every ordinary open batch, and is never repaired.
     # Off: every lane rule is off and a live lane batch is staged as an ordinary open batch.
     "control_lane_enabled": False,
+    # Decision 330 B: when the head slot frees, the control-file lane batch waits one turn behind the
+    # next ordinary batch if that batch has a finished or claimed preparation on `main`
+    # (`_lane_yields_to`), instead of overtaking it and discarding that work; it then goes next. Off:
+    # the lane batch always becomes the head first, as before. `bors emergency` still lands one PR
+    # ahead of both.
+    "control_lane_yields_to_prepared": True,
     # Sprint mode (docs/queue/operations.md, "Sprint mode"): while non-empty, only waiting inputs whose
     # PR carries this label (case-insensitive, `inputs.labels`) enter batches, the control-file lane's
     # included; every other approved input keeps its approval and waits. Setting a label dissolves
@@ -6915,8 +6921,19 @@ class Controller:
             self._seal_successor(now)
             return
         # The emergency batch is staged ahead of every open batch (`_emergency_ready`), and the
-        # control-file lane batch next (`_lane_ready`): it never waits behind an ordinary batch.
-        batch = self._emergency_ready() or self._lane_ready() or self._open_batch()
+        # control-file lane batch next (`_lane_ready`), unless it yields its turn once to an ordinary
+        # batch whose preparation it would otherwise discard (`_lane_yields_to`).
+        batch = self._emergency_ready()
+        yielded_to = None
+        if batch is None and (lane := self._lane_ready()) is not None:
+            yielded_to = self._lane_yields_to(lane)
+            batch = lane if yielded_to is None else yielded_to
+            if yielded_to is not None:
+                self._reasons.append(
+                    f"control-file lane batch {lane['id']} goes after open batch {yielded_to['id']}, "
+                    f"whose preparation on main it would discard"
+                )
+        batch = batch or self._open_batch()
         if batch is None or not self._members(batch["id"]):
             return
         blocked = self._seal_blocked(batch)
@@ -6929,8 +6946,70 @@ class Controller:
                 self._seal_successor(now)
             self._reasons.append(reason)
             return
-        self._make_head(batch, now)
+        with self.store.transaction():  # the yield is recorded with the seal, or neither happens
+            self._make_head(batch, now)
+            if yielded_to is not None:
+                self._record_lane_yield(lane, batch, now)
         self._seal_successor(now)
+
+    def _lane_yields_to(self, lane: dict[str, Any]) -> dict[str, Any] | None:
+        """The ordinary open batch the ready lane batch lets go first, or None when the lane goes now.
+
+        Decision 330 B. A lane head lands on `main` ahead of the next ordinary batch, so that batch's
+        preparation on `main` (the tip the previous head landed as, or its own base when that is
+        still `main`) is carried by replay onto the lane and must be verified again: about one prepare (1504 lost 62 minutes for one PR on 4 Dec, 1554
+        overtook a preparation 65 minutes in on 6 Dec). So the lane waits behind the batch when its
+        preparation on `main` is finished (`pre_rebase_prepared` is its pre-rebased tip) or claimed by
+        a worker. A claimed one has normally run for at least the previous head's CI round (it starts
+        before that head is sent), so most of it is done; an unclaimed task or a preparation on an
+        older tip has nothing left to lose and does not hold the lane.
+
+        The lane yields at most once (`state:control_lane_yielded`), so it goes right after that
+        batch and is never starved by later preparations; `_pre_rebased_prepare_blocked` holds the
+        preparation of the batch after it on its tip, which the lane would discard in turn. Off with
+        `control_lane_yields_to_prepared`; an emergency request still goes ahead of both."""
+        if not self.setting("control_lane_yields_to_prepared"):
+            return None
+        yielded = self._state("control_lane_yielded") or {}
+        if yielded.get("lane") == lane["id"]:
+            return None
+        batch = self._open_batch()
+        canonical = self._canonical
+        if batch is None or canonical is None or not self._members(batch["id"]):
+            return None
+        if (
+            batch["pre_rebase_state"] in PRE_REBASE_USABLE
+            and batch["pre_rebase_onto"] == canonical
+            and batch["pre_rebase_tip"]
+            and batch["pre_rebase_prepared"] == batch["pre_rebase_tip"]
+        ):
+            return batch
+        if batch["base"] == canonical and batch["prepared_version"] == batch["version"]:
+            return batch  # prepared on its own base, which is `main` (no head moved it since)
+        for task in (self._open_pre_rebased_prepare(batch), self._open_own_base_prepare(batch)):
+            on_main = task is not None and (
+                task["onto"] == canonical if self._pre_rebased_prepare(task) else batch["base"] == canonical
+            )
+            if on_main and self._active_claims(batch["id"], task_id=task["id"]):
+                return batch
+        return None
+
+    def _record_lane_yield(self, lane: dict[str, Any], batch: dict[str, Any], now: float) -> None:
+        """Record that `lane` let `batch` become the head first; it goes next (`_lane_yields_to`)."""
+        self._set_state("control_lane_yielded", {"lane": lane["id"], "to": batch["id"]})
+        self._count("control_lane_yields")
+        self.store.journal(now, "control-lane-yielded", lane["id"], to=batch["id"])
+
+    def _lane_waits_behind(self) -> dict[str, Any] | None:
+        """The ready lane batch when it has used its one yield, so it is the next head after the
+        running one and any emergency batch; else None."""
+        if not self.setting("control_lane_yields_to_prepared"):
+            return None
+        yielded = self._state("control_lane_yielded") or {}
+        lane = self._lane_ready()
+        if lane is None or yielded.get("lane") != lane["id"]:
+            return None
+        return lane
 
     def _seal_blocked(self, batch: dict[str, Any]) -> tuple[str, bool] | None:
         """Why `batch` cannot become the head now, and whether that is a claim on it; None when it can."""
@@ -7067,6 +7146,7 @@ class Controller:
                 # Like the emergency batch, the lane head goes ahead of the batch pre-rebased onto the
                 # previous head: claimed successor work may still submit onto that tip.
                 self._preserve_successor_tasks(now)
+                self._clear_state("control_lane_yielded")
                 self.store.journal(now, "control-lane-head", batch["id"], version=batch["version"])
             if self._canonical is not None and not self._unsealed_batches():
                 self._create_open_batch(self._canonical, now)
@@ -8618,6 +8698,12 @@ class Controller:
             # The head is about to land: a preparation started now would be preserved across the landing
             # and the seal would wait for it with staging idle (510's 1555 after 509, 24 Nov).
             return f"head {head['id']} passed CI and is landing"
+        lane = self._lane_waits_behind()
+        if lane is not None:
+            # Decision 330 B: the lane batch has yielded once and goes next, so a preparation on the
+            # head's tip (also an emergency head's) would be carried onto the lane and verified again.
+            # It starts on the lane head's tip instead (decision 299 C).
+            return f"control-file lane batch {lane['id']} goes after head {head['id']}"
         if batch["pre_rebase_onto"] != self._pre_rebase_target() or batch["pre_rebase_source"] != batch["tip"]:
             return "the pre-rebase is not up to date"
         if batch["pre_rebase_prepared"] == batch["pre_rebase_tip"]:

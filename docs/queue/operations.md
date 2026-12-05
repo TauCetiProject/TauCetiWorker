@@ -1090,6 +1090,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `forgejo_recent_listing` | `true` | `true` or `false`; between full Forgejo listings, list the open Forgejo PRs updated since the last listing on every pass ([mixed-sources.md](mixed-sources.md)) |
 | `forgejo_recheck_seconds` | `21600` | integer, at least 0; a settled Forgejo PR whose listed facts are unchanged is evaluated again this long after its last attempt ([mixed-sources.md](mixed-sources.md)) |
 | `control_lane_enabled` | `false` | `true` or `false`; stage GitHub control-file PRs in their own lane batch ([mixed-sources.md](mixed-sources.md), "The control-file lane") |
+| `control_lane_yields_to_prepared` | `true` | `true` or `false`; the control-file lane batch waits one turn behind a next batch whose preparation on `main` is finished or claimed, instead of discarding it; `false` lets it overtake as before ([mixed-sources.md](mixed-sources.md), "The control-file lane") |
 | `sprint_label` | empty | text; while set, only PRs carrying this label enter batches, and setting it dissolves the open batches (below, "Sprint mode"); empty is normal batching |
 
 Escalations (the start and end of an infrastructure backoff) are sent as Zulip direct messages when
