@@ -1418,6 +1418,7 @@ class Canonical(unittest.TestCase):
             lambda row: row["dirs"].update({"/abs": row["dirs"][""]}),
             lambda row: row.update(private=dict(s=[1, 2, 3], p=[])),
             lambda row: row["dirs"][""]["d"].append("bad\0name"),
+            lambda row: row["dirs"]["lib/lean"].update(p=[["lib/lean/A.olean", "0" * 16 + ".olean", "."]]),
         ]
         for damage in broken:
             row = json.loads(json.dumps(good))

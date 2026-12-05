@@ -1087,6 +1087,7 @@ def _relative(value):
         and value
         and "\0" not in value
         and not value.startswith("/")
+        and "." not in value.split("/")
         and ".." not in value.split("/")
         and "" not in value.split("/")
     )
