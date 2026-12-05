@@ -542,6 +542,41 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    Final verification's build and the drivers' builds are capped; cache fetches and the audit and lint
    drivers themselves are not, since `lint-env.sh` picks its shards' threads and the heavy-check lock
    bounds those checks.
+
+   **Host-wide Lean job budget** (decision 330, option A; decision 231, option C;
+   `tauceti_queue/repair_lean_budget.py`). The next head's pre-rebased preparation is the queue's long
+   pole, and its whole-library build is about two thirds of it, so that one build may run wider while
+   the other workers' builds run narrower and the host's total stays as it was. The controller's
+   runtime settings `critical_lean_jobs` (default 32) and `repair_lean_job_budget` (default 48, three
+   builds at 16) reach the worker in the claim's `extra.lean_budget` and in every renewal; a
+   controller that sends neither, `critical_lean_jobs` at most the per-build cap, or a budget of 0
+   leaves every build at the per-build cap.
+   - Each worker registers its task in `lean-jobs/` beside the task roots (as the heavy-check lock;
+     `TAUCETI_REPAIR_LEAN_BUDGET_DIR` overrides, `off` disables): `worker-<pid>.json` says whether the
+     task is the critical preparation (`repair_task.pre_rebased`) and the most Lean jobs its builds
+     were granted, and the worker holds the flock of `worker-<pid>.lock`, so a killed worker's lease
+     is cleared by the next reader.
+   - Each worker build at the per-build cap is granted its jobs as it starts. The critical
+     preparation gets `critical_lean_jobs` when no other lease holds a boost and memory allows (at
+     least 32 GiB available and every enclosing cgroup's `full` memory pressure under 10% over a
+     minute), less what the other leases hold beyond the budget, never below the cap. Any other task,
+     while a critical lease holds more than the cap (or has not built yet), gets half of what that
+     leaves of the budget (the other two workers' share), no more than the budget has left, at least
+     4 and at most the cap: 32 + 8 + 8 with the defaults. A worker that was already building at 16
+     keeps that build; a third worker then starting beside a boost and a full build gets 4, so the
+     host's worst case is 52 jobs, against 48 with three 16-job builds. A build capped lower (a
+     lookahead helper's share) is never raised, and the agent's own builds never boost (its shims run
+     outside the worker), taking the task's narrower share when there is one.
+   - A boosted build's Lake pool is wider, but each of its Lean processes is as today's: the compiler
+     wrapper (`scripts/tauceti-lean`) gives it the per-build cap as its thread count and holds one of
+     the lease's `slots-<pid>/slot-<n>` flocks while it runs, taking only `n` below the number in
+     `slots-<pid>/limit` (bound read-only into the sandbox). Lowering `limit` narrows the running build
+     as its current modules finish.
+   - While the critical preparation runs, the worker samples memory every 10 s. When it is tight
+     (under 8 GiB available, or a cgroup's `full` pressure at 40% over 10 s; systemd-oomd kills a
+     repair unit at 80% for 30 s), `limit` drops to the cap at once and `lean-jobs/fallback.json`
+     keeps every worker's builds at the cap for 3 hours. Turning `critical_lean_jobs` off narrows a
+     running build the same way, at its next renewal, without holding the others back.
 4. **Agent.** The prompt (`repair.compose_prompt`) opens with the task's instruction verbatim, then
    says what happened in plain words (for a rebase conflict: the queue is replaying this batch onto the
    current `main` commit with git, the replay stopped at PR N's commit with conflicts in these files,

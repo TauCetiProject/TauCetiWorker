@@ -697,6 +697,17 @@ succeeds before then continues the claim.
   build and the helpers' builds together: the serial build keeps `TAUCETI_REPAIR_LEAN_JOBS` and the
   helpers share the rest, which caps both their number and each one's jobs (by default 8 helpers at
   1 job each; decisions 219 and 231).
+- **Host-wide Lean job budget.** The next head's pre-rebased preparation builds at up to
+  `critical_lean_jobs` (32) Lean jobs while the other workers' builds narrow to their share of
+  `repair_lean_job_budget` (48), with memory watched (decision 330, option A; [repair-task.md](repair-task.md),
+  "Host-wide Lean job budget"). Turn it off without a deploy with
+  `uv run tauceti-queue settings set critical_lean_jobs 0`: the next renewal (within 15 s for a
+  preparation) narrows a running boosted build to 16, and every later build stays at 16. The workers'
+  leases, the boosted build's slot `limit` and any memory fallback (`fallback.json`, with its reason and
+  `until`) are in `~/TauCetiQueue-data/lean-jobs/`; deleting `fallback.json` ends a fallback early. The
+  worker journals log `[lean-budget]` lines: a critical preparation that builds at 16 and why, a
+  fallback and its reason, and each task's grants with the lowest memory available and the highest
+  memory pressure its watch saw.
 - The content clone named by `TAUCETI_QUEUE_CLONE` (the installer creates it).
 
 ### Terminal repair worktree cleanup
@@ -1036,6 +1047,8 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `repair_concurrency` | `1` | integer, at least 1 |
 | `background_start_limit` | `2` | integer, at least 0; 0 disables new background claims |
 | `stall_interval_seconds` | `900` | integer, at least 1 |
+| `critical_lean_jobs` | `32` | integer, at least 0; at most 16 (the per-build cap) turns the host-wide Lean job budget off (Repair workers below) |
+| `repair_lean_job_budget` | `48` | integer, at least 0; 0 turns the host-wide Lean job budget off |
 | `publication_enabled` | `false` | `true` or `false` |
 | `claim_ttl_seconds` | `900` | integer, at least 0 |
 | `dispatch_timeout_seconds` | `600` | integer, at least 0 |

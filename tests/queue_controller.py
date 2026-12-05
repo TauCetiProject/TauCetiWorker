@@ -1731,6 +1731,16 @@ class PreRebase(ControllerCase):
         self.assertIsNone(self.controller.claim_task("w4", "admin-worker"), "the slot kept for head work stays free")
         self.assertEqual(len(self.controller.store.journal_entries("pre-rebase-first")), 1)
 
+    def test_claims_carry_the_lean_job_budget_settings(self):
+        self.conflicting_batch()
+        self.assertEqual((DEFAULT_SETTINGS["critical_lean_jobs"], DEFAULT_SETTINGS["repair_lean_job_budget"]), (32, 48))
+        task = self.controller.claim_task("w", "admin-worker")
+        self.assertEqual(task.extra["lean_budget"], {"critical_jobs": 32, "host_jobs": 48})
+        self.controller.set_setting("critical_lean_jobs", 0, "kim")
+        self.assertEqual(self.controller.lean_budget(), {"critical_jobs": 0, "host_jobs": 48}, "renewals carry it")
+        with self.assertRaises(ControllerError):
+            self.controller.set_setting("repair_lean_job_budget", -1, "kim")
+
     def test_background_checks_yield_when_the_predecessor_lands(self):
         self.conflicting_batch()
         task = self.controller.claim_task("w", "admin-worker")

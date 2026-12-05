@@ -320,7 +320,7 @@ class Lease:
         if self.grants and self.root is not None:
             _say(
                 f"task {getattr(self.task, 'task_id', '?')}: {'critical' if self.critical else 'other'} task, builds at "
-                f"{', '.join(str(g) for g in self.grants)} Lean jobs"
+                + ", ".join(f"{jobs} Lean jobs x{self.grants.count(jobs)}" for jobs in sorted(set(self.grants)))
                 + (
                     f"; lowest available {self.lowest_available / GIB:.1f} GiB"
                     if self.lowest_available is not None
