@@ -11,9 +11,11 @@ import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -3169,10 +3171,11 @@ def do_progress(w, sv, c, opts, bubble) -> int | None:
     — merged PR descriptions reaching the model — is bounded by the merge gate, which only ever admits
     two markdown files in one directory.
     """
-    # ONE global claim, not one per area: the decision itself (which roadmap is busiest) is global, so
+    # ONE global claim while choosing: the decision itself (which roadmap is busiest) is global, so
     # two workers must not be choosing at the same moment. `claim.sh` takes arbitrary keys, so this uses
     # a bare `progress` key rather than Claims.begin_branch_work, which is branch-shaped and also sets
-    # push-arbiter env this kind has no use for.
+    # push-arbiter env this kind has no use for. Once `plan` has named a roadmap the round exchanges
+    # it for `progress-report/<roadmap>` (_ProgressClaim), and `plan` is told the roadmaps so held.
     #
     # This is [COOP] dedup only, and deliberately so: the guarantees that actually hold are GitHub-side
     # — `plan` refuses an area with an open progress PR, and the branch name is a pure function of the
@@ -3218,26 +3221,99 @@ def _progress_host_lock() -> int | None:
     return fd
 
 
+# A report is written under `progress-report/<roadmap>`. The namespace is git refs, where `progress`
+# and `progress/<roadmap>` cannot both exist.
+PROGRESS_REPORT_CLAIMS = "progress-report"
+_PROGRESS_AREA_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # scripts/claim.sh require_key, without `/`
+
+
+class _ProgressClaim:
+    """The leases a progress round holds: `progress` whenever `plan` chooses a roadmap, and
+    `progress-report/<roadmap>` from then on, so the next worker can choose while this one writes."""
+
+    def __init__(self):
+        # claim.sh lets equal owner strings renew and delete each other's leases, and a worker id
+        # (`worker1`) is unique only on its host: the round owns its leases under a token of its own.
+        owner = f"{os.environ.get('TAUCETI_WORKER_ID') or socket.gethostname()}.{uuid.uuid4().hex}"
+        self.env = {**os.environ, "CLAIM_REPO": claims_repo(), "TAUCETI_WORKER_ID": owner}
+        self.held = []
+
+    def _run(self, *args, **kwargs):
+        return subprocess.run([CLAIM_SH, *args], capture_output=True, env=self.env, **kwargs)
+
+    def acquire(self, key: str) -> int:
+        """claim.sh's verdict, asked every time. A lease in `held` is renewed, never taken anew: one
+        that lapsed and is another worker's, or was that worker's and is released, is lost and dropped."""
+        rc = self._run("renew" if key in self.held else "acquire", key, str(CLAIM_TTL_S)).returncode
+        if rc == 0 and key not in self.held:
+            self.held.append(key)
+        elif rc == 1 and key in self.held:
+            self.held.remove(key)
+        return rc
+
+    def renew(self) -> bool:
+        """Whether every lease in `held` is still this round's, each with a full term from now."""
+        return all([self.acquire(key) == 0 for key in list(self.held)])
+
+    def release(self, keep: str | None = None) -> None:
+        for key in [key for key in self.held if key != keep]:
+            self._run("release", key)
+            self.held.remove(key)
+
+    def narrow(self, area: str) -> int:
+        """Exchange the held leases for `area`'s, taking the new one first. claim.sh's verdict: on 0
+        the others are released; otherwise they are kept. A name that is no claim key keeps them."""
+        key = f"{PROGRESS_REPORT_CLAIMS}/{area}"
+        if not _PROGRESS_AREA_KEY.fullmatch(area):
+            return 0
+        rc = self.acquire(key)
+        if rc == 0:
+            self.release(keep=key)
+        return rc
+
+    def written_elsewhere(self) -> list[str]:
+        """The roadmaps other workers hold an unexpired report lease on; none when the listing fails."""
+        try:
+            listing = self._run("list", "--full", PROGRESS_REPORT_CLAIMS, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if listing.returncode or not isinstance(listing.stdout, str):
+            return []
+        areas, now = set(), time.time()
+        for line in listing.stdout.splitlines():
+            key, _, lease = line.partition("\t")
+            try:
+                expires = json.loads(lease).get("expires_at")
+            except (ValueError, AttributeError):
+                continue
+            if (
+                key not in self.held
+                and key.startswith(PROGRESS_REPORT_CLAIMS + "/")
+                and type(expires) is int
+                and expires > now
+            ):
+                areas.add(key[len(PROGRESS_REPORT_CLAIMS) + 1 :])
+        return sorted(areas)
+
+
 def _do_progress_claimed(w, opts) -> int | None:
-    claim_env = {**os.environ, "CLAIM_REPO": claims_repo()}
-    rc_claim = subprocess.run(
-        [CLAIM_SH, "acquire", "progress", str(CLAIM_TTL_S)], capture_output=True, env=claim_env
-    ).returncode
+    claim = _ProgressClaim()
+    rc_claim = claim.acquire("progress")
     if rc_claim == 1:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
         return None
     if rc_claim != 0:
         # Not bounded like the other claimed work: skipping a progress report stops nothing else.
         log(
-            f"progress: claim acquire errored (rc={rc_claim}) against {claim_env['CLAIM_REPO']} — skipping. "
+            f"progress: claim acquire errored (rc={rc_claim}) against {claim.env['CLAIM_REPO']} — skipping. "
             f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole fleet can "
             f"push to> to pick the namespace yourself."
         )
         return None
     try:
-        return _do_progress_inner(w, opts)
+        return _do_progress_inner(w, opts, claim)
     finally:
-        subprocess.run([CLAIM_SH, "release", "progress"], capture_output=True, env=claim_env)
+        claim.release()
 
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -3379,7 +3455,7 @@ def _progress_documentation_wait(w, reason, *, recovery=False):
     raise DocumentationUnavailable(f"waiting-documentation: {reason}", retry_at=retry_at)
 
 
-def _prepare_progress(w, run_tool, roadmap_dir, work):
+def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
     """Retry only free mechanical work. Keep the last coherent artifacts until replacement succeeds."""
     from . import progress_publication as publication
 
@@ -3411,6 +3487,8 @@ def _prepare_progress(w, run_tool, roadmap_dir, work):
         }
 
     for attempt in range(3):
+        if attempt and not _progress_choosing_claim(claim):
+            return _progress_contended(w)
         # Checkout preparation and facts collection can take time. Observe
         # reports that landed since the round's fetch before every plan.
         if subprocess.run(["git", "-C", str(roadmap_dir), "fetch", "-q", "origin"]).returncode:
@@ -3440,6 +3518,7 @@ def _prepare_progress(w, run_tool, roadmap_dir, work):
                         str(progress_host_dir() / "label-cache.json"),
                         "--out",
                         str(plan_file),
+                        *(f"--skip-area={area}" for area in (claim.written_elsewhere() if claim else ())),
                     ),
                 ),
                 ("facts", ("--plan", str(plan_file), "--code-dir", str(w.cfg.checkout), "--out", str(facts_file))),
@@ -3484,6 +3563,8 @@ def _prepare_progress(w, run_tool, roadmap_dir, work):
                         w.counters.write("progress-docs-retry-at", 0)
                         _progress_mechanical_delay(w, PROGRESS_ATTEMPT_GAP)
                         return None
+                    if not _progress_narrow_claim(claim, plan["roadmap"]):
+                        return _progress_contended(w)
             else:
                 try:
                     facts = json.loads(facts_file.read_text())
@@ -3535,7 +3616,44 @@ def _install_progress_body(source, target):
         Path(name).unlink(missing_ok=True)
 
 
-def _do_progress_inner(w, opts) -> int | None:
+def _progress_narrow_claim(claim, area) -> bool:
+    """Whether the round may go on with `area`: its report lease is this round's, or there is no claim."""
+    if claim is None:
+        return True
+    rc = claim.narrow(area)
+    if rc == 1:
+        log(f"progress: another worker is writing {area}'s report — skipping (COOP dedup)")
+    elif rc:
+        log(f"progress: claim acquire errored (rc={rc}) for {area}'s report — skipping")
+    return rc == 0
+
+
+def _progress_contended(w) -> None:
+    """End a round that lost a claim to another worker: the roadmap is that worker's, and the next
+    round is due as after a plan with nothing to write, not after a failed attempt."""
+    w.counters.write("progress-docs-waits", 0)
+    w.counters.write("progress-docs-retry-at", 0)
+    _progress_mechanical_delay(w)
+
+
+def _progress_choosing_claim(claim) -> bool:
+    """Whether the round may run `plan`: `progress` is this round's, or there is no claim. A replan
+    comes here holding only its roadmap's lease, which may have lapsed during `facts`."""
+    if claim is None:
+        return True
+    # A lease lost meanwhile leaves `held`: the plan is told that roadmap is taken, and a `progress`
+    # that lapsed under a plan asking to be run again is asked for afresh.
+    for key in [key for key in claim.held if key != "progress"]:
+        claim.acquire(key)
+    rc = claim.acquire("progress")
+    if rc:
+        log(
+            f"progress: the progress claim is {'held by another worker' if rc == 1 else f'unavailable (rc={rc})'} — not replanning"
+        )
+    return rc == 0
+
+
+def _do_progress_inner(w, opts, claim=None) -> int | None:
     from . import progress_publication as publication
 
     retained = publication.retained(w.cfg)
@@ -3551,6 +3669,13 @@ def _do_progress_inner(w, opts) -> int | None:
             saved = publication.park(w.cfg, retained, "publication recovery attempt limit reached")
             log(f"progress: parked prepared report for recovery at {saved}; selecting unrelated work")
             w.counters.write(PROGRESS_ERROR_KEY, 0)
+            return None
+        # Before the attempt is charged: a roadmap held elsewhere is no attempt at publication.
+        try:
+            area = json.loads((w.cfg.state / "progress/work/plan.json").read_text())["roadmap"]
+        except (OSError, ValueError, KeyError, TypeError):
+            area = None
+        if isinstance(area, str) and not _progress_narrow_claim(claim, area):
             return None
         retained = publication.defer(w.cfg, retained)
     # Reserve separate mechanical spacing before checkout and every fallible preparation step.
@@ -3647,9 +3772,12 @@ def _do_progress_inner(w, opts) -> int | None:
         log("progress: resuming prepared report publication with retained prose and window")
         return _apply_prepared_progress(w, run_tool, roadmap_dir, work, retained)
 
-    prepared = _prepare_progress(w, run_tool, roadmap_dir, work)
+    prepared = _prepare_progress(w, run_tool, roadmap_dir, work, claim)
     if prepared is None:
         return None
+    if claim and not claim.renew():
+        log("progress: this round's claim lapsed while it prepared — not writing")
+        return _progress_contended(w)
     new_plan, new_facts = prepared
     plan = json.loads(new_plan.read_text())
     publication.begin_writing(w.cfg)
