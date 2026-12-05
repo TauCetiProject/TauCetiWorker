@@ -32,10 +32,13 @@ is pruned, never an operator-supplied `LAKE_CACHE_DIR`. `TAUCETI_LAKE_PRUNE=0` t
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import json
 import os
 import re
+import stat
+import subprocess
 import time
 from pathlib import Path
 
@@ -102,9 +105,14 @@ def trees(state: Path, requested=()):
 
 class Budget:
     def __init__(self, limit, seconds, stop):
-        self.limit, self.deadline, self.stop = limit, time.monotonic() + seconds, stop
+        self.limit, self.seconds, self.stop = limit, seconds, stop
+        self.deadline = time.monotonic() + seconds
         self.used = 0
         self.checks = 0
+
+    def restart(self):
+        """Give deleting its whole time: reading what to keep must not starve it on every pass."""
+        self.deadline = time.monotonic() + self.seconds
 
     def spent(self):
         return self.used >= self.limit or time.monotonic() >= self.deadline
@@ -117,6 +125,35 @@ class Budget:
         self.checks += 1
         if (now or self.checks % CHECK_EVERY == 1) and (self.stop() or time.monotonic() >= self.deadline):
             raise Stopped
+
+
+def scan(directory, valid, cursor, budget, decide, deleted):
+    """Visit `directory`'s valid names in sorted order, starting after `cursor` and wrapping round.
+
+    `decide(name)` returns `(path, info)` to delete, or None; `deleted(info)` follows each unlink.
+    Returns `(done, cursor)`: done once every
+    name was visited; otherwise the last name visited, where the next pass resumes, so a pass that
+    runs out of time or unlinks still moves the scan forward.
+    """
+    with os.scandir(directory) as entries:
+        names = sorted(e.name for e in entries if valid(e.name))
+    start = bisect.bisect_right(names, cursor) if cursor else 0
+    last = cursor
+    for name in names[start:] + names[:start]:
+        try:
+            budget.check()
+        except Stopped:
+            return False, last
+        target = decide(name)
+        if target is not None:
+            if budget.spent():
+                return False, last
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(target[0])  # Our worker's own Lake store, under its build-tree lock.
+                budget.used += 1
+                deleted(target[1])
+        last = name
+    return True, None
 
 
 def traced(lakes, budget):
@@ -157,7 +194,8 @@ def wanted(pool, checkouts, env, recent, budget):
         budget.check(now=True)
         if (checkout / ".git").exists():
             timeout = max(1.0, min(60.0, budget.remaining()))
-            chosen += expanded_cache.likely_revisions(pool, checkout, env, recent=recent, timeout=timeout) or []
+            walked = expanded_cache.likely_revisions(pool, checkout, env, recent=recent, timeout=timeout, strict=True)
+            chosen += walked or []
     keys = set()
     for path in dict.fromkeys(chosen):
         budget.check(now=True)
@@ -176,35 +214,34 @@ def _local(path):
     return not isinstance(data, dict) or "l" not in data
 
 
-def prune_mappings(outputs, keep, budget, report, *, now, grace, local_age):
-    """Delete TauCeti mappings nothing keeps. True once none is left to delete."""
+def prune_mappings(outputs, keep, budget, report, *, now, grace, local_age, cursor=None):
+    """Delete TauCeti mappings nothing keeps. Returns `(done, cursor)` (see `scan`)."""
     listed = 0
-    with os.scandir(outputs) as entries:
-        for entry in entries:
-            budget.check()
-            name = entry.name
-            if not name.endswith(".json") or not expanded_cache.HASH.fullmatch(name[:-5]):
-                continue
-            listed += 1
-            if name[:-5] in keep:
-                continue
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            age = now - info.st_mtime
-            if age < grace or (age < local_age and _local(Path(entry.path))):
-                continue
-            if budget.spent():
-                report["mappings_listed"] = None  # Not every name was listed.
-                return False
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(entry.path)  # Our worker's own Lake metadata, under its build-tree lock.
-                budget.used += 1
-                report["mappings_deleted"] += 1
-    report["mappings_listed"] = listed
-    report["mappings_left"] = listed - report["mappings_deleted"]
-    return True
+
+    def decide(name):
+        nonlocal listed
+        listed += 1
+        if name[:-5] in keep:
+            return None
+        path = outputs / name
+        try:
+            age = now - path.lstat().st_mtime
+        except FileNotFoundError:
+            return None
+        if age < grace or (age < local_age and _local(path)):
+            return None
+        return path, None
+
+    def deleted(_):
+        report["mappings_deleted"] += 1
+
+    def valid(name):
+        return name.endswith(".json") and bool(expanded_cache.HASH.fullmatch(name[:-5]))
+
+    done, cursor = scan(outputs, valid, cursor, budget, decide, deleted)
+    if done:
+        report["mappings_left"] = listed - report["mappings_deleted"]
+    return done, cursor
 
 
 def named_by_mappings(store, budget):
@@ -227,30 +264,30 @@ def named_by_mappings(store, budget):
     return names
 
 
-def prune_artifacts(store, keep, budget, report, *, now, grace):
-    """Delete artifacts no mapping and no tree output names. True once none is left to delete."""
-    with os.scandir(store / "artifacts") as entries:
-        for entry in entries:
-            budget.check()
-            name = entry.name
-            if name in keep or not expanded_cache.ARTIFACT.fullmatch(name):
-                continue
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            # ctime moves when anything links or unlinks the inode: a recent restore keeps it.
-            if now - max(info.st_mtime, info.st_ctime) < grace:
-                continue
-            if budget.spent():
-                return False
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(entry.path)  # A name in our worker's own store; pool objects keep their inodes.
-                budget.used += 1
-                report["artifacts_deleted"] += 1
-                if info.st_nlink <= 1:
-                    report["artifact_inodes_freed"] += 1
-    return True
+def prune_artifacts(store, keep, budget, report, *, now, grace, cursor=None):
+    """Delete artifacts no mapping and no tree output names. Returns `(done, cursor)` (see `scan`)."""
+    artifacts = store / "artifacts"
+
+    def decide(name):
+        if name in keep:
+            return None
+        path = artifacts / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        # ctime moves when anything links or unlinks the inode: a recent restore keeps it.
+        if not stat.S_ISREG(info.st_mode) or now - max(info.st_mtime, info.st_ctime) < grace:
+            return None
+        return path, info
+
+    def deleted(info):
+        report["artifacts_deleted"] += 1
+        if info.st_nlink <= 1:
+            report["artifact_inodes_freed"] += 1
+
+    valid = lambda name: bool(expanded_cache.ARTIFACT.fullmatch(name))  # noqa: E731
+    return scan(artifacts, valid, cursor, budget, decide, deleted)
 
 
 def prune(state, env, *, stop=lambda: False, now=None, requested=()):
@@ -305,37 +342,74 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
             return _finish(state, report, started)
     try:
         keys, traced_names = traced([lake for _, lake in found], budget)
-        revision_keys = wanted(expanded_cache.root(env), [checkout for checkout, _ in found], env, recent, budget)
+        try:
+            revision_keys = wanted(expanded_cache.root(env), [checkout for checkout, _ in found], env, recent, budget)
+        except (OSError, subprocess.SubprocessError) as error:
+            report["skipped"] = (
+                f"a revision walk failed ({type(error).__name__}): the next preparation's inputs are unknown"
+            )
+            return _finish(state, report, started)
         if revision_keys is None:
             report["skipped"] = "no pool revision index: the next preparation's inputs are unknown"
             return _finish(state, report, started)
         report["kept_traced"], report["kept_revisions"] = len(keys), len(revision_keys)
-        converged = prune_mappings(
-            outputs, keys | revision_keys, budget, report, now=now, grace=grace, local_age=local_age
+        budget.restart()
+        cursor = previous.get("mapping_cursor")
+        converged, cursor = prune_mappings(
+            outputs,
+            keys | revision_keys,
+            budget,
+            report,
+            now=now,
+            grace=grace,
+            local_age=local_age,
+            cursor=cursor if isinstance(cursor, str) else None,
         )
+        if cursor is not None:
+            report["mapping_cursor"] = cursor
         every = _number(env, "TAUCETI_LAKE_PRUNE_ARTIFACT_HOURS", ARTIFACT_HOURS) * 3600
-        due = previous.get("artifacts_pending") or now - report["artifacts_complete_at"] >= every
+        pending = isinstance(previous.get("artifact_cursor"), str) or previous.get("artifacts_pending")
+        due = pending or now - report["artifacts_complete_at"] >= every
         if converged and due and not budget.spent():
             try:
                 named = named_by_mappings(store, budget)
             except OSError as error:
                 report["artifacts_deferred"] = f"a mapping could not be read: {error}"
+                report["artifacts_pending"] = bool(pending)
             else:
-                if prune_artifacts(store, named | traced_names, budget, report, now=now, grace=grace):
+                cursor = previous.get("artifact_cursor")
+                done, cursor = prune_artifacts(
+                    store,
+                    named | traced_names,
+                    budget,
+                    report,
+                    now=now,
+                    grace=grace,
+                    cursor=cursor if isinstance(cursor, str) else None,
+                )
+                if done:
                     report["artifacts_complete_at"] = now
                 else:
                     report["artifacts_pending"] = True
-        elif previous.get("artifacts_pending"):
+                    if cursor is not None:
+                        report["artifact_cursor"] = cursor
+        elif pending:
             report["artifacts_pending"] = True
+            if isinstance(previous.get("artifact_cursor"), str):
+                report["artifact_cursor"] = previous["artifact_cursor"]
         if not converged or report.get("artifacts_pending"):
             report["incomplete"] = True
     except Stopped:
         report["stopped"] = True
         report["incomplete"] = True
-        if previous.get("artifacts_pending"):
-            report["artifacts_pending"] = True
+        for name in ("mapping_cursor", "artifact_cursor", "artifacts_pending"):
+            if previous.get(name) and name not in report:
+                report[name] = previous[name]
     except OSError as error:
         report["error"] = f"{type(error).__name__}: {error}"
+        for name in ("mapping_cursor", "artifact_cursor", "artifacts_pending"):
+            if previous.get(name) and name not in report:
+                report[name] = previous[name]
     return _finish(state, report, started)
 
 
@@ -349,7 +423,7 @@ def _finish(state, report, started):
         log(
             f"lake store prune: {report['mappings_deleted']} mappings and {report['artifacts_deleted']} artifacts "
             f"deleted ({report['artifact_inodes_freed']} inodes freed); "
-            f"{report.get('mappings_left', 'not all')} TauCeti mappings left"
+            f"{report.get('mappings_left', 'not yet counted')} TauCeti mappings left"
             f"{', stopped for the next round' if report.get('stopped') else ''}"
             f"{', incomplete' if report.get('incomplete') else ''}"
             f"{', error ' + report['error'] if report.get('error') else ''}; {report['seconds']:.1f}s"

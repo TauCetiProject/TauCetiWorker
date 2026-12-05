@@ -686,10 +686,10 @@ mappings are deleted; other packages' mappings are left alone. Once no mapping i
 and at most every 6 hours (`TAUCETI_LAKE_PRUNE_ARTIFACT_HOURS`), it deletes artifacts that no
 remaining mapping and no tree output names and that nothing linked or changed in the last 2 hours.
 A pass deletes at most 50,000 names (`TAUCETI_LAKE_PRUNE_PER_PASS`) in 120 seconds
-(`TAUCETI_LAKE_PRUNE_BUDGET_S`), stops when the next round wants the tree, and the next pass
-resumes; after a pass that left nothing to delete, passes rest for 30 minutes
-(`TAUCETI_LAKE_PRUNE_REST_MIN`). It skips a worker with no pool revision index, an interrupted
-round's tree, or a Lake or Lean process naming a tree, and never touches an operator-supplied
+(`TAUCETI_LAKE_PRUNE_BUDGET_S`, counted from when it starts deleting), stops when the next round
+wants the tree, and the next pass resumes after the last name it examined; after a pass that left nothing to delete, passes rest for 30 minutes
+(`TAUCETI_LAKE_PRUNE_REST_MIN`). It skips a worker with no pool revision index, a pass whose revision
+walk fails, an interrupted round's tree, or a Lake or Lean process naming a tree, and never touches an operator-supplied
 `LAKE_CACHE_DIR`. `TAUCETI_LAKE_PRUNE=0` turns it off. The last pass's counts, including
 `mappings_left`, are in `<worker state>/lake-store-prune.json`. A pruned mapping only costs a cache
 miss: a preparation that fetches it hydrates it again from the pool, or Lake rebuilds the module.

@@ -173,6 +173,27 @@ class Prune(unittest.TestCase):
             later = lake_prune.prune(self.state, self.env, now=NOW + 7 * 3600)
         self.assertEqual(later["artifacts_deleted"], 1)
 
+    def test_a_cut_short_pass_resumes_where_it_stopped(self):
+        self.revision("a" * 40, range(1, 6), age=DAY)
+        for n in range(1, 9):
+            self.mapping(n)  # 1 to 5 kept and sorted first; 6 to 8 deletable
+        cursors = []
+        for _ in range(3):
+            report = self.prune(TAUCETI_LAKE_PRUNE_PER_PASS="1")
+            self.assertEqual(report["mappings_deleted"], 1)
+            cursors.append(json.loads((self.state / lake_prune.STATE).read_text()).get("mapping_cursor"))
+        self.assertEqual(cursors[:2], [key(6) + ".json", key(7) + ".json"])
+        self.assertEqual(self.left(), [key(n) for n in range(1, 6)])
+
+    def test_a_failed_revision_walk_skips_the_pass(self):
+        self.revision("a" * 40, [1], age=DAY)
+        (self.checkout / ".git").mkdir()
+        self.mapping(2)
+        with patch.object(cache, "likely_revisions", side_effect=subprocess.TimeoutExpired("git", 1)):
+            report = self.prune()
+        self.assertIn("revision walk failed", report["skipped"])
+        self.assertEqual(self.left(), [key(2)])
+
     def test_a_round_wanting_the_tree_stops_the_pass(self):
         self.revision("a" * 40, [1], age=DAY)
         for n in range(2, 2 + 2 * lake_prune.CHECK_EVERY):
