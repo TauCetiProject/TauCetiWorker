@@ -411,25 +411,32 @@ def prepare_reviews(db, now, priority=()):
     # meanwhile is in nothing that was read.
     db.execute("SAVEPOINT review_scan")
     try:
-        _select_and_scan(db, now, priority, roots)
+        decided = _select_and_scan(db, now, priority, roots)
     except BaseException:
         db.execute("ROLLBACK TO review_scan")
         db.execute("RELEASE review_scan")
         raise
-    if any(archive_state(root) != state for root, state in states.items()):
+    if not decided or any(archive_state(root) != state for root, state in states.items()):
         db.execute("ROLLBACK TO review_scan")
     db.execute("RELEASE review_scan")
 
 
+MID_SYNC = 3600  # a clone between states for longer than this is stuck, not mid-sync
+
+
 def _select_and_scan(db, now, priority, roots):
+    """One pass; False when it decided nothing, so its source times are rolled back too."""
     deadline = time.monotonic() + MAX_SECONDS
-    fetched, snapshots, heads, between = 0, [], {}, None
+    fetched, snapshots, heads, syncing = 0, [], {}, False
     for root, full in roots.items():
         stamp = archive_fetch(root) if full else None
         if full and stamp is None and (root / ".git").exists():
-            prior = db.execute("SELECT fetched FROM review_archive_sources WHERE path=?", (str(root),)).fetchone()
-            if prior and prior[0] is not None:
-                between = prior[0] if between is None else max(between, prior[0])
+            # Between states. A clone mid-sync may already have pushed a record no other clone has
+            # yet: while it is, nothing read is verified. One stuck far longer than a sync is not.
+            with contextlib.suppress(OSError):
+                git = git_dir(root)
+                touched = max((git / name).stat().st_mtime for name in ("HEAD", "FETCH_HEAD") if (git / name).exists())
+                syncing = syncing or time.time() - touched < MID_SYNC
         if stamp is not None:
             state = archive_state(root)
             heads[root] = state[1] if state is not None and state[0] == stamp else None
@@ -442,39 +449,40 @@ def _select_and_scan(db, now, priority, roots):
             # Gone, not mid-sync: a clone briefly between states keeps its last verified fetch.
             db.execute("DELETE FROM review_archive_sources WHERE path=?", (str(root),))
     if not snapshots and any(full and (root / ".git").exists() for root, full in roots.items()):
-        return  # The clone is mid-sync: an outbox alone must never stand for the whole archive.
-    if between is not None and between >= max(snapshots)[0]:
-        return  # The freshest clone is mid-sync: an older one must not stand for it.
-    # Every normal data clone contains the canonical history. Read the freshest
-    # consistent clone and union local outboxes, rather than reading N copies.
+        return False  # The clone is mid-sync: an outbox alone must never stand for the whole archive.
+    due = db.execute("SELECT 1 FROM review_archive_checks WHERE checked<=? LIMIT 1", (now - 300,)).fetchone()
+    # Every normal data clone contains the canonical history. Read one consistent clone whose
+    # history holds every other clone's commit (fetch order is not commit order: a clone that
+    # fetched earlier can hold a newer commit of its own push), the freshest such, and union local
+    # outboxes, rather than reading N copies.
+    fresh = None
+    for _, root in sorted(snapshots, reverse=True):
+        if not (due or priority) or behind(root, heads, deadline):
+            fresh = root
+            break
+    if snapshots and fresh is None:
+        return False  # The clones' histories diverge: decide nothing until they agree.
     selected = {root for root, full in roots.items() if not full}
     objects = {}  # records root -> GitObjects, for a clone read from its Git objects
-    if snapshots:
-        fresh = max(snapshots)[1]
+    if fresh is not None:
         selected.add(fresh)
         if git_backed(fresh) and heads.get(fresh):
             objects[fresh / "records" / "rounds"] = GitObjects(fresh, heads[fresh])
         elif git_backed(fresh):
-            return  # HEAD moved since it was validated: read it on a later pass, never its files.
+            return False  # HEAD moved since it was validated: read it on a later pass, never its files.
     roots = sorted({p / "records" / "rounds" for p in selected if (p / "records" / "rounds").is_dir()} | set(objects))
     if not roots:
-        return
+        return False
     try:
-        due = db.execute("SELECT 1 FROM review_archive_checks WHERE checked<=? LIMIT 1", (now - 300,)).fetchone()
-        if snapshots and (due or priority) and not behind(max(snapshots)[1], heads, deadline):
-            # A clone that fetched earlier holds a newer commit (its own push) than the one read:
-            # decide nothing until the one read has it.
-            return
-        _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, deadline)
+        _prepare_reviews(db, now, priority, roots, objects, fresh, fetched, deadline, syncing)
+        return True
     finally:
         for reader in objects.values():
             reader.close()
 
 
 def behind(fresh, heads, deadline):
-    """Whether every other clone's validated commit is in the history of the one read. A clone that
-    fetched earlier can hold a newer commit (its own push); until the one read has it, nothing
-    settles for good."""
+    """Whether every other clone's validated commit is in the history of `fresh`'s."""
     head = heads.get(fresh)
     others = {h for root, h in heads.items() if h and root != fresh and h != head}
     if not head:
@@ -524,7 +532,7 @@ def _listing(root, number, objects, commits, deadline):
     }
 
 
-def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, deadline):
+def _prepare_reviews(db, now, priority, roots, objects, fresh, fetched, deadline, provisional=False):
     pending = [
         tuple(key)
         for key in priority
@@ -606,7 +614,9 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, dead
                 or (landed[0] is None and landed[1] == "CLOSED")
             )
         )
-        checked_at = 1e99 if settled else now
+        checked_at = 1e99 if settled and not provisional else now
+        if prior and prior[0] and prior[1] == fingerprint and provisional:
+            continue  # Verified before and unchanged; while a clone is mid-sync, not verified anew.
         if prior and prior[0] and prior[1] == fingerprint:
             # Archive records are write-if-absent. Unchanged directory entries
             # require no enumeration, per-file stats, or JSON parsing.
@@ -658,6 +668,8 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, dead
                     complete = False
             if not complete:
                 break
+        if provisional:
+            complete = False  # A clone is mid-sync: what was read is kept, never verified or pruned.
         if complete:
             # A locally removed/corrected archive record must not survive in a
             # derived count. Never delete on an interrupted/incomplete scan.
@@ -668,7 +680,7 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, dead
                 and not any(
                     Path(r[0]).is_relative_to(root)
                     for root in roots
-                    if not snapshots or root != max(snapshots)[1] / "records" / "rounds"
+                    if fresh is None or root != fresh / "records" / "rounds"
                 )
             ]
             db.executemany(
