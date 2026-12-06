@@ -405,9 +405,14 @@ def prepare_reviews(db, now, priority=()):
     if explicit := os.environ.get("TAUCETI_ACTIVITY_REVIEW_ARCHIVES"):
         roots = {root: full for root, full in roots.items() if not full}
         roots.update((Path(p).expanduser(), True) for p in explicit.split(os.pathsep) if p)
-    fetched, snapshots, heads = 0, [], {}
+    fetched, snapshots, heads, between = 0, [], {}, None
+    states = {root: archive_state(root) for root, full in roots.items() if full}
     for root, full in roots.items():
         stamp = archive_fetch(root) if full else None
+        if full and stamp is None and (root / ".git").exists():
+            prior = db.execute("SELECT fetched FROM review_archive_sources WHERE path=?", (str(root),)).fetchone()
+            if prior and prior[0] is not None:
+                between = prior[0] if between is None else max(between, prior[0])
         if stamp is not None:
             state = archive_state(root)
             heads[root] = state[1] if state is not None and state[0] == stamp else None
@@ -421,6 +426,8 @@ def prepare_reviews(db, now, priority=()):
             db.execute("DELETE FROM review_archive_sources WHERE path=?", (str(root),))
     if not snapshots and any(full and (root / ".git").exists() for root, full in roots.items()):
         return  # The clone is mid-sync: an outbox alone must never stand for the whole archive.
+    if between is not None and between >= max(snapshots)[0]:
+        return  # The freshest clone is mid-sync: an older one must not stand for it.
     # Every normal data clone contains the canonical history. Read the freshest
     # consistent clone and union local outboxes, rather than reading N copies.
     selected = {root for root, full in roots.items() if not full}
@@ -435,18 +442,21 @@ def prepare_reviews(db, now, priority=()):
     roots = sorted({p / "records" / "rounds" for p in selected if (p / "records" / "rounds").is_dir()} | set(objects))
     if not roots:
         return
+    db.execute("SAVEPOINT review_scan")
     try:
-        scanned = _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched)
+        _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched)
+    except BaseException:
+        db.execute("ROLLBACK TO review_scan")
+        db.execute("RELEASE review_scan")
+        raise
     finally:
         for reader in objects.values():
             reader.close()
-    if snapshots:
-        fresh = max(snapshots)
-        state = archive_state(fresh[1])
-        if state is None or state[0] != fresh[0] or (heads.get(fresh[1]) and state[1] != heads[fresh[1]]):
-            # The archive moved while the outboxes were read: a record pushed and drained meanwhile
-            # is in neither what was read. Nothing scanned this pass counts as verified.
-            db.executemany("UPDATE review_archive_checks SET checked=0,complete=0 WHERE repo=? AND number=?", scanned)
+    if any(archive_state(root) != state for root, state in states.items()):
+        # An archive moved while the pass read: a record pushed through any clone and drained from
+        # its outbox meanwhile is in nothing that was read. The pass decides nothing.
+        db.execute("ROLLBACK TO review_scan")
+    db.execute("RELEASE review_scan")
 
 
 def _listing(root, number, objects, commits, deadline):
@@ -494,7 +504,7 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
     ]
     pending = list(dict.fromkeys(pending))[:MAX_PRS]
     deadline, remaining = time.monotonic() + MAX_SECONDS, MAX_RECORDS
-    commits, scanned = {}, []
+    commits = {}
     for repo, number in pending:
         counts = db.execute(
             "SELECT head,count,observed FROM pr_review_counts WHERE repo=? AND number=?", (repo, number)
@@ -518,7 +528,6 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
             db.execute("UPDATE review_archive_checks SET checked=1e99 WHERE repo=? AND number=?", (repo, number))
             continue
         fingerprints, listings = [], {}
-        scanned.append((repo, number))
         try:
             for root in roots:
                 if root in objects:
@@ -643,7 +652,6 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
             queue(db, "pr", [repo, number])
         if remaining <= 0 or time.monotonic() >= deadline:
             break
-    return scanned
 
 
 def pr_identities(records, known):
