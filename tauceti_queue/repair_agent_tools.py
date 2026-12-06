@@ -425,8 +425,9 @@ def unlimited(command: str) -> bool:
         return True
     if "lake" not in command or "build" not in command:
         return False
-    command = re.sub(r"[<>]", " ", command.replace("\\\n", " "))  # `build>log` is `build`, then a redirect
-    return any(_lake_build(segment) for segment in re.split(r"[;&|\n()]", command))
+    # Redirections (`build>log`, `2>&1`, `&>log`) and substitutions (`--dir "$(pwd)"`) are not separators.
+    command = re.sub(r"\d*(?:&>|[<>]&?)\d*-?|[$()`]", " ", command.replace("\\\n", " "))
+    return any(_lake_build(segment) for segment in re.split(r"[;&|\n]", command))
 
 
 def command_limit(value: str | None) -> float | None:
