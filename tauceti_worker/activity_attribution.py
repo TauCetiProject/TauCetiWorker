@@ -444,7 +444,8 @@ def prepare_reviews(db, now, priority=()):
         return
     db.execute("SAVEPOINT review_scan")
     try:
-        _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched)
+        settle = not snapshots or behind(max(snapshots)[1], heads)
+        _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, settle)
     except BaseException:
         db.execute("ROLLBACK TO review_scan")
         db.execute("RELEASE review_scan")
@@ -457,6 +458,31 @@ def prepare_reviews(db, now, priority=()):
         # its outbox meanwhile is in nothing that was read. The pass decides nothing.
         db.execute("ROLLBACK TO review_scan")
     db.execute("RELEASE review_scan")
+
+
+def behind(fresh, heads):
+    """Whether every other clone's validated commit is in the history of the one read. A clone that
+    fetched earlier can hold a newer commit (its own push); until the one read has it, nothing
+    settles for good."""
+    head = heads.get(fresh)
+    others = {h for root, h in heads.items() if h and root != fresh and h != head}
+    if not head:
+        return not others
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    for other in others:
+        try:
+            result = subprocess.run(
+                ["git", "--no-replace-objects", "-C", str(fresh), "merge-base", "--is-ancestor", other, head],
+                capture_output=True,
+                timeout=MAX_SECONDS,
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if result.returncode:
+            return False
+    return True
 
 
 def _listing(root, number, objects, commits, deadline):
@@ -487,7 +513,7 @@ def _listing(root, number, objects, commits, deadline):
     }
 
 
-def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
+def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, settle=True):
     pending = [
         tuple(key)
         for key in priority
@@ -569,7 +595,7 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
                 or (landed[0] is None and landed[1] == "CLOSED")
             )
         )
-        checked_at = 1e99 if settled else now
+        checked_at = 1e99 if settled and settle else now
         if prior and prior[0] and prior[1] == fingerprint:
             # Archive records are write-if-absent. Unchanged directory entries
             # require no enumeration, per-file stats, or JSON parsing.

@@ -415,6 +415,32 @@ class AttributionTests(unittest.TestCase):
             with patch.object(attr, "_prepare_reviews", side_effect=AssertionError("read an older clone")):
                 attr.prepare_reviews(self.db, self.now + 602)
 
+    def test_nothing_settles_while_an_earlier_fetched_clone_holds_a_newer_commit(self):
+        self.example()
+        self.treeless_archive()
+        ahead = self.root / "ahead"
+        shutil.copytree(self.root / "archive", ahead)
+        both = os.pathsep.join(map(str, (self.root / "archive", ahead)))
+        with patch.dict(os.environ, {"TAUCETI_ACTIVITY_REVIEW_ARCHIVES": both}):
+            self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
+            attr.prepare_reviews(self.db, self.now + 301 + attr.ARCHIVE_GRACE)
+            settled = self.db.execute("SELECT MIN(checked) FROM review_archive_checks").fetchone()[0]
+            self.assertEqual(settled, 1e99, "clones that agree settle")
+            # `ahead` pushed a commit of its own after `archive` fetched; `archive` fetched later.
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x"}
+            env.update(GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@x")
+            subprocess.run(
+                ["git", "-C", str(ahead), "commit", "-q", "--allow-empty", "-m", "pushed"], check=True, env=env
+            )
+            head = subprocess.run(["git", "-C", str(ahead), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+            (ahead / ".git" / "FETCH_HEAD").write_text(head.strip() + "\tbranch main\n")
+            os.utime(ahead / ".git" / "FETCH_HEAD", (self.now - 60, self.now - 60))
+            os.utime(self.root / "archive" / ".git" / "FETCH_HEAD", (self.now, self.now))
+            self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
+            attr.prepare_reviews(self.db, self.now + 602 + attr.ARCHIVE_GRACE)
+            settled = self.db.execute("SELECT MAX(checked) FROM review_archive_checks").fetchone()[0]
+            self.assertLess(settled, 1e99)
+
     def test_file_based_checks_are_verified_once_against_git(self):
         self.example()
         self.prepare()
