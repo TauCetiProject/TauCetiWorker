@@ -366,6 +366,28 @@ class AttributionTests(unittest.TestCase):
         self.db.execute("UPDATE review_archive_checks SET checked=0")
         attr.prepare_reviews(self.db, self.now + 301)
         self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
+        sources = self.db.execute("SELECT COUNT(*) FROM review_archive_sources").fetchone()[0]
+        self.assertEqual(sources, 1, "a clone between states keeps its last verified fetch")
+
+    def test_an_archive_that_moves_during_a_pass_verifies_nothing_it_scanned(self):
+        self.example()
+        self.treeless_archive()
+        self.prepare()
+        real = attr._prepare_reviews
+
+        def push_meanwhile(*args):
+            scanned = real(*args)
+            self.git_archive("commit", "-q", "--allow-empty", "-m", "pushed meanwhile")
+            head = self.git_archive("rev-parse", "HEAD")
+            (self.root / "archive" / ".git" / "FETCH_HEAD").write_text(head + "\tbranch main\n")
+            return scanned
+
+        self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
+        with patch.object(attr, "_prepare_reviews", side_effect=push_meanwhile):
+            attr.prepare_reviews(self.db, self.now + 301)
+        rows = self.db.execute("SELECT checked,complete FROM review_archive_checks").fetchall()
+        self.assertTrue(rows)
+        self.assertEqual({tuple(r) for r in rows}, {(0, 0)})
 
     def test_file_based_checks_are_verified_once_against_git(self):
         self.example()
