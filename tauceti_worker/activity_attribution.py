@@ -405,8 +405,25 @@ def prepare_reviews(db, now, priority=()):
     if explicit := os.environ.get("TAUCETI_ACTIVITY_REVIEW_ARCHIVES"):
         roots = {root: full for root, full in roots.items() if not full}
         roots.update((Path(p).expanduser(), True) for p in explicit.split(os.pathsep) if p)
-    fetched, snapshots, heads, between = 0, [], {}, None
     states = {root: archive_state(root) for root, full in roots.items() if full}
+    # One savepoint for the whole pass, source times included: a pass during which any archive
+    # moved decides nothing, since a record pushed through any clone and drained from its outbox
+    # meanwhile is in nothing that was read.
+    db.execute("SAVEPOINT review_scan")
+    try:
+        _select_and_scan(db, now, priority, roots)
+    except BaseException:
+        db.execute("ROLLBACK TO review_scan")
+        db.execute("RELEASE review_scan")
+        raise
+    if any(archive_state(root) != state for root, state in states.items()):
+        db.execute("ROLLBACK TO review_scan")
+    db.execute("RELEASE review_scan")
+
+
+def _select_and_scan(db, now, priority, roots):
+    deadline = time.monotonic() + MAX_SECONDS
+    fetched, snapshots, heads, between = 0, [], {}, None
     for root, full in roots.items():
         stamp = archive_fetch(root) if full else None
         if full and stamp is None and (root / ".git").exists():
@@ -442,25 +459,19 @@ def prepare_reviews(db, now, priority=()):
     roots = sorted({p / "records" / "rounds" for p in selected if (p / "records" / "rounds").is_dir()} | set(objects))
     if not roots:
         return
-    db.execute("SAVEPOINT review_scan")
     try:
-        settle = not snapshots or behind(max(snapshots)[1], heads)
-        _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, settle)
-    except BaseException:
-        db.execute("ROLLBACK TO review_scan")
-        db.execute("RELEASE review_scan")
-        raise
+        due = db.execute("SELECT 1 FROM review_archive_checks WHERE checked<=? LIMIT 1", (now - 300,)).fetchone()
+        if snapshots and (due or priority) and not behind(max(snapshots)[1], heads, deadline):
+            # A clone that fetched earlier holds a newer commit (its own push) than the one read:
+            # decide nothing until the one read has it.
+            return
+        _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, deadline)
     finally:
         for reader in objects.values():
             reader.close()
-    if any(archive_state(root) != state for root, state in states.items()):
-        # An archive moved while the pass read: a record pushed through any clone and drained from
-        # its outbox meanwhile is in nothing that was read. The pass decides nothing.
-        db.execute("ROLLBACK TO review_scan")
-    db.execute("RELEASE review_scan")
 
 
-def behind(fresh, heads):
+def behind(fresh, heads, deadline):
     """Whether every other clone's validated commit is in the history of the one read. A clone that
     fetched earlier can hold a newer commit (its own push); until the one read has it, nothing
     settles for good."""
@@ -475,7 +486,7 @@ def behind(fresh, heads):
             result = subprocess.run(
                 ["git", "--no-replace-objects", "-C", str(fresh), "merge-base", "--is-ancestor", other, head],
                 capture_output=True,
-                timeout=MAX_SECONDS,
+                timeout=max(0.01, deadline - time.monotonic()),
                 env=env,
             )
         except (OSError, subprocess.SubprocessError):
@@ -513,7 +524,7 @@ def _listing(root, number, objects, commits, deadline):
     }
 
 
-def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, settle=True):
+def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, deadline):
     pending = [
         tuple(key)
         for key in priority
@@ -529,7 +540,7 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, sett
         )
     ]
     pending = list(dict.fromkeys(pending))[:MAX_PRS]
-    deadline, remaining = time.monotonic() + MAX_SECONDS, MAX_RECORDS
+    remaining = MAX_RECORDS
     commits = {}
     for repo, number in pending:
         counts = db.execute(
@@ -595,7 +606,7 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, sett
                 or (landed[0] is None and landed[1] == "CLOSED")
             )
         )
-        checked_at = 1e99 if settled and settle else now
+        checked_at = 1e99 if settled else now
         if prior and prior[0] and prior[1] == fingerprint:
             # Archive records are write-if-absent. Unchanged directory entries
             # require no enumeration, per-file stats, or JSON parsing.
