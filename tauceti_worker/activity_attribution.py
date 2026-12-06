@@ -144,9 +144,17 @@ class GitObjects:
 
     def _start(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+        # Offline on every Git version (an older one lazily fetches despite GIT_NO_LAZY_FETCH, but
+        # not with no protocol allowed), and object ids mean what they say (no replace refs).
+        env.update(
+            GIT_NO_LAZY_FETCH="1",
+            GIT_ALLOW_PROTOCOL="",
+            GIT_NO_REPLACE_OBJECTS="1",
+            GIT_TERMINAL_PROMPT="0",
+            GIT_OPTIONAL_LOCKS="0",
+        )
         self.process = subprocess.Popen(
-            ["git", "-C", str(self.clone), "cat-file", "--batch"],
+            ["git", "--no-replace-objects", "-C", str(self.clone), "cat-file", "--batch"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -408,7 +416,8 @@ def prepare_reviews(db, now, priority=()):
             prior = db.execute("SELECT fetched FROM review_archive_sources WHERE path=?", (str(root),)).fetchone()
             if not prior or prior[0] != stamp:
                 db.execute("INSERT OR REPLACE INTO review_archive_sources VALUES (?,?)", (str(root), stamp))
-        elif full:
+        elif full and not (root / ".git").exists():
+            # Gone, not mid-sync: a clone briefly between states keeps its last verified fetch.
             db.execute("DELETE FROM review_archive_sources WHERE path=?", (str(root),))
     if not snapshots and any(full and (root / ".git").exists() for root, full in roots.items()):
         return  # The clone is mid-sync: an outbox alone must never stand for the whole archive.
@@ -427,10 +436,17 @@ def prepare_reviews(db, now, priority=()):
     if not roots:
         return
     try:
-        _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched)
+        scanned = _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched)
     finally:
         for reader in objects.values():
             reader.close()
+    if snapshots:
+        fresh = max(snapshots)
+        state = archive_state(fresh[1])
+        if state is None or state[0] != fresh[0] or (heads.get(fresh[1]) and state[1] != heads[fresh[1]]):
+            # The archive moved while the outboxes were read: a record pushed and drained meanwhile
+            # is in neither what was read. Nothing scanned this pass counts as verified.
+            db.executemany("UPDATE review_archive_checks SET checked=0,complete=0 WHERE repo=? AND number=?", scanned)
 
 
 def _listing(root, number, objects, commits, deadline):
@@ -478,7 +494,7 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
     ]
     pending = list(dict.fromkeys(pending))[:MAX_PRS]
     deadline, remaining = time.monotonic() + MAX_SECONDS, MAX_RECORDS
-    commits = {}
+    commits, scanned = {}, []
     for repo, number in pending:
         counts = db.execute(
             "SELECT head,count,observed FROM pr_review_counts WHERE repo=? AND number=?", (repo, number)
@@ -502,6 +518,7 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
             db.execute("UPDATE review_archive_checks SET checked=1e99 WHERE repo=? AND number=?", (repo, number))
             continue
         fingerprints, listings = [], {}
+        scanned.append((repo, number))
         try:
             for root in roots:
                 if root in objects:
@@ -626,6 +643,7 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched):
             queue(db, "pr", [repo, number])
         if remaining <= 0 or time.monotonic() >= deadline:
             break
+    return scanned
 
 
 def pr_identities(records, known):
