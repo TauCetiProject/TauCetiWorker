@@ -454,14 +454,18 @@ class AttributionTests(unittest.TestCase):
         archive, other = self.root / "archive", self.root / "other"
         shutil.copytree(archive, other)
         (other / ".git" / "FETCH_HEAD").write_text("1" * 40 + "\tbranch main\n")  # mid-sync, just now
+        partial = self.root / "partial"
+        (partial / ".git").mkdir(parents=True)  # an interrupted clone: no HEAD, no FETCH_HEAD
         self.db.execute("INSERT INTO review_archive_records VALUES ('elsewhere/x.json','s',?,1,'{}')", (REPO,))
         records = self.db.execute("SELECT COUNT(*) FROM review_archive_records").fetchone()[0]
         self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
-        both = os.pathsep.join(map(str, (archive, other)))
+        both = os.pathsep.join(map(str, (archive, other, partial)))
         with patch.dict(os.environ, {"TAUCETI_ACTIVITY_REVIEW_ARCHIVES": both}):
             attr.prepare_reviews(self.db, self.now + 301 + attr.ARCHIVE_GRACE)
         self.assertEqual(self.db.execute("SELECT MAX(complete) FROM review_archive_checks").fetchone()[0], 0)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_archive_records").fetchone()[0], records)
+        # Each PR read still moves to the back of the queue, so later ones are reached.
+        self.assertGreater(self.db.execute("SELECT MIN(checked) FROM review_archive_checks").fetchone()[0], 0)
         # Stuck far longer than a sync takes: no longer holds the others back.
         stale = time.time() - 2 * attr.MID_SYNC
         for name in ("HEAD", "FETCH_HEAD"):
