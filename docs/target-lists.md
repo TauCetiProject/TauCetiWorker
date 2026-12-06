@@ -52,6 +52,11 @@ tauceti work --loop --goal PadicSimpson
   no eligible item ends as it would under `--roadmap-targets`.
 - `--goal` and `--roadmap-targets` are exclusive. Maintenance priority for listed
   pull requests (below) applies to `--roadmap-targets` only.
+- A persistent worker takes a goal from the `goal` and `goal_only` keys in
+  `workers.toml` (or `tauceti workers add --goal NAME [--goal-only]`); see
+  [workers](workers.md). A worker manager that does not know the keys loads no
+  worker from definitions naming them, so check for `goal: 1` (below) before
+  writing them.
 
 ## The file
 
@@ -208,7 +213,8 @@ reads. Invalid files exit nonzero with a diagnostic rather than a success object
 Fleet uses this interface from a compatible Worker runtime instead of duplicating
 the grammar. Its counts describe the file; the worker round additionally overlays
 forge evidence. `_fleet-protocol` and the running manager advertise
-`targets_inspect: 1` and `roadmap_targets: 1`.
+`targets_inspect: 1`, `roadmap_targets: 1` and `goal: 1`; the last means the
+`goal` and `goal_only` worker definition keys are understood.
 
 ## Maintenance priority
 

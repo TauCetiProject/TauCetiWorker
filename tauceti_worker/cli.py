@@ -1147,6 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
                     "activity": 1,
                     "roadmap_focus": 1,
                     "roadmap_targets": 1,
+                    "goal": 1,
                     "targets_inspect": 1,
                     "self_tested": 1,
                     "source_selection": 1,

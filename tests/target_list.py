@@ -1238,6 +1238,70 @@ class Wiring(unittest.TestCase):
         lines = wm._worker_configuration_lines({"spec": spec.as_dict()}, 100)
         self.assertTrue(any("targets: /srv/targets.md" in line for line in lines), lines)
 
+    def test_workers_toml_goal_keys(self):
+        spec = wm.WorkerSpec.from_dict({"id": "w", "only": ["roadmap"], "goal": "PadicSimpson", "goal_only": True}, 0)
+        self.assertEqual((spec.as_dict()["goal"], spec.as_dict()["goal_only"]), ("PadicSimpson", True))
+        parsed = tc.build_parser().parse_args(spec.work_argv()[3:])
+        self.assertEqual((parsed.goal, parsed.goal_only), ("PadicSimpson", True))
+        plain = wm.WorkerSpec.from_dict({"id": "w", "only": ["roadmap"], "goal": " "}, 0)
+        self.assertIsNone(plain.goal)
+        self.assertNotIn("--goal", plain.work_argv())
+        self.assertNotIn("goal", plain.as_dict())
+        self.assertNotIn("goal_only", wm.WorkerSpec.from_dict({"id": "w", "goal": "G"}, 0).as_dict())
+        self.assertNotEqual(
+            spec.fingerprint(), wm.WorkerSpec(id="w", only=("roadmap",), goal="Other", goal_only=True).fingerprint()
+        )
+        self.assertNotEqual(
+            spec.fingerprint(), wm.WorkerSpec(id="w", only=("roadmap",), goal="PadicSimpson").fingerprint()
+        )
+        with self.assertRaisesRegex(wm.WorkersError, r"workers\[0\] goal and roadmap_targets are exclusive"):
+            wm.WorkerSpec.from_dict({"id": "w", "goal": "G", "roadmap_targets": "/srv/targets.md"}, 0)
+        with self.assertRaisesRegex(wm.WorkersError, r"workers\[0\].goal_only requires goal"):
+            wm.WorkerSpec.from_dict({"id": "w", "goal_only": True}, 0)
+        with self.assertRaisesRegex(wm.WorkersError, r"workers\[0\].goal: goal '\.\./x'"):
+            wm.WorkerSpec.from_dict({"id": "w", "goal": "../x"}, 0)
+        lines = wm._worker_configuration_lines({"spec": spec.as_dict()}, 100)
+        self.assertTrue(any("goal: PadicSimpson (only)" in line for line in lines), lines)
+
+    def test_workers_add_goal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "workers.toml"
+            with patch.object(wm, "ensure_manager"), contextlib.redirect_stdout(io.StringIO()):
+                args = ["workers", "--config", str(config), "add", "--only", "roadmap", "--goal", "G", "--goal-only"]
+                self.assertEqual(wm.cmd_workers(tc.build_parser().parse_args(args)), 0)
+            (spec,) = wm.load_worker_specs(config)
+        self.assertEqual((spec.goal, spec.goal_only), ("G", True))
+
+    def test_a_dashboard_worker_keeps_the_dashboards_goal(self):
+        tui = importlib.import_module("tauceti_worker.tui")
+        app = tui._dashboard_app(SimpleNamespace(logdir=Path("/nonexistent"), home=Path("/nonexistent")))
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "workers.toml"
+            fake = SimpleNamespace(
+                sel=tc.ALLOWED_TASKS.index("roadmap"),
+                model_dial="auto",
+                bubble=False,
+                workers_config=config,
+                notify=Mock(),
+                _refresh_workers=Mock(),
+            )
+            with (
+                patch.dict(os.environ, {"TAUCETI_GOAL": "G", "TAUCETI_GOAL_ONLY": "1"}),
+                patch.object(wm, "ensure_manager"),
+            ):
+                os.environ.pop("TAUCETI_ROADMAP_TARGETS", None)
+                type(app)._launch(fake, loop=True, only_selected=True)
+            (spec,) = wm.load_worker_specs(config)
+        self.assertEqual((spec.goal, spec.goal_only), ("G", True))
+        self.assertEqual(tui.launch_cmd(None, "auto", False, True, goal="G")[-2:], ["--goal", "G"])
+
+    def test_both_protocol_reports_carry_goal(self):
+        cli = importlib.import_module("tauceti_worker.cli")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["_fleet-protocol"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["goal"], 1)
+
 
 GOAL = """# Goal: the strong law
 <!-- tauceti-targets:v1 -->
