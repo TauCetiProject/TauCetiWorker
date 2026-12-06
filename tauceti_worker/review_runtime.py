@@ -61,19 +61,21 @@ def admission_lock(clone) -> Path:
 
 
 def takes_sync_lock(directory) -> bool:
-    """Whether the engine checkout at `directory` syncs the archive without a working tree, under
-    the archive sync lock. Unreadable means no."""
+    """Whether the engine checkout at `directory` follows the archive sync lock protocol (it names
+    the lock file, TauCetiReview #277 on), which also means it never needs a working tree.
+    Unreadable means no."""
     try:
         text = (Path(directory) / "runner" / "archive.py").read_text()
     except (OSError, UnicodeDecodeError):
         return False
-    return "def _checked_out(" in text and ARCHIVE_SYNC_LOCK in text
+    return ARCHIVE_SYNC_LOCK in text
 
 
 def engine_data_clone() -> Path:
     """The TauCetiData clone the review engine syncs by default (TauCetiReview `runner/cli.py`
     CACHE_DIR): under the worker's isolated home on Linux, where retention manages it."""
-    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    # Exactly as the engine resolves it, an empty XDG_CACHE_HOME included.
+    cache = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
     data = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData").replace("/", "__")
     return Path(cache) / "tauceti-review" / "data" / data
 
@@ -83,12 +85,12 @@ def sync_admission(directory, clone):
     """Admit an archive sync of `clone` by the engine at `directory`: yields (admitted, the lock
     descriptors the archive process must inherit).
 
-    Every sync runs holding the admission lock beside the clone, which retention also takes before it moves an old
-    tree aside, so no two syncs the worker launches overlap, whatever their engines. An engine that
-    ignores the archive sync lock also holds that lock once a lock-aware engine has created it, and
-    runs only while the clone still has its index: without one the tree is gone (or was never
-    checked out), and such an engine would rebuild or commit from it. The archive process inherits
-    the locks, so they outlive the worker should it die mid-sync."""
+    Every sync runs holding the admission lock beside the clone, which retention also takes before
+    it moves an old tree aside, so no two syncs the worker launches overlap, whatever their engines.
+    An engine that ignores the archive sync lock runs only while the clone still has its index:
+    without one the tree is gone (or was never checked out), and such an engine would rebuild or
+    commit from it. The archive process inherits the lock, so it outlives the worker should it die
+    mid-sync."""
     if clone is None:
         yield True, ()
         return
@@ -101,11 +103,6 @@ def sync_admission(directory, clone):
         stream = held.enter_context(admission.open("a"))
         fcntl.flock(stream, fcntl.LOCK_EX)
         descriptors.append(stream.fileno())
-        # Only after admission: the sync admitted before this one may have just created it.
-        if not aware and not git.is_symlink() and (git / ARCHIVE_SYNC_LOCK).is_file():
-            stream = held.enter_context((git / ARCHIVE_SYNC_LOCK).open("r"))  # never created here
-            fcntl.flock(stream, fcntl.LOCK_EX)
-            descriptors.append(stream.fileno())
         if not aware and os.path.lexists(git) and not (git / "index").exists():
             yield False, ()
             return

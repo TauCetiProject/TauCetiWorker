@@ -679,10 +679,10 @@ top-level entry except `.git` into `.git/tauceti-old-tree`, which no sync reads.
 that directory deepest first, never through a symlink, at most 200,000 names per command
 (`TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN`; `0` keeps the trees) and within 3 minutes; a later
 command finishes it. The worker runs each archive sync as the engine's `runner/archive.py sync` on
-the clone the engine would use anyway, holding `<clone>.tauceti-sync-admission.lock` beside the clone (so it covers the first sync too), which the cleanup
-command also takes before moving a tree; an engine that ignores the archive sync lock also runs
-under that lock once a lock-aware engine has created it, and only while the clone still has its
-index (otherwise its records stay in the outbox). The archive process inherits the locks. So an
+the clone the engine would use anyway, holding `<clone>.tauceti-sync-admission.lock` beside the clone
+(so it covers the sync that first makes the clone), which the cleanup command also takes before
+moving a tree; the archive process inherits it. An engine that does not name the archive sync lock
+runs only while the clone still has its index (otherwise its records stay in the outbox). So an
 engine override the cleanup command cannot see never syncs a tree being moved, nor a clone without
 one, nor alongside another sync the worker launched. The cleanup report counts the names removed
 (`review_data_tree_names`) and the trees finished (`review_data_trees_removed`). Activity attribution
