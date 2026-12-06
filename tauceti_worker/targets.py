@@ -26,7 +26,7 @@ import json
 import os
 import random
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -221,11 +221,9 @@ def load_goal(roadmap: Path, name: str) -> Targets:
         raise Die(f"goal {name}: {where} in the roadmap checkout: {getattr(e, 'strerror', None) or e}") from None
 
 
-def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
-    """The (focus, id) pairs of a pull request body's target markers, and the subset whose marker
-    says `"partial": true`: a part or a prerequisite of the item, which merging does not complete."""
-    keys: set[Key] = set()
-    partial: set[Key] = set()
+def _markers(body: str) -> Iterator[tuple[Key, dict]]:
+    """Each target marker of a pull request body whose `focus` and `id` are nonempty strings, with
+    its (focus, id) key and its decoded fields."""
     for match in TARGET_MARKER_RE.finditer(body or ""):
         try:
             data = json.loads(match.group(1))
@@ -235,9 +233,18 @@ def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
             continue
         focus, ident = data.get("focus"), data.get("id")
         if isinstance(focus, str) and focus and isinstance(ident, str) and ident:
-            keys.add((focus, ident))
-            if data.get("partial") is True:
-                partial.add((focus, ident))
+            yield (focus, ident), data
+
+
+def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
+    """The (focus, id) pairs of a pull request body's target markers, and the subset whose marker
+    says `"partial": true`: a part or a prerequisite of the item, which merging does not complete."""
+    keys: set[Key] = set()
+    partial: set[Key] = set()
+    for key, data in _markers(body):
+        keys.add(key)
+        if data.get("partial") is True:
+            partial.add(key)
     return keys, partial
 
 
@@ -245,13 +252,8 @@ def marker_bases(body: str) -> dict[Key, tuple[object, object]]:
     """The (fp, fp_rule) each complete marker of a body records for its key; (None, None) for a marker
     written without them."""
     bases: dict = {}
-    for match in TARGET_MARKER_RE.finditer(body or ""):
-        try:
-            data = json.loads(match.group(1))
-        except ValueError:
-            continue
-        if isinstance(data, dict) and data.get("partial") is not True:
-            key = (data.get("focus"), data.get("id"))
+    for key, data in _markers(body):
+        if data.get("partial") is not True:
             bases.setdefault(key, (data.get("fp"), data.get("fp_rule")))
     return bases
 
