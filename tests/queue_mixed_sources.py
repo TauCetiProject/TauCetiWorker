@@ -1888,6 +1888,7 @@ class MixedExecution(MixedFixture, unittest.TestCase):
             "admin": True,
             "command": "gerat r+",
         }
+        self.github.user_ids[login] = 5
         result = self.controller.approve(self.controller.repository, number, head, "admin", evidence=evidence)
         self.assertTrue(result["accepted"], result)
         return head
@@ -1912,6 +1913,11 @@ class MixedExecution(MixedFixture, unittest.TestCase):
         )
         self.assertIsNone(self.lane())
         self.assertEqual(self.github.dispatches, [])
+        # Landing asks GitHub whether the approver's login still names the recorded admin account.
+        self.assertEqual(self.controller._scope_grant(row, live_admin=True), frozenset({"AGENTS.md"}))
+        self.github.user_ids["admin"] = 6
+        self.assertIsNone(self.controller._scope_grant(row, live_admin=True))
+        self.github.user_ids["admin"] = 5
         [frozen] = self.execution.dispatches
         self.execution.add(frozen, classification="passed")
         self.clock.advance(60)
@@ -1922,10 +1928,13 @@ class MixedExecution(MixedFixture, unittest.TestCase):
 
     def test_landing_refuses_a_granted_path_once_the_approver_is_no_longer_an_admin(self):
         self.grant_policy()
-        self.approve_admin(17, {"AGENTS.md": "agents\n"}, login="former-admin")
+        self.approve_admin(17, {"AGENTS.md": "agents\n"})
         self.approve_native(17, {"Math/Native.lean": "native\n"})
         self.controller.tick()
         [frozen] = self.execution.dispatches
+        # The admin cache still says yes; landing asks GitHub afresh.
+        self.assertTrue(self.controller._repository_admin("admin"))
+        self.github.admins.discard("admin")
         self.execution.add(frozen, classification="passed")
         self.clock.advance(60)
         self.controller.tick()

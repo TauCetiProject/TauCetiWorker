@@ -3885,9 +3885,9 @@ class Controller:
         carry into an ordinary batch (decision 344), or None. The approval must be recorded for the
         input's own accepted head (`feeds._admin_scope`, the record the Bors feed and GitHub's scope
         check read) and name the merge base its paths were classified against; lakefile changes are
-        never granted (`scope_grants.UNGRANTED_PATHS`). `live_admin` also asks GitHub (through the admin
-        cache) whether the approver is an admin now, as landing does, and raises `GitHubUnavailable` when
-        that cannot be read, so landing waits rather than refusing."""
+        never granted (`scope_grants.UNGRANTED_PATHS`). `live_admin` also asks GitHub, uncached, whether
+        the recorded approver (login and actor ID) is an admin now, as landing does; when that cannot be
+        read it raises (`GitHubUnavailable`), so landing waits rather than refusing."""
         from . import scope_grants
         from .feeds import _admin_scope
 
@@ -3908,10 +3908,11 @@ class Controller:
         ):
             return None
         if live_admin:
-            admin = self._repository_admin(str(grant.get("actor_login") or ""))
-            if admin is None:
-                raise GitHubUnavailable(f"cannot read whether {grant.get('actor_login')} is a repository admin")
-            if not admin:
+            # A fresh read, never the admin cache (which serves stale answers through an outage), of
+            # the recorded account: its login must still name the recorded actor ID. An unreadable
+            # answer raises `GitHubUnavailable`.
+            login = str(grant.get("actor_login") or "")
+            if not login or not self.source.repository_admin(login, actor_id=grant["actor_id"]):
                 return None
         return frozenset(paths)
 
@@ -3933,7 +3934,11 @@ class Controller:
     def _batch_grants(
         self, batch: dict[str, Any] | None, row: dict[str, Any] | None = None
     ) -> dict[tuple[str, str], frozenset[str]]:
-        """`_scope_grants` of the batch's active members' inputs, and of `row` (a prospective member)."""
+        """`_scope_grants` of the batch's active members' inputs, and of `row` (a prospective member).
+        With `row` (a placement) and the lane on (the rollback), none: no new batch relies on a grant,
+        while one already carrying a granted member still validates its repairs with them."""
+        if row is not None and self._control_lane_active():
+            return {}
         rows = []
         if batch is not None:
             for member in self._active_members(batch):
@@ -3947,7 +3952,11 @@ class Controller:
     def _scope_supported(self, base: str, tip: str, grants: dict[tuple[str, str], frozenset[str]]) -> bool:
         """Whether source-candidate CI's scope check accepts `base..tip`: no path outside the native path
         policy, or each such change made by a member holding a grant (`scope_grants.violations`)."""
-        problems = self.mixed.scope_violations(base, tip, grants)
+        try:
+            problems = self.mixed.scope_violations(base, tip, grants)
+        except chain.ChainError as error:
+            self.log.warning("source-candidate scope of %s..%s could not be read: %s", base[:12], tip[:12], error)
+            return False
         if problems:
             self.log.info("source-candidate scope refuses %s..%s: %s", base[:12], tip[:12], "; ".join(problems[:3]))
         return not problems

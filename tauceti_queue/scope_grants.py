@@ -29,14 +29,25 @@ from . import chain
 UNGRANTED_PATHS = frozenset({"lakefile.toml", "lakefile.lean"})
 
 
+_ENTRIES: dict[tuple[str, str], str | None] = {}  # (commit, path): immutable
+_ENTRIES_LIMIT = 100_000
+
+
 def tree_entry(clone: str | os.PathLike[str], commit: str, path: str) -> str | None:
-    """`<mode> <type> <object>` of `path` at `commit`, or None when the commit lacks it."""
-    out = chain.git(clone, "ls-tree", "-z", "--full-tree", commit, "--", path)
-    for record in out.split("\0"):
-        meta, _, name = record.partition("\t")
-        if name == path:
-            return meta
-    return None
+    """`<mode> <type> <object>` of `path` at `commit`, or None when the commit lacks it. The path is
+    literal, never a pathspec; an unreadable tree raises `chain.ChainError`."""
+    key = (commit, path)
+    if key not in _ENTRIES:
+        out = chain.git(clone, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", path)
+        found = None
+        for record in out.split("\0"):
+            meta, _, name = record.partition("\t")
+            if name == path:
+                found = meta
+        if len(_ENTRIES) >= _ENTRIES_LIMIT:
+            _ENTRIES.clear()
+        _ENTRIES[key] = found
+    return _ENTRIES[key]
 
 
 def violations(
@@ -47,7 +58,9 @@ def violations(
     outside: Callable[[str], bool],
     grants: Mapping[tuple[str, str], frozenset[str]],
 ) -> list[str]:
-    """Why the chain `base..tip` changes restricted paths no grant covers; empty when none."""
+    """Why the chain `base..tip` changes restricted paths no grant covers; empty when none. A chain
+    whose final tree leaves every restricted path as it was is not walked: like source-candidate CI's
+    `scope` check, which reads the candidate's whole diff, it lands no restricted content."""
     combined = chain.git(clone, "diff", "--name-only", "-z", "--no-renames", base, tip, "--").split("\0")
     if not any(path and outside(path) for path in combined):
         return []
@@ -82,8 +95,8 @@ def violations(
             continue
         assert accepted is not None
         if not chain.object_exists(clone, accepted):
-            problems.append(f"{commit.sha} ({source_pr}): its approved head {accepted} is not available to compare")
-            continue
+            # Unknown, not refused: the caller retries (a probe build error, a deferred promotion).
+            raise chain.ChainError(f"approved head {accepted} of {source_pr} is not available to compare")
         moved = [
             path for path in restricted if tree_entry(clone, commit.sha, path) != tree_entry(clone, accepted, path)
         ]
