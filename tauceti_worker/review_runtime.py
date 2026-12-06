@@ -33,6 +33,11 @@ class ReviewRuntime:
             *map(str, arguments),
         ]
 
+    def archive_sync(self, store, data_dir):
+        """`runner/archive.py sync`, as the engine's `--sync-only` runs it."""
+        archive = self.directory / "runner/archive.py"
+        return [sys.executable, str(archive), "sync", "--store", str(store), "--data-dir", str(data_dir)]
+
 
 def engine_directory(cfg) -> Path:
     """Where `resolve` keeps the review engine checkout; nothing is fetched or checked here."""
@@ -46,8 +51,8 @@ def engine_directory(cfg) -> Path:
 # A lock-aware engine creates this file in the TauCetiData clone's `.git` and holds it across each
 # archive sync; retention removes an old working tree only under it.
 ARCHIVE_SYNC_LOCK = "tauceti-archive-sync.lock"
-# What the worker holds around a sync by an engine that ignores ARCHIVE_SYNC_LOCK.
-LEGACY_SYNC_LOCK = "tauceti-legacy-sync.lock"
+# What the worker holds around every archive sync it launches, and retention before moving a tree.
+SYNC_ADMISSION_LOCK = "tauceti-sync-admission.lock"
 
 
 def takes_sync_lock(directory) -> bool:
@@ -69,29 +74,30 @@ def engine_data_clone() -> Path:
 
 
 @contextlib.contextmanager
-def legacy_sync(directory, clone):
+def sync_admission(directory, clone):
     """Admit an archive sync of `clone` by the engine at `directory`: yields (admitted, the lock
-    descriptors the engine process must inherit).
+    descriptors the archive process must inherit).
 
-    A lock-aware engine coordinates through the archive sync lock itself. One that ignores it runs
-    holding `LEGACY_SYNC_LOCK`, which retention also takes before it moves an old tree aside, and the
-    archive sync lock once a lock-aware engine has created it, so it never overlaps either; and only
-    while the clone still has its index: without one the tree is gone (or was never checked out),
-    and such an engine would rebuild or commit from it. The engine process inherits both locks, so
-    they outlive the worker should it die mid-sync."""
+    Every sync runs holding `SYNC_ADMISSION_LOCK`, which retention also takes before it moves an old
+    tree aside, so no two syncs the worker launches overlap, whatever their engines. An engine that
+    ignores the archive sync lock also holds that lock once a lock-aware engine has created it, and
+    runs only while the clone still has its index: without one the tree is gone (or was never
+    checked out), and such an engine would rebuild or commit from it. The archive process inherits
+    the locks, so they outlive the worker should it die mid-sync."""
     git = None if clone is None else clone / ".git"
-    if takes_sync_lock(directory) or git is None or git.is_symlink() or not git.is_dir():
-        yield True, ()  # No clone yet: this engine makes one with a tree, which retention leaves.
+    if git is None or git.is_symlink() or not git.is_dir():
+        yield True, ()  # No clone yet: the engine makes one, which retention leaves until it is used.
         return
+    aware = takes_sync_lock(directory)
     with contextlib.ExitStack() as held:
         descriptors = []
-        for name, mode in ((LEGACY_SYNC_LOCK, "a"), (ARCHIVE_SYNC_LOCK, "r")):
-            if mode == "r" and not (git / name).is_file():
-                continue  # never created here: its presence is a lock-aware engine's evidence
+        for name, mode in ((SYNC_ADMISSION_LOCK, "a"), (ARCHIVE_SYNC_LOCK, "r")):
+            if mode == "r" and (aware or not (git / name).is_file()):
+                continue  # a lock-aware engine takes its own; never created here: it is evidence
             stream = held.enter_context((git / name).open(mode))
             fcntl.flock(stream, fcntl.LOCK_EX)
             descriptors.append(stream.fileno())
-        if not (git / "index").exists():
+        if not aware and not (git / "index").exists():
             yield False, ()
             return
         yield True, tuple(descriptors)
