@@ -367,6 +367,19 @@ class Command(unittest.TestCase):
             out.strip(), "none       Probability/P.2.2  fp 1:999999999999  (records exist only for other fingerprints)"
         )
 
+    def test_list_names_an_unreadable_chain(self):
+        data = cr.credit_record(PAIR, repository="org/lib", revision=SHA, evidence=EVIDENCE, author="alice")
+        cr.record_credit(self.store(), PAIR, data)
+        store = self.store()
+        store.append(PAIR, store.read()[PAIR].tip, cr.confirmation_record("f" * 40, "bob"))
+        rc, out = self.run_cli("list")
+        self.assertRegex(
+            out.strip(),
+            rf"^malformed +Probability/P.2.2  fp 1:{PAIR.fp}  \(record [0-9a-f]{{12}}: names no credit of this pair; "
+            r"holds the item until the chain is repaired\)$",
+        )
+        self.assertNotIn("awaiting", out)
+
 
 GOAL = """# Goal: the strong law
 <!-- tauceti-targets:v1 -->
@@ -511,6 +524,43 @@ class Hold(unittest.TestCase):
         self.assertEqual(type(ended.exception).__name__, "NoProgress")
         self.claims.begin_target_work.assert_not_called()
         self.assertEqual(self.prompts, [])
+
+    def test_a_target_list_with_fingerprints_reads_credits_as_a_goal_does(self):
+        listed = self.tmp / "umbrella-targets.md"
+        listed.write_text(GOAL)
+        self.credit(ZERO_ONE)
+        with patch.dict(os.environ, {"TAUCETI_GOAL": "", "TAUCETI_ROADMAP_TARGETS": str(listed)}):
+            with self.assertRaisesRegex(Exception, "1 item\\(s\\) held by a credit awaiting confirmation") as ended:
+                self.author()
+        self.assertEqual(type(ended.exception).__name__, "NoEligibleTarget")
+        self.assertEqual(self.reads, 1)
+        self.claims.begin_target_work.assert_not_called()
+
+    def break_chain(self, pair):
+        self.credit(pair)
+        self.decide(pair, cr.confirmation_record("f" * 40, "bob"))
+
+    def test_a_goal_held_only_by_an_unreadable_chain_starts_no_agent(self):
+        self.break_chain(ZERO_ONE)
+        with patch.dict(os.environ, {"TAUCETI_GOAL_ONLY": "0"}):
+            with self.assertRaisesRegex(Exception, "MeasureTheory/MT.1.2: record [0-9a-f]{12}: names no credit") as ended:
+                self.author()
+        self.assertEqual(type(ended.exception).__name__, "NoProgress")
+        self.assertNotIn("awaiting confirmation", str(ended.exception))
+        self.claims.begin_target_work.assert_not_called()
+        self.assertEqual(self.prompts, [])
+
+    def test_an_unreadable_chain_holds_only_its_own_item(self):
+        self.break_chain(TRUNCATION)
+        self.author()
+        self.claims.begin_target_work.assert_called_once_with("MeasureTheory", "MT.1.2")
+        from tauceti_worker import targets as t
+
+        listed = self.work.with_credits(self.w, t.parse_targets(GOAL))
+        held = listed.find("P.2.1")
+        self.assertEqual((held.status, held.credit), ("inflight", "malformed"))
+        self.assertIn("names no credit of this pair", held.credit_problem)
+        self.assertTrue(t.render_item(listed, held).endswith("credit: record unreadable, held until repaired)"))
 
     def test_a_list_without_fingerprints_never_reads_the_store(self):
         from tauceti_worker import targets as t

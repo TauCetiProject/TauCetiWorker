@@ -82,6 +82,8 @@ def _summary(state: cr.PairState) -> dict:
 
 def _line(state: cr.PairState) -> str:
     head = f"{state.state:<10} {state.pair.key}  fp {state.pair.fp_rule}:{state.pair.fp}"
+    if state.state == "malformed":
+        return f"{head}  ({state.problem}; holds the item until the chain is repaired)"
     if state.problem:
         return f"{head}  ({state.problem})"
     latest = state.credits[-1]

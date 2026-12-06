@@ -144,9 +144,14 @@ When the list's items carry fingerprints, the round first reads the
 credit for an item's own section and fingerprint puts it in flight, so it is not
 handed out and what needs it waits; a confirmed credit makes it done, a `held:`
 item included. An expired or withdrawn credit, a later unconfirmed one, and a
-credit for another fingerprint change nothing. The agent's listing marks such
-items `credit: awaiting confirmation` or `credit: confirmed`, the log names
-them, and a round that finds nothing eligible says how many items credits hold.
+credit for another fingerprint change nothing. A credit chain whose records
+cannot be read holds its own item, and nothing else, until it is repaired; when
+the round then finds nothing eligible it ends as `no-progress` naming each such
+chain and its problem, never as `no-eligible-target`, so a goal round does not
+fall back to an ordinary round. The agent's listing marks such items
+`credit: awaiting confirmation`, `credit: confirmed` or
+`credit: record unreadable, held until repaired`, the log names them, and a
+round that finds nothing eligible says how many items live credits hold.
 A credit store that cannot be read ends the round as `no-progress`, never as a
 store without credits. A list without fingerprints never reads it.
 

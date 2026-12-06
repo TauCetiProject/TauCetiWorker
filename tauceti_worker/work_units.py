@@ -4095,9 +4095,12 @@ def with_credits(w, listed: Targets, source=None) -> Targets:
     credited = overlay_credits(listed, states)
     for state, slugs in sorted(targets_credited(credited).items()):
         what = {"live": "held by a credit awaiting confirmation", "confirmed": "done by a confirmed credit"}.get(
-            state, "held: its credit record cannot be read"
+            state, "held until its credit chain is repaired"
         )
         log(f"target list: {len(slugs)} item(s) {what}: {', '.join(slugs[:10])}{' …' if len(slugs) > 10 else ''}")
+    for pair, state in sorted(states.items()):
+        if state.state == "malformed":
+            log(f"target list: credit chain of {pair.key} (fp {pair.fp_rule}:{pair.fp}) cannot be read: {state.problem}")
     return credited
 
 

@@ -47,7 +47,7 @@ Nothing is deleted: lease clean-up (`claim.sh gc`) removes only
 | a credit confirmed by an account other than its author | `confirmed` | done, and it does not expire |
 | credits, none live or confirmed | `expired` | as without credits |
 | every credit withdrawn | `withdrawn` | as without credits |
-| a record that cannot be read | `malformed` | not handed out; not done |
+| a record that cannot be read | `malformed` | not handed out; not done; a round left with nothing eligible ends as `no-progress` naming the chain |
 
 - **One automatic credit per pair.** A pair's window ends at the earliest
   `expires_at` of any of its credits, withdrawn ones included. A credit holds
