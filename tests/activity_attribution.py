@@ -385,10 +385,13 @@ class AttributionTests(unittest.TestCase):
         self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
         # A cached record the scan would drop as stale: it must survive a pass that decides nothing.
         self.db.execute("INSERT INTO review_archive_records VALUES ('elsewhere/x.json','s',?,1,'{}')", (REPO,))
+        os.utime(self.root / "archive" / ".git" / "FETCH_HEAD", (self.now + 100, self.now + 100))  # a new fetch
         before = self.db.execute("SELECT * FROM review_archive_checks ORDER BY number").fetchall()
+        sources = self.db.execute("SELECT * FROM review_archive_sources").fetchall()
         with patch.object(attr, "_prepare_reviews", side_effect=push_meanwhile):
             attr.prepare_reviews(self.db, self.now + 301)
         self.assertEqual(self.db.execute("SELECT * FROM review_archive_checks ORDER BY number").fetchall(), before)
+        self.assertEqual(self.db.execute("SELECT * FROM review_archive_sources").fetchall(), sources)
         self.assertTrue(
             self.db.execute("SELECT 1 FROM review_archive_records WHERE path='elsewhere/x.json'").fetchone()
         )
