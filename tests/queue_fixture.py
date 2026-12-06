@@ -4719,7 +4719,9 @@ class EmergencyLane(QueueFixture):
         head, successor = self.running_head_with_successor()
         self.emergency(103)
         owner = self.controller.store.row("batches", {"id": successor["id"]})
-        mixed = types.SimpleNamespace(mode="admit", primary="github", supports_candidate=lambda base, tip: False)
+        mixed = types.SimpleNamespace(
+            mode="admit", primary="github", scope_violations=lambda base, tip, grants: ["outside the policy"]
+        )
 
         def singleton():
             nonlocal row

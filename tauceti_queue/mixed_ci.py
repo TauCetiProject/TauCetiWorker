@@ -107,7 +107,17 @@ class MixedCandidateCI(SourceCandidateCI):
             from tauceti_tools.ci_candidate_evidence import EvidenceUnavailable
 
             raise EvidenceUnavailable("mixed candidate has no verified exact passing result")
-        if not self.registry.supports_candidate(frozen.request.base, frozen.request.head):
+        # A path outside the native path policy lands only as a member a repository admin approved
+        # changed it, under the approval recorded now and an approver who is an admin now (decision 344).
+        inputs = [
+            row
+            for member in members
+            if not member.get("withdrawn") and member.get("input_id") is not None
+            for row in [self.controller.store.row("inputs", {"id": member["input_id"]})]
+            if row is not None and row["head_sha"] == member["accepted_head"]
+        ]
+        grants = self.controller._scope_grants(inputs, live_admin=True)
+        if self.registry.scope_violations(frozen.request.base, frozen.request.head, grants):
             raise PromotionRefused("mixed candidate exceeds the current native path policy")
         for member in members:
             if member.get("withdrawn"):

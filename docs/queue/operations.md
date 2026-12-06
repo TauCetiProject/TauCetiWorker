@@ -1106,7 +1106,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `forgejo_placement_enabled` | `true` | `true` or `false`; `false` keeps waiting Forgejo inputs out of insertion while Forgejo is unavailable ([mixed-sources.md](mixed-sources.md), "Landing GitHub work while Forgejo is unavailable") |
 | `forgejo_recent_listing` | `true` | `true` or `false`; between full Forgejo listings, list the open Forgejo PRs updated since the last listing on every pass ([mixed-sources.md](mixed-sources.md)) |
 | `forgejo_recheck_seconds` | `21600` | integer, at least 0; a settled Forgejo PR whose listed facts are unchanged is evaluated again this long after its last attempt ([mixed-sources.md](mixed-sources.md)) |
-| `control_lane_enabled` | `false` | `true` or `false`; stage GitHub control-file PRs in their own lane batch ([mixed-sources.md](mixed-sources.md), "The control-file lane") |
+| `control_lane_enabled` | `false` | `true` or `false`; stage GitHub control-file PRs in their own lane batch ([mixed-sources.md](mixed-sources.md), "The control-file lane"). Off (decision 344), an admin-approved control-file PR joins ordinary batches ("Admin scope grants in ordinary batches"); on is the rollback |
 | `control_lane_yields_to_prepared` | `true` | `true` or `false`; the control-file lane batch waits one turn behind a next batch whose preparation on `main` is finished or claimed, instead of discarding it; `false` lets it overtake as before ([mixed-sources.md](mixed-sources.md), "The control-file lane") |
 | `sprint_label` | empty | text; while set, only PRs carrying this label enter batches, and setting it dissolves the open batches (below, "Sprint mode"); empty is normal batching |
 
@@ -1406,6 +1406,15 @@ an open emergency batch is kept, and `bors emergency` (with `emergency_evict` to
 it is asked to, labelled or not.
 
 ### Landing a PR urgently: `bors emergency`, not an admin merge
+
+Approval and speed are separate commands. An admin's `gerat r+` (or `bors r+`) on a PR that changes
+human-owned paths (`AGENTS.md`, `README.md`, docs, `.github/`, `scripts/`) only authorizes their
+scope: the PR joins ordinary batches like any other ([mixed-sources.md](mixed-sources.md), "Admin
+scope grants in ordinary batches"). To make any approved PR faster, choose one:
+
+- `gerat p=10` (or `gerat r+ p=10` when approving): ahead of lower priorities in the insertion
+  window, so it normally joins the next ordinary batch; no batch is overtaken. A reviewer may set it.
+- `gerat emergency`: lands it next, as below; admins only.
 
 To land an approved PR ahead of the queue (a harness or staging fix, a broken `main`), a repository
 admin comments `bors emergency` on it (withdraw with `bors emergency-`), or runs

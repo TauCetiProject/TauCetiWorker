@@ -1871,6 +1871,186 @@ class MixedExecution(MixedFixture, unittest.TestCase):
             {m["number"]: m["provenance"] for m in self.controller._members(lane["id"])}, {17: "clean", 18: "edited"}
         )
 
+    # --- admin scope grants in ordinary batches (decision 344, lane off) ---------------------------
+
+    def approve_admin(self, number, files, *, login="admin", head_sha=None, merge_base=None):
+        """A GitHub PR a repository admin approved, as `commands.run_comment` records it."""
+        base = self.repo.main_sha()
+        head = self.github.create_pr(number, files)
+        evidence = {
+            "kind": "issue_comment",
+            "actor_login": login,
+            "actor_id": 5,
+            "created_at": "2026-12-06T00:00:00Z",
+            "comment_id": 900 + number,
+            "head_sha": head_sha or head,
+            "merge_base_sha": merge_base or base,
+            "admin": True,
+            "command": "gerat r+",
+        }
+        self.github.user_ids[login] = 5
+        result = self.controller.approve(self.controller.repository, number, head, "admin", evidence=evidence)
+        self.assertTrue(result["accepted"], result)
+        return head
+
+    def grant_policy(self):
+        self.native.admission_policy.prefix = "Math/"
+        self.native.admission_policy.allow_files = ("Shared.lean",)
+        self.github.admins.add("admin")
+
+    def test_an_admin_approved_control_pr_joins_an_ordinary_batch_with_native_prs_and_lands(self):
+        self.grant_policy()
+        self.approve_admin(17, {"AGENTS.md": "agents\n", "Math/Github.lean": "github\n"})
+        self.approve_native(17, {"Math/Native.lean": "native\n"})
+        self.controller.tick()
+        head = self.controller._head()
+        self.assertEqual(sorted(self.sources(head)), [("forgejo", 17), ("github", 17)], self.controller._reasons)
+        self.assertEqual(head["lane"], "")
+        row = self.controller.input_for(self.controller.repository, 17)
+        evidence = loads(row["evidence"])
+        self.assertEqual(
+            (row["no_repair"], evidence["control_files"], evidence["control_paths"]), (1, True, ["AGENTS.md"])
+        )
+        self.assertIsNone(self.lane())
+        self.assertEqual(self.github.dispatches, [])
+        # Landing asks GitHub whether the approver's login still names the recorded admin account.
+        self.assertEqual(self.controller._scope_grant(row, live_admin=True), frozenset({"AGENTS.md"}))
+        self.github.user_ids["admin"] = 6
+        self.assertIsNone(self.controller._scope_grant(row, live_admin=True))
+        self.github.user_ids["admin"] = 5
+        [frozen] = self.execution.dispatches
+        self.execution.add(frozen, classification="passed")
+        self.clock.advance(60)
+        self.controller.tick()
+        self.controller.tick()
+        self.assertEqual(self.repo.main_sha(), frozen.request.head, self.controller._reasons)
+        self.assertEqual(self.repo.file_at("main", "AGENTS.md"), "agents\n")
+
+    def test_landing_refuses_a_granted_path_once_the_approver_is_no_longer_an_admin(self):
+        self.grant_policy()
+        self.approve_admin(17, {"AGENTS.md": "agents\n"})
+        self.approve_native(17, {"Math/Native.lean": "native\n"})
+        self.controller.tick()
+        [frozen] = self.execution.dispatches
+        # The admin cache still says yes; landing asks GitHub afresh.
+        self.assertTrue(self.controller._repository_admin("admin"))
+        self.github.admins.discard("admin")
+        self.execution.add(frozen, classification="passed")
+        self.clock.advance(60)
+        self.controller.tick()
+        self.controller.tick()
+        self.assertNotEqual(self.repo.main_sha(), frozen.request.head)
+        self.assertIsNone(self.repo.file_at("main", "AGENTS.md"))
+        attempt = self.controller._current_attempt(self.controller._head())
+        self.assertIn("source promotion refused", attempt["outcome_detail"])
+
+    def test_an_approval_of_another_head_merge_base_or_a_lakefile_grants_nothing(self):
+        self.grant_policy()
+        cases = {
+            18: dict(files={"AGENTS.md": "a\n"}, head_sha="1" * 40),
+            19: dict(files={"README.md": "r\n"}, merge_base="2" * 40),
+            20: dict(files={"lakefile.toml": "x\n"}),
+        }
+        for number, case in cases.items():
+            self.approve_admin(number, case.pop("files"), **case)
+        self.controller.tick()
+        for number in cases:
+            with self.subTest(number=number):
+                row = self.controller.input_for(self.controller.repository, number)
+                self.assertTrue(loads(row["evidence"])["control_files"])
+                self.assertIsNone(self.controller._scope_grant(row))
+        # Without a grant each one goes into a batch with no Forgejo member, whose GitHub CI checks the
+        # admin approval itself, and never shares a batch with a Forgejo PR.
+        self.approve_native(21, {"Math/Native.lean": "native\n"})
+        for _ in range(3):
+            self.controller.tick()
+        for batch in self.controller.store.rows("batches", {"state": ["open", "head"]}):
+            sources = {source for source, _ in self.sources(batch)}
+            self.assertFalse({"forgejo", "github"} <= sources, self.sources(batch))
+
+    def test_a_grant_never_covers_a_change_another_member_makes(self):
+        from tauceti_queue.fakes import Resolution, ScriptedAgent
+
+        self.grant_policy()
+        self.approve_admin(17, {"AGENTS.md": "agents\n"})
+        self.approve_native(17, {"Math/Native.lean": "native\n"})
+        self.controller.tick()
+        batch = self.controller._head()
+        self.assertEqual(len(self.controller._members(batch["id"])), 2, self.controller._reasons)
+        task_id = self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        self.github.admins.add("reviewer")
+        task = self.controller.claim_task("repair-worker", "reviewer", mixed_capable=True)
+        self.assertEqual(task.task_id, task_id)
+        [native] = [m for m in task.members if m.source_pr != self.controller.repository + "#17"]
+        agent = ScriptedAgent(
+            "repair-worker",
+            "reviewer",
+            self.repo,
+            self.root / "repair-borrow",
+            lambda task: {native.source_pr: Resolution({"Math/Native.lean": "fixed\n", "README.md": "other\n"})},
+        )
+        result = self.controller.submit_task(task_id, task.claim_token, agent.produce(task))
+        self.assertFalse(result.accepted)
+        self.assertEqual([v["code"] for v in result.violations], ["source-ci-scope"])
+        agent.script = lambda task: {native.source_pr: Resolution({"Math/Native.lean": "fixed\n"})}
+        result = self.controller.submit_task(task_id, task.claim_token, agent.produce(task))
+        self.assertTrue(result.accepted, result)
+
+    def test_a_grant_covers_only_its_own_commit_exactly_as_approved(self):
+        from tauceti_queue import scope_grants
+        from tauceti_queue.fakes import run_git
+
+        clone = self.repo.clone
+        base = self.repo.main_sha()
+        approved = self.github.create_pr(17, {"AGENTS.md": "agents\n"})
+        other = self.github.create_pr(18, {"Math/Other.lean": "other\n"})
+        self.assertTrue(self.controller._fetch_head(17, approved) and self.controller._fetch_head(18, other))
+
+        def commit(parent, files, source_pr, accepted):
+            tree = parent
+            for path, text in files.items():
+                blob = run_git(clone, "hash-object", "-w", "--stdin", input=text)
+                index = self.root / "grant-index"
+                env = {"GIT_INDEX_FILE": str(index)}
+                run_git(clone, "read-tree", tree, env=env)
+                run_git(clone, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
+                tree = run_git(clone, "write-tree", env=env)
+            message = f"m\n\nSource-PR: {source_pr}\nAccepted-Head: {accepted}\n"
+            return run_git(clone, "commit-tree", tree, "-p", parent, "-m", message)
+
+        repo = self.controller.repository
+        grants = {(f"{repo}#17", approved): frozenset({"AGENTS.md"})}
+        outside = lambda path: not path.startswith("Math/")  # noqa: E731
+
+        def problems(*steps):
+            tip = base
+            for files, number, accepted in steps:
+                tip = commit(tip, files, f"{repo}#{number}", accepted)
+            return scope_grants.violations(clone, base, tip, outside=outside, grants=grants)
+
+        self.assertEqual(problems(({"AGENTS.md": "agents\n"}, 17, approved)), [])
+        # Another member's commit cannot use #17's grant, even for the same path.
+        self.assertTrue(problems(({"Math/Other.lean": "other\n", "AGENTS.md": "agents\n"}, 18, other)))
+        # The granted member's commit must carry the approved content.
+        self.assertTrue(problems(({"AGENTS.md": "edited\n"}, 17, approved)))
+        # A head the grant does not name, or a path the approved PR does not change, is refused.
+        self.assertTrue(problems(({"AGENTS.md": "agents\n"}, 17, other)))
+        self.assertTrue(problems(({"AGENTS.md": "agents\n", "README.md": "r\n"}, 17, approved)))
+
+    def test_an_input_classified_before_its_paths_were_recorded_is_classified_again(self):
+        self.grant_policy()
+        self.native_head()
+        self.approve_admin(18, {"AGENTS.md": "agents\n"})
+        row = self.controller.input_for(self.controller.repository, 18)
+        evidence = loads(row["evidence"])
+        evidence["control_files"] = True
+        self.controller.store.update("inputs", {"id": row["id"]}, evidence=dumps(evidence), no_repair=1)
+        self.controller.tick()
+        row = self.controller.input_for(self.controller.repository, 18)
+        self.assertEqual(loads(row["evidence"])["control_paths"], ["AGENTS.md"])
+        self.assertEqual(row["state"], "inserted")
+        self.assertIsNotNone(self.controller._scope_grant(row))
+
     def test_turning_the_lane_off_stages_a_live_lane_batch_as_an_ordinary_one(self):
         self.enable_lane()
         self.native_head()

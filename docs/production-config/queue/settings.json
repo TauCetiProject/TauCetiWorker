@@ -83,6 +83,6 @@
   "base_cache_alert_seconds": 7200,
   "emergency_enabled": true,
   "emergency_evict": true,
-  "control_lane_enabled": true,
+  "control_lane_enabled": false,
   "sprint_label": ""
 }
