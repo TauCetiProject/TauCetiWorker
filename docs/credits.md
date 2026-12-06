@@ -78,7 +78,11 @@ After an agent that exits normally, the worker checks the finding:
 
 - `revision` must be the content base or one of its ancestors, as the worker's
   checkout has the base after fetching it from `origin` once more; a revision
-  that is not, or a checkout that cannot say, refuses the finding;
+  that is not, or a checkout that cannot say, refuses the finding. A Bubble
+  round's content clone is the round's own and is gone when it ends, so its
+  finding is checked in a clone the host makes and fetches itself
+  (`refs/content-evidence` in the worker's state, no working tree), never in
+  the host's round checkout, which a Bubble-only worker does not have;
 - `pulls` are pull request numbers (`41` or `#41`); a URL is accepted only when
   it is the selected content repository's own URL for that pull request, and
   any other refuses the finding;

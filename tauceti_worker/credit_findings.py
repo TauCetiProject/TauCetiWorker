@@ -7,8 +7,12 @@ records a credit (credits.py):
     prompt_text(path)                    the assignment's bullet that offers the finding
     settle(w, item, path, roadmap_sha)   check the finding and record the credit; a Finding that says
                                          what happened, for the round's outcome
+    evidence_checkout(dest)              the host's own clone of the content repository, for settling
+                                         a Bubble round's finding
 
-The inspected revision must be on the content base as the worker's checkout fetches it. Each named
+The inspected revision must be on the content base as the worker's checkout fetches it (a Bubble
+round's content clone is gone, and was written by the round: its finding is checked in
+`evidence_checkout` instead). Each named
 pull request must have landed there (the same checks that complete a list item: merged, or a
 verified queue landing), and its merge commit, when the checkout knows it, must be in the revision.
 A TauCeti declaration is recorded as checked only when a scan of the revision's Lean sources finds
@@ -20,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -160,6 +165,32 @@ def published_base(checkout: Path) -> str:
     return found.stdout.strip() if found.returncode == 0 else ""
 
 
+def evidence_checkout(dest: Path) -> Path:
+    """`dest` as a clone of the content repository with no working tree, its `origin` the selected
+    content repository and fetch-only; `dest` without git metadata when it cannot be made."""
+    from .agents import checkout_url
+
+    url = checkout_url()
+    try:
+        if (dest / ".git").is_dir() and _git(dest, "remote", "set-url", "origin", url, timeout=30).returncode == 0:
+            _git(dest, "config", "remote.origin.pushurl", "no_push", timeout=30)
+            return dest
+        shutil.rmtree(dest, ignore_errors=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        cloned = subprocess.run(
+            ["git", "clone", "-q", "--no-checkout", "--", url, str(dest)], capture_output=True, text=True, timeout=3600
+        )
+        if (
+            cloned.returncode == 0
+            and _git(dest, "config", "remote.origin.pushurl", "no_push", timeout=30).returncode == 0
+        ):
+            return dest
+    except (OSError, subprocess.SubprocessError):
+        pass
+    shutil.rmtree(dest, ignore_errors=True)
+    return dest
+
+
 def contains(checkout: Path, ancestor: str, descendant: str) -> bool | None:
     """Whether `ancestor` is `descendant` or one of its ancestors; None when either is unknown."""
     try:
@@ -290,8 +321,9 @@ def _day(stamp) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(stamp))
 
 
-def settle(w, item, path: Path, roadmap_sha: str = "") -> Finding | None:
-    """Check the finding the round's agent wrote at `path` for `item` and record its credit. None when
+def settle(w, item, path: Path, roadmap_sha: str = "", checkout: Path | None = None) -> Finding | None:
+    """Check the finding the round's agent wrote at `path` for `item` against `checkout` (the
+    worker's checkout by default) and record its credit. None when
     the agent wrote none. A finding that fails a check, or that cannot be recorded (a worker that
     leases outside the shared claims repository, an unreachable store), records nothing and says so in
     the returned outcome text. A recorded credit whose pair's one automatic window has ended holds
@@ -309,7 +341,7 @@ def settle(w, item, path: Path, roadmap_sha: str = "") -> Finding | None:
         return _report(item, False, f"roadmap: {name}: {problem}; no credit was recorded")
     evidence = finding["evidence"]
     revision = finding["revision"]
-    checkout = w.cfg.checkout
+    checkout = w.cfg.checkout if checkout is None else checkout
     published = published_base(checkout)
     on_base = contains(checkout, revision, published) if published else None
     if on_base is not True:
