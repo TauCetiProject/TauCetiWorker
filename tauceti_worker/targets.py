@@ -26,12 +26,12 @@ import json
 import os
 import random
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .config import Die, NoProgress, SourceUnavailable, log
+from .config import Die, NoEligibleTarget, NoProgress, SourceUnavailable, log
 from .survey import TARGET_MARKER_RE
 
 MARKER_RE = re.compile(r"<!--\s*tauceti-targets:v1\s*-->")
@@ -46,6 +46,8 @@ _ITEM_RE = re.compile(r"^\s*-\s*\[([ xX~])\]\s*(.*?)\s*$")
 _SLUG_RE = re.compile(r"`([^`]+)`")
 _VALID_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _META_RE = re.compile(r"\(([^()]*)\)\s*$")
+_FP_RULE_RE = re.compile(r"<!--\s*fingerprint-rule:\s*([0-9]+)\s*-->")
+_FP_RE = re.compile(r"[0-9a-f]{12,64}")
 _STATUS = {" ": "open", "~": "inflight", "x": "done", "X": "done"}
 _BOX = {"open": "[ ]", "inflight": "[~]", "done": "[x]"}
 
@@ -68,6 +70,11 @@ class TargetItem:
     text: str
     needs: tuple[str, ...] = ()  # slugs, looked up across every area
     meta: tuple[str, ...] = ()  # the other `key: value` clauses, verbatim
+    fp: str | None = None  # the section fingerprint of an `fp:` clause, under the file's `fp_rule`
+    fp_rule: int | None = None
+    held: bool = False  # a `held:` clause: the list's author keeps the item from being assigned
+    credit: str | None = None  # the state of a credit for its section and fingerprint (credits.py)
+    credit_problem: str = ""  # why a `malformed` chain cannot be read
 
 
 @dataclass(frozen=True)
@@ -108,7 +115,15 @@ def _parse_item(line: str, area: str) -> TargetItem | None:
                     needs = tuple(s.strip().strip("`").strip() for s in value.split(",") if s.strip("` \t"))
                     if not needs:
                         return None
-    return TargetItem(area, slug.group(1).strip(), _STATUS[m.group(1)], text, needs, tuple(meta))
+    fp = next((v for k, v in _clauses(meta) if k == "fp" and _FP_RE.fullmatch(v)), None)
+    held = any(k == "held" for k, _ in _clauses(meta))
+    return TargetItem(area, slug.group(1).strip(), _STATUS[m.group(1)], text, needs, tuple(meta), fp, held=held)
+
+
+def _clauses(meta: Iterable[str]) -> Iterable[tuple[str, str]]:
+    for clause in meta:
+        key, _, value = clause.partition(":")
+        yield key.strip().lower(), value.strip()
 
 
 def parse_targets(text: str) -> Targets:
@@ -132,7 +147,7 @@ def parse_targets(text: str) -> Targets:
             if area is not None:
                 areas.setdefault(area, [])
         elif not started:
-            if not (MARKER_RE.search(line) or line.startswith("# ")):
+            if not (MARKER_RE.search(line) or _FP_RULE_RE.search(line) or line.startswith("# ")):
                 preamble.append(line.rstrip())
         elif area is not None and re.match(r"\s*-\s*\[", line):
             item = _parse_item(line, area)
@@ -140,6 +155,9 @@ def parse_targets(text: str) -> Targets:
                 bad.append(n)
             else:
                 areas[area].append(item)
+    rule = _FP_RULE_RE.search(text)
+    if rule:
+        areas = {a: [replace(it, fp_rule=int(rule.group(1))) for it in items] for a, items in areas.items()}
     targets = Targets("\n".join(preamble).strip(), areas)
     if bad:
         raise Die(f"target list: {len(bad)} malformed item line(s), first at line {bad[0]}")
@@ -178,11 +196,36 @@ def load_targets(path: Path) -> Targets:
         raise Die(f"roadmap targets: {path}: {getattr(e, 'strerror', None) or e}") from None
 
 
-def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
-    """The (focus, id) pairs of a pull request body's target markers, and the subset whose marker
-    says `"partial": true`: a part or a prerequisite of the item, which merging does not complete."""
-    keys: set[Key] = set()
-    partial: set[Key] = set()
+GOAL_DIR = "goals"
+_GOAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def check_goal_name(name: str) -> str:
+    """`name` when it can name a goal file (`goals/NAME-items.md`); Die otherwise."""
+    if not _GOAL_RE.fullmatch(name):
+        raise Die(f"goal {name!r}: a goal name is letters, digits, `_` and `-`, as in {GOAL_DIR}/NAME.toml")
+    return name
+
+
+def goal_items(roadmap: Path, name: str) -> Path:
+    """The items file of goal `name` in the roadmap checkout at `roadmap`."""
+    return Path(roadmap) / GOAL_DIR / f"{check_goal_name(name)}-items.md"
+
+
+def load_goal(roadmap: Path, name: str) -> Targets:
+    """Goal `name`'s items, read and validated like a target list. A file that is missing, unreadable
+    or not a target list is a Die naming it, never an empty goal."""
+    path = goal_items(roadmap, name)
+    try:
+        return parse_targets(path.read_text())
+    except (OSError, UnicodeDecodeError, Die) as e:
+        where = f"{GOAL_DIR}/{path.name}"
+        raise Die(f"goal {name}: {where} in the roadmap checkout: {getattr(e, 'strerror', None) or e}") from None
+
+
+def _markers(body: str) -> Iterator[tuple[Key, dict]]:
+    """Each target marker of a pull request body whose `focus` and `id` are nonempty strings, with
+    its (focus, id) key and its decoded fields."""
     for match in TARGET_MARKER_RE.finditer(body or ""):
         try:
             data = json.loads(match.group(1))
@@ -192,10 +235,37 @@ def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
             continue
         focus, ident = data.get("focus"), data.get("id")
         if isinstance(focus, str) and focus and isinstance(ident, str) and ident:
-            keys.add((focus, ident))
-            if data.get("partial") is True:
-                partial.add((focus, ident))
+            yield (focus, ident), data
+
+
+def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
+    """The (focus, id) pairs of a pull request body's target markers, and the subset whose marker
+    says `"partial": true`: a part or a prerequisite of the item, which merging does not complete."""
+    keys: set[Key] = set()
+    partial: set[Key] = set()
+    for key, data in _markers(body):
+        keys.add(key)
+        if data.get("partial") is True:
+            partial.add(key)
     return keys, partial
+
+
+def marker_bases(body: str) -> dict[Key, tuple[object, object]]:
+    """The (fp, fp_rule) each complete marker of a body records for its key; (None, None) for a marker
+    written without them."""
+    bases: dict = {}
+    for key, data in _markers(body):
+        if data.get("partial") is not True:
+            bases.setdefault(key, (data.get("fp"), data.get("fp_rule")))
+    return bases
+
+
+def basis_allows(item: TargetItem, basis: tuple[object, object]) -> bool:
+    """Whether a complete marker with this basis may complete `item`. An item its list holds is
+    completed only by a marker that records the item's own fingerprint under the same rule: a
+    marker with another, or with none, may be a reused slug's earlier landing."""
+    fp, rule = basis
+    return not item.held or (fp is not None and fp == item.fp and rule == item.fp_rule)
 
 
 def inventory_keys(rows: Iterable[dict]) -> set[Key]:
@@ -245,6 +315,54 @@ def overlay_live(targets: Targets, inflight: set[Key], done: set[Key]) -> Target
     )
 
 
+CREDIT_NOTES = {
+    "live": "credit: awaiting confirmation",
+    "confirmed": "credit: confirmed",
+    "malformed": "credit: record unreadable, held until repaired",
+    "reported": "credit: this worker's account already reported it complete, awaiting confirmation",
+}
+
+
+def overlay_credits(targets: Targets, states: dict, reported: Iterable = ()) -> Targets:
+    """The list with each item's credit applied (`states` maps a credits.Pair to its PairState). A
+    confirmed credit makes the item done; a live one, or a chain that cannot be read, keeps an open
+    item from being handed out without making it done, so its dependents wait (`candidates` turns a
+    list that offers nothing because of an unreadable chain into a failure). An item is looked up
+    by its own fingerprint and rule, so a credit for other text holds nothing, and an item without a
+    fingerprint is unchanged. An open item whose pair is in `reported`, one this worker's account
+    already credited and whose credits hold nothing now, is not handed to this worker again."""
+    from .credits import Pair
+
+    reported = set(reported)
+
+    def apply(it: TargetItem) -> TargetItem:
+        pair = Pair.of(it)
+        if pair in reported and it.status == "open":
+            return replace(it, status="inflight", credit="reported")
+        state = states.get(pair) if pair is not None else None
+        if state is None or state.state not in CREDIT_NOTES:
+            return it
+        if state.done:
+            return replace(it, status="done", credit=state.state)
+        return replace(
+            it,
+            status="inflight" if it.status == "open" else it.status,
+            credit=state.state,
+            credit_problem=state.problem,
+        )
+
+    return Targets(targets.preamble, {a: [apply(it) for it in items] for a, items in targets.areas.items()})
+
+
+def credited(targets: Targets) -> dict[str, list[str]]:
+    """The slugs of the items each credit state applies to, for logs and status."""
+    found: dict[str, list[str]] = {}
+    for it in targets.items():
+        if it.credit is not None:
+            found.setdefault(it.credit, []).append(it.slug)
+    return found
+
+
 def content_base() -> str:
     """The branch the worker authors against (TAUCETI_BASE_BRANCH); a target lands only there."""
     return os.environ.get("TAUCETI_BASE_BRANCH", "main")
@@ -256,6 +374,7 @@ def landed(items: Iterable[TargetItem], merged: Iterable[dict]) -> dict[Key, int
     marker names the item and is not partial, and the item's `partial:` clause does not name it.
     A row with a `url` (a Forgejo pull request) is named by that URL, any other by `#N`."""
     items = list(items)
+    by_key = {(it.area, it.slug): it for it in items}
     excused = {(it.area, it.slug): partial_prs(it) for it in items}
     urls = {
         (it.area, it.slug): {
@@ -271,7 +390,10 @@ def landed(items: Iterable[TargetItem], merged: Iterable[dict]) -> dict[Key, int
         if d.get("baseRefName") != base:
             continue
         keys, partial = marker_keys(d.get("body"))
+        bases = marker_bases(d.get("body"))
         for key in keys - partial:
+            if key in by_key and not basis_allows(by_key[key], bases.get(key, (None, None))):
+                continue
             if d.get("url"):
                 named = ref_key(d["url"]) in urls.get(key, ())
             else:
@@ -518,7 +640,9 @@ def candidates(
     outside `skip`, shuffled so that workers started together spread out, in file order within an
     area. `within`, for an umbrella (docs/umbrellas.md), keeps only those of the umbrella's areas that
     are roadmap areas now, which are then taken like all areas; `only` is the umbrella's name.
-    NoProgress, saying why, when the list offers nothing."""
+    NoEligibleTarget, saying why, when the list offers nothing; plain NoProgress, naming each chain's
+    problem, when it offers nothing and a credit chain that cannot be read holds an item in scope,
+    since what that item's dependents may do is then unknown."""
     pinned = within is None and only not in ("auto", "any", "")
     within = None if within is None else set(within)
 
@@ -532,6 +656,12 @@ def candidates(
         return [it for a in areas for it in eligible_items(targets, a)]
     waiting = sum(it.status == "open" for it in targets.items() if scoped(it.area))
     outside = [] if within is None else [a for a in eligible_areas(targets) if a not in within]
+    held = sum(it.status == "inflight" and it.credit == "live" for it in targets.items() if scoped(it.area))
+    broken = [
+        it
+        for it in targets.items()
+        if it.credit == "malformed" and it.status != "done" and scoped(it.area) and (pinned or it.area not in skip)
+    ]
     if eligible and not pinned:
         why = f"every area with an eligible item is in --roadmap-skip: {', '.join(eligible)}"
     elif waiting:
@@ -540,8 +670,20 @@ def candidates(
         why = f"its eligible items are only in areas outside {only}'s current roadmap areas: {', '.join(outside)}"
     else:
         why = "no open items"
+    if held:
+        why += f"; {held} item(s) held by a credit awaiting confirmation"
+    reported = sum(it.credit == "reported" for it in targets.items() if scoped(it.area))
+    if reported:
+        why += f"; {reported} item(s) this worker's account already reported complete"
     named = only not in ("auto", "any", "")
-    raise NoProgress(f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why})")
+    if broken:
+        problems = "; ".join(f"{it.area}/{it.slug}: {it.credit_problem}" for it in broken[:5])
+        raise NoProgress(
+            f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why}), and "
+            f"{len(broken)} item(s) are held by a credit chain that cannot be read: {problems}"
+            f"{' …' if len(broken) > 5 else ''}"
+        )
+    raise NoEligibleTarget(f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why})")
 
 
 def render_item(targets: Targets, item: TargetItem) -> str:
@@ -552,20 +694,39 @@ def render_item(targets: Targets, item: TargetItem) -> str:
         dep = targets.find(slug)
         needs.append(f"`{slug}` {_BOX[dep.status] if dep else '[?]'}")
     clauses = [*item.meta, "needs: " + (", ".join(needs) or "none")]
+    if item.credit in CREDIT_NOTES:
+        clauses.append(CREDIT_NOTES[item.credit])
     return f"- {_BOX[item.status]} `{item.slug}` — {item.text} ({'; '.join(clauses)})"
 
 
-def target_markers(item: TargetItem) -> tuple[str, str]:
+def target_markers(item: TargetItem, roadmap_sha: str = "") -> tuple[str, str]:
     """The item's complete marker and its `"partial":true` marker. Joined by a newline as
-    TAUCETI_TARGET_MARKER, they make gh-safe-pr-create refuse a body that carries neither."""
-    ident = json.dumps({"focus": item.area, "id": item.slug}, separators=(",", ":"), ensure_ascii=False)[:-1]
+    TAUCETI_TARGET_MARKER, they make gh-safe-pr-create refuse a body that carries neither. When the
+    list gives the item a fingerprint, the markers also record it, its rule, and `roadmap_sha`, the
+    roadmap checkout's commit the author is given."""
+    fields: dict[str, object] = {"focus": item.area, "id": item.slug}
+    if item.fp is not None:
+        fields["fp"] = item.fp
+        if item.fp_rule is not None:
+            fields["fp_rule"] = item.fp_rule
+        if roadmap_sha:
+            fields["roadmap_sha"] = roadmap_sha
+    ident = json.dumps(fields, separators=(",", ":"), ensure_ascii=False)[:-1]
     return f"<!--tauceti-target:v1 {ident}}}-->", f'<!--tauceti-target:v1 {ident},"partial":true}}-->'
 
 
-def render_assignment(targets: Targets, item: TargetItem) -> str:
-    """The bullet that opens the roadmap prompt's "Choose a target" section under a target list."""
+def render_assignment(targets: Targets, item: TargetItem, roadmap_sha: str = "", finding: str = "") -> str:
+    """The bullet that opens the roadmap prompt's "Choose a target" section under a target list.
+    `finding` is the agent's path for a finding that the item is already in the library
+    (credit_findings), offered only for an item with a fingerprint."""
     area, slug = item.area, item.slug
-    marker, partial = target_markers(item)
+    marker, partial = target_markers(item, roadmap_sha)
+    if finding and item.fp is not None and item.fp_rule is not None:
+        from .credit_findings import prompt_text
+
+        finding = prompt_text(finding, slug)
+    else:
+        finding = ""
     block = [render_item(targets, it) for it in targets.areas.get(area, [])]
     if targets.preamble:
         block = [*targets.preamble.splitlines(), "", *block]
@@ -573,7 +734,7 @@ def render_assignment(targets: Targets, item: TargetItem) -> str:
     return f"""\
 - **Your target is assigned: `{slug}` in `{area}`.** This worker authors from an operator's target list: milestones on the path to one goal, with the order they depend on each other. It chose `{slug}` for this round and made the claim `author/{area}/{slug}` before starting you. This replaces your own choice of target in the bullets below; the rest of this prompt applies unchanged.
   - Author `{slug}`, or a prerequisite inside `{area}` that it cannot land without. Do not take another item of the list, and do not switch to another roadmap. If an open or merged PR already covers the target, if it appears among the claimed targets below, or if it waits on work that has not landed, stop without a PR and say which.
-  - Skip the `claim.sh acquire` step below, and use `{slug}` as the `<slug>`. The PR body carries exactly `{marker}` when the PR completes the target, and `{partial}` when it lands only a part or a prerequisite of it: a merged marker without `"partial":true` tells every worker on the list that the target is done.
+{finding}  - Skip the `claim.sh acquire` step below, and use `{slug}` as the `<slug>`. The PR body carries exactly `{marker}` when the PR completes the target, and `{partial}` when it lands only a part or a prerequisite of it: a merged marker without `"partial":true` tells every worker on the list that the target is done.
   - The list's entries for `{area}` follow, with the operator's note on the list above them when there is one. `[ ]` is open, `[~]` in flight and `[x]` landed, as of this round; `needs:` names the items an entry waits on, and one marked `[?]` is not in the list.
   ```
 {listing}
