@@ -192,6 +192,7 @@ RUN_STDLIB=(
   progress_area_claims.py
   progress_host_lock.py
   progress_publication.py
+  progress_strategy.py
   process_cleanup.py
   prompt_wrapper_paths.py
   provider_usage.py
