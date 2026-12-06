@@ -263,3 +263,95 @@ with tempfile.TemporaryDirectory() as scratch:
     with patch.object(shared, "attach", lambda *a, **k: False):
         assert agents.review_roadmap(SimpleNamespace(state=state)) == []
 print("PASS: reviews use the shared roadmap snapshot, refreshed every 5 minutes")
+
+# TAUCETI_ROADMAP_LISTS_REF takes the roadmap snapshot from that branch, falls back to the default
+# branch when the remote has none, and keeps the two branches' snapshots apart.
+from tauceti_worker import constants  # noqa: E402
+from tauceti_worker import work_units as work  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    remote = Path(tmp) / "remote"
+
+    def git(*args):
+        return subprocess.run(["git", *map(str, args)], capture_output=True, text=True, check=True)
+
+    commit = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm"]
+    git("init", "-q", "-b", "main", remote)
+    (remote / "data").write_text("main")
+    git("-C", remote, "add", "data")
+    git("-C", remote, *commit, "main")
+    main_sha = git("-C", remote, "rev-parse", "HEAD").stdout.strip()
+    original = shared._git
+    urls = {"https://github.com/org/roadmap": remote.as_uri(), "https://github.com/org/review": remote.as_uri()}
+
+    def local_git(*args):
+        return original(*[urls.get(str(a), a) for a in args])
+
+    logged = []
+    with (
+        patch.dict(os.environ, TAUCETI_SHARED_REPOSITORIES_DIR=tmp + "/shared"),
+        patch.object(shared, "_git", side_effect=local_git),
+        patch.object(constants, "ROADMAP", "org/roadmap"),
+        patch.object(agents, "ROADMAP", "org/roadmap"),
+        patch("tauceti_worker.config.log", logged.append),
+    ):
+        os.environ.pop("TAUCETI_ROADMAP_LISTS_REF", None)
+        default = shared.snapshot("org/roadmap", ttl=0)
+        assert (default / "data").read_text() == "main" and default.name == main_sha
+
+        # A missing branch: the round's checkout is the default branch, and the log says why once.
+        round_checkout = Path(tmp) / "worker/refs/roadmap"
+        with patch.dict(os.environ, TAUCETI_ROADMAP_LISTS_REF="lists"):
+            assert agents.fetch_ref("org/roadmap", round_checkout)
+        assert round_checkout.resolve().name == main_sha and (round_checkout / "data").read_text() == "main"
+        assert len(logged) == 1 and "lists" in logged[0] and "default branch" in logged[0], logged
+        assert agents.fetch_ref("org/roadmap", round_checkout) and len(logged) == 1
+
+        # The branch is published: a commit that is not a descendant of main, with a .lists-source.
+        git("-C", remote, "checkout", "-q", "--orphan", "lists")
+        (remote / "data").write_text("lists")
+        (remote / ".lists-source").write_text(main_sha + "\n")
+        git("-C", remote, "add", "data", ".lists-source")
+        git("-C", remote, *commit, "lists")
+        lists_sha = git("-C", remote, "rev-parse", "HEAD").stdout.strip()
+        git("-C", remote, "checkout", "-q", "main")
+        with patch.dict(os.environ, TAUCETI_ROADMAP_LISTS_REF="lists"):
+            within_ttl = shared.snapshot("org/roadmap", ttl=3600)
+            assert within_ttl.name == main_sha, "a fallback holds for its refresh, like any other snapshot"
+            lists = shared.snapshot("org/roadmap", ttl=0)
+            assert lists.name == lists_sha and (lists / "data").read_text() == "lists"
+            assert shared.attach("org/roadmap", round_checkout, ttl=0)
+            assert round_checkout.resolve() == lists
+            assert git("-C", round_checkout, "config", "remote.origin.pushurl").stdout.strip() == "no_push"
+            assert work.roadmap_head(round_checkout) == main_sha
+            assert shared.snapshot("org/review", ttl=0).name == main_sha, "other repositories ignore the setting"
+
+        # Switching the setting either way never serves the other branch's recorded snapshot, even
+        # within its TTL.
+        assert shared.snapshot("org/roadmap", ttl=3600) == default
+        with patch.dict(os.environ, TAUCETI_ROADMAP_LISTS_REF="lists"):
+            assert shared.snapshot("org/roadmap", ttl=3600) == lists
+        with patch.dict(os.environ, TAUCETI_ROADMAP_LISTS_REF=""):
+            assert shared.snapshot("org/roadmap", ttl=3600) == default
+        with patch.dict(os.environ, TAUCETI_ROADMAP_LISTS_REF="-lists"):
+            assert shared.snapshot("org/roadmap", ttl=3600) == default
+
+    from tauceti_worker import config as worker_config
+
+    for raw, expected in {
+        "": None,
+        " lists ": "lists",
+        "lists/v2": "lists/v2",
+        "-lists": None,
+        "li sts": None,
+        "a..b": None,
+        "a:b": None,
+        "a^b": None,
+        "a~1": None,
+        "a\\b": None,
+        "lists/": None,
+        "lists.lock": None,
+    }.items():
+        with patch.dict(os.environ, TAUCETI_ROADMAP_LISTS_REF=raw):
+            assert worker_config.roadmap_lists_ref() == expected, (raw, worker_config.roadmap_lists_ref())
+print("PASS: the roadmap snapshot follows TAUCETI_ROADMAP_LISTS_REF, falls back, and never mixes branches")

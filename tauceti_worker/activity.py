@@ -139,7 +139,9 @@ class Round:
         code = getattr(exc, "code", None) if exc is not None else self.rc
         if exc is not None and code is None:
             # NoProgress is intentionally separate from execution failures.
-            outcome = "no-progress" if type(exc).__name__ == "NoProgress" else "failed"
+            outcome = {"NoProgress": "no-progress", "NoEligibleTarget": "no-eligible-target"}.get(
+                type(exc).__name__, "failed"
+            )
         else:
             outcome = (
                 "timeout"

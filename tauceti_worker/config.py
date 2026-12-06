@@ -107,6 +107,29 @@ def roadmap_targets() -> Path | None:
     return Path(raw) if raw else None
 
 
+def goal() -> str | None:
+    """The goal roadmap rounds author from (`--goal NAME`, docs/target-lists.md), read live from
+    TAUCETI_GOAL so loop children inherit it. None when unset or blank."""
+    return os.environ.get("TAUCETI_GOAL", "").strip() or None
+
+
+def goal_only() -> bool:
+    """TAUCETI_GOAL_ONLY (`--goal-only`): a goal round with no eligible item authors nothing instead of
+    an ordinary round in one of the goal's areas."""
+    return os.environ.get("TAUCETI_GOAL_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def roadmap_lists_ref() -> str | None:
+    """The roadmap repository branch whose tree the shared roadmap snapshot is taken from instead of
+    the default branch: TAUCETI_ROADMAP_LISTS_REF (docs/target-lists.md). Only a plain branch name is
+    used; unset, blank or anything else means the default branch."""
+    raw = os.environ.get("TAUCETI_ROADMAP_LISTS_REF", "").strip()
+    plain = re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}", raw, re.ASCII)
+    if not plain or ".." in raw or "//" in raw or raw.endswith(("/", ".", ".lock")):
+        return None
+    return raw
+
+
 EXTRA_ROADMAP_PROMPT_MAX_CHARS = 4096
 
 
@@ -468,6 +491,12 @@ class NoProgress(Exception):
 
 class ClaimCollision(NoProgress):
     """Available candidates were claimed by peers; reselect without failure backoff."""
+
+
+class NoEligibleTarget(NoProgress):
+    """A target list, read under its live statuses, has no item this worker may take: every open
+    item waits on needs or lies outside the round's areas, or none is open. Not raised for a failed
+    pull-request read or for candidates passed over within the bounded scan."""
 
 
 class ReviewSourceUnavailable(NoProgress):
