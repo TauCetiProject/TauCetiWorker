@@ -435,8 +435,8 @@ def _select_and_scan(db, now, priority, roots):
             # yet: while it is, nothing read is verified. One stuck far longer than a sync is not.
             with contextlib.suppress(OSError):
                 git = git_dir(root)
-                touched = max((git / name).stat().st_mtime for name in ("HEAD", "FETCH_HEAD") if (git / name).exists())
-                syncing = syncing or time.time() - touched < MID_SYNC
+                touched = [(git / name).stat().st_mtime for name in ("HEAD", "FETCH_HEAD") if (git / name).exists()]
+                syncing = syncing or (bool(touched) and time.time() - max(touched) < MID_SYNC)
         if stamp is not None:
             state = archive_state(root)
             heads[root] = state[1] if state is not None and state[0] == stamp else None
@@ -457,6 +457,8 @@ def _select_and_scan(db, now, priority, roots):
     # outboxes, rather than reading N copies.
     fresh = None
     for _, root in sorted(snapshots, reverse=True):
+        if time.monotonic() >= deadline:
+            return False  # Out of budget before a clone could be chosen.
         if not (due or priority) or behind(root, heads, deadline):
             fresh = root
             break
@@ -490,11 +492,13 @@ def behind(fresh, heads, deadline):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     for other in others:
+        if time.monotonic() >= deadline:
+            return False
         try:
             result = subprocess.run(
                 ["git", "--no-replace-objects", "-C", str(fresh), "merge-base", "--is-ancestor", other, head],
                 capture_output=True,
-                timeout=max(0.01, deadline - time.monotonic()),
+                timeout=deadline - time.monotonic(),
                 env=env,
             )
         except (OSError, subprocess.SubprocessError):
@@ -615,9 +619,7 @@ def _prepare_reviews(db, now, priority, roots, objects, fresh, fetched, deadline
             )
         )
         checked_at = 1e99 if settled and not provisional else now
-        if prior and prior[0] and prior[1] == fingerprint and provisional:
-            continue  # Verified before and unchanged; while a clone is mid-sync, not verified anew.
-        if prior and prior[0] and prior[1] == fingerprint:
+        if prior and prior[0] and prior[1] == fingerprint and not provisional:
             # Archive records are write-if-absent. Unchanged directory entries
             # require no enumeration, per-file stats, or JSON parsing.
             db.execute(
