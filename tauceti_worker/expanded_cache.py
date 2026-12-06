@@ -465,6 +465,64 @@ SEED_RECENT = 4  # newest pool maps, for a revision CI published after this host
 NAMED_ARCHIVE = re.compile(r'"([0-9a-f]{16}\.ltar)"')
 
 
+def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT, timeout=60, strict=False, run=subprocess.run):
+    """The pool revision maps a fetch from `cwd` can pick, or None when no walk finds one.
+
+    A walk that cannot run gives None too, or raises with `strict`. `run` stands in for
+    `subprocess.run` (a caller that must stop promptly passes an interruptible one).
+
+    The nearest `SEED_PER_WALK` published revisions walking back from HEAD and from the base
+    branch, then the `recent` newest maps (a revision CI published after this host last fetched).
+    """
+    revisions = pool / "revisions/TauCeti"
+    maps = {p.stem: p for p in revisions.glob("*.jsonl") if REVISION.fullmatch(p.stem)}
+    if not maps:
+        return None
+    max_revs = env.get("LAKE_CACHE_MAX_REVS", "100")
+    count = [] if max_revs == "0" or not max_revs.isdigit() else [f"--max-count={max_revs}"]
+    chosen = []
+    for ref in ("HEAD", "origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")):
+        try:
+            walk = run(["git", "rev-list", *count, ref], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            if strict:
+                raise
+            return None
+        if walk.returncode != 0:
+            if strict and (ref == "HEAD" or _ref_exists(cwd, ref, timeout, run)):
+                # Only an absent base branch is an ordinary miss; a broken walk proves nothing.
+                raise subprocess.CalledProcessError(walk.returncode, walk.args, walk.stdout, walk.stderr)
+            continue
+        hits = [maps[revision] for revision in walk.stdout.split() if revision in maps]
+        chosen.extend(hits[:SEED_PER_WALK])
+    if not chosen:
+        return None
+    chosen.extend(sorted(maps.values(), key=revision_mtime, reverse=True)[:recent])
+    return list(dict.fromkeys(chosen))
+
+
+def _ref_exists(cwd, ref, timeout, run=subprocess.run):
+    """False only when Git says the ref is absent (exit 1); a ref to a missing object, or any Git
+    error, counts as present, so a strict walk treats it as broken rather than as no branch."""
+    found = run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=cwd, capture_output=True, timeout=timeout)
+    return found.returncode != 1
+
+
+def revision_inputs(path):
+    """The input hashes a pool revision map lists (`[input hash, archive]` rows after a header)."""
+    keys = set()
+    try:
+        lines = path.read_text().splitlines()[1:]
+    except FileNotFoundError:
+        return keys  # Another preparation trimmed this revision hint.
+    for line in lines:
+        with contextlib.suppress(ValueError, TypeError, IndexError):
+            key = json.loads(line)[0]
+            if isinstance(key, str) and HASH.fullmatch(key):
+                keys.add(key)
+    return keys
+
+
 def named_archives(pool, cwd, env):
     """The archive names this round's `lake cache get` can want, or None to seed every archive.
 
@@ -477,27 +535,11 @@ def named_archives(pool, cwd, env):
     this host last fetched. An archive this misses is a download Lake makes, never a wrong result.
     None (no git history, or no pool map on either walk) keeps the old seed of everything.
     """
-    revisions = pool / "revisions/TauCeti"
-    maps = {p.stem: p for p in revisions.glob("*.jsonl") if REVISION.fullmatch(p.stem)}
-    if not maps:
-        return None
-    max_revs = env.get("LAKE_CACHE_MAX_REVS", "100")
-    count = [] if max_revs == "0" or not max_revs.isdigit() else [f"--max-count={max_revs}"]
-    chosen = []
-    for ref in ("HEAD", "origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")):
-        try:
-            walk = subprocess.run(["git", "rev-list", *count, ref], cwd=cwd, capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if walk.returncode != 0:
-            continue
-        hits = [maps[revision] for revision in walk.stdout.split() if revision in maps]
-        chosen.extend(hits[:SEED_PER_WALK])
+    chosen = likely_revisions(pool, cwd, env)
     if not chosen:
         return None
-    chosen.extend(sorted(maps.values(), key=revision_mtime, reverse=True)[:SEED_RECENT])
     names = set()
-    for path in dict.fromkeys(chosen):
+    for path in chosen:
         try:
             names.update(NAMED_ARCHIVE.findall(path.read_text()))
         except FileNotFoundError:

@@ -331,6 +331,7 @@ RUN_STDLIB=(
   round_worktrees.py
   direct_run_isolation.py
   background_relink.py
+  lake_prune.py
   checkout_without_pull_ref.py
 )
 # special-cased python tests (handled explicitly in run_one)
