@@ -383,11 +383,37 @@ class AttributionTests(unittest.TestCase):
             return scanned
 
         self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
+        # A cached record the scan would drop as stale: it must survive a pass that decides nothing.
+        self.db.execute("INSERT INTO review_archive_records VALUES ('elsewhere/x.json','s',?,1,'{}')", (REPO,))
+        before = self.db.execute("SELECT * FROM review_archive_checks ORDER BY number").fetchall()
         with patch.object(attr, "_prepare_reviews", side_effect=push_meanwhile):
             attr.prepare_reviews(self.db, self.now + 301)
-        rows = self.db.execute("SELECT checked,complete FROM review_archive_checks").fetchall()
-        self.assertTrue(rows)
-        self.assertEqual({tuple(r) for r in rows}, {(0, 0)})
+        self.assertEqual(self.db.execute("SELECT * FROM review_archive_checks ORDER BY number").fetchall(), before)
+        self.assertTrue(
+            self.db.execute("SELECT 1 FROM review_archive_records WHERE path='elsewhere/x.json'").fetchone()
+        )
+        # Once the archive holds still, the next pass decides.
+        attr.prepare_reviews(self.db, self.now + 602)
+        self.assertFalse(
+            self.db.execute("SELECT 1 FROM review_archive_records WHERE path='elsewhere/x.json'").fetchone()
+        )
+
+    def test_an_older_clone_never_stands_for_a_fresher_one_mid_sync(self):
+        self.example()
+        self.treeless_archive()
+        self.prepare()
+        older = self.root / "older"
+        shutil.copytree(self.root / "archive", older)
+        os.utime(older / ".git" / "FETCH_HEAD", (self.now - 600, self.now - 600))
+        both = os.pathsep.join(map(str, (self.root / "archive", older)))
+        self.db.execute("UPDATE review_archive_checks SET checked=0")
+        with patch.dict(os.environ, {"TAUCETI_ACTIVITY_REVIEW_ARCHIVES": both}):
+            with patch.object(attr, "_prepare_reviews", wraps=attr._prepare_reviews) as scan:
+                attr.prepare_reviews(self.db, self.now + 301)
+            self.assertEqual(scan.call_count, 1, "both clones valid: the fresher one is read")
+            (self.root / "archive" / ".git" / "FETCH_HEAD").write_text("1" * 40 + "\tbranch main\n")
+            with patch.object(attr, "_prepare_reviews", side_effect=AssertionError("read an older clone")):
+                attr.prepare_reviews(self.db, self.now + 602)
 
     def test_file_based_checks_are_verified_once_against_git(self):
         self.example()
