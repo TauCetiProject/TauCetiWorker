@@ -4227,7 +4227,15 @@ def goal_fallback_area(w, name: str, listed: Targets, only: str, skip: list[str]
 
 
 def roadmap_head(path: Path) -> str:
-    """The commit of the roadmap checkout at `path`, or "" when it cannot be read."""
+    """The roadmap commit the checkout at `path` was built from, or "" when it cannot be read: the
+    default-branch commit named in the root file `.lists-source` of a lists-branch checkout
+    (config.roadmap_lists_ref), else the checkout's own commit."""
+    try:
+        source = (Path(path) / ".lists-source").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        source = ""
+    if re.fullmatch(r"[0-9a-f]{40}", source):
+        return source
     head = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True)
     sha = head.stdout.strip() if head.returncode == 0 else ""
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""

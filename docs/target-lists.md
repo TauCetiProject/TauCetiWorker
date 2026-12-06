@@ -59,6 +59,15 @@ tauceti work --loop --goal PadicSimpson
   [workers](workers.md). A worker manager that does not know the keys loads no
   worker from definitions naming them, so check for `goal: 1` (below) before
   writing them.
+- The generated lists on the roadmap repository's default branch can trail its
+  READMEs. `TAUCETI_ROADMAP_LISTS_REF=lists` reads the roadmap checkout from the
+  `lists` branch instead: the default branch's tree with the lists regenerated,
+  plus a root file `.lists-source` naming the default-branch commit it was built
+  from, which is the commit PR markers record. It is fetched on the same hourly
+  shallow refresh, into its own host-wide mirror beside the default branch's, so
+  it costs one more small mirror on disk. When the branch cannot be fetched, that
+  refresh reads the default branch instead, at the price of a second fetch, and
+  logs one line saying so.
 
 ## The file
 

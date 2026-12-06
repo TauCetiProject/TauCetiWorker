@@ -440,6 +440,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_ROADMAP_TARGETS` | _(unset)_ | Path of the operator target list, for `--roadmap-targets`; blank means no list. |
 | `TAUCETI_GOAL` | _(unset)_ | The goal name, for `--goal`; blank means no goal. |
 | `TAUCETI_GOAL_ONLY` | _(unset)_ | `1` for `--goal-only`. |
+| `TAUCETI_ROADMAP_LISTS_REF` | _(unset)_ | Branch of the roadmap repository to read the roadmap checkout from instead of its default branch, typically `lists` (see [goals](target-lists.md#goals)). A plain branch name; unset, blank or anything else means the default branch. |
 | `TAUCETI_CREDIT_FORGE` | `github` | Whose shared claims repository holds [credits](credits.md): `github` or `forgejo`. |
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |

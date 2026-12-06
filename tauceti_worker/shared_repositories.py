@@ -33,6 +33,13 @@ def _git(*args) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *map(str, args)], capture_output=True, text=True, timeout=120)
 
 
+def _fetch(mirror: Path, ref: str) -> subprocess.CompletedProcess:
+    try:
+        return _git("--git-dir", mirror, "fetch", "--depth=1", "origin", ref)
+    except (OSError, subprocess.SubprocessError):
+        return subprocess.CompletedProcess([], 1)
+
+
 @contextlib.contextmanager
 def borrowed_snapshot(repo, *, ttl=3600):
     """Hold a snapshot only while the caller reads it; process exit also releases it."""
@@ -51,8 +58,15 @@ def _version_lock(base, version):
 
 
 def snapshot(repo: str, *, ttl: int = 3600, _leases=None) -> Path | None:
-    """Return a process-lifetime path; bounded readers use borrowed_snapshot."""
-    key = hashlib.sha256(repo.encode()).hexdigest()
+    """Return a process-lifetime path; bounded readers use borrowed_snapshot. The roadmap repository
+    is read from config.roadmap_lists_ref() when one is set, else from its default branch."""
+    from . import constants
+    from .config import log, roadmap_lists_ref
+
+    branch = roadmap_lists_ref() if repo == constants.ROADMAP else None
+    # Each branch has its own mirror, state and snapshots, so a change of setting never serves the
+    # other branch's tree and workers with different settings do not refetch over each other.
+    key = hashlib.sha256((repo if branch is None else repo + "\0" + branch).encode()).hexdigest()
     base = root() / key
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
     with transport.locked(base / "fetch.lock", timeout=120):
@@ -72,10 +86,13 @@ def snapshot(repo: str, *, ttl: int = 3600, _leases=None) -> Path | None:
             temp.rename(mirror)
             _git("--git-dir", mirror, "config", "remote.origin.pushurl", "no_push")
         if not state.get("sha") or time.time() - state.get("fetched", 0) >= ttl:
-            try:
-                fetched = _git("--git-dir", mirror, "fetch", "--depth=1", "origin", "HEAD")
-            except (OSError, subprocess.SubprocessError):
-                fetched = subprocess.CompletedProcess([], 1)
+            fetched = _fetch(mirror, "HEAD" if branch is None else "refs/heads/" + branch)
+            if fetched.returncode and branch is not None:
+                fetched = _fetch(mirror, "HEAD")
+                if not fetched.returncode:
+                    log(
+                        f"{repo}: branch {branch} could not be fetched; reading the default branch until the next refresh"
+                    )
             sha = state.get("sha")
             if not fetched.returncode or not sha:
                 rev = _git("--git-dir", mirror, "rev-parse", "FETCH_HEAD" if not fetched.returncode else "HEAD")

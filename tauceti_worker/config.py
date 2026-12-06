@@ -119,6 +119,17 @@ def goal_only() -> bool:
     return os.environ.get("TAUCETI_GOAL_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def roadmap_lists_ref() -> str | None:
+    """The roadmap repository branch whose tree the shared roadmap snapshot is taken from instead of
+    the default branch: TAUCETI_ROADMAP_LISTS_REF (docs/target-lists.md). Only a plain branch name is
+    used; unset, blank or anything else means the default branch."""
+    raw = os.environ.get("TAUCETI_ROADMAP_LISTS_REF", "").strip()
+    plain = re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}", raw, re.ASCII)
+    if not plain or ".." in raw or "//" in raw or raw.endswith(("/", ".", ".lock")):
+        return None
+    return raw
+
+
 EXTRA_ROADMAP_PROMPT_MAX_CHARS = 4096
 
 
