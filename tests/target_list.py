@@ -1450,6 +1450,14 @@ class MarkerBasis(unittest.TestCase):
         other = marker("MeasureTheory", "MT.1.2", fp="000000000000", fp_rule=1)
         self.assertIn(("MeasureTheory", "MT.1.2"), t.landed([unheld], self.merged(other)))
 
+    def test_a_malformed_marker_elsewhere_is_ignored(self):
+        malformed = '<!--tauceti-target:v1 {"focus":[],"id":"other"}-->'
+        own = marker("Probability", "P.2.1", fp="456789abcdef", fp_rule=1)
+        held = self.listed.find("P.2.1")
+        self.assertEqual(t.landed([held], self.merged(malformed, own)), {("Probability", "P.2.1"): 41})
+        live = t.live_targets(self.listed, github(merged=[(40, malformed)], older=[(43, own)]))
+        self.assertEqual(status(live)["P.2.1"], "done")
+
     def test_the_dependent_of_a_held_item_waits_through_the_live_view(self):
         stale = marker("Probability", "P.2.1", fp="000000000000", fp_rule=1)
         done = marker("MeasureTheory", "MT.1.2", fp="89abcdef0123", fp_rule=1)
