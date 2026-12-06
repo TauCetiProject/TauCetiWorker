@@ -262,6 +262,29 @@ def _round_lock(tree: Path) -> Path | None:
     return None
 
 
+def _sweep_side_trees(current: Path):
+    """Remove worktrees an agent of this worker added beside its checkout (a second tree of main to
+    build and compare with). Nothing else removes one, and a build in it is tens of GB.
+
+    Only the directory holding `current`: a checkout's directory is its worker's alone (a source's
+    checkout has its own), so a tree there is from this worker's earlier rounds, which are over now
+    that it prepares another. A tree anywhere else has no owner this worker can name, and may be
+    a live round's whose time limit is not this process's: it is left."""
+    here = current.resolve()
+    for tree in _worktrees():
+        try:
+            path = tree.resolve()
+            if path == here or path.parent != here.parent or not tree.is_dir():
+                continue
+            _remove(tree)
+        except InUse as error:
+            log(f"worktrees: kept an agent's side tree for now: {error}")
+        except (OSError, subprocess.SubprocessError) as error:
+            log(f"worktrees: could not remove an agent's side tree {tree}: {ends(str(error), 200)}")
+        else:
+            log(f"worktrees: removed an agent's side tree {tree}")
+
+
 def sweep(current: Path):
     """Remove worktrees of crashed rounds, holding their worker's round lock.
 
@@ -273,6 +296,7 @@ def sweep(current: Path):
     from .live_use import live_users
 
     _git("worktree", "prune", check=False)
+    _sweep_side_trees(current)
     if persistent():
         return
     for tree in _worktrees():
