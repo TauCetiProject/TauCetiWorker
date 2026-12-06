@@ -205,6 +205,9 @@ assigned slug and area, the instruction to author that item or a prerequisite
 inside the same roadmap and nothing else, the exact marker for the pull request
 body (with `"partial":true` when the pull request lands only part of the item),
 and the area's items with their live statuses under the file's preamble.
+For an item with a fingerprint the bullet also says how to
+report the section as [already in the library](credits.md#how-a-round-records-one)
+instead of opening a pull request.
 `gh-safe-pr-create` refuses a body that does not carry the assigned item's
 marker; in a Forgejo round its `gh pr create` goes through the source-bound
 `gh`, so the check is the same on both forges.

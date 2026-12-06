@@ -63,6 +63,37 @@ Nothing is deleted: lease clean-up (`claim.sh gc`) removes only
 The state depends only on what the records say (pair, times, accounts), never
 on the order in which they arrived.
 
+## How a round records one
+
+When a round is assigned an item with a fingerprint, its assignment also tells
+the agent that a section already in the library in full gets no pull request:
+the agent writes a finding file instead (`finding.json` in a directory the
+worker gives it, mounted read-write in Bubble) naming the TauCeti `revision` it
+inspected, the `pulls` merged into `main`, the `declarations` with where each
+is (`TauCeti` or `Mathlib`), a `mathlib` note when that is the evidence, and
+`coverage`, which takes the section's requirements one by one. A section that
+is only partly there gets no finding.
+
+After an agent that exits normally, the worker checks the finding:
+
+- each pull request must have landed on the content base, by the checks that
+  complete a list item (merged there, or closed by the queue with a verified
+  landing); one that has not, or cannot be read, refuses the finding;
+- each `TauCeti` declaration must be declared in a Lean file at `revision` when
+  the worker's checkout has that commit; when it does not, the declaration is
+  recorded with `checked: false`. `Mathlib` declarations are recorded unchecked.
+
+It then writes the credit, with the worker's account as author. A round whose
+credit is recorded is a completed round with the outcome `credited`. A finding
+that fails a check, or one this worker cannot record (it leases outside the
+shared claims repository, or the store cannot be reached), records nothing: the
+round ends as `no-progress`, and its outcome text, in the log, carries the
+finding (evidence and coverage) and why it was not recorded. Each finding also
+leaves a `credit_finding` activity receipt. A round that also opened a pull
+request keeps the outcome that pull request gives it. Checking costs one pull-request read per
+named pull request, a local `git grep` per declaration, and one fetch and one
+push for the credit.
+
 ## Which repository
 
 By default credits live in `TauCetiProject/tauceti-claims` on GitHub

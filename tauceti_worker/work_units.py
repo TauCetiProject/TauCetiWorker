@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 from tauceti_tools.forge import ForgeError
 
-from . import forge_lease_backoff, peer_claims, provider_pause
+from . import credit_findings, forge_lease_backoff, peer_claims, provider_pause
 from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
@@ -2085,6 +2085,16 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     # worker pushed the branch first and safe-push declined rather than clobber, or the agent chose not
     # to act. Surface it as no-progress (so the loop backs off) but say so plainly and point at the log.
     progress = _progressed(w, c, pre) if rc == 0 and stage in PROGRESS_GUARDED else None
+    finding = getattr(c, "credit_finding", None)
+    if rc == 0 and stage == "roadmap" and finding is not None and progress is not True:
+        # A round that found its section already in the library ends with that finding, recorded
+        # as a credit or, when it could not be, as the text of its outcome.
+        if not finding.recorded:
+            raise NoProgress(finding.text)
+        from .activity import observation
+
+        observation("credited")
+        return rc
     if (
         rc == 0
         and (progress is True or (progress is False and stage == "bump"))
@@ -4330,9 +4340,13 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     os.environ["TAUCETI_REQUIRE_TARGET_MARKER"] = "1"
     roadmap_dir_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
     roadmap_sha = roadmap_head(refs / "roadmap")
+    findings = refs / "credit-finding"
+    shutil.rmtree(findings, ignore_errors=True)
     if item is not None:
+        findings.mkdir(parents=True, exist_ok=True)
+        finding = "/opt/credit-finding/" if bubble else str(findings) + "/"
         # The marker records the checkout this round's agent reads, so it is rendered only now.
-        assignment = render_assignment(live, item, roadmap_sha)
+        assignment = render_assignment(live, item, roadmap_sha, finding + credit_findings.FILE)
         os.environ["TAUCETI_TARGET_MARKER"] = "\n".join(target_markers(item, roadmap_sha))
     # Author from the contributor's OWN fork: push the new branch there and open the PR from it, so the
     # worker never needs write access to canonical (and canonical stays free of WIP branches). The agent
@@ -4407,6 +4421,8 @@ other contributors' claims, or the hard rules of the repo.
             mounts.append(f"{source_dir}:/opt/source:ro")
         if inventory_file is not None:
             mounts.append(f"{inventory_file}:/opt/source-targets.json:ro")
+        if item is not None:
+            mounts.append(f"{findings}:/opt/credit-finding:rw")
         rc = run_in_bubble(
             w,
             TAUCETI,
@@ -4439,7 +4455,10 @@ other contributors' claims, or the hard rules of the repo.
             mounts=mounts,
             allow_push=fork,  # bubble grants git fetch/push to the fork (kim-em/bubble#320)
         )
-        return _agent_never_ran("roadmap", rc)
+        rc = _agent_never_ran("roadmap", rc)
+        if rc == 0 and item is not None:
+            c.credit_finding = credit_findings.settle(w, item, findings / credit_findings.FILE, roadmap_sha)
+        return rc
     if not prepare_checkout(w.cfg, work="roadmap", roadmap=only or None):
         raise Die("checkout failed")
     prompt = fill_prompt(
@@ -4486,7 +4505,10 @@ other contributors' claims, or the hard rules of the repo.
             rc = run_agent_host(
                 w.cfg.checkout, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg
             )
-        return _agent_never_ran("roadmap", rc)
+        rc = _agent_never_ran("roadmap", rc)
+        if rc == 0 and item is not None:
+            c.credit_finding = credit_findings.settle(w, item, findings / credit_findings.FILE, roadmap_sha)
+        return rc
     finally:
         from .self_tested_label import scoped_publications
 

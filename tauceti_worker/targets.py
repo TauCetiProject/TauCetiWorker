@@ -683,10 +683,18 @@ def target_markers(item: TargetItem, roadmap_sha: str = "") -> tuple[str, str]:
     return f"<!--tauceti-target:v1 {ident}}}-->", f'<!--tauceti-target:v1 {ident},"partial":true}}-->'
 
 
-def render_assignment(targets: Targets, item: TargetItem, roadmap_sha: str = "") -> str:
-    """The bullet that opens the roadmap prompt's "Choose a target" section under a target list."""
+def render_assignment(targets: Targets, item: TargetItem, roadmap_sha: str = "", finding: str = "") -> str:
+    """The bullet that opens the roadmap prompt's "Choose a target" section under a target list.
+    `finding` is the agent's path for a finding that the item is already in the library
+    (credit_findings), offered only for an item with a fingerprint."""
     area, slug = item.area, item.slug
     marker, partial = target_markers(item, roadmap_sha)
+    if finding and item.fp is not None and item.fp_rule is not None:
+        from .credit_findings import prompt_text
+
+        finding = prompt_text(finding, slug)
+    else:
+        finding = ""
     block = [render_item(targets, it) for it in targets.areas.get(area, [])]
     if targets.preamble:
         block = [*targets.preamble.splitlines(), "", *block]
@@ -694,7 +702,7 @@ def render_assignment(targets: Targets, item: TargetItem, roadmap_sha: str = "")
     return f"""\
 - **Your target is assigned: `{slug}` in `{area}`.** This worker authors from an operator's target list: milestones on the path to one goal, with the order they depend on each other. It chose `{slug}` for this round and made the claim `author/{area}/{slug}` before starting you. This replaces your own choice of target in the bullets below; the rest of this prompt applies unchanged.
   - Author `{slug}`, or a prerequisite inside `{area}` that it cannot land without. Do not take another item of the list, and do not switch to another roadmap. If an open or merged PR already covers the target, if it appears among the claimed targets below, or if it waits on work that has not landed, stop without a PR and say which.
-  - Skip the `claim.sh acquire` step below, and use `{slug}` as the `<slug>`. The PR body carries exactly `{marker}` when the PR completes the target, and `{partial}` when it lands only a part or a prerequisite of it: a merged marker without `"partial":true` tells every worker on the list that the target is done.
+{finding}  - Skip the `claim.sh acquire` step below, and use `{slug}` as the `<slug>`. The PR body carries exactly `{marker}` when the PR completes the target, and `{partial}` when it lands only a part or a prerequisite of it: a merged marker without `"partial":true` tells every worker on the list that the target is done.
   - The list's entries for `{area}` follow, with the operator's note on the list above them when there is one. `[ ]` is open, `[~]` in flight and `[x]` landed, as of this round; `needs:` names the items an entry waits on, and one marked `[?]` is not in the list.
   ```
 {listing}
