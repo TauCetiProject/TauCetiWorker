@@ -4110,7 +4110,9 @@ def with_credits(w, listed: Targets, source=None) -> Targets:
         log(f"target list: {len(slugs)} item(s) {what}: {', '.join(slugs[:10])}{' …' if len(slugs) > 10 else ''}")
     for pair, state in sorted(states.items()):
         if state.state == "malformed":
-            log(f"target list: credit chain of {pair.key} (fp {pair.fp_rule}:{pair.fp}) cannot be read: {state.problem}")
+            log(
+                f"target list: credit chain of {pair.key} (fp {pair.fp_rule}:{pair.fp}) cannot be read: {state.problem}"
+            )
     return credited
 
 

@@ -339,7 +339,10 @@ def overlay_credits(targets: Targets, states: dict) -> Targets:
         if state.done:
             return replace(it, status="done", credit=state.state)
         return replace(
-            it, status="inflight" if it.status == "open" else it.status, credit=state.state, credit_problem=state.problem
+            it,
+            status="inflight" if it.status == "open" else it.status,
+            credit=state.state,
+            credit_problem=state.problem,
         )
 
     return Targets(targets.preamble, {a: [apply(it) for it in items] for a, items in targets.areas.items()})

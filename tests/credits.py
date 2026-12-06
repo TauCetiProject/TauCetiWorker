@@ -547,7 +547,9 @@ class Hold(RoundFixture, unittest.TestCase):
     def test_a_goal_held_only_by_an_unreadable_chain_starts_no_agent(self):
         self.break_chain(ZERO_ONE)
         with patch.dict(os.environ, {"TAUCETI_GOAL_ONLY": "0"}):
-            with self.assertRaisesRegex(Exception, "MeasureTheory/MT.1.2: record [0-9a-f]{12}: names no credit") as ended:
+            with self.assertRaisesRegex(
+                Exception, "MeasureTheory/MT.1.2: record [0-9a-f]{12}: names no credit"
+            ) as ended:
                 self.author()
         self.assertEqual(type(ended.exception).__name__, "NoProgress")
         self.assertNotIn("awaiting confirmation", str(ended.exception))
