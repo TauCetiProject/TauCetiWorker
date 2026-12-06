@@ -99,6 +99,61 @@ class ParseLog(unittest.TestCase):
         self.assertEqual(findings[0]["declaration"], "TauCeti.IsQuotientCoveringMap.foo")
         self.assertEqual((findings[1]["path"], findings[1]["line_number"]), ("TauCeti/Algebra/Basic.lean", 12))
 
+    def test_forbidden_source_tokens_name_the_module(self):
+        # Run 47647586509 (batch 1560): the sandboxed build's `check_source_options.py` step on `pr/`.
+        tail = (
+            "; move tooling to scripts/ (only local macros and the whole-line `set_option doc.verso true` "
+            "are allowed). Strings, quoted names, and comments containing double quotes are checked conservatively."
+        )
+        lines = [
+            "2026-12-06T12:10:01.1Z pr/TauCeti/Algebra/Category/Grp/FunctorTensor.lean:166: "
+            "forbidden library source token(s): macro" + tail,
+            "2026-12-06T12:10:01.2Z pr/TauCeti/Algebra/Category/Grp/FunctorTensor.lean:175: "
+            "forbidden library source token(s): macro" + tail,
+            "pr/TauCeti/Algebra/Category/Grp/FunctorTensor.lean:175: forbidden library source token(s): macro" + tail,
+            "TauCeti/Topology/Basic.lean:3: forbidden library source token(s): elab, set_option" + tail,
+            "pr/TauCeti.lean:9: forbidden library source token(s): run_cmd" + tail,
+            "../pr/TauCeti/A.lean:1: forbidden library source token(s): macro",
+            "pr/TauCeti/A.lean:" + "9" * 20 + ": forbidden library source token(s): macro",
+        ]
+        findings = d.parse_log(lines)
+        self.assertEqual(
+            [(f["kind"], f["module"], f.get("linter"), f.get("line_number")) for f in findings],
+            [
+                ("lint", "TauCeti.Algebra.Category.Grp.FunctorTensor", "source-options", 166),
+                ("lint", "TauCeti.Algebra.Category.Grp.FunctorTensor", "source-options", 175),
+                ("lint", "TauCeti.Topology.Basic", "source-options", 3),
+            ],
+        )
+        self.assertEqual(findings[0]["path"], "TauCeti/Algebra/Category/Grp/FunctorTensor.lean")
+        self.assertTrue(findings[0]["declaration"].startswith("line 166: forbidden library source token(s): macro;"))
+        self.assertTrue(findings[0]["message"].startswith("pr/TauCeti/Algebra/Category/Grp/FunctorTensor.lean:166:"))
+        self.assertIn("elab, set_option", findings[2]["declaration"])
+
+    def test_import_boundary_guard_hits_name_the_module(self):
+        lines = [
+            "pr/TauCeti/Algebra/Basic.lean:5:import TauCetiReview.Foo",
+            "pr/TauCeti/Order/Basic.lean:12:  import TauCetiRoadmap.Bar",
+            "::error::TauCeti/ must not import TauCetiRoadmap or TauCetiReview",
+        ]
+        findings = d.parse_log(lines)
+        self.assertEqual(
+            [(f["kind"], f["module"], f.get("linter"), f.get("line_number")) for f in findings],
+            [
+                ("lint", "TauCeti.Algebra.Basic", "import-boundary", 5),
+                ("lint", "TauCeti.Order.Basic", "import-boundary", 12),
+            ],
+        )
+        # Only the guard's packages: an ordinary import in that shape must not hide the failed targets.
+        fallback = d.parse_log(
+            ["pr/TauCeti/A.lean:5:import Mathlib.Data.Nat.Basic", d.FAILED_TARGETS_HEADER, "- TauCeti.B"]
+        )
+        self.assertEqual(kinds(fallback), [("compiler", "TauCeti.B")])
+        self.assertEqual(
+            findings[0]["declaration"],
+            "line 5: import TauCetiReview.Foo: the library must not import the roadmap or TauCetiReview",
+        )
+
     def test_audits(self):
         lines = [
             "audit-driver: import TauCeti.A.B failed, environment already contains 'Foo.bar' from TauCeti.C.D",
