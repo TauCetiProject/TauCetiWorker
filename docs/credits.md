@@ -76,23 +76,45 @@ is only partly there gets no finding.
 
 After an agent that exits normally, the worker checks the finding:
 
+- `revision` must be the content base or one of its ancestors, as the worker's
+  checkout has the base after fetching it from `origin` once more; a revision
+  that is not, or a checkout that cannot say, refuses the finding;
+- `pulls` are pull request numbers (`41` or `#41`); a URL is accepted only when
+  it is the selected content repository's own URL for that pull request, and
+  any other refuses the finding;
 - each pull request must have landed on the content base, by the checks that
   complete a list item (merged there, or closed by the queue with a verified
-  landing); one that has not, or cannot be read, refuses the finding;
-- each `TauCeti` declaration must be declared in a Lean file at `revision` when
-  the worker's checkout has that commit; when it does not, the declaration is
-  recorded with `checked: false`. `Mathlib` declarations are recorded unchecked.
+  landing), and its merge commit, when the checkout knows it, must be in
+  `revision`; one that has not landed, cannot be read, or landed after
+  `revision` refuses the finding;
+- a `TauCeti` declaration is recorded `checked: true` only when a scan of the
+  Lean files at `revision` finds a declaration line for its full name, under
+  its enclosing `namespace` blocks. Anything else, including names Lean
+  generates (structure fields, for example), is recorded `checked: false`.
+  `Mathlib` declarations are recorded unchecked.
 
-It then writes the credit, with the worker's account as author. A round whose
-credit is recorded is a completed round with the outcome `credited`. A finding
+It then writes the credit, with the worker's account as author, and reads the
+pair back. A credit that holds the section (the pair's window is open) makes
+the round a completed round with the outcome `credited`. One recorded after the
+pair's window ended holds nothing; the round's text says so, and its outcome is
+`credit-queued`: the credit waits for another account to confirm it. A finding
 that fails a check, or one this worker cannot record (it leases outside the
 shared claims repository, or the store cannot be reached), records nothing: the
 round ends as `no-progress`, and its outcome text, in the log, carries the
 finding (evidence and coverage) and why it was not recorded. Each finding also
 leaves a `credit_finding` activity receipt. A round that also opened a pull
-request keeps the outcome that pull request gives it. Checking costs one pull-request read per
-named pull request, a local `git grep` per declaration, and one fetch and one
-push for the credit.
+request keeps the outcome that pull request gives it. Checking costs one fetch
+of the content base, one pull-request read per named pull request, a local
+`git grep` per declaration, and one fetch and two reads of the credit store
+around one push.
+
+A worker does not take again a section its own account has already reported
+complete under the same fingerprint: when the pair's credits hold nothing and
+one of them, not withdrawn, was written by this worker's account, the item is
+skipped for this worker (the listing marks it, and a round that finds nothing
+else eligible says how many). The store's records are this memory; nothing is
+kept locally. Other accounts are still offered the section, and a withdrawn
+credit does not count.
 
 ## Which repository
 

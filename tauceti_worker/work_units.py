@@ -2093,7 +2093,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             raise NoProgress(finding.text)
         from .activity import observation
 
-        observation("credited")
+        observation("credited" if finding.holds else "credit-queued")
         return rc
     if (
         rc == 0
@@ -4088,6 +4088,29 @@ def _open_link(item, source) -> str | None:
     return _pull_link(source, open_pr(item, source))
 
 
+def _reported_by_this_account(store, states: dict) -> set:
+    """The pairs whose credits hold nothing now although this worker's account wrote one that was not
+    withdrawn: it found the section complete under this fingerprint already, and its credit waits for
+    a second opinion. Empty, with a log line, when the account cannot be named."""
+    from . import credits
+
+    waiting = [pair for pair, state in states.items() if state.state == "expired"]
+    if not waiting:
+        return set()
+    try:
+        me = store.account()
+    except Exception as error:  # noqa: BLE001 - the memory saves rounds; it never stops one
+        log(f"target list: cannot name this worker's credit account ({error}); sections it reported may be offered")
+        return set()
+    return {
+        pair
+        for pair in waiting
+        if any(
+            c.state in ("expired", "unconfirmed") and credits.same_account(c.author, me) for c in states[pair].credits
+        )
+    }
+
+
 def with_credits(w, listed: Targets, source=None) -> Targets:
     """`listed` with the credits for its items' sections applied (targets.overlay_credits). A list
     whose items carry no fingerprint is returned as it is, without reading the credit store. A store
@@ -4102,11 +4125,13 @@ def with_credits(w, listed: Targets, source=None) -> Targets:
         states = credits.states({pair: chain for pair, chain in store.read().items() if pair in pairs})
     except (credits.StoreUnavailable, Die) as error:
         raise NoProgress(f"roadmap: cannot read the credit store ({error})") from None
-    credited = overlay_credits(listed, states)
+    credited = overlay_credits(listed, states, _reported_by_this_account(store, states))
     for state, slugs in sorted(targets_credited(credited).items()):
-        what = {"live": "held by a credit awaiting confirmation", "confirmed": "done by a confirmed credit"}.get(
-            state, "held until its credit chain is repaired"
-        )
+        what = {
+            "live": "held by a credit awaiting confirmation",
+            "confirmed": "done by a confirmed credit",
+            "reported": "skipped: this worker's account already reported them complete",
+        }.get(state, "held until its credit chain is repaired")
         log(f"target list: {len(slugs)} item(s) {what}: {', '.join(slugs[:10])}{' …' if len(slugs) > 10 else ''}")
     for pair, state in sorted(states.items()):
         if state.state == "malformed":

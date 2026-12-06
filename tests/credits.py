@@ -614,11 +614,11 @@ class Findings(RoundFixture, unittest.TestCase):
         (self.checkout / "Lib" / "ZeroOne.lean").write_text(
             "namespace Lib.Prob\n\n/-- The zero-one law. -/\ntheorem zeroOne_law : True := trivial\n\nend Lib.Prob\n"
         )
-        git("add", ".", cwd=self.checkout)
-        git(
-            "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "x", cwd=self.checkout
-        )
-        self.revision = git("rev-parse", "HEAD", cwd=self.checkout).strip()
+        self.revision = self.commit()
+        content = self.tmp / "content.git"
+        git("init", "--quiet", "--bare", str(content))
+        git("remote", "add", "origin", str(content), cwd=self.checkout)
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
         self.w.cfg.checkout = self.checkout
         self.pulls = {41: {"merged": True, "state": "closed", "base": {"ref": "main"}, "title": "feat: zero-one"}}
         self.w.gh.live_pull = lambda n: self.pulls.get(n)
@@ -647,6 +647,15 @@ class Findings(RoundFixture, unittest.TestCase):
         writer = patch.object(cr, "store_for", side_effect=store)
         writer.start()
         self.addCleanup(writer.stop)
+
+    def commit(self, files=None):
+        for relative, text in (files or {}).items():
+            (self.checkout / relative).write_text(text)
+        git("add", ".", cwd=self.checkout)
+        git(
+            "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "x", cwd=self.checkout
+        )
+        return git("rev-parse", "HEAD", cwd=self.checkout).strip()
 
     def evidence(self, **change):
         finding = {
@@ -725,9 +734,12 @@ class Findings(RoundFixture, unittest.TestCase):
         cases = {
             "has not landed": self.evidence(pulls=[42]),
             "could not be read": self.evidence(pulls=[43]),
-            "is not declared at": self.evidence(declarations=[{"name": "Lib.Prob.strongLaw", "in": "TauCeti"}]),
             "how it covers the whole section": self.evidence(coverage=""),
             "names no full commit": self.evidence(revision="main"),
+            "is not a pull request of the content repository (https://github.com/TauCetiProject/TauCeti/pull/41": (
+                self.evidence(pulls=["https://github.com/leanprover-community/mathlib4/pull/41"])
+            ),
+            "is not on the content base": self.evidence(revision="b" * 40, pulls=[]),
         }
         self.pulls[42] = {"merged": False, "state": "open", "base": {"ref": "main"}}
         for why, finding in cases.items():
@@ -738,10 +750,66 @@ class Findings(RoundFixture, unittest.TestCase):
                 self.assertIn(why, result.text)
         self.assertEqual(self.recorded(), [])
 
-    def test_a_revision_the_checkout_lacks_is_recorded_unchecked(self):
-        self.finding = self.evidence(revision="b" * 40, pulls=[])
+    def test_only_a_revision_on_the_published_base_is_evidence(self):
+        git("checkout", "--quiet", "-b", "local", cwd=self.checkout)
+        local = self.commit({"Lib/Local.lean": "namespace New\n\ntheorem localOnly : True := trivial\n\nend New\n"})
+        git("checkout", "--quiet", "-", cwd=self.checkout)
+        self.finding = self.evidence(
+            revision=local, pulls=[], declarations=[{"name": "New.localOnly", "in": "TauCeti"}]
+        )
+        result = self.run_round()
+        self.assertFalse(result.recorded)
+        self.assertIn(f"at {local[:12]}, but it is not on the content base", result.text)
+        git("push", "--quiet", "origin", "local:refs/heads/main", cwd=self.checkout)
         self.assertTrue(self.run_round().recorded)
-        self.assertEqual(self.recorded()[0]["evidence"]["declarations"][0]["checked"], False)
+        self.assertEqual(self.recorded()[0]["evidence"]["declarations"][0]["checked"], True)
+
+    def test_a_cited_pull_request_must_be_in_the_inspected_revision(self):
+        later = self.commit({"Lib/Later.lean": "theorem later : True := trivial\n"})
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
+        self.pulls[41]["merge_commit_sha"] = later
+        self.finding = self.evidence()
+        result = self.run_round()
+        self.assertFalse(result.recorded)
+        self.assertIn(f"pull/41 landed after it ({later[:12]})", result.text)
+        self.pulls[41]["merge_commit_sha"] = "c" * 40
+        self.assertTrue(self.run_round().recorded)
+
+    def test_pull_requests_by_number_or_by_the_content_repositorys_url(self):
+        self.finding = self.evidence(pulls=["#41", "https://github.com/TauCetiProject/TauCeti/pull/41/"])
+        self.assertTrue(self.run_round().recorded)
+        self.assertEqual(
+            self.recorded()[0]["evidence"]["pulls"],
+            [{"number": 41, "url": "https://github.com/TauCetiProject/TauCeti/pull/41"}],
+        )
+
+    def test_a_declaration_is_checked_only_by_its_full_name(self):
+        self.revision = self.commit(
+            {
+                "Lib/Other.lean": "namespace A\n\ntheorem existing : True := trivial\n\nend A\n\n"
+                "/-- theorem B.inComment : True -/\nstructure Box where\n  value : Nat\n",
+                "Lib/Root.lean": "namespace C\nsection\nnamespace D\n"
+                "protected theorem nested : True := trivial\ntheorem _root_.Top.rooted : True := trivial\n"
+                "end D\nend\nend C\n",
+            }
+        )
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
+        names = ["A.existing", "B.existing", "Box.value", "B.inComment", "C.D.nested", "Top.rooted", "D.nested"]
+        self.finding = self.evidence(pulls=[], declarations=[{"name": n, "in": "TauCeti"} for n in names])
+        self.assertTrue(self.run_round().recorded)
+        checked = {d["name"]: d["checked"] for d in self.recorded()[0]["evidence"]["declarations"]}
+        self.assertEqual(
+            checked,
+            {
+                "A.existing": True,
+                "B.existing": False,
+                "Box.value": False,
+                "B.inComment": False,
+                "C.D.nested": True,
+                "Top.rooted": True,
+                "D.nested": False,
+            },
+        )
 
     def test_mathlib_material_alone_is_evidence(self):
         self.finding = self.evidence(
@@ -770,6 +838,30 @@ class Findings(RoundFixture, unittest.TestCase):
             result = self.run_round()
         self.assertFalse(result.recorded)
         self.assertIn("but no credit was recorded: credits: push refused", result.text)
+
+    def test_a_worker_does_not_take_again_a_section_it_reported_complete(self):
+        from tauceti_worker import targets as t
+        from tauceti_worker.config import NoEligibleTarget
+
+        old = int(__import__("time").time()) - 40 * DAY
+        seed = cr.Store(str(self.remote), self.tmp / "seed.git")
+        data = cr.credit_record(
+            ZERO_ONE, repository="org/lib", revision=SHA, evidence=EVIDENCE, author="other-account", now=old
+        )
+        cr.record_credit(seed, ZERO_ONE, data)
+        self.finding = self.evidence()
+        first = self.run_round()
+        self.assertEqual((first.recorded, first.holds), (True, False))
+        self.assertIn("one automatic window ended on", first.text)
+        self.assertNotIn("holding the section", first.text)
+        with self.assertRaisesRegex(NoEligibleTarget, "1 item\\(s\\) this worker's account already reported complete"):
+            self.run_round()
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual([r["author"] for r in self.recorded()], ["other-account", "worker-account"])
+        other = cr.Store(str(self.remote), self.tmp / "other.git", account="third-account")
+        with patch.object(cr, "store_for", return_value=other):
+            listed = self.work.with_credits(self.w, t.parse_targets(GOAL))
+        self.assertEqual((listed.find("MT.1.2").status, listed.find("MT.1.2").credit), ("open", None))
 
     def test_the_round_outcome(self):
         from tauceti_worker import work_units as work
@@ -807,6 +899,10 @@ class Findings(RoundFixture, unittest.TestCase):
             self.next = Finding(True, "credited")
             rc = work.dispatch("roadmap", w, SimpleNamespace(open_prs=[]), work.Candidate(0, "", "auto"), opts)
             self.assertEqual((rc, observed), (0, ["credited"]))
+            observed.clear()
+            self.next = Finding(True, "recorded; holds nothing", holds=False)
+            rc = work.dispatch("roadmap", w, SimpleNamespace(open_prs=[]), work.Candidate(0, "", "auto"), opts)
+            self.assertEqual((rc, observed), (0, ["credit-queued"]))
             self.next = Finding(False, "roadmap: MeasureTheory/MT.1.2 is already in the library (x), but no credit")
             with self.assertRaisesRegex(NoProgress, "is already in the library \\(x\\), but no credit"):
                 work.dispatch("roadmap", w, SimpleNamespace(open_prs=[]), work.Candidate(0, "", "auto"), opts)

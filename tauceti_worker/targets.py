@@ -319,20 +319,26 @@ CREDIT_NOTES = {
     "live": "credit: awaiting confirmation",
     "confirmed": "credit: confirmed",
     "malformed": "credit: record unreadable, held until repaired",
+    "reported": "credit: this worker's account already reported it complete, awaiting confirmation",
 }
 
 
-def overlay_credits(targets: Targets, states: dict) -> Targets:
+def overlay_credits(targets: Targets, states: dict, reported: Iterable = ()) -> Targets:
     """The list with each item's credit applied (`states` maps a credits.Pair to its PairState). A
     confirmed credit makes the item done; a live one, or a chain that cannot be read, keeps an open
     item from being handed out without making it done, so its dependents wait (`candidates` turns a
     list that offers nothing because of an unreadable chain into a failure). An item is looked up
     by its own fingerprint and rule, so a credit for other text holds nothing, and an item without a
-    fingerprint is unchanged."""
+    fingerprint is unchanged. An open item whose pair is in `reported`, one this worker's account
+    already credited and whose credits hold nothing now, is not handed to this worker again."""
     from .credits import Pair
+
+    reported = set(reported)
 
     def apply(it: TargetItem) -> TargetItem:
         pair = Pair.of(it)
+        if pair in reported and it.status == "open":
+            return replace(it, status="inflight", credit="reported")
         state = states.get(pair) if pair is not None else None
         if state is None or state.state not in CREDIT_NOTES:
             return it
@@ -666,6 +672,9 @@ def candidates(
         why = "no open items"
     if held:
         why += f"; {held} item(s) held by a credit awaiting confirmation"
+    reported = sum(it.credit == "reported" for it in targets.items() if scoped(it.area))
+    if reported:
+        why += f"; {reported} item(s) this worker's account already reported complete"
     named = only not in ("auto", "any", "")
     if broken:
         problems = "; ".join(f"{it.area}/{it.slug}: {it.credit_problem}" for it in broken[:5])

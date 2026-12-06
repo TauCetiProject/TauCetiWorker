@@ -8,9 +8,11 @@ records a credit (credits.py):
     settle(w, item, path, roadmap_sha)   check the finding and record the credit; a Finding that says
                                          what happened, for the round's outcome
 
-Each named pull request must have landed on the content base (the same checks that complete a list
-item: merged, or a verified queue landing). Each named TauCeti declaration must be declared at the
-named revision when the worker's checkout has that commit; otherwise it is recorded as unchecked.
+The inspected revision must be on the content base as the worker's checkout fetches it. Each named
+pull request must have landed there (the same checks that complete a list item: merged, or a
+verified queue landing), and its merge commit, when the checkout knows it, must be in the revision.
+A TauCeti declaration is recorded as checked only when a scan of the revision's Lean sources finds
+its full name declared; otherwise it is recorded unchecked.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import credits
-from .config import log
+from .config import Die, log
 
 FILE = "finding.json"
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -35,6 +37,7 @@ _KEYWORDS = "theorem|lemma|def|abbrev|instance|structure|class|inductive|opaque|
 class Finding:
     recorded: bool
     text: str  # the round's outcome text
+    holds: bool = True  # a recorded credit keeps the section from being handed out
 
 
 def prompt_text(path: str, slug: str) -> str:
@@ -46,24 +49,31 @@ def prompt_text(path: str, slug: str) -> str:
     )
     days = credits.LIFETIME_S // 86400
     return f"""\
-  - **If `{slug}` is already in the library in full**, open no pull request. Instead write `{path}`, one JSON object `{example}`, and stop. `revision` is the commit of TauCeti `main` you inspected (`git rev-parse HEAD` in your checkout); `pulls` are pull requests merged into TauCeti `main`; `declarations` are full names declared at that revision, each `in` `TauCeti` or `Mathlib`; `mathlib` describes Mathlib material that covers it, when that is the evidence; `coverage` takes the section's requirements one by one (statements, hypotheses, constructions) and names what covers each. The worker checks that each pull request landed and each TauCeti declaration exists, and records a credit: the section is not handed out again for {days} days, and it counts as done only once another account compares your citations with the whole section and confirms them. A section that is only partly there gets no finding: author what is missing.
+  - **If `{slug}` is already in the library in full**, open no pull request. Instead write `{path}`, one JSON object `{example}`, and stop. `revision` is the commit of TauCeti `main` you inspected (`git rev-parse HEAD` in your checkout); `pulls` are the numbers of pull requests merged into TauCeti `main`; `declarations` are full names declared at that revision, each `in` `TauCeti` or `Mathlib`; `mathlib` describes Mathlib material that covers it, when that is the evidence; `coverage` takes the section's requirements one by one (statements, hypotheses, constructions) and names what covers each. The worker checks that each pull request landed and each TauCeti declaration exists, and records a credit: the section is not handed out again for {days} days, and it counts as done only once another account compares your citations with the whole section and confirms them. A section that is only partly there gets no finding: author what is missing.
 """
 
 
-def _pull_number(value) -> int | None:
+def _pull_number(value, url_of) -> tuple[int | None, str]:
+    """A pull request number from a finding, or None and why not. A URL counts only when it is
+    `url_of(number)`, the selected content repository's own address for that pull request."""
     if type(value) is int:
-        return value if value > 0 else None
+        return (value, "") if value > 0 else (None, f"{value} is not a pull request number")
     if isinstance(value, str):
-        match = re.fullmatch(r"#?([1-9][0-9]*)", value.strip()) or re.fullmatch(
-            r"https://\S+/pulls?/([1-9][0-9]*)/?", value.strip()
-        )
-        if match:
-            return int(match.group(1))
-    return None
+        text = value.strip()
+        if match := re.fullmatch(r"#?([1-9][0-9]*)", text):
+            return int(match.group(1)), ""
+        if match := re.fullmatch(r"https?://\S+/pulls?/([1-9][0-9]*)/?", text):
+            number = int(match.group(1))
+            own = url_of(number) if url_of is not None else ""
+            if own and text.rstrip("/").casefold() == own.rstrip("/").casefold():
+                return number, ""
+            return None, f"{text} is not a pull request of the content repository{f' ({own} would be)' if own else ''}"
+    return None, f"{value!r} is not a pull request number"
 
 
-def read(path: Path) -> tuple[dict | None, str]:
-    """The finding in `path`, normalised, or None and why not. No file is (None, "")."""
+def read(path: Path, url_of=None) -> tuple[dict | None, str]:
+    """The finding in `path`, normalised, or None and why not. No file is (None, ""). `url_of` gives
+    the content repository's URL of a pull request number, against which a cited URL is checked."""
     try:
         raw = Path(path).read_text()
     except FileNotFoundError:
@@ -79,9 +89,14 @@ def read(path: Path) -> tuple[dict | None, str]:
     if not isinstance(data.get("revision"), str) or not _SHA.fullmatch(data["revision"]):
         return None, "the finding names no full commit as its revision"
     pulls = data.get("pulls") or []
-    numbers = [_pull_number(p) for p in pulls] if isinstance(pulls, list) else [None]
-    if None in numbers:
+    if not isinstance(pulls, list):
         return None, "the finding's pulls must be pull request numbers"
+    numbers = []
+    for value in pulls:
+        number, why = _pull_number(value, url_of)
+        if number is None:
+            return None, f"the finding's pulls must be pull request numbers: {why}"
+        numbers.append(number)
     declarations = data.get("declarations") or []
     if not isinstance(declarations, list) or not all(
         isinstance(d, dict) and set(d) <= {"name", "in"} and isinstance(d.get("name"), str) for d in declarations
@@ -99,44 +114,146 @@ def read(path: Path) -> tuple[dict | None, str]:
     return {"revision": data["revision"], "evidence": evidence}, ""
 
 
-def pull_landed(source, number: int) -> bool | None:
+def pull_landed(source, number: int) -> tuple[bool | None, str]:
     """Whether pull request `number` of `source` landed on the content base: merged there, or closed
-    by the queue with a verified landing. None when it cannot be read."""
+    by the queue with a verified landing; None when it cannot be read. Also its merge commit, or ""."""
     from .github import BORS_MERGED_PREFIX
     from .targets import content_base
 
     try:
         row = source.live_pull(number)
         if not isinstance(row, dict):
-            return None
+            return None, ""
+        merge = row.get("merge_commit_sha")
+        merge = merge if isinstance(merge, str) and _SHA.fullmatch(merge) else ""
         base = (row.get("base") or {}).get("ref")
         if base != content_base():
-            return False
+            return False, merge
         if row.get("merged") is True:
-            return True
+            return True, merge
         if row.get("state") == "closed" and str(row.get("title") or "").startswith(BORS_MERGED_PREFIX):
             verifier = getattr(source, "target_queue_landed", None)
-            return bool(verifier(number, base)) if verifier is not None else None
-        return False
+            return (bool(verifier(number, base)) if verifier is not None else None), merge
+        return False, merge
     except Exception:  # noqa: BLE001 - an unreadable pull request establishes nothing
+        return None, ""
+
+
+def _git(checkout: Path, *args, timeout=120) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=True, timeout=timeout)
+
+
+def published_base(checkout: Path) -> str:
+    """The content base's commit as the checkout's `origin` has it, after fetching it once more (a
+    failed fetch leaves the remote-tracking ref the round's checkout fetched); "" when unknown."""
+    from .targets import content_base
+
+    base = content_base()
+    tracking = f"refs/remotes/origin/{base}"
+    try:
+        if not (Path(checkout) / ".git").exists():
+            return ""
+        _git(checkout, "fetch", "-q", "origin", f"+refs/heads/{base}:{tracking}", timeout=600)
+        found = _git(checkout, "rev-parse", "-q", "--verify", tracking + "^{commit}", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return found.stdout.strip() if found.returncode == 0 else ""
+
+
+def contains(checkout: Path, ancestor: str, descendant: str) -> bool | None:
+    """Whether `ancestor` is `descendant` or one of its ancestors; None when either is unknown."""
+    try:
+        rc = _git(checkout, "merge-base", "--is-ancestor", ancestor, descendant, timeout=120).returncode
+    except (OSError, subprocess.SubprocessError):
         return None
+    return {0: True, 1: False}.get(rc)
+
+
+_BLOCK_OPEN = re.compile(
+    r"^\s*(?:(?:noncomputable|public|private)\s+)*(namespace|section|mutual)\b\s*([^\s]*)", re.MULTILINE
+)
+_DECLARATION = re.compile(rf"(?:^|\s)(?:{_KEYWORDS})\s+([^\s:({{\[]+)")
+
+
+def _code(text: str) -> str:
+    """`text` with comments and string literals blanked, keeping line breaks."""
+    out, i, depth, n = [], 0, 0, len(text)
+    while i < n:
+        two = text[i : i + 2]
+        if depth:
+            if two == "/-":
+                depth, i = depth + 1, i + 2
+            elif two == "-/":
+                depth, i = depth - 1, i + 2
+            else:
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            continue
+        if two == "/-":
+            depth, i = 1, i + 2
+        elif two == "--":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif char := re.match(r"'(?:\\.|[^\\'\n])'", text[i : i + 4]):
+            out.append("' '")
+            i += len(char.group(0))
+        elif text[i] == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            out.append('""')
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def declared_names(text: str) -> set[str]:
+    """The full names a Lean source declares by a literal declaration line, under its enclosing
+    `namespace` blocks. Generated names (structure fields, instances without a name) are not found."""
+    names: set[str] = set()
+    stack: list[list[str]] = []
+    for line in _code(text).splitlines():
+        stripped = line.strip()
+        opened = _BLOCK_OPEN.match(line)
+        if opened:
+            kind, name = opened.groups()
+            stack.append(name.split(".") if kind == "namespace" and name else [])
+            continue
+        if re.fullmatch(r"end(\s+\S+)?", stripped):
+            if stack:
+                stack.pop()
+            continue
+        for match in _DECLARATION.finditer(line):
+            name = match.group(1)
+            if name.startswith("_root_."):
+                names.add(name[len("_root_.") :])
+            else:
+                names.add(".".join([*(part for block in stack for part in block), name]))
+    return names
 
 
 def declared(checkout: Path, revision: str, name: str) -> bool | None:
-    """Whether `name`'s last component is declared in a Lean file at `revision` of `checkout`; None
-    when the checkout does not have that commit."""
-    git = ["git", "-C", str(checkout)]
+    """True when a Lean file at `revision` of `checkout` declares `name` in full; None when that
+    cannot be established (no such commit, no literal declaration line, or a generated name)."""
+    if not re.fullmatch(r"[^\s]+", name):
+        return None
+    last = re.escape(name.rsplit(".", 1)[-1])
     try:
-        if subprocess.run([*git, "cat-file", "-e", revision + "^{commit}"], capture_output=True, timeout=30).returncode:
-            return None
-        last = re.escape(name.rsplit(".", 1)[-1])
-        pattern = rf"({_KEYWORDS})[[:space:]]+([^[:space:]]*\.)?{last}([[:space:]]|:|$)"
-        found = subprocess.run(
-            [*git, "grep", "-q", "-E", "-e", pattern, revision, "--", "*.lean"], capture_output=True, timeout=120
+        found = _git(
+            checkout, "grep", "-l", "-E", "-e", rf"(^|[[:space:].]){last}([[:space:]:({{[]|$)", revision, "--", "*.lean"
         )
+        if found.returncode != 0:
+            return None
+        for listed in found.stdout.splitlines():
+            path = listed.split(":", 1)[1] if listed.startswith(revision + ":") else listed
+            text = _git(checkout, "show", f"{revision}:{path}", timeout=60)
+            if text.returncode == 0 and name in declared_names(text.stdout):
+                return True
     except (OSError, subprocess.SubprocessError):
         return None
-    return {0: True, 1: False}.get(found.returncode)
+    return None
 
 
 def _summary(evidence: dict) -> str:
@@ -147,7 +264,7 @@ def _summary(evidence: dict) -> str:
     return "; ".join(parts) or "no evidence"
 
 
-def _report(item, recorded: bool, text: str, evidence: dict | None = None, **fields) -> Finding:
+def _report(item, recorded: bool, text: str, evidence: dict | None = None, holds: bool = True, **fields) -> Finding:
     log(text)
     try:
         from . import activity
@@ -160,50 +277,64 @@ def _report(item, recorded: bool, text: str, evidence: dict | None = None, **fie
             fp=item.fp,
             fp_rule=item.fp_rule,
             recorded=recorded,
+            holds=recorded and holds,
             evidence=evidence,
             **fields,
         )
     except Exception:  # noqa: BLE001 - reporting must not change the round's outcome
         pass
-    return Finding(recorded, text)
+    return Finding(recorded, text, holds)
+
+
+def _day(stamp) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(stamp))
 
 
 def settle(w, item, path: Path, roadmap_sha: str = "") -> Finding | None:
     """Check the finding the round's agent wrote at `path` for `item` and record its credit. None when
     the agent wrote none. A finding that fails a check, or that cannot be recorded (a worker that
     leases outside the shared claims repository, an unreachable store), records nothing and says so in
-    the returned outcome text."""
+    the returned outcome text. A recorded credit whose pair's one automatic window has ended holds
+    nothing (`holds` is False), and the text says so."""
     from .worker_sources import activity_repository, current, pull_url
 
     pair = credits.Pair.of(item)
     if pair is None:
         return None
-    finding, problem = read(path)
+    finding, problem = read(path, pull_url)
     if finding is None and not problem:
         return None
     name = f"{item.area}/{item.slug}"
     if finding is None:
         return _report(item, False, f"roadmap: {name}: {problem}; no credit was recorded")
     evidence = finding["evidence"]
+    revision = finding["revision"]
+    checkout = w.cfg.checkout
+    published = published_base(checkout)
+    on_base = contains(checkout, revision, published) if published else None
+    if on_base is not True:
+        why = (
+            "the worker's checkout does not know the content base"
+            if not published
+            else f"it is not on the content base (at {published[:12]}) as the worker's checkout fetches it"
+        )
+        text = f"roadmap: {name} named as already in the library at {revision[:12]}, but {why}; no credit was recorded"
+        return _report(item, False, text, evidence)
     for pull in evidence["pulls"]:
         pull["url"] = pull_url(pull["number"])
-        landed = pull_landed(w.gh, pull["number"])
+        landed, merge = pull_landed(w.gh, pull["number"])
         if landed is not True:
             why = "could not be read" if landed is None else "has not landed on the content base"
             text = f"roadmap: {name} named as already in the library, but {pull['url']} {why}; no credit was recorded"
             return _report(item, False, text, evidence)
-    for declaration in evidence["declarations"]:
-        found = (
-            declared(w.cfg.checkout, finding["revision"], declaration["name"])
-            if declaration["in"] == "TauCeti"
-            else None
-        )
-        if found is False:
+        if merge and contains(checkout, merge, revision) is False:
             text = (
-                f"roadmap: {name} named as already in the library, but {declaration['name']} is not declared at "
-                f"{finding['revision'][:12]}; no credit was recorded"
+                f"roadmap: {name} named as already in the library at {revision[:12]}, but {pull['url']} landed "
+                f"after it ({merge[:12]}); no credit was recorded"
             )
             return _report(item, False, text, evidence)
+    for declaration in evidence["declarations"]:
+        found = declared(checkout, revision, declaration["name"]) if declaration["in"] == "TauCeti" else None
         declaration["checked"] = found is True
     problem = credits.check_evidence(evidence)
     if problem:
@@ -215,7 +346,7 @@ def settle(w, item, path: Path, roadmap_sha: str = "") -> Finding | None:
             data = credits.credit_record(
                 pair,
                 repository=activity_repository(),
-                revision=finding["revision"],
+                revision=revision,
                 evidence=evidence,
                 author=store.account(),
                 worker=w.cfg.wid,
@@ -232,9 +363,24 @@ def settle(w, item, path: Path, roadmap_sha: str = "") -> Finding | None:
             f"but no credit was recorded: {why}"
         )
         return _report(item, False, text, evidence, reason=why)
-    until = time.strftime("%Y-%m-%d", time.gmtime(data["expires_at"]))
-    text = (
-        f"roadmap: {name} is already in the library ({_summary(evidence)}); credit {oid[:12]} recorded in "
-        f"{store.name}, holding the section until {until} unless another account confirms it"
+    head = (
+        f"roadmap: {name} is already in the library ({_summary(evidence)}); credit {oid[:12]} recorded in {store.name}"
     )
-    return _report(item, True, text, evidence, credit=oid, store=store.name)
+    try:
+        state = credits.pair_state(pair, credits.chain_of(store.read(), pair).records, time.time())
+    except (credits.StoreUnavailable, Die) as error:
+        text = f"{head}; whether it holds the section could not be read back ({error})"
+        return _report(item, True, text, evidence, credit=oid, store=store.name)
+    if state.state == "live":
+        text = f"{head}, holding the section until {_day(state.window_end)} unless another account confirms it"
+        return _report(item, True, text, evidence, credit=oid, store=store.name, pair_state=state.state)
+    if state.state == "confirmed":
+        text = f"{head}; the section is already done by a confirmed credit"
+    elif state.window_end is not None and state.state != "malformed":
+        text = (
+            f"{head}; the section's one automatic window ended on {_day(state.window_end)}, so this credit holds "
+            f"nothing and waits for another account to confirm it"
+        )
+    else:
+        text = f"{head}; the section's credits are {state.state}{f' ({state.problem})' if state.problem else ''}"
+    return _report(item, True, text, evidence, holds=False, credit=oid, store=store.name, pair_state=state.state)
