@@ -679,7 +679,7 @@ top-level entry except `.git` into `.git/tauceti-old-tree`, which no sync reads.
 that directory deepest first, never through a symlink, at most 200,000 names per command
 (`TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN`; `0` keeps the trees) and within 3 minutes; a later
 command finishes it. The worker runs each archive sync as the engine's `runner/archive.py sync` on
-the clone the engine would use anyway, holding `.git/tauceti-sync-admission.lock`, which the cleanup
+the clone the engine would use anyway, holding `<clone>.tauceti-sync-admission.lock` beside the clone (so it covers the first sync too), which the cleanup
 command also takes before moving a tree; an engine that ignores the archive sync lock also runs
 under that lock once a lock-aware engine has created it, and only while the clone still has its
 index (otherwise its records stay in the outbox). The archive process inherits the locks. So an

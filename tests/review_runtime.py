@@ -90,13 +90,17 @@ class ReviewRuntime(unittest.TestCase):
             self.assertEqual(clone, state / "xdg/tauceti-review/data/TauCetiProject__TauCetiData")
             git = clone / ".git"
             with review_runtime.sync_admission(root, clone) as (admitted, locks):
-                self.assertEqual((admitted, locks), (True, ()), "no clone yet: the engine makes one with a tree")
+                # No clone yet: the engine makes one, under the lock beside it.
+                self.assertTrue(admitted)
+                self.assertEqual(len(locks), 1)
+                self.assertTrue(held(review_runtime.admission_lock(clone)))
+                self.assertFalse(clone.exists())
             git.mkdir(parents=True)
             (git / "index").write_text("x")
             with review_runtime.sync_admission(root, clone) as (admitted, locks):
                 self.assertTrue(admitted)
                 self.assertEqual(len(locks), 1, "the archive sync lock is never created here")
-                self.assertTrue(held(git / review_runtime.SYNC_ADMISSION_LOCK))
+                self.assertTrue(held(review_runtime.admission_lock(clone)))
             self.assertFalse((git / review_runtime.ARCHIVE_SYNC_LOCK).exists())
             (git / review_runtime.ARCHIVE_SYNC_LOCK).touch()  # a lock-aware engine has synced here
             with review_runtime.sync_admission(root, clone) as (admitted, locks):
@@ -105,7 +109,7 @@ class ReviewRuntime(unittest.TestCase):
                 # The engine process inherits them: they outlive this worker should it die.
                 child = subprocess.Popen(["sleep", "30"], pass_fds=locks)
             try:
-                self.assertTrue(held(git / review_runtime.SYNC_ADMISSION_LOCK))
+                self.assertTrue(held(review_runtime.admission_lock(clone)))
                 self.assertTrue(held(git / review_runtime.ARCHIVE_SYNC_LOCK))
             finally:
                 child.kill()
@@ -119,7 +123,7 @@ class ReviewRuntime(unittest.TestCase):
             with review_runtime.sync_admission(root, clone) as (admitted, locks):
                 self.assertTrue(admitted, "a lock-aware engine needs no tree")
                 self.assertEqual(len(locks), 1, "only the admission lock: it takes the archive lock itself")
-                self.assertTrue(held(git / review_runtime.SYNC_ADMISSION_LOCK))
+                self.assertTrue(held(review_runtime.admission_lock(clone)))
                 self.assertFalse(held(git / review_runtime.ARCHIVE_SYNC_LOCK))
 
     def test_invalid_configured_revision_is_rejected_before_fetch(self):

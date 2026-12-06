@@ -1157,7 +1157,7 @@ class Retention(unittest.TestCase):
 
     def test_a_legacy_engine_sync_keeps_its_tree(self):
         clone = self._review_data_clone()
-        with (clone / ".git" / retention.SYNC_ADMISSION_LOCK).open("a") as held:
+        with retention.admission_lock(clone).open("a") as held:
             retention.fcntl.flock(held, retention.fcntl.LOCK_EX)
             report = retention.fresh_report()
             with patch.object(live_use, "process_references", return_value=[]):

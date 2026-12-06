@@ -52,7 +52,12 @@ def engine_directory(cfg) -> Path:
 # archive sync; retention removes an old working tree only under it.
 ARCHIVE_SYNC_LOCK = "tauceti-archive-sync.lock"
 # What the worker holds around every archive sync it launches, and retention before moving a tree.
-SYNC_ADMISSION_LOCK = "tauceti-sync-admission.lock"
+# Beside the clone, not in it, so it exists before the first sync makes the clone.
+SYNC_ADMISSION_LOCK = ".tauceti-sync-admission.lock"
+
+
+def admission_lock(clone) -> Path:
+    return clone.parent / f"{clone.name}{SYNC_ADMISSION_LOCK}"
 
 
 def takes_sync_lock(directory) -> bool:
@@ -78,28 +83,33 @@ def sync_admission(directory, clone):
     """Admit an archive sync of `clone` by the engine at `directory`: yields (admitted, the lock
     descriptors the archive process must inherit).
 
-    Every sync runs holding `SYNC_ADMISSION_LOCK`, which retention also takes before it moves an old
+    Every sync runs holding the admission lock beside the clone, which retention also takes before it moves an old
     tree aside, so no two syncs the worker launches overlap, whatever their engines. An engine that
     ignores the archive sync lock also holds that lock once a lock-aware engine has created it, and
     runs only while the clone still has its index: without one the tree is gone (or was never
     checked out), and such an engine would rebuild or commit from it. The archive process inherits
     the locks, so they outlive the worker should it die mid-sync."""
-    git = None if clone is None else clone / ".git"
-    if git is None or git.is_symlink() or not git.is_dir():
-        yield True, ()  # No clone yet: the engine makes one, which retention leaves until it is used.
+    if clone is None:
+        yield True, ()
         return
+    git = clone / ".git"
     aware = takes_sync_lock(directory)
     with contextlib.ExitStack() as held:
         descriptors = []
-        for name, mode in ((SYNC_ADMISSION_LOCK, "a"), (ARCHIVE_SYNC_LOCK, "r")):
-            if mode == "r" and (aware or not (git / name).is_file()):
-                continue  # a lock-aware engine takes its own; never created here: it is evidence
-            stream = held.enter_context((git / name).open(mode))
+        admission = admission_lock(clone)
+        admission.parent.mkdir(parents=True, exist_ok=True)
+        locks = [(admission, "a")]
+        if not aware and not git.is_symlink() and (git / ARCHIVE_SYNC_LOCK).is_file():
+            locks.append((git / ARCHIVE_SYNC_LOCK, "r"))  # never created here: it is evidence
+        for path, mode in locks:
+            stream = held.enter_context(path.open(mode))
             fcntl.flock(stream, fcntl.LOCK_EX)
             descriptors.append(stream.fileno())
-        if not aware and not (git / "index").exists():
+        if not aware and os.path.lexists(git) and not (git / "index").exists():
             yield False, ()
             return
+        # No clone yet: the engine makes one under the admission lock, which retention leaves
+        # until a lock-aware sync has used it.
         yield True, tuple(descriptors)
 
 

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .config import Config, Die, legacy_project, log, worker_state_root
 from .paths import DATA_PARTS, HERE, PLATFORM_EXECUTABLES, canonical_candidate, legacy_data_root, self_env
-from .review_runtime import ARCHIVE_SYNC_LOCK, SYNC_ADMISSION_LOCK
+from .review_runtime import ARCHIVE_SYNC_LOCK, admission_lock
 from .runtime_status import atomic_json, read_json
 
 LIFETIME = 3 * 86400
@@ -577,7 +577,7 @@ def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allow
                 try:
                     with (
                         sync_lock(clone / ".git" / ARCHIVE_SYNC_LOCK),
-                        sync_lock(clone / ".git" / SYNC_ADMISSION_LOCK, create=True),
+                        sync_lock(admission_lock(clone), create=True),
                     ):
                         if references.users(clone, after=time.monotonic()):
                             note(report, "protected", f"{clone}: in use")
