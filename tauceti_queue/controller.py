@@ -39,6 +39,7 @@ from . import (
     admission_planning,
     chain,
     declaration_names,
+    diagnostics,
     escalation,
     forgejo_pr_build,
     main_integration,
@@ -4477,6 +4478,7 @@ class Controller:
         self._follow_anticipated(now)
         self._recheck_missing_sources(now)
         self._hand_off_missing_sources(now)
+        self._refresh_unlocated_diagnostics(now)
         hold = self._state("inference_hold")
         if hold:
             self._reasons.append(f"inference hold since {hold['since']:.0f}: {hold['last_error']}")
@@ -12012,6 +12014,76 @@ class Controller:
             channel="progress-alert",
             extra={"task_id": stall["task_id"]},
         )
+
+    def _refresh_unlocated_diagnostics(self, now: float) -> None:
+        """Read the failed run's log again for an open repair task whose findings name no module.
+
+        The findings are parsed once, when the run completes; a log `diagnostics.parse_log` could not
+        read then leaves the task's repair without a module to fix. Once per task and parser revision
+        (`diagnostics.PARSER_REVISION`), at most one run per pass, the run is read again; when it now
+        yields a finding that names a module, the attempt's and the task's findings are replaced,
+        keeping the task's own context (admission predictions and the like)."""
+        done = dict(self._state("diagnostics_refreshed", {}) or {})
+        open_tasks = self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN, "kind": TASK_REPAIR})
+        open_ids = {str(t["id"]) for t in open_tasks}
+        if set(done) - open_ids:
+            done = {k: v for k, v in done.items() if k in open_ids}
+            self._set_state("diagnostics_refreshed", done)
+        for task in open_tasks:
+            if done.get(str(task["id"])) == diagnostics.PARSER_REVISION or task["ci_attempt_id"] is None:
+                continue
+            stored = loads(task["diagnostics"], [])
+            attempt = self.store.row("ci_attempts", {"id": task["ci_attempt_id"]})
+            if (
+                diagnostics.located(stored)
+                or attempt is None
+                or attempt["outcome"] != OUTCOME_SOURCE_FAILURE
+                or not attempt["run_id"]
+            ):
+                continue
+            done[str(task["id"])] = diagnostics.PARSER_REVISION
+            self._set_state("diagnostics_refreshed", done)
+            try:
+                with self._lock.unlocked():
+                    run = self._read_run(attempt["run_id"], with_jobs=True)
+            except Exception as error:  # noqa: BLE001 - context only; the task keeps its findings
+                self._reasons.append(f"task {task['id']}: run {attempt['run_id']} not read again: {error}")
+                return
+            if (
+                run is None
+                or (str(run.run_id), int(run.attempt or 1))
+                != (str(attempt["run_id"]), int(attempt["run_attempt"] or 1))
+                or not diagnostics.located(run.diagnostics)
+            ):
+                return
+            fresh = [d for d in run.diagnostics if d.get("kind") != "infrastructure"]
+            with self.store.transaction():
+                current = self.store.row("tasks", {"id": task["id"]})
+                observed = self.store.row("ci_attempts", {"id": attempt["id"]})
+                if (
+                    current is None
+                    or current["state"] != TASK_OPEN
+                    or current["diagnostics"] != task["diagnostics"]
+                    or observed is None
+                    or observed["diagnostics"] != attempt["diagnostics"]
+                ):
+                    return
+                previous = loads(attempt["diagnostics"], [])
+                context = [d for d in stored if d not in previous]
+                self.store.update("ci_attempts", {"id": attempt["id"]}, diagnostics=dumps(fresh))
+                self.store.update("tasks", {"id": task["id"]}, diagnostics=dumps([*fresh, *context]))
+                self.store.journal(
+                    now,
+                    "task-diagnostics-refreshed",
+                    task["batch_id"],
+                    task_id=task["id"],
+                    attempt_id=attempt["id"],
+                    run_id=attempt["run_id"],
+                    findings=len(fresh),
+                    parser_revision=diagnostics.PARSER_REVISION,
+                )
+            self._reasons.append(f"task {task['id']}: findings read again from run {attempt['run_id']}")
+            return
 
     def _settle_repair_stalls(self, now: float) -> None:
         """End the stalls of tasks that are no longer open: adopted, superseded by a new batch version

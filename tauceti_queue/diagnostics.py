@@ -116,6 +116,14 @@ RUNNER_LOST = re.compile(
 )
 MAX_MESSAGE = 512
 MAX_FINDINGS = 2000
+# Bump when `parse_log` learns a pattern: the controller then reads the log of an open repair task
+# whose findings name no module once more (`Controller._refresh_unlocated_diagnostics`).
+PARSER_REVISION = 1
+
+
+def located(findings: Iterable[dict]) -> bool:
+    """Some source finding names a project module."""
+    return any(f.get("kind") != "infrastructure" and str(f.get("module") or "").startswith("TauCeti") for f in findings)
 
 
 def module_of(path: str) -> str:
