@@ -669,6 +669,26 @@ record is 7 days old, oldest first, at most 8 directories per command
 (`TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN`; `0` keeps them) and within 3 minutes, still only when no
 process uses them. The rendered output itself (the plan, scoreboard and thread bodies) stays. The
 cleanup report's `abandoned_review_work` field counts the directories trimmed.
+Each worker's TauCetiData clone (`<worker home>/.cache/tauceti-review/data/TauCetiProject__TauCetiData`)
+kept a working tree of about 255k files until the review engine's archive sync stopped checking one
+out (TauCetiReview #277); new clones have none. Once a lock-aware archive sync has used a clone (it
+creates `.git/tauceti-archive-sync.lock`; nothing else does) and a worker release that admits every
+sync has run one there (it creates the admission lock below; older releases do not), the cleanup
+command removes the old tree. Holding that lock without waiting, and only while no process references the clone and nothing
+is mounted in it, it unlinks `.git/index` (so no sync checks the tree out again) and renames each
+top-level entry except `.git` into `.git/tauceti-old-tree`, which no sync reads. It then removes
+that directory deepest first, never through a symlink, at most 200,000 names per command
+(`TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN`; `0` keeps the trees) and within 3 minutes; a later
+command finishes it. The worker runs each archive sync as the engine's `runner/archive.py sync` on
+the clone the engine would use anyway, holding `<clone>.tauceti-sync-admission.lock` beside the clone
+(so it covers the sync that first makes the clone), which the cleanup command also takes before
+moving a tree; the archive process inherits it. An engine that does not name the archive sync lock
+runs only while the clone still has its index (otherwise its records stay in the outbox). So an
+engine override the cleanup command cannot see never syncs a tree being moved, nor a clone without
+one, nor alongside another sync the worker launched. The cleanup report counts the names removed
+(`review_data_tree_names`) and the trees finished (`review_data_trees_removed`). Activity attribution
+reads review round records from a clone's Git objects (one read-only `git cat-file --batch`, never a
+fetch), never from its files.
 
 ### Capping each worker's Lake store
 

@@ -7,6 +7,8 @@ neither needs another distribution/pin in the launcher's inline dependencies.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import re
 import subprocess
@@ -31,6 +33,11 @@ class ReviewRuntime:
             *map(str, arguments),
         ]
 
+    def archive_sync(self, store, data_dir):
+        """`runner/archive.py sync`, as the engine's `--sync-only` runs it."""
+        archive = self.directory / "runner/archive.py"
+        return [sys.executable, str(archive), "sync", "--store", str(store), "--data-dir", str(data_dir)]
+
 
 def engine_directory(cfg) -> Path:
     """Where `resolve` keeps the review engine checkout; nothing is fetched or checked here."""
@@ -39,6 +46,69 @@ def engine_directory(cfg) -> Path:
         return Path(override).resolve()
     revision = os.environ.get("TAUCETI_REVIEW_REF")
     return cfg.state / "refs" / ("review-engine" + ("-" + revision if revision else ""))
+
+
+# A lock-aware engine creates this file in the TauCetiData clone's `.git` and holds it across each
+# archive sync; retention removes an old working tree only under it.
+ARCHIVE_SYNC_LOCK = "tauceti-archive-sync.lock"
+# What the worker holds around every archive sync it launches, and retention before moving a tree.
+# Beside the clone, not in it, so it exists before the first sync makes the clone.
+SYNC_ADMISSION_LOCK = ".tauceti-sync-admission.lock"
+
+
+def admission_lock(clone) -> Path:
+    return clone.parent / f"{clone.name}{SYNC_ADMISSION_LOCK}"
+
+
+def takes_sync_lock(directory) -> bool:
+    """Whether the engine checkout at `directory` follows the archive sync lock protocol (it names
+    the lock file, TauCetiReview #277 on), which also means it never needs a working tree.
+    Unreadable means no."""
+    try:
+        text = (Path(directory) / "runner" / "archive.py").read_text()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return ARCHIVE_SYNC_LOCK in text
+
+
+def engine_data_clone() -> Path:
+    """The TauCetiData clone the review engine syncs by default (TauCetiReview `runner/cli.py`
+    CACHE_DIR): under the worker's isolated home on Linux, where retention manages it."""
+    # Exactly as the engine resolves it, an empty XDG_CACHE_HOME included.
+    cache = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
+    data = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData").replace("/", "__")
+    return Path(cache) / "tauceti-review" / "data" / data
+
+
+@contextlib.contextmanager
+def sync_admission(directory, clone):
+    """Admit an archive sync of `clone` by the engine at `directory`: yields (admitted, the lock
+    descriptors the archive process must inherit).
+
+    Every sync runs holding the admission lock beside the clone, which retention also takes before
+    it moves an old tree aside, so no two syncs the worker launches overlap, whatever their engines.
+    An engine that ignores the archive sync lock runs only while the clone still has its index:
+    without one the tree is gone (or was never checked out), and such an engine would rebuild or
+    commit from it. The archive process inherits the lock, so it outlives the worker should it die
+    mid-sync."""
+    if clone is None:
+        yield True, ()
+        return
+    git = clone / ".git"
+    aware = takes_sync_lock(directory)
+    with contextlib.ExitStack() as held:
+        descriptors = []
+        admission = admission_lock(clone)
+        admission.parent.mkdir(parents=True, exist_ok=True)
+        stream = held.enter_context(admission.open("a"))
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        descriptors.append(stream.fileno())
+        if not aware and os.path.lexists(git) and not (git / "index").exists():
+            yield False, ()
+            return
+        # No clone yet: the engine makes one under the admission lock, which retention leaves
+        # until a lock-aware sync has used it.
+        yield True, tuple(descriptors)
 
 
 def resolve(cfg):

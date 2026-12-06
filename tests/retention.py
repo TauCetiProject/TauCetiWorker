@@ -1070,6 +1070,119 @@ class Retention(unittest.TestCase):
             retention.collect_review_scratches([self.cfg], retention.fresh_report(), trim=retention.ReviewTrim(2))
         self.assert_trimmed(works[1])
 
+    def _review_data_clone(self, *, locked=True):
+        clone = self.state / "home/.cache/tauceti-review/data/TauCetiProject__TauCetiData"
+        for rel in (".git/objects/pack/pack-1.pack", ".git/HEAD", ".git/index"):
+            (clone / rel).parent.mkdir(parents=True, exist_ok=True)
+            (clone / rel).write_text("x")
+        for rel in ("records/rounds/1/a.json", "records/rounds/2/b.json", "records/runs/1/c.json", "README.md"):
+            (clone / rel).parent.mkdir(parents=True, exist_ok=True)
+            (clone / rel).write_text("{}")
+        outside = self.root / "outside"
+        outside.mkdir(exist_ok=True)
+        (outside / "keep.txt").write_text("keep")
+        if locked:
+            (clone / ".git" / retention.ARCHIVE_SYNC_LOCK).touch()  # a lock-aware sync ran here
+            retention.admission_lock(clone).touch()  # admitted by this worker release
+        if not (clone / "records" / "linked").is_symlink():
+            (clone / "records" / "linked").symlink_to(outside)
+        return clone
+
+    def tree_left(self, clone):
+        return sorted(str(p.relative_to(clone)) for p in clone.rglob("*") if not p.is_relative_to(clone / ".git"))
+
+    def trash_left(self, clone):
+        trash = clone / ".git" / retention.OLD_TREE
+        return sorted(trash.rglob("*")) if trash.exists() else []
+
+    def test_old_review_data_trees_move_aside_under_the_lock_then_go_a_slice_per_command(self):
+        clone = self._review_data_clone(locked=False)
+        total = len(self.tree_left(clone))
+        remove = retention.remove_review_data_trees
+        # No lock file: no lock-aware sync has used this clone, so it is left alone.
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=[]):
+            remove([self.cfg], report, allowance=retention.TreeRemoval(100))
+        self.assertTrue((clone / ".git/index").exists())
+        self.assertIn(f"{clone}: no lock-aware archive sync has used this clone yet", report["protected"])
+        self.assertFalse((clone / ".git" / retention.ARCHIVE_SYNC_LOCK).exists(), "never created here")
+        (clone / ".git" / retention.ARCHIVE_SYNC_LOCK).touch()
+        # A lock-aware engine synced, but no sync this worker release admits has run yet: an older
+        # release's process, which takes no lock, may still sync. Left alone.
+        with patch.object(live_use, "process_references", return_value=[]):
+            remove([self.cfg], retention.fresh_report(), allowance=retention.TreeRemoval(100))
+        self.assertTrue((clone / ".git/index").exists())
+        self.assertFalse(retention.admission_lock(clone).exists(), "never created here")
+        retention.admission_lock(clone).touch()
+        # In use: kept.
+        inventory = [("4242", None, "4242", [str(clone / "records/rounds/1/a.json")])]
+        with patch.object(live_use, "process_references", return_value=inventory):
+            remove([self.cfg], retention.fresh_report(), allowance=retention.TreeRemoval(100))
+        self.assertTrue((clone / ".git/index").exists())
+        # A dry run and a zero allowance touch nothing.
+        with patch.object(live_use, "process_references", return_value=[]):
+            remove([self.cfg], retention.fresh_report(), dry=True, allowance=retention.TreeRemoval(100))
+            remove([self.cfg], retention.fresh_report(), allowance=retention.TreeRemoval(0))
+        self.assertTrue((clone / ".git/index").exists())
+        self.assertEqual(len(self.tree_left(clone)), total)
+        # A slice: the whole tree and the index leave at once, then a few names of it go.
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=[]):
+            remove([self.cfg], report, allowance=retention.TreeRemoval(3))
+        self.assertFalse((clone / ".git/index").exists())
+        self.assertEqual(sorted(p.name for p in clone.iterdir()), [".git"], "no sync sees a half-removed tree")
+        self.assertEqual(report["review_data_tree_names"], 3)
+        self.assertNotIn("review_data_trees_removed", report)
+        self.assertEqual(len(self.trash_left(clone)), total - 3)
+        # The next command finishes it, even while an archive sync holds the lock; `.git` and
+        # anything a symlink points at stay.
+        report = retention.fresh_report()
+        with (clone / ".git" / retention.ARCHIVE_SYNC_LOCK).open("a+") as held:
+            retention.fcntl.flock(held, retention.fcntl.LOCK_EX)
+            with patch.object(live_use, "process_references", return_value=[]):
+                remove([self.cfg], report, allowance=retention.TreeRemoval(100))
+        self.assertEqual(report["review_data_trees_removed"], 1)
+        self.assertFalse((clone / ".git" / retention.OLD_TREE).exists())
+        self.assertEqual(sorted(p.name for p in clone.iterdir()), [".git"])
+        self.assertTrue((clone / ".git/objects/pack/pack-1.pack").is_file())
+        self.assertEqual((self.root / "outside" / "keep.txt").read_text(), "keep")
+        # Nothing left: later commands pass it by.
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=[]):
+            remove([self.cfg], report, allowance=retention.TreeRemoval(100))
+        self.assertNotIn("review_data_tree_names", report)
+        self.assertEqual(report["protected"], [])
+
+    def test_a_running_archive_sync_keeps_its_tree(self):
+        clone = self._review_data_clone()
+        with (clone / ".git" / retention.ARCHIVE_SYNC_LOCK).open("a+") as held:
+            retention.fcntl.flock(held, retention.fcntl.LOCK_EX)
+            report = retention.fresh_report()
+            with patch.object(live_use, "process_references", return_value=[]):
+                retention.remove_review_data_trees([self.cfg], report, allowance=retention.TreeRemoval(100))
+        self.assertTrue((clone / ".git/index").exists())
+        self.assertIn(f"{clone}: archive sync running", report["protected"])
+
+    def test_a_legacy_engine_sync_keeps_its_tree(self):
+        clone = self._review_data_clone()
+        with retention.admission_lock(clone).open("a") as held:
+            retention.fcntl.flock(held, retention.fcntl.LOCK_EX)
+            report = retention.fresh_report()
+            with patch.object(live_use, "process_references", return_value=[]):
+                retention.remove_review_data_trees([self.cfg], report, allowance=retention.TreeRemoval(100))
+        self.assertTrue((clone / ".git/index").exists())
+        self.assertIn(f"{clone}: archive sync running", report["protected"])
+
+    def test_review_data_tree_limit(self):
+        self.assertEqual(retention.review_data_tree_limit({}), retention.REVIEW_DATA_TREE_UNLINKS)
+        self.assertEqual(retention.review_data_tree_limit({"TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN": "0"}), 0)
+        for bad in ("-1", "many"):
+            self.assertEqual(
+                retention.review_data_tree_limit({"TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN": bad}),
+                retention.REVIEW_DATA_TREE_UNLINKS,
+            )
+        self.assertIn("TAUCETI_REVIEW_DATA_TREE_UNLINKS_PER_RUN", retention.COLLECTOR_ENV)
+
     def test_abandoned_review_limit(self):
         self.assertEqual(retention.abandoned_review_limit({}), retention.ABANDONED_REVIEW_PER_RUN)
         self.assertEqual(retention.abandoned_review_limit({"TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN": "0"}), 0)

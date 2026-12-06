@@ -69,6 +69,65 @@ class ReviewRuntime(unittest.TestCase):
                 review_runtime.resolve(SimpleNamespace(state=state))
                 self.assertEqual(os.environ["TAUCETI_SOURCE_BINDING"], "native")
 
+    def test_an_engine_ignoring_the_sync_lock_syncs_only_under_both_locks_with_a_tree(self):
+        import fcntl
+        import subprocess
+
+        def held(path):
+            with path.open("a") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            root = self.engine(state / "external")
+            with patch.dict(os.environ, {"HOME": str(state / "away"), "XDG_CACHE_HOME": str(state / "xdg")}):
+                os.environ.pop("TAUCETI_DATA_REPO", None)
+                clone = review_runtime.engine_data_clone()
+            self.assertEqual(clone, state / "xdg/tauceti-review/data/TauCetiProject__TauCetiData")
+            git = clone / ".git"
+            with review_runtime.sync_admission(root, clone) as (admitted, locks):
+                # No clone yet: the engine makes one, under the lock beside it.
+                self.assertTrue(admitted)
+                self.assertEqual(len(locks), 1)
+                self.assertTrue(held(review_runtime.admission_lock(clone)))
+                self.assertFalse(clone.exists())
+            git.mkdir(parents=True)
+            (git / "index").write_text("x")
+            with review_runtime.sync_admission(root, clone) as (admitted, locks):
+                self.assertTrue(admitted)
+                self.assertEqual(len(locks), 1)
+                self.assertTrue(held(review_runtime.admission_lock(clone)))
+                # The archive process inherits it: it outlives this worker should it die.
+                child = subprocess.Popen(["sleep", "30"], pass_fds=locks)
+            try:
+                self.assertTrue(held(review_runtime.admission_lock(clone)))
+            finally:
+                child.kill()
+                child.wait()
+            self.assertFalse((git / review_runtime.ARCHIVE_SYNC_LOCK).exists(), "never created here")
+            (git / "index").unlink()  # the tree was moved aside
+            with review_runtime.sync_admission(root, clone) as (admitted, _):
+                self.assertFalse(admitted)
+            # The lock protocol is the contract: an engine naming the lock needs no tree, and the
+            # worker never holds the lock such an engine takes itself.
+            (root / "runner/archive.py").write_text(f"SYNC_LOCK = {review_runtime.ARCHIVE_SYNC_LOCK!r}\n")
+            (git / review_runtime.ARCHIVE_SYNC_LOCK).touch()
+            with review_runtime.sync_admission(root, clone) as (admitted, locks):
+                self.assertTrue(admitted)
+                self.assertEqual(len(locks), 1)
+                self.assertFalse(held(git / review_runtime.ARCHIVE_SYNC_LOCK))
+
+    def test_the_engine_clone_path_follows_the_engine_even_for_an_empty_xdg_cache_home(self):
+        with patch.dict(os.environ, {"HOME": "/home/w", "XDG_CACHE_HOME": ""}):
+            os.environ.pop("TAUCETI_DATA_REPO", None)
+            self.assertEqual(
+                review_runtime.engine_data_clone(), Path("tauceti-review/data/TauCetiProject__TauCetiData")
+            )
+
     def test_invalid_configured_revision_is_rejected_before_fetch(self):
         with patch.dict(os.environ, {"TAUCETI_REVIEW_REF": "floating-branch"}), self.assertRaises(NoProgress):
             review_runtime.resolve(SimpleNamespace(state=Path("/unused")))
@@ -82,7 +141,7 @@ class ReviewRuntime(unittest.TestCase):
             record.write_text("{}")
             runtime = review_runtime.ReviewRuntime(root / "engine", "a" * 40)
             worker = SimpleNamespace(
-                cfg=SimpleNamespace(store_dir=root / "store", logdir=root / "logs"), review_runtime=runtime
+                cfg=SimpleNamespace(store_dir=root / "store", logdir=root / "logs", state=root), review_runtime=runtime
             )
             with (
                 patch("tauceti_worker.review_runtime.resolve", side_effect=AssertionError("engine resolved twice")),
@@ -95,8 +154,10 @@ class ReviewRuntime(unittest.TestCase):
                 ) as run,
             ):
                 self.assertEqual(work_units._sync_review_outbox(worker, 7), 1)
-            self.assertEqual(run.call_args.args[0][:2], runtime.command()[:2])
-            self.assertIn("--sync-only", run.call_args.args[0])
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[:3], [sys.executable, str(root / "engine/runner/archive.py"), "sync"])
+            self.assertEqual(argv[argv.index("--store") + 1], str(root / "store"))
+            self.assertIn("--data-dir", argv)
             environment.assert_called_once()
             self.assertTrue(record.exists())
 

@@ -2461,7 +2461,7 @@ def _sync_review_outbox(w: Worker, pr: int) -> int:
     archive_repo = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData")
     if not archive_repo:
         return 0
-    from .review_runtime import resolve
+    from .review_runtime import engine_data_clone, resolve, sync_admission
     from .worker_sources import shared_github_environment
 
     # Archive permissions belong to the archive's forge. A selected content
@@ -2474,11 +2474,23 @@ def _sync_review_outbox(w: Worker, pr: int) -> int:
             )
             return 0
         runtime = getattr(w, "review_runtime", None) or resolve(w.cfg)
-        argv = runtime.command(pr, "--sync-only", "--store", w.cfg.store_dir)
-        # Capture sync details; keep a diagnostic log on failure.
-        if os.environ.get("TAUCETI_STREAM"):
-            return subprocess.run(argv).returncode
-        p = subprocess.run(argv, capture_output=True, text=True)
+        # The engine's archive sync itself (what `--sync-only` runs), so the process writing the
+        # clone is the one that inherits the admission locks; the clone is where the engine would
+        # sync anyway, named so the locks guard it.
+        clone = engine_data_clone()
+        argv = runtime.archive_sync(w.cfg.store_dir, clone)
+        with sync_admission(runtime.directory, clone) as (admitted, locks):
+            if not admitted:
+                # This engine ignores the archive sync lock and the clone has no working tree left.
+                log(
+                    f"  review #{pr}: TauCetiData sync REFUSED: the review engine needs a working tree "
+                    f"this clone no longer has; records kept in {outbox}"
+                )
+                return 1
+            # Capture sync details; keep a diagnostic log on failure.
+            if os.environ.get("TAUCETI_STREAM"):
+                return subprocess.run(argv, pass_fds=locks).returncode
+            p = subprocess.run(argv, capture_output=True, text=True, pass_fds=locks)
     if p.returncode == 0:
         m = re.search(r"synced (\d+) file", (p.stdout or "") + (p.stderr or ""))
         log(f"  review #{pr}: synced {m.group(1) if m else '?'} record(s) to TauCetiData")
