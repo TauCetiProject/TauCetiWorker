@@ -89,12 +89,7 @@ COMMAND_LIMIT_VARIABLE = "TAUCETI_AGENT_COMMAND_LIMIT_SECONDS"
 # heredoc included, so a compound command that also builds is not limited: the cost of a wrong match is
 # only the limit.
 UNLIMITED_COMMANDS = re.compile(
-    # Lake's options are taken atomically, so a long run of them cannot backtrack exponentially.
-    r"(?<![\w./-])['\"]?lake['\"]?"
-    r"(?:\s+(?>-[dfK]\s+[^\s-]\S*|--(?:dir|file)\s+[^\s-]\S*|[-+]\S*))*"
-    r"\s+['\"]?build['\"]?(?=$|[\s;&|)<>])"
-    r"|\.tauceti-repair/(?:build|check)\b"
-    r"|(?<![\w.-])python3?\s+\S*/build(?=$|[\s;&|)<>'\"])"
+    r"\.tauceti-repair/(?:build|check)\b|(?<![\w.-])python3?\s+\S*/build(?=$|[\s;&|)<>'\"])"
 )
 
 
@@ -404,9 +399,34 @@ def run_limited(wrapped: list[str], env: dict, seconds: float, name: str, args: 
     return 128 - rc if rc < 0 else rc  # a signal's status as a shell reports it
 
 
+def _lake_build(segment: str) -> bool:
+    """Whether one simple command runs ``lake build``: a ``lake`` word, then ``build`` with no ``env`` or
+    ``lean`` between them (Lake's options, quoted or not, may come first)."""
+    try:
+        words = shlex.split(segment, comments=True)
+    except ValueError:
+        words = segment.split()
+    seen = False
+    for word in words:
+        word = word.strip("'\"")
+        if word == "lake" or word.endswith("/lake"):
+            seen = True
+        elif seen and word in LAKE_ELABORATIONS:
+            seen = False
+        elif seen and word == "build":
+            return True
+    return False
+
+
 def unlimited(command: str) -> bool:
-    """Whether a command line builds (``UNLIMITED_COMMANDS``), so the command limit leaves it alone."""
-    return bool(UNLIMITED_COMMANDS.search(command))
+    """Whether a command line builds or waits for a build (``UNLIMITED_COMMANDS``, or ``lake build`` in
+    any of its simple commands), so the command limit leaves it alone. Linear in the line's length."""
+    if UNLIMITED_COMMANDS.search(command):
+        return True
+    if "lake" not in command or "build" not in command:
+        return False
+    command = re.sub(r"[<>]", " ", command.replace("\\\n", " "))  # `build>log` is `build`, then a redirect
+    return any(_lake_build(segment) for segment in re.split(r"[;&|\n()]", command))
 
 
 def command_limit(value: str | None) -> float | None:
@@ -490,11 +510,30 @@ def _alive(pid: int, started: int) -> bool:
 
 
 def _signal(pid: int, started: int, signum: int) -> None:
-    if _alive(pid, started):
-        try:
+    """Signal ``pid`` only if it is still the process that started at ``started``: through a pidfd opened
+    before the check where there is one, so a pid reused after the check is never signalled."""
+    import signal
+
+    try:
+        fd = _pidfd(pid)
+    except OSError:
+        return  # gone
+    try:
+        if not _alive(pid, started):
+            return
+        if fd is None:
             os.kill(pid, signum)
-        except OSError:
-            pass
+        elif hasattr(signal, "pidfd_send_signal"):
+            signal.pidfd_send_signal(fd, signum)
+        else:
+            import ctypes
+
+            ctypes.CDLL(None, use_errno=True).syscall(424, fd, signum, None, 0)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _freeze(shell: int, since: int) -> dict[int, int]:
@@ -534,9 +573,19 @@ def stop_command(shell: int, since: int, seconds: float) -> None:
     the shell's stderr while the shell is still frozen, and the shell is killed last."""
     import signal
 
-    if os.getppid() != shell:
+    if os.getppid() != shell:  # the shell exited at the limit: what it left is swept all the same
+        _kill_all(shell, since, _freeze(shell, since))
         return
     _signal(shell, since, signal.SIGSTOP)
+    try:
+        _stop_frozen(shell, since, seconds)
+    finally:  # never leave the shell stopped, whatever failed
+        _signal(shell, since, signal.SIGKILL)
+
+
+def _stop_frozen(shell: int, since: int, seconds: float) -> None:
+    import signal
+
     frozen = _freeze(shell, since)
     others = {pid: start for pid, start in frozen.items() if pid != shell}
     for pid, start in others.items():
@@ -574,13 +623,14 @@ def _pidfd(pid: int) -> int | None:
         import ctypes
         import platform
 
-        number = {"x86_64": 434, "aarch64": 434}.get(platform.machine())
-        if number is None:
+        if platform.machine() not in ("x86_64", "aarch64"):  # where pidfd_open is 434, pidfd_send_signal 424
             return None
         libc = ctypes.CDLL(None, use_errno=True)
-        fd = libc.syscall(number, pid, 0)
+        fd = libc.syscall(434, pid, 0)
     except (OSError, AttributeError):
         return None
+    if fd < 0 and ctypes.get_errno() == 3:  # ESRCH: the process is gone
+        raise ProcessLookupError(pid)
     return fd if fd >= 0 else None
 
 
@@ -624,7 +674,11 @@ def watch_main(argv: list[str]) -> int:
             _stop_leftovers(shell, 0, deadline)
             return 0
         since = _start(fields)
-        if _wait_for_exit(shell, since, seconds):
+        try:
+            exited = _wait_for_exit(shell, since, max(0.0, deadline - time.monotonic()))
+        except ProcessLookupError:
+            exited = True
+        if exited:
             _stop_leftovers(shell, since, deadline)
             return 0
     except (IndexError, ValueError, OSError):

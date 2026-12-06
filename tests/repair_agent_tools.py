@@ -510,6 +510,10 @@ class CommandLimit(Fixture):
             "lake +leanprover/lean4:v4.37.0 build X",
             "lake -d sub build",
             "lake --dir sub build",
+            "lake --log-level info build",
+            'lake -d "/tmp/review worktree" build',
+            "lake \\\n  build TauCeti.A",
+            "cd /w && /home/u/.elan/bin/lake build X",
             "nice lake -R build",
             ".tauceti-repair/build TauCeti.A --dependents",
             ".tauceti-repair/build",
@@ -532,6 +536,9 @@ class CommandLimit(Fixture):
             "sleep 600; tail .lake/b2.log",
             "make-lake build",
             "lake builder",
+            "lake env lean build.lean; echo build",
+            "lake env lean -o .lake/build/x.olean T.lean",
+            "echo lake; build",
             "find TauCeti -name '*.lean' | xargs grep -l x",
             "git log -S name",
         ):
@@ -539,7 +546,8 @@ class CommandLimit(Fixture):
 
     def test_classification_is_linear(self):
         started = time.monotonic()
-        self.assertFalse(repair_agent_tools.unlimited("lake " + "-d " * 5000 + "env lean T.lean"))
+        self.assertFalse(repair_agent_tools.unlimited("lake " + "-d " * 40000 + "env lean T.lean"))
+        self.assertFalse(repair_agent_tools.unlimited("lake -d " * 20000 + "x"))
         self.assertLess(time.monotonic() - started, 2)
 
     def test_the_limit_is_read_fail_open(self):

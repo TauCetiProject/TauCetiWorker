@@ -680,20 +680,24 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    that started after it (Claude Code and Codex start each command's shell as a session leader, so an
    orphaned grandchild or a background job stays in it). At the limit the watch freezes all of that
    (the shell first, and only while it is still the watch's parent, so its pid cannot have been
-   reused), SIGKILLs everything but the shell, appends a message to the shell's stderr telling the
+   reused; every signal goes through a pidfd checked against the process's start time),
+   SIGKILLs everything but the shell, appends a message to the shell's stderr telling the
    agent not to rerun the command but to narrow it (with the import queries below), and kills the
    shell last, so nothing writes after the message and the agent sees status 137. A command whose
    shell exits within the limit but leaves a background job in its session has the job killed at the
    same limit. Whatever the program, Python, a shell loop, `find`, `grep -r` or `lake env lean`, it is
    limited. A command line that builds or waits for a build is not (`repair_agent_tools.unlimited`:
-   `lake build` after Lake's options and quotes, anything naming `.tauceti-repair/build*` or
+   a simple command with a `lake` word followed by `build` and no `env` or `lean` between, whatever
+   Lake's options, quoting, redirections or line continuations, anything naming `.tauceti-repair/build*` or
    `.tauceti-repair/check*`, which covers the scoped build, `check`, `check-findings` and waiting out
    the worker's streamed build on `build.lock` or `build.log`, and the parallel groups'
    `python3 <tools>/build`), anywhere in the line, a comment or heredoc included, so a compound command
    that also builds runs unlimited. The worker's own builds and checks never source the guard. The
    watch holds none of the command's output, waits on a pidfd (polling each second where the worker's
    Python has none), and leaves the command unlimited on any error or a value it cannot read. What it
-   does not cover: a shell other than bash (Codex can be told to run one), and a harness whose stderr
+   does not cover: a shell other than bash (Codex can be told to run one), a process that starts its
+   own session and whose parent exits (it has left both the tree and the session; only a cgroup would
+   hold it), and a harness whose stderr
    is a socket, which `/proc/<pid>/fd/2` cannot reopen, so the message is lost though the command is
    still stopped. Task 2046's first turn (batch 1551's prepare, 6 December) spent 24, 20 and 15 minutes in
    three Python scripts under `.lake/scratch` that walked the whole library's import closures, the last
