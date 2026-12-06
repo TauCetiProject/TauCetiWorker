@@ -170,6 +170,7 @@ RUN_STDLIB=(
   local_axioms.py
   verification.py
   verification_audit.py
+  verification_lazy.py
   ledger_blocking.py
   loop_sigterm.py
   graceful_restart.py
