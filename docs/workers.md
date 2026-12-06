@@ -672,8 +672,9 @@ cleanup report's `abandoned_review_work` field counts the directories trimmed.
 Each worker's TauCetiData clone (`<worker home>/.cache/tauceti-review/data/TauCetiProject__TauCetiData`)
 kept a working tree of about 255k files until the review engine's archive sync stopped checking one
 out (TauCetiReview #277); new clones have none. Once a lock-aware archive sync has used a clone (it
-creates `.git/tauceti-archive-sync.lock`; nothing else does), the cleanup command removes the old
-tree. Holding that lock without waiting, and only while no process references the clone and nothing
+creates `.git/tauceti-archive-sync.lock`; nothing else does) and a worker release that admits every
+sync has run one there (it creates the admission lock below; older releases do not), the cleanup
+command removes the old tree. Holding that lock without waiting, and only while no process references the clone and nothing
 is mounted in it, it unlinks `.git/index` (so no sync checks the tree out again) and renames each
 top-level entry except `.git` into `.git/tauceti-old-tree`, which no sync reads. It then removes
 that directory deepest first, never through a symlink, at most 200,000 names per command

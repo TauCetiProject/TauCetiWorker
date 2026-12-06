@@ -556,7 +556,9 @@ def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allow
             tree = index.exists() or any(p.name != ".git" for p in clone.iterdir())
             if not tree and not os.path.lexists(trash):
                 continue  # Already without a working tree.
-            if tree and not (clone / ".git" / ARCHIVE_SYNC_LOCK).is_file():
+            # Both locks exist only once a lock-aware engine has synced here and a worker release that
+            # admits every sync has run one: an older release's processes, which take neither, are gone.
+            if tree and not ((clone / ".git" / ARCHIVE_SYNC_LOCK).is_file() and admission_lock(clone).is_file()):
                 note(report, "protected", f"{clone}: no lock-aware archive sync has used this clone yet")
                 continue
             mounts = mount_points()
@@ -577,7 +579,7 @@ def remove_review_data_trees(configs, report, *, dry=False, deadline=None, allow
                 try:
                     with (
                         sync_lock(clone / ".git" / ARCHIVE_SYNC_LOCK),
-                        sync_lock(admission_lock(clone), create=True),
+                        sync_lock(admission_lock(clone)),
                     ):
                         if references.users(clone, after=time.monotonic()):
                             note(report, "protected", f"{clone}: in use")

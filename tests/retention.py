@@ -1083,6 +1083,7 @@ class Retention(unittest.TestCase):
         (outside / "keep.txt").write_text("keep")
         if locked:
             (clone / ".git" / retention.ARCHIVE_SYNC_LOCK).touch()  # a lock-aware sync ran here
+            retention.admission_lock(clone).touch()  # admitted by this worker release
         if not (clone / "records" / "linked").is_symlink():
             (clone / "records" / "linked").symlink_to(outside)
         return clone
@@ -1106,6 +1107,13 @@ class Retention(unittest.TestCase):
         self.assertIn(f"{clone}: no lock-aware archive sync has used this clone yet", report["protected"])
         self.assertFalse((clone / ".git" / retention.ARCHIVE_SYNC_LOCK).exists(), "never created here")
         (clone / ".git" / retention.ARCHIVE_SYNC_LOCK).touch()
+        # A lock-aware engine synced, but no sync this worker release admits has run yet: an older
+        # release's process, which takes no lock, may still sync. Left alone.
+        with patch.object(live_use, "process_references", return_value=[]):
+            remove([self.cfg], retention.fresh_report(), allowance=retention.TreeRemoval(100))
+        self.assertTrue((clone / ".git/index").exists())
+        self.assertFalse(retention.admission_lock(clone).exists(), "never created here")
+        retention.admission_lock(clone).touch()
         # In use: kept.
         inventory = [("4242", None, "4242", [str(clone / "records/rounds/1/a.json")])]
         with patch.object(live_use, "process_references", return_value=inventory):
