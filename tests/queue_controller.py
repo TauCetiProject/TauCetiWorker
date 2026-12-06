@@ -426,6 +426,51 @@ class Verdicts(ControllerCase):
         self.assertEqual(finding["kind"], "status")
         self.assertEqual(len(self.github.dispatches), 1, "source errors must not consume infrastructure retries")
 
+    def test_unlocated_repair_findings_are_read_again_once_per_parser_revision(self):
+        # Batch 1560: the log's only failure was a line `parse_log` could not read then, so the repair
+        # task's findings named no module. A controller whose parser reads it replaces them.
+        finalizer = diagnostics.infrastructure_findings(
+            {"conclusion": "failure"}, [{"name": "pr-build / finalize-merge-group-build", "conclusion": "failure"}]
+        )
+        self.github.ci_policy = lambda *_: ("fail", finalizer)
+        self.approve(101, {"A.lean": "a\n"})
+        self.controller.tick()
+        head = self.controller.store.row("batches", {"state": "head"})
+        self.github.complete_runs()
+        self.controller.tick()
+        task = self.controller.store.row("tasks", {"batch_id": head["id"], "state": "open"})
+        self.assertFalse(diagnostics.located(json.loads(task["diagnostics"])))
+        context = {"kind": "admission_predictions", "records": [], "message": "context"}
+        self.controller.store.update(
+            "tasks", {"id": task["id"]}, diagnostics=json.dumps([*json.loads(task["diagnostics"]), context])
+        )
+        # The pass that created the task already read its run once, finding nothing new.
+        self.assertEqual(
+            self.controller._state("diagnostics_refreshed"), {str(task["id"]): {"revision": 1, "read": True}}
+        )
+        reads = [c for c in self.github.calls if c[0] == "read_run"]
+        self.controller.tick()
+        self.assertEqual(len([c for c in self.github.calls if c[0] == "read_run"]), len(reads))
+        source = diagnostics.parse_log(
+            ["pr/TauCeti/A/B.lean:166: forbidden library source token(s): macro; move tooling to scripts/"]
+        )
+        self.github.runs[-1].diagnostics = [*source, *finalizer]
+        self.controller.tick()
+        self.assertEqual(
+            len([c for c in self.github.calls if c[0] == "read_run"]), len(reads), "once per parser revision"
+        )
+        state = self.controller._state("diagnostics_refreshed")
+        self.controller._set_state(
+            "diagnostics_refreshed", {k: dict(v, revision=0) for k, v in state.items()}
+        )  # an older parser's record
+        self.controller.tick()
+        task = self.controller.store.row("tasks", {"id": task["id"]})
+        self.assertEqual(task["state"], "open")
+        self.assertEqual(json.loads(task["diagnostics"]), [*source, context])
+        self.assertEqual(json.loads(self.attempt(head)["diagnostics"]), source)
+        self.controller.tick()
+        self.assertEqual(len([c for c in self.github.calls if c[0] == "read_run"]), len(reads) + 1)
+
     def test_incomplete_sandboxed_build_with_failed_finalizer_is_infrastructure(self):
         # The `sandboxed-build` runner was OOM-killed before its report step (attempt 278): the
         # finalizer posts a bound failed `build` saying the build did not complete, then exits 1.
