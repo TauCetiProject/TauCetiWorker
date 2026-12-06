@@ -37,17 +37,20 @@ def tree_entry(clone: str | os.PathLike[str], commit: str, path: str) -> str | N
     """`<mode> <type> <object>` of `path` at `commit`, or None when the commit lacks it. The path is
     literal, never a pathspec; an unreadable tree raises `chain.ChainError`."""
     key = (commit, path)
-    if key not in _ENTRIES:
-        out = chain.git(clone, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", path)
-        found = None
-        for record in out.split("\0"):
-            meta, _, name = record.partition("\t")
-            if name == path:
-                found = meta
-        if len(_ENTRIES) >= _ENTRIES_LIMIT:
-            _ENTRIES.clear()
-        _ENTRIES[key] = found
-    return _ENTRIES[key]
+    missing = object()
+    cached = _ENTRIES.get(key, missing)
+    if cached is not missing:
+        return cached  # type: ignore[return-value]
+    out = chain.git(clone, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", path)
+    found = None
+    for record in out.split("\0"):
+        meta, _, name = record.partition("\t")
+        if name == path:
+            found = meta
+    if len(_ENTRIES) >= _ENTRIES_LIMIT:
+        _ENTRIES.clear()
+    _ENTRIES[key] = found
+    return found
 
 
 def violations(

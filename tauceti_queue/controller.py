@@ -2885,12 +2885,19 @@ class Controller:
                     for m in edited_no_repair
                 ]
                 return reject("no-repair-edited", violations)
+            scope_supported = True
             if (
                 self.mixed is not None
                 and self.mixed.mode == "admit"
                 and self._candidate_coordinator(batch_id=batch["id"]) is not None
-                and not self._scope_supported(task["onto"], tip_sha, self._batch_grants(batch))
             ):
+                try:
+                    scope_supported = self._scope_supported(task["onto"], tip_sha, self._batch_grants(batch))
+                except chain.ChainError as error:
+                    # Unknown rather than refused: the worker may submit the same tip again.
+                    self.log.warning("scope of task %s submission %s could not be read: %s", task_id, tip_sha, error)
+                    return reject("scope-unavailable")
+            if not scope_supported:
                 # Source-candidate CI would refuse this chain's scope, and promotion would refuse it too
                 # (`MixedCandidateCI.verify_promotion`), holding the head: refuse it here instead.
                 self._count("chain_validation_failures")
@@ -3951,12 +3958,9 @@ class Controller:
 
     def _scope_supported(self, base: str, tip: str, grants: dict[tuple[str, str], frozenset[str]]) -> bool:
         """Whether source-candidate CI's scope check accepts `base..tip`: no path outside the native path
-        policy, or each such change made by a member holding a grant (`scope_grants.violations`)."""
-        try:
-            problems = self.mixed.scope_violations(base, tip, grants)
-        except chain.ChainError as error:
-            self.log.warning("source-candidate scope of %s..%s could not be read: %s", base[:12], tip[:12], error)
-            return False
+        policy, or each such change made by a member holding a grant (`scope_grants.violations`). Raises
+        `chain.ChainError` when that cannot be read, which callers treat as unknown, never as refused."""
+        problems = self.mixed.scope_violations(base, tip, grants)  # ChainError: unknown, the caller retries
         if problems:
             self.log.info("source-candidate scope refuses %s..%s: %s", base[:12], tip[:12], "; ".join(problems[:3]))
         return not problems
