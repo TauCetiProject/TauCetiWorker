@@ -291,7 +291,7 @@ launch = {
 }
 started = time.time()
 with calls.open("a") as handle:
-    handle.write(json.dumps({"call": call, "agent": agent, "mode": mode, "resume": resume, "started": started, "argv": args[:1] + [a for a in args[1:] if a != prompt], "prompt": prompt, "prompt_via": prompt_via, "prompt_chars": len(prompt), "cwd": os.getcwd(), "launch": launch, "env": {k: os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_TOKEN", "TAUCETI_QUEUE_TOKEN", "GIT_CONFIG_VALUE_0", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "TAUCETI_CLAUDE_BILLING", "BASH_MAX_TIMEOUT_MS", "TAUCETI_SHELL_LIMIT_SECONDS", "TAUCETI_AGENT_LEAN_LIMIT_SECONDS", "LAKE_CACHE_KEY", "TAUCETI_PR_CACHE_MISS", "TAUCETI_PR_CACHE_INSTALLED", "TAUCETI_REPAIR_LEAN_JOBS")}, "claude_credentials": bool(config_dir) and os.path.exists(os.path.join(config_dir, ".credentials.json")), "codex_credentials": bool(codex_home) and os.path.exists(os.path.join(codex_home, "auth.json"))}) + "\n")
+    handle.write(json.dumps({"call": call, "agent": agent, "mode": mode, "resume": resume, "started": started, "argv": args[:1] + [a for a in args[1:] if a != prompt], "prompt": prompt, "prompt_via": prompt_via, "prompt_chars": len(prompt), "cwd": os.getcwd(), "launch": launch, "env": {k: os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_TOKEN", "TAUCETI_QUEUE_TOKEN", "GIT_CONFIG_VALUE_0", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "TAUCETI_CLAUDE_BILLING", "BASH_MAX_TIMEOUT_MS", "TAUCETI_SHELL_LIMIT_SECONDS", "TAUCETI_AGENT_LEAN_LIMIT_SECONDS", "TAUCETI_AGENT_COMMAND_LIMIT_SECONDS", "LAKE_CACHE_KEY", "TAUCETI_PR_CACHE_MISS", "TAUCETI_PR_CACHE_INSTALLED", "TAUCETI_REPAIR_LEAN_JOBS")}, "claude_credentials": bool(config_dir) and os.path.exists(os.path.join(config_dir, ".credentials.json")), "codex_credentials": bool(codex_home) and os.path.exists(os.path.join(codex_home, "auth.json"))}) + "\n")
 fcntl.flock(call_lock, fcntl.LOCK_UN)
 call_lock.close()
 session = ("sess-" if agent == "claude" else "thread-") + str(call)
@@ -7641,6 +7641,32 @@ class WorkerAudits(Fixture):
         outcome = repair_task.claim_and_run(cfg, self.client(cfg))
         self.assertEqual(outcome["status"], "adopted", outcome)
         self.assertEqual(self.agent_calls()[-1]["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"], "0.5")
+
+    def test_every_turn_limits_the_agents_commands_other_than_builds(self):
+        """Task 2046's agent spent 24, 20 and 15 minutes of its first turn in Python scans of the whole
+        library's imports. Every turn gets the command limit, and the prompt names it with the cheap
+        import queries."""
+        self.service.tasks[1]["kind"] = "prepare"
+        self.simp_nf_finding()
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        calls = self.agent_calls()
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertEqual(call["env"]["TAUCETI_AGENT_COMMAND_LIMIT_SECONDS"], str(repair.COMMAND_LIMIT_SECONDS))
+        sentence = repair.command_limit_sentence(repair.COMMAND_LIMIT_SECONDS)
+        self.assertIn(sentence.strip(), calls[0]["prompt"])
+        self.assertIn("kills any other command after 10 minutes", calls[0]["prompt"])
+        self.assertIn("lake query +Module.Name:transImports", calls[0]["prompt"])
+
+    def test_a_zero_command_limit_leaves_every_command_unlimited(self):
+        cfg = self.config(command_limit=0)
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertIn(outcome["status"], ("adopted", "failed"), outcome)
+        for call in self.agent_calls():
+            self.assertIsNone(call["env"]["TAUCETI_AGENT_COMMAND_LIMIT_SECONDS"])
+            self.assertNotIn("kills any other command", call["prompt"])
 
     def test_only_a_built_chain_failing_on_lint_or_audit_is_a_built_fix(self):
         built = repair_task.built_lint_or_audit_failure
