@@ -444,29 +444,32 @@ class Verdicts(ControllerCase):
         self.controller.store.update(
             "tasks", {"id": task["id"]}, diagnostics=json.dumps([*json.loads(task["diagnostics"]), context])
         )
+        # The pass that created the task already read its run once, finding nothing new.
+        self.assertEqual(
+            self.controller._state("diagnostics_refreshed"), {str(task["id"]): {"revision": 1, "read": True}}
+        )
         reads = [c for c in self.github.calls if c[0] == "read_run"]
         self.controller.tick()
-        self.assertEqual(len([c for c in self.github.calls if c[0] == "read_run"]), len(reads) + 1)
-        self.assertFalse(
-            diagnostics.located(json.loads(self.controller.store.row("tasks", {"id": task["id"]})["diagnostics"]))
-        )
+        self.assertEqual(len([c for c in self.github.calls if c[0] == "read_run"]), len(reads))
         source = diagnostics.parse_log(
             ["pr/TauCeti/A/B.lean:166: forbidden library source token(s): macro; move tooling to scripts/"]
         )
         self.github.runs[-1].diagnostics = [*source, *finalizer]
         self.controller.tick()
         self.assertEqual(
-            len([c for c in self.github.calls if c[0] == "read_run"]), len(reads) + 1, "once per parser revision"
+            len([c for c in self.github.calls if c[0] == "read_run"]), len(reads), "once per parser revision"
         )
         state = self.controller._state("diagnostics_refreshed")
-        self.controller._set_state("diagnostics_refreshed", {k: 0 for k in state})  # an older parser's record
+        self.controller._set_state(
+            "diagnostics_refreshed", {k: dict(v, revision=0) for k, v in state.items()}
+        )  # an older parser's record
         self.controller.tick()
         task = self.controller.store.row("tasks", {"id": task["id"]})
         self.assertEqual(task["state"], "open")
         self.assertEqual(json.loads(task["diagnostics"]), [*source, context])
         self.assertEqual(json.loads(self.attempt(head)["diagnostics"]), source)
         self.controller.tick()
-        self.assertEqual(len([c for c in self.github.calls if c[0] == "read_run"]), len(reads) + 2)
+        self.assertEqual(len([c for c in self.github.calls if c[0] == "read_run"]), len(reads) + 1)
 
     def test_incomplete_sandboxed_build_with_failed_finalizer_is_infrastructure(self):
         # The `sandboxed-build` runner was OOM-killed before its report step (attempt 278): the

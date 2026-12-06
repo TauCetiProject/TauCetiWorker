@@ -474,6 +474,9 @@ PRE_REBASE_USABLE = (PRE_REBASE_CLEAN, PRE_REBASE_ADOPTED)
 OUTCOME_PENDING = "pending"
 OUTCOME_PASS = "pass"
 OUTCOME_SOURCE_FAILURE = "source-failure"
+# `_refresh_unlocated_diagnostics`: a failed read of a run's log is retried this often, this many times.
+DIAGNOSTICS_REFRESH_RETRY_SECONDS = 300
+DIAGNOSTICS_REFRESH_TRIES = 3
 OUTCOME_INFRASTRUCTURE = "infrastructure"
 OUTCOME_SUPERSEDED = "superseded"
 # `ci_attempts.outcome_detail` prefix of a closed attempt that a re-adoption of an older attempt of the
@@ -4478,7 +4481,6 @@ class Controller:
         self._follow_anticipated(now)
         self._recheck_missing_sources(now)
         self._hand_off_missing_sources(now)
-        self._refresh_unlocated_diagnostics(now)
         hold = self._state("inference_hold")
         if hold:
             self._reasons.append(f"inference hold since {hold['since']:.0f}: {hold['last_error']}")
@@ -4503,6 +4505,9 @@ class Controller:
         ):
             offer()
             step(now)
+        offer()
+        # Last: an optional log read must not delay the head's reconciliation.
+        self._refresh_unlocated_diagnostics(now)
         offer()
         self._drain_outbox(self.clock())
         self._set_state("last_tick_at", now)
@@ -12020,9 +12025,12 @@ class Controller:
 
         The findings are parsed once, when the run completes; a log `diagnostics.parse_log` could not
         read then leaves the task's repair without a module to fix. Once per task and parser revision
-        (`diagnostics.PARSER_REVISION`), at most one run per pass, the run is read again; when it now
-        yields a finding that names a module, the attempt's and the task's findings are replaced,
-        keeping the task's own context (admission predictions and the like)."""
+        (`diagnostics.PARSER_REVISION`), at most one run per pass, the run is read again (a verified
+        source CI attempt through its coordinator's `observe`, which reads the log only for a verified
+        failure; any other through `read_run`). When it now yields a finding that names a module, the
+        attempt's and the task's findings are replaced, keeping the task's own context (admission
+        predictions and the like). A failed read is retried after `DIAGNOSTICS_REFRESH_RETRY_SECONDS`,
+        at most `DIAGNOSTICS_REFRESH_TRIES` times."""
         done = dict(self._state("diagnostics_refreshed", {}) or {})
         open_tasks = self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN, "kind": TASK_REPAIR})
         open_ids = {str(t["id"]) for t in open_tasks}
@@ -12030,7 +12038,18 @@ class Controller:
             done = {k: v for k, v in done.items() if k in open_ids}
             self._set_state("diagnostics_refreshed", done)
         for task in open_tasks:
-            if done.get(str(task["id"])) == diagnostics.PARSER_REVISION or task["ci_attempt_id"] is None:
+            record = done.get(str(task["id"]))
+            record = (
+                record if isinstance(record, dict) and record.get("revision") == diagnostics.PARSER_REVISION else None
+            )
+            if (
+                task["ci_attempt_id"] is None
+                or (
+                    record is not None
+                    and (record.get("read") or record.get("failures", 0) >= DIAGNOSTICS_REFRESH_TRIES)
+                )
+                or (record is not None and now < record.get("retry_at", 0))
+            ):
                 continue
             stored = loads(task["diagnostics"], [])
             attempt = self.store.row("ci_attempts", {"id": task["ci_attempt_id"]})
@@ -12041,18 +12060,31 @@ class Controller:
                 or not attempt["run_id"]
             ):
                 continue
-            done[str(task["id"])] = diagnostics.PARSER_REVISION
-            self._set_state("diagnostics_refreshed", done)
             try:
                 with self._lock.unlocked():
-                    run = self._read_run(attempt["run_id"], with_jobs=True)
+                    coordinator = self._candidate_coordinator(attempt_id=attempt["id"])
+                    if coordinator is not None:
+                        observation = coordinator.observe(attempt["id"])
+                        verified = (observation.result or {}).get("classification")
+                        run = observation.run if verified in ("source_failure", "policy_failure") else None
+                    else:
+                        run = self._read_run(attempt["run_id"], with_jobs=True)
             except Exception as error:  # noqa: BLE001 - context only; the task keeps its findings
+                failures = (record or {}).get("failures", 0) + 1
+                done[str(task["id"])] = {
+                    "revision": diagnostics.PARSER_REVISION,
+                    "failures": failures,
+                    "retry_at": now + DIAGNOSTICS_REFRESH_RETRY_SECONDS,
+                }
+                self._set_state("diagnostics_refreshed", done)
                 self._reasons.append(f"task {task['id']}: run {attempt['run_id']} not read again: {error}")
                 return
+            done[str(task["id"])] = {"revision": diagnostics.PARSER_REVISION, "read": True}
+            self._set_state("diagnostics_refreshed", done)
+            identity = (str(attempt["run_id"]), int(attempt["run_attempt"] or 1))
             if (
                 run is None
-                or (str(run.run_id), int(run.attempt or 1))
-                != (str(attempt["run_id"]), int(attempt["run_attempt"] or 1))
+                or (str(run.run_id), int(run.attempt or 1)) != identity
                 or not diagnostics.located(run.diagnostics)
             ):
                 return
@@ -12063,8 +12095,11 @@ class Controller:
                 if (
                     current is None
                     or current["state"] != TASK_OPEN
+                    or current["ci_attempt_id"] != attempt["id"]
                     or current["diagnostics"] != task["diagnostics"]
                     or observed is None
+                    or observed["outcome"] != OUTCOME_SOURCE_FAILURE
+                    or (str(observed["run_id"]), int(observed["run_attempt"] or 1)) != identity
                     or observed["diagnostics"] != attempt["diagnostics"]
                 ):
                     return
