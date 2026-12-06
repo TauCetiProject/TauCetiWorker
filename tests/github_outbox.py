@@ -474,6 +474,44 @@ with (
     assert value["status"] == "rejected" and value["retry_at"] >= time.time() + 295
     assert not getattr(rejected, "github_permanent_failure", False)
 
+# With the switch off, recovery drops a retained contest-claim reaction and still sends the rest.
+with (
+    tempfile.TemporaryDirectory() as tmp,
+    patch.dict(os.environ, {"TAUCETI_GITHUB_SHARED_DIR": tmp, "GH_TOKEN": "switch-fixture", "TAUCETI_WORKER_ID": "w"}),
+):
+    switched = {
+        "TAUCETI_REACTIONS": [
+            "gh",
+            "api",
+            "-X",
+            "POST",
+            "/repos/org/repo/pulls/comments/5/reactions",
+            "-f",
+            "content=eyes",
+        ],
+    }
+    unrelated = ["gh", "pr", "comment", "8", "--repo", "org/repo", "--body", "paid review"]
+
+    def seed():
+        paths = {}
+        for name, argv in [*switched.items(), ("unrelated", unrelated)]:
+            paths[name] = outbox.prepare(argv, dict(os.environ), tmp)
+            outbox.finish(paths[name], subprocess.CompletedProcess(argv, 1, "", "rate limit"), before_request=True)
+            value = json.loads(paths[name].read_text())
+            assert value["status"] == "rejected"
+            tr.atomic(paths[name], {**value, "retry_at": 0})
+        return paths
+
+    for off in ({}, {"TAUCETI_REACTIONS": "0"}):
+        paths = seed()
+        with patch.object(
+            tr, "execute", side_effect=lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "{}", "")
+        ) as sent:
+            assert outbox.drain({**os.environ, **off}) == []
+        out = [call.args[0][1:] for call in sent.call_args_list]
+        kept = [argv[1:] for name, argv in switched.items() if name.split()[0] not in off]
+        assert sorted(map(json.dumps, out)) == sorted(map(json.dumps, [*kept, unrelated[1:]])), (off, out)
+        assert not any(p.exists() for p in paths.values())
 # A description edit whose acknowledgement was lost is settled from the live description, so its PR
 # does not wait for manual recovery. A fix round that answers a quality-pass finding makes this edit.
 with (
