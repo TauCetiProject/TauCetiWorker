@@ -737,7 +737,7 @@ class Findings(RoundFixture, unittest.TestCase):
             "how it covers the whole section": self.evidence(coverage=""),
             "names no full commit": self.evidence(revision="main"),
             "is not a pull request of the content repository (https://github.com/TauCetiProject/TauCeti/pull/41": (
-                self.evidence(pulls=["https://github.com/leanprover-community/mathlib4/pull/41"])
+                self.evidence(pulls=["https://github.com/example/other/pull/41"])
             ),
             "is not on the content base": self.evidence(revision="b" * 40, pulls=[]),
         }
