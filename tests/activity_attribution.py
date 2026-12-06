@@ -339,7 +339,8 @@ class AttributionTests(unittest.TestCase):
         expected = {n: self.archive_count(n) for n in (1, 2)}
         self.treeless_archive()
         archive = self.root / "archive"
-        self.git_archive("worktree", "add", "-q", "--detach", str(self.root / "linked"), "HEAD")
+        # On a branch: its ref lives in the common Git directory, not the worktree's own.
+        self.git_archive("worktree", "add", "-q", "-b", "linked", str(self.root / "linked"), "HEAD")
         (self.root / "linked" / "records" / "rounds" / "1" / "round-0.json").unlink()  # an edited checkout
         git = attr.git_dir(self.root / "linked")
         (git / "FETCH_HEAD").write_text((archive / ".git" / "FETCH_HEAD").read_text())
@@ -352,6 +353,29 @@ class AttributionTests(unittest.TestCase):
         with patch.object(attr, "read_record", side_effect=AssertionError("read a file")):
             attr.prepare_reviews(self.db, self.now + 301)
         self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
+
+    def test_a_clone_mid_sync_never_lets_an_outbox_stand_for_the_archive(self):
+        self.example()
+        self.treeless_archive()
+        self.prepare()
+        expected = {n: self.archive_count(n) for n in (1, 2)}
+        outbox = self.root / "outbox"
+        (outbox / "records" / "rounds").mkdir(parents=True)
+        self.db.execute("INSERT INTO review_archives VALUES (?,0)", (str(outbox),))
+        (self.root / "archive" / ".git" / "FETCH_HEAD").write_text("1" * 40 + "\tbranch main\n")
+        self.db.execute("UPDATE review_archive_checks SET checked=0")
+        attr.prepare_reviews(self.db, self.now + 301)
+        self.assertEqual({n: self.archive_count(n) for n in (1, 2)}, expected)
+
+    def test_file_based_checks_are_verified_once_against_git(self):
+        self.example()
+        self.prepare()
+        self.db.execute("UPDATE review_archive_checks SET checked=1e99")
+        attr.install(self.db)
+        self.assertEqual(self.db.execute("SELECT MAX(checked) FROM review_archive_checks").fetchone()[0], 1e99)
+        self.db.execute("DELETE FROM meta WHERE key='attribution-review-archive-git-v1'")
+        attr.install(self.db)
+        self.assertEqual(self.db.execute("SELECT MAX(checked) FROM review_archive_checks").fetchone()[0], 0)
 
     def test_a_half_removed_tree_is_read_from_git_not_from_its_leftover_files(self):
         self.example()

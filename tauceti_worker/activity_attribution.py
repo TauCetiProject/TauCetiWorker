@@ -89,33 +89,35 @@ def archive_state(root):
     """(fetch time, the commit HEAD names) once HEAD matches what was fetched or pushed, or None."""
     try:
         git = git_dir(root)
+        # A linked worktree keeps HEAD and FETCH_HEAD in its own directory, refs in the common one.
+        common = (git / (git / "commondir").read_text().strip()).resolve() if (git / "commondir").is_file() else git
         fetch = git / "FETCH_HEAD"
         fetched = fetch.read_text().split()[0]
         head = (git / "HEAD").read_text().strip()
         if head.startswith("ref: "):
             ref = head[5:]
-            path = git / ref
+            path = common / ref
             if path.is_file():
                 head = path.read_text().strip()
             else:
                 head = next(
                     line.split()[0]
-                    for line in (git / "packed-refs").read_text().splitlines()
+                    for line in (common / "packed-refs").read_text().splitlines()
                     if line.endswith(" " + ref)
                 )
-        remote = git / "refs" / "remotes" / "origin" / "main"
+        remote = common / "refs" / "remotes" / "origin" / "main"
         remote_head = (
             remote.read_text().strip()
             if remote.is_file()
             else next(
                 (
                     line.split()[0]
-                    for line in (git / "packed-refs").read_text().splitlines()
+                    for line in (common / "packed-refs").read_text().splitlines()
                     if line.endswith(" refs/remotes/origin/main")
                 ),
                 None,
             )
-            if (git / "packed-refs").is_file()
+            if (common / "packed-refs").is_file()
             else None
         )
         if len(fetched) not in (40, 64) or any(c not in "0123456789abcdef" for c in fetched):
@@ -220,7 +222,9 @@ class GitObjects:
             with contextlib.suppress(OSError):
                 self.process.kill()
             with contextlib.suppress(OSError, subprocess.SubprocessError):
-                self.process.wait(timeout=5)
+                # Never past the pass's budget: a Git stuck in I/O is reaped by a later pass's
+                # interpreter cleanup instead of holding this one.
+                self.process.wait(timeout=0.05)
             for stream in (self.process.stdin, self.process.stdout):
                 with contextlib.suppress(OSError):
                     stream.close()
@@ -310,6 +314,10 @@ def install(db):
     install_adapters(db)
     if db.execute("INSERT OR IGNORE INTO meta VALUES ('attribution-review-counts-v1','1')").rowcount:
         db.execute("UPDATE report_pr_refresh SET next_at=0 WHERE next_at IS NULL")
+    if db.execute("INSERT OR IGNORE INTO meta VALUES ('attribution-review-archive-git-v1','1')").rowcount:
+        # Checks made from working-tree files, settled ones included, are verified once against the
+        # clone's Git objects; their cached records count meanwhile.
+        db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
 
 
 def ingest(db, event):
@@ -402,6 +410,8 @@ def prepare_reviews(db, now, priority=()):
                 db.execute("INSERT OR REPLACE INTO review_archive_sources VALUES (?,?)", (str(root), stamp))
         elif full:
             db.execute("DELETE FROM review_archive_sources WHERE path=?", (str(root),))
+    if not snapshots and any(full and (root / ".git").exists() for root, full in roots.items()):
+        return  # The clone is mid-sync: an outbox alone must never stand for the whole archive.
     # Every normal data clone contains the canonical history. Read the freshest
     # consistent clone and union local outboxes, rather than reading N copies.
     selected = {root for root, full in roots.items() if not full}
