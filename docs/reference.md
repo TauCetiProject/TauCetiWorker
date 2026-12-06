@@ -115,6 +115,10 @@ exits, retries and other candidates do not restart the wait; only a successful
 acquire ends it (a collision shows the namespace readable, not writable), and a
 record with no failure in the last 30 minutes is forgotten. Progress rounds keep skipping, which stops no other work.
 
+Credits for goal sections live in the same shared repository, under
+`refs/tauceti-credits/v1/`, which lease clean-up leaves alone; a worker that
+leases in its fork reads them but cannot write one. See [credits](credits.md).
+
 ## Claims on the intentions board
 
 These are a different mechanism from the leases above: a coarse, human-visible
@@ -436,6 +440,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_ROADMAP_TARGETS` | _(unset)_ | Path of the operator target list, for `--roadmap-targets`; blank means no list. |
 | `TAUCETI_GOAL` | _(unset)_ | The goal name, for `--goal`; blank means no goal. |
 | `TAUCETI_GOAL_ONLY` | _(unset)_ | `1` for `--goal-only`. |
+| `TAUCETI_CREDIT_FORGE` | `github` | Whose shared claims repository holds [credits](credits.md): `github` or `forgejo`. |
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |

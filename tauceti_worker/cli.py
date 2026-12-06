@@ -1007,6 +1007,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_workers_parser(sub)
     add_budget_parser(sub)
+    from .credits_cli import add_parser as add_credits_parser
+
+    add_credits_parser(sub)
     sub.add_parser("_fleet-protocol", help=argparse.SUPPRESS)
     target_info = sub.add_parser("_targets-inspect", help=argparse.SUPPRESS)
     target_info.add_argument("--file", type=Path, required=True)
@@ -1101,6 +1104,10 @@ def main(argv: list[str] | None = None) -> int:
         from .purge import cmd_purge
 
         return cmd_purge(args)
+    if cmd == "credits":
+        from .credits_cli import command as credits_command
+
+        return credits_command(args)
 
     from .config import max_open_prs
     from .overlaps import batch_size
