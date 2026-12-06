@@ -267,6 +267,7 @@ RUN_STDLIB=(
   quota_claude_bootstrap.py
   quota_claude_windows.py
   quota_claude_stream.py
+  quota_claude_probe.py
   quota_launch_stage.py
   quota_codex_windows.py
   quota_reason.py
