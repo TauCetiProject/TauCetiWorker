@@ -470,6 +470,12 @@ class ClaimCollision(NoProgress):
     """Available candidates were claimed by peers; reselect without failure backoff."""
 
 
+class NoEligibleTarget(NoProgress):
+    """A target list, read under its live statuses, has no item this worker may take: every open
+    item waits on needs or lies outside the round's areas, or none is open. Not raised for a failed
+    pull-request read or for candidates passed over within the bounded scan."""
+
+
 class ReviewSourceUnavailable(NoProgress):
     """A selected review's source could not be prepared before inference; other PRs may still be workable."""
 
