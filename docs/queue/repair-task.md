@@ -672,7 +672,37 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    and the turn's prompt says so (`repair.fix_lean_limit_note`). `lake build` (unless an argument is
    exactly `env` or `lean`), `check-findings` and the worker's own checks are not limited, and a value the shim cannot read leaves the command unlimited.
    Task 1985's fix agent once spent 58 of its session's 60 minutes in one `lake env lean` of a scratch
-   profiler with `maxHeartbeats 0`. The prompt states the aim (every constituent PR's mathematics
+   profiler with `maxHeartbeats 0`. In every turn the task also sets `TAUCETI_AGENT_COMMAND_LIMIT_SECONDS`
+   to `RunnerConfig.command_limit` (ten minutes; `repair.COMMAND_LIMIT_SECONDS`, 0 turns it off): the
+   shell guard starts `agent-tools/command-watch` beside each command the agent runs (the outermost
+   `bash -c` of one tool call; a bash that command starts finds its owner, `__TAUCETI_WATCHED`, alive
+   and adds no watch), and at the limit the watch freezes the command's whole process tree, appends a
+   message to the shell's stderr telling the agent not to rerun it but to narrow it (with the import
+   queries below), then sends SIGTERM and, 5 s later, SIGKILL, so the agent sees the shell killed by
+   SIGTERM (status 143). Whatever the
+   program, Python, a shell loop, `find`, `grep -r` or `lake env lean`, it is limited. A command line
+   that builds or waits for a build is not (`repair_agent_tools.unlimited`: `lake build` after Lake's
+   options, anything naming `.tauceti-repair/build*`, which covers the scoped build and waiting out the
+   worker's streamed build on `build.lock` or `build.log`, and a path ending in `/build`, `/check` or
+   `/check-findings`, which covers `check`, `check-findings` and the parallel groups'
+   `python3 <tools>/build`), anywhere in the line, so a compound command that also builds runs unlimited. The worker's own builds and checks never source
+   the guard. The watch holds none of the command's output, waits on a pidfd (polling each second where
+   the worker's Python has none) and exits with the shell,
+   stops only the shell that started it, and leaves the command unlimited on any error or a value it
+   cannot read. Task 2046's first turn (batch 1551's prepare, 6 December) spent 24, 20 and 15 minutes in
+   three Python scripts under `.lake/scratch` that walked the whole library's import closures, the last
+   ended only by the session limit, while the queue's head waited with 255 PRs behind it. Over the two
+   weeks before it, 37,193 agent commands in the Claude repair transcripts on `tauchonki2` (2,870
+   sessions), split by that rule: the 29,009 that were not builds had a median under a second, a 99th
+   percentile of 9 s and a 99.9th of 105 s, and all 9 over ten minutes were runaways (the three above, a
+   whole-library import, `git log -S` in Mathlib's history and a hand-rolled recompile loop, each to the
+   two-hour shell limit, unbounded `lake env lean` scratch files of 58 and 60 minutes, and a 600 s
+   `sleep` on a build the agent had put in the background); the 8,184 builds and waits had a 99th
+   percentile of 28 minutes and 196 over ten minutes (waits on the worker's build of up to 94), which
+   is why they are left alone. The prompt names the limit and the cheap import
+   queries (`repair.command_limit_sentence`, `repair_agent_tools.IMPORT_QUERIES`): `lake query
+   +Module.Name:imports` and `+Module.Name:transImports` (a module's direct imports and its whole
+   closure, about 2 s through the shims) and `git grep -lw <name> -- 'TauCeti/*.lean'`. The prompt states the aim (every constituent PR's mathematics
    lands as its author intended, compiled and checked) before the hard rules (no `sorry`, no
    `native_decide`, no new axioms, no `set_option`, no silenced linters), and asks for a closing
    summary of what changed in which PR's commit and the exit status of the final build. The

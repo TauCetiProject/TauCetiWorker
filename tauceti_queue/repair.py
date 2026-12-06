@@ -43,7 +43,7 @@ import time
 from pathlib import Path
 
 from tauceti_queue import chain as chain_tool
-from tauceti_queue import diagnostics, diff_guard, repair_sandbox, repair_tools
+from tauceti_queue import diagnostics, diff_guard, repair_agent_tools, repair_sandbox, repair_tools
 from tauceti_queue.mixed_identity import public
 
 DEFAULT_REPOSITORY = "TauCetiProject/TauCeti"
@@ -1387,6 +1387,11 @@ GUARDS_FILE = "ci_git.py"  # the shared PR-level diff guards the check script ru
 EXPLANATION_FILE = "explanation.md"  # a conflict resolution's explanation, appended to the commit by the worker
 BUILD_FILE = repair_tools.BUILD_FILE  # builds only the named modules, one Lake build at a time
 SHELL_LIMIT_SECONDS = 2 * 3600  # a repair agent's foreground shell limit (the fleet's rounds default to an hour)
+# Seconds any one command a repair agent runs may take, builds excepted (``repair_agent_tools.unlimited``;
+# ``repair_task.RunnerConfig.command_limit``). Over two weeks of repair transcripts (37,193 agent commands),
+# the non-build commands' 99.9th percentile was under two minutes, and every one over ten minutes was a
+# runaway: whole-library scripts and imports, `git log -S` in Mathlib, unbounded `lake env lean`.
+COMMAND_LIMIT_SECONDS = 600
 MEMBER_STATES = ("replayed", "conflicting", "pending")
 
 HARD_RULES = (
@@ -1430,9 +1435,23 @@ class PromptContext:
     check_findings_known: bool = False  # cached artifacts fetched; CI already supplied the failures
     listings_path: Path | None = None  # where the member listings and the check script are written
     shell_limit: int = SHELL_LIMIT_SECONDS  # what the prompt says about the foreground shell limit
+    command_limit: int = COMMAND_LIMIT_SECONDS  # what it says about the limit on any other command; 0: none
     repair_context: object | None = None  # ``repair_context.compute``'s result: ownership, collisions and ripples
     pre_rebased: bool = False  # prepare: the chain is the batch's pre-rebase on the head's tip ``base``
     scope_failure_only: bool = False  # compilation passed; only the trusted scope-policy verdict failed
+
+
+def command_limit_sentence(seconds: float, builds: str | None = None) -> str:
+    """What the prompt says about the limit on each command that is not a build (empty without one);
+    ``builds`` names the build commands, by default `lake build` and the listings' scripts."""
+    if not seconds:
+        return ""
+    builds = builds or f"`lake build`, `{LISTINGS_DIR}/{BUILD_FILE}`, `check`, `check-findings`"
+    return (
+        f"The worker kills any other command after {seconds / 60:g} minutes, whatever the program (Python, a shell "
+        f"loop, `find`, `grep -r`, `lake env lean`): builds ({builds}) are the only long commands. For imports, "
+        f"{repair_agent_tools.IMPORT_QUERIES}; do not write scripts that walk, parse or import the whole library. "
+    )
 
 
 def _pr_list(prs: list[int]) -> str:
@@ -1913,7 +1932,8 @@ def _pre_rebase_verification(context: PromptContext, check_command: str | None) 
         "",
         CACHE_SENTENCE,
         f"Run scoped checks in the foreground: shell commands have a {_hours_text(context.shell_limit)} limit. "
-        "Do not use `--fail-fast`.",
+        + command_limit_sentence(context.command_limit)
+        + "Do not use `--fail-fast`.",
         "",
         HARD_RULES,
     ]
@@ -1960,7 +1980,8 @@ def _verification_section(
             "",
             CACHE_SENTENCE,
             f"Run scoped checks in the foreground: shell commands have a {_hours_text(context.shell_limit)} limit. "
-            "Do not use `--fail-fast`.",
+            + command_limit_sentence(context.command_limit)
+            + "Do not use `--fail-fast`.",
             "",
             HARD_RULES,
             "",
@@ -1983,8 +2004,9 @@ def _verification_section(
     limit = _hours_text(context.shell_limit)
     foreground = (
         f"Long builds are fine to run in the foreground: shell commands have a {limit} limit, and if one times out, "
-        "rerun the same command in the same checkout, completed modules are kept."
-    )
+        "rerun the same command in the same checkout, completed modules are kept. "
+        + command_limit_sentence(context.command_limit)
+    ).rstrip()
     if context.artifacts_cold:
         modules = [
             m
@@ -2786,8 +2808,12 @@ def agent_environment(
     from tauceti_worker.agents import host_agent_launch
     from tauceti_worker.config import environment
 
-    # The prompt states SHELL_LIMIT_SECONDS; the launch must grant it rather than the default hour.
-    with environment(**isolation_env(root, env_lake), TAUCETI_SHELL_LIMIT_SECONDS=str(SHELL_LIMIT_SECONDS)):
+    # The prompt states SHELL_LIMIT_SECONDS and COMMAND_LIMIT_SECONDS; the launch must grant them.
+    with environment(
+        **isolation_env(root, env_lake),
+        TAUCETI_SHELL_LIMIT_SECONDS=str(SHELL_LIMIT_SECONDS),
+        **{repair_agent_tools.COMMAND_LIMIT_VARIABLE: str(COMMAND_LIMIT_SECONDS)},
+    ):
         argv, env, stdin_text = host_agent_launch(prompt, claude_profile())
     return argv, env, stdin_text
 

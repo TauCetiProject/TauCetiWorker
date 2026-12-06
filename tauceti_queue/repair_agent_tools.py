@@ -41,20 +41,33 @@ session in one ``lake env lean`` of a scratch file with ``maxHeartbeats 0``. ``l
 limited (unless an argument is exactly ``env`` or ``lean``), and nothing the worker or
 ``check-findings`` runs goes through the shims. An unset, empty or unreadable value, or any error
 setting the limit up, runs the command unlimited as before.
+
+In every turn the worker also sets ``TAUCETI_AGENT_COMMAND_LIMIT_SECONDS``: the shell guard then starts
+``command-watch`` beside each command the agent runs (the outermost ``bash -c`` of one tool call; a bash
+that command starts is part of it), and the watch stops the command's whole process tree at that many
+seconds, whatever the program, with a message telling the agent to narrow it. Task 2046's agent spent
+24, 20 and 15 minutes in three Python scripts that walked the whole library's imports. Builds are not
+limited: a command line that runs ``lake build`` or the listings' ``build``, ``check`` or
+``check-findings`` (``unlimited``) runs as before, and so does everything the worker runs itself, which
+never sources the guard. An unset, empty or unreadable value, or any error setting the watch up, leaves
+the command unlimited.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 TOOLS_DIR = "agent-tools"
 SHIM = "sandboxed-tool"
 GUARD = "shell-guard.sh"
+WATCH = "command-watch"
 # Always shimmed, whether or not a toolchain is installed yet.
 COMMANDS = ("elan", "lake", "lean", "leanc", "leanchecker", "leanmake", "leanpkg")
 PROJECT_MARKERS = ("lakefile.toml", "lakefile.lean", "lean-toolchain")
@@ -66,6 +79,20 @@ LIMIT_EXIT = 124  # what timeout(1) exits with
 # (some take a value, some do not), so these are found anywhere among the arguments rather than by
 # parsing the options: an argument that is exactly ``env`` or ``lean`` is one of them.
 LAKE_ELABORATIONS = frozenset({"env", "lean"})
+# Seconds any one command the agent runs may take, builds excepted (``unlimited``); unset: no limit.
+COMMAND_LIMIT_VARIABLE = "TAUCETI_AGENT_COMMAND_LIMIT_SECONDS"
+# A command line that builds or waits for a build: ``lake build`` (after Lake's options and elan's
+# ``+toolchain``), the listings' ``build``, ``check`` or ``check-findings`` (``repair_tools.BUILD_FILE``;
+# the parallel groups' ``python3 <tools>/build``), or anything naming ``.tauceti-repair/build*``: agents
+# wait out the worker's streamed build on ``build.lock`` and ``build.log``, for up to an hour and a half.
+# Matched anywhere in the line, so a compound command that also builds is not limited: the cost of a
+# wrong match is only the limit.
+UNLIMITED_COMMANDS = re.compile(
+    r"(?<![\w./-])lake(?:\s+(?:-[dfK]\s+\S+|[-+]\S*))*\s+build(?=$|[\s;&|)'\"])"
+    r"|\.tauceti-repair/build\b"
+    r"|/(?:build|check|check-findings)(?=$|[\s;&|)'\"])"
+)
+STOP_GRACE_SECONDS = 5  # from SIGTERM to SIGKILL for whatever of a stopped command is left
 
 
 def elan_home(env: dict | None = None) -> Path:
@@ -189,6 +216,22 @@ __tauceti_guard() {
   done
   return 0
 }
+__tauceti_watch() {
+  # One watch per agent command: the outermost `bash -c` arms it, and a bash that command starts (a
+  # script, a nested `bash -c`) finds its owner alive. Its command line goes to the watch on stdin; the
+  # watch holds none of the command's output, so it never delays the agent reading it.
+  local limit=${TAUCETI_AGENT_COMMAND_LIMIT_SECONDS-}
+  [[ -n $limit && -n ${BASH_EXECUTION_STRING-} ]] || return 0
+  if [[ -n ${__TAUCETI_WATCHED-} ]]; then
+    [[ $__TAUCETI_WATCHED == "$$" ]] && return 0
+    kill -0 "$__TAUCETI_WATCHED" 2>/dev/null && return 0
+  fi
+  export __TAUCETI_WATCHED=$$
+  "$__TAUCETI_WATCHER" "$$" "$limit" <<<"$BASH_EXECUTION_STRING" >/dev/null 2>&1 &
+  disown 2>/dev/null
+  return 0
+}
+__tauceti_watch
 trap __tauceti_guard DEBUG
 """
 
@@ -203,21 +246,29 @@ def guard_script(tools: Path, env: dict | None = None) -> str:
         f"__TAUCETI_ELAN={shlex.quote(str(elan_home(env)))}\n"
         # Absolute, so a PATH the agent sets cannot make the guard's own lookup fail open.
         f"__TAUCETI_READLINK={shlex.quote(shutil.which('readlink', path=(env or os.environ).get('PATH')) or 'readlink')}\n"
+        f"__TAUCETI_WATCHER={shlex.quote(str(tools / WATCH))}\n"
         f"__TAUCETI_GUARDED=({guarded})\n" + GUARD_BODY
     )
 
 
-def shim_script(python: str | None = None) -> str:
+def _entry_script(entry: str, doc: str, python: str | None = None) -> str:
     package = Path(__file__).resolve().parent.parent
     return (
         f"#!{python or sys.executable} -I\n"
-        '"""A toolchain command of the repair agent, run in the build sandbox. Written by the queue\'s repair\n'
-        'worker (tauceti_queue/repair_agent_tools.py)."""\n'
+        f'"""{doc} Written by the queue\'s repair\nworker (tauceti_queue/repair_agent_tools.py)."""\n'
         "import sys\n\n"
         f"sys.path.insert(0, {str(package)!r})\n"
-        "from tauceti_queue.repair_agent_tools import shim_main\n\n"
-        "sys.exit(shim_main(sys.argv))\n"
+        f"from tauceti_queue.repair_agent_tools import {entry}\n\n"
+        f"sys.exit({entry}(sys.argv))\n"
     )
+
+
+def shim_script(python: str | None = None) -> str:
+    return _entry_script("shim_main", "A toolchain command of the repair agent, run in the build sandbox.", python)
+
+
+def watch_script(python: str | None = None) -> str:
+    return _entry_script("watch_main", "Stops one repair agent command at the command limit.", python)
 
 
 def _replace(path: Path, text: str, mode: int) -> None:
@@ -237,6 +288,7 @@ def write_tools(root: Path, env: dict | None = None) -> Path:
     tools = (root / TOOLS_DIR).resolve()
     tools.mkdir(parents=True, exist_ok=True)
     _replace(tools / SHIM, shim_script(), 0o755)
+    _replace(tools / WATCH, watch_script(), 0o755)
     for name in commands(env):
         link = tools / name
         if not (link.is_symlink() and os.readlink(link) == SHIM):
@@ -347,6 +399,182 @@ def run_limited(wrapped: list[str], env: dict, seconds: float, name: str, args: 
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     return 128 - rc if rc < 0 else rc  # a signal's status as a shell reports it
+
+
+def unlimited(command: str) -> bool:
+    """Whether a command line builds (``UNLIMITED_COMMANDS``), so the command limit leaves it alone."""
+    return bool(UNLIMITED_COMMANDS.search(command))
+
+
+def command_limit(value: str | None) -> float | None:
+    """``COMMAND_LIMIT_VARIABLE``'s seconds, or None (unset, empty, unreadable, not positive) for no limit."""
+    try:
+        seconds = float((value or "").strip())
+    except ValueError:
+        return None
+    return seconds if 0 < seconds < float("inf") else None
+
+
+# What an agent that wants import information should run instead of a script over the whole library.
+IMPORT_QUERIES = (
+    "`lake query +Module.Name:imports` lists a module's direct imports and `lake query +Module.Name:transImports` "
+    "its whole import closure, in a few seconds each; `git grep -lw <name> -- 'TauCeti/*.lean'` lists the files "
+    "that mention a name"
+)
+
+
+def _duration(seconds: float) -> str:
+    return f"{seconds / 60:g} min" if seconds >= 60 and seconds % 60 == 0 else f"{seconds:g} s"
+
+
+def command_limit_message(seconds: float) -> str:
+    return (
+        f"tauceti repair: stopped this command after {_duration(seconds)}, the limit for one command in a repair. "
+        "Do not run it again as it is. Builds (`lake build`, `.tauceti-repair/build`, `check`, `check-findings`) "
+        "are not limited; any other command that runs this long is doing too much, so narrow it to the modules "
+        f"involved. For imports, {IMPORT_QUERIES}. Do not write scripts that walk, parse or import the whole "
+        "library.\n"
+    )
+
+
+def _process_table() -> dict[int, tuple[int, str]]:
+    """Every visible process: pid -> (parent pid, start time), from ``/proc``."""
+    table = {}
+    for entry in os.listdir("/proc"):
+        if entry.isdigit() and (fields := _stat(int(entry))) is not None:
+            table[int(entry)] = (int(fields[1]), fields[19].decode())
+    return table
+
+
+def _descendants(root: int, table: dict[int, tuple[int, str]]) -> dict[int, str]:
+    """``root`` and every process below it: pid -> start time."""
+    children: dict[int, list[int]] = {}
+    for pid, (parent, _) in table.items():
+        children.setdefault(parent, []).append(pid)
+    found, todo = {}, [root]
+    while todo:
+        pid = todo.pop()
+        if pid in table and pid not in found:
+            found[pid] = table[pid][1]
+            todo += children.get(pid, [])
+    return found
+
+
+def _stat(pid: int) -> list[bytes] | None:
+    """``/proc/<pid>/stat``'s fields after the command name (state first, start time at 19), or None."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as stream:
+            fields = stream.read().rsplit(b")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    return fields if len(fields) > 19 else None
+
+
+def _alive(pid: int, started: str) -> bool:
+    """Whether ``pid`` is still the process that started at ``started``, and not a zombie."""
+    fields = _stat(pid)
+    return fields is not None and fields[19].decode() == started and fields[0] != b"Z"
+
+
+def _signal(pid: int, started: str, signum: int) -> None:
+    if _alive(pid, started):
+        try:
+            os.kill(pid, signum)
+        except OSError:
+            pass
+
+
+def stop_command(shell: int, seconds: float) -> None:
+    """Stop the agent's command: freeze ``shell`` and everything below it (repeatedly, so nothing forks
+    past the freeze), tell the agent why on the shell's stderr, then SIGTERM and, after
+    ``STOP_GRACE_SECONDS``, SIGKILL whatever is left. The watch itself is spared."""
+    import signal
+
+    me = os.getpid()
+    frozen: dict[int, str] = {}
+    for _ in range(50):
+        found = {
+            pid: started
+            for pid, started in _descendants(shell, _process_table()).items()
+            if pid != me and pid not in frozen
+        }
+        if not found:
+            break
+        for pid, started in found.items():
+            _signal(pid, started, signal.SIGSTOP)
+        frozen.update(found)
+    try:  # appended, so a file the agent's harness reads is not overwritten
+        fd = os.open(f"/proc/{shell}/fd/2", os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK)
+        try:
+            os.write(fd, command_limit_message(seconds).encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    for pid, started in frozen.items():
+        _signal(pid, started, signal.SIGTERM)
+        _signal(pid, started, signal.SIGCONT)
+    deadline = time.monotonic() + STOP_GRACE_SECONDS
+    while time.monotonic() < deadline and any(_alive(pid, started) for pid, started in frozen.items()):
+        time.sleep(0.1)
+    for pid, started in frozen.items():
+        _signal(pid, started, signal.SIGKILL)
+
+
+def _pidfd(pid: int) -> int | None:
+    """A pidfd for ``pid`` (``os.pidfd_open``, or the raw syscall where this Python lacks it), or None."""
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    try:
+        import ctypes
+        import platform
+
+        number = {"x86_64": 434, "aarch64": 434}.get(platform.machine())
+        if number is None:
+            return None
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.syscall(number, pid, 0)
+    except (OSError, AttributeError):
+        return None
+    return fd if fd >= 0 else None
+
+
+def _wait_for_exit(pid: int, started: str, seconds: float) -> bool:
+    """Whether ``pid`` exits within ``seconds``: on its pidfd, or by polling where there is none."""
+    import select
+
+    fd = _pidfd(pid)
+    if fd is not None:
+        try:
+            return bool(select.select([fd], [], [], seconds)[0])
+        finally:
+            os.close(fd)
+    deadline = time.monotonic() + seconds
+    while _alive(pid, started):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+    return True
+
+
+def watch_main(argv: list[str]) -> int:
+    """``command-watch SHELL SECONDS``, the command line on stdin: wait for the agent's shell to exit,
+    or stop it at ``SECONDS`` (``stop_command``). Builds (``unlimited``) are not watched; any error leaves
+    the command unlimited."""
+    try:
+        shell = int(argv[1])
+        seconds = command_limit(argv[2])
+        command = sys.stdin.read()
+        # Only the shell that started this watch is ever stopped; one that already exited is gone.
+        if seconds is None or unlimited(command) or os.getppid() != shell:
+            return 0
+        fields = _stat(shell)
+        if fields is None or _wait_for_exit(shell, fields[19].decode(), seconds):
+            return 0  # the command finished
+    except (IndexError, ValueError, OSError):
+        return 0
+    stop_command(shell, seconds)
+    return 0
 
 
 def shim_main(argv: list[str]) -> int:

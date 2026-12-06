@@ -439,7 +439,8 @@ def group_prompt(context: PromptContext, group: Group, chain: list[ChainCommit],
         "its exit status. Do not run `lake build` directly, and do not run `lake exe cache get` or `lake cache get`. "
         "The whole-library build is the worker's; do not run it here. "
         f"Shell commands have a {repair._hours_text(context.shell_limit)} limit, and if one times out, rerun the same "
-        "command in the same checkout, completed modules are kept.",
+        "command in the same checkout, completed modules are kept. "
+        + repair.command_limit_sentence(context.command_limit, f"`python3 {tools}/{repair_tools.BUILD_FILE}`"),
         "",
         repair.HARD_RULES,
         "",
