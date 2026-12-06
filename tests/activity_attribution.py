@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -401,60 +402,74 @@ class AttributionTests(unittest.TestCase):
             self.db.execute("SELECT 1 FROM review_archive_records WHERE path='elsewhere/x.json'").fetchone()
         )
 
-    def test_an_older_clone_never_stands_for_a_fresher_one_mid_sync(self):
+    def commit_in(self, clone, at):
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x"}
+        env.update(GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@x")
+        subprocess.run(
+            ["git", "-C", str(clone), "commit", "-q", "--allow-empty", "-m", f"pushed by {clone.name}"],
+            check=True,
+            env=env,
+        )
+        head = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+        (clone / ".git" / "FETCH_HEAD").write_text(head.strip() + "\tbranch main\n")
+        os.utime(clone / ".git" / "FETCH_HEAD", (at, at))
+
+    def test_the_clone_read_holds_every_other_clones_commit(self):
+        self.example()
+        self.treeless_archive()
+        archive, ahead = self.root / "archive", self.root / "ahead"
+        shutil.copytree(archive, ahead)
+        both = os.pathsep.join(map(str, (archive, ahead)))
+        read = []
+        real = attr.GitObjects.__init__
+
+        def note(reader, clone, commit):
+            read.append(clone)
+            real(reader, clone, commit)
+
+        def scan(at):
+            read.clear()
+            self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
+            with patch.object(attr.GitObjects, "__init__", note):
+                attr.prepare_reviews(self.db, at)
+            return tuple(self.db.execute("SELECT MIN(checked), MAX(checked) FROM review_archive_checks").fetchone())
+
+        with patch.dict(os.environ, {"TAUCETI_ACTIVITY_REVIEW_ARCHIVES": both}):
+            self.assertEqual(scan(self.now + 301 + attr.ARCHIVE_GRACE)[0], 1e99, "clones that agree settle")
+            # `ahead` pushed after `archive` fetched, and `archive` fetched later: `ahead` is read.
+            self.commit_in(ahead, self.now - 60)
+            os.utime(archive / ".git" / "FETCH_HEAD", (self.now, self.now))
+            self.assertEqual(scan(self.now + 602 + attr.ARCHIVE_GRACE)[0], 1e99)
+            self.assertEqual(read, [ahead])
+            # Diverged histories: nothing is decided, source times included.
+            self.commit_in(archive, self.now + 10)
+            sources = self.db.execute("SELECT * FROM review_archive_sources ORDER BY path").fetchall()
+            self.assertEqual(scan(self.now + 903 + attr.ARCHIVE_GRACE), (0, 0))
+            self.assertEqual(self.db.execute("SELECT * FROM review_archive_sources ORDER BY path").fetchall(), sources)
+
+    def test_while_a_clone_is_mid_sync_nothing_read_is_verified_or_pruned(self):
         self.example()
         self.treeless_archive()
         self.prepare()
-        older = self.root / "older"
-        shutil.copytree(self.root / "archive", older)
-        os.utime(older / ".git" / "FETCH_HEAD", (self.now - 600, self.now - 600))
-        both = os.pathsep.join(map(str, (self.root / "archive", older)))
-        self.db.execute("UPDATE review_archive_checks SET checked=0")
+        archive, other = self.root / "archive", self.root / "other"
+        shutil.copytree(archive, other)
+        (other / ".git" / "FETCH_HEAD").write_text("1" * 40 + "\tbranch main\n")  # mid-sync, just now
+        self.db.execute("INSERT INTO review_archive_records VALUES ('elsewhere/x.json','s',?,1,'{}')", (REPO,))
+        records = self.db.execute("SELECT COUNT(*) FROM review_archive_records").fetchone()[0]
+        self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
+        both = os.pathsep.join(map(str, (archive, other)))
         with patch.dict(os.environ, {"TAUCETI_ACTIVITY_REVIEW_ARCHIVES": both}):
-            with patch.object(attr, "_prepare_reviews", wraps=attr._prepare_reviews) as scan:
-                attr.prepare_reviews(self.db, self.now + 301)
-            self.assertEqual(scan.call_count, 1, "both clones valid: the fresher one is read")
-            (self.root / "archive" / ".git" / "FETCH_HEAD").write_text("1" * 40 + "\tbranch main\n")
-            with patch.object(attr, "_prepare_reviews", side_effect=AssertionError("read an older clone")):
-                attr.prepare_reviews(self.db, self.now + 602)
-
-    def test_nothing_settles_while_an_earlier_fetched_clone_holds_a_newer_commit(self):
-        self.example()
-        self.treeless_archive()
-        ahead = self.root / "ahead"
-        shutil.copytree(self.root / "archive", ahead)
-        both = os.pathsep.join(map(str, (self.root / "archive", ahead)))
-        with patch.dict(os.environ, {"TAUCETI_ACTIVITY_REVIEW_ARCHIVES": both}):
-            self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
             attr.prepare_reviews(self.db, self.now + 301 + attr.ARCHIVE_GRACE)
-            settled = self.db.execute("SELECT MIN(checked) FROM review_archive_checks").fetchone()[0]
-            self.assertEqual(settled, 1e99, "clones that agree settle")
-            # `ahead` pushed a commit of its own after `archive` fetched; `archive` fetched later.
-            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x"}
-            env.update(GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@x")
-            subprocess.run(
-                ["git", "-C", str(ahead), "commit", "-q", "--allow-empty", "-m", "pushed"], check=True, env=env
-            )
-            head = subprocess.run(["git", "-C", str(ahead), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
-            (ahead / ".git" / "FETCH_HEAD").write_text(head.strip() + "\tbranch main\n")
-            os.utime(ahead / ".git" / "FETCH_HEAD", (self.now - 60, self.now - 60))
-            os.utime(self.root / "archive" / ".git" / "FETCH_HEAD", (self.now, self.now))
-            self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
-            sources = self.db.execute("SELECT * FROM review_archive_sources ORDER BY path").fetchall()
+        self.assertEqual(self.db.execute("SELECT MAX(complete) FROM review_archive_checks").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_archive_records").fetchone()[0], records)
+        # Stuck far longer than a sync takes: no longer holds the others back.
+        stale = time.time() - 2 * attr.MID_SYNC
+        for name in ("HEAD", "FETCH_HEAD"):
+            os.utime(other / ".git" / name, (stale, stale))
+        self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
+        with patch.dict(os.environ, {"TAUCETI_ACTIVITY_REVIEW_ARCHIVES": both}):
             attr.prepare_reviews(self.db, self.now + 602 + attr.ARCHIVE_GRACE)
-            settled = self.db.execute("SELECT MAX(checked) FROM review_archive_checks").fetchone()[0]
-            self.assertLess(settled, 1e99)
-            # A pass that decided nothing leaves no newer fetch time behind either.
-            self.assertEqual(self.db.execute("SELECT * FROM review_archive_sources ORDER BY path").fetchall(), sources)
-            # `ahead` now mid-sync again, its last fetch older than the one read: read, never settled.
-            (ahead / ".git" / "FETCH_HEAD").write_text("1" * 40 + "\tbranch main\n")
-            os.utime(self.root / "archive" / ".git" / "FETCH_HEAD", (self.now + 30, self.now + 30))
-            self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
-            with patch.object(attr, "_prepare_reviews", wraps=attr._prepare_reviews) as scan:
-                attr.prepare_reviews(self.db, self.now + 903 + attr.ARCHIVE_GRACE)
-            self.assertEqual(scan.call_count, 1)
-            settled = self.db.execute("SELECT MAX(checked) FROM review_archive_checks").fetchone()[0]
-            self.assertLess(settled, 1e99)
+        self.assertEqual(self.db.execute("SELECT MIN(complete) FROM review_archive_checks").fetchone()[0], 1)
 
     def test_file_based_checks_are_verified_once_against_git(self):
         self.example()
