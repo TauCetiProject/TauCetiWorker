@@ -456,6 +456,43 @@ class Prune(unittest.TestCase):
         self.assertEqual(report["mappings_deleted"], 1)
         self.assertIn("symbolic link", report["artifacts_deferred"])
         self.assertEqual(sorted(p.name for p in (self.store / "artifacts").iterdir()), before)
+        # Deferred artifacts never hold up the mappings, even while an earlier sweep is pending.
+        (self.state / lake_prune.STATE).write_text(json.dumps({"artifacts_pending": True}))
+        report = self.prune(TAUCETI_LAKE_PRUNE_REST_MIN="0")
+        self.assertTrue(report["artifacts_pending"])
+        self.assertIn("artifacts_deferred", report)
+        self.mapping(3)
+        self.assertEqual(self.prune(TAUCETI_LAKE_PRUNE_REST_MIN="0")["mappings_deleted"], 1)
+        self.assertEqual(self.left(), [])
+
+    def test_an_unreadable_tree_defers_the_pass(self):
+        self.revision("a" * 40, [1], age=DAY)
+        self.mapping(2)
+        real = os.lstat
+
+        def lstat(path, *a, **k):
+            if Path(path) == self.checkout / ".lake":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *a, **k)
+
+        with patch.object(lake_prune.os, "lstat", lstat), self.assertRaises(PermissionError):
+            self.prune()
+        self.assertEqual(self.left(), [key(2)])
+
+    def test_a_skipped_pass_keeps_unfinished_work_scheduled(self):
+        self.revision("a" * 40, [1], age=DAY)
+        for n in range(2, 5):
+            self.mapping(n)
+        self.prune(TAUCETI_LAKE_PRUNE_PER_PASS="1")
+        self.assertTrue(lake_prune.pending(self.state))
+
+        @contextlib.contextmanager
+        def busy(*a, **k):
+            yield False
+
+        with patch("tauceti_worker.canonical_store.slot", busy):
+            self.assertIn("prunes already running", self.prune()["skipped"])
+        self.assertTrue(lake_prune.pending(self.state))
 
     def test_a_round_already_waiting_stops_before_the_process_scan(self):
         self.revision("a" * 40, [1], age=DAY)

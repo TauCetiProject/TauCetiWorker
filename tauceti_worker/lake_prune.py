@@ -106,7 +106,13 @@ def trees(state: Path, requested=()):
     found = []
     for checkout in dict.fromkeys(checkouts):
         for lake in (checkout / ".lake", parked(checkout)):
-            if lake.is_dir() and not lake.is_symlink():
+            # Explicit: `Path.is_dir` reads a permission error as "no tree", which would leave
+            # that tree's entries unprotected; only a missing one is absent.
+            try:
+                info = os.lstat(lake)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if stat.S_ISDIR(info.st_mode):
                 found.append((checkout, lake))
     return found
 
@@ -459,7 +465,7 @@ def _pruning(state, env, store, outputs, found, pool, budget, report, previous, 
         cursor = previous.get("mapping_cursor")
         every = _number(env, "TAUCETI_LAKE_PRUNE_ARTIFACT_HOURS", ARTIFACT_HOURS) * 3600
         pending = isinstance(previous.get("artifact_cursor"), str) or previous.get("artifacts_pending")
-        if pending and not isinstance(cursor, str):
+        if pending and not isinstance(cursor, str) and not previous.get("artifacts_deferred"):
             # A finished mapping cycle left the artifacts to do: they go before the next cycle,
             # which could otherwise take every pass and never reach them.
             converged = True
@@ -548,7 +554,7 @@ def relink_first(state):
 
 def _carry(report, previous):
     """Keep the saved progress of a pass that did not get to (or through) its scans."""
-    for name in ("mapping_cursor", "artifact_cursor", "artifacts_pending"):
+    for name in ("mapping_cursor", "artifact_cursor", "artifacts_pending", "incomplete"):
         if previous.get(name) and name not in report:
             report[name] = previous[name]
     return report
