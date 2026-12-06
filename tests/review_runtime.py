@@ -69,37 +69,55 @@ class ReviewRuntime(unittest.TestCase):
                 review_runtime.resolve(SimpleNamespace(state=state))
                 self.assertEqual(os.environ["TAUCETI_SOURCE_BINDING"], "native")
 
-    def test_an_engine_ignoring_the_sync_lock_syncs_only_under_the_legacy_lock_with_a_tree(self):
+    def test_an_engine_ignoring_the_sync_lock_syncs_only_under_both_locks_with_a_tree(self):
         import fcntl
+        import subprocess
+
+        def held(path):
+            with path.open("a") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                return False
 
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             root = self.engine(state / "external")
-            cfg = SimpleNamespace(state=state)
-            worker = state / "home/.cache/tauceti-review/data/TauCetiProject__TauCetiData/.git"
-            engine = state / "xdg/tauceti-review/data/TauCetiProject__TauCetiData/.git"
-            env = {"HOME": str(state / "away"), "XDG_CACHE_HOME": str(state / "xdg")}
-            with patch.dict(os.environ, env):
+            with patch.dict(os.environ, {"HOME": str(state / "away"), "XDG_CACHE_HOME": str(state / "xdg")}):
                 os.environ.pop("TAUCETI_DATA_REPO", None)
-                with review_runtime.legacy_sync(root, cfg) as admitted:
-                    self.assertTrue(admitted, "no clone yet: the engine makes one with a tree")
-                for git in (worker, engine):
-                    git.mkdir(parents=True)
-                    (git / "index").write_text("x")
-                with review_runtime.legacy_sync(root, cfg) as admitted:
-                    self.assertTrue(admitted)
-                    for git in (worker, engine):  # held for the whole sync, in every clone
-                        with (git / review_runtime.LEGACY_SYNC_LOCK).open("a") as other:
-                            with self.assertRaises(BlockingIOError):
-                                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                (engine / "index").unlink()  # the tree was moved aside
-                with review_runtime.legacy_sync(root, cfg) as admitted:
-                    self.assertFalse(admitted)
-                (root / "runner/archive.py").write_text(
-                    f"SYNC_LOCK = {review_runtime.ARCHIVE_SYNC_LOCK!r}\ndef _checked_out(data_dir): pass\n"
-                )
-                with review_runtime.legacy_sync(root, cfg) as admitted:
-                    self.assertTrue(admitted, "a lock-aware engine coordinates itself")
+                clone = review_runtime.engine_data_clone()
+            self.assertEqual(clone, state / "xdg/tauceti-review/data/TauCetiProject__TauCetiData")
+            git = clone / ".git"
+            with review_runtime.legacy_sync(root, clone) as (admitted, locks):
+                self.assertEqual((admitted, locks), (True, ()), "no clone yet: the engine makes one with a tree")
+            git.mkdir(parents=True)
+            (git / "index").write_text("x")
+            with review_runtime.legacy_sync(root, clone) as (admitted, locks):
+                self.assertTrue(admitted)
+                self.assertEqual(len(locks), 1, "the archive sync lock is never created here")
+                self.assertTrue(held(git / review_runtime.LEGACY_SYNC_LOCK))
+            self.assertFalse((git / review_runtime.ARCHIVE_SYNC_LOCK).exists())
+            (git / review_runtime.ARCHIVE_SYNC_LOCK).touch()  # a lock-aware engine has synced here
+            with review_runtime.legacy_sync(root, clone) as (admitted, locks):
+                self.assertEqual(len(locks), 2)
+                self.assertTrue(held(git / review_runtime.ARCHIVE_SYNC_LOCK))
+                # The engine process inherits them: they outlive this worker should it die.
+                child = subprocess.Popen(["sleep", "30"], pass_fds=locks)
+            try:
+                self.assertTrue(held(git / review_runtime.LEGACY_SYNC_LOCK))
+                self.assertTrue(held(git / review_runtime.ARCHIVE_SYNC_LOCK))
+            finally:
+                child.kill()
+                child.wait()
+            (git / "index").unlink()  # the tree was moved aside
+            with review_runtime.legacy_sync(root, clone) as (admitted, _):
+                self.assertFalse(admitted)
+            (root / "runner/archive.py").write_text(
+                f"SYNC_LOCK = {review_runtime.ARCHIVE_SYNC_LOCK!r}\ndef _checked_out(data_dir): pass\n"
+            )
+            with review_runtime.legacy_sync(root, clone) as (admitted, locks):
+                self.assertEqual((admitted, locks), (True, ()), "a lock-aware engine coordinates itself")
 
     def test_invalid_configured_revision_is_rejected_before_fetch(self):
         with patch.dict(os.environ, {"TAUCETI_REVIEW_REF": "floating-branch"}), self.assertRaises(NoProgress):

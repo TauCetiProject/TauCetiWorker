@@ -60,38 +60,41 @@ def takes_sync_lock(directory) -> bool:
     return "def _checked_out(" in text and ARCHIVE_SYNC_LOCK in text
 
 
-@contextlib.contextmanager
-def legacy_sync(directory, cfg):
-    """Admit an archive sync by the engine at `directory`: yields whether it may run.
-
-    A lock-aware engine coordinates with retention itself. One that ignores the archive sync lock
-    runs holding `LEGACY_SYNC_LOCK` in every clone it may open, which retention also takes before it
-    moves an old tree aside, and only while each such clone still has its index: without one the
-    tree is gone (or was never checked out), and such an engine would rebuild or commit from it."""
-    if takes_sync_lock(directory):
-        yield True
-        return
-    from .retention import review_data_clone
-
-    data = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData").replace("/", "__")
-    clones = set()
-    located = review_data_clone(cfg)
-    if located:
-        clones.add(located[0])
-    # Where the engine itself opens the clone (TauCetiReview `runner/cli.py` CACHE_DIR).
+def engine_data_clone() -> Path:
+    """The TauCetiData clone the review engine syncs by default (TauCetiReview `runner/cli.py`
+    CACHE_DIR): under the worker's isolated home on Linux, where retention manages it."""
     cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
-    clones.add(Path(cache) / "tauceti-review" / "data" / data)
+    data = os.environ.get("TAUCETI_DATA_REPO", "TauCetiProject/TauCetiData").replace("/", "__")
+    return Path(cache) / "tauceti-review" / "data" / data
+
+
+@contextlib.contextmanager
+def legacy_sync(directory, clone):
+    """Admit an archive sync of `clone` by the engine at `directory`: yields (admitted, the lock
+    descriptors the engine process must inherit).
+
+    A lock-aware engine coordinates through the archive sync lock itself. One that ignores it runs
+    holding `LEGACY_SYNC_LOCK`, which retention also takes before it moves an old tree aside, and the
+    archive sync lock once a lock-aware engine has created it, so it never overlaps either; and only
+    while the clone still has its index: without one the tree is gone (or was never checked out),
+    and such an engine would rebuild or commit from it. The engine process inherits both locks, so
+    they outlive the worker should it die mid-sync."""
+    git = None if clone is None else clone / ".git"
+    if takes_sync_lock(directory) or git is None or git.is_symlink() or not git.is_dir():
+        yield True, ()  # No clone yet: this engine makes one with a tree, which retention leaves.
+        return
     with contextlib.ExitStack() as held:
-        for clone in sorted(clones):
-            git = clone / ".git"
-            if git.is_symlink() or not git.is_dir():
-                continue  # No clone yet: this engine makes one with a tree, which retention leaves.
-            stream = held.enter_context((git / LEGACY_SYNC_LOCK).open("a"))
+        descriptors = []
+        for name, mode in ((LEGACY_SYNC_LOCK, "a"), (ARCHIVE_SYNC_LOCK, "r")):
+            if mode == "r" and not (git / name).is_file():
+                continue  # never created here: its presence is a lock-aware engine's evidence
+            stream = held.enter_context((git / name).open(mode))
             fcntl.flock(stream, fcntl.LOCK_EX)
-            if not (git / "index").exists():
-                yield False
-                return
-        yield True
+            descriptors.append(stream.fileno())
+        if not (git / "index").exists():
+            yield False, ()
+            return
+        yield True, tuple(descriptors)
 
 
 def resolve(cfg):
