@@ -26,12 +26,12 @@ import json
 import os
 import random
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .config import Die, NoEligibleTarget, SourceUnavailable, log
+from .config import Die, NoEligibleTarget, NoProgress, SourceUnavailable, log
 from .survey import TARGET_MARKER_RE
 
 MARKER_RE = re.compile(r"<!--\s*tauceti-targets:v1\s*-->")
@@ -74,6 +74,7 @@ class TargetItem:
     fp_rule: int | None = None
     held: bool = False  # a `held:` clause: the list's author keeps the item from being assigned
     credit: str | None = None  # the state of a credit for its section and fingerprint (credits.py)
+    credit_problem: str = ""  # why a `malformed` chain cannot be read
 
 
 @dataclass(frozen=True)
@@ -222,11 +223,9 @@ def load_goal(roadmap: Path, name: str) -> Targets:
         raise Die(f"goal {name}: {where} in the roadmap checkout: {getattr(e, 'strerror', None) or e}") from None
 
 
-def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
-    """The (focus, id) pairs of a pull request body's target markers, and the subset whose marker
-    says `"partial": true`: a part or a prerequisite of the item, which merging does not complete."""
-    keys: set[Key] = set()
-    partial: set[Key] = set()
+def _markers(body: str) -> Iterator[tuple[Key, dict]]:
+    """Each target marker of a pull request body whose `focus` and `id` are nonempty strings, with
+    its (focus, id) key and its decoded fields."""
     for match in TARGET_MARKER_RE.finditer(body or ""):
         try:
             data = json.loads(match.group(1))
@@ -236,9 +235,18 @@ def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
             continue
         focus, ident = data.get("focus"), data.get("id")
         if isinstance(focus, str) and focus and isinstance(ident, str) and ident:
-            keys.add((focus, ident))
-            if data.get("partial") is True:
-                partial.add((focus, ident))
+            yield (focus, ident), data
+
+
+def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
+    """The (focus, id) pairs of a pull request body's target markers, and the subset whose marker
+    says `"partial": true`: a part or a prerequisite of the item, which merging does not complete."""
+    keys: set[Key] = set()
+    partial: set[Key] = set()
+    for key, data in _markers(body):
+        keys.add(key)
+        if data.get("partial") is True:
+            partial.add(key)
     return keys, partial
 
 
@@ -246,13 +254,8 @@ def marker_bases(body: str) -> dict[Key, tuple[object, object]]:
     """The (fp, fp_rule) each complete marker of a body records for its key; (None, None) for a marker
     written without them."""
     bases: dict = {}
-    for match in TARGET_MARKER_RE.finditer(body or ""):
-        try:
-            data = json.loads(match.group(1))
-        except ValueError:
-            continue
-        if isinstance(data, dict) and data.get("partial") is not True:
-            key = (data.get("focus"), data.get("id"))
+    for key, data in _markers(body):
+        if data.get("partial") is not True:
             bases.setdefault(key, (data.get("fp"), data.get("fp_rule")))
     return bases
 
@@ -315,14 +318,15 @@ def overlay_live(targets: Targets, inflight: set[Key], done: set[Key]) -> Target
 CREDIT_NOTES = {
     "live": "credit: awaiting confirmation",
     "confirmed": "credit: confirmed",
-    "malformed": "credit: unreadable record",
+    "malformed": "credit: record unreadable, held until repaired",
 }
 
 
 def overlay_credits(targets: Targets, states: dict) -> Targets:
     """The list with each item's credit applied (`states` maps a credits.Pair to its PairState). A
     confirmed credit makes the item done; a live one, or a chain that cannot be read, keeps an open
-    item from being handed out without making it done, so its dependents wait. An item is looked up
+    item from being handed out without making it done, so its dependents wait (`candidates` turns a
+    list that offers nothing because of an unreadable chain into a failure). An item is looked up
     by its own fingerprint and rule, so a credit for other text holds nothing, and an item without a
     fingerprint is unchanged."""
     from .credits import Pair
@@ -334,7 +338,9 @@ def overlay_credits(targets: Targets, states: dict) -> Targets:
             return it
         if state.done:
             return replace(it, status="done", credit=state.state)
-        return replace(it, status="inflight" if it.status == "open" else it.status, credit=state.state)
+        return replace(
+            it, status="inflight" if it.status == "open" else it.status, credit=state.state, credit_problem=state.problem
+        )
 
     return Targets(targets.preamble, {a: [apply(it) for it in items] for a, items in targets.areas.items()})
 
@@ -625,7 +631,9 @@ def candidates(
     outside `skip`, shuffled so that workers started together spread out, in file order within an
     area. `within`, for an umbrella (docs/umbrellas.md), keeps only those of the umbrella's areas that
     are roadmap areas now, which are then taken like all areas; `only` is the umbrella's name.
-    NoEligibleTarget, saying why, when the list offers nothing."""
+    NoEligibleTarget, saying why, when the list offers nothing; plain NoProgress, naming each chain's
+    problem, when it offers nothing and a credit chain that cannot be read holds an item in scope,
+    since what that item's dependents may do is then unknown."""
     pinned = within is None and only not in ("auto", "any", "")
     within = None if within is None else set(within)
 
@@ -639,7 +647,12 @@ def candidates(
         return [it for a in areas for it in eligible_items(targets, a)]
     waiting = sum(it.status == "open" for it in targets.items() if scoped(it.area))
     outside = [] if within is None else [a for a in eligible_areas(targets) if a not in within]
-    held = sum(it.status == "inflight" and it.credit is not None for it in targets.items() if scoped(it.area))
+    held = sum(it.status == "inflight" and it.credit == "live" for it in targets.items() if scoped(it.area))
+    broken = [
+        it
+        for it in targets.items()
+        if it.credit == "malformed" and it.status != "done" and scoped(it.area) and (pinned or it.area not in skip)
+    ]
     if eligible and not pinned:
         why = f"every area with an eligible item is in --roadmap-skip: {', '.join(eligible)}"
     elif waiting:
@@ -651,6 +664,13 @@ def candidates(
     if held:
         why += f"; {held} item(s) held by a credit awaiting confirmation"
     named = only not in ("auto", "any", "")
+    if broken:
+        problems = "; ".join(f"{it.area}/{it.slug}: {it.credit_problem}" for it in broken[:5])
+        raise NoProgress(
+            f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why}), and "
+            f"{len(broken)} item(s) are held by a credit chain that cannot be read: {problems}"
+            f"{' …' if len(broken) > 5 else ''}"
+        )
     raise NoEligibleTarget(f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why})")
 
 

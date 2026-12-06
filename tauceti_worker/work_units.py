@@ -4105,9 +4105,12 @@ def with_credits(w, listed: Targets, source=None) -> Targets:
     credited = overlay_credits(listed, states)
     for state, slugs in sorted(targets_credited(credited).items()):
         what = {"live": "held by a credit awaiting confirmation", "confirmed": "done by a confirmed credit"}.get(
-            state, "held: its credit record cannot be read"
+            state, "held until its credit chain is repaired"
         )
         log(f"target list: {len(slugs)} item(s) {what}: {', '.join(slugs[:10])}{' …' if len(slugs) > 10 else ''}")
+    for pair, state in sorted(states.items()):
+        if state.state == "malformed":
+            log(f"target list: credit chain of {pair.key} (fp {pair.fp_rule}:{pair.fp}) cannot be read: {state.problem}")
     return credited
 
 
@@ -4412,7 +4415,7 @@ other contributors' claims, or the hard rules of the repo.
 {guidance}
 
 """
-    umbrella_text = umbrella_prompt(umbrella, only, assigned=targets_path is not None)
+    umbrella_text = umbrella_prompt(umbrella, only, assigned=item is not None)
     if bubble:
         mounts = [f"{refs / 'roadmap'}:/opt/roadmap:ro", f"{refs / 'review'}:/opt/review:ro"]
         if bundle is not None:
@@ -4488,11 +4491,12 @@ other contributors' claims, or the hard rules of the repo.
     push_scope = current_round_id() or os.urandom(16).hex()
     try:
         claim_env = {}
-        # List assignments already hold a host-side claim; native agents use their source
-        # claim wrapper, whose GitHub namespace must be resolved outside native activation.
+        # List assignments already hold a host-side claim (a goal round that fell back to an ordinary
+        # round holds none); native agents use their source claim wrapper, whose GitHub namespace
+        # must be resolved outside native activation.
         from .worker_sources import current
 
-        if targets_path is None and current() is None:
+        if item is None and current() is None:
             try:
                 namespace = claims_repo()
             except (Die, GitHubError, ForgeError, NoProgress, OSError) as error:
