@@ -31,7 +31,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .config import Die, NoProgress, SourceUnavailable, log
+from .config import Die, NoEligibleTarget, SourceUnavailable, log
 from .survey import TARGET_MARKER_RE
 
 MARKER_RE = re.compile(r"<!--\s*tauceti-targets:v1\s*-->")
@@ -176,6 +176,33 @@ def load_targets(path: Path) -> Targets:
         return parse_targets(Path(path).read_text())
     except (OSError, UnicodeDecodeError, Die) as e:
         raise Die(f"roadmap targets: {path}: {getattr(e, 'strerror', None) or e}") from None
+
+
+GOAL_DIR = "goals"
+_GOAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def check_goal_name(name: str) -> str:
+    """`name` when it can name a goal file (`goals/NAME-items.md`); Die otherwise."""
+    if not _GOAL_RE.fullmatch(name):
+        raise Die(f"goal {name!r}: a goal name is letters, digits, `_` and `-`, as in {GOAL_DIR}/NAME.toml")
+    return name
+
+
+def goal_items(roadmap: Path, name: str) -> Path:
+    """The items file of goal `name` in the roadmap checkout at `roadmap`."""
+    return Path(roadmap) / GOAL_DIR / f"{check_goal_name(name)}-items.md"
+
+
+def load_goal(roadmap: Path, name: str) -> Targets:
+    """Goal `name`'s items, read and validated like a target list. A file that is missing, unreadable
+    or not a target list is a Die naming it, never an empty goal."""
+    path = goal_items(roadmap, name)
+    try:
+        return parse_targets(path.read_text())
+    except (OSError, UnicodeDecodeError, Die) as e:
+        where = f"{GOAL_DIR}/{path.name}"
+        raise Die(f"goal {name}: {where} in the roadmap checkout: {getattr(e, 'strerror', None) or e}") from None
 
 
 def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
@@ -518,7 +545,7 @@ def candidates(
     outside `skip`, shuffled so that workers started together spread out, in file order within an
     area. `within`, for an umbrella (docs/umbrellas.md), keeps only those of the umbrella's areas that
     are roadmap areas now, which are then taken like all areas; `only` is the umbrella's name.
-    NoProgress, saying why, when the list offers nothing."""
+    NoEligibleTarget, saying why, when the list offers nothing."""
     pinned = within is None and only not in ("auto", "any", "")
     within = None if within is None else set(within)
 
@@ -541,7 +568,7 @@ def candidates(
     else:
         why = "no open items"
     named = only not in ("auto", "any", "")
-    raise NoProgress(f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why})")
+    raise NoEligibleTarget(f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why})")
 
 
 def render_item(targets: Targets, item: TargetItem) -> str:
