@@ -98,11 +98,12 @@ def sync_admission(directory, clone):
         descriptors = []
         admission = admission_lock(clone)
         admission.parent.mkdir(parents=True, exist_ok=True)
-        locks = [(admission, "a")]
+        stream = held.enter_context(admission.open("a"))
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        descriptors.append(stream.fileno())
+        # Only after admission: the sync admitted before this one may have just created it.
         if not aware and not git.is_symlink() and (git / ARCHIVE_SYNC_LOCK).is_file():
-            locks.append((git / ARCHIVE_SYNC_LOCK, "r"))  # never created here: it is evidence
-        for path, mode in locks:
-            stream = held.enter_context(path.open(mode))
+            stream = held.enter_context((git / ARCHIVE_SYNC_LOCK).open("r"))  # never created here
             fcntl.flock(stream, fcntl.LOCK_EX)
             descriptors.append(stream.fileno())
         if not aware and os.path.lexists(git) and not (git / "index").exists():
