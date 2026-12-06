@@ -4255,6 +4255,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     refs = w.cfg.state / "refs"
     goal_name = goal()
     listed = None
+    item = None
     if goal_name is not None:
         if targets_path is not None:
             raise Die("--goal and --roadmap-targets are exclusive: a goal is a target list")
@@ -4370,7 +4371,7 @@ other contributors' claims, or the hard rules of the repo.
 {guidance}
 
 """
-    umbrella_text = umbrella_prompt(umbrella, only, assigned=targets_path is not None)
+    umbrella_text = umbrella_prompt(umbrella, only, assigned=item is not None)
     if bubble:
         mounts = [f"{refs / 'roadmap'}:/opt/roadmap:ro", f"{refs / 'review'}:/opt/review:ro"]
         if bundle is not None:
@@ -4441,11 +4442,12 @@ other contributors' claims, or the hard rules of the repo.
     push_scope = current_round_id() or os.urandom(16).hex()
     try:
         claim_env = {}
-        # List assignments already hold a host-side claim; native agents use their source
-        # claim wrapper, whose GitHub namespace must be resolved outside native activation.
+        # List assignments already hold a host-side claim (a goal round that fell back to an ordinary
+        # round holds none); native agents use their source claim wrapper, whose GitHub namespace
+        # must be resolved outside native activation.
         from .worker_sources import current
 
-        if targets_path is None and current() is None:
+        if item is None and current() is None:
             try:
                 namespace = claims_repo()
             except (Die, GitHubError, ForgeError, NoProgress, OSError) as error:

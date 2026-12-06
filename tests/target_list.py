@@ -1347,6 +1347,25 @@ class Goal(unittest.TestCase):
                 self.assertNotIn("Your target is assigned", prompt)
         self.claims.begin_target_work.assert_not_called()
 
+    def test_the_fallback_resolves_the_ordinary_claim_namespace(self):
+        seen = []
+        work.run_agent_host.side_effect = lambda cwd, prompt, *a, **k: (
+            seen.append(os.environ.get("CLAIM_REPO")) or self.prompts.append(prompt) or 0
+        )
+        with patch.dict(os.environ, {"TAUCETI_ROADMAP_SKIP": "MeasureTheory"}):
+            os.environ.pop("CLAIM_REPO", None)
+            self.w.gh = github(open_bodies=[marker("MeasureTheory", "MT.1.2")])
+            self.author()
+            with patch.object(work, "claims_repo", side_effect=tc.GitHubError("HTTP 504")):
+                self.author()
+            self.claims.begin_target_work.assert_not_called()
+        with patch.dict(os.environ, {}):
+            os.environ.pop("CLAIM_REPO", None)
+            self.w.gh = github()
+            self.author()
+        self.assertEqual(seen, ["org/claims", "alice/TauCeti", None])
+        self.claims.begin_target_work.assert_called_once_with("MeasureTheory", "MT.1.2")
+
     def test_the_fallback_never_draws_a_skipped_area(self):
         self.w.gh = github(open_bodies=[marker("MeasureTheory", "MT.1.2")])
         with patch.dict(os.environ, {"TAUCETI_ROADMAP_SKIP": "MeasureTheory,Probability"}):
