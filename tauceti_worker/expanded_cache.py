@@ -502,10 +502,10 @@ def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT, timeout=60, strict=F
 
 
 def _ref_exists(cwd, ref, timeout, run=subprocess.run):
-    found = run(
-        ["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], cwd=cwd, capture_output=True, timeout=timeout
-    )
-    return found.returncode == 0
+    """False only when Git says the ref is absent (exit 1); a ref to a missing object, or any Git
+    error, counts as present, so a strict walk treats it as broken rather than as no branch."""
+    found = run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=cwd, capture_output=True, timeout=timeout)
+    return found.returncode != 1
 
 
 def revision_inputs(path):

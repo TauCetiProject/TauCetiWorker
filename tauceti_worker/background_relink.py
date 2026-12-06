@@ -165,8 +165,13 @@ def start(state: Path, running: subprocess.Popen | None = None) -> subprocess.Po
     if running is not None and running.poll() is None:
         return running
     state = worker_state(state)
-    if not enabled() or not (state / REQUESTS).is_file():
+    if not enabled():
         return None
+    if not (state / REQUESTS).is_file():
+        from . import lake_prune
+
+        if not (lake_prune.enabled(os.environ) and lake_prune.pending(state)):
+            return None
     from .paths import self_argv, self_env
 
     try:

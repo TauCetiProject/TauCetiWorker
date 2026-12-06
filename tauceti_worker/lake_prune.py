@@ -304,6 +304,9 @@ def named_by_mappings(store, budget):
     names = set()
     outputs = store / "outputs"
     for package in os.scandir(outputs):
+        if package.is_symlink():
+            # Lake reads mappings through it, but its inventory is not this store's to vouch for.
+            raise OSError(f"{package.path} is a symbolic link")
         if not package.is_dir(follow_symlinks=False):
             continue
         with os.scandir(package.path) as entries:
@@ -394,6 +397,10 @@ def prune(state, env, *, stop=lambda: False, now=None, requested=()):
     started = time.monotonic()
     found = trees(state, requested)
     for checkout, lake in found:
+        if stop():
+            report["stopped"] = True
+            report["skipped"] = "the next round wanted the tree before the prune began"
+            return _finish(state, _carry(report, previous), started)
         # A recently interrupted round may have left its agent's processes behind; after a day,
         # a tree the worker has not used again must not hold up the store every tree shares.
         if interrupted(lake) and _younger((lake / IN_PROGRESS), now, LOCAL_AGE):
@@ -433,6 +440,10 @@ def _pruning(state, env, store, outputs, found, pool, budget, report, previous, 
     recent = int(_number(env, "TAUCETI_LAKE_PRUNE_REVISIONS", REVISIONS))
     try:
         keys, traced_names = traced([lake for _, lake in found], budget)
+        if gone := [str(lake) for _, lake in found if not lake.is_dir()]:
+            # Parked or removed while its traces were read: what they name is unknown.
+            report["skipped"] = f"build trees moved while their traces were read: {gone}"
+            return _finish(state, _carry(report, previous), started)
         try:
             revision_keys = wanted(pool, [checkout for checkout, _ in found], env, recent, budget)
         except (OSError, subprocess.SubprocessError) as error:
@@ -446,20 +457,25 @@ def _pruning(state, env, store, outputs, found, pool, budget, report, previous, 
         report["kept_traced"], report["kept_revisions"] = len(keys), len(revision_keys)
         budget.restart()
         cursor = previous.get("mapping_cursor")
-        converged, cursor = prune_mappings(
-            outputs,
-            keys | revision_keys,
-            budget,
-            report,
-            now=now,
-            grace=grace,
-            local_age=local_age,
-            cursor=cursor if isinstance(cursor, str) else None,
-        )
-        if cursor is not None:
-            report["mapping_cursor"] = cursor
         every = _number(env, "TAUCETI_LAKE_PRUNE_ARTIFACT_HOURS", ARTIFACT_HOURS) * 3600
         pending = isinstance(previous.get("artifact_cursor"), str) or previous.get("artifacts_pending")
+        if pending and not isinstance(cursor, str):
+            # A finished mapping cycle left the artifacts to do: they go before the next cycle,
+            # which could otherwise take every pass and never reach them.
+            converged = True
+        else:
+            converged, cursor = prune_mappings(
+                outputs,
+                keys | revision_keys,
+                budget,
+                report,
+                now=now,
+                grace=grace,
+                local_age=local_age,
+                cursor=cursor if isinstance(cursor, str) else None,
+            )
+            if cursor is not None:
+                report["mapping_cursor"] = cursor
         due = pending or now - report["artifacts_complete_at"] >= every
         if converged and due and not budget.spent():
             try:
@@ -488,7 +504,8 @@ def _pruning(state, env, store, outputs, found, pool, budget, report, previous, 
                     report["artifacts_pending"] = True
                     if cursor is not None:
                         report["artifact_cursor"] = cursor
-        elif pending:
+        elif pending or (converged and due):
+            # Due but not reached (the mappings used up this pass): the next pass starts with it.
             report["artifacts_pending"] = True
             if isinstance(previous.get("artifact_cursor"), str):
                 report["artifact_cursor"] = previous["artifact_cursor"]
@@ -504,6 +521,13 @@ def _pruning(state, env, store, outputs, found, pool, budget, report, previous, 
         report["error"] = f"{type(error).__name__}: {error}"
         _carry(report, previous)
     return _finish(state, report, started)
+
+
+def pending(state):
+    """Whether the last pass left work for the next one (the between-rounds child then runs even
+    if no round asked for a relink)."""
+    report = read_json(Path(state) / STATE)
+    return isinstance(report, dict) and bool(report.get("incomplete"))
 
 
 def relink_first(state):

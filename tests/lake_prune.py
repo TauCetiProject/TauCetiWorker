@@ -199,7 +199,7 @@ class Prune(unittest.TestCase):
 
         reports = []
         with patch.object(lake_prune.time, "monotonic", monotonic), patch.object(lake_prune, "CHECK_EVERY", 1):
-            for _ in range(10):
+            for _ in range(40):
                 reports.append(self.prune(TAUCETI_LAKE_PRUNE_BUDGET_S="3"))
                 if not reports[-1].get("incomplete"):
                     break
@@ -407,6 +407,79 @@ class Prune(unittest.TestCase):
         self.assertIn("revision walk failed", report["skipped"])
         self.assertEqual(self.left(), [key(2)])
 
+    def test_a_broken_base_branch_skips_the_pass(self):
+        self.revision("a" * 40, [1], age=DAY)
+        self.mapping(2)
+        repo = self.checkout
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        for args in (
+            ["init", "-q", "-b", "main"],
+            ["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "x"],
+        ):
+            subprocess.run(["git", *args], cwd=repo, check=True, env=env)
+        # origin/main names an object the repository lacks: a broken walk, not an absent branch.
+        (repo / ".git/refs/remotes/origin").mkdir(parents=True)
+        (repo / ".git/refs/remotes/origin/main").write_text("1" * 40 + "\n")
+        with patch.dict(os.environ, env):
+            report = self.prune()
+        self.assertIn("revision walk failed", report["skipped"])
+        self.assertEqual(self.left(), [key(2)])
+        # An absent base branch is an ordinary miss.
+        (repo / ".git/refs/remotes/origin/main").unlink()
+        with patch.dict(os.environ, env):
+            self.assertNotIn("skipped", self.prune())
+
+    def test_a_tree_parked_while_its_traces_are_read_skips_the_pass(self):
+        self.revision("a" * 40, [1], age=DAY)
+        self.mapping(2)
+        lake = self.checkout / ".lake"
+        real = lake_prune.traced
+
+        def traced(lakes, budget):
+            found = real(lakes, budget)
+            lake.rename(self.checkout / "moved")
+            return found
+
+        with patch.object(lake_prune, "traced", traced):
+            report = self.prune()
+        self.assertIn("moved while their traces were read", report["skipped"])
+        self.assertEqual(self.left(), [key(2)])
+
+    def test_a_redirected_package_defers_the_artifacts(self):
+        self.revision("a" * 40, [1], age=DAY)
+        self.mapping(2)
+        elsewhere = self.root / "mathlib-outputs"
+        elsewhere.mkdir()
+        (self.store / "outputs/mathlib").symlink_to(elsewhere)
+        before = sorted(p.name for p in (self.store / "artifacts").iterdir())
+        report = self.prune()
+        self.assertEqual(report["mappings_deleted"], 1)
+        self.assertIn("symbolic link", report["artifacts_deferred"])
+        self.assertEqual(sorted(p.name for p in (self.store / "artifacts").iterdir()), before)
+
+    def test_a_round_already_waiting_stops_before_the_process_scan(self):
+        self.revision("a" * 40, [1], age=DAY)
+        self.mapping(2)
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            patch("tauceti_worker.canonical_store.writers", side_effect=AssertionError("scanned")),
+        ):
+            report = lake_prune.prune(self.state, self.env, stop=lambda: True, now=NOW)
+        self.assertTrue(report["stopped"])
+        self.assertEqual(self.left(), [key(2)])
+
+    def test_artifacts_the_mappings_left_no_budget_for_come_next(self):
+        self.revision("a" * 40, [1], age=DAY)
+        self.mapping(2)
+        report = self.prune(TAUCETI_LAKE_PRUNE_PER_PASS="1")
+        self.assertEqual(report["mappings_deleted"], 1)
+        self.assertTrue(report["artifacts_pending"])
+        self.assertTrue(report["incomplete"])
+        self.assertTrue(lake_prune.pending(self.state))
+        report = self.prune(TAUCETI_LAKE_PRUNE_PER_PASS="10")
+        self.assertEqual(report["artifacts_deleted"], 3)
+        self.assertFalse(lake_prune.pending(self.state))
+
     def test_a_round_wanting_the_tree_stops_the_pass(self):
         self.revision("a" * 40, [1], age=DAY)
         for n in range(2, 2 + 2 * lake_prune.CHECK_EVERY):
@@ -508,6 +581,23 @@ class Child(unittest.TestCase):
             ):
                 background.main(str(state))
             self.assertEqual(calls, [("prune",), ("relink",)])
+
+    def test_unfinished_prune_work_starts_the_child_without_a_relink_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(os.path.realpath(tmp)) / "w1"
+            state.mkdir()
+            (state / "round.lock").touch()
+            started = []
+            with (
+                patch.object(background, "enabled", lambda *a: True),
+                patch.object(background.subprocess, "Popen", lambda *a, **k: started.append(a) or "child"),
+            ):
+                self.assertIsNone(background.start(state))
+                (state / lake_prune.STATE).write_text(json.dumps({"incomplete": True}))
+                self.assertEqual(background.start(state), "child")
+                with patch.dict(os.environ, {"TAUCETI_LAKE_PRUNE": "0"}):
+                    self.assertIsNone(background.start(state))
+            self.assertEqual(len(started), 1)
 
 
 if __name__ == "__main__":

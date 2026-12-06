@@ -690,11 +690,13 @@ A pass deletes at most 50,000 names (`TAUCETI_LAKE_PRUNE_PER_PASS`) in 120 secon
 (`TAUCETI_LAKE_PRUNE_BUDGET_S`, for each of the two deleting phases, after it has read what to keep), stops when the next round
 wants the tree, and the next pass resumes after the last name it examined; after a pass that left nothing to delete, passes rest for 30 minutes
 (`TAUCETI_LAKE_PRUNE_REST_MIN`). It skips a worker with no pool revision index, a pass whose revision
-walk fails or that cannot list a build directory, a tree a round was interrupted on in the last day, or a Lake or Lean process naming a tree, and never touches an operator-supplied
+walk fails (an absent base branch is not a failure), that cannot list a build directory or whose build tree moves while it reads the traces, a tree a round was interrupted on in the last day, or a Lake or Lean process naming a tree, and never touches an operator-supplied
 `LAKE_CACHE_DIR` or a store reached through a symbolic link. `TAUCETI_LAKE_PRUNE=0` turns it off.
 With `TAUCETI_PERSISTENT_WORKTREES=0`, a released worktree has no Git history to walk, so only its
 traces and the newest maps protect its mappings. The last pass's counts, including
-`mappings_left`, are in `<worker state>/lake-store-prune.json`. A pruned mapping only costs a cache
+`mappings_left`, are in `<worker state>/lake-store-prune.json`; while that pass left work
+(`incomplete`), the between-rounds child runs after each round even when no relink was requested.
+Artifacts wait while any package's `outputs/` directory is a symbolic link. A pruned mapping only costs a cache
 miss: a preparation that fetches it hydrates it again from the pool, or Lake rebuilds the module.
 
 ### Capping each worker's Lake store
