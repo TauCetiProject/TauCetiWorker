@@ -440,7 +440,19 @@ class AttributionTests(unittest.TestCase):
             os.utime(ahead / ".git" / "FETCH_HEAD", (self.now - 60, self.now - 60))
             os.utime(self.root / "archive" / ".git" / "FETCH_HEAD", (self.now, self.now))
             self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
+            sources = self.db.execute("SELECT * FROM review_archive_sources ORDER BY path").fetchall()
             attr.prepare_reviews(self.db, self.now + 602 + attr.ARCHIVE_GRACE)
+            settled = self.db.execute("SELECT MAX(checked) FROM review_archive_checks").fetchone()[0]
+            self.assertLess(settled, 1e99)
+            # A pass that decided nothing leaves no newer fetch time behind either.
+            self.assertEqual(self.db.execute("SELECT * FROM review_archive_sources ORDER BY path").fetchall(), sources)
+            # `ahead` now mid-sync again, its last fetch older than the one read: read, never settled.
+            (ahead / ".git" / "FETCH_HEAD").write_text("1" * 40 + "\tbranch main\n")
+            os.utime(self.root / "archive" / ".git" / "FETCH_HEAD", (self.now + 30, self.now + 30))
+            self.db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
+            with patch.object(attr, "_prepare_reviews", wraps=attr._prepare_reviews) as scan:
+                attr.prepare_reviews(self.db, self.now + 903 + attr.ARCHIVE_GRACE)
+            self.assertEqual(scan.call_count, 1)
             settled = self.db.execute("SELECT MAX(checked) FROM review_archive_checks").fetchone()[0]
             self.assertLess(settled, 1e99)
 

@@ -411,17 +411,18 @@ def prepare_reviews(db, now, priority=()):
     # meanwhile is in nothing that was read.
     db.execute("SAVEPOINT review_scan")
     try:
-        _select_and_scan(db, now, priority, roots)
+        decided = _select_and_scan(db, now, priority, roots)
     except BaseException:
         db.execute("ROLLBACK TO review_scan")
         db.execute("RELEASE review_scan")
         raise
-    if any(archive_state(root) != state for root, state in states.items()):
+    if not decided or any(archive_state(root) != state for root, state in states.items()):
         db.execute("ROLLBACK TO review_scan")
     db.execute("RELEASE review_scan")
 
 
 def _select_and_scan(db, now, priority, roots):
+    """One pass; False when it decided nothing, so its source times are rolled back too."""
     deadline = time.monotonic() + MAX_SECONDS
     fetched, snapshots, heads, between = 0, [], {}, None
     for root, full in roots.items():
@@ -442,9 +443,9 @@ def _select_and_scan(db, now, priority, roots):
             # Gone, not mid-sync: a clone briefly between states keeps its last verified fetch.
             db.execute("DELETE FROM review_archive_sources WHERE path=?", (str(root),))
     if not snapshots and any(full and (root / ".git").exists() for root, full in roots.items()):
-        return  # The clone is mid-sync: an outbox alone must never stand for the whole archive.
+        return False  # The clone is mid-sync: an outbox alone must never stand for the whole archive.
     if between is not None and between >= max(snapshots)[0]:
-        return  # The freshest clone is mid-sync: an older one must not stand for it.
+        return False  # The freshest clone is mid-sync: an older one must not stand for it.
     # Every normal data clone contains the canonical history. Read the freshest
     # consistent clone and union local outboxes, rather than reading N copies.
     selected = {root for root, full in roots.items() if not full}
@@ -455,17 +456,21 @@ def _select_and_scan(db, now, priority, roots):
         if git_backed(fresh) and heads.get(fresh):
             objects[fresh / "records" / "rounds"] = GitObjects(fresh, heads[fresh])
         elif git_backed(fresh):
-            return  # HEAD moved since it was validated: read it on a later pass, never its files.
+            return False  # HEAD moved since it was validated: read it on a later pass, never its files.
     roots = sorted({p / "records" / "rounds" for p in selected if (p / "records" / "rounds").is_dir()} | set(objects))
     if not roots:
-        return
+        return False
     try:
         due = db.execute("SELECT 1 FROM review_archive_checks WHERE checked<=? LIMIT 1", (now - 300,)).fetchone()
         if snapshots and (due or priority) and not behind(max(snapshots)[1], heads, deadline):
             # A clone that fetched earlier holds a newer commit (its own push) than the one read:
             # decide nothing until the one read has it.
-            return
-        _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, deadline)
+            return False
+        # A clone mid-sync may already have pushed a record the one read lacks: nothing settles
+        # for good until it is consistent again.
+        settle = between is None
+        _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, deadline, settle)
+        return True
     finally:
         for reader in objects.values():
             reader.close()
@@ -524,7 +529,7 @@ def _listing(root, number, objects, commits, deadline):
     }
 
 
-def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, deadline):
+def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, deadline, settle=True):
     pending = [
         tuple(key)
         for key in priority
@@ -606,7 +611,7 @@ def _prepare_reviews(db, now, priority, roots, objects, snapshots, fetched, dead
                 or (landed[0] is None and landed[1] == "CLOSED")
             )
         )
-        checked_at = 1e99 if settled else now
+        checked_at = 1e99 if settled and settle else now
         if prior and prior[0] and prior[1] == fingerprint:
             # Archive records are write-if-absent. Unchanged directory entries
             # require no enumeration, per-file stats, or JSON parsing.
