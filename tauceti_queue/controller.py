@@ -4506,10 +4506,10 @@ class Controller:
             offer()
             step(now)
         offer()
-        # Last: an optional log read must not delay the head's reconciliation.
-        self._refresh_unlocated_diagnostics(now)
-        offer()
         self._drain_outbox(self.clock())
+        # Last: an optional log read must not delay the head's reconciliation or the outbox.
+        offer()
+        self._refresh_unlocated_diagnostics(now)
         self._set_state("last_tick_at", now)
         return list(self._reasons)
 
@@ -12066,9 +12066,15 @@ class Controller:
                     if coordinator is not None:
                         observation = coordinator.observe(attempt["id"])
                         verified = (observation.result or {}).get("classification")
-                        run = observation.run if verified in ("source_failure", "policy_failure") else None
+                        if verified not in ("source_failure", "policy_failure"):
+                            raise RuntimeError("no verified failure result readable now")
+                        run = observation.run
                     else:
                         run = self._read_run(attempt["run_id"], with_jobs=True)
+                    if run is not None and not run.diagnostics and coordinator is not None:
+                        raise RuntimeError("the verified failure's log was not readable")
+                    if run is not None and any(d.get("reason") == "log_unavailable" for d in run.diagnostics):
+                        raise RuntimeError("the build job's log was not readable")
             except Exception as error:  # noqa: BLE001 - context only; the task keeps its findings
                 failures = (record or {}).get("failures", 0) + 1
                 done[str(task["id"])] = {
@@ -12079,14 +12085,16 @@ class Controller:
                 self._set_state("diagnostics_refreshed", done)
                 self._reasons.append(f"task {task['id']}: run {attempt['run_id']} not read again: {error}")
                 return
+            # A completed read, whatever it found. A rerun of the run (a newer attempt) hides the
+            # original attempt's jobs from this read; that task keeps its findings.
             done[str(task["id"])] = {"revision": diagnostics.PARSER_REVISION, "read": True}
-            self._set_state("diagnostics_refreshed", done)
             identity = (str(attempt["run_id"]), int(attempt["run_attempt"] or 1))
             if (
                 run is None
                 or (str(run.run_id), int(run.attempt or 1)) != identity
                 or not diagnostics.located(run.diagnostics)
             ):
+                self._set_state("diagnostics_refreshed", done)
                 return
             fresh = [d for d in run.diagnostics if d.get("kind") != "infrastructure"]
             with self.store.transaction():
@@ -12102,7 +12110,9 @@ class Controller:
                     or (str(observed["run_id"]), int(observed["run_attempt"] or 1)) != identity
                     or observed["diagnostics"] != attempt["diagnostics"]
                 ):
+                    self._set_state("diagnostics_refreshed", done)
                     return
+                self._set_state("diagnostics_refreshed", done)
                 previous = loads(attempt["diagnostics"], [])
                 context = [d for d in stored if d not in previous]
                 self.store.update("ci_attempts", {"id": attempt["id"]}, diagnostics=dumps(fresh))
