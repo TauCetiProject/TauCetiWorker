@@ -174,6 +174,7 @@ try:
         stderr=subprocess.DEVNULL,
     )
     wait_for(lambda: (wm.manager_request("ping") or {}).get("graceful_restart"), what="manager")
+    assert wm.manager_request("ping").get("goal") == 1, "the manager does not report the goal keys"
     first = wait_for(lambda: next((e for e in events(log) if e[:2] == ["start", "v1"]), None), what="round 1")
     old_instance = wm.runner_status("graceful").get("instance")
     assert old_instance
