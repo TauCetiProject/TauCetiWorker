@@ -601,6 +601,58 @@ class Hold(RoundFixture, unittest.TestCase):
         self.assertEqual(t.credited(overlaid), {"live": ["MT.1.2"], "confirmed": ["P.2.1"]})
 
 
+class ListsBranch(RoundFixture, unittest.TestCase):
+    """A goal round under TAUCETI_ROADMAP_LISTS_REF assigns only from a snapshot of that branch."""
+
+    def attach(self, source):
+        from tauceti_worker import shared_repositories as shared
+
+        def fetch(repo, dest):
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            if source is not None:
+                shared._SOURCES[str(Path(dest).resolve())] = ("lists", source)
+            return True
+
+        fetching = patch.object(self.work, "fetch_ref", side_effect=fetch)
+        fetching.start()
+        self.addCleanup(fetching.stop)
+        lists = patch.dict(os.environ, {"TAUCETI_ROADMAP_LISTS_REF": "lists"})
+        lists.start()
+        self.addCleanup(lists.stop)
+
+    def test_a_goal_only_round_ends_without_an_assignment(self):
+        from tauceti_worker.config import NoProgress
+
+        self.attach("unavailable")
+        with self.assertRaisesRegex(NoProgress, "branch lists could not be fetched and no earlier snapshot"):
+            self.author()
+        self.assertEqual(self.prompts, [])
+        self.claims.begin_target_work.assert_not_called()
+
+    def test_a_goal_round_falls_back_to_an_ordinary_round(self):
+        self.attach("unavailable")
+        with patch.dict(os.environ, {"TAUCETI_GOAL_ONLY": "0"}):
+            prompt = self.author()
+        self.claims.begin_target_work.assert_not_called()
+        self.assertNotIn("MT.1.", prompt)
+        self.assertNotIn("P.2.", prompt)
+
+    def test_a_checkout_this_process_did_not_attach_is_refused(self):
+        from tauceti_worker.config import NoProgress
+
+        self.attach(None)
+        with self.assertRaisesRegex(NoProgress, "was not taken from the branch lists"):
+            self.author()
+        self.claims.begin_target_work.assert_not_called()
+
+    def test_the_branch_or_its_documented_absence_assigns(self):
+        for source in ("branch", "default"):
+            with self.subTest(source=source):
+                self.attach(source)
+                self.author()
+                self.claims.begin_target_work.assert_called_with("MeasureTheory", "MT.1.2")
+
+
 class Findings(RoundFixture, unittest.TestCase):
     """A round that finds its section already in the library names the evidence; the worker checks
     it and records a credit."""

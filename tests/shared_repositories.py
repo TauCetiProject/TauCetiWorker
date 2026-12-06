@@ -355,3 +355,88 @@ with tempfile.TemporaryDirectory() as tmp:
         with patch.dict(os.environ, TAUCETI_ROADMAP_LISTS_REF=raw):
             assert worker_config.roadmap_lists_ref() == expected, (raw, worker_config.roadmap_lists_ref())
 print("PASS: the roadmap snapshot follows TAUCETI_ROADMAP_LISTS_REF, falls back, and never mixes branches")
+
+# A failed refresh of the lists branch keeps its last snapshot; with none kept, the default branch is
+# served but refused to goal rounds; a branch the remote does not list is the documented fallback.
+with tempfile.TemporaryDirectory() as tmp:
+    remote = Path(tmp) / "remote"
+
+    def git(*args):
+        return subprocess.run(["git", *map(str, args)], capture_output=True, text=True, check=True)
+
+    commit = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm"]
+    git("init", "-q", "-b", "main", remote)
+    (remote / "README").write_text("1.1")
+    git("-C", remote, "add", "README")
+    git("-C", remote, *commit, "main")
+    git("-C", remote, "checkout", "-q", "-b", "lists")
+    (remote / "items").write_text("1.1 needs nothing")
+    git("-C", remote, "add", "items")
+    git("-C", remote, *commit, "lists")
+    lists_sha = git("-C", remote, "rev-parse", "HEAD").stdout.strip()
+    git("-C", remote, "checkout", "-q", "main")
+    original = shared._git
+    offline = {"on": False}
+
+    def flaky_git(*args):
+        args = [remote.as_uri() if str(a) == "https://github.com/org/roadmap" else a for a in args]
+        if offline["on"] and ("ls-remote" in args or "refs/heads/lists" in args):
+            return subprocess.CompletedProcess(args, 128, "", "connection reset")
+        return original(*args)
+
+    logged = []
+    with (
+        patch.dict(os.environ, TAUCETI_SHARED_REPOSITORIES_DIR=tmp + "/shared", TAUCETI_ROADMAP_LISTS_REF="lists"),
+        patch.object(shared, "_git", side_effect=flaky_git),
+        patch.object(constants, "ROADMAP", "org/roadmap"),
+        patch.object(agents, "ROADMAP", "org/roadmap"),
+        patch("tauceti_worker.config.log", logged.append),
+    ):
+        round_checkout = Path(tmp) / "worker/refs/roadmap"
+        assert shared.attach("org/roadmap", round_checkout, ttl=0)
+        assert round_checkout.resolve().name == lists_sha and shared.lists_unavailable(round_checkout) is None
+        assert logged == [], logged
+
+        # main gains a prerequisite its lists branch has not caught up with, and the refresh fails.
+        (remote / "README").write_text("1.1 needs 1.2")
+        git("-C", remote, "add", "README")
+        git("-C", remote, *commit, "needs")
+        offline["on"] = True
+        assert shared.attach("org/roadmap", round_checkout, ttl=0) and shared.attach(
+            "org/roadmap", round_checkout, ttl=0
+        )
+        assert round_checkout.resolve().name == lists_sha, "a failed refresh keeps the lists snapshot"
+        assert shared.lists_unavailable(round_checkout) is None
+        assert len(logged) == 1 and "keeping the snapshot" in logged[0], logged
+        offline["on"] = False
+        assert shared.attach("org/roadmap", round_checkout, ttl=0) and round_checkout.resolve().name == lists_sha
+
+    # No snapshot of the branch yet, and its fetch fails: the default branch is served, refused to goals.
+    logged.clear()
+    offline["on"] = True
+    main_sha = git("-C", remote, "rev-parse", "main").stdout.strip()
+    with (
+        patch.dict(os.environ, TAUCETI_SHARED_REPOSITORIES_DIR=tmp + "/cold", TAUCETI_ROADMAP_LISTS_REF="lists"),
+        patch.object(shared, "_git", side_effect=flaky_git),
+        patch.object(constants, "ROADMAP", "org/roadmap"),
+        patch.object(agents, "ROADMAP", "org/roadmap"),
+        patch("tauceti_worker.config.log", logged.append),
+    ):
+        cold = Path(tmp) / "cold-worker/refs/roadmap"
+        assert shared.attach("org/roadmap", cold, ttl=0) and shared.attach("org/roadmap", cold, ttl=0)
+        assert cold.resolve().name == main_sha
+        assert "could not be fetched" in (shared.lists_unavailable(cold) or "")
+        assert len(logged) == 1 and "no goal item is assigned" in logged[0], logged
+        offline["on"] = False
+        assert shared.attach("org/roadmap", cold, ttl=0) and cold.resolve().name == lists_sha
+        assert shared.lists_unavailable(cold) is None
+
+        # A remote that answers and lists no such branch: the default branch, usable by goals.
+        logged.clear()
+        with patch.dict(os.environ, TAUCETI_ROADMAP_LISTS_REF="unpublished"):
+            absent = Path(tmp) / "absent-worker/refs/roadmap"
+            assert shared.attach("org/roadmap", absent, ttl=0) and shared.attach("org/roadmap", absent, ttl=0)
+            assert absent.resolve().name == main_sha and shared.lists_unavailable(absent) is None
+            assert len(logged) == 1 and "has no branch unpublished" in logged[0], logged
+            assert shared.lists_unavailable(cold) == "the roadmap checkout was not taken from the branch unpublished"
+print("PASS: a failed lists refresh keeps its snapshot, and goals never assign from an unfetched branch")

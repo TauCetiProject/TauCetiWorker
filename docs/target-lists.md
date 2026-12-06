@@ -65,9 +65,18 @@ tauceti work --loop --goal PadicSimpson
   plus a root file `.lists-source` naming the default-branch commit it was built
   from, which is the commit PR markers record. It is fetched on the same hourly
   shallow refresh, into its own host-wide mirror beside the default branch's, so
-  it costs one more small mirror on disk. When the branch cannot be fetched, that
-  refresh reads the default branch instead, at the price of a second fetch, and
-  logs one line saying so.
+  it costs one more small mirror on disk. When a refresh cannot fetch the branch:
+  - if the remote answers and does not list the branch (a repository that has
+    not published one), the checkout is the default branch, goal rounds assign
+    from its lists as without the setting, and one line says so;
+  - otherwise (the network, the remote, or a branch it lists that still fails)
+    the last snapshot is kept, branch or default as above, and one line says
+    so; later refreshes retry;
+  - with no snapshot kept, the checkout is the default branch for readers other
+    than goal rounds, and one line says so. A goal round assigns nothing from
+    it: under `--goal-only` it ends without a model (`no-progress`), naming the
+    branch; under `--goal` it falls back to an ordinary round as when nothing is
+    eligible, drawing its area from the goal's areas in that checkout.
 
 ## The file
 
