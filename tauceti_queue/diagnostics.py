@@ -49,13 +49,12 @@ STYLE = re.compile(r"^error: (?:\./)?(" + PATH + r"):(\d+): (.+)$")
 SOURCE_LINTERS = ("dot-notation", "style", "source-options", "import-boundary")
 # TauCetiTools `check_source_options.py` ("Reject option overrides and metaprogramming") prints
 # `path:line: forbidden library source token(s): ...`, with no column. The sandboxed PR build runs it
-# on the checkout under `pr/`, the project's own CI on the project root; the root module
-# (`TauCeti.lean`) is checked too.
-ROOT_PATH = r"TauCeti(?:/[A-Za-z0-9_\-]+)*\.lean"
-SOURCE_OPTIONS = re.compile(r"^(?:pr/|\./)?(" + ROOT_PATH + r"):(\d+): (forbidden library source token\(s\): .+)$")
-# The sandboxed PR build's import-boundary guard greps `pr/` for imports of the roadmap or review
-# packages and prints each hit as `pr/path:line:import ...`.
-IMPORT_BOUNDARY = re.compile(r"^pr/(" + ROOT_PATH + r"):(\d+):(\s*import\s+\S.*)$")
+# on the checkout under `pr/`, the project's own CI on the project root. A root `TauCeti.lean` hit is
+# left unread: its module `TauCeti` is no module the targeted checks accept.
+SOURCE_OPTIONS = re.compile(r"^(?:pr/|\./)?(" + PATH + r"):(\d{1,9}): (forbidden library source token\(s\): .+)$")
+# The sandboxed PR build's import-boundary guard greps `pr/` for imports of the roadmap
+# (`TauCetiRoadmap`) or review packages and prints each hit as `pr/path:line:import ...`.
+IMPORT_BOUNDARY = re.compile(r"^pr/(" + PATH + r"):(\d{1,9}):(\s*import\s+TauCeti(?:Roadmap|Review)\b.*)$")
 IMPORT_BOUNDARY_MESSAGE = "the library must not import the roadmap or TauCetiReview"
 # The style lint's header check (TauCetiTools `HeaderStyle.lean`) prints `path: message`. Other
 # scripts use that shape too (`check-imports.py`), so only the style lint's own output is read for it.

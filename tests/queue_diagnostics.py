@@ -114,6 +114,7 @@ class ParseLog(unittest.TestCase):
             "TauCeti/Topology/Basic.lean:3: forbidden library source token(s): elab, set_option" + tail,
             "pr/TauCeti.lean:9: forbidden library source token(s): run_cmd" + tail,
             "../pr/TauCeti/A.lean:1: forbidden library source token(s): macro",
+            "pr/TauCeti/A.lean:" + "9" * 20 + ": forbidden library source token(s): macro",
         ]
         findings = d.parse_log(lines)
         self.assertEqual(
@@ -122,7 +123,6 @@ class ParseLog(unittest.TestCase):
                 ("lint", "TauCeti.Algebra.Category.Grp.FunctorTensor", "source-options", 166),
                 ("lint", "TauCeti.Algebra.Category.Grp.FunctorTensor", "source-options", 175),
                 ("lint", "TauCeti.Topology.Basic", "source-options", 3),
-                ("lint", "TauCeti", "source-options", 9),
             ],
         )
         self.assertEqual(findings[0]["path"], "TauCeti/Algebra/Category/Grp/FunctorTensor.lean")
@@ -133,14 +133,22 @@ class ParseLog(unittest.TestCase):
     def test_import_boundary_guard_hits_name_the_module(self):
         lines = [
             "pr/TauCeti/Algebra/Basic.lean:5:import TauCetiReview.Foo",
-            "pr/TauCeti.lean:12:  import TauCetiRoadmap.Bar",
+            "pr/TauCeti/Order/Basic.lean:12:  import TauCetiRoadmap.Bar",
             "::error::TauCeti/ must not import TauCetiRoadmap or TauCetiReview",
         ]
         findings = d.parse_log(lines)
         self.assertEqual(
             [(f["kind"], f["module"], f.get("linter"), f.get("line_number")) for f in findings],
-            [("lint", "TauCeti.Algebra.Basic", "import-boundary", 5), ("lint", "TauCeti", "import-boundary", 12)],
+            [
+                ("lint", "TauCeti.Algebra.Basic", "import-boundary", 5),
+                ("lint", "TauCeti.Order.Basic", "import-boundary", 12),
+            ],
         )
+        # Only the guard's packages: an ordinary import in that shape must not hide the failed targets.
+        fallback = d.parse_log(
+            ["pr/TauCeti/A.lean:5:import Mathlib.Data.Nat.Basic", d.FAILED_TARGETS_HEADER, "- TauCeti.B"]
+        )
+        self.assertEqual(kinds(fallback), [("compiler", "TauCeti.B")])
         self.assertEqual(
             findings[0]["declaration"],
             "line 5: import TauCetiReview.Foo: the library must not import the roadmap or TauCetiReview",
