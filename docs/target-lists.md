@@ -47,7 +47,9 @@ tauceti work --loop --goal PadicSimpson
   goal's areas is skipped or not a roadmap area, the round ends without a model,
   naming them. A pinned `--roadmap-only AREA` is used when it is one of the goal's
   areas (it wins over the skip list, as everywhere) and otherwise ends the round;
-  an umbrella narrows the draw to its current members.
+  an umbrella narrows the draw to its current members. Such a round holds no
+  host-side claim, so its agent claims in the ordinary claim namespace, as any
+  ordinary round's does.
 - `--goal-only` (or `TAUCETI_GOAL_ONLY=1`) leaves that fallback out: a round with
   no eligible item ends as it would under `--roadmap-targets`.
 - `--goal` and `--roadmap-targets` are exclusive. Maintenance priority for listed
