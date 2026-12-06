@@ -300,7 +300,7 @@ class Selection(unittest.TestCase):
             ("auto", ["MeasureTheory"], "every area with an eligible item is in --roadmap-skip: MeasureTheory"),
             ("Topology", [], r"in Topology \(no open items\)"),
         ):
-            with self.assertRaisesRegex(tc.NoProgress, why):
+            with self.assertRaisesRegex(tc.NoEligibleTarget, why):
                 t.candidates(self.listed, only, skip)
 
     def test_file_order_within_an_area(self):
@@ -471,8 +471,9 @@ class Round(unittest.TestCase):
         self.claims.begin_target_work.side_effect = None
         self.claims.begin_target_work.reset_mock(return_value=True)
         self.claims.begin_target_work.return_value = 1
-        with self.assertRaisesRegex(tc.NoProgress, r"none of the 8 eligible target\(s\) of targets.md tried"):
+        with self.assertRaisesRegex(tc.NoProgress, r"none of the 8 eligible target\(s\) of targets.md tried") as scan:
             self.author()
+        self.assertNotIsInstance(scan.exception, tc.NoEligibleTarget)
         self.assertEqual(self.claims.begin_target_work.call_count, work.MAX_TARGET_TRIES)
 
     def test_an_item_that_landed_long_ago_is_not_assigned_again(self):
@@ -484,15 +485,16 @@ class Round(unittest.TestCase):
         self.claims.begin_target_work.assert_called_once_with("Algebra", "new")
 
     def test_nothing_is_authored_without_an_eligible_item_or_a_live_view(self):
-        with self.assertRaisesRegex(tc.NoProgress, "offers nothing to author in Probability"):
+        with self.assertRaisesRegex(tc.NoEligibleTarget, "offers nothing to author in Probability"):
             self.author("Probability")
 
         def unreadable():
             raise tc.GitHubError("HTTP 504")
 
         self.w.gh.open_prs = unreadable
-        with self.assertRaisesRegex(tc.NoProgress, "cannot read pull requests for the target list"):
+        with self.assertRaisesRegex(tc.NoProgress, "cannot read pull requests for the target list") as read:
             self.author()
+        self.assertNotIsInstance(read.exception, tc.NoEligibleTarget)
         self.assertEqual(self.prompts, [])
         self.claims.begin_target_work.assert_not_called()
 
@@ -1235,6 +1237,252 @@ class Wiring(unittest.TestCase):
             wm.WorkerSpec.from_dict({"id": "w", "roadmap_targets": "targets.md"}, 0)
         lines = wm._worker_configuration_lines({"spec": spec.as_dict()}, 100)
         self.assertTrue(any("targets: /srv/targets.md" in line for line in lines), lines)
+
+
+GOAL = """# Goal: the strong law
+<!-- tauceti-targets:v1 -->
+<!-- fingerprint-rule: 1 -->
+
+## MeasureTheory
+- [x] `MT.1.1` — Borel–Cantelli (needs: none; fp: 0123456789ab)
+- [ ] `MT.1.2` — zero-one law (needs: `MT.1.1`; fp: 89abcdef0123)
+
+## Probability
+- [~] `P.2.1` — truncation (needs: none; fp: 456789abcdef; held: route choice between §2.1 and §2.2)
+- [ ] `P.2.2` — the strong law (needs: `MT.1.2`, `P.2.1`; partial: #17; fp: cdef01234567)
+"""
+
+
+class Goal(unittest.TestCase):
+    """--goal NAME: the list is goals/NAME-items.md of the round's roadmap checkout."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="goal-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.goals = self.tmp / "refs" / "roadmap" / "goals"
+        self.goals.mkdir(parents=True)
+        (self.goals / "LLN-items.md").write_text(GOAL)
+        env = {
+            "TAUCETI_GOAL": "LLN",
+            "TAUCETI_GOAL_ONLY": "",
+            "TAUCETI_ROADMAP_TARGETS": "",
+            "TAUCETI_RUNTIME_STATUS": str(self.tmp / "status.json"),
+            "TAUCETI_RESPECT_CLAIMS": "false",
+            "TAUCETI_ROADMAP_SKIP": "",
+        }
+        self.prompts = []
+        self.fetched = []
+
+        def fetch(repo, dest):
+            self.fetched.append(repo)
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            return True
+
+        for item in (
+            patch.dict(os.environ, env),
+            patch.object(work, "ensure_fork", return_value="alice/TauCeti"),
+            patch.object(work, "avoid_list", return_value="none"),
+            patch.object(work, "fetch_ref", side_effect=fetch),
+            patch.object(work, "prepare_checkout", return_value=True),
+            patch.object(work, "claims_repo", return_value="org/claims"),
+            patch.object(work, "roadmap_areas", return_value=["MeasureTheory", "Probability", "Topology"]),
+            patch.object(
+                work, "run_agent_host", side_effect=lambda cwd, prompt, *a, **k: self.prompts.append(prompt) or 0
+            ),
+        ):
+            item.start()
+            self.addCleanup(item.stop)
+        self.claims = SimpleNamespace(begin_target_work=Mock(return_value=0))
+        cfg = SimpleNamespace(state=self.tmp, wid="worker3", checkout=self.tmp / "checkout", logdir=self.tmp / "logs")
+        self.w = SimpleNamespace(cfg=cfg, gh=github(), claims=self.claims)
+
+    def author(self, area="auto"):
+        opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
+        work.do_roadmap(self.w, None, SimpleNamespace(reason=area, pr=0, head=""), opts, bubble=False)
+        return self.prompts[-1]
+
+    def test_the_goal_file_of_the_checkout_assigns_the_item(self):
+        prompt = self.author()
+        self.assertIn("Your target is assigned: `MT.1.2` in `MeasureTheory`", prompt)
+        self.claims.begin_target_work.assert_called_once_with("MeasureTheory", "MT.1.2")
+        self.assertEqual(self.fetched.count(tc.ROADMAP), 1)
+
+    def test_fingerprint_and_held_clauses_parse_beside_partial(self):
+        listed = t.load_goal(self.tmp / "refs" / "roadmap", "LLN")
+        held, law = listed.find("P.2.1"), listed.find("P.2.2")
+        self.assertEqual((held.status, held.needs), ("inflight", ()))
+        self.assertIn("held: route choice between §2.1 and §2.2", held.meta)
+        self.assertEqual(law.needs, ("MT.1.2", "P.2.1"))
+        self.assertEqual(t.partial_prs(law), {17})
+        self.assertIn("fp: cdef01234567", law.meta)
+
+    def test_a_missing_or_unmarked_goal_stops_the_round(self):
+        for name, text, why in (
+            ("Absent", None, "goal Absent: goals/Absent-items.md in the roadmap checkout"),
+            ("Draft", GOAL.replace("<!-- tauceti-targets:v1 -->", ""), "goal Draft: .*tauceti-targets:v1"),
+            ("Broken", GOAL.replace("`MT.1.2` —", "MT.1.2 —"), "goal Broken: .*target list: "),
+        ):
+            if text is not None:
+                (self.goals / f"{name}-items.md").write_text(text)
+            with self.subTest(name=name), patch.dict(os.environ, {"TAUCETI_GOAL": name}):
+                with self.assertRaisesRegex(tc.Die, why):
+                    self.author()
+        self.assertEqual(self.prompts, [])
+        self.claims.begin_target_work.assert_not_called()
+        with self.assertRaisesRegex(tc.Die, "a goal name is"):
+            t.check_goal_name("../LLN")
+
+    def test_a_goal_and_a_target_list_are_exclusive(self):
+        with patch.dict(os.environ, {"TAUCETI_ROADMAP_TARGETS": str(self.goals / "LLN-items.md")}):
+            with self.assertRaisesRegex(tc.Die, "exclusive"):
+                self.author()
+
+    def test_with_nothing_eligible_an_ordinary_round_runs_in_a_goal_area(self):
+        self.w.gh = github(open_bodies=[marker("MeasureTheory", "MT.1.2")])
+        with patch.dict(os.environ, {"TAUCETI_ROADMAP_SKIP": "MeasureTheory"}):
+            for _ in range(5):
+                prompt = self.author()
+                self.assertIn("- **Choose a concrete target.** Start with `Probability`", prompt)
+                self.assertNotIn("Your target is assigned", prompt)
+        self.claims.begin_target_work.assert_not_called()
+
+    def test_the_fallback_resolves_the_ordinary_claim_namespace(self):
+        seen = []
+        work.run_agent_host.side_effect = lambda cwd, prompt, *a, **k: (
+            seen.append(os.environ.get("CLAIM_REPO")) or self.prompts.append(prompt) or 0
+        )
+        with patch.dict(os.environ, {"TAUCETI_ROADMAP_SKIP": "MeasureTheory"}):
+            os.environ.pop("CLAIM_REPO", None)
+            self.w.gh = github(open_bodies=[marker("MeasureTheory", "MT.1.2")])
+            self.author()
+            with patch.object(work, "claims_repo", side_effect=tc.GitHubError("HTTP 504")):
+                self.author()
+            self.claims.begin_target_work.assert_not_called()
+        with patch.dict(os.environ, {}):
+            os.environ.pop("CLAIM_REPO", None)
+            self.w.gh = github()
+            self.author()
+        self.assertEqual(seen, ["org/claims", "alice/TauCeti", None])
+        self.claims.begin_target_work.assert_called_once_with("MeasureTheory", "MT.1.2")
+
+    def test_the_fallback_never_draws_a_skipped_area(self):
+        self.w.gh = github(open_bodies=[marker("MeasureTheory", "MT.1.2")])
+        with patch.dict(os.environ, {"TAUCETI_ROADMAP_SKIP": "MeasureTheory,Probability"}):
+            with self.assertRaisesRegex(tc.NoProgress, "in --roadmap-skip: MeasureTheory, Probability") as ended:
+                self.author()
+        self.assertNotIsInstance(ended.exception, tc.NoEligibleTarget)
+        self.assertEqual(self.prompts, [])
+
+    def test_a_pinned_area_outside_the_goal_authors_nothing(self):
+        self.w.gh = github(open_bodies=[marker("MeasureTheory", "MT.1.2")])
+        with self.assertRaisesRegex(tc.NoProgress, "Topology is not one of its areas"):
+            self.author("Topology")
+        self.assertIn("Start with `Probability`", self.author("Probability"))
+
+    def test_goal_only_keeps_the_round_to_the_goal(self):
+        self.w.gh = github(open_bodies=[marker("MeasureTheory", "MT.1.2")])
+        with patch.dict(os.environ, {"TAUCETI_GOAL_ONLY": "1"}):
+            with self.assertRaisesRegex(tc.NoEligibleTarget, "offers nothing to author"):
+                self.author()
+        self.assertEqual(self.prompts, [])
+
+    def test_a_failed_read_is_not_nothing_eligible(self):
+        def unreadable():
+            raise tc.GitHubError("HTTP 504")
+
+        self.w.gh.open_prs = unreadable
+        with self.assertRaisesRegex(tc.NoProgress, "cannot read pull requests") as ended:
+            self.author()
+        self.assertNotIsInstance(ended.exception, tc.NoEligibleTarget)
+        self.assertEqual(self.prompts, [])
+
+
+class MarkerBasis(unittest.TestCase):
+    """Markers record the fingerprint, its rule and the roadmap commit; a held item is released only
+    by a marker for its own fingerprint, or by one that records none."""
+
+    def setUp(self):
+        self.listed = t.parse_targets(GOAL)
+
+    def merged(self, *bodies):
+        return [{"number": 40 + n, "body": body, "baseRefName": "main"} for n, body in enumerate(bodies)]
+
+    def test_the_list_supplies_fingerprint_rule_and_hold(self):
+        held, law = self.listed.find("P.2.1"), self.listed.find("P.2.2")
+        self.assertEqual((held.fp, held.fp_rule, held.held), ("456789abcdef", 1, True))
+        self.assertEqual((law.fp, law.fp_rule, law.held), ("cdef01234567", 1, False))
+        self.assertNotIn("fingerprint-rule", self.listed.preamble)
+        plain = t.parse_targets(EXAMPLE).find("strong-law")
+        self.assertEqual((plain.fp, plain.fp_rule, plain.held), (None, None, False))
+
+    def test_markers_carry_the_basis_and_still_read_as_the_item(self):
+        sha = "a" * 40
+        complete, partial = t.target_markers(self.listed.find("MT.1.2"), sha)
+        self.assertEqual(
+            complete,
+            '<!--tauceti-target:v1 {"focus":"MeasureTheory","id":"MT.1.2","fp":"89abcdef0123","fp_rule":1,'
+            f'"roadmap_sha":"{sha}"}}-->',
+        )
+        self.assertTrue(partial.endswith(f'"roadmap_sha":"{sha}","partial":true}}-->'))
+        self.assertEqual(t.marker_keys(complete), ({("MeasureTheory", "MT.1.2")}, set()))
+        self.assertEqual(t.marker_keys(partial)[1], {("MeasureTheory", "MT.1.2")})
+        self.assertIn("MT.1.2", t.search_id(t.search_phrases(t._item_search(self.listed.find("MT.1.2")))))
+        self.assertTrue(t.body_matches(complete, ['"id":"MT.1.2"']))
+        unmarked = t.parse_targets(EXAMPLE).find("strong-law")
+        self.assertEqual(
+            t.target_markers(unmarked, sha)[0], '<!--tauceti-target:v1 {"focus":"Probability","id":"strong-law"}-->'
+        )
+
+    def test_an_old_landing_for_a_reused_slug_does_not_release_a_held_item(self):
+        held = self.listed.find("P.2.1")
+        own = marker("Probability", "P.2.1", fp="456789abcdef", fp_rule=1)
+        for body, done in (
+            (marker("Probability", "P.2.1", fp="000000000000", fp_rule=1, roadmap_sha="b" * 40), False),
+            (marker("Probability", "P.2.1", fp="456789abcdef", fp_rule=2), False),
+            (marker("Probability", "P.2.1", partial=True, fp="456789abcdef", fp_rule=1), False),
+            (own, True),
+            (marker("Probability", "P.2.1"), False),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(("Probability", "P.2.1") in t.landed([held], self.merged(body)), done)
+        unheld = self.listed.find("MT.1.2")
+        other = marker("MeasureTheory", "MT.1.2", fp="000000000000", fp_rule=1)
+        self.assertIn(("MeasureTheory", "MT.1.2"), t.landed([unheld], self.merged(other)))
+
+    def test_a_malformed_marker_elsewhere_is_ignored(self):
+        malformed = '<!--tauceti-target:v1 {"focus":[],"id":"other"}-->'
+        own = marker("Probability", "P.2.1", fp="456789abcdef", fp_rule=1)
+        held = self.listed.find("P.2.1")
+        self.assertEqual(t.landed([held], self.merged(malformed, own)), {("Probability", "P.2.1"): 41})
+        live = t.live_targets(self.listed, github(merged=[(40, malformed)], older=[(43, own)]))
+        self.assertEqual(status(live)["P.2.1"], "done")
+
+    def test_the_dependent_of_a_held_item_waits_through_the_live_view(self):
+        stale = marker("Probability", "P.2.1", fp="000000000000", fp_rule=1)
+        done = marker("MeasureTheory", "MT.1.2", fp="89abcdef0123", fp_rule=1)
+        live = t.live_targets(self.listed, github(merged=[(41, done), (42, stale)]))
+        self.assertEqual(status(live)["P.2.1"], "inflight")
+        with self.assertRaisesRegex(tc.NoEligibleTarget, "wait on needs"):
+            t.candidates(live, "auto", [])
+        unknown = marker("Probability", "P.2.1")
+        live = t.live_targets(self.listed, github(merged=[(41, done)], older=[(43, unknown)]))
+        self.assertEqual(status(live)["P.2.1"], "inflight")
+        own = marker("Probability", "P.2.1", fp="456789abcdef", fp_rule=1)
+        live = t.live_targets(self.listed, github(merged=[(41, done)], older=[(43, own)]))
+        self.assertEqual(status(live)["P.2.1"], "done")
+        self.assertEqual([it.slug for it in t.candidates(live, "auto", [])], ["P.2.2"])
+
+    def test_a_goal_round_marks_the_roadmap_checkout_it_was_given(self):
+        goal_round = Goal("test_the_goal_file_of_the_checkout_assigns_the_item")
+        goal_round.setUp()
+        self.addCleanup(goal_round.doCleanups)
+        with patch.object(work, "roadmap_head", return_value="c" * 40):
+            prompt = goal_round.author()
+        complete, partial = os.environ["TAUCETI_TARGET_MARKER"].splitlines()
+        self.assertIn('"fp":"89abcdef0123","fp_rule":1,"roadmap_sha":"' + "c" * 40 + '"}-->', complete)
+        self.assertEqual(prompt.count(complete), 1)
+        self.assertEqual(prompt.count(partial), 1)
 
 
 if __name__ == "__main__":
