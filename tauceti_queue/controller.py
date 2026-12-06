@@ -476,7 +476,7 @@ OUTCOME_PASS = "pass"
 OUTCOME_SOURCE_FAILURE = "source-failure"
 # `_refresh_unlocated_diagnostics`: a failed read of a run's log is retried this often, this many times.
 DIAGNOSTICS_REFRESH_RETRY_SECONDS = 300
-DIAGNOSTICS_REFRESH_TRIES = 3
+DIAGNOSTICS_REFRESH_TRIES = 12  # an hour: longer than a GitHub rate-limit hold
 OUTCOME_INFRASTRUCTURE = "infrastructure"
 OUTCOME_SUPERSEDED = "superseded"
 # `ci_attempts.outcome_detail` prefix of a closed attempt that a re-adoption of an older attempt of the
