@@ -158,10 +158,12 @@ from .targets import (
     load_goal,
     load_targets,
     open_pr,
+    overlay_credits,
     overlay_live,
     render_assignment,
     target_markers,
 )
+from .targets import credited as targets_credited
 from .umbrellas import UmbrellaRound, umbrella_prompt, umbrella_scope, unknown_roadmap
 from .worker_sources import pull_url as source_pull_url
 from .worker_sources import repository_url as source_repository_url
@@ -4076,6 +4078,29 @@ def _open_link(item, source) -> str | None:
     return _pull_link(source, open_pr(item, source))
 
 
+def with_credits(w, listed: Targets, source=None) -> Targets:
+    """`listed` with the credits for its items' sections applied (targets.overlay_credits). A list
+    whose items carry no fingerprint is returned as it is, without reading the credit store. A store
+    that cannot be read ends the round: it is never read as one without credits."""
+    from . import credits
+
+    pairs = {pair for item in listed.items() if (pair := credits.Pair.of(item)) is not None}
+    if not pairs:
+        return listed
+    try:
+        store = credits.store_for(w.cfg.state, source)
+        states = credits.states({pair: chain for pair, chain in store.read().items() if pair in pairs})
+    except (credits.StoreUnavailable, Die) as error:
+        raise NoProgress(f"roadmap: cannot read the credit store ({error})") from None
+    credited = overlay_credits(listed, states)
+    for state, slugs in sorted(targets_credited(credited).items()):
+        what = {"live": "held by a credit awaiting confirmation", "confirmed": "done by a confirmed credit"}.get(
+            state, "held: its credit record cannot be read"
+        )
+        log(f"target list: {len(slugs)} item(s) {what}: {', '.join(slugs[:10])}{' …' if len(slugs) > 10 else ''}")
+    return credited
+
+
 def assign_target(
     w, path: Path, only: str, skip: list[str], within=None, listed: Targets | None = None
 ) -> tuple[Targets, TargetItem]:
@@ -4084,8 +4109,10 @@ def assign_target(
     `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates).
     `listed` is the list already read from `path`."""
     from .config import SourceUnavailable
+    from .worker_sources import current
 
     listed = load_targets(path) if listed is None else listed
+    listed = with_credits(w, listed, current())
     claims = getattr(w, "claims", None)
     seen = (w.gh, *getattr(w, "target_sources", ()))
     sources = [_target_reads(source) for source in seen]

@@ -368,5 +368,182 @@ class Command(unittest.TestCase):
         )
 
 
+GOAL = """# Goal: the strong law
+<!-- tauceti-targets:v1 -->
+<!-- fingerprint-rule: 1 -->
+
+## MeasureTheory
+- [x] `MT.1.1` — Borel–Cantelli (needs: none; fp: 0123456789ab)
+- [ ] `MT.1.2` — zero-one law (needs: `MT.1.1`; fp: 89abcdef0123)
+
+## Probability
+- [~] `P.2.1` — truncation (needs: none; fp: 456789abcdef; held: route choice between §2.1 and §2.2)
+- [ ] `P.2.2` — the strong law (needs: `MT.1.2`, `P.2.1`; fp: cdef01234567)
+"""
+ZERO_ONE = cr.Pair("MeasureTheory", "MT.1.2", 1, "89abcdef0123")
+TRUNCATION = cr.Pair("Probability", "P.2.1", 1, "456789abcdef")
+
+
+def forge(open_bodies=(), merged=()):
+    return SimpleNamespace(
+        open_prs=lambda: [{"number": 900 + i, "body": body} for i, body in enumerate(open_bodies)],
+        merged_prs=lambda search, limit: [{"number": n, "body": b, "baseRefName": "main"} for n, b in merged],
+    )
+
+
+class Hold(unittest.TestCase):
+    """Reading credits when a round takes work from a list or goal."""
+
+    def setUp(self):
+        from tauceti_worker import work_units as work
+
+        self.work = work
+        tmp = tempfile.TemporaryDirectory(prefix="credits-hold-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.remote = self.tmp / "claims.git"
+        git("init", "--quiet", "--bare", str(self.remote))
+        goals = self.tmp / "refs" / "roadmap" / "goals"
+        goals.mkdir(parents=True)
+        (goals / "LLN-items.md").write_text(GOAL)
+        self.prompts = []
+        self.reads = 0
+
+        def store(_state, _source=None):
+            self.reads += 1
+            return cr.Store(str(self.remote), self.tmp / "reader.git")
+
+        def fetch(repo, dest):
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            return True
+
+        env = {
+            "TAUCETI_GOAL": "LLN",
+            "TAUCETI_GOAL_ONLY": "1",
+            "TAUCETI_ROADMAP_TARGETS": "",
+            "TAUCETI_RUNTIME_STATUS": str(self.tmp / "status.json"),
+            "TAUCETI_RESPECT_CLAIMS": "false",
+            "TAUCETI_ROADMAP_SKIP": "",
+        }
+        for item in (
+            patch.dict(os.environ, env),
+            patch.object(work, "ensure_fork", return_value="alice/Lib"),
+            patch.object(work, "avoid_list", return_value="none"),
+            patch.object(work, "fetch_ref", side_effect=fetch),
+            patch.object(work, "prepare_checkout", return_value=True),
+            patch.object(work, "claims_repo", return_value="org/claims"),
+            patch.object(work, "roadmap_areas", return_value=["MeasureTheory", "Probability"]),
+            patch.object(cr, "store_for", side_effect=store),
+            patch.object(
+                work, "run_agent_host", side_effect=lambda cwd, prompt, *a, **k: self.prompts.append(prompt) or 0
+            ),
+        ):
+            item.start()
+            self.addCleanup(item.stop)
+        self.claims = SimpleNamespace(begin_target_work=unittest.mock.Mock(return_value=0))
+        cfg = SimpleNamespace(state=self.tmp, wid="worker3", checkout=self.tmp / "checkout", logdir=self.tmp / "logs")
+        self.w = SimpleNamespace(cfg=cfg, gh=forge(), claims=self.claims)
+
+    def credit(self, pair, author="alice", now=None, lifetime=30 * DAY):
+        writer = cr.Store(str(self.remote), self.tmp / "writer.git")
+        data = cr.credit_record(
+            pair, repository="org/lib", revision=SHA, evidence=EVIDENCE, author=author, now=now, lifetime=lifetime
+        )
+        return cr.record_credit(writer, pair, data)
+
+    def decide(self, pair, record):
+        writer = cr.Store(str(self.remote), self.tmp / "writer.git")
+        writer.append(pair, writer.read()[pair].tip, record)
+
+    def author(self):
+        opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
+        self.work.do_roadmap(self.w, None, SimpleNamespace(reason="auto", pr=0, head=""), opts, bubble=False)
+        return self.prompts[-1]
+
+    def test_a_live_credit_hands_the_item_to_nobody_and_its_dependents_wait(self):
+        self.credit(ZERO_ONE)
+        with self.assertRaisesRegex(Exception, "1 item\\(s\\) held by a credit awaiting confirmation") as ended:
+            self.author()
+        self.assertEqual(type(ended.exception).__name__, "NoEligibleTarget")
+        self.claims.begin_target_work.assert_not_called()
+
+    def test_a_confirmed_credit_counts_as_done(self):
+        oid = self.credit(ZERO_ONE)
+        self.decide(ZERO_ONE, cr.confirmation_record(oid, "bob"))
+        oid = self.credit(TRUNCATION)
+        self.decide(TRUNCATION, cr.confirmation_record(oid, "bob"))
+        prompt = self.author()
+        self.claims.begin_target_work.assert_called_once_with("Probability", "P.2.2")
+        self.assertIn(
+            "  - [x] `P.2.1` — truncation (fp: 456789abcdef; held: route choice between §2.1 and §2.2; needs: none; "
+            "credit: confirmed)",
+            prompt,
+        )
+
+    def test_expired_withdrawn_and_second_credits_hold_nothing(self):
+        old = int(__import__("time").time()) - 40 * DAY
+        cases = (
+            ("expired", lambda: self.credit(ZERO_ONE, now=old)),
+            ("withdrawn", lambda: self.decide(ZERO_ONE, cr.withdrawal_record(self.credit(ZERO_ONE), "bob", "no"))),
+            ("second", lambda: (self.credit(ZERO_ONE, now=old), self.credit(ZERO_ONE, author="dave"))),
+        )
+        for name, write in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.remote)
+                git("init", "--quiet", "--bare", str(self.remote))
+                for cache in ("reader.git", "writer.git"):
+                    shutil.rmtree(self.tmp / cache, ignore_errors=True)
+                write()
+                self.claims.begin_target_work.reset_mock()
+                self.author()
+                self.claims.begin_target_work.assert_called_once_with("MeasureTheory", "MT.1.2")
+
+    def test_a_credit_for_another_fingerprint_holds_nothing(self):
+        self.credit(cr.Pair("MeasureTheory", "MT.1.2", 1, "000000000000"))
+        self.credit(cr.Pair("MeasureTheory", "MT.1.2", 2, ZERO_ONE.fp))
+        self.author()
+        self.claims.begin_target_work.assert_called_once_with("MeasureTheory", "MT.1.2")
+
+    def test_an_unreadable_store_ends_the_round(self):
+        shutil.rmtree(self.remote)
+        with self.assertRaisesRegex(Exception, "cannot read the credit store") as ended:
+            self.author()
+        self.assertEqual(type(ended.exception).__name__, "NoProgress")
+        self.claims.begin_target_work.assert_not_called()
+        self.assertEqual(self.prompts, [])
+
+    def test_a_list_without_fingerprints_never_reads_the_store(self):
+        from tauceti_worker import targets as t
+
+        plain = t.parse_targets(GOAL.replace("<!-- fingerprint-rule: 1 -->\n", "").replace("; fp: 89abcdef0123", ""))
+        shutil.rmtree(self.remote)
+        listed = self.work.with_credits(self.w, plain)
+        self.assertIs(listed, plain)
+        self.assertEqual(self.reads, 0)
+        unruled = t.parse_targets(GOAL.replace("<!-- fingerprint-rule: 1 -->\n", ""))
+        self.assertIs(self.work.with_credits(self.w, unruled), unruled)
+        self.assertEqual(self.reads, 0)
+
+    def test_the_overlay_is_by_section_and_fingerprint(self):
+        from tauceti_worker import targets as t
+
+        listed = t.parse_targets(GOAL)
+        live = cr.PairState(ZERO_ONE, "live")
+        done = cr.PairState(TRUNCATION, "confirmed")
+        other = cr.PairState(cr.Pair("Probability", "P.2.2", 1, "000000000000"), "live")
+        overlaid = t.overlay_credits(listed, {ZERO_ONE: live, TRUNCATION: done, other.pair: other})
+        self.assertEqual(
+            {it.slug: (it.status, it.credit) for it in overlaid.items()},
+            {
+                "MT.1.1": ("done", None),
+                "MT.1.2": ("inflight", "live"),
+                "P.2.1": ("done", "confirmed"),
+                "P.2.2": ("open", None),
+            },
+        )
+        self.assertIn("credit: awaiting confirmation)", t.render_item(overlaid, overlaid.find("MT.1.2")))
+        self.assertEqual(t.credited(overlaid), {"live": ["MT.1.2"], "confirmed": ["P.2.1"]})
+
+
 if __name__ == "__main__":
     unittest.main()

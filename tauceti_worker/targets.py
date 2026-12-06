@@ -73,6 +73,7 @@ class TargetItem:
     fp: str | None = None  # the section fingerprint of an `fp:` clause, under the file's `fp_rule`
     fp_rule: int | None = None
     held: bool = False  # a `held:` clause: the list's author keeps the item from being assigned
+    credit: str | None = None  # the state of a credit for its section and fingerprint (credits.py)
 
 
 @dataclass(frozen=True)
@@ -309,6 +310,42 @@ def overlay_live(targets: Targets, inflight: set[Key], done: set[Key]) -> Target
     return Targets(
         targets.preamble, {a: [replace(it, status=effective(it)) for it in items] for a, items in targets.areas.items()}
     )
+
+
+CREDIT_NOTES = {
+    "live": "credit: awaiting confirmation",
+    "confirmed": "credit: confirmed",
+    "malformed": "credit: unreadable record",
+}
+
+
+def overlay_credits(targets: Targets, states: dict) -> Targets:
+    """The list with each item's credit applied (`states` maps a credits.Pair to its PairState). A
+    confirmed credit makes the item done; a live one, or a chain that cannot be read, keeps an open
+    item from being handed out without making it done, so its dependents wait. An item is looked up
+    by its own fingerprint and rule, so a credit for other text holds nothing, and an item without a
+    fingerprint is unchanged."""
+    from .credits import Pair
+
+    def apply(it: TargetItem) -> TargetItem:
+        pair = Pair.of(it)
+        state = states.get(pair) if pair is not None else None
+        if state is None or state.state not in CREDIT_NOTES:
+            return it
+        if state.done:
+            return replace(it, status="done", credit=state.state)
+        return replace(it, status="inflight" if it.status == "open" else it.status, credit=state.state)
+
+    return Targets(targets.preamble, {a: [apply(it) for it in items] for a, items in targets.areas.items()})
+
+
+def credited(targets: Targets) -> dict[str, list[str]]:
+    """The slugs of the items each credit state applies to, for logs and status."""
+    found: dict[str, list[str]] = {}
+    for it in targets.items():
+        if it.credit is not None:
+            found.setdefault(it.credit, []).append(it.slug)
+    return found
 
 
 def content_base() -> str:
@@ -602,6 +639,7 @@ def candidates(
         return [it for a in areas for it in eligible_items(targets, a)]
     waiting = sum(it.status == "open" for it in targets.items() if scoped(it.area))
     outside = [] if within is None else [a for a in eligible_areas(targets) if a not in within]
+    held = sum(it.status == "inflight" and it.credit is not None for it in targets.items() if scoped(it.area))
     if eligible and not pinned:
         why = f"every area with an eligible item is in --roadmap-skip: {', '.join(eligible)}"
     elif waiting:
@@ -610,6 +648,8 @@ def candidates(
         why = f"its eligible items are only in areas outside {only}'s current roadmap areas: {', '.join(outside)}"
     else:
         why = "no open items"
+    if held:
+        why += f"; {held} item(s) held by a credit awaiting confirmation"
     named = only not in ("auto", "any", "")
     raise NoEligibleTarget(f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why})")
 
@@ -622,6 +662,8 @@ def render_item(targets: Targets, item: TargetItem) -> str:
         dep = targets.find(slug)
         needs.append(f"`{slug}` {_BOX[dep.status] if dep else '[?]'}")
     clauses = [*item.meta, "needs: " + (", ".join(needs) or "none")]
+    if item.credit in CREDIT_NOTES:
+        clauses.append(CREDIT_NOTES[item.credit])
     return f"- {_BOX[item.status]} `{item.slug}` — {item.text} ({'; '.join(clauses)})"
 
 
