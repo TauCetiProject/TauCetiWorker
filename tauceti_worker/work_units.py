@@ -60,11 +60,14 @@ from .config import (
     Config,
     Die,
     GitHubUnavailable,
+    NoEligibleTarget,
     NoProgress,
     ReviewSourceUnavailable,
     SharedStateUnavailable,
     environment,
     extra_roadmap_prompt,
+    goal,
+    goal_only,
     is_git_url,
     log,
     one_line,
@@ -148,15 +151,19 @@ from .targets import (
     Targets,
     candidates,
     github_history_enabled,
+    goal_items,
     inventory_keys,
     landed_pr,
     live_targets,
+    load_goal,
     load_targets,
     open_pr,
+    overlay_credits,
     overlay_live,
     render_assignment,
     target_markers,
 )
+from .targets import credited as targets_credited
 from .umbrellas import UmbrellaRound, umbrella_prompt, umbrella_scope, unknown_roadmap
 from .worker_sources import pull_url as source_pull_url
 from .worker_sources import repository_url as source_repository_url
@@ -672,8 +679,8 @@ def round_scope(w, opts, use_fleet_focus=True, *, display=False):
         # meant while backpressure counted the misspelling and found nothing (issue 1164).
         if w.umbrella is None and not display and (problem := unknown_roadmap(w.gh, scope)):
             raise Die(problem)
-        # A target list names its own areas, so its worker takes no fleet focus.
-        if use_fleet_focus and scope in (None, "auto") and roadmap_targets() is None:
+        # A target list or a goal names its own areas, so its worker takes no fleet focus.
+        if use_fleet_focus and scope in (None, "auto") and roadmap_targets() is None and goal() is None:
             from .fleet_capacity import roadmap_focus
 
             focus = roadmap_focus(w.cfg.wid)
@@ -705,7 +712,7 @@ def umbrella_round(w, opts, scope, *, display=False) -> UmbrellaRound | None:
     if not want(opts.only, "roadmap"):
         return umbrella
     umbrella = replace(umbrella, current=frozenset(m.area for m in umbrella_members_now(w, umbrella)))
-    if roadmap_targets() is not None:
+    if roadmap_targets() is not None or goal() is not None:
         return umbrella
     return replace(umbrella, area=random_umbrella_area(w, umbrella))
 
@@ -1120,7 +1127,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             )
         if global_pick:
             log("No available maintenance or reviews; proceeding to roadmap authoring")
-            if scope in (None, "auto") and not opts.dry_run and roadmap_targets() is None:
+            if scope in (None, "auto") and not opts.dry_run and roadmap_targets() is None and goal() is None:
                 sv.roadmap_only = random_roadmap_area(w, focus=[])
                 log(f"Authoring roadmap: {sv.roadmap_only} (selected after existing PR work)")
         # An umbrella round authors in its drawn member; under a target list the list chooses.
@@ -4071,13 +4078,46 @@ def _open_link(item, source) -> str | None:
     return _pull_link(source, open_pr(item, source))
 
 
-def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tuple[Targets, TargetItem]:
+def with_credits(w, listed: Targets, source=None) -> Targets:
+    """`listed` with the credits for its items' sections applied (targets.overlay_credits). A list
+    whose items carry no fingerprint is returned as it is, without reading the credit store. A store
+    that cannot be read ends the round: it is never read as one without credits."""
+    from . import credits
+
+    pairs = {pair for item in listed.items() if (pair := credits.Pair.of(item)) is not None}
+    if not pairs:
+        return listed
+    try:
+        store = credits.store_for(w.cfg.state, source)
+        states = credits.states({pair: chain for pair, chain in store.read().items() if pair in pairs})
+    except (credits.StoreUnavailable, Die) as error:
+        raise NoProgress(f"roadmap: cannot read the credit store ({error})") from None
+    credited = overlay_credits(listed, states)
+    for state, slugs in sorted(targets_credited(credited).items()):
+        what = {"live": "held by a credit awaiting confirmation", "confirmed": "done by a confirmed credit"}.get(
+            state, "held until its credit chain is repaired"
+        )
+        log(f"target list: {len(slugs)} item(s) {what}: {', '.join(slugs[:10])}{' …' if len(slugs) > 10 else ''}")
+    for pair, state in sorted(states.items()):
+        if state.state == "malformed":
+            log(
+                f"target list: credit chain of {pair.key} (fp {pair.fp_rule}:{pair.fp}) cannot be read: {state.problem}"
+            )
+    return credited
+
+
+def assign_target(
+    w, path: Path, only: str, skip: list[str], within=None, listed: Targets | None = None
+) -> tuple[Targets, TargetItem]:
     """Choose and claim this round's item of the operator's target list (docs/target-lists.md).
     Returns the list under its live statuses and the item; NoProgress when there is none to take.
-    `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates)."""
+    `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates).
+    `listed` is the list already read from `path`."""
     from .config import SourceUnavailable
+    from .worker_sources import current
 
-    listed = load_targets(path)
+    listed = load_targets(path) if listed is None else listed
+    listed = with_credits(w, listed, current())
     claims = getattr(w, "claims", None)
     seen = (w.gh, *getattr(w, "target_sources", ()))
     sources = [_target_reads(source) for source in seen]
@@ -4120,6 +4160,35 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
         f"roadmap: none of the {min(len(offered), MAX_TARGET_TRIES)} eligible target(s) of {path.name} tried this "
         f"round can be taken ({len(offered)} eligible; each is claimed by another worker or has landed)"
     )
+
+
+def goal_fallback_area(w, name: str, listed: Targets, only: str, skip: list[str], within=None) -> str:
+    """The area of an ordinary roadmap round for goal `name` when none of its items is eligible: one of
+    the areas its items belong to, drawn as random_roadmap_area draws among roadmap areas now outside
+    `skip`. A pinned `only` is taken alone, even when skipped, and `within` (an umbrella's current
+    members) narrows the draw. NoProgress, naming the areas, when no area is left."""
+    areas = [a for a, items in listed.areas.items() if items]
+    if within is None and only not in ("auto", "any", ""):
+        if only in areas:
+            log(f"→ ROADMAP area: {only} (goal {name}: no eligible item; ordinary round in the pinned area)")
+            return only
+        raise NoProgress(f"roadmap: goal {name} has no eligible item, and {only} is not one of its areas")
+    now = set(roadmap_areas(w.gh))
+    drawn = [a for a in areas if a in now and a not in skip and (within is None or a in within)]
+    if not drawn:
+        why = "; ".join(
+            part
+            for part in (
+                f"in --roadmap-skip: {', '.join(a for a in areas if a in skip)}" if set(areas) & set(skip) else "",
+                f"not roadmap areas now: {', '.join(a for a in areas if a not in now)}" if set(areas) - now else "",
+                f"outside {only}: {', '.join(a for a in areas if a not in within)}" if within is not None else "",
+            )
+            if part
+        )
+        raise NoProgress(f"roadmap: goal {name} has no eligible item and none of its areas can be drawn ({why})")
+    area = random.choice(drawn)
+    log(f"→ ROADMAP area: {area} (goal {name}: no eligible item; ordinary round, one of {len(drawn)} areas)")
+    return area
 
 
 def roadmap_head(path: Path) -> str:
@@ -4215,6 +4284,18 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     skip = roadmap_skip()
     assignment = ""
     targets_path = roadmap_targets()
+    refs = w.cfg.state / "refs"
+    goal_name = goal()
+    listed = item = None
+    if goal_name is not None:
+        if targets_path is not None:
+            raise Die("--goal and --roadmap-targets are exclusive: a goal is a target list")
+        # The goal's items are read from the checkout the agent is given, and it is not fetched again
+        # this round, so the item the round assigns is the one that checkout's README describes.
+        if not fetch_ref(ROADMAP, refs / "roadmap"):
+            raise Die(f"fetch {ROADMAP} failed")
+        listed = load_goal(refs / "roadmap", goal_name)
+        targets_path = goal_items(refs / "roadmap", goal_name)
     # An umbrella round (docs/umbrellas.md) brings the member it drew as `c.reason`; a target list
     # chooses among the umbrella's areas instead. Either way the area is then treated as pinned.
     umbrella = getattr(sv, "umbrella", None)
@@ -4223,11 +4304,16 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
         within = None
         if umbrella is not None:
             within = umbrella.current or frozenset(m.area for m in umbrella_members_now(w, umbrella))
-        live, item = assign_target(w, targets_path, only, skip, within)
-        only = item.area
-        assignment = render_assignment(live, item)
-        os.environ["TAUCETI_TARGET_MARKER"] = "\n".join(target_markers(item))
-        report_runtime(target=f"new PR (target: {only}/{item.slug})", roadmap_target=f"{only}/{item.slug}")
+        try:
+            live, item = assign_target(w, targets_path, only, skip, within, listed)
+        except NoEligibleTarget as nothing:
+            if listed is None or goal_only():
+                raise
+            log(str(nothing))
+            only = goal_fallback_area(w, goal_name, listed, only, skip, within)
+        if item is not None:
+            only = item.area
+            report_runtime(target=f"new PR (target: {only}/{item.slug})", roadmap_target=f"{only}/{item.slug}")
     elif umbrella is not None:
         only = umbrella.area or random_umbrella_area(w, umbrella)
     elif only == "auto":  # no area pinned: pick a fresh random area this round (per-round, in-child)
@@ -4241,8 +4327,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     # Administrative holds are binding, including for the holder's own workers, and fail closed.
     # Ordinary cross-contributor claims remain cooperative, fail-open, and optional.
     claimed_str = avoid_list(w.gh, None if only in ("any", "") else only, respect_claims())
-    refs = w.cfg.state / "refs"
-    if not fetch_ref(ROADMAP, refs / "roadmap"):
+    if goal_name is None and not fetch_ref(ROADMAP, refs / "roadmap"):
         raise Die(f"fetch {ROADMAP} failed")
     if not fetch_ref(REVIEW, refs / "review"):
         raise Die(f"fetch {REVIEW} failed")
@@ -4250,6 +4335,10 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     os.environ["TAUCETI_REQUIRE_TARGET_MARKER"] = "1"
     roadmap_dir_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
     roadmap_sha = roadmap_head(refs / "roadmap")
+    if item is not None:
+        # The marker records the checkout this round's agent reads, so it is rendered only now.
+        assignment = render_assignment(live, item, roadmap_sha)
+        os.environ["TAUCETI_TARGET_MARKER"] = "\n".join(target_markers(item, roadmap_sha))
     # Author from the contributor's OWN fork: push the new branch there and open the PR from it, so the
     # worker never needs write access to canonical (and canonical stays free of WIP branches). The agent
     # builds against canonical main (the bubble/checkout still targets TAUCETI) — only the push redirects.
@@ -4314,7 +4403,7 @@ other contributors' claims, or the hard rules of the repo.
 {guidance}
 
 """
-    umbrella_text = umbrella_prompt(umbrella, only, assigned=targets_path is not None)
+    umbrella_text = umbrella_prompt(umbrella, only, assigned=item is not None)
     if bubble:
         mounts = [f"{refs / 'roadmap'}:/opt/roadmap:ro", f"{refs / 'review'}:/opt/review:ro"]
         if bundle is not None:
@@ -4385,11 +4474,12 @@ other contributors' claims, or the hard rules of the repo.
     push_scope = current_round_id() or os.urandom(16).hex()
     try:
         claim_env = {}
-        # List assignments already hold a host-side claim; native agents use their source
-        # claim wrapper, whose GitHub namespace must be resolved outside native activation.
+        # List assignments already hold a host-side claim (a goal round that fell back to an ordinary
+        # round holds none); native agents use their source claim wrapper, whose GitHub namespace
+        # must be resolved outside native activation.
         from .worker_sources import current
 
-        if targets_path is None and current() is None:
+        if item is None and current() is None:
             try:
                 namespace = claims_repo()
             except (Die, GitHubError, ForgeError, NoProgress, OSError) as error:
