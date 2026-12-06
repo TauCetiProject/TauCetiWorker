@@ -44,12 +44,12 @@ setting the limit up, runs the command unlimited as before.
 
 In every turn the worker also sets ``TAUCETI_AGENT_COMMAND_LIMIT_SECONDS``: the shell guard then starts
 ``command-watch`` beside each command the agent runs (the outermost ``bash -c`` of one tool call; a bash
-that command starts is part of it), and the watch stops the command's whole process tree at that many
-seconds, whatever the program, with a message telling the agent to narrow it. Task 2046's agent spent
-24, 20 and 15 minutes in three Python scripts that walked the whole library's imports. Builds are not
-limited: a command line that runs ``lake build`` or the listings' ``build``, ``check`` or
-``check-findings`` (``unlimited``) runs as before, and so does everything the worker runs itself, which
-never sources the guard. An unset, empty or unreadable value, or any error setting the watch up, leaves
+that command starts is part of it), and the watch kills the command (the shell, its descendants and
+its session) at that many seconds, whatever the program, with a message telling the agent to narrow it.
+Task 2046's agent spent 24, 20 and 15 minutes in three Python scripts that walked the whole library's
+imports. Builds are not limited: a command line that runs ``lake build``, the listings' ``build``,
+``check`` or ``check-findings``, or waits on the worker's build (``unlimited``) runs as before, and so
+does everything the worker runs itself, which never sources the guard. An unset, empty or unreadable value, or any error setting the watch up, leaves
 the command unlimited.
 """
 
@@ -82,17 +82,20 @@ LAKE_ELABORATIONS = frozenset({"env", "lean"})
 # Seconds any one command the agent runs may take, builds excepted (``unlimited``); unset: no limit.
 COMMAND_LIMIT_VARIABLE = "TAUCETI_AGENT_COMMAND_LIMIT_SECONDS"
 # A command line that builds or waits for a build: ``lake build`` (after Lake's options and elan's
-# ``+toolchain``), the listings' ``build``, ``check`` or ``check-findings`` (``repair_tools.BUILD_FILE``;
-# the parallel groups' ``python3 <tools>/build``), or anything naming ``.tauceti-repair/build*``: agents
-# wait out the worker's streamed build on ``build.lock`` and ``build.log``, for up to an hour and a half.
-# Matched anywhere in the line, so a compound command that also builds is not limited: the cost of a
-# wrong match is only the limit.
+# ``+toolchain``), anything naming ``.tauceti-repair/build*`` or ``.tauceti-repair/check*`` (the listings'
+# ``build``, ``check`` and ``check-findings``, and the worker's streamed build that agents wait out on
+# ``build.lock`` and ``build.log``, for up to an hour and a half), or the parallel groups'
+# ``python3 <tools>/build`` (``repair_tools.BUILD_FILE``). Matched anywhere in the line, a comment or
+# heredoc included, so a compound command that also builds is not limited: the cost of a wrong match is
+# only the limit.
 UNLIMITED_COMMANDS = re.compile(
-    r"(?<![\w./-])lake(?:\s+(?:-[dfK]\s+\S+|[-+]\S*))*\s+build(?=$|[\s;&|)'\"])"
-    r"|\.tauceti-repair/build\b"
-    r"|/(?:build|check|check-findings)(?=$|[\s;&|)'\"])"
+    # Lake's options are taken atomically, so a long run of them cannot backtrack exponentially.
+    r"(?<![\w./-])['\"]?lake['\"]?"
+    r"(?:\s+(?>-[dfK]\s+[^\s-]\S*|--(?:dir|file)\s+[^\s-]\S*|[-+]\S*))*"
+    r"\s+['\"]?build['\"]?(?=$|[\s;&|)<>])"
+    r"|\.tauceti-repair/(?:build|check)\b"
+    r"|(?<![\w.-])python3?\s+\S*/build(?=$|[\s;&|)<>'\"])"
 )
-STOP_GRACE_SECONDS = 5  # from SIGTERM to SIGKILL for whatever of a stopped command is left
 
 
 def elan_home(env: dict | None = None) -> Path:
@@ -437,31 +440,9 @@ def command_limit_message(seconds: float) -> str:
     )
 
 
-def _process_table() -> dict[int, tuple[int, str]]:
-    """Every visible process: pid -> (parent pid, start time), from ``/proc``."""
-    table = {}
-    for entry in os.listdir("/proc"):
-        if entry.isdigit() and (fields := _stat(int(entry))) is not None:
-            table[int(entry)] = (int(fields[1]), fields[19].decode())
-    return table
-
-
-def _descendants(root: int, table: dict[int, tuple[int, str]]) -> dict[int, str]:
-    """``root`` and every process below it: pid -> start time."""
-    children: dict[int, list[int]] = {}
-    for pid, (parent, _) in table.items():
-        children.setdefault(parent, []).append(pid)
-    found, todo = {}, [root]
-    while todo:
-        pid = todo.pop()
-        if pid in table and pid not in found:
-            found[pid] = table[pid][1]
-            todo += children.get(pid, [])
-    return found
-
-
 def _stat(pid: int) -> list[bytes] | None:
-    """``/proc/<pid>/stat``'s fields after the command name (state first, start time at 19), or None."""
+    """``/proc/<pid>/stat``'s fields after the command name (state 0, parent 1, session 3, start time
+    19), or None."""
     try:
         with open(f"/proc/{pid}/stat", "rb") as stream:
             fields = stream.read().rsplit(b")", 1)[1].split()
@@ -470,13 +451,45 @@ def _stat(pid: int) -> list[bytes] | None:
     return fields if len(fields) > 19 else None
 
 
-def _alive(pid: int, started: str) -> bool:
+def _start(fields: list[bytes]) -> int:
+    return int(fields[19])
+
+
+def _members(shell: int, since: int) -> dict[int, int]:
+    """The agent command's processes, pid -> start time: everything below ``shell``, and everything in
+    its session (the harnesses start each command's shell as a session leader, so an orphaned
+    grandchild or a background job stays in it) that started no earlier than the shell. The watch
+    itself is left out."""
+    me = os.getpid()
+    table: dict[int, tuple[int, int, int]] = {}
+    for entry in os.listdir("/proc"):
+        if entry.isdigit() and (fields := _stat(int(entry))) is not None and fields[0] not in (b"Z", b"X"):
+            table[int(entry)] = (int(fields[1]), int(fields[3]), _start(fields))
+    children: dict[int, list[int]] = {}
+    for pid, (parent, _, _) in table.items():
+        children.setdefault(parent, []).append(pid)
+    found = {pid: start for pid, (_, session, start) in table.items() if session == shell and start >= since}
+    own = shell in table and table[shell][2] == since  # still the shell, not a process that reused its pid
+    todo = [*found, *([shell] if own else [])]
+    while todo:
+        pid = todo.pop()
+        for child in children.get(pid, []):
+            if child not in found and table[child][2] >= since:
+                found[child] = table[child][2]
+                todo.append(child)
+    if own:
+        found[shell] = since
+    found.pop(me, None)
+    return found
+
+
+def _alive(pid: int, started: int) -> bool:
     """Whether ``pid`` is still the process that started at ``started``, and not a zombie."""
     fields = _stat(pid)
-    return fields is not None and fields[19].decode() == started and fields[0] != b"Z"
+    return fields is not None and _start(fields) == started and fields[0] not in (b"Z", b"X")
 
 
-def _signal(pid: int, started: str, signum: int) -> None:
+def _signal(pid: int, started: int, signum: int) -> None:
     if _alive(pid, started):
         try:
             os.kill(pid, signum)
@@ -484,26 +497,54 @@ def _signal(pid: int, started: str, signum: int) -> None:
             pass
 
 
-def stop_command(shell: int, seconds: float) -> None:
-    """Stop the agent's command: freeze ``shell`` and everything below it (repeatedly, so nothing forks
-    past the freeze), tell the agent why on the shell's stderr, then SIGTERM and, after
-    ``STOP_GRACE_SECONDS``, SIGKILL whatever is left. The watch itself is spared."""
+def _freeze(shell: int, since: int) -> dict[int, int]:
+    """SIGSTOP the command's processes until no new one appears, so nothing forks past the freeze."""
     import signal
 
-    me = os.getpid()
-    frozen: dict[int, str] = {}
+    frozen: dict[int, int] = {}
     for _ in range(50):
-        found = {
-            pid: started
-            for pid, started in _descendants(shell, _process_table()).items()
-            if pid != me and pid not in frozen
-        }
+        found = {pid: start for pid, start in _members(shell, since).items() if pid not in frozen}
         if not found:
             break
-        for pid, started in found.items():
-            _signal(pid, started, signal.SIGSTOP)
+        for pid, start in found.items():
+            _signal(pid, start, signal.SIGSTOP)
         frozen.update(found)
-    try:  # appended, so a file the agent's harness reads is not overwritten
+    return frozen
+
+
+def _kill_all(shell: int, since: int, frozen: dict[int, int]) -> None:
+    """SIGKILL ``frozen`` and whatever of the command appeared since, until nothing is left."""
+    import signal
+
+    for _ in range(20):
+        targets = {**frozen, **_members(shell, since)}
+        live = {pid: start for pid, start in targets.items() if _alive(pid, start)}
+        if not live:
+            return
+        for pid, start in live.items():
+            _signal(pid, start, signal.SIGKILL)
+        frozen = {}
+        time.sleep(0.05)
+
+
+def stop_command(shell: int, since: int, seconds: float) -> None:
+    """Stop the agent's command at the limit. The shell is frozen first, and only while it is still this
+    watch's parent (so its pid cannot have been reused), then everything else of the command; those are
+    killed (SIGKILL: no handler runs, so nothing writes after the message), the message is appended to
+    the shell's stderr while the shell is still frozen, and the shell is killed last."""
+    import signal
+
+    if os.getppid() != shell:
+        return
+    _signal(shell, since, signal.SIGSTOP)
+    frozen = _freeze(shell, since)
+    others = {pid: start for pid, start in frozen.items() if pid != shell}
+    for pid, start in others.items():
+        _signal(pid, start, signal.SIGKILL)
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and any(_alive(pid, start) for pid, start in others.items()):
+        time.sleep(0.02)
+    try:  # appended, so a capture file the agent's harness reads is not overwritten
         fd = os.open(f"/proc/{shell}/fd/2", os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK)
         try:
             os.write(fd, command_limit_message(seconds).encode())
@@ -511,14 +552,18 @@ def stop_command(shell: int, seconds: float) -> None:
             os.close(fd)
     except OSError:
         pass
-    for pid, started in frozen.items():
-        _signal(pid, started, signal.SIGTERM)
-        _signal(pid, started, signal.SIGCONT)
-    deadline = time.monotonic() + STOP_GRACE_SECONDS
-    while time.monotonic() < deadline and any(_alive(pid, started) for pid, started in frozen.items()):
-        time.sleep(0.1)
-    for pid, started in frozen.items():
-        _signal(pid, started, signal.SIGKILL)
+    _kill_all(shell, since, {shell: since, **frozen})
+
+
+def _stop_leftovers(shell: int, since: int, deadline: float) -> None:
+    """After the shell exited within the limit: wait out what it left running in its session (a
+    background job) until the limit, then kill that too."""
+    while _members(shell, since):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_all(shell, since, _freeze(shell, since))
+            return
+        time.sleep(min(2.0, remaining))
 
 
 def _pidfd(pid: int) -> int | None:
@@ -539,7 +584,7 @@ def _pidfd(pid: int) -> int | None:
     return fd if fd >= 0 else None
 
 
-def _wait_for_exit(pid: int, started: str, seconds: float) -> bool:
+def _wait_for_exit(pid: int, started: int, seconds: float) -> bool:
     """Whether ``pid`` exits within ``seconds``: on its pidfd, or by polling where there is none."""
     import select
 
@@ -559,21 +604,32 @@ def _wait_for_exit(pid: int, started: str, seconds: float) -> bool:
 
 def watch_main(argv: list[str]) -> int:
     """``command-watch SHELL SECONDS``, the command line on stdin: wait for the agent's shell to exit,
-    or stop it at ``SECONDS`` (``stop_command``). Builds (``unlimited``) are not watched; any error leaves
-    the command unlimited."""
+    or stop the command at ``SECONDS`` (``stop_command``); a background job the shell leaves in its
+    session is stopped at the same limit. Builds (``unlimited``) are not watched; any error leaves the
+    command unlimited."""
     try:
         shell = int(argv[1])
-        seconds = command_limit(argv[2])
-        command = sys.stdin.read()
-        # Only the shell that started this watch is ever stopped; one that already exited is gone.
-        if seconds is None or unlimited(command) or os.getppid() != shell:
+        deadline = time.monotonic()
+        # Only the shell that started this watch is ever stopped. A quick command's shell may exit before
+        # the watch starts; what it left in its session is still watched, and a session id stays
+        # allocated while this watch is in it, so it names nobody else's processes.
+        parent = os.getppid() == shell and (fields := _stat(shell)) is not None
+        if not parent and os.getsid(0) != shell:
             return 0
-        fields = _stat(shell)
-        if fields is None or _wait_for_exit(shell, fields[19].decode(), seconds):
-            return 0  # the command finished
+        seconds = command_limit(argv[2])
+        if seconds is None or unlimited(sys.stdin.read()):
+            return 0
+        deadline += seconds
+        if not parent:
+            _stop_leftovers(shell, 0, deadline)
+            return 0
+        since = _start(fields)
+        if _wait_for_exit(shell, since, seconds):
+            _stop_leftovers(shell, since, deadline)
+            return 0
     except (IndexError, ValueError, OSError):
         return 0
-    stop_command(shell, seconds)
+    stop_command(shell, since, seconds)
     return 0
 
 
