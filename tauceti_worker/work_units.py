@@ -4487,7 +4487,10 @@ other contributors' claims, or the hard rules of the repo.
         )
         rc = _agent_never_ran("roadmap", rc)
         if rc == 0 and item is not None:
-            c.credit_finding = credit_findings.settle(w, item, findings / credit_findings.FILE, roadmap_sha)
+            evidence = credit_findings.evidence_checkout(refs / "content-evidence")
+            c.credit_finding = credit_findings.settle(
+                w, item, findings / credit_findings.FILE, roadmap_sha, checkout=evidence
+            )
         return rc
     if not prepare_checkout(w.cfg, work="roadmap", roadmap=only or None):
         raise Die("checkout failed")

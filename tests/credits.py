@@ -620,6 +620,9 @@ class Findings(RoundFixture, unittest.TestCase):
         git("remote", "add", "origin", str(content), cwd=self.checkout)
         git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
         self.w.cfg.checkout = self.checkout
+        url = patch("tauceti_worker.agents.checkout_url", return_value=str(content))
+        url.start()
+        self.addCleanup(url.stop)
         self.pulls = {41: {"merged": True, "state": "closed", "base": {"ref": "main"}, "title": "feat: zero-one"}}
         self.w.gh.live_pull = lambda n: self.pulls.get(n)
         self.w.gh.target_queue_landed = unittest.mock.Mock(return_value=True)
@@ -704,6 +707,54 @@ class Findings(RoundFixture, unittest.TestCase):
         self.assertIn(f"{self.tmp / 'refs' / 'credit-finding'}:/opt/credit-finding:rw", captured["mounts"])
         self.assertIn("Instead write `/opt/credit-finding/finding.json`", captured["prompt"])
         self.assertTrue(self.c.credit_finding.recorded)
+
+    def test_a_bubble_round_settles_in_a_clone_the_host_fetched(self):
+        shutil.rmtree(self.checkout)
+        self.w.cfg.checkout = self.tmp / "no-checkout"
+
+        def bubble(w, repo, prompt, opts, mounts, allow_push):
+            (self.tmp / "refs" / "credit-finding" / "finding.json").write_text(json.dumps(self.evidence()))
+            return 0
+
+        with (
+            patch.object(self.work, "run_in_bubble", side_effect=bubble),
+            patch.object(self.work, "stage_rubrics", return_value=None),
+        ):
+            opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
+            self.work.do_roadmap(self.w, None, self.c, opts, bubble=True)
+        self.assertTrue(self.c.credit_finding.recorded, self.c.credit_finding.text)
+        self.assertFalse(self.w.cfg.checkout.exists())
+        evidence = self.tmp / "refs" / "content-evidence"
+        self.assertEqual(git("config", "remote.origin.pushurl", cwd=evidence).strip(), "no_push")
+        self.assertEqual([r["content"]["revision"] for r in self.recorded()], [self.revision])
+
+    def test_a_bubble_finding_off_the_published_base_records_nothing(self):
+        shutil.rmtree(self.checkout)
+        self.w.cfg.checkout = self.tmp / "no-checkout"
+        forged = self.tmp / "forged"
+        git("clone", "--quiet", "--branch", "main", str(self.tmp / "content.git"), str(forged))
+        (forged / "Lib" / "Other.lean").write_text("theorem other : True := trivial\n")
+        git("add", ".", cwd=forged)
+        git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "y", cwd=forged)
+        local = git("rev-parse", "HEAD", cwd=forged).strip()
+        # Published on another branch, so the host's clone has the commit but not on the base.
+        git("push", "--quiet", "origin", "HEAD:refs/heads/topic", cwd=forged)
+
+        def bubble(w, repo, prompt, opts, mounts, allow_push):
+            (self.tmp / "refs" / "credit-finding" / "finding.json").write_text(
+                json.dumps(self.evidence(revision=local))
+            )
+            return 0
+
+        with (
+            patch.object(self.work, "run_in_bubble", side_effect=bubble),
+            patch.object(self.work, "stage_rubrics", return_value=None),
+        ):
+            opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
+            self.work.do_roadmap(self.w, None, self.c, opts, bubble=True)
+        self.assertFalse(self.c.credit_finding.recorded)
+        self.assertIn("it is not on the content base", self.c.credit_finding.text)
+        self.assertEqual(self.recorded(), [])
 
     def test_a_checked_finding_records_a_credit(self):
         self.finding = self.evidence()
