@@ -145,6 +145,7 @@ class Bootstrap(unittest.TestCase):
             [
                 ("GET", f"repositories/{self.policy.source.native_id}/effective_access", "controller-source-token"),
                 ("GET", f"repositories/{self.policy.source.native_id}/effective_access", "source-git-token"),
+                ("GET", "orgs/TauCetiProject/teams/search?q=reviewers", "controller-source-token"),
             ],
         )
 

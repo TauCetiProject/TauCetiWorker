@@ -109,6 +109,9 @@ class Config:
     )
     admission_lean_root: str = "TauCeti"
     admission_extra_files: str = ""
+    # Whose scoreboards count (tauceti_queue.signers): a team on each forge, or a login list.
+    admission_signers: str = "@TauCetiProject/reviewers"
+    forgejo_admission_signers: str = "@TauCetiProject/reviewers"
     # GitHub logins whose Mathlib bump repairs the server pushes with the App (`POST /bump-push`,
     # docs/queue/bump-push.md), comma separated. Empty turns the route off.
     bump_push_logins: str = ""
@@ -297,6 +300,13 @@ def validate(config: Config, *, check_credentials: bool = True) -> list[str]:
         problems.append("admission_lean_root must be a Lean module name")
     if any(s.startswith(("/", "-")) or ".." in Path(s).parts for s in config.admission_extra_files.split(",") if s):
         problems.append("admission_extra_files must contain relative repository paths")
+    from .signers import parse_spec
+
+    for name in ("admission_signers", "forgejo_admission_signers"):
+        try:
+            parse_spec(getattr(config, name))
+        except ValueError as error:
+            problems.append(f"{name}: {error}")
     if any(
         not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", s.strip())
         for s in config.bump_push_logins.split(",")

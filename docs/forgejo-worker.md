@@ -166,6 +166,24 @@ tauceti-ai-for-science`; the dispatch uses the queue App's credentials with a to
 `journalctl --user -u tauceti-queue-forgejo-claims-access` and
 `journalctl --user -u tauceti-queue-claims-access`.
 
+### Scoreboard signers
+
+Forgejo admission counts a scoreboard only from a member of the Forgejo `reviewers` team
+(`forgejo_admission_signers`). A Forgejo login is not a GitHub login, so the queue lists that team
+on Forgejo rather than reusing `@TauCetiProject/reviewers`. Nobody edits it by hand either:
+`tauceti-queue-forgejo-reviewers-sync.timer` runs `forgejo_team_sync --github-team
+TauCetiProject/reviewers --team reviewers` every ten minutes, matching accounts by the GitHub user
+ID their GitHub sign-in recorded, exactly as the claim-access sync does. A reviewer who has never
+signed in to Forgejo with GitHub is skipped and listed in its log. Create the team once, with no
+repository permissions; membership alone is what admission reads. The sync removes every member
+it cannot match to a GitHub team member, and no App signs on Forgejo, so an account created on
+Forgejo itself can never sign: reviews there must be posted from accounts that sign in with GitHub.
+
+A worker decides whether to review on Forgejo from the same team: it lists it with its Forgejo
+credential and looks for its Forgejo login. `--no-github --forgejo --only review` therefore needs
+no GitHub account, and a GitHub account on the host that is on the GitHub team does not stand in
+for a Forgejo account that is not on the Forgejo one.
+
 ## Scheduling and recovery
 
 Each source has separate PR identity, counters, checkout, review store, and

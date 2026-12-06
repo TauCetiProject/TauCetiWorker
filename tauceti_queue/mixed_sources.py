@@ -457,6 +457,7 @@ class NativePoller:
             and work["generation"] == work["evaluated_generation"]
             and decision.get("review_safe")
             and head not in decision.get("recovery_heads", ())
+            and self.registry.native.admission_policy.signers.listed()
         )
 
     def invalidate(self, number, **kwargs):

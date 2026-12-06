@@ -26,11 +26,13 @@ from tauceti_queue.fakes import FakeGitHub, make_controller
 from tauceti_queue.mixed_identity import SourceNumber, from_source_pr
 from tauceti_queue.mixed_profile import MixedProfile
 from tauceti_queue.mixed_sources import MixedSources, NativePoller
+from tauceti_queue.signers import Signers
 from tauceti_queue.store import dumps, loads
 
 
 class Decision:
     revision = "fixture-policy"
+    signers = Signers.unchecked()
 
     def evaluate(self, snapshot):
         ok = snapshot.pull.state == "open" and not snapshot.pull.draft and "hold" not in snapshot.pull.labels

@@ -145,9 +145,10 @@ with `contents:write, actions:write`; the follower mirror uses its separate
 similarly named account on the other host.
 
 Native review admission is the same as GitHub's. The shared review policy
-counts the newest completed scoreboard for the current head and merge base,
-whoever posted it; the hard boundary is CI, scope, the axiom audit and
-bump-guard. Reviewers publish with the common Review poster, as on GitHub, and
+counts the newest completed scoreboard for the current head and merge base
+that a member of the Forgejo `reviewers` team posted (`forgejo_admission_signers`,
+kept equal to `@TauCetiProject/reviewers` by `forgejo_team_sync --github-team`);
+the hard boundary is CI, scope, the axiom audit and bump-guard. Reviewers publish with the common Review poster, as on GitHub, and
 older boards carrying a `tauceti-source:v2` provenance block still count. Only
 recovery holds are author-bound: a `Merge-queue recovery for head` comment
 counts from `publisher_id`, as GitHub counts it from the queue's bot logins.
