@@ -193,7 +193,7 @@ class Store(unittest.TestCase):
         with self.assertRaises(cr.StoreConflict):
             store.append(PAIR, first, cr.withdrawal_record(first, "alice", "mistaken"))
         with self.assertRaises(cr.StoreConflict):
-            store.append(PAIR, "", self.data())
+            store.append(PAIR, "", self.data(author="erin"))
         self.assertEqual(len(store.read()[PAIR].records), 2)
 
     def test_a_lost_response_is_reconciled_from_the_remote(self):
@@ -209,6 +209,30 @@ class Store(unittest.TestCase):
         with patch.object(store, "_git", side_effect=push_then_fail):
             oid = cr.record_credit(store, PAIR, self.data())
         self.assertEqual(store.read()[PAIR].tip, oid)
+
+    def test_a_lost_response_is_reconciled_after_another_writer_appends(self):
+        alice, bob, reader = self.store(name="alice"), self.store(account="bob", name="bob"), self.store(name="reader")
+        real = alice._git
+
+        def lose_one_response(peer_record):
+            lost = []
+
+            def git(*args, **kwargs):
+                result = real(*args, **kwargs)
+                if args[0] == "push" and result.returncode == 0 and not lost:
+                    lost.append(peer_record())
+                    return SimpleNamespace(returncode=1, stdout="", stderr="connection reset")
+                return result
+
+            return patch.object(alice, "_git", side_effect=git)
+
+        with lose_one_response(lambda: cr.record_credit(bob, PAIR, self.data("bob"))):
+            oid = cr.record_credit(alice, PAIR, self.data())
+        records = reader.read()[PAIR].records
+        self.assertEqual([(r.oid == oid, r.data["author"]) for r in records], [(True, "alice"), (False, "bob")])
+        with lose_one_response(lambda: cr.record_credit(bob, PAIR, self.data("carol"))):
+            cr.withdraw(alice, oid[:12], "superseded")
+        self.assertEqual([r.kind for r in reader.read()[PAIR].records], ["credit", "credit", "withdrawal", "credit"])
 
     def test_a_worker_that_leases_elsewhere_writes_nothing(self):
         store = self.store(writable="this worker leases in alice/lib")
@@ -352,6 +376,45 @@ class Command(unittest.TestCase):
         self.account = "alice"
         with self.assertRaisesRegex(Die, "another account"):
             self.run_cli("confirm", oid[:8], "--compared-whole-section")
+
+    def test_credit_commands_act_as_the_selected_github_account(self):
+        from tauceti_worker import cli, github
+
+        pins = []
+
+        def pin(account, **_):
+            pins.append(account)
+            os.environ.update(GH_TOKEN=f"synthetic-{account}", TAUCETI_GITHUB_ACCOUNT=account)
+            os.environ.update(_TAUCETI_PINNED_GITHUB_ACCOUNT=account, _TAUCETI_PINNED_GITHUB_SCOPE=github.transport.scope())
+            return account
+
+        def run(*argv):
+            github._github_me.cache_clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(list(argv)), 0)
+
+        data = cr.credit_record(PAIR, repository="org/lib", revision=SHA, evidence=EVIDENCE, author="alice")
+        first = cr.record_credit(self.store(), PAIR, data)
+        self.account = github._github_me
+        active = subprocess.CompletedProcess([], 0, "bob\n", "")
+        for name in ("TAUCETI_GITHUB_ACCOUNT", "_TAUCETI_PINNED_GITHUB_ACCOUNT", cr.FORGE_ENV):
+            os.environ.pop(name, None)
+        with (
+            patch.dict(os.environ),
+            patch.object(github, "pin_github_account", side_effect=pin),
+            patch.object(github, "gh_run", return_value=active),
+        ):
+            run("--github-account", "carol", "credits", "confirm", first[:8], "--compared-whole-section")
+            os.environ["TAUCETI_GITHUB_ACCOUNT"] = "dave"
+            os.environ.pop("_TAUCETI_PINNED_GITHUB_ACCOUNT", None)
+            run("credits", "withdraw", first[:8], "--reason", "duplicate")
+            with patch.object(credits_cli.cr, "store_for", side_effect=cr.StoreUnavailable("no Forgejo source")):
+                with self.assertRaisesRegex(cr.StoreUnavailable, "no Forgejo source"):
+                    credits_cli.command(cli.build_parser().parse_args(["credits", "--forge", "forgejo", "list"]))
+        self.assertEqual(pins, ["carol", "dave"])
+        (credit,) = cr.states(self.store().read())[PAIR].credits
+        self.assertEqual(credit.confirmed_by[0].data["reviewer"], "carol")
+        self.assertEqual(credit.withdrawn_by[0].data["by"], "dave")
 
     def test_list_for_a_target_list(self):
         data = cr.credit_record(PAIR, repository="org/lib", revision=SHA, evidence=EVIDENCE, author="alice")

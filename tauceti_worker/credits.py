@@ -508,6 +508,10 @@ class Store:
         out = self._git("ls-remote", self.url, ref).stdout.split()
         return out[0] if out else ""
 
+    def _chain_contains(self, ref: str, oid: str) -> bool:
+        self._git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", self.url, f"+{ref}:{ref}")
+        return self._git("merge-base", "--is-ancestor", oid, ref, check=False).returncode == 0
+
     def append(self, pair: Pair, expected: str, data: dict) -> str:
         """Add `data` after `expected` (the tip this writer read; "" for a new chain). StoreConflict if
         the chain moved in between, NotWritable if this account may not write here."""
@@ -538,9 +542,10 @@ class Store:
             )
             if pushed.returncode == 0:
                 return new
-            # A lost response can hide a write that landed: look before calling it a conflict.
+            # A lost response can hide a write that landed, and another writer may have appended after
+            # it: look for it in the remote chain before calling it a conflict.
             observed = self._remote_tip(pair.ref)
-            if observed == new:
+            if observed == new or (observed not in ("", expected) and self._chain_contains(pair.ref, new)):
                 return new
             if observed != expected:
                 raise StoreConflict(f"credits: {pair.key} changed since it was read")
