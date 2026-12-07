@@ -35,6 +35,8 @@ the pair's history. There are three kinds:
 
 Records are added with a compare-and-swap push on the pair's ref, so a write
 that did not read the newest record is refused and has to read and decide again.
+A push whose answer is lost counts as written when its commit is anywhere in the
+pair's chain, even after another writer has appended to it, so it is not made twice.
 Nothing is deleted: lease clean-up (`claim.sh gc`) removes only
 `refs/tauceti-claims/*`, and an expired or withdrawn credit stays as history.
 
@@ -47,7 +49,7 @@ Nothing is deleted: lease clean-up (`claim.sh gc`) removes only
 | a credit confirmed by an account other than its author | `confirmed` | done, and it does not expire |
 | credits, none live or confirmed | `expired` | as without credits |
 | every credit withdrawn | `withdrawn` | as without credits |
-| a record that cannot be read | `malformed` | not handed out; not done; a round left with nothing eligible ends as `no-progress` naming the chain |
+| a record that cannot be read | `malformed` | not handed out; not done; a round left with nothing eligible ends as `no-progress` naming the chain when the item is in its scope or something in scope still needs it |
 
 - **One automatic credit per pair.** A pair's window ends at the earliest
   `expires_at` of any of its credits, withdrawn ones included. A credit holds
@@ -149,4 +151,7 @@ digits. `confirm` refuses the credit's own author, and requires
 `--compared-whole-section`: you state that you compared the cited declarations
 with everything the section requires, and the record names you. `--json` prints
 the states as JSON. Each command reads the whole credit prefix once (one fetch);
-a write is one more push.
+a write is one more push. On GitHub the commands act as `--github-account LOGIN`
+(or `TAUCETI_GITHUB_ACCOUNT`) when given, as `tauceti work` does, and that login
+is the reviewer or withdrawer the record names; with `--forge forgejo` they use
+the Forgejo source's credential and select no GitHub account.

@@ -1244,10 +1244,17 @@ class Wiring(unittest.TestCase):
         self.assertEqual((spec.as_dict()["goal"], spec.as_dict()["goal_only"]), ("PadicSimpson", True))
         parsed = tc.build_parser().parse_args(spec.work_argv()[3:])
         self.assertEqual((parsed.goal, parsed.goal_only), ("PadicSimpson", True))
-        plain = wm.WorkerSpec.from_dict({"id": "w", "only": ["roadmap"], "goal": " "}, 0)
-        self.assertIsNone(plain.goal)
-        self.assertNotIn("--goal", plain.work_argv())
-        self.assertNotIn("goal", plain.as_dict())
+        unset = wm.WorkerSpec.from_dict({"id": "w", "only": ["roadmap"]}, 0)
+        self.assertIsNone(unset.goal)
+        self.assertFalse({"--goal", "--goal-only", "--no-goal-only"} & set(unset.work_argv()))
+        self.assertNotIn("goal", unset.as_dict())
+        blank = wm.WorkerSpec.from_dict({"id": "w", "only": ["roadmap"], "goal": " "}, 0)
+        self.assertEqual((blank.goal, blank.as_dict()["goal"]), ("", ""))
+        self.assertNotEqual(blank.fingerprint(), unset.fingerprint())
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "workers.toml"
+            wm._write_worker_specs(config, [blank])
+            self.assertEqual(wm.load_worker_specs(config), [blank])
         self.assertNotIn("goal_only", wm.WorkerSpec.from_dict({"id": "w", "goal": "G"}, 0).as_dict())
         self.assertNotEqual(
             spec.fingerprint(), wm.WorkerSpec(id="w", only=("roadmap",), goal="Other", goal_only=True).fingerprint()
@@ -1263,6 +1270,26 @@ class Wiring(unittest.TestCase):
             wm.WorkerSpec.from_dict({"id": "w", "goal": "../x"}, 0)
         lines = wm._worker_configuration_lines({"spec": spec.as_dict()}, 100)
         self.assertTrue(any("goal: PadicSimpson (only)" in line for line in lines), lines)
+
+    def test_a_definitions_goal_settings_override_the_managers_environment(self):
+        for raw, want in (
+            ({"goal": ""}, (None, False)),
+            ({"goal": "G"}, ("G", False)),
+            ({"goal": "G", "goal_only": False}, ("G", False)),
+            ({"goal": "G", "goal_only": True}, ("G", True)),
+            ({}, ("Inherited", True)),
+        ):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"TAUCETI_GOAL": "Inherited", "TAUCETI_GOAL_ONLY": "1"}):
+                spec = wm.WorkerSpec.from_dict({"id": "w", "only": ["roadmap"], **raw}, 0)
+                args = tc.build_parser().parse_args([*spec.work_argv()[3:], "--dry-run"])
+                with (
+                    patch.object(tc.cli, "configure_api"),
+                    patch.object(tc.cli, "normalize_claude_usage_credentials"),
+                    patch.object(tc.cli, "resolve_review_throttle", side_effect=StopIteration),
+                    self.assertRaises(StopIteration),
+                ):
+                    tc.cli.cmd_work(args, only=["roadmap"], agent="auto", one_round=True)
+                self.assertEqual((tc.goal(), tc.goal_only()), want)
 
     def test_workers_add_goal(self):
         with tempfile.TemporaryDirectory() as tmp:
