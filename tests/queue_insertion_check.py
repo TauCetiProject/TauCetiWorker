@@ -193,6 +193,21 @@ class InsertionCheckTests(unittest.TestCase):
         self.controller.tick()
         self.assertEqual(self.state(), "inserted")
 
+    def test_a_new_listing_reads_no_closed_pr_again(self):
+        head, listing = self.listed_approval()
+        self.github.create_pr(3, {"TauCeti/P3.lean": "-- 3\n"})
+        self.github.prs[3]["state"] = "closed"
+        self.intake.invalidate(3)
+        self.intake.run_once()
+        self.assertEqual(self.intake.state.get(3)["disposition"], "closed")
+        self.clock.advance(700)
+        listing[0] = ["reviewer", "new-reviewer"]
+        before = len(self.github.calls)
+        self.assertEqual(self.intake.run_once()["evaluated"], 1)
+        read = [args[0] for name, args in self.github.calls[before:] if name == "admission_snapshot"]
+        self.assertEqual(read, [2])
+        self.assertTrue(self.intake.is_current(2, head))
+
     def test_an_unreadable_source_holds_the_insertion(self):
         self.controller.set_setting("admission_insertion_check", True, "test")
         self.approved()

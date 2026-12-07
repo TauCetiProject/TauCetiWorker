@@ -385,11 +385,14 @@ class AdmissionPoller:
             if not isinstance(row["number"], SourceNumber)
         ]
 
-    def _reevaluate_other_policies(self, waiting, *, retest=False):
+    def _reevaluate_other_policies(self, waiting, *, retest=False, closed=True):
         """Evaluates again every PR last evaluated under another policy or signer listing, the
-        waiting approvals first."""
+        waiting approvals first. `closed=False` leaves closed PRs as they are: each would cost a
+        read, and discovery evaluates one that reopens."""
         revision, waiting_numbers = self.policy.revision, {row["number"] for row in waiting}
         for work in self.controller.store.rows("admission_work", {"repository": self.repo}):
+            if not closed and work["disposition"] == "closed":
+                continue
             decision = loads(work["decision"], {})
             previous_policy = decision.get("evidence", {}).get("policy_digest")
             refused_evidence = retest and str(decision.get("reason", "")).startswith(SELF_TESTED_REFUSALS)
@@ -652,7 +655,7 @@ class AdmissionPoller:
         listing = self.policy.signers.digest()  # refreshes a due listing, whether or not a PR is read this pass
         if listing != self._listing:
             # `is_current` holds what the old listing approved; this has it evaluated again now.
-            self._reevaluate_other_policies(self._waiting())
+            self._reevaluate_other_policies(self._waiting(), closed=False)
             self._listing = listing
         summary = {
             "at": self.clock(),
