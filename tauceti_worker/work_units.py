@@ -4,6 +4,7 @@ its work unit (review/fix/fix-ci/rebase/bump/roadmap) on the host or in a bubble
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -3470,6 +3471,11 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
                 traces.append((path.stat().st_mtime, path))
     for _, old in sorted(traces, reverse=True)[19:]:
         shutil.rmtree(old, ignore_errors=True)
+    # A trace never needs its tree index, and kept traces would otherwise hold 200 MB per facts run;
+    # nor does an archive with prepared prose, which is never pruned at all.
+    for output in archive.glob("attempt-*/*"):
+        if output.is_dir() and not output.is_symlink():
+            _drop_progress_tree_indexes(output)
     attempts = Path(tempfile.mkdtemp(prefix="attempt-", dir=archive))
     reason = ""
     invalid_plan = None
@@ -3573,6 +3579,7 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
                         for k in ("docs_sha", "to_sha")
                     ):
                         raise ValueError("facts must contain full docs_sha and to_sha commit IDs")
+                    _progress_tree_index(facts_file, facts)
                 except (OSError, ValueError, AttributeError) as exc:
                     _progress_mechanical_failed(w, f"progress: invalid facts artifact: {exc}")
                 if (
@@ -3586,6 +3593,7 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
                         f"expected={plan['to_sha']} or documentation pin or source binding differs; replanning"
                     )
                     log(f"progress: {reason}")
+                    _drop_progress_tree_indexes(output)
                 else:
                     try:
                         publication.facts_bundle(plan_file, verify=True)
@@ -3614,6 +3622,68 @@ def _install_progress_body(source, target):
             os.close(directory)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+# `tauceti-progress facts --out FILE` also writes FILE.tree.tsv, every documented declaration at the
+# window end (about 200 MB), and names it under `tree.file` in the facts. The writer prompt and
+# `check` read it from beside the facts file, so it has to follow facts.json into `work/`. It is
+# derived from the pinned documentation build and rewritten by every `facts` run, so it is moved,
+# never copied, and kept nowhere else: not in `previous/`, not in parked bundles, not in traces.
+PROGRESS_TREE_GLOBS = ("*.tree.tsv", "*.tree.tsv.tmp")
+
+
+def _progress_tree_index(facts_file, facts=None):
+    """The tree index `facts_file` names, beside it; None for facts written without one."""
+    if facts is None:
+        facts = json.loads(facts_file.read_text())
+    if "tree" not in facts:
+        return None
+    tree = facts["tree"]
+    name = tree.get("file") if isinstance(tree, dict) else None
+    if not isinstance(name, str) or not name or name in (".", "..") or "/" in name or "\\" in name:
+        raise ValueError(f"facts name an invalid tree index {name!r}")
+    path = facts_file.parent / name
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"the tree index {name} named by the facts is missing")
+    return path
+
+
+def _drop_progress_tree_indexes(directory, keep=None):
+    """Delete tree indexes (and interrupted writes of them) directly in `directory`, except `keep`."""
+    for pattern in PROGRESS_TREE_GLOBS:
+        for path in directory.glob(pattern):
+            if keep is None or path != keep:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+
+
+def _install_progress_tree(source, work):
+    """Move the facts' tree index into `work` under the same name; drop any other index there.
+
+    A move within the state directory costs nothing; only a cross-device state layout copies."""
+    target = work / source.name
+    try:
+        os.replace(source, target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        fd, name = tempfile.mkstemp(prefix=f".{target.name}-", dir=work)
+        try:
+            with os.fdopen(fd, "wb") as out, source.open("rb") as src:
+                shutil.copyfileobj(src, out, 1 << 20)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(name, target)
+        finally:
+            Path(name).unlink(missing_ok=True)
+        source.unlink(missing_ok=True)
+    directory = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    _drop_progress_tree_indexes(work, keep=target)
+    return target
 
 
 def _progress_narrow_claim(claim, area) -> bool:
@@ -3823,6 +3893,11 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
             if bundle := locate(new_plan, verify=True):
                 publication.retain_facts_bundle(bundle, work / bundle.name)
         _install_progress_body(new_plan, plan_file)
+        # The index before the facts that name it; `previous/` above keeps no copy of the old one.
+        if tree := _progress_tree_index(new_facts):
+            _install_progress_tree(tree, work)
+        else:
+            _drop_progress_tree_indexes(work)
         _install_progress_body(new_facts, facts_file)
     except (OSError, ValueError) as exc:
         _progress_documentation_wait(w, f"could not retain pinned progress inputs: {exc}", recovery=True)
