@@ -193,7 +193,7 @@ class Store(unittest.TestCase):
         with self.assertRaises(cr.StoreConflict):
             store.append(PAIR, first, cr.withdrawal_record(first, "alice", "mistaken"))
         with self.assertRaises(cr.StoreConflict):
-            store.append(PAIR, "", self.data())
+            store.append(PAIR, "", self.data(author="erin"))
         self.assertEqual(len(store.read()[PAIR].records), 2)
 
     def test_a_lost_response_is_reconciled_from_the_remote(self):
@@ -209,6 +209,30 @@ class Store(unittest.TestCase):
         with patch.object(store, "_git", side_effect=push_then_fail):
             oid = cr.record_credit(store, PAIR, self.data())
         self.assertEqual(store.read()[PAIR].tip, oid)
+
+    def test_a_lost_response_is_reconciled_after_another_writer_appends(self):
+        alice, bob, reader = self.store(name="alice"), self.store(account="bob", name="bob"), self.store(name="reader")
+        real = alice._git
+
+        def lose_one_response(peer_record):
+            lost = []
+
+            def git(*args, **kwargs):
+                result = real(*args, **kwargs)
+                if args[0] == "push" and result.returncode == 0 and not lost:
+                    lost.append(peer_record())
+                    return SimpleNamespace(returncode=1, stdout="", stderr="connection reset")
+                return result
+
+            return patch.object(alice, "_git", side_effect=git)
+
+        with lose_one_response(lambda: cr.record_credit(bob, PAIR, self.data("bob"))):
+            oid = cr.record_credit(alice, PAIR, self.data())
+        records = reader.read()[PAIR].records
+        self.assertEqual([(r.oid == oid, r.data["author"]) for r in records], [(True, "alice"), (False, "bob")])
+        with lose_one_response(lambda: cr.record_credit(bob, PAIR, self.data("carol"))):
+            cr.withdraw(alice, oid[:12], "superseded")
+        self.assertEqual([r.kind for r in reader.read()[PAIR].records], ["credit", "credit", "withdrawal", "credit"])
 
     def test_a_worker_that_leases_elsewhere_writes_nothing(self):
         store = self.store(writable="this worker leases in alice/lib")

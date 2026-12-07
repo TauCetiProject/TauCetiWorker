@@ -35,6 +35,8 @@ the pair's history. There are three kinds:
 
 Records are added with a compare-and-swap push on the pair's ref, so a write
 that did not read the newest record is refused and has to read and decide again.
+A push whose answer is lost counts as written when its commit is anywhere in the
+pair's chain, even after another writer has appended to it, so it is not made twice.
 Nothing is deleted: lease clean-up (`claim.sh gc`) removes only
 `refs/tauceti-claims/*`, and an expired or withdrawn credit stays as history.
 
