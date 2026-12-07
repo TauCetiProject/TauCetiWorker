@@ -192,6 +192,44 @@ with tempfile.TemporaryDirectory() as tmp:
         rs.newest_contest_reply(1)
         assert calls == [("review", 1)], "incomplete coverage is not a confirmed absence"
 
+        # The same prerequisite rows arrive from the compact service without
+        # descriptions or a second inventory request, or directly with a body.
+        for n in (3, 4):
+            raw[n - 1] = {
+                **pr(n, "Topology"),
+                "body": "Roadmap: Topology\nConsumer roadmap: PDE",
+            }
+        raw[3]["mergeable"] = "CONFLICTING"
+        raw[4]["body"] = "```text\nConsumer roadmap: PDE\n```\n> Consumer roadmap: PDE"
+        projected = [
+            {
+                **row,
+                "pr": {
+                    **{key: value for key, value in source.items() if key != "body"},
+                    "consumer_roadmaps": ["PDE"] if source["number"] in (3, 4) else [],
+                },
+            }
+            for row, source in zip(compact, raw, strict=False)
+        ]
+        for available, rows in ((False, None), (True, projected)):
+            calls.clear()
+            payload = {"contract": CONTRACT, "data": rows} if available else None
+            with (
+                patch("tauceti_worker.github_state.read", return_value=(available, payload)) as gateway,
+                patch.object(gh, "open_prs", wraps=gh.open_prs) as inventory,
+            ):
+                result = mod.survey(cfg, gh, ReviewState(cfg, gh), counters, stages=["fix", "rebase", "review"])
+                assert {c.pr for c in result.needs_fix.actionable} == {3}
+                assert {c.pr for c in result.rebaseable.actionable} == {4}
+                assert not {3, 4} & {c.pr for c in result.reviewable.actionable}
+                assert result.n_mine_open == 4
+                assert {p.number for p in result.open_prs} == {1, 2, 3, 4}
+                calls.clear()
+                authoring = mod.survey(cfg, gh, ReviewState(cfg, gh), counters, stages=[])
+                assert authoring.n_mine_open == 4 and not calls
+                assert all(c.kwargs["consumers"] == "1" for c in gateway.call_args_list)
+                assert inventory.call_count == (0 if available else 2)
+
 with patch("tauceti_worker.github_state.read", return_value=(True, {"contract": "future", "data": []})):
     assert read_survey("org/repo") == (False, None), "incompatible empty snapshots must fall back too"
 for bad in ({"contest": "invalid"}, {"pr": {"number": 1, "labels": [None]}}):
