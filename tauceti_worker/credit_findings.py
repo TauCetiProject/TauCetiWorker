@@ -246,26 +246,31 @@ def _code(text: str) -> str:
 
 def declared_names(text: str) -> set[str]:
     """The full names a Lean source declares by a literal declaration line, under its enclosing
-    `namespace` blocks. Generated names (structure fields, instances without a name) are not found."""
+    `namespace` blocks. Generated names (structure fields, instances without a name) are not found.
+    Each component of a qualified `namespace`, `section` or `end` name is one scope, as in Lean; from
+    an `end` that does not match the innermost open scopes on, nothing more is found."""
     names: set[str] = set()
-    stack: list[list[str]] = []
+    scopes: list[tuple[str, str]] = []
     for line in _code(text).splitlines():
         stripped = line.strip()
         opened = _BLOCK_OPEN.match(line)
         if opened:
             kind, name = opened.groups()
-            stack.append(name.split(".") if kind == "namespace" and name else [])
+            scopes += [(kind, part) for part in name.split(".")] if name else [(kind, "")]
             continue
-        if re.fullmatch(r"end(\s+\S+)?", stripped):
-            if stack:
-                stack.pop()
+        closed = re.fullmatch(r"end(?:\s+(\S+))?", stripped)
+        if closed:
+            parts = closed.group(1).split(".") if closed.group(1) else [""]
+            if len(parts) > len(scopes) or [part for _, part in scopes[len(scopes) - len(parts) :]] != parts:
+                return names
+            del scopes[len(scopes) - len(parts) :]
             continue
         for match in _DECLARATION.finditer(line):
             name = match.group(1)
             if name.startswith("_root_."):
                 names.add(name[len("_root_.") :])
             else:
-                names.add(".".join([*(part for block in stack for part in block), name]))
+                names.add(".".join([*(part for kind, part in scopes if kind == "namespace"), name]))
     return names
 
 

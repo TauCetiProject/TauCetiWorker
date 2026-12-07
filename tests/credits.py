@@ -992,6 +992,39 @@ class Findings(RoundFixture, unittest.TestCase):
             },
         )
 
+    def test_a_qualified_end_closes_every_scope_it_names(self):
+        from tauceti_worker import credit_findings as cf
+
+        self.assertEqual(
+            cf.declared_names(
+                "namespace Outer\nnamespace Inner\nend Outer.Inner\ntheorem exported : True := trivial\n"
+            ),
+            {"exported"},
+        )
+        self.assertEqual(
+            cf.declared_names("namespace Outer.Inner\nend Inner\ntheorem kept : True := trivial\nend Outer\n"),
+            {"Outer.kept"},
+        )
+        self.assertEqual(
+            cf.declared_names(
+                "namespace Outer\nnamespace Inner\nend Inner\ntheorem one : True := trivial\nend Outer\n"
+            ),
+            {"Outer.one"},
+        )
+        unknown = "namespace A\ntheorem before : True := trivial\nend B\ntheorem after : True := trivial\n"
+        self.assertEqual(cf.declared_names(unknown), {"A.before"})
+        self.revision = self.commit(
+            {
+                "Lib/Scoped.lean": "namespace Outer\nnamespace Inner\nend Outer.Inner\ntheorem exported : True := trivial\n"
+            }
+        )
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
+        names = ["Outer.exported", "exported"]
+        self.finding = self.evidence(pulls=[], declarations=[{"name": n, "in": "TauCeti"} for n in names])
+        self.assertTrue(self.run_round().recorded)
+        checked = {d["name"]: d["checked"] for d in self.recorded()[0]["evidence"]["declarations"]}
+        self.assertEqual(checked, {"Outer.exported": False, "exported": True})
+
     def test_mathlib_material_alone_is_evidence(self):
         self.finding = self.evidence(
             pulls=[],

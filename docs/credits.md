@@ -97,8 +97,10 @@ After an agent that exits normally, the worker checks the finding:
   `revision` refuses the finding;
 - a `TauCeti` declaration is recorded `checked: true` only when a scan of the
   Lean files at `revision` finds a declaration line for its full name, under
-  its enclosing `namespace` blocks. Anything else, including names Lean
-  generates (structure fields, for example), is recorded `checked: false`.
+  its enclosing `namespace` blocks (a qualified `end Outer.Inner` closes both).
+  Anything else, including names Lean generates (structure fields, for
+  example), and anything after an `end` the scan cannot match to the scopes
+  open at that point, is recorded `checked: false`.
   `Mathlib` declarations are recorded unchecked.
 
 It then writes the credit, with the worker's account as author, and reads the
