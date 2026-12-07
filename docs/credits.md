@@ -92,4 +92,7 @@ digits. `confirm` refuses the credit's own author, and requires
 `--compared-whole-section`: you state that you compared the cited declarations
 with everything the section requires, and the record names you. `--json` prints
 the states as JSON. Each command reads the whole credit prefix once (one fetch);
-a write is one more push.
+a write is one more push. On GitHub the commands act as `--github-account LOGIN`
+(or `TAUCETI_GITHUB_ACCOUNT`) when given, as `tauceti work` does, and that login
+is the reviewer or withdrawer the record names; with `--forge forgejo` they use
+the Forgejo source's credential and select no GitHub account.

@@ -353,6 +353,45 @@ class Command(unittest.TestCase):
         with self.assertRaisesRegex(Die, "another account"):
             self.run_cli("confirm", oid[:8], "--compared-whole-section")
 
+    def test_credit_commands_act_as_the_selected_github_account(self):
+        from tauceti_worker import cli, github
+
+        pins = []
+
+        def pin(account, **_):
+            pins.append(account)
+            os.environ.update(GH_TOKEN=f"synthetic-{account}", TAUCETI_GITHUB_ACCOUNT=account)
+            os.environ.update(_TAUCETI_PINNED_GITHUB_ACCOUNT=account, _TAUCETI_PINNED_GITHUB_SCOPE=github.transport.scope())
+            return account
+
+        def run(*argv):
+            github._github_me.cache_clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(list(argv)), 0)
+
+        data = cr.credit_record(PAIR, repository="org/lib", revision=SHA, evidence=EVIDENCE, author="alice")
+        first = cr.record_credit(self.store(), PAIR, data)
+        self.account = github._github_me
+        active = subprocess.CompletedProcess([], 0, "bob\n", "")
+        for name in ("TAUCETI_GITHUB_ACCOUNT", "_TAUCETI_PINNED_GITHUB_ACCOUNT", cr.FORGE_ENV):
+            os.environ.pop(name, None)
+        with (
+            patch.dict(os.environ),
+            patch.object(github, "pin_github_account", side_effect=pin),
+            patch.object(github, "gh_run", return_value=active),
+        ):
+            run("--github-account", "carol", "credits", "confirm", first[:8], "--compared-whole-section")
+            os.environ["TAUCETI_GITHUB_ACCOUNT"] = "dave"
+            os.environ.pop("_TAUCETI_PINNED_GITHUB_ACCOUNT", None)
+            run("credits", "withdraw", first[:8], "--reason", "duplicate")
+            with patch.object(credits_cli.cr, "store_for", side_effect=cr.StoreUnavailable("no Forgejo source")):
+                with self.assertRaisesRegex(cr.StoreUnavailable, "no Forgejo source"):
+                    credits_cli.command(cli.build_parser().parse_args(["credits", "--forge", "forgejo", "list"]))
+        self.assertEqual(pins, ["carol", "dave"])
+        (credit,) = cr.states(self.store().read())[PAIR].credits
+        self.assertEqual(credit.confirmed_by[0].data["reviewer"], "carol")
+        self.assertEqual(credit.withdrawn_by[0].data["by"], "dave")
+
     def test_list_for_a_target_list(self):
         data = cr.credit_record(PAIR, repository="org/lib", revision=SHA, evidence=EVIDENCE, author="alice")
         cr.record_credit(self.store(), PAIR, data)
