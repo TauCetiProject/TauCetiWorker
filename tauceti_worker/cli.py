@@ -1104,8 +1104,9 @@ def main(argv: list[str] | None = None) -> int:
         ("github_state_url", "TAUCETI_GITHUB_STATE_URL"),
         ("github_state_token_file", "TAUCETI_GITHUB_STATE_TOKEN_FILE"),
     ):
-        if hasattr(args, field):
-            value = getattr(args, field)
+        # `workers add` declares these with a None default (the worker definition's "unset"),
+        # unlike the SUPPRESSed process-wide flags: only an explicit value configures this process.
+        if (value := getattr(args, field, None)) is not None:
             os.environ[variable] = str(Path(value).expanduser().resolve()) if field.endswith("file") else value
     from .config import max_open_prs
 
