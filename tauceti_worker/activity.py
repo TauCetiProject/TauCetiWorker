@@ -154,7 +154,7 @@ class Round:
                 if code
                 else "completed"
             )
-        if type(exc).__name__ in ("Die", "NoProgress"):
+        if type(exc).__name__ in ("Die", "NoProgress", "NoEligibleTarget"):
             # Match cli_main's conversion of transport/quota failures to a wait.
             # This reads local instrumentation only, never GitHub.
             from .github_transport import blocking_event_since
