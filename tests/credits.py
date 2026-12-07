@@ -968,7 +968,7 @@ class Findings(RoundFixture, unittest.TestCase):
         def agent(repoint):
             def run(cwd, prompt, *a, **k):
                 local = self.commit({"Lib/Local.lean": source})
-                git("push", "--quiet", str(fork), "HEAD:refs/heads/main", cwd=self.checkout)
+                git("push", "--quiet", "--force", str(fork), "HEAD:refs/heads/main", cwd=self.checkout)
                 git("reset", "--quiet", "--hard", "HEAD~", cwd=self.checkout)
                 repoint()
                 finding = self.evidence(
