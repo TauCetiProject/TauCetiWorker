@@ -385,7 +385,9 @@ class Command(unittest.TestCase):
         def pin(account, **_):
             pins.append(account)
             os.environ.update(GH_TOKEN=f"synthetic-{account}", TAUCETI_GITHUB_ACCOUNT=account)
-            os.environ.update(_TAUCETI_PINNED_GITHUB_ACCOUNT=account, _TAUCETI_PINNED_GITHUB_SCOPE=github.transport.scope())
+            os.environ.update(
+                _TAUCETI_PINNED_GITHUB_ACCOUNT=account, _TAUCETI_PINNED_GITHUB_SCOPE=github.transport.scope()
+            )
             return account
 
         def run(*argv):
