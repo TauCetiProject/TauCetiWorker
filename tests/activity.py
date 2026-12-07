@@ -941,6 +941,16 @@ class ActivityTests(unittest.TestCase):
         a.prepare(now=time.time())
         self.assertEqual(a.cached()["summary"]["rounds"]["total"], {})
 
+    def test_transport_wait_with_no_eligible_target_is_a_wait(self):
+        from tauceti_worker.config import NoEligibleTarget
+
+        r = a.Round("worker")
+        r.select("roadmap")
+        with patch("tauceti_worker.github_transport.blocking_event_since", return_value={"reset": self.now + 60}):
+            r.finish(NoEligibleTarget("the target list offers nothing to author"))
+        a.prepare(now=time.time())
+        self.assertEqual(a.cached()["summary"]["rounds"]["total"], {})
+
     def test_missing_stale_and_failed_server_do_not_fallback_or_retry_early(self):
         a.emit("pr_created", repository="org/repo", pr=7)
         a.emit("pr_created", repository="org/repo", pr=8)
