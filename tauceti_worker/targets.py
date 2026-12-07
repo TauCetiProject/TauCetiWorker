@@ -637,8 +637,8 @@ def candidates(
     area. `within`, for an umbrella (docs/umbrellas.md), keeps only those of the umbrella's areas that
     are roadmap areas now, which are then taken like all areas; `only` is the umbrella's name.
     NoEligibleTarget, saying why, when the list offers nothing; plain NoProgress, naming each chain's
-    problem, when it offers nothing and a credit chain that cannot be read holds an item in scope,
-    since what that item's dependents may do is then unknown."""
+    problem, when it offers nothing and a credit chain that cannot be read holds an item in scope or
+    a prerequisite such an item still needs, in whatever area, since what may be authored is then unknown."""
     pinned = within is None and only not in ("auto", "any", "")
     within = None if within is None else set(within)
 
@@ -653,11 +653,16 @@ def candidates(
     waiting = sum(it.status == "open" for it in targets.items() if scoped(it.area))
     outside = [] if within is None else [a for a in eligible_areas(targets) if a not in within]
     held = sum(it.status == "inflight" and it.credit == "live" for it in targets.items() if scoped(it.area))
-    broken = [
-        it
-        for it in targets.items()
-        if it.credit == "malformed" and it.status != "done" and scoped(it.area) and (pinned or it.area not in skip)
+    relevant: set[tuple[str, str]] = set()
+    pending = [
+        it for it in targets.items() if it.status != "done" and scoped(it.area) and (pinned or it.area not in skip)
     ]
+    while pending:
+        it = pending.pop()
+        if (it.area, it.slug) not in relevant:
+            relevant.add((it.area, it.slug))
+            pending += [dep for dep in map(targets.find, it.needs) if dep is not None and dep.status != "done"]
+    broken = [it for it in targets.items() if it.credit == "malformed" and (it.area, it.slug) in relevant]
     if eligible and not pinned:
         why = f"every area with an eligible item is in --roadmap-skip: {', '.join(eligible)}"
     elif waiting:

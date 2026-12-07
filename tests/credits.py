@@ -629,6 +629,34 @@ class Hold(unittest.TestCase):
         self.assertIn("names no credit of this pair", held.credit_problem)
         self.assertTrue(t.render_item(listed, held).endswith("credit: record unreadable, held until repaired)"))
 
+    def test_an_unreadable_prerequisite_in_another_area_stops_a_narrowed_round(self):
+        from tauceti_worker import targets as t
+
+        self.break_chain(ZERO_ONE)
+        self.decide(TRUNCATION, cr.confirmation_record(self.credit(TRUNCATION), "bob"))
+        listed = self.work.with_credits(self.w, t.parse_targets(GOAL))
+        for only, skip, within in (
+            ("Probability", [], None),
+            ("auto", ["MeasureTheory"], None),
+            ("U", [], ["Probability"]),
+        ):
+            with self.subTest(only=only, skip=skip, within=within):
+                with self.assertRaisesRegex(t.NoProgress, "MeasureTheory/MT.1.2: record [0-9a-f]{12}") as ended:
+                    t.candidates(listed, only, skip, within)
+                self.assertNotIsInstance(ended.exception, t.NoEligibleTarget)
+        with patch.dict(os.environ, {"TAUCETI_GOAL_ONLY": "0", "TAUCETI_ROADMAP_ONLY": "Probability"}):
+            with self.assertRaisesRegex(Exception, "MeasureTheory/MT.1.2") as ended:
+                self.author()
+        self.assertEqual(type(ended.exception).__name__, "NoProgress")
+        self.assertEqual(self.prompts, [])
+        apart = (
+            GOAL.replace("needs: `MT.1.2`, `P.2.1`", "needs: `P.2.3`")
+            + "- [~] `P.2.3` — maximal inequality (needs: none)\n"
+        )
+        unrelated = self.work.with_credits(self.w, t.parse_targets(apart))
+        with self.assertRaisesRegex(t.NoEligibleTarget, "1 open item\\(s\\) wait on needs"):
+            t.candidates(unrelated, "Probability", [])
+
     def test_a_list_without_fingerprints_never_reads_the_store(self):
         from tauceti_worker import targets as t
 
