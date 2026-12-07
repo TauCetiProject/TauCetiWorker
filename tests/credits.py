@@ -193,7 +193,7 @@ class Store(unittest.TestCase):
         with self.assertRaises(cr.StoreConflict):
             store.append(PAIR, first, cr.withdrawal_record(first, "alice", "mistaken"))
         with self.assertRaises(cr.StoreConflict):
-            store.append(PAIR, "", self.data())
+            store.append(PAIR, "", self.data(author="erin"))
         self.assertEqual(len(store.read()[PAIR].records), 2)
 
     def test_a_lost_response_is_reconciled_from_the_remote(self):
@@ -209,6 +209,30 @@ class Store(unittest.TestCase):
         with patch.object(store, "_git", side_effect=push_then_fail):
             oid = cr.record_credit(store, PAIR, self.data())
         self.assertEqual(store.read()[PAIR].tip, oid)
+
+    def test_a_lost_response_is_reconciled_after_another_writer_appends(self):
+        alice, bob, reader = self.store(name="alice"), self.store(account="bob", name="bob"), self.store(name="reader")
+        real = alice._git
+
+        def lose_one_response(peer_record):
+            lost = []
+
+            def git(*args, **kwargs):
+                result = real(*args, **kwargs)
+                if args[0] == "push" and result.returncode == 0 and not lost:
+                    lost.append(peer_record())
+                    return SimpleNamespace(returncode=1, stdout="", stderr="connection reset")
+                return result
+
+            return patch.object(alice, "_git", side_effect=git)
+
+        with lose_one_response(lambda: cr.record_credit(bob, PAIR, self.data("bob"))):
+            oid = cr.record_credit(alice, PAIR, self.data())
+        records = reader.read()[PAIR].records
+        self.assertEqual([(r.oid == oid, r.data["author"]) for r in records], [(True, "alice"), (False, "bob")])
+        with lose_one_response(lambda: cr.record_credit(bob, PAIR, self.data("carol"))):
+            cr.withdraw(alice, oid[:12], "superseded")
+        self.assertEqual([r.kind for r in reader.read()[PAIR].records], ["credit", "credit", "withdrawal", "credit"])
 
     def test_a_worker_that_leases_elsewhere_writes_nothing(self):
         store = self.store(writable="this worker leases in alice/lib")
@@ -352,6 +376,47 @@ class Command(unittest.TestCase):
         self.account = "alice"
         with self.assertRaisesRegex(Die, "another account"):
             self.run_cli("confirm", oid[:8], "--compared-whole-section")
+
+    def test_credit_commands_act_as_the_selected_github_account(self):
+        from tauceti_worker import cli, github
+
+        pins = []
+
+        def pin(account, **_):
+            pins.append(account)
+            os.environ.update(GH_TOKEN=f"synthetic-{account}", TAUCETI_GITHUB_ACCOUNT=account)
+            os.environ.update(
+                _TAUCETI_PINNED_GITHUB_ACCOUNT=account, _TAUCETI_PINNED_GITHUB_SCOPE=github.transport.scope()
+            )
+            return account
+
+        def run(*argv):
+            github._github_me.cache_clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(list(argv)), 0)
+
+        data = cr.credit_record(PAIR, repository="org/lib", revision=SHA, evidence=EVIDENCE, author="alice")
+        first = cr.record_credit(self.store(), PAIR, data)
+        self.account = github._github_me
+        active = subprocess.CompletedProcess([], 0, "bob\n", "")
+        for name in ("TAUCETI_GITHUB_ACCOUNT", "_TAUCETI_PINNED_GITHUB_ACCOUNT", cr.FORGE_ENV):
+            os.environ.pop(name, None)
+        with (
+            patch.dict(os.environ),
+            patch.object(github, "pin_github_account", side_effect=pin),
+            patch.object(github, "gh_run", return_value=active),
+        ):
+            run("--github-account", "carol", "credits", "confirm", first[:8], "--compared-whole-section")
+            os.environ["TAUCETI_GITHUB_ACCOUNT"] = "dave"
+            os.environ.pop("_TAUCETI_PINNED_GITHUB_ACCOUNT", None)
+            run("credits", "withdraw", first[:8], "--reason", "duplicate")
+            with patch.object(credits_cli.cr, "store_for", side_effect=cr.StoreUnavailable("no Forgejo source")):
+                with self.assertRaisesRegex(cr.StoreUnavailable, "no Forgejo source"):
+                    credits_cli.command(cli.build_parser().parse_args(["credits", "--forge", "forgejo", "list"]))
+        self.assertEqual(pins, ["carol", "dave"])
+        (credit,) = cr.states(self.store().read())[PAIR].credits
+        self.assertEqual(credit.confirmed_by[0].data["reviewer"], "carol")
+        self.assertEqual(credit.withdrawn_by[0].data["by"], "dave")
 
     def test_list_for_a_target_list(self):
         data = cr.credit_record(PAIR, repository="org/lib", revision=SHA, evidence=EVIDENCE, author="alice")
@@ -567,6 +632,34 @@ class Hold(RoundFixture, unittest.TestCase):
         self.assertEqual((held.status, held.credit), ("inflight", "malformed"))
         self.assertIn("names no credit of this pair", held.credit_problem)
         self.assertTrue(t.render_item(listed, held).endswith("credit: record unreadable, held until repaired)"))
+
+    def test_an_unreadable_prerequisite_in_another_area_stops_a_narrowed_round(self):
+        from tauceti_worker import targets as t
+
+        self.break_chain(ZERO_ONE)
+        self.decide(TRUNCATION, cr.confirmation_record(self.credit(TRUNCATION), "bob"))
+        listed = self.work.with_credits(self.w, t.parse_targets(GOAL))
+        for only, skip, within in (
+            ("Probability", [], None),
+            ("auto", ["MeasureTheory"], None),
+            ("U", [], ["Probability"]),
+        ):
+            with self.subTest(only=only, skip=skip, within=within):
+                with self.assertRaisesRegex(t.NoProgress, "MeasureTheory/MT.1.2: record [0-9a-f]{12}") as ended:
+                    t.candidates(listed, only, skip, within)
+                self.assertNotIsInstance(ended.exception, t.NoEligibleTarget)
+        with patch.dict(os.environ, {"TAUCETI_GOAL_ONLY": "0", "TAUCETI_ROADMAP_ONLY": "Probability"}):
+            with self.assertRaisesRegex(Exception, "MeasureTheory/MT.1.2") as ended:
+                self.author()
+        self.assertEqual(type(ended.exception).__name__, "NoProgress")
+        self.assertEqual(self.prompts, [])
+        apart = (
+            GOAL.replace("needs: `MT.1.2`, `P.2.1`", "needs: `P.2.3`")
+            + "- [~] `P.2.3` — maximal inequality (needs: none)\n"
+        )
+        unrelated = self.work.with_credits(self.w, t.parse_targets(apart))
+        with self.assertRaisesRegex(t.NoEligibleTarget, "1 open item\\(s\\) wait on needs"):
+            t.candidates(unrelated, "Probability", [])
 
     def test_a_list_without_fingerprints_never_reads_the_store(self):
         from tauceti_worker import targets as t
@@ -867,6 +960,43 @@ class Findings(RoundFixture, unittest.TestCase):
         self.assertTrue(self.run_round().recorded)
         self.assertEqual(self.recorded()[0]["evidence"]["declarations"][0]["checked"], True)
 
+    def test_a_host_finding_is_checked_against_the_canonical_repository(self):
+        content, fork = self.tmp / "content.git", self.tmp / "fork.git"
+        git("init", "--quiet", "--bare", str(fork))
+        source = "namespace New\n\ntheorem localOnly : True := trivial\n\nend New\n"
+
+        def agent(repoint):
+            def run(cwd, prompt, *a, **k):
+                local = self.commit({"Lib/Local.lean": source})
+                git("push", "--quiet", str(fork), "HEAD:refs/heads/main", cwd=self.checkout)
+                git("reset", "--quiet", "--hard", "HEAD~", cwd=self.checkout)
+                repoint()
+                finding = self.evidence(
+                    revision=local, pulls=[], declarations=[{"name": "New.localOnly", "in": "TauCeti"}]
+                )
+                Path(prompt.split("Instead write `", 1)[1].split("`", 1)[0]).write_text(json.dumps(finding))
+                return 0
+
+            return run
+
+        def to_the_fork():
+            git("remote", "set-url", "origin", str(fork), cwd=self.checkout)
+
+        def tracking_from_the_fork_while_canonical_is_unreachable():
+            git("fetch", "--quiet", str(fork), "+refs/heads/main:refs/remotes/origin/main", cwd=self.checkout)
+            content.rename(self.tmp / "content.away")
+            self.addCleanup(lambda: (self.tmp / "content.away").rename(content))
+
+        for repoint, why in (
+            (to_the_fork, "it is not on the content base"),
+            (tracking_from_the_fork_while_canonical_is_unreachable, "does not know the content base"),
+        ):
+            with self.subTest(repoint.__name__), patch.object(self.work, "run_agent_host", side_effect=agent(repoint)):
+                result = self.run_round()
+            self.assertFalse(result.recorded, result.text)
+            self.assertIn(why, result.text)
+        self.assertEqual(self.recorded(), [])
+
     def test_a_cited_pull_request_must_be_in_the_inspected_revision(self):
         later = self.commit({"Lib/Later.lean": "theorem later : True := trivial\n"})
         git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
@@ -913,6 +1043,39 @@ class Findings(RoundFixture, unittest.TestCase):
                 "D.nested": False,
             },
         )
+
+    def test_a_qualified_end_closes_every_scope_it_names(self):
+        from tauceti_worker import credit_findings as cf
+
+        self.assertEqual(
+            cf.declared_names(
+                "namespace Outer\nnamespace Inner\nend Outer.Inner\ntheorem exported : True := trivial\n"
+            ),
+            {"exported"},
+        )
+        self.assertEqual(
+            cf.declared_names("namespace Outer.Inner\nend Inner\ntheorem kept : True := trivial\nend Outer\n"),
+            {"Outer.kept"},
+        )
+        self.assertEqual(
+            cf.declared_names(
+                "namespace Outer\nnamespace Inner\nend Inner\ntheorem one : True := trivial\nend Outer\n"
+            ),
+            {"Outer.one"},
+        )
+        unknown = "namespace A\ntheorem before : True := trivial\nend B\ntheorem after : True := trivial\n"
+        self.assertEqual(cf.declared_names(unknown), {"A.before"})
+        self.revision = self.commit(
+            {
+                "Lib/Scoped.lean": "namespace Outer\nnamespace Inner\nend Outer.Inner\ntheorem exported : True := trivial\n"
+            }
+        )
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
+        names = ["Outer.exported", "exported"]
+        self.finding = self.evidence(pulls=[], declarations=[{"name": n, "in": "TauCeti"} for n in names])
+        self.assertTrue(self.run_round().recorded)
+        checked = {d["name"]: d["checked"] for d in self.recorded()[0]["evidence"]["declarations"]}
+        self.assertEqual(checked, {"Outer.exported": False, "exported": True})
 
     def test_mathlib_material_alone_is_evidence(self):
         self.finding = self.evidence(

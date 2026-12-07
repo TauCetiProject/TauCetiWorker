@@ -10,7 +10,8 @@ records a credit (credits.py):
     evidence_checkout(dest)              the host's own clone of the content repository, for settling
                                          a Bubble round's finding
 
-The inspected revision must be on the content base as the worker's checkout fetches it (a Bubble
+The inspected revision must be on the content base as the worker's checkout fetches it from the
+selected content repository, after setting its `origin` back to that repository (a Bubble
 round's content clone is gone, and was written by the round: its finding is checked in
 `evidence_checkout` instead). Each named
 pull request must have landed there (the same checks that complete a list item: merged, or a
@@ -149,16 +150,19 @@ def _git(checkout: Path, *args, timeout=120) -> subprocess.CompletedProcess:
 
 
 def published_base(checkout: Path) -> str:
-    """The content base's commit as the checkout's `origin` has it, after fetching it once more (a
-    failed fetch leaves the remote-tracking ref the round's checkout fetched); "" when unknown."""
+    """The content base's commit as the selected content repository has it now, fetched into
+    `checkout` after making its `origin` that repository again; "" when it cannot be fetched. The
+    agent may have repointed `origin` or rewritten its tracking refs, so neither is trusted."""
+    from .agents import repair_origin
     from .targets import content_base
 
     base = content_base()
     tracking = f"refs/remotes/origin/{base}"
     try:
-        if not (Path(checkout) / ".git").exists():
+        if not (Path(checkout) / ".git").exists() or not repair_origin(Path(checkout)):
             return ""
-        _git(checkout, "fetch", "-q", "origin", f"+refs/heads/{base}:{tracking}", timeout=600)
+        if _git(checkout, "fetch", "-q", "origin", f"+refs/heads/{base}:{tracking}", timeout=600).returncode:
+            return ""
         found = _git(checkout, "rev-parse", "-q", "--verify", tracking + "^{commit}", timeout=30)
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -242,26 +246,31 @@ def _code(text: str) -> str:
 
 def declared_names(text: str) -> set[str]:
     """The full names a Lean source declares by a literal declaration line, under its enclosing
-    `namespace` blocks. Generated names (structure fields, instances without a name) are not found."""
+    `namespace` blocks. Generated names (structure fields, instances without a name) are not found.
+    Each component of a qualified `namespace`, `section` or `end` name is one scope, as in Lean; from
+    an `end` that does not match the innermost open scopes on, nothing more is found."""
     names: set[str] = set()
-    stack: list[list[str]] = []
+    scopes: list[tuple[str, str]] = []
     for line in _code(text).splitlines():
         stripped = line.strip()
         opened = _BLOCK_OPEN.match(line)
         if opened:
             kind, name = opened.groups()
-            stack.append(name.split(".") if kind == "namespace" and name else [])
+            scopes += [(kind, part) for part in name.split(".")] if name else [(kind, "")]
             continue
-        if re.fullmatch(r"end(\s+\S+)?", stripped):
-            if stack:
-                stack.pop()
+        closed = re.fullmatch(r"end(?:\s+(\S+))?", stripped)
+        if closed:
+            parts = closed.group(1).split(".") if closed.group(1) else [""]
+            if len(parts) > len(scopes) or [part for _, part in scopes[len(scopes) - len(parts) :]] != parts:
+                return names
+            del scopes[len(scopes) - len(parts) :]
             continue
         for match in _DECLARATION.finditer(line):
             name = match.group(1)
             if name.startswith("_root_."):
                 names.add(name[len("_root_.") :])
             else:
-                names.add(".".join([*(part for block in stack for part in block), name]))
+                names.add(".".join([*(part for kind, part in scopes if kind == "namespace"), name]))
     return names
 
 

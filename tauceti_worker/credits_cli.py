@@ -133,6 +133,13 @@ def command(args) -> int:
 
     if args.forge:
         os.environ[cr.FORGE_ENV] = args.forge
+    if cr.credit_forge() == "github":
+        # The account is the reviewer or withdrawer a record names, so it is selected as for `work`.
+        account = getattr(args, "github_account", os.environ.get("TAUCETI_GITHUB_ACCOUNT"))
+        if account is not None:
+            from .github import pin_github_account
+
+            args.github_account = pin_github_account(account)
     state_dir = Config.resolve(os.environ.get("TAUCETI_WORKER_ID")).state
     store = cr.store_for(state_dir)
     try:
