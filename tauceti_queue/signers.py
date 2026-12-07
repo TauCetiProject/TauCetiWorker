@@ -16,6 +16,7 @@ whatever the answer.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
@@ -26,7 +27,7 @@ from urllib.parse import quote, urlencode
 from runner import admission_policy as policy
 
 from .github_adapter import RequestDeferred
-from .store import dumps
+from .store import dumps, loads
 
 log = logging.getLogger(__name__)
 
@@ -103,6 +104,11 @@ def signed_comments(comments, signers):
     )
 
 
+def evaluated_listing(work):
+    """The listing (`Signers.named`) that decided an `admission_work` row's last evaluation."""
+    return (loads(work["decision"], {}).get("evidence") or {}).get("signers")
+
+
 class Signers:
     def __init__(
         self, fetch, *, label, extra=frozenset(), clock=time.time, refresh_seconds=600, max_stale_seconds=3600
@@ -162,18 +168,27 @@ class Signers:
         it under its lock; `current` and `digest` do the asking."""
         return self._unchecked or (self._value is not None and self._clock() - self._fetched_at < self._max_stale)
 
+    def named(self, logins):
+        """The name of a listing `current` returned: equal names, equal signers."""
+        if self._unchecked:
+            return "unchecked"
+        return hashlib.sha256(dumps({"label": self.label, "logins": sorted(logins or ())}).encode()).hexdigest()
+
+    def stands(self, name):
+        """Is `name` the last listing, and that listing young enough to decide by? An approval is
+        acted on only while the listing it was evaluated under stands. Asks nothing, as `listed`."""
+        return self._unchecked or (self.listed() and name == self.named(self._value))
+
     def digest(self):
         """Names the current listing, refreshing it when due: a membership change re-evaluates every
         PR whether or not one is being evaluated, and a restart under unchanged membership none. An
         unlistable team keeps the name of its last listing, so its return re-evaluates nothing;
-        meanwhile `listed` says the approvals made under that name are not to be acted on."""
-        if self._unchecked:
-            return "unchecked"
+        meanwhile `stands` says the approvals made under that name are not to be acted on."""
         try:
             logins = self.current()
         except RequestDeferred:
             logins = self._value
-        return dumps({"label": self.label, "logins": sorted(logins or ())})
+        return self.named(logins)
 
 
 def github_signers(spec, client, **kwargs):

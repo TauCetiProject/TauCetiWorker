@@ -22,7 +22,7 @@ from .admission_state import AdmissionState
 from .controller import COMMENT_MARKER
 from .eligibility import KEEP
 from .github_adapter import RequestDeferred
-from .signers import comment_author, signed_comments
+from .signers import comment_author, evaluated_listing, signed_comments
 from .store import dumps, loads
 
 log = logging.getLogger(__name__)
@@ -216,7 +216,10 @@ class AdmissionPolicy:
 
     @property
     def revision(self):
-        return digest({"policy": self._revision, "signers": self.signers.digest()})
+        return self.revision_under(self.signers.digest())
+
+    def revision_under(self, listing):
+        return digest({"policy": self._revision, "signers": listing})
 
     def rubrics_for(self, number):
         """The rubrics PR `number` must have green: the configured ones, then any the pinned review
@@ -237,6 +240,8 @@ class AdmissionPolicy:
     def evaluate(self, snapshot):
         rubrics = self.rubrics_for(snapshot.pull.number)
         signers = self.signers.current()
+        # The listing may be refreshed before this evaluation ends: name the one that decided it.
+        listing = self.signers.named(signers)
         comments = signed_comments(snapshot.comments, signers)
         if signers is None:  # unchecked: every board counts, by the policy's wildcard once it has one
             anyone = getattr(policy, "ANYONE", None)
@@ -298,7 +303,8 @@ class AdmissionPolicy:
         evidence = {
             "kind": "admission_policy",
             "policy_revision": self.source_revision,
-            "policy_digest": self.revision,
+            "policy_digest": self.revision_under(listing),
+            "signers": listing,
             "head_sha": snapshot.pull.head_sha,
             "merge_base_sha": snapshot.merge_base_sha,
             "comment_id": comment.get("id"),
@@ -358,40 +364,48 @@ class AdmissionPoller:
         saved = controller.store.get_setting("state:admission_discovery", {})
         self._discovery_at = float(saved.get("retry_at", 0))
         controller.admission = self
-        from .mixed_identity import SourceNumber
-
-        waiting = [
-            row
-            for row in controller.store.rows("inputs", {"repository": repo, "state": ["waiting", "reserved"]})
-            if not isinstance(row["number"], SourceNumber)
-        ]
-        waiting_numbers = {row["number"] for row in waiting}
+        waiting = self._waiting()
         # Unlike a policy change, a self-tested rule change re-reads only these refusals, not every PR.
         retest_key = f"state:self_tested_policy:{repo}"
         retest = controller.store.get_setting(retest_key) != SELF_TESTED_POLICY_VERSION
-        for work in controller.store.rows("admission_work", {"repository": repo}):
-            decision = loads(work["decision"], {})
-            previous_policy = decision.get("evidence", {}).get("policy_digest")
-            refused_evidence = retest and str(decision.get("reason", "")).startswith(SELF_TESTED_REFUSALS)
-            if work["generation"] == work["evaluated_generation"] and (
-                previous_policy != self.policy.revision or refused_evidence
-            ):
-                self.state.dirty(work["number"], head=work["head_sha"], urgent=work["number"] in waiting_numbers)
+        self._listing = self.policy.signers.digest()
+        self._reevaluate_other_policies(waiting, retest=retest)
         if retest:
             controller.store.set_setting(retest_key, SELF_TESTED_POLICY_VERSION)
         for row in waiting:
             if self.state.get(row["number"]) is None:
                 self.state.dirty(row["number"], head=row["head_sha"], urgent=True)
 
+    def _waiting(self):
+        from .mixed_identity import SourceNumber
+
+        return [
+            row
+            for row in self.controller.store.rows("inputs", {"repository": self.repo, "state": ["waiting", "reserved"]})
+            if not isinstance(row["number"], SourceNumber)
+        ]
+
+    def _reevaluate_other_policies(self, waiting, *, retest=False):
+        """Evaluates again every PR last evaluated under another policy or signer listing, the
+        waiting approvals first."""
+        revision, waiting_numbers = self.policy.revision, {row["number"] for row in waiting}
+        for work in self.controller.store.rows("admission_work", {"repository": self.repo}):
+            decision = loads(work["decision"], {})
+            previous_policy = decision.get("evidence", {}).get("policy_digest")
+            refused_evidence = retest and str(decision.get("reason", "")).startswith(SELF_TESTED_REFUSALS)
+            if work["generation"] == work["evaluated_generation"] and (previous_policy != revision or refused_evidence):
+                self.state.dirty(work["number"], head=work["head_sha"], urgent=work["number"] in waiting_numbers)
+
     def is_current(self, number, head):
-        """Did admission evaluate this head, under a signer listing that still stands? Past the
-        listing's age limit an approval is kept but joins no batch until the team is listed again."""
+        """Did admission evaluate this head, under the signer listing that stands now? An approval
+        made under another listing, or under one past its age limit, is kept but joins no batch
+        until the PR is evaluated again or the team is listed again."""
         work = self.state.get(number)
         return bool(
             work
             and work["head_sha"] == head
             and work["generation"] == work["evaluated_generation"]
-            and self.policy.signers.listed()
+            and self.policy.signers.stands(evaluated_listing(work))
         )
 
     def insertion_check(self, number, head):
@@ -635,7 +649,11 @@ class AdmissionPoller:
             configure_polling(
                 clock=self.clock, refresh_seconds=self.controller.setting("approval_poll_interval_seconds")
             )
-        self.policy.signers.digest()  # refreshes a listing that is due, whether or not a PR is read this pass
+        listing = self.policy.signers.digest()  # refreshes a due listing, whether or not a PR is read this pass
+        if listing != self._listing:
+            # `is_current` holds what the old listing approved; this has it evaluated again now.
+            self._reevaluate_other_policies(self._waiting())
+            self._listing = listing
         summary = {
             "at": self.clock(),
             "reason": reason,

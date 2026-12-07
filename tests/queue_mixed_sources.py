@@ -40,6 +40,20 @@ class Decision:
         return result, dumps({"kind": "fixed approval"}), {"kind": "admission_policy"}, {}, {}
 
 
+class Listed(Decision):
+    """Approves while `reviewer` signs, and names the listing that decided, as the real policy does."""
+
+    def __init__(self, signers):
+        self.signers = signers
+
+    def evaluate(self, snapshot):
+        logins = self.signers.current()
+        ok = "reviewer" in logins
+        result = {"merge": ok, "review_safe": ok, "reason": "fixture policy", "recovery_heads": []}
+        evidence = {"kind": "admission_policy", "signers": self.signers.named(logins)}
+        return result, dumps({"kind": "fixed approval"}), evidence, {}, {}
+
+
 class NativeFake(FakeGitHub):
     def list_open_pull_requests(self, repo, *, review_app_id=0, **kwargs):
         # Like the Forgejo adapter, the listing carries each PR's listed-facts version.
@@ -442,6 +456,22 @@ class Mixed(MixedFixture, unittest.TestCase):
         self.assertFalse(poller.is_current(1, head))
         poller.withdraw(99, None)
         self.assertEqual(poller.state.get(99)["cancelled_head_sha"], "*")
+
+    def test_a_native_approval_stands_only_under_the_listing_that_decided_it(self):
+        listing = [["reviewer"]]
+        signers = Signers(lambda: listing[0], label="test", clock=self.clock)
+        self.native.admission_policy = Listed(signers)
+        registry = self.registry()
+        head = self.native.create_pr(1, {"Native.lean": "native\n"})
+        poller = NativePoller(registry, self.controller)
+        self.assertEqual(poller.run_once()["approved"], 1)
+        self.assertTrue(poller.is_current(1, head))
+        self.clock.advance(700)  # past the refresh interval; the full listing is not due
+        listing[0] = ["new-reviewer"]
+        signers.current()
+        self.assertFalse(poller.is_current(1, head))
+        self.assertEqual(poller.run_once()["listed"], 0)
+        self.assertEqual(self.controller.input_for(self.native_id.repository.key, 1)["state"], "cancelled")
 
     def test_native_listing_runs_once_per_approval_poll_interval_and_evaluations_continue(self):
         registry = self.registry()
