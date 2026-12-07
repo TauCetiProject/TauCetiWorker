@@ -249,9 +249,11 @@ def _roadmap_targets(value, where: str) -> str | None:
 
 
 def _goal(value, where: str) -> str | None:
+    """A goal name, "" for an explicit none, or None when unset: a worker launched with either of the
+    first two overrides the TAUCETI_GOAL and TAUCETI_GOAL_ONLY its manager inherited."""
     name = _string(value, where, optional=True)
     if name is None or not name.strip():
-        return None
+        return None if name is None else ""
     from .config import Die
     from .targets import check_goal_name
 
@@ -487,9 +489,9 @@ class WorkerSpec:
                 raise WorkersError(f"workers[{index}].github_account: {e}") from None
         if spec.source is not None and ("roadmap" not in spec.only or not spec.roadmap_only):
             raise WorkersError(f"workers[{index}].source requires only to include roadmap and a non-empty roadmap_only")
-        if spec.goal is not None and spec.roadmap_targets is not None:
+        if spec.goal and spec.roadmap_targets is not None:
             raise WorkersError(f"workers[{index}] goal and roadmap_targets are exclusive: a goal is a target list")
-        if spec.goal_only and spec.goal is None:
+        if spec.goal_only and not spec.goal:
             raise WorkersError(f"workers[{index}].goal_only requires goal")
         if (spec.author_model or spec.author_effort) and spec.agent == "auto":
             raise WorkersError(f"workers[{index}] author_model/author_effort require an explicit agent")
@@ -650,8 +652,8 @@ class WorkerSpec:
         ):
             if field is not None:
                 argv += [flag, field]
-        if self.goal_only:
-            argv.append("--goal-only")
+        if self.goal is not None:
+            argv.append("--goal-only" if self.goal_only else "--no-goal-only")
         if self.self_tested:
             argv.append("--self-tested")
         if self.full_quality:
@@ -2094,7 +2096,7 @@ def add_dashboard_worker(
             goal=_goal(goal, "goal"),
             goal_only=goal_only and bool(goal),
         )
-        if spec.goal is not None and spec.roadmap_targets is not None:
+        if spec.goal and spec.roadmap_targets is not None:
             raise WorkersError("goal and roadmap_targets are exclusive: a goal is a target list")
         _write_worker_specs(config, [*specs, spec])
     ensure_manager(config)
