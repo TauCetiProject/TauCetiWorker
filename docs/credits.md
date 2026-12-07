@@ -79,8 +79,10 @@ is only partly there gets no finding.
 After an agent that exits normally, the worker checks the finding:
 
 - `revision` must be the content base or one of its ancestors, as the worker's
-  checkout has the base after fetching it from `origin` once more; a revision
-  that is not, or a checkout that cannot say, refuses the finding. A Bubble
+  checkout has the base after fetching it once more from the selected content
+  repository (its `origin` is set back to that repository first, as before a
+  round, whatever the agent changed); a revision that is not, or a checkout that
+  cannot fetch the base, refuses the finding. A Bubble
   round's content clone is the round's own and is gone when it ends, so its
   finding is checked in a clone the host makes and fetches itself
   (`refs/content-evidence` in the worker's state, no working tree), never in

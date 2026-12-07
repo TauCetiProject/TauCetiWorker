@@ -908,6 +908,43 @@ class Findings(RoundFixture, unittest.TestCase):
         self.assertTrue(self.run_round().recorded)
         self.assertEqual(self.recorded()[0]["evidence"]["declarations"][0]["checked"], True)
 
+    def test_a_host_finding_is_checked_against_the_canonical_repository(self):
+        content, fork = self.tmp / "content.git", self.tmp / "fork.git"
+        git("init", "--quiet", "--bare", str(fork))
+        source = "namespace New\n\ntheorem localOnly : True := trivial\n\nend New\n"
+
+        def agent(repoint):
+            def run(cwd, prompt, *a, **k):
+                local = self.commit({"Lib/Local.lean": source})
+                git("push", "--quiet", str(fork), "HEAD:refs/heads/main", cwd=self.checkout)
+                git("reset", "--quiet", "--hard", "HEAD~", cwd=self.checkout)
+                repoint()
+                finding = self.evidence(
+                    revision=local, pulls=[], declarations=[{"name": "New.localOnly", "in": "TauCeti"}]
+                )
+                Path(prompt.split("Instead write `", 1)[1].split("`", 1)[0]).write_text(json.dumps(finding))
+                return 0
+
+            return run
+
+        def to_the_fork():
+            git("remote", "set-url", "origin", str(fork), cwd=self.checkout)
+
+        def tracking_from_the_fork_while_canonical_is_unreachable():
+            git("fetch", "--quiet", str(fork), "+refs/heads/main:refs/remotes/origin/main", cwd=self.checkout)
+            content.rename(self.tmp / "content.away")
+            self.addCleanup(lambda: (self.tmp / "content.away").rename(content))
+
+        for repoint, why in (
+            (to_the_fork, "it is not on the content base"),
+            (tracking_from_the_fork_while_canonical_is_unreachable, "does not know the content base"),
+        ):
+            with self.subTest(repoint.__name__), patch.object(self.work, "run_agent_host", side_effect=agent(repoint)):
+                result = self.run_round()
+            self.assertFalse(result.recorded, result.text)
+            self.assertIn(why, result.text)
+        self.assertEqual(self.recorded(), [])
+
     def test_a_cited_pull_request_must_be_in_the_inspected_revision(self):
         later = self.commit({"Lib/Later.lean": "theorem later : True := trivial\n"})
         git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
