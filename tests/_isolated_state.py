@@ -49,6 +49,8 @@ def settings(root):
         "TAUCETI_QUEUE_HEAVY_CHECK_LOCK": str(activity / "heavy-checks.lock"),
         # Progress rounds' host-wide lock and label cache.
         "TAUCETI_PROGRESS_HOST_DIR": str(activity / "progress-host"),
+        # Tests make no request to a forge: git may use local repositories only.
+        "GIT_ALLOW_PROTOCOL": "file",
     }
 
 

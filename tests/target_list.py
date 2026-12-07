@@ -54,6 +54,23 @@ def status(targets):
     return {it.slug: it.status for it in targets.items()}
 
 
+def setUpModule():
+    """Credits come from an empty store in a local bare repository: tests make no request to a forge."""
+    from tauceti_worker import credits
+
+    tmp = tempfile.TemporaryDirectory(prefix="target-list-credits-")
+    unittest.addModuleCleanup(tmp.cleanup)
+    root = Path(tmp.name)
+    subprocess.run(["git", "init", "--quiet", "--bare", str(root / "claims.git")], check=True)
+
+    def store(_state_dir):
+        return credits.Store(str(root / "claims.git"), root / "cache.git", account="test-account")
+
+    local = patch.object(credits, "github_store", side_effect=store)
+    local.start()
+    unittest.addModuleCleanup(local.stop)
+
+
 class Format(unittest.TestCase):
     def test_documented_example(self):
         parsed = t.parse_targets(EXAMPLE)
