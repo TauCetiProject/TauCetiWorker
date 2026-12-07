@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -1443,9 +1444,16 @@ class MarkerBasis(unittest.TestCase):
             (marker("Probability", "P.2.1", partial=True, fp="456789abcdef", fp_rule=1), False),
             (own, True),
             (marker("Probability", "P.2.1"), False),
+            (marker("Probability", "P.2.1", fp="456789abcdef"), False),
+            (marker("Probability", "P.2.1", fp="456789abcdef", fp_rule=True), False),
         ):
             with self.subTest(body=body):
                 self.assertEqual(("Probability", "P.2.1") in t.landed([held], self.merged(body)), done)
+        # a list without a rule line names no rule, so no marker releases what it holds
+        ruleless = replace(held, fp_rule=None)
+        for body in (marker("Probability", "P.2.1", fp="456789abcdef"), own):
+            with self.subTest(ruleless=body):
+                self.assertNotIn(("Probability", "P.2.1"), t.landed([ruleless], self.merged(body)))
         unheld = self.listed.find("MT.1.2")
         other = marker("MeasureTheory", "MT.1.2", fp="000000000000", fp_rule=1)
         self.assertIn(("MeasureTheory", "MT.1.2"), t.landed([unheld], self.merged(other)))

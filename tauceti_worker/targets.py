@@ -260,10 +260,12 @@ def marker_bases(body: str) -> dict[Key, tuple[object, object]]:
 
 def basis_allows(item: TargetItem, basis: tuple[object, object]) -> bool:
     """Whether a complete marker with this basis may complete `item`. An item its list holds is
-    completed only by a marker that records the item's own fingerprint under the same rule: a
-    marker with another, or with none, may be a reused slug's earlier landing."""
+    completed only by a marker that records the item's own fingerprint under the same rule, the
+    rule an integer on both sides: a marker with another, or with none, may be a reused slug's
+    earlier landing, and a list without a rule line names no rule to match."""
     fp, rule = basis
-    return not item.held or (fp is not None and fp == item.fp and rule == item.fp_rule)
+    known = type(rule) is int and type(item.fp_rule) is int
+    return not item.held or (known and fp is not None and fp == item.fp and rule == item.fp_rule)
 
 
 def inventory_keys(rows: Iterable[dict]) -> set[Key]:
