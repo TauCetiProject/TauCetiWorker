@@ -352,6 +352,52 @@ class Ending(BumpAutoCase):
         self.assertEqual((last["outcome"], last["blocked"]), ("ended", False))
         self.assertFalse(self.controller.setting("bump_auto_blocked"))
 
+    def test_a_withdrawn_request_never_lets_the_bump_join_an_ordinary_batch(self):
+        """The approval outlives its emergency request for at least one pass; the insertion passes must
+        never draw it, even when withdrawing it is refused at first."""
+        self.start()
+        other = self.github.create_pr(102, {"B.lean": "b\n"})
+        self.controller.approve(PROJECT, 102, other, "reviewer")
+        self.controller.cancel_emergency(PROJECT, BUMP, "kim-em", surface="comment")
+        row = self.controller.input_for(PROJECT, BUMP)
+        self.assertEqual(row["state"], "waiting")
+        self.assertTrue(bump_auto.automatic(row))
+        self.assertNotIn(row["id"], [r["id"] for r in self.controller._waiting()])
+        refused = {"withdrawn": False, "reason": "claimed"}
+        with mock.patch.object(self.controller, "_withdraw", return_value=refused):
+            reasons = self.controller.tick()
+        self.assertTrue(any("withdrawal is pending" in r for r in reasons), reasons)
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "waiting", "not drawn into a batch")
+        self.assertFalse(bump_auto.vouches(self.controller, row, row["head_sha"]), "admission stops keeping it")
+        self.controller.tick()
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "cancelled")
+        self.assertTrue(self.controller.setting("bump_auto_blocked"))
+
+    def test_a_person_withdrawing_before_the_head_also_blocks(self):
+        self.bump()
+        self.enable()
+        self.controller.tick()
+        record = self.controller._state(bump_auto.ACTIVE)
+        self.controller._set_state(bump_auto.ACTIVE, {**record, "held_at": None})
+        with self.controller._lock:
+            self.controller._end_emergency(self.controller._emergency_batch(), "test", self.clock())
+            self.controller._withdraw(PROJECT, BUMP, "unapproved", "kim-em")
+        self.controller.tick()
+        self.assertTrue(self.bump_status()["last"]["blocked"])
+        self.assertTrue(self.controller.setting("bump_auto_blocked"))
+
+    def test_a_start_cut_short_is_undone_once_it_may_no_longer_start(self):
+        self.bump()
+        self.enable()
+        with mock.patch.object(self.controller, "request_emergency", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.controller.tick()
+        self.controller.set_setting("bump_auto_emergency", False, "kim-em")
+        self.controller.tick()
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "cancelled")
+        self.assertIsNone(self.bump_status()["active"])
+        self.assertEqual(self.comments("started"), [])
+
     def test_turning_it_off_keeps_the_time_cap(self):
         self.fail_ci()
         self.start()

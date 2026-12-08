@@ -408,9 +408,10 @@ tasks' retained submissions, which the queue does not delete. The controller the
   start time and the kept refs; `status.alerts` also says that automatic bumps are paused;
 - posts one `:robot:` comment on the PR with the same facts and how to resume.
 
-An automatic attempt that ends without landing some other way after its batch held the head, or
-whose emergency request was withdrawn while its approval stood, also sets the block, with a
-`bump-auto-ended` or `bump-auto-emergency-withdrawn` escalation.
+An automatic attempt that ends without landing any other way also sets the block, with a
+`bump-auto-ended` or `bump-auto-emergency-withdrawn` escalation; the one exception is a textual
+conflict with `main` found when its batch is built, before it held the head. The block is written in
+the same transaction that ends the attempt, so no crash loses it.
 
 ## Stuck PR heads
 
@@ -448,4 +449,4 @@ that report (`tauceti_queue/stuck_heads.py`):
 | `stalled_head_eject_seconds` | `10800` | time without an adopted result or checkpoint, with at least 3 releases or rejected results, that ejects an emergency head; 0: off |
 | `stalled_head_eject_ordinary` | `false` | apply those two rules to an ordinary head too ("Pulling a stalled ordinary head"); `false`: ordinary heads are only reported, and `gerat eject` pulls their blocking PR by hand |
 | `bump_auto_max_seconds` | `14400` | how long an automatic Mathlib bump may take, from its emergency request, before it is withdrawn |
-| `bump_auto_blocked` | `false` | set by the controller after an automatic bump is withdrawn or ends without landing after holding the head; no automatic bump starts until it is `false` again |
+| `bump_auto_blocked` | `false` | set by the controller after an automatic bump is withdrawn or ends without landing (other than a conflict with `main` before it held the head); no automatic bump starts until it is `false` again |

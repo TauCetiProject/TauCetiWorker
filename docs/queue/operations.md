@@ -1112,7 +1112,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `bump_auto_window_end_hour` | `18` | integer, UTC hour from which none may start; a window may wrap past midnight, and start = end is never |
 | `bump_auto_min_gap_seconds` | `144000` | integer, at least 0; how long after the previous automatic bump ended the next may start (40 hours) |
 | `bump_auto_max_seconds` | `14400` | integer; an automatic bump not landed this long after it started is withdrawn; 0 starts none |
-| `bump_auto_blocked` | `false` | `true` or `false`; set by the controller when an automatic bump is withdrawn or ends without landing after holding the head; while `true` none starts. Set it back to `false` to resume |
+| `bump_auto_blocked` | `false` | `true` or `false`; set by the controller when an automatic bump is withdrawn or ends without landing (other than a conflict with `main` before it held the head); while `true` none starts. Set it back to `false` to resume |
 | `forgejo_placement_enabled` | `true` | `true` or `false`; `false` keeps waiting Forgejo inputs out of insertion while Forgejo is unavailable ([mixed-sources.md](mixed-sources.md), "Landing GitHub work while Forgejo is unavailable") |
 | `forgejo_recent_listing` | `true` | `true` or `false`; between full Forgejo listings, list the open Forgejo PRs updated since the last listing on every pass ([mixed-sources.md](mixed-sources.md)) |
 | `forgejo_recheck_seconds` | `21600` | integer, at least 0; a settled Forgejo PR whose listed facts are unchanged is evaluated again this long after its last attempt ([mixed-sources.md](mixed-sources.md)) |
@@ -1524,7 +1524,8 @@ minutes while the other conditions hold. An attempt then:
    and sends the operator a direct message.
 
 A refusal at step 2 or 3 abandons the attempt (journal `bump-auto-abandoned`) with no gap and no
-block. Once requested, the attempt ends in one of these ways:
+block. A start cut short by a restart is finished by the next pass only while every condition above
+still holds; otherwise its approval is withdrawn and the attempt abandoned. Once requested, the attempt ends in one of these ways:
 
 - **It lands.** `status.bump_auto.last` records it; the next may start after the gap.
 - **The time cap.** If it has not landed `bump_auto_max_seconds` (4 hours) after it started, the
@@ -1533,12 +1534,13 @@ block. Once requested, the attempt ends in one of these ways:
   landing (a passed attempt or a pending promotion) is left to land. The batch ref and the repair
   task's retained submissions are kept and named in the PR comment and the escalation. The
   controller sets `bump_auto_blocked`.
-- **It is ended otherwise.** A push to the branch, `gerat r-`, `gerat emergency-` or the queue
-  ending the batch ends the attempt; any approval still standing is withdrawn, so the PR never
-  drifts into an ordinary batch. If its batch had held the head, or its emergency request was
-  withdrawn while the approval stood, the controller sets `bump_auto_blocked`. An attempt that ends
-  before its batch held the head (for example `conflicts-with-main` when the batch is built) only
-  waits for the gap.
+- **It is ended otherwise.** `gerat r-`, `gerat emergency-`, the queue ending its batch, or a
+  push to the branch before the batch is built ends the attempt. Once inserted, the approved head is
+  what lands; a later push does not change that. An approval whose emergency request is gone is
+  withdrawn by the next pass (recorded first, retried until it succeeds), and the insertion passes
+  never draw an automatic bump's approval into an ordinary batch meanwhile. Every such end sets
+  `bump_auto_blocked`, except a textual conflict found when the batch is built
+  (`conflicts-with-main`) before it held the head, which only waits for the gap.
 
 Every end except a landing posts a `:robot:` comment and an escalation (`bump-auto-withdrawn`,
 `bump-auto-ended`, `bump-auto-emergency-withdrawn`, `bump-auto-lost`), which is a status alert and a

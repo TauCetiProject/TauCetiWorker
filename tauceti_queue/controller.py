@@ -409,8 +409,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # automatic attempt ended, and withdraws it as `gerat emergency-` and `gerat r-` would when it has
     # not landed `bump_auto_max_seconds` after it started. `bump_auto_toolchain` also allows a bump that
     # moves `lean-toolchain`; off, only Mathlib-only bumps. The controller sets `bump_auto_blocked` when
-    # an attempt is withdrawn or ends without landing after holding the head; nothing starts again
-    # until an admin sets it back to false.
+    # an attempt is withdrawn or ends without landing (bar a conflict with main before it held the
+    # head); nothing starts again until an admin sets it back to false.
     "bump_auto_emergency": False,
     "bump_auto_toolchain": False,
     "bump_auto_window_start_hour": 14,
@@ -4599,6 +4599,10 @@ class Controller:
         if hold:
             self._reasons.append(f"inference hold since {hold['since']:.0f}: {hold['last_error']}")
         offer()
+        # Before the insertion passes, so an automatic bump whose emergency request was withdrawn is
+        # withdrawn before anything could draw it, and a request it makes is served in this pass.
+        bump_auto.run(self, now)
+        offer()
         self._fetch_declaration_names(now)
         # Before insertion, so the input of an ejection cut short is not placed in an ordinary batch
         # before its withdrawal is finished.
@@ -4608,9 +4612,6 @@ class Controller:
         # Before sealing, so a member it takes out never reaches the next head (decision 175 B).
         main_integration.run(self, now)
         forgejo_pr_build.run(self, now)
-        # Before the emergency step, so a request it makes is served in the same pass.
-        offer()
-        bump_auto.run(self, now)
         for step in (
             self._supersede_stale_pre_rebase,
             self._eject_stalled_head,
@@ -5120,6 +5121,9 @@ class Controller:
             if (not isinstance(row["number"], SourceNumber) or self.mixed is not None and self.mixed.mode == "admit")
             # An emergency request is drawn only into its own batch (`_emergency`).
             and row["urgent"] != URGENT_EMERGENCY
+            # An automatic bump's approval is for the emergency lane only: once its request is gone it
+            # waits for `bump_auto` to withdraw it and never joins an ordinary batch.
+            and not bump_auto.automatic(row)
         ]
         rows.sort(key=lambda row: (-row["urgent"], -row["priority"], row["approved_at"], row["id"]))
         return rows
