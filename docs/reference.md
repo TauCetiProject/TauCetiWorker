@@ -443,6 +443,9 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_ROADMAP_LISTS_REF` | _(unset)_ | Branch of the roadmap repository to read the roadmap checkout from instead of its default branch, typically `lists` (see [goals](target-lists.md#goals)). A plain branch name; unset, blank or anything else means the default branch. A remote that does not list the branch means the default branch; a failed refresh keeps the last snapshot, and with none kept, goal rounds assign nothing until one is fetched. |
 | `TAUCETI_CREDIT_FORGE` | `github` | Whose shared claims repository holds [credits](credits.md): `github` or `forgejo`. |
 | `TAUCETI_AUDITS_PER_DAY` | `30` | Section audits one auditor account records in a day; `0` turns audits off. See [the audit queue](audit-queue.md#daily-budget). |
+| `TAUCETI_AUDITS` | _(unset)_ | `1` for `--audits`: run [audit rounds](audit-queue.md#audit-rounds), one section assessment and its pull request per round, paced over the day by `TAUCETI_AUDITS_PER_DAY`. |
+| `TAUCETI_AUDIT_GOALS` | _(unset)_ | Comma-separated goals whose sections audit rounds queue; unset or blank means every goal of the lists checkout. |
+| `TAUCETI_AUDIT_TOOL` | _(unset)_ | A command line run in place of `tauceti-progress` for audit rounds' `audit` steps, for an audit command not yet in the pinned `TAUCETI_PROGRESS_REF`; unset runs the pinned build. |
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
