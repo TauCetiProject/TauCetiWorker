@@ -492,6 +492,25 @@ class Verdicts(ControllerCase):
         self.controller.tick()
         self.assertEqual(len(self.github.dispatches), 2, "an incomplete build is re-dispatched")
 
+    def test_identity_cut_off_without_findings_is_infrastructure(self):
+        # Attempt 597: "Resolve PR head" timed out reading the train identity feed, so the report
+        # step posted the identity cut-off with no build and no log finding. A source failure would
+        # open a repair task with a finding that names no module; the build is retried instead.
+        self.github.ci_policy = lambda *_: ("identity-cut-off", [])
+        self.approve(101, {"A.lean": "a\n"})
+        self.controller.tick()
+        head = self.controller.store.row("batches", {"state": "head"})
+        self.github.complete_runs()
+        self.controller.tick()
+        attempt = self.attempt(head)
+        self.assertEqual(attempt["outcome"], "infrastructure")
+        self.assertIn("tested H/B/T identity missing or invalid", attempt["outcome_detail"])
+        self.assertEqual(self.controller.store.count("tasks", {}), 0)
+        self.github.ci_policy = lambda *_: ("pass", [])
+        self.clock.advance(self.controller.setting("infrastructure_retry_backoff_seconds") + 1)
+        self.controller.tick()
+        self.assertEqual(len(self.github.dispatches), 2, "an identity cut-off is re-dispatched")
+
     def test_failed_build_verdict_with_compiler_finding_stays_source_failure(self):
         # The same failed finalizer, but the build reported its own verdict: a source failure.
         findings = diagnostics.parse_log(["TauCeti/A.lean:1:0: error: unknown identifier 'x'"])
