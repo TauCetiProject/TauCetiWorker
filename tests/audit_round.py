@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""Audit rounds over local git repositories, a fake forge, a fake model and a fake audit command
+(TAUCETI_AUDIT_TOOL): no network, no model CLI. Needs tauceti_tools.section_state for the queue."""
+
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+from tauceti_worker import (
+    agents,  # noqa: E402
+    worker_sources,  # noqa: E402
+)
+from tauceti_worker import audit_queue as aq  # noqa: E402
+from tauceti_worker import audit_round as ar  # noqa: E402
+from tauceti_worker import credits as cr  # noqa: E402
+from tauceti_worker import work_units as wu  # noqa: E402
+from tauceti_worker.config import NoProgress  # noqa: E402
+from tauceti_worker.constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY  # noqa: E402
+
+try:
+    from tauceti_tools import section_state  # noqa: F401
+except ImportError:
+    section_state = None
+NEEDS_STATE = unittest.skipIf(section_state is None, "tauceti_tools.section_state is not importable")
+
+FP, OLD = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
+REVISION = "1234567" + "0" * 33
+GOAL = f"""<!-- tauceti-targets:v1 -->
+<!-- fingerprint-rule: 1 -->
+# Goal
+
+## Alg
+- [ ] `Alg.1.1` — first (fp: {FP}; needs: none)
+- [ ] `Alg.1.2` — second (fp: {FP}; needs: none)
+- [ ] `Alg.1.3` — third (fp: {FP}; needs: none)
+"""
+GIT = ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid"]
+
+MATERIAL = """#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["AUDIT_LOG"], "a") as log:
+    log.write(json.dumps({"argv": sys.argv, "cwd": os.getcwd()}) + "\\n")
+print(json.dumps({"schema": "tauceti-section-material/v1", "key": sys.argv[2]}))
+"""
+
+# The audit command's boundary: each stage logs its argv and writes what the real one writes.
+TOOL = """
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ["AUDIT_LOG"], "a") as log:
+    log.write(json.dumps({"argv": sys.argv}) + "\\n")
+stage = argv[1]
+def arg(name):
+    return argv[argv.index(name) + 1]
+if stage == "plan":
+    refuse = os.environ.get("FAKE_PLAN_REFUSE")
+    if refuse:
+        sys.stderr.write("audit plan: " + refuse + "\\n")
+        sys.exit(1)
+    entry = json.load(open(arg("--queue")))["entries"][0]
+    json.dump({"revision": os.environ["FAKE_REVISION"], "area": "Alg", "section": {"id": entry["key"]}},
+              open(arg("--out"), "w"))
+elif stage == "facts":
+    json.dump({}, open(arg("--out"), "w"))
+elif stage == "prompt":
+    print("PROMPT for the section")
+elif stage == "check":
+    if "BAD" in open(arg("--answer")).read():
+        print("FAIL: the verdict is not one of the four")
+        sys.exit(1)
+    print("ok: confirms")
+elif stage == "apply":
+    plan = json.load(open(arg("--plan")))
+    record = {"id": "f" * 64, "section": {"focus": "Alg", "id": plan["section"]["id"]}, "fp": "aaaaaaaaaaaa",
+              "fp_rule": 1, "revision": plan["revision"], "evidence": [], "verdict": "confirms",
+              "auditor": arg("--auditor"), "at": os.environ["FAKE_AT"]}
+    path = os.path.join(arg("--roadmap-dir"), "TauCetiRoadmap", "Alg", "ASSESSMENTS.md")
+    with open(path, "a") as f:
+        f.write("\\n<!--tauceti-assessment:v1 " + json.dumps(record, sort_keys=True, separators=(",", ":"))
+                + "-->\\n## x\\n\\nreason\\n")
+    print("record ffffffffffff: confirms, independent true")
+    print("branch: assess/" + plan["revision"][:7] + "/Alg")
+    print("path: TauCetiRoadmap/Alg/ASSESSMENTS.md")
+"""
+
+
+def marker_body(key, fp=FP):
+    data = json.dumps({"focus": "Alg", "id": key, "fp": fp, "fp_rule": 1}, separators=(",", ":"))
+    return f"Work.\n\n<!--tauceti-target:v1 {data}-->\n"
+
+
+def git(*args, cwd=None):
+    return subprocess.run([*GIT, *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Counters(dict):
+    def read(self, key):
+        return self.get(key, 0)
+
+    def write(self, key, value):
+        self[key] = value
+
+    def incr(self, key):
+        self[key] = self.get(key, 0) + 1
+        return self[key]
+
+
+class Source:
+    """The round's forge source: listings, landing proof and pull request projections."""
+
+    def __init__(self, open_rows=(), merged_rows=(), views=None):
+        self.open_rows, self.merged_rows, self.views, self.viewed = list(open_rows), list(merged_rows), views or {}, []
+
+    def open_prs(self):
+        return list(self.open_rows)
+
+    def merged_prs(self, search, *, limit):
+        return list(self.merged_rows)
+
+    def target_queue_landed(self, number, branch):
+        return False
+
+    def pr_view(self, number, fields):
+        self.viewed.append((number, tuple(fields)))
+        row = self.views.get(number)
+        return {f: row[f] for f in fields if f in row} if row else None
+
+
+class Roadmap:
+    """The roadmap repository: who publishes, its open assessment pull requests, and publication."""
+
+    def __init__(self, url, open_areas=None):
+        self.clone_url, self.open_areas, self.published = url, dict(open_areas or {}), []
+
+    def login(self):
+        return "auditor"
+
+    def open_assessments(self, login):
+        return dict(self.open_areas)
+
+    def publish(self, clone, branch, title, body, login):
+        head = git("rev-parse", "--abbrev-ref", "HEAD", cwd=clone)
+        changed = git("show", "--name-only", "--format=", "HEAD", cwd=clone)
+        self.published.append({"branch": branch, "head": head, "changed": changed, "title": title, "body": body})
+        return "https://forge.invalid/roadmap/pull/1"
+
+
+class Claim:
+    busy: set = set()
+
+    def __init__(self):
+        self.held = []
+
+    def acquire(self, key):
+        if key in Claim.busy:
+            return 1
+        self.held.append(key)
+        return 0
+
+    def release(self, keep=None):
+        self.held = []
+
+
+class Model:
+    """The auditing agent: writes the answers given, one per run, to the file the prompt names."""
+
+    def __init__(self, answers):
+        self.answers, self.prompts = list(answers), []
+
+    def __call__(self, cwd, prompt, profile, logdir, **_):
+        self.prompts.append(prompt)
+        path = re.search(r"to the file `([^`]+)`", prompt).group(1)
+        self.assert_inside = Path(path).parent == Path(cwd)
+        Path(path).write_text(self.answers.pop(0))
+        return 0
+
+
+@NEEDS_STATE
+class Round(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="audit-round-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.log = self.tmp / "calls.jsonl"
+        # The roadmap repository: a goal, one roadmap and the material script.
+        source = self.tmp / "roadmap-src"
+        (source / "goals").mkdir(parents=True)
+        (source / "goals" / "G-items.md").write_text(GOAL)
+        (source / "TauCetiRoadmap" / "Alg").mkdir(parents=True)
+        (source / "TauCetiRoadmap" / "Alg" / "README.md").write_text("# Alg\n")
+        (source / ".github" / "scripts").mkdir(parents=True)
+        (source / ".github" / "scripts" / "gen_goals.py").write_text(MATERIAL)
+        git("init", "-q", "-b", "main", str(source))
+        git("add", "-A", cwd=source)
+        git("commit", "-q", "-m", "roadmap", cwd=source)
+        self.remote = self.tmp / "roadmap.git"
+        git("clone", "-q", "--bare", str(source), str(self.remote))
+        # The content checkout, whose first-parent history places library revisions.
+        self.content = self.tmp / "content"
+        git("init", "-q", "-b", "main", str(self.content))
+        git("commit", "-q", "--allow-empty", "-m", "library", cwd=self.content)
+        # The claims repository: a live credit for Alg.1.2 by another account.
+        claims = self.tmp / "claims.git"
+        git("init", "-q", "--bare", str(claims))
+        self.store = cr.Store(str(claims), self.tmp / "state" / "credits" / "github.git")
+        pair = cr.Pair("Alg", "Alg.1.2", 1, FP)
+        data = cr.credit_record(
+            pair,
+            repository="org/lib",
+            revision=REVISION,
+            evidence={"declarations": [{"name": "Lib.thm", "in": "TauCeti"}], "coverage": "Lib.thm is it."},
+            author="writer",
+        )
+        self.credit = cr.record_credit(self.store, pair, data)
+        self.credit_data = data
+        tool = self.tmp / "fake-tool.py"
+        tool.write_text(TOOL)
+        self.tool = f"{sys.executable} {tool}"
+        environment = patch.dict(
+            os.environ,
+            {
+                "TAUCETI_AUDITS": "1",
+                "TAUCETI_AUDITS_PER_DAY": "5",
+                "TAUCETI_AUDIT_GOALS": "G",
+                "TAUCETI_AUDIT_TOOL": self.tool,
+                "AUDIT_LOG": str(self.log),
+                "FAKE_REVISION": REVISION,
+                "FAKE_AT": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("FAKE_PLAN_REFUSE", None)
+        os.environ.pop("TAUCETI_CREDIT_FORGE", None)
+
+        def fetch(repo, directory):
+            shutil.rmtree(directory, ignore_errors=True)
+            return subprocess.run(["git", "clone", "-q", str(self.remote), str(directory)]).returncode == 0
+
+        for target, value in (
+            (agents, {"fetch_ref": fetch, "prepare_checkout": lambda cfg, **_: True}),
+            (cr, {"store_for": lambda state, source=None: self.store}),
+            (worker_sources, {"current": lambda: None}),
+            (ar, {"_claim": Claim}),
+        ):
+            for name, replacement in value.items():
+                patcher = patch.object(target, name, replacement)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        Claim.busy = set()
+        self.source = Source(
+            merged_rows=[
+                {"number": 10, "state": "MERGED", "baseRefName": "main", "body": marker_body("Alg.1.1")},
+                {"number": 11, "state": "MERGED", "baseRefName": "main", "body": "no marker"},
+            ],
+            views={
+                10: {
+                    "mergedAt": "2026-12-01T00:00:00Z",
+                    "mergeCommit": {"oid": "9" * 40},
+                    "author": {"login": "writer"},
+                    "title": "Alg 1.1",
+                    "body": marker_body("Alg.1.1"),
+                }
+            },
+        )
+        self.counters = Counters()
+        cfg = SimpleNamespace(
+            state=self.tmp / "state", logdir=self.tmp / "logs", checkout=self.content, wid="w1", home=self.tmp
+        )
+        self.worker = SimpleNamespace(cfg=cfg, counters=self.counters, gh=self.source)
+        self.roadmap = Roadmap(str(self.remote))
+
+    def run_round(self, answers):
+        model = Model(answers)
+        with patch.object(agents, "run_agent_host", model):
+            try:
+                rc = ar.do_audit(
+                    self.worker, None, None, SimpleNamespace(work_model="claude"), False, roadmap=self.roadmap
+                )
+            finally:
+                self.calls = (
+                    [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+                )
+                self.log.unlink(missing_ok=True)
+        return rc, model
+
+    def stages(self):
+        return [call["argv"][2] if call["argv"][1] == "audit" else "material" for call in self.calls]
+
+    def test_a_round_audits_the_first_entry_and_opens_its_pull_request(self):
+        rc, model = self.run_round(["GOOD answer"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.stages(), ["material", "plan", "facts", "prompt", "check", "apply"])
+        material, plan, facts, prompt, check, apply = self.calls
+        clone = ar.clone_dir(self.worker.cfg)
+        self.assertEqual(material["argv"], [".github/scripts/gen_goals.py", "--material", "Alg.1.2"])
+        self.assertEqual(Path(material["cwd"]).resolve(), clone.resolve())
+        self.assertEqual(
+            ar.material_argv("Alg.1.2"), ["python3", ".github/scripts/gen_goals.py", "--material", "Alg.1.2"]
+        )
+        work = Path(plan["argv"][plan["argv"].index("--queue") + 1]).parent
+        tool = self.tool.split()
+        code = str(self.content)
+        self.assertEqual(
+            plan["argv"],
+            [
+                *tool[1:],
+                "audit",
+                "plan",
+                "--queue",
+                str(work / "queue.json"),
+                "--key",
+                "Alg.1.2",
+                "--material",
+                str(work / "material.json"),
+                "--evidence-file",
+                str(work / "evidence.json"),
+                "--code-dir",
+                code,
+                "--out",
+                str(work / "plan.json"),
+            ],
+        )
+        self.assertEqual(
+            facts["argv"],
+            [
+                *tool[1:],
+                "audit",
+                "facts",
+                "--plan",
+                str(work / "plan.json"),
+                "--code-dir",
+                code,
+                "--out",
+                str(work / "facts.json"),
+            ],
+        )
+        self.assertEqual(
+            prompt["argv"],
+            [*tool[1:], "audit", "prompt", "--plan", str(work / "plan.json"), "--facts", str(work / "facts.json")],
+        )
+        answer = check["argv"][check["argv"].index("--answer") + 1]
+        self.assertEqual(Path(answer).name, ar.ANSWER)
+        self.assertEqual(
+            check["argv"],
+            [
+                *tool[1:],
+                "audit",
+                "check",
+                "--plan",
+                str(work / "plan.json"),
+                "--facts",
+                str(work / "facts.json"),
+                "--answer",
+                answer,
+            ],
+        )
+        self.assertEqual(
+            apply["argv"],
+            [
+                *tool[1:],
+                "audit",
+                "apply",
+                "--plan",
+                str(work / "plan.json"),
+                "--facts",
+                str(work / "facts.json"),
+                "--answer",
+                answer,
+                "--roadmap-dir",
+                str(clone),
+                "--auditor",
+                "auditor",
+            ],
+        )
+        # The entry alone, and each credit with its record.
+        queue = json.loads((work / "queue.json").read_text())
+        self.assertEqual([e["key"] for e in queue["entries"]], ["Alg.1.2"])
+        self.assertEqual(queue["entries"][0]["reason"], "unconfirmed-credit")
+        self.assertEqual(
+            json.loads((work / "evidence.json").read_text()),
+            {
+                "schema": "tauceti-audit-evidence/v1",
+                "evidence": [{"kind": "credit", "ref": self.credit, "record": self.credit_data}],
+            },
+        )
+        # The model is given the command's prompt and where to write, inside its own directory.
+        (only,) = model.prompts
+        self.assertTrue(only.startswith("PROMPT for the section\n"))
+        self.assertIn(f"to the file `{answer}`", only)
+        self.assertTrue(model.assert_inside)
+        (published,) = self.roadmap.published
+        self.assertEqual(
+            {k: published[k] for k in ("branch", "head", "changed", "title")},
+            {
+                "branch": "assess/1234567/Alg",
+                "head": "assess/1234567/Alg",
+                "changed": "TauCetiRoadmap/Alg/ASSESSMENTS.md",
+                "title": "Assess Alg.1.2 at 1234567",
+            },
+        )
+        self.assertIn("unconfirmed-credit", published["body"])
+        self.assertIn("record ffffffffffff: confirms, independent true", published["body"])
+        # The record on the local branch counts toward the day's audits; the counters are settled.
+        self.assertEqual(aq.audits_used(ar.records(clone), "auditor", time.time()), 1)
+        self.assertEqual(self.counters[AUDIT_ERROR_KEY], 0)
+        self.assertGreater(self.counters[AUDIT_ATTEMPT_KEY], 0)
+        # Landing facts were read for the marker of a queued section only.
+        self.assertEqual(self.source.viewed, [(10, ("mergedAt", "mergeCommit"))])
+
+    def test_a_refused_answer_is_retried_once_with_the_refusal(self):
+        rc, model = self.run_round(["BAD answer", "GOOD answer"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.stages(), ["material", "plan", "facts", "prompt", "check", "check", "apply"])
+        first, second = model.prompts
+        self.assertNotIn("previous answer was refused", first)
+        self.assertIn("-----BEGIN REFUSAL-----\nthe verdict is not one of the four\n-----END REFUSAL-----", second)
+
+    def test_a_second_refusal_gives_the_entry_up_and_the_next_round_takes_the_next_entry(self):
+        with self.assertRaisesRegex(NoProgress, "gave up on Alg.1.2 for a day: the answer was refused twice"):
+            self.run_round(["BAD", "BAD again"])
+        self.assertEqual(self.stages(), ["material", "plan", "facts", "prompt", "check", "check"])
+        clone = ar.clone_dir(self.worker.cfg)
+        self.assertEqual(ar.local_branches(clone), [])
+        self.assertEqual(aq.audits_used(ar.records(clone), "auditor", time.time()), 0)
+        self.assertEqual(set(ar.given_up(self.worker.cfg)), {"Alg.1.2"})
+        self.assertFalse(self.counters.get(AUDIT_ERROR_KEY))
+        # The given-up entry does not hold back the queue.
+        with patch.object(ar, "log") as log:
+            rc, _ = self.run_round(["GOOD"])
+        self.assertEqual(rc, 0)
+        lines = " ".join(str(call.args[0]) for call in log.call_args_list)
+        self.assertIn("skipped 1: Alg.1.2 (given up until", lines)
+        evidence = json.loads(
+            (
+                Path(self.calls[1]["argv"][self.calls[1]["argv"].index("--queue") + 1]).parent / "evidence.json"
+            ).read_text()
+        )
+        self.assertEqual(
+            evidence["evidence"],
+            [{"kind": "marker", "ref": "10", "author": "writer", "title": "Alg 1.1", "body": marker_body("Alg.1.1")}],
+        )
+        self.assertEqual(self.roadmap.published[-1]["title"], "Assess Alg.1.1 at 1234567")
+
+    def test_a_section_another_worker_holds_or_an_open_pull_request_covers_is_passed_over(self):
+        Claim.busy = {"audit-section/Alg.1.2"}
+        with patch.object(ar, "log") as log:
+            rc, _ = self.run_round(["GOOD"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Alg.1.2 (another worker is auditing it)", " ".join(str(c.args[0]) for c in log.call_args_list))
+        self.assertEqual(self.roadmap.published[-1]["title"], "Assess Alg.1.1 at 1234567")
+        self.roadmap.open_areas = {"Alg": 7}
+        Claim.busy = set()
+        with self.assertRaisesRegex(NoProgress, "nothing to audit among 2"):
+            self.run_round([])
+        self.assertEqual(self.calls, [])
+
+    def test_the_audit_commands_refusal_of_an_entry_gives_it_up_without_an_error(self):
+        os.environ["FAKE_PLAN_REFUSE"] = "the queue entry is at fp 1:bbbbbbbbbbbb; rebuild it"
+        with self.assertRaisesRegex(NoProgress, "plan: the queue entry is at fp"):
+            self.run_round([])
+        self.assertEqual(self.stages(), ["material", "plan"])
+        self.assertFalse(self.counters.get(AUDIT_ERROR_KEY))
+
+    def test_no_audits_left_ends_the_round_before_any_work(self):
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
+        self.run_round(["GOOD"])
+        self.assertEqual(len(self.roadmap.published), 1)
+        with self.assertRaisesRegex(NoProgress, "no audits left today"):
+            self.run_round([])
+        self.assertEqual(self.calls, [])
+
+    def test_the_survey_verdict(self):
+        cfg = self.worker.cfg
+        counters = Counters()
+        self.assertEqual(ar.audit_due(cfg, counters), (True, "section audit (5 a day)"))
+        with patch.dict(os.environ, {"TAUCETI_AUDITS": "0"}):
+            self.assertFalse(ar.audit_due(cfg, counters)[0])
+            self.assertFalse(wu.want([], "audit"))
+            self.assertTrue(wu.want(["audit"], "audit"))
+        self.assertTrue(wu.want([], "audit"))
+        self.assertFalse(wu.want(["review"], "audit"))
+        counters[AUDIT_ATTEMPT_KEY] = int(time.time()) - 60
+        due, reason = ar.audit_due(cfg, counters)
+        self.assertFalse(due)
+        self.assertIn("5 a day are one per 288 min", reason)
+        counters[AUDIT_ATTEMPT_KEY] = int(time.time()) - 6 * 3600
+        counters[AUDIT_ERROR_KEY] = 3
+        self.assertTrue(ar.audit_due(cfg, counters)[0])
+        counters[AUDIT_ATTEMPT_KEY] = int(time.time()) - 3600
+        self.assertIn("the last 3 audit rounds failed", ar.audit_due(cfg, counters)[1])
+
+
+class Choosing(unittest.TestCase):
+    def ctx(self, **extra):
+        pair = cr.Pair("Alg", "Alg.1.1", 1, FP)
+        old = cr.Pair("Alg", "Alg.1.1", 1, OLD)
+        credits = {
+            "c" * 40: (pair, cr.Record("c" * 40, {"author": "writer"})),
+            "d" * 40: (old, cr.Record("d" * 40, {"author": "writer"})),
+            "e" * 40: (pair, cr.Record("e" * 40, {"author": "Auditor"})),
+        }
+        return ar.Context(login="auditor", credits=credits, area_of={"Alg.1.1": "Alg"}, **extra)
+
+    def entry(self, *evidence, key="Alg.1.1", reason="unconfirmed-credit", **extra):
+        return {
+            "key": key,
+            "fp": FP,
+            "fp_rule": 1,
+            "reason": reason,
+            "evidence": [{"kind": k, "ref": r} for k, r in evidence],
+            **extra,
+        }
+
+    def test_entries_the_audit_command_cannot_take_are_named(self):
+        ctx, now = self.ctx(), time.time()
+        self.assertIsNone(ar.skip_reason(self.entry(("credit", "c" * 40), ("marker", "10")), ctx, now))
+        self.assertIn("only unreadable credit chains (1)", ar.skip_reason(self.entry(chains=["refs/x"]), ctx, now))
+        self.assertEqual(ar.skip_reason(self.entry(marks=["m"]), ctx, now), "no evidence an assessment can cite")
+        many = self.entry(*(("marker", str(n)) for n in range(21)))
+        self.assertIn("21 pieces of evidence", ar.skip_reason(many, ctx, now))
+        self.assertIn(
+            f"is at fp 1:{OLD}, not the entry's 1:{FP}", ar.skip_reason(self.entry(("credit", "d" * 40)), ctx, now)
+        )
+        self.assertIn("not in the claims clone", ar.skip_reason(self.entry(("credit", "f" * 40)), ctx, now))
+        gate = self.ctx(markers_unverifiable="markers on GitHub only")
+        self.assertEqual(ar.skip_reason(self.entry(("marker", "10")), gate, now), "markers on GitHub only")
+        self.assertIsNone(ar.skip_reason(self.entry(("credit", "c" * 40)), gate, now))
+        self.assertIn(
+            "#7 for Alg is open", ar.skip_reason(self.entry(("marker", "1")), self.ctx(open_areas={"Alg": 7}), now)
+        )
+        # A malformed chain with readable evidence is audited on that evidence, without its chains.
+        chained = self.entry(("marker", "10"), chains=["refs/x"], marks=["m"])
+        self.assertIsNone(ar.skip_reason(chained, ctx, now))
+        self.assertEqual(
+            set(ar.queue_entry_file(chained)["entries"][0]), {"key", "fp", "fp_rule", "reason", "evidence"}
+        )
+
+    def test_a_given_up_entry_waits_a_day_unless_its_evidence_changes(self):
+        tmp = Path(tempfile.mkdtemp(prefix="audit-give-up-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cfg, now = SimpleNamespace(state=tmp), time.time()
+        entry = self.entry(("marker", "10"))
+        ar.record_give_up(cfg, entry, "refused", now)
+        ctx = self.ctx(given_up=ar.given_up(cfg))
+        self.assertIn("given up until", ar.skip_reason(entry, ctx, now))
+        self.assertIsNone(ar.skip_reason(self.entry(("marker", "10"), ("marker", "11")), ctx, now))
+        self.assertIsNone(ar.skip_reason(entry, ctx, now + ar.GIVE_UP_S + 1))
+
+    def test_within_a_reason_entries_citing_this_accounts_credits_come_last(self):
+        own = self.entry(("credit", "e" * 40), key="A")
+        other = self.entry(("credit", "c" * 40), key="B")
+        marker = self.entry(("marker", "1"), key="C", reason="unreviewed-marker")
+        self.assertEqual([e["key"] for e in ar.prefer_independent([own, other, marker], self.ctx())], ["B", "A", "C"])
+        self.assertEqual([e["key"] for e in ar.prefer_independent([marker, own], self.ctx())], ["C", "A"])
+
+
+class CommandLines(unittest.TestCase):
+    def test_the_pinned_progress_build_runs_the_audit_command(self):
+        from tauceti_worker.survey import progress_argv
+
+        with patch.dict(os.environ, {"TAUCETI_AUDIT_TOOL": ""}):
+            self.assertEqual(
+                ar.tool_argv(Path("/state"), "check", "--plan", "p"),
+                progress_argv(Path("/state"), "audit", "check", "--plan", "p"),
+            )
+        with patch.dict(os.environ, {"TAUCETI_AUDIT_TOOL": "/opt/progress/bin/tauceti-progress --flag"}):
+            self.assertEqual(
+                ar.tool_argv(Path("/state"), "check"),
+                ["/opt/progress/bin/tauceti-progress", "--flag", "audit", "check"],
+            )
+
+
+class Publication(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="audit-publish-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.fork = self.tmp / "auditor" / "Roadmap"
+        self.fork.parent.mkdir()
+        git("init", "-q", "--bare", str(self.fork))
+        self.clone = self.tmp / "clone"
+        git("init", "-q", "-b", "assess/1234567/Alg", str(self.clone))
+        git("commit", "-q", "--allow-empty", "-m", "Assess", cwd=self.clone)
+        self.calls = []
+
+    def gh(self, rows=None):
+        def run(args):
+            self.calls.append(args)
+            out = {
+                "api": "Owner/Roadmap\n",
+                "pr list": json.dumps(rows or []),
+                "pr create": "https://github.com/Owner/Roadmap/pull/5\n",
+            }
+            key = "api" if args[0] == "api" else " ".join(args[:2])
+            return subprocess.CompletedProcess(args, 0, out.get(key, ""), "")
+
+        return run
+
+    def test_a_branch_is_pushed_to_the_accounts_fork_and_its_pull_request_opened(self):
+        roadmap = ar.GitHubRoadmap("Owner/Roadmap", base_url=f"file://{self.tmp}")
+        with (
+            patch.object(roadmap, "_gh", self.gh()),
+            patch("tauceti_worker.github.can_push", lambda repo: False),
+            patch("tauceti_worker.github.GitHub.pull_for_head", lambda self, owner, branch: None),
+        ):
+            url = roadmap.publish(self.clone, "assess/1234567/Alg", "Assess Alg.1.1 at 1234567", "body", "auditor")
+        self.assertEqual(url, "https://github.com/Owner/Roadmap/pull/5")
+        fork, parent, create = self.calls
+        self.assertEqual(fork, ["repo", "fork", "Owner/Roadmap", "--clone=false"])
+        self.assertEqual(parent, ["api", "repos/auditor/Roadmap", "--jq", ".parent.full_name"])
+        body_file = create[-1]
+        self.assertEqual(
+            create,
+            [
+                "pr",
+                "create",
+                "--repo",
+                "Owner/Roadmap",
+                "--base",
+                "main",
+                "--head",
+                "auditor:assess/1234567/Alg",
+                "--title",
+                "Assess Alg.1.1 at 1234567",
+                "--body-file",
+                body_file,
+            ],
+        )
+        self.assertFalse(Path(body_file).exists())
+        self.assertEqual(
+            git("--git-dir", str(self.fork), "rev-parse", "assess/1234567/Alg"),
+            git("rev-parse", "HEAD", cwd=self.clone),
+        )
+
+    def test_open_assessment_pull_requests_are_read_by_area(self):
+        roadmap = ar.GitHubRoadmap("Owner/Roadmap")
+        rows = [{"number": 3, "headRefName": "assess/1234567/Alg"}, {"number": 4, "headRefName": "progress/x"}]
+        with patch.object(roadmap, "_gh", self.gh(rows)):
+            self.assertEqual(roadmap.open_assessments("auditor"), {"Alg": 3})
+        self.assertEqual(
+            self.calls[0],
+            [
+                "pr",
+                "list",
+                "--repo",
+                "Owner/Roadmap",
+                "--state",
+                "open",
+                "--author",
+                "auditor",
+                "--limit",
+                "100",
+                "--json",
+                "number,headRefName",
+            ],
+        )
+
+
+class Configuration(unittest.TestCase):
+    def test_audit_goals(self):
+        from tauceti_worker.config import audit_goals
+
+        with patch.dict(os.environ, {"TAUCETI_AUDIT_GOALS": " B, A ,,A "}):
+            self.assertEqual(audit_goals(), ["A", "B"])
+        with patch.dict(os.environ, {"TAUCETI_AUDIT_GOALS": " "}):
+            self.assertIsNone(audit_goals())
+
+
+if __name__ == "__main__":
+    unittest.main()

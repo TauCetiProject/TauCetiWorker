@@ -1,0 +1,769 @@
+"""Audit rounds: one goal section audited per round, published as an assessment pull request.
+
+docs/audit-queue.md#audit-rounds has the steps, when a round is eligible and why a round takes one
+entry. In short: refresh the roadmap clone, the lists snapshot, the content checkout and the credit
+store; count the audits left today; build the queue (audit_queue) from those inputs and the source's
+pull requests; take the first entry that can be audited now (`skip_reason`, then its lease); run the
+Progress repository's audit command (material, plan, facts, prompt), the model, `check` (one retry
+with the refusal) and `apply`; commit the record(s) on `assess/<R7>/<Area>`, push and open the pull
+request through the roadmap repository's publisher.
+
+    audit_due(cfg, counters)         the survey's cheap verdict, never raising
+    do_audit(w, sv, c, opts, bubble) the round
+    tool_argv / material_argv        the command lines the round runs
+    skip_reason(entry, ctx, now)     why an entry cannot be audited now, or None
+    GitHubRoadmap                    where assessment pull requests are opened
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import audit_queue as aq
+from .config import Die, NoProgress, audit_goals, audits_enabled, audits_per_day, log
+from .constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY, ROADMAP
+
+QUEUE_LIMIT = 10
+MAX_ENRICHED = 40  # pr_view reads per round for landing commits and times
+MAX_AUDIT_ERRORS = 3
+ERROR_BACKOFF_S = 6 * 3600
+GIVE_UP_S = aq.DAY_S
+KEEP_ROUNDS = 10  # round directories kept for diagnosis
+CLAIM_PREFIX = "audit-section"
+TOOL_ENV = "TAUCETI_AUDIT_TOOL"
+MATERIAL_SCRIPT = ".github/scripts/gen_goals.py"
+EVIDENCE_SCHEMA = "tauceti-audit-evidence/v1"
+ROADMAP_BASE = "main"
+ANSWER = "answer.md"
+EX_GENERATION_CHANGED = 76
+_BRANCH = re.compile(r"assess/([0-9a-f]{7})/([A-Za-z0-9]+)")
+_CLAIM_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+ANSWER_NOTE = """
+
+## Where to write the answer
+
+Write your answer, exactly as asked above, to the file `{path}`, and nothing else: create or change
+no other file and run nothing that changes anything. That file is read as your whole reply.
+"""
+
+REFUSAL_NOTE = """
+
+## Your previous answer was refused
+
+The checker refused the answer in `{path}`:
+
+-----BEGIN REFUSAL-----
+{reason}
+-----END REFUSAL-----
+
+Write a corrected answer to the same file, replacing what is there.
+"""
+
+
+class GiveUp(Exception):
+    """The audit command, or the round, refuses this entry; the next rounds pass it over for a day."""
+
+
+# --- command lines ---------------------------------------------------------------------------------
+
+
+def tool_argv(state: Path, *args: str) -> list[str]:
+    """`tauceti-progress audit ARGS` from the pinned Progress build (survey.progress_argv), or with
+    TAUCETI_AUDIT_TOOL set, that command line in place of `tauceti-progress`."""
+    override = os.environ.get(TOOL_ENV, "").strip()
+    if override:
+        return [*shlex.split(override), "audit", *args]
+    from .survey import progress_argv
+
+    return progress_argv(state, "audit", *args)
+
+
+def material_argv(key: str) -> list[str]:
+    """The roadmap repository's section material for `key`, run in a roadmap checkout."""
+    return ["python3", MATERIAL_SCRIPT, "--material", key]
+
+
+# --- state -----------------------------------------------------------------------------------------
+
+
+def audit_dir(cfg) -> Path:
+    return Path(cfg.state) / "audit"
+
+
+def clone_dir(cfg) -> Path:
+    """The roadmap clone audit rounds write to: records are applied and branches committed here."""
+    return audit_dir(cfg) / "roadmap"
+
+
+def local_branches(clone: Path) -> list[str]:
+    result = subprocess.run(
+        ["git", "-C", str(clone), "for-each-ref", "--format=%(refname:short)", "refs/heads/assess/"],
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.split() if result.returncode == 0 else []
+
+
+def records(clone: Path) -> list[dict]:
+    """Every assessment record of the clone's checked-out tree and of its local `assess/*` branches."""
+    out = aq.read_assessments(clone)
+    for branch in local_branches(clone):
+        out += aq.assessment_records_at(clone, branch)
+    return out
+
+
+def _cached_login() -> str | None:
+    """The GitHub login when it is already known in this process, without asking the forge."""
+    from .github import _github_me
+
+    if _github_me.cache_info().currsize:
+        return _github_me()
+    return None
+
+
+def _evidence_digest(entry: dict) -> str:
+    return hashlib.sha256(json.dumps(entry.get("evidence", []), sort_keys=True).encode()).hexdigest()
+
+
+def _given_up_file(cfg) -> Path:
+    return audit_dir(cfg) / "given-up.json"
+
+
+def given_up(cfg) -> dict:
+    try:
+        value = json.loads(_given_up_file(cfg).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def record_give_up(cfg, entry: dict, why: str, now: float) -> None:
+    """Pass `entry` over until a day from `now`, while its fingerprint and evidence stay the same."""
+    value = {k: v for k, v in given_up(cfg).items() if isinstance(v, dict) and v.get("until", 0) > now}
+    value[entry["key"]] = {
+        "fp": entry["fp"],
+        "evidence": _evidence_digest(entry),
+        "until": int(now + GIVE_UP_S),
+        "why": why[:500],
+    }
+    path = _given_up_file(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+# --- the survey's verdict --------------------------------------------------------------------------
+
+
+def audit_due(cfg, counters) -> tuple[bool, str]:
+    """Whether an audit round may run: `(due, reason)`. Reads local state only and never raises."""
+    try:
+        if not audits_enabled():
+            return False, "audit rounds are off (audits = true in workers.toml, --audits or TAUCETI_AUDITS=1)"
+        limit = audits_per_day()
+        if limit == 0:
+            return False, "the daily audit budget is 0 (TAUCETI_AUDITS_PER_DAY)"
+        now = time.time()
+        last, errors = counters.read(AUDIT_ATTEMPT_KEY), counters.read(AUDIT_ERROR_KEY)
+        if errors >= MAX_AUDIT_ERRORS and now - last < ERROR_BACKOFF_S:
+            return (
+                False,
+                f"the last {errors} audit rounds failed; the next waits until {_clock(last + ERROR_BACKOFF_S)}",
+            )
+        gap = aq.DAY_S // limit
+        if last and now - last < gap:
+            return (
+                False,
+                f"an audit round started {int(now - last) // 60} min ago; {limit} a day are one per {gap // 60} min",
+            )
+        clone, login = clone_dir(cfg), _cached_login()
+        if login and (clone / ".git").is_dir():
+            if aq.audits_remaining(limit, records(clone), login, now) == 0:
+                return False, f"no audits left today ({limit} a day)"
+        return True, f"section audit ({limit} a day)"
+    except Exception as error:  # noqa: BLE001 - a stage that raises would abort the whole survey
+        return False, f"audit due-check failed: {type(error).__name__}: {error}"
+
+
+def _clock(at: float) -> str:
+    return time.strftime("%H:%M UTC", time.gmtime(at))
+
+
+# --- choosing an entry -----------------------------------------------------------------------------
+
+
+@dataclass
+class Context:
+    """What `skip_reason` judges an entry by. `credits` maps a credit record's commit to its pair and
+    record; `open_areas` maps a roadmap area to this worker's open assessment pull request for it."""
+
+    login: str
+    credits: dict = field(default_factory=dict)
+    area_of: dict = field(default_factory=dict)
+    open_areas: dict = field(default_factory=dict)
+    given_up: dict = field(default_factory=dict)
+    markers_unverifiable: str = ""
+    credits_unverifiable: str = ""
+
+
+def credit_index(ledger: dict) -> dict:
+    return {record.oid: (pair, record) for pair, chain in ledger.items() for record in chain.records}
+
+
+def skip_reason(entry: dict, ctx: Context, now: float) -> str | None:
+    """Why `entry` cannot be audited this round, or None. Cheap: reads nothing."""
+    evidence = entry.get("evidence") or []
+    if not evidence:
+        if entry.get("chains"):
+            return f"only unreadable credit chains ({len(entry['chains'])}), no evidence an assessment can cite"
+        return "no evidence an assessment can cite"
+    if len(evidence) > aq.MAX_EVIDENCE:
+        return f"{len(evidence)} pieces of evidence; one assessment lists at most {aq.MAX_EVIDENCE}"
+    kinds = {e["kind"] for e in evidence}
+    if "marker" in kinds and ctx.markers_unverifiable:
+        return ctx.markers_unverifiable
+    if "credit" in kinds and ctx.credits_unverifiable:
+        return ctx.credits_unverifiable
+    for e in evidence:
+        if e["kind"] != "credit":
+            continue
+        found = ctx.credits.get(e["ref"])
+        if found is None:
+            return f"credit {e['ref'][:12]} is not in the claims clone"
+        pair = found[0]
+        if (pair.fp_rule, aq.shown(pair.fp)) != (entry["fp_rule"], entry["fp"]):
+            return (
+                f"credit {e['ref'][:12]} is at fp {pair.fp_rule}:{aq.shown(pair.fp)}, not the entry's "
+                f"{entry['fp_rule']}:{entry['fp']}; the audit command cites credits at the section's own fingerprint"
+            )
+    area = ctx.area_of.get(entry["key"])
+    if area in ctx.open_areas:
+        return f"this worker's assessment pull request #{ctx.open_areas[area]} for {area} is open"
+    held = ctx.given_up.get(entry["key"])
+    if (
+        isinstance(held, dict)
+        and held.get("until", 0) > now
+        and held.get("fp") == entry["fp"]
+        and held.get("evidence") == _evidence_digest(entry)
+    ):
+        return f"given up until {_clock(held['until'])}: {held.get('why', '')}"
+    return None
+
+
+def _own_evidence(entry: dict, ctx: Context) -> bool:
+    from .credits import same_account
+
+    for e in entry.get("evidence") or []:
+        found = ctx.credits.get(e["ref"]) if e["kind"] == "credit" else None
+        author = found[1].data.get("author") if found else None
+        if isinstance(author, str) and same_account(author, ctx.login):
+            return True
+    return False
+
+
+def prefer_independent(entries: list[dict], ctx: Context) -> list[dict]:
+    """Queue order, except that within one reason the entries citing a credit this account wrote come
+    after the others. Marker authors are not known here and do not count."""
+    first: dict[str, int] = {}
+    for n, entry in enumerate(entries):
+        first.setdefault(entry["reason"], n)
+    return sorted(entries, key=lambda e: (first[e["reason"]], _own_evidence(e, ctx)))
+
+
+def _summary(skipped: list[tuple[str, str]]) -> str:
+    return "; ".join(f"{key} ({why})" for key, why in skipped)
+
+
+# --- inputs ----------------------------------------------------------------------------------------
+
+
+def refresh_clone(path: Path, url: str) -> bool:
+    """A writable clone of the roadmap repository at origin/main with a clean tree. Local `assess/*`
+    branches are kept (they count toward the day's audits) until they are two days old."""
+    from .agents import discard_checkout
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True)
+
+    if path.exists() and not (path / ".git").is_dir() and not discard_checkout(path, "no git metadata"):
+        return False
+    if (path / ".git").is_dir():
+        if git("fetch", "-q", "origin").returncode:
+            return False
+        if git("checkout", "-q", "-f", "-B", ROADMAP_BASE, f"origin/{ROADMAP_BASE}").returncode:
+            if not discard_checkout(path, "forced checkout of the roadmap clone failed"):
+                return False
+        else:
+            git("clean", "-fdxq")
+            old = time.time() - 2 * aq.DAY_S
+            for line in git(
+                "for-each-ref", "--format=%(committerdate:unix) %(refname:short)", "refs/heads/assess/"
+            ).stdout.splitlines():
+                when, _, branch = line.partition(" ")
+                if when.isdigit() and int(when) < old:
+                    git("branch", "-q", "-D", branch)
+            return True
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return subprocess.run(["git", "clone", "-q", url, str(path)]).returncode == 0
+
+
+def landings(source, sections) -> list[dict]:
+    """The source's open and recently merged pull requests as landing rows (audit_queue.landing_facts).
+    A merged row whose marker names one of `sections` gets its merge commit and time from `pr_view`,
+    at most MAX_ENRICHED a round."""
+    from .config import SourceUnavailable
+    from .github import _parse_iso8601
+    from .targets import MERGED_LIMIT, MERGED_SEARCH, _markers, content_base
+
+    rows = source.open_prs()
+    if rows is None:
+        raise SourceUnavailable("open pull requests are unavailable")
+    rows = [*rows, *source.merged_prs(f"{MERGED_SEARCH} base:{content_base()} sort:updated-desc", limit=MERGED_LIMIT)]
+    facts = aq.landing_facts(rows, source)
+    keys = {(s.area, s.key) for s in sections}
+    budget = MAX_ENRICHED
+    for fact in facts:
+        if fact["state"] != "MERGED" or ("revision" in fact and "merged_at" in fact):
+            continue
+        if not any(key in keys for key, _ in _markers(fact["body"])):
+            continue
+        if budget == 0:
+            break
+        budget -= 1
+        view = source.pr_view(fact["number"], ["mergedAt", "mergeCommit"]) or {}
+        commit = (view.get("mergeCommit") or {}).get("oid")
+        if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit):
+            fact.setdefault("revision", commit)
+        when = _parse_iso8601(view.get("mergedAt"))
+        if when is not None:
+            fact.setdefault("merged_at", when)
+    return facts
+
+
+def latest_statements(cfg) -> Path | None:
+    """The statements export the newest audit plan kept beside it, if any."""
+    found = sorted(
+        (audit_dir(cfg) / "rounds").glob("*/plan.json.statements-*.json.gz"), key=lambda p: p.stat().st_mtime
+    )
+    return found[-1] if found else None
+
+
+def evidence_file(entry: dict, ctx: Context, source) -> dict:
+    """The `tauceti-audit-evidence/v1` document for `entry`: each credit with its record, each marker
+    with the author, title and body the source reports (left out when it cannot be read)."""
+    out = []
+    for e in entry["evidence"]:
+        if e["kind"] == "credit":
+            out.append({"kind": "credit", "ref": e["ref"], "record": ctx.credits[e["ref"]][1].data})
+            continue
+        item = {"kind": "marker", "ref": e["ref"]}
+        view = source.pr_view(int(e["ref"]), ["author", "title", "body"]) or {}
+        author = (view.get("author") or {}).get("login")
+        if isinstance(author, str) and author:
+            item["author"] = author
+        for name in ("title", "body"):
+            if isinstance(view.get(name), str):
+                item[name] = view[name]
+        out.append(item)
+    return {"schema": EVIDENCE_SCHEMA, "evidence": out}
+
+
+def queue_entry_file(entry: dict) -> dict:
+    """`entry` alone as a queue file, without `chains` and `marks`, which the audit command does not take."""
+    return aq.queue_file([{k: v for k, v in entry.items() if k not in ("chains", "marks")}])
+
+
+# --- the roadmap repository ------------------------------------------------------------------------
+
+
+class GitHubRoadmap:
+    """The roadmap repository, on GitHub as the assessments gate is: who this worker publishes as,
+    its open assessment pull requests, and the push and pull request of one assessment branch."""
+
+    def __init__(self, repo: str = ROADMAP, base_url: str = "https://github.com"):
+        self.repo, self.base_url = repo, base_url.rstrip("/")
+
+    @property
+    def clone_url(self) -> str:
+        return f"{self.base_url}/{self.repo}"
+
+    def _gh(self, args: list[str]) -> subprocess.CompletedProcess:
+        from .github import GitHub
+
+        return GitHub(self.repo)._gh(args)
+
+    def login(self) -> str:
+        from .github import _github_me
+
+        return _github_me()
+
+    def open_assessments(self, login: str) -> dict[str, int]:
+        """`{area: number}` for this account's open assessment pull requests."""
+        p = self._gh(
+            [
+                "pr",
+                "list",
+                "--repo",
+                self.repo,
+                "--state",
+                "open",
+                "--author",
+                login,
+                "--limit",
+                "100",
+                "--json",
+                "number,headRefName",
+            ]
+        )
+        if p.returncode:
+            raise Die(f"audit: cannot list open pull requests in {self.repo}: {(p.stderr or '').strip()[-200:]}")
+        out = {}
+        for row in json.loads(p.stdout or "[]"):
+            m = _BRANCH.fullmatch(str(row.get("headRefName") or ""))
+            if m:
+                out.setdefault(m.group(2), row["number"])
+        return out
+
+    def push_owner(self, login: str) -> str:
+        """The account whose copy of the repository the branch is pushed to: the repository's owner
+        when this account may push there, else this account's fork, made when missing."""
+        from .github import can_push
+
+        if can_push(self.repo) is True:
+            return self.repo.split("/")[0]
+        name = self.repo.split("/")[1]
+        self._gh(["repo", "fork", self.repo, "--clone=false"])
+        p = self._gh(["api", f"repos/{login}/{name}", "--jq", ".parent.full_name"])
+        if p.returncode or (p.stdout or "").strip().casefold() != self.repo.casefold():
+            raise Die(f"audit: no fork of {self.repo} under {login} to push to")
+        return login
+
+    def publish(self, clone: Path, branch: str, title: str, body: str, login: str) -> str:
+        """Push the clone's HEAD as `branch` and open its pull request; the pull request's URL."""
+        from .github import GitHub
+
+        owner = self.push_owner(login)
+        if GitHub(self.repo).pull_for_head(owner, branch) is not None:
+            raise GiveUp(f"an open pull request already has the head {owner}:{branch}")
+        url = f"{self.base_url}/{owner}/{self.repo.split('/')[1]}"
+        pushed = subprocess.run(
+            ["git", "-C", str(clone), "push", "-q", "--force", url, f"HEAD:refs/heads/{branch}"],
+            capture_output=True,
+            text=True,
+        )
+        if pushed.returncode:
+            raise Die(f"audit: pushing {branch} failed: {pushed.stderr.strip()[-300:]}")
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as f:
+            f.write(body)
+        try:
+            p = self._gh(
+                [
+                    "pr",
+                    "create",
+                    "--repo",
+                    self.repo,
+                    "--base",
+                    ROADMAP_BASE,
+                    "--head",
+                    f"{owner}:{branch}",
+                    "--title",
+                    title,
+                    "--body-file",
+                    f.name,
+                ]
+            )
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+        if p.returncode:
+            raise Die(f"audit: opening the pull request for {branch} failed: {(p.stderr or '').strip()[-300:]}")
+        return (p.stdout or "").strip().splitlines()[-1] if (p.stdout or "").strip() else ""
+
+
+# --- the round -------------------------------------------------------------------------------------
+
+
+def _claim():
+    from .work_units import _ProgressClaim
+
+    return _ProgressClaim()
+
+
+def do_audit(w, sv, c, opts, bubble, *, roadmap=None) -> int | None:
+    if not audits_enabled() or audits_per_day() == 0:
+        raise NoProgress("audit: audit rounds are off")
+    w.counters.write(AUDIT_ATTEMPT_KEY, int(time.time()))
+    try:
+        rc = _round(w, opts, roadmap or GitHubRoadmap())
+    except Die:
+        w.counters.incr(AUDIT_ERROR_KEY)
+        raise
+    w.counters.write(AUDIT_ERROR_KEY, 0)
+    return rc
+
+
+def _round(w, opts, roadmap) -> int | None:
+    from . import credits
+    from .agents import fetch_ref, prepare_checkout
+    from .audits_cli import _goals
+    from .worker_sources import current
+
+    limit, now = audits_per_day(), time.time()
+    login = roadmap.login()
+    clone = clone_dir(w.cfg)
+    if not refresh_clone(clone, roadmap.clone_url):
+        raise Die(f"audit: refreshing the roadmap clone {clone} failed")
+    remaining = aq.audits_remaining(limit, records(clone), login, now)
+    if remaining == 0:
+        raise NoProgress(f"audit: no audits left today ({limit} a day for {login})")
+    lists = Path(w.cfg.state) / "refs" / "roadmap"
+    if not fetch_ref(ROADMAP, lists):
+        raise Die(f"audit: fetching {ROADMAP} failed")
+    if not prepare_checkout(w.cfg, work="audit"):
+        raise Die("audit: checkout failed")
+    source = current()
+    try:
+        store = credits.store_for(w.cfg.state, source)
+        ledger = store.read()
+    except (credits.StoreUnavailable, Die) as error:
+        raise Die(f"audit: cannot read the credit store ({error})") from None
+
+    names = audit_goals()
+    try:
+        chosen, _ = aq.sections(_goals(lists, names or [], names is None), clone)
+        classifications, _ = aq.read_classifications(clone)
+        inputs = aq.Inputs(now=now, assessments=aq.read_assessments(clone), classifications=classifications)
+        inputs.ledger = ledger
+        inputs.landings = landings(w.gh, chosen)
+        inputs.revisions.update(aq.content_positions(w.cfg.checkout))
+        statements = latest_statements(w.cfg)
+        if statements is not None:
+            try:
+                inputs.validity = (aq.StatementsValidity(aq.read_statements(statements)),)
+            except aq.AuditQueueError as error:
+                log(f"audit: declaration validity not checked ({error})")
+        due = aq.entries(chosen, inputs)
+    except aq.AuditQueueError as error:
+        raise Die(f"audit: {error}") from None
+    entries = due[:QUEUE_LIMIT]
+    log(f"audit: {len(due)} section(s) due, {remaining} audit(s) left today; considering {len(entries)}")
+
+    ctx = Context(
+        login=login,
+        credits=credit_index(ledger),
+        area_of={s.key: s.area for s in chosen},
+        open_areas=roadmap.open_assessments(login),
+        given_up=given_up(w.cfg),
+    )
+    if getattr(w.gh, "direct_source", False):
+        ctx.markers_unverifiable = "the assessments gate resolves target markers on GitHub only"
+    if credits.credit_forge() == "forgejo":
+        ctx.credits_unverifiable = "the assessments gate reads credits from the GitHub claims repository only"
+    skipped, entry, claim = [], None, None
+    for candidate in prefer_independent(entries, ctx):
+        why = skip_reason(candidate, ctx, now)
+        if why is None:
+            claim, why = _lease(candidate["key"])
+        if why is None:
+            entry = candidate
+            break
+        skipped.append((candidate["key"], why))
+    if skipped:
+        log(f"audit: skipped {len(skipped)}: {_summary(skipped)}")
+    if entry is None:
+        raise NoProgress(f"audit: nothing to audit among {len(entries)} due section(s)")
+    try:
+        return audit_entry(w, opts, roadmap, entry, ctx, clone, source=w.gh)
+    except GiveUp as refused:
+        record_give_up(w.cfg, entry, str(refused), time.time())
+        raise NoProgress(f"audit: gave up on {entry['key']} for a day: {refused}") from None
+    finally:
+        if claim is not None:
+            claim.release()
+
+
+def _lease(key: str):
+    """`(claim, None)` once this round holds `key`'s lease, else `(None, why not)`."""
+    if not _CLAIM_KEY.fullmatch(key):
+        return None, None
+    claim = _claim()
+    rc = claim.acquire(f"{CLAIM_PREFIX}/{key}")
+    if rc == 0:
+        return claim, None
+    claim.release()
+    return None, "another worker is auditing it" if rc == 1 else f"its lease is unavailable (claim rc={rc})"
+
+
+def _entry_refusal(stage: str, proc) -> str | None:
+    """The audit command's refusal of the entry (exit 1 with `audit STAGE: ...` last on standard
+    error), or None for any other failure."""
+    if proc.returncode != 1:
+        return None
+    lines = [line for line in (proc.stderr or "").splitlines() if line.strip()]
+    prefix = f"audit {stage}: "
+    return lines[-1][len(prefix) :].strip() if lines and lines[-1].startswith(prefix) else None
+
+
+def _round_dir(cfg, key: str) -> Path:
+    rounds = audit_dir(cfg) / "rounds"
+    rounds.mkdir(parents=True, exist_ok=True)
+    old = sorted(rounds.iterdir(), key=lambda p: p.stat().st_mtime)
+    for path in old[: max(0, len(old) - KEEP_ROUNDS + 1)]:
+        shutil.rmtree(path, ignore_errors=True)
+    return Path(tempfile.mkdtemp(prefix=f"{time.strftime('%Y%m%d-%H%M%S')}-{key}-", dir=rounds))
+
+
+def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, source) -> int:
+    """Audit one entry and open its pull request. GiveUp when the audit command refuses the entry."""
+    from .agents import run_agent_host
+    from .work_units import _progress_tool_failed
+
+    key = entry["key"]
+    work = _round_dir(w.cfg, key)
+    queue, evidence, material = work / "queue.json", work / "evidence.json", work / "material.json"
+    plan, facts, answer = work / "plan.json", work / "facts.json", None
+    queue.write_text(json.dumps(queue_entry_file(entry), indent=1) + "\n", encoding="utf-8")
+    evidence.write_text(json.dumps(evidence_file(entry, ctx, source), indent=1) + "\n", encoding="utf-8")
+    log(f"audit: {key} ({entry['reason']}, {len(entry['evidence'])} piece(s) of evidence)")
+
+    made = subprocess.run(material_argv(key), cwd=clone, capture_output=True, text=True, errors="replace")
+    if made.returncode:
+        raise GiveUp(f"material: {_last_line(made.stderr) or f'exit {made.returncode}'}")
+    material.write_text(made.stdout, encoding="utf-8")
+
+    def tool(*args: str):
+        log(f"  $ tauceti-progress audit {args[0]} …")
+        try:
+            return subprocess.run(
+                tool_argv(w.cfg.state, *args),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                env={
+                    **os.environ,
+                    "TAUCETI_FACTS_CACHE": os.environ.get("TAUCETI_FACTS_CACHE")
+                    or str(Path(w.cfg.state) / "progress/facts-cache"),
+                },
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return subprocess.CompletedProcess(args, 127, "", f"{type(exc).__name__}: {exc}")
+
+    def mechanical(stage: str, *args: str):
+        proc = tool(stage, *args)
+        if proc.returncode == 0:
+            return proc
+        if proc.returncode == EX_GENERATION_CHANGED:
+            raise NoProgress(f"audit: the documentation is redeploying ({stage}); {key} waits for the next round")
+        if (refused := _entry_refusal(stage, proc)) is not None:
+            raise GiveUp(f"{stage}: {refused}")
+        raise Die(_progress_tool_failed(w, f"audit-{stage}", proc))
+
+    code = str(w.cfg.checkout)
+    mechanical(
+        "plan",
+        "--queue",
+        str(queue),
+        "--key",
+        key,
+        "--material",
+        str(material),
+        "--evidence-file",
+        str(evidence),
+        "--code-dir",
+        code,
+        "--out",
+        str(plan),
+    )
+    mechanical("facts", "--plan", str(plan), "--code-dir", code, "--out", str(facts))
+    text = mechanical("prompt", "--plan", str(plan), "--facts", str(facts)).stdout
+    if not text.strip():
+        raise Die("audit: the prompt is empty")
+
+    writing = Path(tempfile.mkdtemp(prefix="auditor-", dir=work))
+    answer = writing / ANSWER
+    prompt = text + ANSWER_NOTE.format(path=answer)
+    refusal = ""
+    for attempt in (1, 2):
+        if attempt == 2:
+            log(f"audit: {key}: answer refused ({refusal}); asking once more")
+            prompt += REFUSAL_NOTE.format(path=answer, reason=refusal)
+        rc = run_agent_host(writing, prompt, opts.work_model, w.cfg.logdir, quota_cfg=w.cfg)
+        if rc != 0:
+            from .claude_api import blocked_failure
+
+            if failure := blocked_failure():
+                raise failure
+            raise Die(f"audit: the auditing agent exited {rc}")
+        if not answer.is_file() or not answer.read_text(encoding="utf-8", errors="replace").strip():
+            refusal = f"no answer was written to {answer}"
+            continue
+        checked = tool("check", "--plan", str(plan), "--facts", str(facts), "--answer", str(answer))
+        if checked.returncode == 0:
+            refusal = ""
+            break
+        found = [line[5:].strip() for line in (checked.stdout or "").splitlines() if line.startswith("FAIL:")]
+        if checked.returncode != 1 or not found:
+            raise Die(_progress_tool_failed(w, "audit-check", checked))
+        refusal = found[-1]
+    if refusal:
+        raise GiveUp(f"the answer was refused twice: {refusal}")
+
+    applied = mechanical(
+        "apply",
+        "--plan",
+        str(plan),
+        "--facts",
+        str(facts),
+        "--answer",
+        str(answer),
+        "--roadmap-dir",
+        str(clone),
+        "--auditor",
+        ctx.login,
+    )
+    out = applied.stdout or ""
+    branch = next((line[8:].strip() for line in out.splitlines() if line.startswith("branch: ")), "")
+    path = next((line[6:].strip() for line in out.splitlines() if line.startswith("path: ")), "")
+    verdicts = [line for line in out.splitlines() if line.startswith("record ")]
+    if not _BRANCH.fullmatch(branch) or not path:
+        raise Die(f"audit: apply named no assessment branch and path: {_last_line(out)!r}")
+    revision = branch.split("/")[1]
+    title = f"Assess {key} at {revision}"
+    _commit(clone, branch, path, title, ctx.login)
+    body = f"Assessment of `{key}` against the library at `{revision}`, queued as `{entry['reason']}`.\n\n" + "".join(
+        f"- {line}\n" for line in verdicts
+    )
+    url = roadmap.publish(clone, branch, title, body, ctx.login)
+    log(f"audit: {key}: {', '.join(verdicts) or 'recorded'} → {url or branch}")
+    return 0
+
+
+def _last_line(text: str | None) -> str:
+    return next((line.strip() for line in reversed((text or "").splitlines()) if line.strip()), "")
+
+
+def _commit(clone: Path, branch: str, path: str, title: str, login: str) -> None:
+    def git(*args):
+        result = subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
+        if result.returncode:
+            raise Die(f"audit: git {args[0]} in {clone} failed: {result.stderr.strip()[-300:]}")
+        return result.stdout.strip()
+
+    configured = subprocess.run(["git", "-C", str(clone), "config", "user.email"], capture_output=True, text=True)
+    identity = []
+    if configured.returncode or not configured.stdout.strip():
+        identity = ["-c", f"user.name={login}", "-c", f"user.email={login}@users.noreply.github.com"]
+    git("checkout", "-q", "-B", branch)
+    git("add", "--", path)
+    git(*identity, "commit", "-q", "-m", title)

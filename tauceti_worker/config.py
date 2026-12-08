@@ -84,6 +84,18 @@ def audits_per_day() -> int:
     return int(raw)
 
 
+def audits_enabled() -> bool:
+    """TAUCETI_AUDITS (`--audits`, `audits` in workers.toml): whether this worker runs audit rounds."""
+    return os.environ.get("TAUCETI_AUDITS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def audit_goals() -> list[str] | None:
+    """TAUCETI_AUDIT_GOALS: the goals audit rounds queue sections from, comma-separated; None (unset or
+    blank) means every goal."""
+    names = [name.strip() for name in os.environ.get("TAUCETI_AUDIT_GOALS", "").split(",") if name.strip()]
+    return sorted(set(names)) or None
+
+
 def is_git_url(value: str) -> bool:
     """Whether value has a URL shape accepted by `git clone` (including scp-style SSH URLs)."""
     try:
