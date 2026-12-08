@@ -179,13 +179,21 @@ gates.
    its landing commit from the queue proof (`target_queue_landing`) and the
    proving comment's time. The merged listing holds the latest 200 marker pull
    requests only, so every verified landing with a marker is kept in
-   `audit/landings.json` in the worker's state when first seen (its number,
+   `audit/landings.json` in the worker's state as last observed (its number,
    state, base, parsed target markers, URL and author when known; its landing
    commit and time beside it) and each round adds the kept landings the
    listing no longer shows: evidence an assessment judged stays in the state
-   calculation however many pull requests land after it. A kept row is not
-   rewritten; it is dropped when its pull request is seen open again, and a
-   row the listing shows replaces it for that round. A pull request that an
+   calculation however many pull requests land after it. A pull request body
+   can be edited after it lands, so whenever a listing row or a targeted read
+   of a verified landing shows markers (compared as a set), state, base or URL
+   other than the kept row's, the kept row takes them; the landing commit and
+   time are kept as they were, since a landing does not move. A kept landing
+   observed with no target marker at all keeps an empty marker list: it is no
+   evidence from then on and no older copy of its markers comes back. A failed
+   read, a read without a body, or a queue proof that fails changes nothing,
+   since none of them can be told from a forge failure. A kept row is dropped
+   when its pull request is seen open again, and a row the listing shows
+   replaces it for that round. A pull request that an
    assessment of the queued goals cites as marker evidence and that is
    neither listed nor kept (a fresh state directory) is read with `pr_view`
    and kept from then on. Those reads share one budget of 40 `pr_view` reads a
@@ -194,7 +202,13 @@ gates.
    tie, a rebuild first. Landing commits found are reused by later rounds
    without asking again, since a landing does not move, so each round spends
    its reads on unresolved rows and every cited or queued landing is resolved
-   in time.
+   in time. Reads the budget has left re-read kept rows the listing no longer
+   shows that a queued goal's assessment cites or whose marker names a section
+   of the queued goals and that were not observed for a day, the least
+   recently observed first. An edit made while a pull request is out of the
+   listing is seen only when its row is next observed this way or listed
+   again; with many such rows and little budget left, that can take several
+   rounds.
 4. Statements: `tauceti-progress audit statements` (no arguments; through
    `TAUCETI_AUDIT_TOOL` when set) prints `source_commit:`, `statements_sha256:`
    and `path:`; it downloads only when the documentation build changed, so a

@@ -723,8 +723,8 @@ class QueueLandings(unittest.TestCase):
         ar.landings(third, self.chosen, self.memory)
         self.assertEqual(third.viewed, [])
 
-    def merged(self, number, key="Alg.1.1", focus="Alg"):
-        data = json.dumps({"focus": focus, "id": key, "fp": FP, "fp_rule": 1}, separators=(",", ":"))
+    def merged(self, number, key="Alg.1.1", focus="Alg", **marker):
+        data = json.dumps({"focus": focus, "id": key, "fp": FP, "fp_rule": 1, **marker}, separators=(",", ":"))
         body = f"Work.\n\n<!--tauceti-target:v1 {data}-->\n"
         return {"number": number, "state": "MERGED", "baseRefName": "main", "body": body}
 
@@ -808,6 +808,73 @@ class QueueLandings(unittest.TestCase):
         (fact,) = ar.landings(Source(open_rows=[reopened]), self.chosen, self.memory)
         self.assertEqual(fact["state"], "OPEN")
         self.assertEqual(ar.landings(Source(merged_rows=MergedPRs([])), self.chosen, self.memory), [])
+
+    def aged_out(self, cited=()):
+        """A round whose cut listing holds only newer target pull requests of another roadmap."""
+        from tauceti_worker.targets import MERGED_LIMIT, MergedPRs
+
+        newer = [self.merged(1000 + n, key=f"Geo.1.{n}", focus="Geo") for n in range(MERGED_LIMIT)]
+        source = Source(merged_rows=MergedPRs(newer, complete=False))
+        return ar.landings(source, self.chosen, self.memory, cited), source
+
+    def test_a_marker_corrected_to_partial_stays_partial_after_it_leaves_the_listing(self):
+        ar.landings(Source(merged_rows=[self.merged(42)], views={42: self.view(42)}), self.chosen, self.memory)
+        facts = ar.landings(Source(merged_rows=[self.merged(42)]), self.chosen, self.memory)
+        self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "done")
+        # The pull request's body is edited to a partial marker; the next listing shows it.
+        corrected = self.merged(42, partial=True)
+        facts = ar.landings(Source(merged_rows=[corrected]), self.chosen, self.memory)
+        self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "open")
+        facts, source = self.aged_out({42})
+        self.assertEqual(source.viewed, [])
+        self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "open")
+        (kept,) = [f for f in facts if f["number"] == 42]
+        self.assertEqual(kept["revision"], self.landed)
+
+    def test_a_marker_corrected_to_full_stays_due_after_it_leaves_the_listing(self):
+        partial = self.merged(42, partial=True)
+        ar.landings(Source(merged_rows=[partial], views={42: self.view(42)}), self.chosen, self.memory)
+        facts = ar.landings(Source(merged_rows=[partial]), self.chosen, self.memory)
+        self.assertFalse(self.judged(facts, 42, "2" * 64)[2])
+        facts = ar.landings(Source(merged_rows=[self.merged(42)]), self.chosen, self.memory)
+        self.assertEqual(self.judged(facts, 42, "2" * 64), ("open", "declaration-changed", True))
+        facts, _ = self.aged_out()
+        self.assertEqual(self.judged(facts, 42, "2" * 64), ("open", "declaration-changed", True))
+
+    def test_a_removed_marker_is_no_evidence_after_it_leaves_the_listing(self):
+        ar.landings(Source(merged_rows=[self.merged(42)], views={42: self.view(42)}), self.chosen, self.memory)
+        removed = dict(self.merged(42), body="Work.\n")
+        facts = ar.landings(Source(merged_rows=[removed]), self.chosen, self.memory)
+        self.assertNotEqual(self.judged(facts, 42, "1" * 64)[0], "done")
+        facts, source = self.aged_out({42})
+        self.assertEqual(source.viewed, [])
+        self.assertEqual([f for f in facts if f["number"] == 42], [])
+        self.assertNotEqual(self.judged(facts, 42, "1" * 64)[0], "done")
+        self.assertEqual(json.loads(self.memory.read_text())["kept"]["org/lib#42"]["markers"], [])
+
+    def test_a_kept_landing_is_reread_when_stale_and_a_failed_read_leaves_it_as_kept(self):
+        ar.landings(Source(merged_rows=[self.merged(42)], views={42: self.view(42)}), self.chosen, self.memory)
+        before = json.loads(self.memory.read_text())["kept"]["org/lib#42"]
+        with patch.object(ar, "REREAD_S", 0):
+            facts, source = self.aged_out({42})  # no view of #42: the read fails
+            self.assertEqual(source.viewed, [(42, tuple(ar._VIEW_FIELDS))])
+            self.assertEqual(json.loads(self.memory.read_text())["kept"]["org/lib#42"], before)
+            self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "done")
+            # A view without a body is no observation either.
+            source = Source(views={42: {"number": 42, "state": "MERGED"}})
+            facts = ar.landings(source, self.chosen, self.memory, {42})
+            self.assertEqual(json.loads(self.memory.read_text())["kept"]["org/lib#42"], before)
+            self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "done")
+            # Edited while out of the listing, the body is seen on the next read.
+            edited = self.view(42, body=self.merged(42, partial=True)["body"], mergeCommit=None)
+            source = Source(views={42: edited})
+            facts = ar.landings(source, self.chosen, self.memory, {42})
+            self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "open")
+            (kept,) = [f for f in facts if f["number"] == 42]
+            self.assertEqual(kept["revision"], self.landed)
+        facts, source = self.aged_out({42})
+        self.assertEqual(source.viewed, [])
+        self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "open")
 
     def test_rebuilds_and_landing_commits_share_one_read_budget_across_rounds(self):
         listed = [self.merged(n) for n in (10, 11, 12)]
