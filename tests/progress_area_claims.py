@@ -7,6 +7,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -206,11 +207,11 @@ class ExchangeTests(unittest.TestCase):
         claim, script = self.choosing()
         claim.narrow("Alpha")
         script.calls.clear()
-        with patch.object(wu, "CLAIM_TTL_S", 0.15):
+        with patch.object(wu, "CLAIM_TTL_S", 3):  # whole seconds, as claim.sh's leases: renewed every second
             with claim.renewing():
-                time.sleep(0.2)
+                time.sleep(2.5)
             renewed = len(script.calls)
-            time.sleep(0.1)
+            time.sleep(1.2)
         self.assertGreaterEqual(renewed, 2)
         self.assertEqual(set(script.calls), {("renew", "progress-report/Alpha")})
         self.assertEqual(len(script.calls), renewed, "no renewal once the writer is done")
@@ -591,6 +592,53 @@ class NamespaceTests(unittest.TestCase):
         self.assertEqual(renewed, [True])
         self.assertEqual(json.loads(self.claim("read", "progress-report/Zeta").stdout)["detail"], report)  # renewed
 
+    def test_a_lease_renewed_once_its_whole_second_term_is_over_has_lapsed(self):
+        """claim.sh's lease runs from the whole second it was taken in (`date +%s`) for its term, and
+        peers count it as run out from that time on. A round taken at T+0.9 whose renewals failed
+        until T+term+0.2 holds a lease that peers stopped counting at T+term: it has lapsed, as has
+        one renewed or released at the very second its term ends."""
+        clock_dir = Path(self.env["CLAIM_GITDIR_BASE"]) / "clock"
+        clock_dir.mkdir(parents=True)
+        (clock_dir / "date").write_text('#!/bin/sh\ncat "$CLAIM_TEST_CLOCK"\n')  # claim.sh's only `date +%s`
+        (clock_dir / "date").chmod(0o755)
+        env = {
+            **self.env,
+            "PATH": f"{clock_dir}{os.pathsep}{os.environ['PATH']}",
+            "CLAIM_TEST_CLOCK": str(clock_dir / "now"),
+        }
+        start, ttl = 2_000_000_000, wu.CLAIM_TTL_S
+
+        def at(offset):
+            self.now = start + offset
+            (clock_dir / "now").write_text(f"{int(self.now)}\n")
+
+        with patch.dict(os.environ, env), patch.object(wu.time, "time", lambda: self.now):
+            with patch.dict(os.environ, {"TAUCETI_WORKER_ID": "worker-A"}):
+                at(0.9)
+                late = wu._ProgressClaim("author")
+                self.assertEqual(late.narrow("Eta", "progress/ccccccc-bbbbbbb/Eta"), 0)
+                at(0)
+                exact = wu._ProgressClaim("author")
+                self.assertEqual(exact.narrow("Theta"), 0)
+                at(0.5)
+                released = wu._ProgressClaim("author")
+                self.assertEqual(released.acquire("progress"), 0)
+            for area in ("Eta", "Theta"):
+                self.assertEqual(
+                    json.loads(self.claim("read", f"progress-report/{area}").stdout)["expires_at"], start + ttl
+                )
+            at(ttl + 0.1)
+            self.assertEqual(wu._ProgressClaim("author").written_by_account(), {}, "a peer counts neither")
+            with patch.dict(os.environ, {"TAUCETI_WORKER_ID": "worker-A"}):
+                at(ttl + 0.2)
+                self.assertTrue(late.renew())
+                self.assertFalse(late.kept(), "renewed after its term")
+                at(ttl)
+                self.assertTrue(exact.renew())
+                self.assertFalse(exact.kept(), "renewed at the second its term ends")
+                self.assertEqual(released.narrow("Iota"), 0)  # releases `progress` at that second
+                self.assertTrue(released.lapsed, "`progress` ran out under the plan")
+
     def test_a_claim_call_that_hangs_is_stopped_with_its_children(self):
         """A claim.sh call that outlasts its time, or that is cancelled (a renewal still running when
         the writer is done), is killed with the Git processes it started, and reads as an error."""
@@ -636,6 +684,103 @@ class NamespaceTests(unittest.TestCase):
             self.assertTrue(first.renew())
         with patch.dict(os.environ, {**self.env, "GIT_CONFIG_KEY_0": "url.file:///absent.git.insteadOf"}):
             self.assertEqual(wu._ProgressClaim().written_elsewhere(), [])
+
+
+# A progress round as the loop runs it: in a session of its own, ended by RoundContext's SIGTERM
+# handler. Its claim.sh call named by $HANG hangs, with a child, until something stops it.
+ROUND = """
+import signal, sys, time
+sys.path.insert(0, sys.argv[1])
+from tauceti_worker import work_units as wu
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+wu.CLAIM_SH, wu.me = sys.argv[2], lambda: "author"
+
+def writing(w, opts, claim):
+    open(sys.argv[3], "w").close()
+    time.sleep(60)
+
+wu._do_progress_inner = writing
+wu._do_progress_claimed(None, None)
+"""
+
+
+class TeardownTests(unittest.TestCase):
+    """A round torn down by the loop (kill_round_group, then reap_round_group) leaves no claim.sh
+    call running: one in flight when the round is killed, or one its cleanup started on SIGTERM."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.claim_sh = self.root / "claim.sh"
+        self.claim_sh.write_text(
+            "#!/usr/bin/env bash\n"
+            '[[ $1 == "$HANG" ]] && { sleep 60 & echo "$$ $!" > "$PIDS.tmp"; mv "$PIDS.tmp" "$PIDS"; wait; }\n'
+            "exit 0\n"
+        )
+        self.claim_sh.chmod(0o755)
+        self.pids, self.writing = self.root / "pids", self.root / "writing"
+
+    def wait_for(self, path):
+        deadline = time.monotonic() + 20
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(path.exists(), path.name)
+
+    def round(self, hang):
+        repo = str(Path(__file__).resolve().parent.parent)
+        p = subprocess.Popen(
+            [sys.executable, "-c", ROUND, repo, str(self.claim_sh), str(self.writing)],
+            env={**os.environ, "CLAIM_REPO": "fixture/claims", "HANG": hang, "PIDS": str(self.pids)},
+            start_new_session=True,  # as spawn_round
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        def stop():
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+
+        self.addCleanup(stop)
+        return p
+
+    def assert_stopped(self, teardown):
+        self.assertTrue(self.pids.exists(), f"{teardown}: the claim.sh call had started")
+        pids = [int(pid) for pid in self.pids.read_text().split()]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and any(alive(pid) for pid in pids):
+            time.sleep(0.05)
+        survivors = [pid for pid in pids if alive(pid)]
+        for pid in survivors:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        self.assertEqual(survivors, [], f"{teardown}: claim.sh and its child outlived the round")
+
+    def test_a_round_killed_during_a_claim_call_leaves_none_running(self):
+        from tauceti_worker.round import reap_round_group
+
+        p = self.round("acquire")
+        self.wait_for(self.pids)
+        os.killpg(p.pid, signal.SIGKILL)  # kill_round_group's last step, or the OOM killer
+        p.wait()
+        reap_round_group(p.pid)
+        self.assert_stopped("killed in `acquire`")
+
+    def test_a_release_that_outlasts_the_rounds_grace_is_stopped_with_the_round(self):
+        """kill_round_group's steps, each once the round has reached the point under test: SIGTERM
+        unwinds the round into claim.release(), which hangs past the grace, and the group is killed."""
+        from tauceti_worker.round import reap_round_group, signal_group
+
+        p = self.round("release")
+        self.wait_for(self.writing)
+        self.assertEqual(signal_group(p.pid, signal.SIGTERM), "sent")
+        self.wait_for(self.pids)
+        self.assertIsNone(p.poll(), "the round is in its release, within its grace")
+        self.assertEqual(signal_group(p.pid, signal.SIGKILL), "sent")
+        p.wait()
+        reap_round_group(p.pid)
+        self.assert_stopped("killed in the release its SIGTERM started")
 
 
 if __name__ == "__main__":

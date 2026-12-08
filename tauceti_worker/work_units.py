@@ -128,6 +128,7 @@ from .github import (
 from .github_state import enabled as github_state_enabled
 from .intentions import avoid_list
 from .paths import CLAIM_SH, HERE
+from .processes import owned_process
 from .quota import Quota, mirror_creds
 from .review_diagnostics import (
     clear_review_failure,
@@ -3258,34 +3259,29 @@ def _progress_report_branch(plan) -> str | None:
 
 
 def _claim_call(argv, *, env, timeout, text=False, cancel=None) -> subprocess.CompletedProcess:
-    """`argv` (one claim.sh call) run with its output captured, in a process group of its own.
+    """`argv` (one claim.sh call) run with its output captured, under the owner-pipe guardian
+    (processes.owned_process), outside the round's process group. The guardian stops claim.sh and
+    every Git child it left when the call ends, and when this process dies: a round killed during a
+    call, or after its grace while its cleanup releases a lease, leaves no claim.sh behind.
 
-    A call still running after `timeout` seconds, or once `cancel` is set, is killed with its whole
-    group, claim.sh's Git children too, and reads as exit 2: an error, which says nothing about who
-    holds the lease. A call `cancel` stopped before it began is not started."""
+    A call still running after `timeout` seconds, or once `cancel` is set, is stopped the same way
+    and reads as exit 2: an error, which says nothing about who holds the lease. A call `cancel`
+    stopped before it began is not started."""
+    empty = "" if text else b""
     if cancel is not None and cancel.is_set():
-        empty = "" if text else b""
         return subprocess.CompletedProcess(argv, 2, empty, empty)
-    proc = subprocess.Popen(
-        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=text, start_new_session=True
-    )
     deadline = time.monotonic() + timeout
-    try:
+    with owned_process(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=text) as proc:
         while True:
             left = max(0.0, deadline - time.monotonic())
             try:
                 out, err = proc.communicate(timeout=min(left, 0.1) if cancel is not None else left)
             except subprocess.TimeoutExpired:
                 if time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
-                    break
+                    break  # leaving owned_process stops the guardian, and with it the call
             else:
                 return subprocess.CompletedProcess(argv, proc.returncode, out, err)
-    finally:
-        if proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-    out, err = proc.communicate()
-    return subprocess.CompletedProcess(argv, 2, out, err)
+    return subprocess.CompletedProcess(argv, 2, empty, empty)
 
 
 class _ProgressClaim:
@@ -3306,8 +3302,9 @@ class _ProgressClaim:
         # The branch of the report each held `progress-report/<roadmap>` lease is for, which the
         # lease records: an open report of the roadmap on another window is another report.
         self.reports: dict[str, str] = {}
-        # The time each held lease certainly runs until (its term, counted from before claim.sh was
-        # asked), and whether one may have run out while held, when other rounds stopped counting it.
+        # The time each held lease certainly runs until (its term, counted from the whole second
+        # claim.sh was asked in), and whether one may have run out while held, when other rounds
+        # stopped counting it.
         self.until: dict[str, float] = {}
         self.lapsed = False
         self.stopping: threading.Event | None = None  # set once `renewing()` stops its renewals
@@ -3321,12 +3318,14 @@ class _ProgressClaim:
     def acquire(self, key: str) -> int:
         """claim.sh's verdict, asked every time. A lease in `held` is renewed, never taken anew: one
         that lapsed and is another worker's, or was that worker's and is released, is lost and dropped."""
-        asked = time.time()
+        # claim.sh's lease runs from the whole second (`date +%s`) it was asked in or later, and is
+        # over from its last second on, for peers as here: count from the whole second asked in.
+        asked = math.floor(time.time())
         rc = self._run("renew" if key in self.held else "acquire", key, str(CLAIM_TTL_S)).returncode
         if rc == 0:
             if key not in self.held:
                 self.held.append(key)
-            elif time.time() > self.until.get(key, math.inf):
+            elif time.time() >= self.until.get(key, math.inf):
                 self.lapsed = True  # renewed, but perhaps only after its term ran out
             self.until[key] = asked + CLAIM_TTL_S
         elif rc == 1 and key in self.held:
@@ -3350,7 +3349,7 @@ class _ProgressClaim:
 
     def release(self, keep: str | None = None) -> None:
         for key in [key for key in self.held if key != keep]:
-            if time.time() > self.until.pop(key, math.inf):
+            if time.time() >= self.until.pop(key, math.inf):
                 self.lapsed = True  # e.g. `progress` ran out under a long `plan`
             self._run("release", key)
             self.held.remove(key)
