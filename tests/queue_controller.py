@@ -5933,6 +5933,161 @@ class SprintMode(ControllerCase):
             self.controller.set_setting("sprint_label", " grh", "operator")
 
 
+class StalledEmergencyHead(ControllerCase):
+    """An emergency head whose repair only gives its task back is ejected as `gerat emergency-` and
+    `gerat r-` would eject it (docs/queue/escalation.md, "Ejecting a stalled emergency head"). Batch
+    1585 (TauCeti#54880) held the head for 26 hours on 8 and 9 Dec 2026 while its repair task 2165 was
+    released about 48 times as `agent_failed` without a submission."""
+
+    def setUp(self):
+        super().setUp()
+        self.github.ci_policy = lambda *_: ("fail", [{"kind": "compiler", "module": "M.lean", "message": "boom"}])
+        self.controller.set_setting("emergency_enabled", True, "t")
+        self.approve(101, {"A.lean": "a\n"})
+        self.assertTrue(self.controller.request_emergency(PROJECT, 101, "admin-worker", surface="test")["accepted"])
+        self.controller.tick()
+        self.github.complete_runs()
+        self.controller.handle_event("status", {"sha": self.github.runs[0].head_sha, "context": "build"})
+        self.controller.tick()
+        self.emergency = self.controller._head()
+        self.assertEqual(self.emergency["urgent"], 2)
+        self.assertEqual(self.controller._open_task(self.emergency)["kind"], "repair")
+
+    def release(self, reason="agent_failed", error="not acceptable"):
+        task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+        self.assertIsNotNone(task, "the task is still offered")
+        self.controller.release_task(task.task_id, task.claim_token, reason, error)
+        self.clock.advance(1200)  # task 2165's claims each ran an agent session of about 20 minutes
+        return task
+
+    def ejections(self):
+        return self.controller.store.journal_entries("stalled-head-eject")
+
+    def test_releases_without_a_submission_eject_the_head_as_emergency_minus_and_r_minus(self):
+        for _ in range(5):
+            task = self.release()
+        self.controller.tick()
+        self.assertEqual(self.ejections(), [])
+        self.release()
+        self.assertIsNone(self.controller.claim_task("repair-1", "admin-worker"), "held for the ejection")
+        self.approve(102, {"B.lean": "b\n"})
+        self.controller.tick()
+        [entry] = self.ejections()
+        self.assertEqual((entry["batch_id"], entry["detail"]["releases"]), (self.emergency["id"], 6))
+        self.assertEqual(self.controller.store.row("batches", {"id": self.emergency["id"]})["state"], "removed")
+        [ended] = self.controller.store.journal_entries("emergency-ended")
+        self.assertEqual(ended["detail"]["cause"], "stalled")
+        row = self.controller.input_for(PROJECT, 101)
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "unapproved"))
+        self.assertEqual(self.controller.store.row("tasks", {"id": task.task_id})["state"], "superseded")
+        [escalated] = [
+            e
+            for e in self.controller.store.journal_entries("escalated")
+            if e["detail"]["action"] == "stalled-head-ejected"
+        ]
+        kept = escalated["detail"]["kept"]
+        self.assertIn(f"refs/tauceti-queue/batches/{self.emergency['id']}/v{self.emergency['version']}", kept[0])
+        self.assertIsNotNone(
+            self.controller.store.row(
+                "outbox", {"key": f"notify:stalled-head-ejected:{self.emergency['id']}:{task.task_id}"}
+            )
+        )
+        comment = self.controller.store.row(
+            "outbox", {"kind": "comment", "key": f"stalled-head-ejected:{row['id']}:{self.emergency['id']}"}
+        )
+        self.assertIn(kept[0], json.loads(comment["payload"])["body"])
+        self.assertTrue(any("stalled-head-ejected" in a for a in self.controller.status()["alerts"]))
+        self.assertIsNone(self.controller._state("stalled_head_eject"))
+        self.controller.tick()
+        self.assertEqual(len(self.ejections()), 1, "once")
+        self.assertEqual(self.controller.input_for(PROJECT, 102)["state"], "inserted", "the queue moves on")
+
+    def test_a_submission_starts_the_count_again(self):
+        for _ in range(5):
+            self.release()
+        task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+        notes = {"repair_checkpoint": [{"kind": "lint", "module": "M.lean", "message": "x"}]}
+        self.controller.submit_task(task.task_id, task.claim_token, task.tip, json.dumps(notes), checkpoint=True)
+        self.clock.advance(1200)
+        for _ in range(5):
+            self.release()
+        self.controller.tick()
+        self.assertEqual(self.ejections(), [], "a repair that still submits is not ejected")
+        self.release()
+        self.controller.tick()
+        self.assertEqual(len(self.ejections()), 1)
+
+    def test_stops_inference_outages_and_superseded_claims_do_not_count(self):
+        for _ in range(4):
+            self.release(reason="worker-stopped", error="stopped")
+            self.release(reason="inference_unavailable", error="429")
+        self.clock.advance(4 * 3600)
+        self.controller.tick()
+        self.assertEqual(self.ejections(), [])
+
+    def test_hours_without_a_submission_eject_a_head_claimed_repeatedly(self):
+        self.controller.set_setting("stalled_head_eject_releases", 0, "t")
+        self.release()
+        self.release()
+        self.clock.advance(3 * 3600)
+        self.controller.tick()
+        self.assertEqual(self.ejections(), [], "given back only twice")
+        self.release()
+        self.controller.tick()
+        [entry] = self.ejections()
+        self.assertIn("no submission for", entry["detail"]["rule"])
+
+    def test_a_live_claim_is_waited_for(self):
+        self.controller.set_setting("stalled_head_eject_releases", 0, "t")
+        self.controller.set_setting("claim_ttl_seconds", 6 * 3600, "t")  # a long repair, renewed
+        for _ in range(3):
+            self.release()
+        task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+        self.clock.advance(3 * 3600)
+        reasons = self.controller.tick()
+        self.assertEqual(self.ejections(), [])
+        self.assertTrue(any("ejected once its claims end" in r for r in reasons), reasons)
+        self.controller.release_task(task.task_id, task.claim_token, "agent_failed", "not acceptable")
+        self.assertIsNone(self.controller.claim_task("repair-1", "admin-worker"), "not offered again")
+        self.controller.tick()
+        self.assertEqual(len(self.ejections()), 1)
+
+    def test_an_ejection_cut_short_is_finished_by_the_next_pass(self):
+        for _ in range(6):
+            self.release()
+        with mock.patch.object(self.controller, "_withdraw", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.controller.tick()
+        self.assertIsNotNone(self.controller._state("stalled_head_eject"))
+        self.assertEqual(self.controller.store.row("batches", {"id": self.emergency["id"]})["state"], "removed")
+        self.assertEqual(self.controller.input_for(PROJECT, 101)["state"], "waiting")
+        self.controller.tick()
+        self.assertEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+        self.assertIsNone(self.controller._state("stalled_head_eject"))
+        self.assertEqual(len(self.controller.store.journal_entries("emergency-ended")), 1)
+
+    def test_turned_off_nothing_is_ejected(self):
+        self.controller.set_setting("stalled_head_eject_releases", 0, "t")
+        self.controller.set_setting("stalled_head_eject_seconds", 0, "t")
+        for _ in range(8):
+            self.release()
+        self.clock.advance(6 * 3600)
+        self.controller.tick()
+        self.assertEqual(self.ejections(), [])
+
+
+class StalledOrdinaryHead(ControllerCase):
+    def test_an_ordinary_head_is_never_ejected(self):
+        head = self.failing_head()
+        for _ in range(8):
+            task = self.controller.claim_task("repair-1", "admin-worker")
+            self.controller.release_task(task.task_id, task.claim_token, "agent_failed", "not acceptable")
+            self.clock.advance(1800)
+        self.controller.tick()
+        self.assertEqual(self.controller.store.journal_entries("stalled-head-eject"), [])
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "head")
+
+
 class EditSummary(ControllerCase):
     def test_a_long_diff_is_capped_with_a_note_and_the_commit_link(self):
         self.github.ci_policy = lambda *_: ("fail", [{"kind": "compiler", "module": "Long.lean", "message": "boom"}])

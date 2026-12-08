@@ -342,6 +342,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # A head whose version, tip, base, CI attempt and open task have all stayed the same this long has
     # made no progress: one alert, and one message when it moves again. 0: off.
     "head_progress_alert_seconds": 10800,
+    # A stalled emergency head is ejected (docs/queue/escalation.md, "Ejecting a stalled emergency
+    # head"): when its open repair or rebase-conflict task has been given back this many times since its
+    # last submission (or its creation), or has gone this many seconds without a submission while given
+    # back at least `STALLED_HEAD_MIN_RELEASES` times, the controller ends the emergency batch and
+    # withdraws the PR's approval, as `gerat emergency-` and `gerat r-` would. 0 turns each rule off.
+    "stalled_head_eject_releases": 6,
+    "stalled_head_eject_seconds": 10800,
     # Staging is dispatched only on a base whose exact Lake revision map (or that of an ancestor with
     # the same build inputs) is published at this public endpoint, the one `pr-build.yml` reads
     # (`LAKE_CACHE_REVISION_ENDPOINT_PUBLIC`). Empty disables the requirement. A base found
@@ -412,6 +419,14 @@ HEAD_NO_PROGRESS_TEXT = repair_stall.HEAD_ALERT_TEXT
 # Releases that say nothing about the task: the worker was stopped, or inference was unavailable (the
 # inference hold covers that). They neither count toward nor break a run of identical releases.
 STALL_IGNORED_RELEASES = ("worker-stopped", "inference_unavailable", "prepared_clean")
+# Releases a stalled emergency head's ejection does not count: those above, and a claim the controller
+# itself released (`superseded`).
+STALLED_HEAD_UNCOUNTED = (*STALL_IGNORED_RELEASES, "superseded")
+# "Claimed repeatedly": the fewest counted releases the time rule of the ejection needs, so a head no
+# worker has tried (all workers down, inference unavailable) is never ejected by the clock alone.
+STALLED_HEAD_MIN_RELEASES = 3
+# The actor the ejection's journal entries and withdrawal name.
+STALLED_HEAD_ACTOR = "controller:stalled-head"
 # How many escalations the controller keeps for the status page.
 ESCALATIONS_KEPT = 50
 # The most CI findings a withdrawal or rejection comment quotes.
@@ -2397,7 +2412,10 @@ class Controller:
                 return None
             concurrency = int(self.setting("repair_concurrency"))
             claimable = [
-                pair for pair in self._claimable_tasks() if not self._stall_holds(pair[0], now, worker_revision)
+                pair
+                for pair in self._claimable_tasks()
+                if not self._stall_holds(pair[0], now, worker_revision)
+                and not self._stalled_head_holds(pair[0], pair[1], now)
             ]
             if not mixed_capable:
                 claimable = [
@@ -4498,6 +4516,7 @@ class Controller:
         forgejo_pr_build.run(self, now)
         for step in (
             self._supersede_stale_pre_rebase,
+            self._eject_stalled_head,
             self._emergency,
             self._seal,
             self._reconcile_head,
@@ -12268,6 +12287,193 @@ class Controller:
             )
         if state or head is not None:
             self._set_state("head_progress", None if head is None else {"fingerprint": fingerprint, "since": now})
+
+    # --- ejecting a stalled emergency head (docs/queue/escalation.md) -------------------------------
+
+    def _stalled_head(self, head: dict[str, Any] | None, now: float) -> dict[str, Any] | None:
+        """The evidence that emergency head `head` is stalled past the ejection thresholds, or None.
+
+        Only an emergency head is considered, and only its open `repair` or `rebase_conflict` task. Its
+        counted releases are the claims of that task made after its last submission's claim (any
+        submission, a checkpoint or a rejected result included; else since the task was created) and given back,
+        except as `STALLED_HEAD_UNCOUNTED`. It is stalled when they number
+        `stalled_head_eject_releases`, or when `stalled_head_eject_seconds` have passed since that
+        point with at least `STALLED_HEAD_MIN_RELEASES` of them. A task that submits starts again."""
+        if head is None or head["state"] != BATCH_HEAD or head["urgent"] != URGENT_EMERGENCY:
+            return None
+        limit = int(self.setting("stalled_head_eject_releases"))
+        seconds = int(self.setting("stalled_head_eject_seconds"))
+        if not limit and not seconds:
+            return None
+        task = self._open_task(head)
+        if task is None or task["kind"] not in (TASK_REPAIR, TASK_REBASE_CONFLICT):
+            return None
+        submitted = self.store.row("submissions", {"task_id": task["id"]}, order="id DESC")
+        since = max(task["created_at"], submitted["created_at"]) if submitted is not None else task["created_at"]
+        after = (submitted["claim_id"] or 0) if submitted is not None else 0
+        released = [
+            claim
+            for claim in self.store.rows("claims", {"task_id": task["id"]}, order="id")
+            if claim["id"] > after
+            and claim["released_at"] is not None
+            and claim["created_at"] >= since
+            and claim["release_reason"] not in STALLED_HEAD_UNCOUNTED
+        ]
+        count = len(released)
+        if limit and count >= limit:
+            rule = f"given back {count} times without a submission"
+        elif seconds and now - since >= seconds and count >= STALLED_HEAD_MIN_RELEASES:
+            rule = f"no submission for {repair_stall.duration(now - since)}, given back {count} times"
+        else:
+            return None
+        reasons = list(dict.fromkeys(claim["release_reason"] or "released" for claim in released))
+        return {"task": task, "since": since, "releases": count, "reasons": reasons[:5], "rule": rule}
+
+    def _stalled_head_holds(self, task: dict[str, Any], batch: dict[str, Any], now: float) -> bool:
+        """A stalled emergency head's task is not offered again: the next pass ejects the head once no
+        claim of it remains (`_eject_stalled_head`)."""
+        if batch["urgent"] != URGENT_EMERGENCY or batch["state"] != BATCH_HEAD:
+            return False
+        found = self._stalled_head(batch, now)
+        return found is not None and found["task"]["id"] == task["id"]
+
+    def _eject_stalled_head(self, now: float) -> None:
+        """Take a stalled emergency head out of the queue, as an operator's `gerat emergency-` and
+        `gerat r-` on its PR would (docs/queue/escalation.md, "Ejecting a stalled emergency head").
+
+        The queue otherwise repairs a failing head however long that takes; an emergency batch is the
+        one admin-forced PR at the head, and a repair of it that only gives the task back holds every PR
+        behind it. Batch 1585 (TauCeti#54880) held the head for 26 hours on 8 and 9 Dec 2026 while its
+        repair task 2165 was given back about 48 times without a submission.
+
+        Waits while a claim of the head is live (the task is no longer offered meanwhile) and while the
+        head is about to land. The ejection is recorded first (`state:stalled_head_eject`), so a crash
+        part-way is finished by the next pass: the emergency batch ends (`_end_emergency`, cause
+        `stalled`), the PR's approval is withdrawn (`_withdraw`, as `r-`), and one escalation (status
+        alert and direct message) and one PR comment name the batch, the task and the refs that keep
+        its repair work."""
+        pending = self._state("stalled_head_eject")
+        if pending:
+            self._finish_stalled_head_eject(pending, now)
+            return
+        head = self._head()
+        found = self._stalled_head(head, now)
+        if found is None:
+            return
+        assert head is not None
+        task = found["task"]
+        if self._active_claims(head["id"]):
+            self._reasons.append(
+                f"emergency head {head['id']} is stalled ({found['rule']}); ejected once its claims end"
+            )
+            return
+        attempt = self._current_attempt(head)
+        promoting = self.store.query(
+            "SELECT 1 FROM outbox WHERE kind='promote' AND state='pending' AND key LIKE ? LIMIT 1",
+            (f"promote:{head['id']}:%",),
+        )
+        if promoting or (attempt is not None and attempt["outcome"] == OUTCOME_PASS):
+            return
+        input_id = self._emergency_input(head)
+        row = self.store.row("inputs", {"id": input_id}) if input_id is not None else None
+        kept = [f"{self.batch_ref(head['id'], head['version'])} at {head['tip']}"]
+        kept += [
+            f"{submission['retained_ref']} at {submission['tip']}"
+            for submission in self.store.rows("submissions", {"task_id": task["id"]}, order="id DESC", limit=4)
+            if submission["retained_ref"]
+        ]
+        record = {
+            "batch_id": head["id"],
+            "version": head["version"],
+            "task_id": task["id"],
+            "kind": task["kind"],
+            "input_id": input_id,
+            "since": found["since"],
+            "releases": found["releases"],
+            "reasons": found["reasons"],
+            "rule": found["rule"],
+            "kept": kept,
+            "at": now,
+        }
+        with self.store.transaction():
+            self._set_state("stalled_head_eject", record)
+            self.store.journal(
+                now,
+                "stalled-head-eject",
+                head["id"],
+                number=row["number"] if row is not None else None,
+                task_kind=task["kind"],
+                **{k: v for k, v in record.items() if k not in ("batch_id", "at", "kind")},
+            )
+        self._finish_stalled_head_eject(record, now)
+
+    def _finish_stalled_head_eject(self, pending: dict[str, Any], now: float) -> None:
+        """The recorded ejection's steps, each a no-op once done."""
+        batch = self.store.row("batches", {"id": pending["batch_id"]})
+        if batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD) and batch["urgent"] == URGENT_EMERGENCY:
+            self._end_emergency(batch, "stalled", now, actor=STALLED_HEAD_ACTOR)
+        row = self.store.row("inputs", {"id": pending["input_id"]}) if pending.get("input_id") is not None else None
+        withdrawal: dict[str, Any] = {"withdrawn": False, "reason": "no-input"}
+        if row is not None:
+            number = row["number"]
+            repo = (
+                self.mixed.profile.forgejo.repository.key
+                if isinstance(number, SourceNumber) and self.mixed is not None
+                else self.repository
+            )
+            withdrawal = self._withdraw(repo, number, "unapproved", STALLED_HEAD_ACTOR, remove_member=True)
+        head = batch or {"id": pending["batch_id"], "version": pending["version"]}
+        if withdrawal.get("withdrawn") or (
+            # Withdrawn by this ejection in a pass cut short before its record.
+            row is not None and row["state"] == INPUT_CANCELLED and row["reason"] == "unapproved"
+        ):
+            outcome = "its approval was withdrawn as `r-` would; a new `r+` brings it back"
+        elif withdrawal.get("reason") == "not-waiting":
+            outcome = "it was no longer approved"
+        else:
+            outcome = f"its approval could not be withdrawn ({withdrawal.get('why') or withdrawal.get('reason')})"
+        with self.store.transaction():
+            self._record_escalation(
+                "stalled-head-ejected",
+                head,
+                now,
+                cause=(
+                    f"emergency head batch {pending['batch_id']}: {pending['kind']} task {pending['task_id']} "
+                    f"{pending['rule']} (since {repair_stall.clock(pending['since'])}; releases: "
+                    f"{', '.join(pending['reasons']) or 'none'})"
+                ),
+                detail=(
+                    f"ended the emergency batch as `gerat emergency-` would; for PR {self._stalled_head_pr(row)}, "
+                    f"{outcome}; the repair work is kept in the refs below"
+                ),
+                lines=pending["kept"],
+                key=f"stalled-head-ejected:{pending['batch_id']}:{pending['task_id']}",
+                extra={"task_id": pending["task_id"], "withdrawal": withdrawal.get("reason"), "kept": pending["kept"]},
+            )
+            self._count("stalled_head_ejections")
+            if row is not None and self.setting("publication_enabled"):
+                marker = f"<!-- {COMMENT_MARKER} stalled-head-ejected:{self._source_pr(row['number'])}:{pending['batch_id']} -->"
+                body = "\n".join(
+                    [
+                        f"The queue took this PR out of the emergency lane: its batch {pending['batch_id']} was "
+                        f"the head and its {pending['kind'].replace('_', ' ')} task {pending['task_id']} was "
+                        f"{pending['rule']}, which held every PR behind it.",
+                        "",
+                        f"For this PR, {outcome}. The repair work so far is kept in these refs:",
+                        "",
+                        *(f"- `{line}`" for line in pending["kept"]),
+                    ]
+                )
+                self._enqueue(
+                    "comment",
+                    f"stalled-head-ejected:{row['id']}:{pending['batch_id']}",
+                    {"number": row["number"], "body": body + "\n\n" + marker, "marker": marker},
+                )
+            self._set_state("stalled_head_eject", None)
+        self._reasons.append(f"ejected stalled emergency head {pending['batch_id']} ({pending['rule']})")
+
+    def _stalled_head_pr(self, row: dict[str, Any] | None) -> str:
+        return self._source_pr(row["number"]) if row is not None else "unknown"
 
     def _head_stage(self, head: dict[str, Any]) -> str:
         task = self._open_task(head)
