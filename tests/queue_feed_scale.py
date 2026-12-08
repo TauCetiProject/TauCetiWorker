@@ -5,9 +5,8 @@ Production's ledger holds tens of thousands of inputs, almost all of them landed
 ago, and the feeds report a handful of active batches. Covered: the feeds read only the inputs and
 batches of the members they report and filter `scope_approvals` in SQL, and their documents are
 identical to those of the source before that change (tests/fixtures/feeds_full_read.py), which read
-every input and batch; and the HTTP feed cache
-serves one computation to a burst of identical requests, recomputes after any committed write, and
-never serves a document older than its window.
+every input and batch; the id reads use primary-key lookups on an unanalyzed ledger; and a member
+whose input id is no integer reports no input, as before.
 
 `python tests/queue_feed_scale.py --benchmark [--inputs N]` builds a ledger of N inputs (default
 40000), checks both sources give the same documents over it, and prints the best of three times of
@@ -23,7 +22,6 @@ import pathlib
 import random
 import sys
 import tempfile
-import threading
 import time
 import unittest
 
@@ -189,13 +187,14 @@ def build_ledger(root, *, inputs: int, seed: int = 11):
 def queries(controller):
     """The feed requests production serves, as (name, generator) pairs over a source."""
     active = [r["id"] for r in controller.store.rows("batches", {"state": ["open", "head"]}, order="id")]
-    landed = controller.store.row("batches", {"state": "landed"}, order="id DESC")["id"]
+    landed = controller.store.row("batches", {"state": "landed"}, order="id DESC")
     out = [
         ("active-batches", lambda s: feeds.observation_feed(s, TAUCETI, "main", now=1000.0)),
         ("candidates", lambda s: feeds.candidates_feed(s, TAUCETI, "main")),
         ("candidates promoted", lambda s: feeds.candidates_feed(s, TAUCETI, "main", promoted=True)),
-        ("candidates batch", lambda s: feeds.candidates_feed(s, TAUCETI, "main", landed)),
     ]
+    if landed is not None:
+        out.append(("candidates batch", lambda s: feeds.candidates_feed(s, TAUCETI, "main", landed["id"])))
     for batch in active:
         out.append(
             (
@@ -266,103 +265,72 @@ class SameDocuments(unittest.TestCase):
         self.assertLess(sum(reads), total // 2, reads)
 
 
-class FeedCacheBehaviour(unittest.TestCase):
-    def setUp(self):
-        from tauceti_queue import fakes, server
+def vm_steps(connection, sql) -> int:
+    """The SQLite virtual machine instructions `sql` takes to run to completion."""
+    steps = [0]
 
-        self.server = server
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.controller, self.github, _repo, _clock = fakes.make_controller(tmp.name)
-        self.addCleanup(self.controller.store.close)
-        self.now = [100.0]
-        self.cache = server.FeedCache(self.controller.store.path, ttl=2.0, clock=lambda: self.now[0])
-        self.addCleanup(self.cache.close)
-        self.calls = 0
+    def count():
+        steps[0] += 1
+        return 0
 
-    def compute(self):
-        self.calls += 1
-        return {"call": self.calls}
+    connection.set_progress_handler(count, 1)
+    try:
+        connection.execute(sql).fetchall()
+    finally:
+        connection.set_progress_handler(None, 1)
+    return steps[0]
 
-    def test_a_repeat_within_the_window_with_no_write_is_served_from_the_cache(self):
-        self.assertEqual(self.cache.get("k", self.compute), {"call": 1})
-        self.now[0] += 1.9
-        self.assertEqual(self.cache.get("k", self.compute), {"call": 1})
-        self.assertEqual(self.cache.get("other", self.compute), {"call": 2})
 
-    def test_a_document_is_never_older_than_the_window(self):
-        self.cache.get("k", self.compute)
-        self.now[0] += 2.0
-        self.assertEqual(self.cache.get("k", self.compute), {"call": 2})
+class QueryPlans(unittest.TestCase):
+    """The id reads on a ledger SQLite has no statistics for (production never runs ANALYZE)."""
 
-    def test_any_committed_write_recomputes(self):
-        self.cache.get("k", self.compute)
-        self.controller.store.set_setting("anything", 1, "test")
-        self.assertEqual(self.cache.get("k", self.compute), {"call": 2})
-        self.assertEqual(self.cache.get("k", self.compute), {"call": 2})
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.controller = build_ledger(cls.tmp.name, inputs=12000)
 
-    def test_a_failed_computation_is_not_cached(self):
-        def fail():
-            raise ValueError("no")
+    @classmethod
+    def tearDownClass(cls):
+        cls.controller.store.close()
+        cls.tmp.cleanup()
 
-        with self.assertRaises(ValueError):
-            self.cache.get("k", fail)
-        self.assertEqual(self.cache.get("k", self.compute), {"call": 1})
+    def test_id_reads_look_rows_up_by_primary_key(self):
+        connection = self.controller.store._connection
+        self.assertIsNone(connection.execute("SELECT name FROM sqlite_master WHERE name = 'sqlite_stat1'").fetchone())
+        statements = []
+        source = feeds.ControllerFeedSource(self.controller)
+        with feeds.read_snapshot(source) as snapshot:
+            snapshot.store._connection.set_trace_callback(statements.append)
+            for _name, generate in queries(self.controller):
+                generate(snapshot)
+            snapshot.store._connection.set_trace_callback(None)
+        lookups = [sql for sql in statements if " id IN (" in sql and ("FROM inputs" in sql or "FROM batches" in sql)]
+        self.assertGreaterEqual(sum("FROM inputs" in sql for sql in lookups), 10)
+        for sql in lookups:
+            plan = " ".join(row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + sql))
+            self.assertIn("INTEGER PRIMARY KEY", plan, sql[:80])
+            # About 22,000 virtual machine steps for 500 primary-key lookups; a scan of the
+            # repository's `inputs_state` range costs some 140,000 on this ledger (400,000 at 40,000 inputs).
+            self.assertLess(vm_steps(connection, sql), 60_000, (plan, sql[:80]))
 
-    def test_a_burst_of_identical_requests_computes_once(self):
-        started = threading.Event()
-        release = threading.Event()
 
-        def slow():
-            started.set()
-            release.wait(5)
-            return self.compute()
+class UnusualMemberRows(unittest.TestCase):
+    def test_a_member_whose_input_id_is_no_integer_reports_no_input(self):
+        from tauceti_queue import fakes
 
-        results = []
-        threads = [threading.Thread(target=lambda: results.append(self.cache.get("k", slow))) for _ in range(8)]
-        threads[0].start()
-        started.wait(5)
-        for thread in threads[1:]:
-            thread.start()
-        release.set()
-        for thread in threads:
-            thread.join(5)
-        self.assertEqual(results, [{"call": 1}] * 8)
-        self.assertEqual(self.calls, 1)
-
-    def test_an_in_memory_store_is_never_cached(self):
-        cache = self.server.FeedCache(":memory:", ttl=2.0, clock=lambda: self.now[0])
-        self.assertEqual(cache.get("k", self.compute), {"call": 1})
-        self.assertEqual(cache.get("k", self.compute), {"call": 2})
-
-    def test_http_feed_sees_a_write_made_just_before_the_request(self):
-        import http.client
-
-        from queue_server import FakeAdapter
-
-        config = self.server.ServerConfig(
-            webhook_secret=b"test", repositories={1: TAUCETI}, adapter=FakeAdapter(), host="127.0.0.1", port=0
-        )
-        srv = self.server.create_server(self.controller, config)
-        self.server.serve_in_thread(srv)
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-
-        def fetch():
-            connection = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
-            connection.request("GET", "/repositories/1/active-batches?base=main")
-            response = connection.getresponse()
-            body = json.loads(response.read())
-            connection.close()
-            return body
-
-        first = fetch()
-        self.assertEqual(first["batch_ids"], [])
-        self.assertEqual(fetch(), first)
-        head = self.github.create_pr(101, {"A.lean": "a\n"})
-        self.controller.approve(TAUCETI, 101, head, "reviewer")
-        self.controller.tick()
-        self.assertTrue(fetch()["batch_ids"])
+        with tempfile.TemporaryDirectory() as tmp:
+            controller, github, _repo, _clock = fakes.make_controller(tmp)
+            self.addCleanup(controller.store.close)
+            head = github.create_pr(101, {"A.lean": "a\n"})
+            controller.approve(TAUCETI, 101, head, "reviewer")
+            controller.tick()
+            member = controller.store.row("members", {"number": 101})
+            controller.store.update("members", {"id": member["id"]}, input_id="not-a-number")
+            before = documents(FullReadSource, controller)
+            after = documents(feeds.ControllerFeedSource, controller)
+            self.assertEqual(after, before)
+            admissions = json.loads(after["candidates"])["admissions"]
+            self.assertEqual([a["snapshot"]["reviewer"] for a in admissions], [""])
 
 
 class Benchmark:

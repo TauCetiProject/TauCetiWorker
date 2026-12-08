@@ -55,7 +55,6 @@ import json
 import logging
 import pathlib
 import re
-import sqlite3
 import sys
 import threading
 import time
@@ -299,97 +298,30 @@ class NativeBearerAuth:
         return self.authority.authenticate(token)
 
 
-# How long one computed feed document answers identical feed requests while the ledger is unchanged,
-# and how long one `/statistics` snapshot answers every request (`ResponseCache`).
-FEED_CACHE_SECONDS = 2.0
+# How long one `/statistics` snapshot answers every request (`StatisticsCache`).
 STATISTICS_CACHE_SECONDS = 30.0
 
 
-class ResponseCache:
-    """Answers that one computation serves to every identical request for `ttl` seconds.
+class StatisticsCache:
+    """One `/statistics` snapshot for every request within `ttl` seconds of its computation.
 
-    A burst of identical requests computes once: the first holds the key's lock while it computes
-    and the rest wait for it and take its answer (single flight). An answer is reused only while it
-    is younger than `ttl`, measured from before its computation began, and, when `version` is given,
-    only while `version()` returns what it returned just before that computation. A failed
-    computation is not kept. Different keys compute concurrently."""
+    The snapshot reads every landed batch and CI attempt; a burst of requests computes it once, the
+    rest waiting on the lock for that answer. A failed computation is not kept."""
 
-    def __init__(
-        self,
-        *,
-        ttl: float,
-        version: Callable[[], object] | None = None,
-        clock: Callable[[], float] = time.monotonic,
-        limit: int = 64,
-    ) -> None:
+    def __init__(self, *, ttl: float = STATISTICS_CACHE_SECONDS, clock: Callable[[], float] = time.monotonic):
         self.ttl = ttl
-        self.version = version
         self.clock = clock
-        self.limit = limit
         self._lock = threading.Lock()
-        self._flights: dict[object, threading.Lock] = {}
-        self._answers: dict[object, tuple[object, float, object]] = {}
+        self._answer: tuple[float, object] | None = None
 
-    def get(self, key, compute: Callable[[], object]):
+    def get(self, compute: Callable[[], object]):
         with self._lock:
-            flight = self._flights.setdefault(key, threading.Lock())
-        with flight:
-            version = self.version() if self.version is not None else None
             now = self.clock()
-            with self._lock:
-                kept = self._answers.get(key)
-            if kept is not None and kept[0] == version and 0 <= now - kept[1] < self.ttl:
-                return kept[2]
+            if self._answer is not None and 0 <= now - self._answer[0] < self.ttl:
+                return self._answer[1]
             value = compute()
-            with self._lock:
-                self._answers[key] = (version, now, value)
-                while len(self._answers) > self.limit:
-                    oldest = min(self._answers, key=lambda k: self._answers[k][1])
-                    del self._answers[oldest]
-                if len(self._flights) > 4 * self.limit:
-                    for idle in [
-                        k for k, lock in self._flights.items() if k not in self._answers and not lock.locked()
-                    ]:
-                        del self._flights[idle]
+            self._answer = (now, value)
             return value
-
-
-class FeedCache(ResponseCache):
-    """The feed documents' `ResponseCache`, keyed on the request and the ledger's `PRAGMA data_version`.
-
-    `data_version` is read on a connection of this cache's own, so it changes whenever any other
-    connection (the controller's, another process's) commits. A request therefore never gets a
-    document computed before a commit it follows, whatever the window; within the window it can
-    only differ from a fresh one in `handoff.observed_at` (the time its computation began) and in
-    what the controller holds outside the ledger (the canonical branch's tip that an attestation is
-    checked against). An in-memory ledger has no second connection, so nothing is cached for it."""
-
-    def __init__(self, path, *, ttl: float = FEED_CACHE_SECONDS, clock: Callable[[], float] = time.monotonic) -> None:
-        self._connection = None
-        self._connection_lock = threading.Lock()
-        if path is not None and str(path) != ":memory:":
-            self._connection = sqlite3.connect(
-                "file:" + urllib.parse.quote(str(path)) + "?mode=ro",
-                uri=True,
-                isolation_level=None,
-                check_same_thread=False,
-            )
-        super().__init__(ttl=ttl, version=self._data_version, clock=clock)
-
-    def _data_version(self) -> int:
-        with self._connection_lock:
-            return int(self._connection.execute("PRAGMA data_version").fetchone()[0])
-
-    def get(self, key, compute: Callable[[], object]):
-        if self._connection is None:
-            return compute()
-        return super().get(key, compute)
-
-    def close(self) -> None:
-        with self._connection_lock:
-            if self._connection is not None:
-                self._connection.close()
-                self._connection = None
 
 
 def _accepts_wait(callable_: Callable[..., object]) -> bool:
@@ -489,8 +421,7 @@ class QueueHTTPServer(ThreadingHTTPServer):
                 **({"source_url": config.bump_push_source_url} if config.bump_push_source_url else {}),
             )
         self._revalidator_stop = threading.Event()
-        self.feed_cache = FeedCache(getattr(getattr(controller, "store", None), "path", None))
-        self.statistics_cache = ResponseCache(ttl=STATISTICS_CACHE_SECONDS)
+        self.statistics_cache = StatisticsCache()
 
     def handle_error(self, request, client_address) -> None:
         """A client that hangs up before its reply is written is one log line, not a traceback."""
@@ -499,10 +430,6 @@ class QueueHTTPServer(ThreadingHTTPServer):
             log.info("client %s disconnected before its reply was written (%s)", client_address, type(error).__name__)
             return
         super().handle_error(request, client_address)
-
-    def server_close(self) -> None:
-        super().server_close()
-        self.feed_cache.close()
 
     def identity_caches(self) -> list[StaleCache]:
         """The caches of GitHub's answers about callers: bearer identities, the server's admin
@@ -967,7 +894,7 @@ class Handler(BaseHTTPRequestHandler):
             )
 
         cache = getattr(self.server, "statistics_cache", None)
-        return compute() if cache is None else cache.get("statistics", compute)
+        return compute() if cache is None else cache.get(compute)
 
     def _landings(self, query: dict) -> dict:
         from .statistics import landings
@@ -1018,20 +945,10 @@ class Handler(BaseHTTPRequestHandler):
     def _feed(self, which: str, repo: str, query: dict, *, source=None) -> dict:
         if source is None:
             source = feeds.feed_source(self.server.controller)
+        with feeds.read_snapshot(source) as snapshot:
+            return self._feed_document(which, repo, query, source=snapshot)
 
-        def compute() -> dict:
-            with feeds.read_snapshot(source) as snapshot:
-                return self._feed_document(which, repo, query, source=snapshot)
-
-        cache = getattr(self.server, "feed_cache", None)
-        if cache is None or not isinstance(source, feeds.ControllerFeedSource):
-            return compute()
-        base, batch_id, promoted = self._feed_query(repo, query, source=source)
-        return cache.get((which, repo, base, batch_id, promoted and which == "candidates"), compute)
-
-    @staticmethod
-    def _feed_query(repo: str, query: dict, *, source) -> tuple[str, int | None, bool]:
-        """The request's base branch, `batch_id` and `promoted` flag, as the feeds read them."""
+    def _feed_document(self, which: str, repo: str, query: dict, *, source) -> dict:
         base = (query.get("base") or [None])[0]
         if not base:
             canonical = getattr(source, "canonical_branch", None)
@@ -1040,12 +957,9 @@ class Handler(BaseHTTPRequestHandler):
         raw_batch = (query.get("batch_id") or [""])[0]
         if re.fullmatch(r"[1-9]\d*", raw_batch):
             batch_id = int(raw_batch)
-        return base, batch_id, (query.get("promoted") or [""])[0] == "true"
-
-    def _feed_document(self, which: str, repo: str, query: dict, *, source) -> dict:
-        base, batch_id, promoted = self._feed_query(repo, query, source=source)
         if which == "active-batches":
             return feeds.observation_feed(source, repo, base, batch_id, now=self.server.config.clock())
+        promoted = (query.get("promoted") or [""])[0] == "true"
         return feeds.candidates_feed(source, repo, base, batch_id, promoted=promoted)
 
     def _webhook(self) -> None:

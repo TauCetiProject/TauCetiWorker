@@ -627,8 +627,19 @@ def feed_source(controller) -> FeedSource:
 BATCH_STATES = {"open": "waiting", "head": "waiting", "landed": "ok", "removed": "canceled"}
 # The input states whose admin approval the observation feed reports in `scope_approvals`.
 SCOPE_STATES = ("waiting", "reserved", "inserted")
-# Input ids per `id IN (...)` read, well under SQLite's bound-parameter limit.
+# Ids per `id IN (...)` read, well under SQLite's bound-parameter limit.
 INPUT_CHUNK = 500
+
+
+def _ids(values) -> list[int]:
+    """The distinct integer ids among `values`, sorted; a value that is no integer names no row."""
+    out = set()
+    for value in values:
+        try:
+            out.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    return sorted(out)
 
 
 def _micro(seconds) -> int:
@@ -682,25 +693,29 @@ class ControllerFeedSource:
         by every read of the request; over the live store each read starts afresh."""
         return self._inputs_cache if self._store is not None else {}
 
+    def _by_id(self, table: str, ids: list[int]) -> dict[int, dict]:
+        """This repository's rows of `table` with `ids`, `INPUT_CHUNK` ids per statement.
+
+        The statement names only the ids, so SQLite looks each one up by its primary key; with the
+        repository in it too, an unanalyzed ledger plans a scan of the repository's `inputs_state`
+        index range (every input) for each chunk. The repository is checked here instead."""
+        found = {}
+        for start in range(0, len(ids), INPUT_CHUNK):
+            for row in self.store.rows(table, {"id": ids[start : start + INPUT_CHUNK]}):
+                if row["repository"] == self.controller.repository:
+                    found[row["id"]] = row
+        return found
+
     def _load_inputs(self, ids, inputs: dict[int, dict | None]) -> dict[int, dict | None]:
-        """Read into `inputs` the rows of `ids` it lacks, `INPUT_CHUNK` ids per statement."""
-        missing = sorted({int(i) for i in ids if i is not None} - inputs.keys())
-        for start in range(0, len(missing), INPUT_CHUNK):
-            chunk = missing[start : start + INPUT_CHUNK]
-            inputs.update(dict.fromkeys(chunk))
-            for row in self.store.rows("inputs", {"repository": self.controller.repository, "id": chunk}):
-                inputs[row["id"]] = row
+        """Read into `inputs` the rows of `ids` it lacks (None for an id with no input here)."""
+        missing = [i for i in _ids(ids) if i not in inputs]
+        inputs.update(dict.fromkeys(missing))
+        inputs.update(self._by_id("inputs", missing))
         return inputs
 
     def _batches(self, ids) -> dict[int, dict]:
-        """This repository's batch rows of `ids`, by id, `INPUT_CHUNK` ids per statement."""
-        where = {"repository": self.controller.repository}
-        wanted = sorted({int(i) for i in ids if i is not None})
-        found = {}
-        for start in range(0, len(wanted), INPUT_CHUNK):
-            chunk = wanted[start : start + INPUT_CHUNK]
-            found.update((row["id"], row) for row in self.store.rows("batches", {**where, "id": chunk}, order="id"))
-        return found
+        """This repository's batch rows of `ids`, by id."""
+        return self._by_id("batches", _ids(ids))
 
     def _member_view(self, member: dict, inputs: dict[int, dict]) -> MemberView:
         source = inputs.get(member["input_id"]) or {}

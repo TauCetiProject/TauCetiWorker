@@ -100,7 +100,7 @@ class Statistics(ControllerCase):
             controller=self.controller,
             source_authority=None,
             config=SimpleNamespace(repositories={1: PROJECT}, clock=self.clock),
-            statistics_cache=server.ResponseCache(ttl=server.STATISTICS_CACHE_SECONDS, clock=lambda: now[0]),
+            statistics_cache=server.StatisticsCache(clock=lambda: now[0]),
         )
         self.assertEqual(handler._statistics()["windows"][0]["landed_prs"], 0)
         self.land()
