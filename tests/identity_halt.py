@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 import urllib.error
@@ -26,6 +27,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from tauceti_worker import cli, github, identity, loop
+from tauceti_worker import round as rounds_module
 from tauceti_worker import worker_manager as wm
 from tauceti_worker.config import AuthenticationWait, Die, Halted
 from tauceti_worker.constants import EX_AUTH_WAIT, EX_HALTED
@@ -491,6 +493,43 @@ class IdentityHaltTests(unittest.TestCase):
         rc, rounds, paused, states = self.run_loop(round_child)
         self.assertEqual((rc, rounds, paused), (EX_HALTED, 2, True))
         self.assertIn("backoff", states)
+
+    def test_loop_stops_on_a_halt_its_round_could_not_record(self):
+        # A full state filesystem, as far as the record is concerned: its directory cannot be made.
+        self.halt.parent.parent.mkdir(parents=True)
+        self.halt.parent.write_text("not a directory")
+        self.answer("bob")
+
+        def round_child(argv):
+            if self.requests():
+                raise KeyboardInterrupt  # The loop is asking GitHub again; stop it here.
+            return rounds_module.run_round_subprocess(argv)
+
+        # The real round child; its process-group sweep sleeps, so the loop's pauses show only in its states.
+        rc, rounds, _paused, states = self.run_loop(round_child, "--github-account", "alice")
+        self.assertEqual((rc, rounds), (EX_HALTED, 1))
+        self.assertNotIn("backoff", states)
+        self.assertFalse(self.halt.exists())
+        self.assertEqual(self.requests(), 1)
+
+    def test_only_the_round_itself_can_report_a_halt(self):
+        # The round's children, an agent among them, inherit neither the variable nor the descriptor,
+        # even when handed the descriptor's number and run without closing descriptors.
+        child = textwrap.dedent(
+            """
+            import json, os, subprocess, sys
+            from tauceti_worker import identity
+            fd = os.environ[identity.HALT_CHANNEL]
+            identity.take_halt_channel()
+            assert identity.HALT_CHANNEL not in os.environ
+            verdict = json.dumps({"reason": "github:identity-mismatch", "detail": "agent"})
+            agent = f"printf '%s' '{verdict}' >&{fd}"
+            subprocess.run(["sh", "-c", agent], close_fds=False, stderr=subprocess.DEVNULL)
+            sys.exit(84)
+            """
+        )
+        with patch.object(rounds_module, "self_argv", return_value=[sys.executable, "-c", child]):
+            self.assertEqual(rounds_module.run_round_subprocess([]), EX_HALTED)
 
     def test_loop_waits_for_a_rejected_credential_then_resumes(self):
         github.pin_github_account("alice")

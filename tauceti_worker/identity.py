@@ -8,11 +8,17 @@ written here stops every later start under the same worker id until a person has
 A rejected credential (HTTP 401, or any Forgejo 403, which cannot be told apart from a missing token
 scope) raises `AuthenticationWait` instead: `await_credentials` rechecks with backoff and resumes the
 worker once the forge accepts a credential, with nothing to clear.
+
+A loop's round also sends its halt to the loop over a pipe (`HALT_CHANNEL`), so the loop stops on the
+verdict itself even when the record could not be written.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
+import stat
 import time
 from pathlib import Path
 
@@ -24,6 +30,10 @@ IDENTITY_MISMATCH = "identity-mismatch"
 INVALID_CREDENTIALS = "invalid-credentials"
 ACCOUNT_HALT = "account-halt"
 FORBIDDEN = "forbidden"
+
+# The descriptor of the pipe a loop passes its round for a halt verdict (see `send_halt`).
+HALT_CHANNEL = "TAUCETI_HALT_FD"
+_halt_channel: int | None = None
 
 
 def halt_file() -> Path | None:
@@ -45,6 +55,46 @@ def write_halt(path: Path | None, halt: Halted) -> None:
         atomic_json(path, record)
     except OSError as error:
         log(f"could not record the halt at {path}: {error}")
+
+
+def take_halt_channel() -> None:
+    """In a loop's round, keep the pipe the loop passed for a halt verdict.
+
+    The variable is removed and the descriptor made non-inheritable, so the round's own children, an
+    agent among them, can neither write to the pipe nor take an unrelated descriptor for it.
+    """
+    global _halt_channel
+    raw = os.environ.pop(HALT_CHANNEL, None)
+    if raw is None:
+        return
+    try:
+        fd = int(raw)
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return
+        os.set_inheritable(fd, False)
+    except (ValueError, OSError):
+        return
+    _halt_channel = fd
+
+
+def send_halt(halt: Halted) -> None:
+    """Tell the loop running this round that it halted, whether or not the record could be written."""
+    if _halt_channel is None:
+        return
+    # One write well under PIPE_BUF, so the loop reads all of it or nothing.
+    verdict = {"reason": halt.reason, "detail": str(halt)[:2000]}
+    with contextlib.suppress(OSError):
+        os.write(_halt_channel, json.dumps(verdict).encode())
+
+
+def receive_halt(fd: int) -> Halted | None:
+    """The halt a finished round sent on `fd`, or None if it sent none. Never waits."""
+    os.set_blocking(fd, False)
+    try:
+        verdict = json.loads(os.read(fd, 8192))
+        return Halted(str(verdict["reason"]), str(verdict["detail"]))
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
 
 
 def refuse_if_halted(path: Path | None) -> None:

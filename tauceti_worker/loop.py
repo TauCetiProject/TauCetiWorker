@@ -14,7 +14,7 @@ import time
 from .agents import resolve_authoring_profile
 from .budget import ACCOUNTING_ERRORS, Budget, BudgetError, admission_pause
 from .claude_api import api_mode
-from .config import Config, NoProgress, log, one_line
+from .config import Config, Halted, NoProgress, log, one_line
 from .constants import (
     BACKOFF_BASE,
     BACKOFF_MAX,
@@ -34,7 +34,7 @@ from .constants import (
 from .fleet_capacity import admission_reason as fleet_admission_reason
 from .github import github_budget
 from .github_state import enabled as github_state_enabled
-from .identity import await_credentials, halt_file
+from .identity import await_credentials, halt_file, write_halt
 from .quota import Provider, Quota, _hours, _unavail_reason, claude_usage_credentials, quota_line
 from .quota_wait import QuotaWait
 from .round import run_round_subprocess
@@ -315,6 +315,14 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
             drain["in_round"] = True
             try:
                 rc = run_round_subprocess(tail)
+            except Halted as halt:
+                # The round reported its verdict directly, so a record it could not write (a full
+                # state filesystem) does not turn the halt into a retry. Try the record once more.
+                record = halt_file()
+                if record is not None and not record.exists():
+                    write_halt(record, halt)
+                log(f"round halted on a forge identity ({halt.reason}) — stopping the loop")
+                return EX_HALTED
             finally:
                 drain["in_round"] = False
             if rc == EX_HALTED:
@@ -323,7 +331,8 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                     # Another round would ask the forge the same question.
                     log("round halted on a forge identity — stopping the loop")
                     return EX_HALTED
-                # A round's agent or review engine can exit with this status too; only a record halts.
+                # A round's agent or review engine can exit with this status too; only a round's own
+                # halt, reported above or recorded, stops the loop.
                 log(f"round exited {rc} without a halt record; treating it as a failed round")
                 rc = 1
             if drain["requested"]:

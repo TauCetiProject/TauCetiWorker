@@ -421,9 +421,12 @@ description naming the forge, and the time to `state/<worker-id>/halt.json`:
 ```
 
 It exits with status 84. Its loop ends without backoff or another round, and
-the manager leaves it stopped under every `restart` policy. A round that exits
-84 without that file (an agent or the review engine can use the status too) is
-an ordinary failed round. The status record
+the manager leaves it stopped under every `restart` policy. A round also
+reports its halt to the loop over a pipe of its own, so the loop stops even
+when the file could not be written (a full disk, say); a later start then
+checks the forge again. A round that exits 84 without reporting a halt or
+leaving that file (an agent or the review engine can use the status too) is an
+ordinary failed round. The status record
 carries `state = "halted"`, `halt_reason` (the reason above) and
 `failure_reason` (the description); `workers status` shows the worker as
 `halted` with that reason. While the file exists, `tauceti work` for that

@@ -113,7 +113,15 @@ from .github import (
     token_scopes,
     workflow_scope_missing,
 )
-from .identity import await_credentials, clear_halt, halt_file, refuse_if_halted, write_halt
+from .identity import (
+    await_credentials,
+    clear_halt,
+    halt_file,
+    refuse_if_halted,
+    send_halt,
+    take_halt_channel,
+    write_halt,
+)
 from .loop import cmd_loop, resolve_work_model
 from .paths import HERE, ensure_ssl_cert_file, legacy_data_root
 from .quota import (
@@ -2162,6 +2170,7 @@ def cli_main() -> int:
     """Console-script entry point (also used by ./tauceti). Maps the worker's exceptions to exit codes."""
     from tauceti_tools.project import conf_argument
 
+    take_halt_channel()
     _, arguments = conf_argument(sys.argv[1:])
     if arguments[:1] == ["_targets-inspect"]:
         # Fleet's offline parser must not repair installed scripts or write failure/runtime
@@ -2224,6 +2233,7 @@ def cli_main() -> int:
         return EX_AUTH_WAIT
     except Halted as e:
         log(f"halted ({e.reason}): {e}")
+        send_halt(e)  # A loop's round: the loop stops on this even if the record could not be written.
         report_failure(str(e), code=EX_HALTED)
         record = halt_file()
         report_runtime(
