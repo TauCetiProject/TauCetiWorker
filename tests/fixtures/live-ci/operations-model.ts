@@ -65,7 +65,7 @@ const optionalFields: Record<Collection, string> = {
   members: "",
   attempts:
     "sent_at dispatch_retry_at request_id dispatch_state dispatch_error dispatch_retryable",
-  tasks: "task_binding identity_coverage",
+  tasks: "task_binding identity_coverage claim_history",
   events: "",
 };
 const hex32 = /^[0-9a-f]{32}$/;
@@ -278,6 +278,28 @@ function mixedTaskBinding(value: any) {
   if (typeof value.epoch !== "string" || !hex32.test(value.epoch))
     throw new Error("Invalid task binding epoch");
 }
+/**
+ * An open task's claims, submissions and newest releases (`tauceti_queue.monitoring.claim_history`):
+ * counts, times and release reason codes only, never a claim token or a worker's error text.
+ */
+function claimHistory(value: any) {
+  object(
+    value,
+    "claims submissions last_submission_at releases_since_submission recent_releases",
+  );
+  for (const key of ["claims", "submissions"])
+    if (value[key] !== null) integer(value[key]);
+  integer(value.releases_since_submission);
+  stamp(value.last_submission_at);
+  list(value.recent_releases, 10);
+  for (const release of value.recent_releases) {
+    object(release, "reason claimed_at released_at");
+    if (typeof release.reason !== "string" || !/^[a-z_-]{1,40}$/.test(release.reason))
+      throw new Error("Invalid release reason");
+    stamp(release.claimed_at);
+    stamp(release.released_at);
+  }
+}
 export function record(
   collection: Collection,
   value: any,
@@ -383,6 +405,7 @@ export function record(
         }
       }
     } else if (key === "task_binding") taskBinding(item);
+    else if (key === "claim_history") claimHistory(item);
     else if (key === "identity_coverage") {
       // The publisher reports a binding it could not parse instead of guessing at one.
       if (item !== "invalid" || value.task_binding !== null)
