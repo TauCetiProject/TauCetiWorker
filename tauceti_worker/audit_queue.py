@@ -7,12 +7,13 @@ from the records about it, and the sections it calls due for audit become the en
     {"schema": "tauceti-audit-queue/v1", "entries": [
       {"key": "Area.1.1", "fp": "<12 hex>", "fp_rule": 1, "reason": "unconfirmed-credit",
        "evidence": [{"kind": "credit", "ref": "<record id>"}, {"kind": "marker", "ref": "102"}],
+       "chains": ["<credit ref>"], "marks": ["<ref>"],
        "last_assessed": {"revision": "<40 hex>", "id": "<64 hex>"}}]}
 
-`evidence` is every piece of the section's evidence an audit can cite (`audit plan --evidence
-KIND:REF`), at most 20; for `conflicting-assessments` it starts with every piece the disputing
-assessments name, uncut, since only an assessment naming all of them settles the dispute; `last_assessed`, present when the section's current text has an assessment, names the
-latest. Order: by the position of the reason in `section_state.REASONS`, then oldest evidence first
+`evidence` is the state's `due_evidence`, the evidence behind its reason, in the form `audit plan
+--evidence KIND:REF` takes, at most 20 (uncut for `conflicting-assessments`); `chains` and `marks`,
+present only when due, name what is due but cannot be cited (`entry_for`); `last_assessed`,
+present when the section's current text has an assessment, names the latest. Order: by the position of the reason in `section_state.REASONS`, then oldest evidence first
 (a credit's `created_at`, a pull request's `merged_at`; evidence of unknown age counts as oldest), so
 a section waiting longest is audited first within its reason and none waits behind newer arrivals
 forever; then by key.
@@ -455,14 +456,14 @@ class Inputs:
 @dataclass(frozen=True)
 class Gathered:
     records: dict
-    evidence: list[dict]
-    oldest: int | None
+    citable: list[dict]
+    times: dict
     last_assessed: dict | None
 
 
 def gather(section: Section, inputs: Inputs) -> Gathered:
-    """The records about `section` in `effective`'s shape, the evidence an audit of it can cite, the
-    time of the oldest of that evidence, and its latest assessment at its current text."""
+    """The records about `section` in `effective`'s shape, the readable evidence an audit of it can
+    cite, the age of each piece of evidence, and its latest assessment at its current text."""
     current = (section.fp_rule, section.fp)
     times: dict[str, int | None] = {}
     citable: list[dict] = []
@@ -470,9 +471,9 @@ def gather(section: Section, inputs: Inputs) -> Gathered:
     markers = []
     for marker, merged_at in _marker_rows(section, inputs.landings, inputs.base):
         markers.append(marker)
+        times["marker:" + marker["ref"]] = merged_at
         if marker["landing"] == "merged" and marker["verified"] and not marker["partial"]:
             citable.append({"kind": "marker", "ref": marker["ref"]})
-            times["marker:" + marker["ref"]] = merged_at
 
     chains, facts = [], []
     for pair, chain in sorted(inputs.ledger.items()):
@@ -500,9 +501,9 @@ def gather(section: Section, inputs: Inputs) -> Gathered:
             facts.append(
                 {"kind": "credit", "ref": c.record.oid, "material_revision": c.record.data["content"]["revision"]}
             )
+            times["credit:" + c.record.oid] = c.record.data["created_at"]
             if (pair.fp_rule, shown(pair.fp)) == current and c.state != "withdrawn":
                 citable.append({"kind": "credit", "ref": c.record.oid})
-                times["credit:" + c.record.oid] = c.record.data["created_at"]
 
     own = _for_section(inputs.assessments, section)
     for provider in inputs.validity:
@@ -517,49 +518,61 @@ def gather(section: Section, inputs: Inputs) -> Gathered:
         "evidence": facts,
         "revisions": inputs.revisions,
     }
-    citable.sort(key=lambda e: (e["kind"] != "credit", times.get(f"{e['kind']}:{e['ref']}") or 0, _ref_order(e)))
-    citable = citable[:MAX_EVIDENCE]
-    ages = [times.get(f"{e['kind']}:{e['ref']}") for e in citable]
-    oldest = None if not ages or None in ages else min(ages)
     at_text = [r for r in own if (r["fp_rule"], shown(r["fp"])) == current]
     latest = max(at_text, key=lambda r: (str(r.get("at", "")), r["id"]), default=None)
     last = {"revision": latest["revision"], "id": latest["id"]} if latest else None
-    return Gathered(records, citable, oldest, last)
-
-
-def _carried(current: tuple[int, str], classifications: list[dict]) -> set[tuple[int, str]]:
-    """The texts editorial changes carry to `current`, `current` included. An edge classified both
-    ways carries nothing, as in `section_state`."""
-    kinds: dict = {}
-    for r in classifications:
-        edge = ((r["fp_rule"], r["from_fp"]), (r["fp_rule"], r["to_fp"]))
-        kinds.setdefault(edge, set()).add(r["kind"])
-    editorial = [edge for edge, k in kinds.items() if k == {"editorial"}]
-    seen, todo = {current}, [current]
-    while todo:
-        node = todo.pop()
-        for a, b in editorial:
-            if b == node and a not in seen:
-                seen.add(a)
-                todo.append(a)
-    return seen
-
-
-def disputed_evidence(records: dict, current: tuple[int, str]) -> list[dict]:
-    """Every piece of evidence the section's assessments with a verdict about it name, at the
-    current text or one editorial changes carry to it: what an assessment must name to settle a
-    dispute between two of them."""
-    carried = _carried(current, records["classifications"])
-    out = []
-    for a in records["assessments"]:
-        if a["verdict"] in ("confirms", "rejects", "incomplete") and (a["fp_rule"], a["fp"]) in carried:
-            out += [e for e in a["evidence"] if e not in out]
-    return sorted(out, key=lambda e: (e["kind"] != "credit", _ref_order(e)))
+    return Gathered(records, citable, times, last)
 
 
 def _ref_order(e: dict):
     ref = str(e["ref"])
     return (int(ref), "") if e["kind"] == "marker" and ref.isdigit() else (0, ref)
+
+
+def _ordered(evidence: list[dict], times: dict) -> list[dict]:
+    return sorted(
+        evidence, key=lambda e: (e["kind"] != "credit", times.get(f"{e['kind']}:{e['ref']}") or 0, _ref_order(e))
+    )
+
+
+def entry_for(section: Section, state, got: Gathered) -> tuple[dict, int | None]:
+    """The queue entry for a due section, and the age of its oldest evidence (None when unknown).
+
+    `evidence` is the state's `due_evidence` as `{kind, ref}`; a credit's ref is its record's commit,
+    which is the id the credit chains were given. A `malformed-chain` entry names the unreadable
+    chains (`chains`, their refs) and carries the section's readable evidence instead, since no
+    assessment can cite a chain. Saved marks (`mark:`), which an assessment record cannot cite, are
+    named in `marks`."""
+    cited, chains, marks = [], [], []
+    for key in state.due_evidence:
+        kind, _, ref = key.partition(":")
+        if kind in ("marker", "credit"):
+            cited.append({"kind": kind, "ref": ref})
+        elif kind == "chain":
+            chains.append(ref)
+        elif kind == "mark":
+            marks.append(ref)
+    if chains:
+        cited += [e for e in got.citable if e not in cited]
+    cited = _ordered(cited, got.times)
+    if state.reason != "conflicting-assessments":
+        # Only an assessment naming every disputed piece settles a dispute, so that set is never cut.
+        cited = cited[:MAX_EVIDENCE]
+    entry = {
+        "key": section.key,
+        "fp": section.fp,
+        "fp_rule": section.fp_rule,
+        "reason": state.reason,
+        "evidence": cited,
+    }
+    if chains:
+        entry["chains"] = sorted(chains)
+    if marks:
+        entry["marks"] = sorted(marks)
+    if got.last_assessed is not None:
+        entry["last_assessed"] = got.last_assessed
+    ages = [got.times.get(f"{e['kind']}:{e['ref']}") for e in cited]
+    return entry, (None if not ages or None in ages else min(ages))
 
 
 def entries(chosen: Iterable[Section], inputs: Inputs) -> list[dict]:
@@ -575,23 +588,9 @@ def entries(chosen: Iterable[Section], inputs: Inputs) -> list[dict]:
             raise AuditQueueError(f"{section.key}: the records about it are not consistent: {error}") from None
         if not state.due_for_audit:
             continue
-        evidence = got.evidence
-        if state.reason == "conflicting-assessments":
-            # Only an assessment naming all of these settles the dispute, so none is cut.
-            union = disputed_evidence(got.records, (section.fp_rule, section.fp))
-            evidence = union + [e for e in got.evidence if e not in union][: max(0, MAX_EVIDENCE - len(union))]
-        entry = {
-            "key": section.key,
-            "fp": section.fp,
-            "fp_rule": section.fp_rule,
-            "reason": state.reason,
-            "evidence": evidence,
-        }
-        if got.last_assessed is not None:
-            entry["last_assessed"] = got.last_assessed
+        entry, oldest = entry_for(section, state, got)
         # Evidence of unknown age sorts as the oldest.
-        age = -1 if got.oldest is None else got.oldest
-        ranked.append(((reasons.index(state.reason), age, section.key), entry))
+        ranked.append(((reasons.index(state.reason), -1 if oldest is None else oldest, section.key), entry))
     return [entry for _, entry in sorted(ranked, key=lambda pair: pair[0])]
 
 

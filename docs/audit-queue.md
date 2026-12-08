@@ -31,7 +31,8 @@ it. Items without a fingerprint and its rule are left out and named.
 Each section is judged by `effective` in TauCetiTools' `section_state`, from its
 target markers, credit chains (with their pair state now), assessments,
 classifications and the validity of the declarations its evidence was judged
-by; a section it calls due for audit becomes an entry, with its reason. The
+by; a section it calls due for audit becomes an entry, with its reason and the
+evidence behind that reason. The
 worker decides nothing about a section itself, so this branch needs a
 TauCetiTools checkout that has `tauceti_tools/section_state.py`.
 
@@ -46,19 +47,24 @@ the assessments it is given; the assessment records are the queue's only memory.
 {"schema": "tauceti-audit-queue/v1", "entries": [
   {"key": "Alg.1.1", "fp": "302be7b1582b", "fp_rule": 1, "reason": "unreviewed-marker",
    "evidence": [{"kind": "credit", "ref": "<credit record commit>"}, {"kind": "marker", "ref": "102"}],
+   "chains": ["refs/tauceti-credits/v1/Alg/Alg.1.1/1/302be7b1582b"],
    "last_assessed": {"revision": "<library commit>", "id": "<assessment record id>"}}
 ]}
 ```
 
 - `fp` is the shown form, the first 12 hex digits, as lists, credits, markers
   and assessment records carry it.
-- `evidence` is what an audit of the section can cite, in the form of
-  `audit plan --evidence KIND:REF`: its credits at the current fingerprint that
-  are not withdrawn, then its landed, verified, complete target markers; at most
-  20, one record's limit. For `conflicting-assessments` it starts with every
-  piece the section's confirming, rejecting and `incomplete` assessments name
-  (at its current text or one editorial changes carry to it), never cut, since
+- `evidence` is the evidence behind the reason, the state function's
+  `due_evidence`, in the form of `audit plan --evidence KIND:REF`: a credit by
+  its record's commit, a target marker by its pull request number. At most 20,
+  one record's limit, credits first, oldest first. For `conflicting-assessments`
+  it is every piece the unsettled disputing assessments name, never cut, since
   only an assessment naming all of them settles the dispute.
+- `chains`, on a `malformed-chain` entry, names the unreadable credit chains by
+  ref. No assessment can cite one, so such an entry's `evidence` is instead the
+  section's readable evidence: its credits at the current fingerprint that are
+  not withdrawn and its landed, verified, complete target markers.
+- `marks` names due saved marks, which an assessment record cannot cite.
 - `last_assessed`, when the current text has an assessment, names the latest.
 - Order: by the reason's place in `section_state.REASONS`; within a reason, the
   section whose evidence is oldest first (a credit's `created_at`, a landing's

@@ -146,6 +146,11 @@ class Queue(Fixture):
         self.assertEqual(entry["reason"], "unreviewed-marker")
         self.assertEqual(entry["last_assessed"], {"revision": R1, "id": "a2".ljust(64, "0")})
 
+    def test_an_entry_cites_at_most_one_records_evidence(self):
+        rows = [pull(n, "Alg.1.1", merged_at=n) for n in range(100, 125)]
+        (entry,) = self.queue(rows)
+        self.assertEqual([e["ref"] for e in entry["evidence"]], [str(n) for n in range(100, 120)])
+
     def test_partial_open_and_unverified_landings_are_not_due(self):
         rows = [
             pull(10, "Alg.1.1", partial=True),
@@ -189,8 +194,8 @@ class Queue(Fixture):
         (entry,) = self.queue(rows, [confirms, rejects])
         self.assertEqual(entry["reason"], "conflicting-assessments")
         refs = [e["ref"] for e in entry["evidence"]]
-        self.assertEqual(refs[:3], ["10", "11", "13"])
-        self.assertEqual(sorted(refs), ["10", "11", "12", "13"])
+        # The union of what the disputing pair names, and nothing else: 12 is not disputed.
+        self.assertEqual(sorted(refs), ["10", "11", "13"])
         # An assessment naming all of them, later than both, settles the dispute.
         settle = assessment(
             "a3",
@@ -261,11 +266,24 @@ class Credits(Fixture):
         oid = cr.record_credit(store, pair, data)
         ledger = cr.local_ledger(remote)
         self.assertEqual(list(ledger), [pair])
-        (entry,) = self.queue(ledger=ledger)
+        reviewed = pull(10, "Alg.1.2")
+        reviewed["reviewer"] = "reader"
+        (entry,) = self.queue([reviewed], ledger=ledger)
+        # Only the evidence behind the reason: the reviewed landing is not due.
         self.assertEqual(
             (entry["key"], entry["reason"], entry["evidence"]),
             ("Alg.1.2", "unconfirmed-credit", [{"kind": "credit", "ref": oid}]),
         )
+
+    def test_an_unreadable_chain_is_named_and_the_readable_evidence_carried(self):
+        pair = cr.Pair("Alg", "Alg.1.2", 1, FP)
+        ledger = {pair: cr.Chain("f" * 40, (cr.Record("f" * 40, {"unreadable": "not JSON"}),))}
+        reviewed = pull(10, "Alg.1.2")
+        reviewed["reviewer"] = "reader"
+        (entry,) = self.queue([reviewed], ledger=ledger)
+        self.assertEqual(entry["reason"], "malformed-chain")
+        self.assertEqual(entry["chains"], [pair.ref])
+        self.assertEqual(entry["evidence"], [{"kind": "marker", "ref": "10"}])
 
     def test_the_command_writes_the_queue_from_local_inputs(self):
         landings = self.tmp / "landings.json"
