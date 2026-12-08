@@ -6024,6 +6024,7 @@ class StalledEmergencyHead(ControllerCase):
         ]
         self.assertIn("its approval stands", escalated["detail"]["detail"])
         self.assertIn("KeyError", " ".join(escalated["detail"]["lines"]))
+        self.assertEqual(escalated["detail"]["withdrawal"], "crash-loop")
 
     def test_a_signal_killed_agent_keeps_the_approval(self):
         # A shell reports SIGABRT as 134 and SIGSEGV as 139: a worker crash, not the agent's judgement.
@@ -6436,15 +6437,266 @@ class StalledEmergencyHead(ControllerCase):
 
 
 class StalledOrdinaryHead(ControllerCase):
-    def test_an_ordinary_head_is_never_ejected(self):
-        head = self.failing_head()
-        for _ in range(8):
-            task = self.controller.claim_task("repair-1", "admin-worker")
+    """The stalled-head rule on an ordinary head (docs/queue/escalation.md, "Pulling a stalled ordinary
+    head"): the member the stalled task names is pulled as `gerat eject` would pull it; a stall no one
+    member explains ends the batch with every member waiting again, once per member."""
+
+    def head_of_two(self, module="TauCeti.A"):
+        self.github.ci_policy = lambda *_: ("fail", [{"kind": "compiler", "module": module, "message": "boom"}])
+        self.approve(101, {"TauCeti/A.lean": "a\n"})
+        self.approve(102, {"TauCeti/B.lean": "b\n"})
+        return self.fail_head()
+
+    def fail_head(self):
+        self.controller.tick()
+        self.github.complete_runs()
+        for run in self.github.runs:
+            self.controller.handle_event("status", {"sha": run.head_sha, "context": "build"})
+        self.controller.tick()
+        head = self.controller._head()
+        self.assertEqual(self.controller._open_task(head)["kind"], "repair")
+        return head
+
+    def release(self, times=1, reason="agent_failed", error="not acceptable"):
+        for _ in range(times):
+            task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+            self.assertIsNotNone(task, "the task is still offered")
+            self.controller.release_task(task.task_id, task.claim_token, reason, error)
+            self.clock.advance(1200)
+        return task
+
+    def escalations(self, action):
+        return [e for e in self.controller.store.journal_entries("escalated") if e["detail"]["action"] == action]
+
+    def test_a_stall_one_member_explains_pulls_that_member_and_requeues_the_rest(self):
+        head = self.head_of_two()
+        self.assertEqual(len(self.controller._members(head["id"])), 2)
+        task = self.release(5)
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "head")
+        self.release()
+        self.assertIsNone(self.controller.claim_task("repair-1", "admin-worker"), "held for the ejection")
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "removed")
+        pulled = self.controller.input_for(PROJECT, 101)
+        self.assertEqual((pulled["state"], pulled["reason"]), ("cancelled", "unapproved"))
+        kept = self.controller.input_for(PROJECT, 102)
+        self.assertIn(kept["state"], ("waiting", "inserted"), "requeued with its approval")
+        self.assertNotEqual(kept["batch_id"], head["id"])
+        self.assertEqual(self.controller.store.row("tasks", {"id": task.task_id})["state"], "superseded")
+        [escalated] = self.escalations("stalled-head-member-pulled")
+        self.assertIn("TauCetiProject/TauCeti#101", escalated["detail"]["detail"])
+        self.assertIn(f"refs/tauceti-queue/batches/{head['id']}/v{head['version']}", escalated["detail"]["kept"][0])
+        comment = self.controller.store.row(
+            "outbox", {"kind": "comment", "key": f"stalled-head-ejected:{pulled['id']}:{head['id']}"}
+        )
+        self.assertIn(escalated["detail"]["kept"][0], json.loads(comment["payload"])["body"])
+        [entry] = self.controller.store.journal_entries("head-pulled")
+        self.assertEqual((entry["detail"]["mode"], entry["detail"]["returned"]), ("member", 1))
+        self.assertIsNone(self.controller._state("stalled_head_eject"))
+
+    def test_a_crash_loop_withdraws_no_one_and_requeues_once(self):
+        # Batch 506's repair task 1521 was given back 332 times as `KeyError: 'members'`: a worker bug,
+        # not member 101's fault, although the CI finding names member 101.
+        head = self.head_of_two()
+        self.release(6, error="KeyError: 'members'")
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "removed")
+        for number in (101, 102):
+            self.assertNotEqual(self.controller.input_for(PROJECT, number)["state"], "cancelled", "none withdrawn")
+        self.assertEqual(self.escalations("stalled-head-member-pulled"), [])
+        [escalated] = self.escalations("stalled-head-requeued")
+        self.assertIn("6 of the 6 events of the stall were worker crashes", escalated["detail"]["detail"])
+        self.assertIn("KeyError", " ".join(escalated["detail"]["lines"]))
+        # The crash loop comes back with the same members: Kim is told once and the head stays.
+        again = self.fail_head()
+        self.release(6, error="KeyError: 'members'")
+        self.controller.tick()
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": again["id"]})["state"], "head")
+        self.assertEqual(len(self.escalations("stalled-head-not-requeued")), 1)
+        self.assertEqual(len(self.escalations("stalled-head-requeued")), 1)
+        for number in (101, 102):
+            self.assertNotEqual(self.controller.input_for(PROJECT, number)["state"], "cancelled")
+
+    def test_rejected_results_in_a_row_pull_the_member(self):
+        head = self.head_of_two()
+        for _ in range(6):
+            task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+            # A chain that drops the members (its tip is the base) is rejected as `invalid-chain`.
+            result = self.controller.submit_task(task.task_id, task.claim_token, head["base"], "")
+            self.assertEqual(result.reason, "invalid-chain")
             self.controller.release_task(task.task_id, task.claim_token, "agent_failed", "not acceptable")
-            self.clock.advance(1800)
+            self.clock.advance(1200)
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "removed")
+        self.assertEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+        self.assertNotEqual(self.controller.input_for(PROJECT, 102)["state"], "cancelled")
+        [escalated] = self.escalations("stalled-head-member-pulled")
+        self.assertIn("given back or rejected 6 times", escalated["detail"]["cause"])
+
+    def test_rejections_that_say_nothing_about_the_result_block_a_pull(self):
+        head = self.head_of_two()
+        for _ in range(6):
+            task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+            self.controller.release_task(task.task_id, task.claim_token, "agent_failed", "not acceptable")
+            result = self.controller.submit_task(task.task_id, task.claim_token, head["tip"], "")
+            self.assertEqual(result.reason, "claim-superseded")
+            self.clock.advance(1200)
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "removed")
+        self.assertNotEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+        self.assertEqual(len(self.escalations("stalled-head-requeued")), 1)
+
+    def test_one_infrastructure_release_in_the_stall_blocks_a_pull(self):
+        head = self.head_of_two()
+        self.release(5)
+        self.release(1, reason="artifacts_unavailable", error="the build cache is unreachable")
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "removed")
+        self.assertNotEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+        self.assertEqual(len(self.escalations("stalled-head-requeued")), 1)
+
+    def test_timeouts_are_not_judgement(self):
+        head = self.head_of_two()
+        self.release(6, error="the agent session timed out after 60 minutes")
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "removed")
+        self.assertNotEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+
+    def test_the_latest_checkpoint_names_the_member(self):
+        head = self.head_of_two(module="TauCeti.Elsewhere")
+        task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+        notes = {"repair_checkpoint": [{"kind": "lint", "module": "TauCeti.B", "message": "x"}]}
+        self.controller.submit_task(task.task_id, task.claim_token, task.tip, json.dumps(notes), checkpoint=True)
+        self.clock.advance(1200)
+        self.release(6)
+        self.controller.tick()
+        self.assertEqual(self.controller.input_for(PROJECT, 102)["state"], "cancelled")
+        self.assertNotEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "removed")
+
+    def test_a_stall_no_member_explains_requeues_every_member_once(self):
+        head = self.head_of_two(module="TauCeti.Elsewhere")
+        self.release(6)
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "removed")
+        for number in (101, 102):
+            self.assertNotEqual(self.controller.input_for(PROJECT, number)["state"], "cancelled", "none withdrawn")
+        [escalated] = self.escalations("stalled-head-requeued")
+        self.assertIn("no one member explains the stall", escalated["detail"]["detail"])
+        self.assertIn("names 0 members", escalated["detail"]["detail"])
+        self.assertTrue(any("stalled-head-requeued" in a for a in self.controller.status()["alerts"]))
+        # The same members form the next head, which stalls the same way: it is reported once and kept.
+        again = self.fail_head()
+        self.assertNotEqual(again["id"], head["id"])
+        self.release(6)
+        self.controller.tick()
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": again["id"]})["state"], "head")
+        self.assertEqual(len(self.escalations("stalled-head-not-requeued")), 1)
+        self.assertEqual(len(self.escalations("stalled-head-requeued")), 1)
+        self.release()  # the repair goes on
+
+    def test_an_infrastructure_finding_names_no_member(self):
+        head = self.head_of_two()
+        task = self.controller._open_task(head)
+        findings = [*json.loads(task["diagnostics"]), {"kind": "infrastructure", "message": "lost runner"}]
+        self.controller.store.update("tasks", {"id": task["id"]}, diagnostics=json.dumps(findings))
+        member, why = self.controller._stalled_member(head, self.controller._open_task(head))
+        self.assertIsNone(member)
+        self.assertIn("infrastructure", why)
+
+    def test_a_conflict_or_policy_rejection_names_its_pr_and_findings_must_agree(self):
+        head = self.head_of_two()
+        task = self.controller._open_task(head)
+        b = next(m for m in self.controller._members(head["id"]) if m["number"] == 102)
+
+        def named(*findings):
+            self.controller.store.update("tasks", {"id": task["id"]}, diagnostics=json.dumps(list(findings)))
+            member, _ = self.controller._stalled_member(head, self.controller._open_task(head))
+            return member and member["number"]
+
+        self.assertEqual(named({"kind": "conflict", "source_pr": b["source_pr"], "paths": ["x"]}), 102)
+        self.assertEqual(named({"kind": "policy", "source_pr": 101, "module": ""}), 101)
+        self.assertEqual(named({"kind": "audit", "module": "TauCeti.B", "message": "dup"}), 102)
+        self.assertIsNone(
+            named({"kind": "compiler", "module": "TauCeti.A", "message": "x"}, {"kind": "lint", "module": "TauCeti.B"})
+        )
+        self.assertIsNone(named({"kind": "admission_predictions", "records": []}), "context names no failure")
+
+    def test_turned_off_an_ordinary_head_is_never_ejected(self):
+        self.controller.set_setting("stalled_head_eject_ordinary", False, "t")
+        head = self.head_of_two()
+        self.release(8)
         self.controller.tick()
         self.assertEqual(self.controller.store.journal_entries("stalled-head-eject"), [])
         self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "head")
+
+
+class EjectFromHead(ControllerCase):
+    """`gerat eject` on the PR that blocks an ordinary head pulls it out: the batch ends, its other
+    members wait again with their approvals, and the PR is withdrawn as `r-` would withdraw it."""
+
+    def setUp(self):
+        super().setUp()
+        self.github.ci_policy = lambda *_: ("fail", [{"kind": "compiler", "module": "TauCeti.A", "message": "boom"}])
+        self.approve(101, {"TauCeti/A.lean": "a\n"})
+        self.approve(102, {"TauCeti/B.lean": "b\n"})
+        self.approve(103, {"TauCeti/C.lean": "c\n"})
+        self.controller.tick()
+        self.github.complete_runs()
+        self.controller.handle_event("status", {"sha": self.github.runs[0].head_sha, "context": "build"})
+        self.controller.tick()
+        self.head = self.controller._head()
+        self.assertEqual(len(self.controller._members(self.head["id"])), 3)
+
+    def test_pulls_the_pr_and_requeues_the_others_in_order(self):
+        claim = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+        result = self.controller.eject_from_head(PROJECT, 102, "kim")
+        self.assertTrue(result["ejected"])
+        self.assertEqual((result["batch_id"], result["returned"], result["withdrawn"]), (self.head["id"], 2, True))
+        self.assertIn(f"refs/tauceti-queue/batches/{self.head['id']}/v{self.head['version']}", result["kept"][0])
+        self.assertEqual(self.controller.store.row("batches", {"id": self.head["id"]})["state"], "removed")
+        row = self.controller.input_for(PROJECT, 102)
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "unapproved"))
+        waiting = [r["number"] for r in self.controller._waiting()]
+        self.assertEqual(waiting, [101, 103], "the others wait again in their original order")
+        released = self.controller.store.row("claims", {"token": claim.claim_token})
+        self.assertEqual(released["release_reason"], "superseded")
+        [entry] = self.controller.store.journal_entries("head-pulled")
+        self.assertEqual((entry["detail"]["actor"], entry["detail"]["mode"]), ("kim", "member"))
+        self.assertEqual(self.escalations(), [], "an operator's pull is not escalated")
+        self.controller.tick()
+        self.assertEqual(self.controller.input_for(PROJECT, 101)["state"], "inserted", "the queue moves on")
+        self.assertEqual(self.controller.input_for(PROJECT, 102)["state"], "cancelled")
+
+    def escalations(self):
+        return self.controller.store.journal_entries("escalated")
+
+    def test_refused_for_a_pr_outside_the_head(self):
+        self.approve(104, {"TauCeti/D.lean": "d\n"})
+        self.assertEqual(self.controller.eject_from_head(PROJECT, 104, "kim"), {"ejected": False, "reason": "not-head"})
+        self.assertEqual(self.controller.eject_from_head(PROJECT, 999, "kim"), {"ejected": False, "reason": "not-head"})
+        self.assertEqual(self.controller._head()["id"], self.head["id"])
+
+    def test_refused_while_the_head_is_landing(self):
+        with mock.patch.object(self.controller, "_head_landing", return_value=True):
+            result = self.controller.eject_from_head(PROJECT, 101, "kim")
+        self.assertEqual(result, {"ejected": False, "reason": "landing"})
+        self.assertEqual(self.controller.input_for(PROJECT, 101)["state"], "inserted")
+
+    def test_a_pull_cut_short_is_finished_by_the_next_pass(self):
+        with mock.patch.object(self.controller, "_withdraw", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.controller.eject_from_head(PROJECT, 101, "kim")
+        self.assertEqual(self.controller.store.row("batches", {"id": self.head["id"]})["state"], "removed")
+        self.assertEqual(self.controller.eject_from_head(PROJECT, 102, "kim"), {"ejected": False, "reason": "busy"})
+        self.controller.tick()
+        self.assertEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+        self.assertNotEqual(self.controller.input_for(PROJECT, 102)["state"], "cancelled")
+        self.assertIsNone(self.controller._state("stalled_head_eject"))
+        self.assertEqual(len(self.controller.store.journal_entries("head-pulled")), 1)
 
 
 class EditSummary(ControllerCase):

@@ -80,6 +80,7 @@
   "head_progress_alert_seconds": 10800,
   "stalled_head_eject_releases": 6,
   "stalled_head_eject_seconds": 10800,
+  "stalled_head_eject_ordinary": true,
   "base_cache_endpoint": "https://cache.taucetiproject.org/revisions",
   "base_cache_recheck_seconds": 120,
   "base_cache_alert_seconds": 7200,

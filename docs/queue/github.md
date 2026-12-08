@@ -148,8 +148,8 @@ and approval-poll thread own pending work and missed policy observations; see
 [Primary admission](operations.md#primary-admission).
 
 **Comment commands.** `bors r+`, `bors merge`, `bors r=login`, `bors p=N`, `bors r-`, `bors cancel`
-in issue comments and review bodies, from collaborators with push access, parsed below; `bors emergency`
-and `bors emergency-` from repository admins only.
+in issue comments and review bodies, from collaborators with push access, parsed below; `bors emergency`,
+`bors emergency-` and `bors eject` from repository admins only.
 
 **Legacy eligibility checks (explicit pre-cutover mode only).** TauCetiReview's reusable
 `merge-only.yml` and `merge-sweep.yml` run `runner/backend.py eligibility`, which publishes an
@@ -281,6 +281,7 @@ nothing (`bors merged this`, `bors cancelled it`, `bors single-handedly`).
 | `bors ping` | `:pong: pong` |
 | `bors emergency` | repository admins only (`adapter.repository_admin`; anyone else gets one `:lock: Permission denied` reply): `controller.request_emergency(repo, pr, commenter, surface="comment", reason=<comment URL>, live_head=<live head>)`; the reply says the request was accepted (and behind which PR it is queued) or why it was refused (`disabled`, `not-approved`, `head-moved`, ...) |
 | `bors emergency-` | repository admins only: `controller.cancel_emergency(repo, pr, commenter, surface="comment")`; refused once the emergency batch is landing |
+| `bors eject` | repository admins only: `controller.eject_from_head(repo, pr, commenter)`; pulls the PR out of the ordinary head it blocks: the batch ends, its other members wait again with their approvals, the PR is withdrawn as `r-` would, and the reply names the refs keeping the repair work ([escalation.md](escalation.md), "Pulling a stalled ordinary head"); refused for a PR outside the head, an emergency head or a head about to land |
 | `bors try`, `try-`, `retry`, `delegate`/`d` forms, `link`, `stack`, `unlink` | refused with a reply saying the merge queue does not run them |
 
 Anything after a complete command refuses the whole line with Bors's reply shape (`:-1: bors did not

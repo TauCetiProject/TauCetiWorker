@@ -1101,8 +1101,9 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `repair_stall_retry_seconds` | `1800` | integer, at least 0; below 60 counts as 60 |
 | `repair_stall_retry_max_seconds` | `14400` | integer, at least 0 |
 | `head_progress_alert_seconds` | `10800` | integer, at least 0; 0 disables the head-progress alert |
-| `stalled_head_eject_releases` | `6` | integer, at least 0; releases or rejected results of an emergency head's repair without an adopted result before the controller ejects it; 0 disables this rule ([escalation.md](escalation.md), "Ejecting a stalled emergency head") |
+| `stalled_head_eject_releases` | `6` | integer, at least 0; releases or rejected results of an emergency head's repair (or an ordinary head's, with `stalled_head_eject_ordinary`) without an adopted result before the controller ejects it; 0 disables this rule ([escalation.md](escalation.md), "Ejecting a stalled emergency head") |
 | `stalled_head_eject_seconds` | `10800` | integer, at least 0; time without an adopted result (with at least 3 releases or rejected results) before the controller ejects an emergency head; 0 disables this rule |
+| `stalled_head_eject_ordinary` | `true` | `true` or `false`; apply the two rules above to an ordinary head: pull the member its stalled task names, else requeue the batch once ([escalation.md](escalation.md), "Pulling a stalled ordinary head") |
 | `emergency_enabled` | `false` | `true` or `false`; accept `bors emergency` requests (below, after Rebuilding the head) |
 | `emergency_evict` | `false` | `true` or `false`; let the emergency batch take the head from a running head that is neither about to land nor publishing its final oleans |
 | `forgejo_placement_enabled` | `true` | `true` or `false`; `false` keeps waiting Forgejo inputs out of insertion while Forgejo is unavailable ([mixed-sources.md](mixed-sources.md), "Landing GitHub work while Forgejo is unavailable") |
@@ -1379,6 +1380,25 @@ without a source change, for example after a chain tool fix changed the commit m
 head's CI failed on a consequence of the old format; it is refused while the head is claimed and when a
 member carries agent edits, which a rebuild would discard. `POST /admin/retry-ci` stays the action for
 persistent infrastructure failures; automatic retries continue with capped backoff.
+
+### Pulling the PR that blocks the head: `gerat eject`
+
+When one member stops an ordinary head from landing (its repair task is given back again and again,
+or its failure cannot be repaired), a repository admin comments `gerat eject` on that PR. `gerat r-`
+cannot do this: it refuses a member of a sealed head (`sealed`). The head batch ends at once (a live
+repair claim is released and its CI run cancelled), its other members wait again in their original
+order with their approvals kept and form the next batches, and the PR's approval is withdrawn as
+`gerat r-` would; a new `gerat r+` brings it back. The reply lists the refs that keep the repair work
+so far: `refs/tauceti-queue/batches/<id>/v<version>` and the open task's latest retained
+submissions. It is refused for a PR that is not in the head, for an emergency head (use `gerat
+emergency-`, then `gerat r-`) and for a head about to land. The journal has `head-pull` and
+`head-pulled` entries naming the admin.
+
+The controller does the same by itself when the head's repair stalls without submitting anything,
+pulling the member the failure names, or requeueing the whole batch once when it names none, with an
+escalation each time ([escalation.md](escalation.md), "Pulling a stalled ordinary head"). `uv run
+tauceti-queue settings set stalled_head_eject_ordinary false` turns that off; `gerat eject` still
+works.
 
 ### Sprint mode: batching only PRs with one label
 
