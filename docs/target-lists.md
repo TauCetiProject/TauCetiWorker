@@ -122,6 +122,15 @@ that cannot be registered does not stop the round. The claim is cooperative: it
 keeps workers that share a list off each other's items, and the live view
 covers the rest.
 
+A round tries at most eight candidates. One that passes over all eight with
+more remaining leaves the next for the following round to start at (in
+`target-scan.json` in the worker's state directory), and a round that started
+there leaves the candidate after the one it took: the scan carries on round the
+candidates, back to the head after the last, so when more items are eligible
+than one round tries, each gets its turn. A round that starts at the head and
+takes an item, or that tries every candidate, leaves nothing, and the next
+starts at the head.
+
 When the list offers nothing (every open item waits on its needs or is in
 flight, or eight candidates in a row were passed over) the round ends with that
 reason, no model is started, and the loop backs off as after any round without

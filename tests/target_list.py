@@ -475,6 +475,51 @@ class Round(unittest.TestCase):
             self.author()
         self.assertEqual(self.claims.begin_target_work.call_count, work.MAX_TARGET_TRIES)
 
+    def ten_items_the_first_eight_held(self):
+        """Ten eligible items in one area, the first eight held by other workers throughout."""
+        self.path.write_text(
+            "<!-- tauceti-targets:v1 -->\n## Algebra\n" + "".join(f"- [ ] `s{i}` — item\n" for i in range(10))
+        )
+        held = {f"s{i}" for i in range(8)}
+        self.claims.begin_target_work.side_effect = lambda area, slug: 1 if slug in held else 0
+
+    def tried(self):
+        calls = self.claims.begin_target_work.call_args_list
+        self.claims.begin_target_work.reset_mock()
+        return [c.args[1] for c in calls]
+
+    def test_the_items_past_the_eighth_get_a_turn(self):
+        self.ten_items_the_first_eight_held()
+        with self.assertRaisesRegex(t.NothingOffered, r"none of the 8 .* the next round starts at Algebra/s8"):
+            self.author("Algebra")
+        self.assertEqual(self.tried(), [f"s{i}" for i in range(8)])
+        self.assertIn("Your target is assigned: `s8` in `Algebra`", self.author("Algebra"))
+        self.assertEqual(self.tried(), ["s8"])
+        # The next round carries on from there rather than spend its tries on the head again.
+        self.w.gh = github(open_bodies=[marker("Algebra", "s8")])
+        self.assertIn("Your target is assigned: `s9` in `Algebra`", self.author("Algebra"))
+        self.assertEqual(self.tried(), ["s9"])
+        # Past the last candidate it is back at the head, and a round that tries them all leaves no record.
+        self.w.gh = github(open_bodies=[marker("Algebra", "s8"), marker("Algebra", "s9")])
+        with self.assertRaisesRegex(t.NothingOffered, r"none of the 8 eligible target\(s\) .*\(8 eligible; [^;]*\)$"):
+            self.author("Algebra")
+        self.assertEqual(self.tried(), [f"s{i}" for i in range(8)])
+        self.assertFalse((self.tmp / work.TARGET_SCAN).exists())
+
+    def test_a_round_that_takes_an_item_from_the_head_leaves_no_record(self):
+        self.ten_items_the_first_eight_held()
+        with self.assertRaises(t.NothingOffered):
+            self.author("Algebra")
+        self.claims.begin_target_work.side_effect = None
+        self.claims.begin_target_work.return_value = 0
+        self.path.write_text(self.path.read_text().replace("`s8`", "`t8`"))  # the recorded item has left the list
+        self.assertIn("Your target is assigned: `s0` in `Algebra`", self.author("Algebra"))
+        self.assertFalse((self.tmp / work.TARGET_SCAN).exists())
+        self.assertIn("Your target is assigned: `s0` in `Algebra`", self.author("Algebra"))
+        # A record left by another list does not move this one's start.
+        (self.tmp / work.TARGET_SCAN).write_text(json.dumps({"list": "/elsewhere.md", "area": "Algebra", "slug": "s5"}))
+        self.assertIn("Your target is assigned: `s0` in `Algebra`", self.author("Algebra"))
+
     def test_an_item_that_landed_long_ago_is_not_assigned_again(self):
         self.path.write_text("<!-- tauceti-targets:v1 -->\n## Algebra\n- [ ] `old` — item\n- [ ] `new` — item\n")
         self.w.gh = github(older=[(41, marker("Algebra", "old")), (42, marker("Algebra", "new", partial=True))])
@@ -1062,6 +1107,14 @@ class OpenFallback(unittest.TestCase):
         self.assert_open_work(prompt, "Topology")
         self.claims.begin_target_work.return_value = 0
         self.assertIn("Your target is assigned", self.author("auto"))
+
+    def test_open_work_does_not_keep_the_items_past_the_eighth_waiting(self):
+        Round.ten_items_the_first_eight_held(self)
+        self.assert_open_work(self.author("Algebra"), "Algebra")
+        self.assertEqual(Round.tried(self), [f"s{i}" for i in range(8)])
+        self.assertIn("the next round starts at Algebra/s8", json.loads(self.status.read_text())["target"])
+        self.assertIn("Your target is assigned: `s8` in `Algebra`", self.author("Algebra"))
+        self.assertEqual(Round.tried(self), ["s8"])
 
     def test_an_unreadable_list_or_listing_does_not_fall_back(self):
         def unreadable():
