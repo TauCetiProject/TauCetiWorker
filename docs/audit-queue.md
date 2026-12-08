@@ -208,7 +208,11 @@ gates.
      once (`gh pr list`, at most 1000; a longer listing fails the round). The
      survey's eligibility check reads local state only and does not see these;
      the round does;
-   - another worker holds its lease (`audit-section/<key>`);
+   - another worker holds its roadmap's lease (`audit-area/<Area>`, through
+     the progress round's claim repository, so workers of every account
+     share it). Every section of a roadmap at one revision publishes on the
+     same branch, so the lease is the roadmap's, not the section's, and is
+     held until publication ends;
    - a round gave up on it within the last day, at the same fingerprint and
      evidence.
    Among entries of one reason, those whose credits were all written by other
@@ -232,6 +236,14 @@ gates.
 12. `audit apply --auditor LOGIN` writes the record(s); the round commits them
     on `assess/<R7>/<Area>`, pushes the branch (to the roadmap repository when
     the account may push there, else to its fork) and opens the pull request.
+    Just before pushing it renews the roadmap's lease, lists the open
+    assessment pull requests again and reads the branch; the push is
+    conditional on that reading (`--force-with-lease`, create-only when the
+    branch is absent), so a branch left by a closed pull request is replaced
+    but one another publisher wrote meanwhile is not. A lapsed lease, an open
+    assessment pull request for the roadmap or a branch that moved ends the
+    round: the local branch is removed, so nothing is published and no audit
+    is spent, and the entry is not given up.
 
 One entry per round, one pull request per entry. Batching entries of one
 roadmap into one pull request would save pull requests but not model runs,

@@ -39,7 +39,7 @@ MAX_AUDIT_ERRORS = 3
 ERROR_BACKOFF_S = 6 * 3600
 GIVE_UP_S = aq.DAY_S
 KEEP_ROUNDS = 10  # round directories kept for diagnosis
-CLAIM_PREFIX = "audit-section"
+CLAIM_PREFIX = "audit-area"
 TOOL_ENV = "TAUCETI_AUDIT_TOOL"
 MATERIAL_SCRIPT = ".github/scripts/gen_goals.py"
 EVIDENCE_SCHEMA = "tauceti-audit-evidence/v1"
@@ -75,6 +75,11 @@ Write a corrected answer to the same file, replacing what is there.
 
 class GiveUp(Exception):
     """The audit command, or the round, refuses this entry; the next rounds pass it over for a day."""
+
+
+class Contended(Exception):
+    """Another writer reached the area's assessment branch or pull request first; nothing of this
+    round's is published and the entry stays in the queue."""
 
 
 # --- command lines ---------------------------------------------------------------------------------
@@ -559,20 +564,34 @@ class GitHubRoadmap:
             raise Die(f"audit: no fork of {self.repo} under {login} to push to")
         return login
 
-    def publish(self, clone: Path, branch: str, title: str, body: str, login: str) -> str:
-        """Push the clone's HEAD as `branch` and open its pull request; the pull request's URL."""
-        from .github import GitHub
+    def _remote_oid(self, url: str, ref: str) -> str:
+        """The commit `ref` names in the repository at `url`, or "" when it does not exist."""
+        listed = subprocess.run(["git", "ls-remote", url, ref], capture_output=True, text=True)
+        if listed.returncode:
+            raise Die(f"audit: reading {ref} failed: {listed.stderr.strip()[-300:]}")
+        return next((line.split()[0] for line in listed.stdout.splitlines() if line.split()[1:] == [ref]), "")
 
+    def publish(self, clone: Path, branch: str, title: str, body: str, login: str) -> str:
+        """Push the clone's HEAD as `branch` and open its pull request; the pull request's URL. The
+        caller holds the area's lease. Contended when an assessment pull request for the area is
+        open, or the branch moved after it was read here."""
+        area = _BRANCH.fullmatch(branch).group(2)
         owner = self.push_owner(login)
-        if GitHub(self.repo).pull_for_head(owner, branch) is not None:
-            raise GiveUp(f"an open pull request already has the head {owner}:{branch}")
         url = f"{self.base_url}/{owner}/{self.repo.split('/')[1]}"
+        ref = f"refs/heads/{branch}"
+        if area in (found := self.open_assessments()):
+            raise Contended(f"an assessment pull request for {area} is open (#{found[area]})")
+        expected = self._remote_oid(url, ref)
+        # A branch left by a closed pull request is replaced; one that moved since it was read is
+        # another writer's, and an empty expectation makes the push create-only.
         pushed = subprocess.run(
-            ["git", "-C", str(clone), "push", "-q", "--force", url, f"HEAD:refs/heads/{branch}"],
+            ["git", "-C", str(clone), "push", "-q", f"--force-with-lease={ref}:{expected}", url, f"HEAD:{ref}"],
             capture_output=True,
             text=True,
         )
         if pushed.returncode:
+            if self._remote_oid(url, ref) != expected:
+                raise Contended(f"{branch} was written by another publisher")
             raise Die(f"audit: pushing {branch} failed: {pushed.stderr.strip()[-300:]}")
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as f:
             f.write(body)
@@ -688,7 +707,7 @@ def _round(w, opts, roadmap) -> int | None:
     )
     entry, claim = None, None
     for candidate in candidates[:QUEUE_LIMIT]:
-        claim, why = _lease(candidate["key"])
+        claim, why = _lease(ctx.area_of.get(candidate["key"], ""))
         if why is None:
             entry = candidate
             break
@@ -698,7 +717,9 @@ def _round(w, opts, roadmap) -> int | None:
     if entry is None:
         raise NoProgress(f"audit: nothing to audit among {len(due)} due section(s)")
     try:
-        return audit_entry(w, opts, roadmap, entry, ctx, clone, source=w.gh)
+        return audit_entry(w, opts, roadmap, entry, ctx, clone, source=w.gh, claim=claim)
+    except Contended as lost:
+        raise NoProgress(f"audit: {entry['key']} was not published: {lost}") from None
     except GiveUp as refused:
         record_give_up(w.cfg, entry, str(refused), time.time())
         raise NoProgress(f"audit: gave up on {entry['key']} for a day: {refused}") from None
@@ -707,16 +728,18 @@ def _round(w, opts, roadmap) -> int | None:
             claim.release()
 
 
-def _lease(key: str):
-    """`(claim, None)` once this round holds `key`'s lease, else `(None, why not)`."""
-    if not _CLAIM_KEY.fullmatch(key):
-        return None, None
+def _lease(area: str):
+    """`(claim, None)` once this round holds `area`'s lease, else `(None, why not)`. Every section of
+    an area at one revision publishes on the same branch, so the lease is the area's, held from
+    the open pull request check to publication."""
+    if not _CLAIM_KEY.fullmatch(area):
+        return None, f"its roadmap {area!r} cannot be leased"
     claim = _claim()
-    rc = claim.acquire(f"{CLAIM_PREFIX}/{key}")
+    rc = claim.acquire(f"{CLAIM_PREFIX}/{area}")
     if rc == 0:
         return claim, None
     claim.release()
-    return None, "another worker is auditing it" if rc == 1 else f"its lease is unavailable (claim rc={rc})"
+    return None, f"another worker is auditing {area}" if rc == 1 else f"its lease is unavailable (claim rc={rc})"
 
 
 def _entry_refusal(stage: str, proc) -> str | None:
@@ -738,8 +761,10 @@ def _round_dir(cfg, key: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"{time.strftime('%Y%m%d-%H%M%S')}-{key}-", dir=rounds))
 
 
-def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, source) -> int:
-    """Audit one entry and open its pull request. GiveUp when the audit command refuses the entry."""
+def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, source, claim=None) -> int:
+    """Audit one entry and open its pull request. GiveUp when the audit command refuses the entry;
+    Contended, with the local branch removed so it spends no audit, when `claim` (the area's lease)
+    lapsed or another writer published first."""
     from .agents import run_agent_host
     from .work_units import _progress_tool_failed
 
@@ -843,13 +868,24 @@ def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sou
     body = f"Assessment of `{key}` against the library at `{revision}`, queued as `{entry['reason']}`.\n\n" + "".join(
         f"- {line}\n" for line in verdicts
     )
-    url = roadmap.publish(clone, branch, title, body, ctx.login)
+    try:
+        if claim is not None and not claim.renew():
+            raise Contended("this round's lease on the area lapsed")
+        url = roadmap.publish(clone, branch, title, body, ctx.login)
+    except Contended:
+        _discard(clone, branch)
+        raise
     log(f"audit: {key}: {', '.join(verdicts) or 'recorded'} → {url or branch}")
     return 0
 
 
 def _last_line(text: str | None) -> str:
     return next((line.strip() for line in reversed((text or "").splitlines()) if line.strip()), "")
+
+
+def _discard(clone: Path, branch: str) -> None:
+    for args in (["checkout", "-q", "-f", ROADMAP_BASE], ["branch", "-q", "-D", branch]):
+        subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
 
 
 def _commit(clone: Path, branch: str, path: str, title: str, login: str) -> None:

@@ -166,6 +166,7 @@ class Roadmap:
 
     def __init__(self, url, open_areas=None):
         self.clone_url, self.open_areas, self.published = url, dict(open_areas or {}), []
+        self.contended, self.leases = "", set()
 
     def login(self):
         return "auditor"
@@ -174,6 +175,9 @@ class Roadmap:
         return dict(self.open_areas)
 
     def publish(self, clone, branch, title, body, login):
+        if self.contended:
+            raise ar.Contended(self.contended)
+        self.leases = set(Claim.live)
         head = git("rev-parse", "--abbrev-ref", "HEAD", cwd=clone)
         changed = git("show", "--name-only", "--format=", "HEAD", cwd=clone)
         self.published.append({"branch": branch, "head": head, "changed": changed, "title": title, "body": body})
@@ -182,6 +186,8 @@ class Roadmap:
 
 class Claim:
     busy: set = set()
+    live: set = set()
+    lapse = False
 
     def __init__(self):
         self.held = []
@@ -190,9 +196,14 @@ class Claim:
         if key in Claim.busy:
             return 1
         self.held.append(key)
+        Claim.live.add(key)
         return 0
 
+    def renew(self):
+        return not Claim.lapse
+
     def release(self, keep=None):
+        Claim.live -= set(self.held)
         self.held = []
 
 
@@ -284,7 +295,7 @@ class Round(unittest.TestCase):
                 patcher = patch.object(target, name, replacement)
                 patcher.start()
                 self.addCleanup(patcher.stop)
-        Claim.busy = set()
+        Claim.busy, Claim.live, Claim.lapse = set(), set(), False
         self.source = Source(
             merged_rows=[
                 {"number": 10, "state": "MERGED", "baseRefName": "main", "body": marker_body("Alg.1.1")},
@@ -483,13 +494,16 @@ class Round(unittest.TestCase):
         )
         self.assertEqual(self.roadmap.published[-1]["title"], "Assess Alg.1.1 at 1234567")
 
-    def test_a_section_another_worker_holds_or_an_open_pull_request_covers_is_passed_over(self):
-        Claim.busy = {"audit-section/Alg.1.2"}
-        with patch.object(ar, "log") as log:
-            rc, _ = self.run_round(["GOOD"])
-        self.assertEqual(rc, 0)
-        self.assertIn("Alg.1.2 (another worker is auditing it)", " ".join(str(c.args[0]) for c in log.call_args_list))
-        self.assertEqual(self.roadmap.published[-1]["title"], "Assess Alg.1.1 at 1234567")
+    def test_an_area_another_worker_holds_or_an_open_pull_request_covers_is_passed_over(self):
+        self.run_round(["GOOD"])
+        # The area's lease is held through publication and released after.
+        self.assertEqual(self.roadmap.leases, {"audit-area/Alg"})
+        self.assertEqual(Claim.live, set())
+        Claim.busy = {"audit-area/Alg"}
+        with patch.object(ar, "log") as log, self.assertRaisesRegex(NoProgress, "nothing to audit among 2"):
+            self.run_round(["GOOD"])
+        self.assertIn("Alg.1.1 (another worker is auditing Alg)", " ".join(str(c.args[0]) for c in log.call_args_list))
+        Claim.busy = set()
         self.roadmap.open_areas = {"Alg": 7}
         Claim.busy = set()
         with self.assertRaisesRegex(NoProgress, "nothing to audit among 2"):
@@ -513,6 +527,20 @@ class Round(unittest.TestCase):
         (skips,) = [line for line in lines if line.startswith("audit: skipped")]
         self.assertTrue(skips.startswith("audit: skipped 10: Alg.2.1 (only unreadable credit chains (1)"), skips)
         self.assertTrue(skips.endswith("; and 5 more"), skips)
+
+    def test_a_lost_publication_spends_nothing_and_gives_nothing_up(self):
+        for lost in ("lapse", "publisher"):
+            Claim.lapse = lost == "lapse"
+            self.roadmap.contended = "" if lost == "lapse" else "assess/1234567/Alg was written by another publisher"
+            with self.assertRaisesRegex(NoProgress, "Alg.1.2 was not published"):
+                self.run_round(["GOOD"])
+            clone = ar.clone_dir(self.worker.cfg)
+            self.assertEqual(ar.local_branches(clone), [], lost)
+            self.assertEqual(aq.audits_used(ar.records(clone), "auditor", time.time()), 0, lost)
+            self.assertEqual(ar.given_up(self.worker.cfg), {}, lost)
+            self.assertFalse(self.counters.get(AUDIT_ERROR_KEY), lost)
+            self.assertEqual(self.roadmap.published, [], lost)
+            self.assertEqual(Claim.live, set(), lost)
 
     def test_the_audit_commands_refusal_of_an_entry_gives_it_up_without_an_error(self):
         os.environ["FAKE_PLAN_REFUSE"] = "the queue entry is at fp 1:bbbbbbbbbbbb; rebuild it"
@@ -797,11 +825,11 @@ class Publication(unittest.TestCase):
         with (
             patch.object(roadmap, "_gh", self.gh()),
             patch("tauceti_worker.github.can_push", lambda repo: False),
-            patch("tauceti_worker.github.GitHub.pull_for_head", lambda self, owner, branch: None),
         ):
             url = roadmap.publish(self.clone, "assess/1234567/Alg", "Assess Alg.1.1 at 1234567", "body", "auditor")
         self.assertEqual(url, "https://github.com/Owner/Roadmap/pull/5")
-        fork, parent, create = self.calls
+        fork, parent, listing, create = self.calls
+        self.assertEqual(listing[:2], ["pr", "list"])
         self.assertEqual(fork, ["repo", "fork", "Owner/Roadmap", "--clone=false"])
         self.assertEqual(parent, ["api", "repos/auditor/Roadmap", "--jq", ".parent.full_name"])
         body_file = create[-1]
@@ -826,6 +854,62 @@ class Publication(unittest.TestCase):
         self.assertEqual(
             git("--git-dir", str(self.fork), "rev-parse", "assess/1234567/Alg"),
             git("rev-parse", "HEAD", cwd=self.clone),
+        )
+
+    def test_of_two_publishers_of_one_area_the_second_push_fails_and_the_first_stays(self):
+        # Both pass the open pull request check before either pushes: the reviewer's interleaving,
+        # as when the area lease is not shared.
+        canonical = self.tmp / "Owner" / "Roadmap"
+        canonical.parent.mkdir()
+        git("init", "-q", "--bare", str(canonical))
+        branch, prs = "assess/1234567/Alg", []
+
+        def gh(args):
+            self.calls.append(args)
+            if args[:2] == ["pr", "list"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps(prs), "")
+            if args[:2] == ["pr", "create"]:
+                head = args[args.index("--head") + 1].split(":")[1]
+                prs.append({"number": len(prs) + 1, "headRefName": head, "title": args[args.index("--title") + 1]})
+                return subprocess.CompletedProcess(args, 0, f"https://forge.invalid/pull/{len(prs)}\n", "")
+            return subprocess.CompletedProcess(args, 1, "", "unexpected")
+
+        clones = {}
+        for name in ("a", "b"):
+            clones[name] = self.tmp / f"clone-{name}"
+            git("init", "-q", "-b", branch, str(clones[name]))
+            git("commit", "-q", "--allow-empty", "-m", f"Assess by {name}", cwd=clones[name])
+        a = ar.GitHubRoadmap("Owner/Roadmap", base_url=f"file://{self.tmp}")
+        b = ar.GitHubRoadmap("Owner/Roadmap", base_url=f"file://{self.tmp}")
+        read, waiting = a._remote_oid, [b]
+
+        def interleaved(url, ref):
+            expected = read(url, ref)
+            while waiting:
+                waiting.pop().publish(clones["b"], branch, "Assess Alg.1.2 at 1234567", "body", "auditor")
+            return expected
+
+        with (
+            patch.object(a, "_gh", gh),
+            patch.object(b, "_gh", gh),
+            patch.object(a, "_remote_oid", interleaved),
+            patch("tauceti_worker.github.can_push", lambda repo: True),
+            self.assertRaisesRegex(ar.Contended, "written by another publisher"),
+        ):
+            a.publish(clones["a"], branch, "Assess Alg.1.1 at 1234567", "body", "auditor")
+        self.assertEqual(
+            git("--git-dir", str(canonical), "rev-parse", branch), git("rev-parse", "HEAD", cwd=clones["b"])
+        )
+        self.assertEqual([(p["headRefName"], p["title"]) for p in prs], [(branch, "Assess Alg.1.2 at 1234567")])
+        # Under the lease, a publisher that comes second sees the open pull request and pushes nothing.
+        with (
+            patch.object(a, "_gh", gh),
+            patch("tauceti_worker.github.can_push", lambda repo: True),
+            self.assertRaisesRegex(ar.Contended, "pull request for Alg is open"),
+        ):
+            a.publish(clones["a"], branch, "Assess Alg.1.1 at 1234567", "body", "auditor")
+        self.assertEqual(
+            git("--git-dir", str(canonical), "rev-parse", branch), git("rev-parse", "HEAD", cwd=clones["b"])
         )
 
     def test_open_assessment_pull_requests_of_any_account_are_read_by_area(self):
