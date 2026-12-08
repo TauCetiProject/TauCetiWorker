@@ -70,6 +70,20 @@ def max_open_prs() -> int:
     return positive_integer(os.environ.get("TAUCETI_MAX_OPEN_PRS", MAX_OPEN_PRS))
 
 
+AUDITS_PER_DAY = 30
+
+
+def audits_per_day() -> int:
+    """TAUCETI_AUDITS_PER_DAY: section audits one auditor account may record in a day
+    (docs/audit-queue.md); 0 turns audits off. Die on anything but a non-negative integer."""
+    raw = os.environ.get("TAUCETI_AUDITS_PER_DAY", "").strip()
+    if not raw:
+        return AUDITS_PER_DAY
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise Die(f"TAUCETI_AUDITS_PER_DAY must be a non-negative integer, not {raw!r}")
+    return int(raw)
+
+
 def is_git_url(value: str) -> bool:
     """Whether value has a URL shape accepted by `git clone` (including scp-style SSH URLs)."""
     try:

@@ -442,6 +442,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_GOAL_ONLY` | _(unset)_ | `1` for `--goal-only`. |
 | `TAUCETI_ROADMAP_LISTS_REF` | _(unset)_ | Branch of the roadmap repository to read the roadmap checkout from instead of its default branch, typically `lists` (see [goals](target-lists.md#goals)). A plain branch name; unset, blank or anything else means the default branch. A remote that does not list the branch means the default branch; a failed refresh keeps the last snapshot, and with none kept, goal rounds assign nothing until one is fetched. |
 | `TAUCETI_CREDIT_FORGE` | `github` | Whose shared claims repository holds [credits](credits.md): `github` or `forgejo`. |
+| `TAUCETI_AUDITS_PER_DAY` | `30` | Section audits one auditor account records in a day; `0` turns audits off. See [the audit queue](audit-queue.md#daily-budget). |
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
