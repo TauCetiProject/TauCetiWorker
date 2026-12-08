@@ -419,8 +419,8 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
     MAX_ENRICHED a round, the least recently asked first and on a tie a rebuild first: rebuilding
     each pull request of `cited` (numbers) that is neither listed nor kept, and the merge commit and
     time of a merged row whose marker names one of `sections`. Reads left over re-read kept rows the
-    listing no longer shows, cited or naming one of `sections`, unobserved for REREAD_S, the least
-    recently observed first. A listed row replaces a kept one for the round; a kept row is dropped
+    listing no longer shows, cited or naming one of `sections`, neither observed nor asked for
+    REREAD_S, the least recently observed or asked first. A listed row replaces a kept one for the round; a kept row is dropped
     once its pull request is seen open again, and kept when a later queue proof fails, which cannot
     be told from a failed read."""
     from .config import SourceUnavailable
@@ -522,8 +522,10 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
     reading = {f["number"] for _, f in reads}
 
     def stale(n):
-        at = seen.get(held[n], 0)
-        return at if isinstance(at, (int, float)) else 0
+        # A failed read moves `tried` and not `seen`: by the later of the two, a row read this round
+        # goes behind every row not read since, so rows that keep failing cannot hold the budget.
+        at = [t for t in (seen.get(held[n]), tried.get(held[n])) if isinstance(t, (int, float))]
+        return max(at, default=0)
 
     due = {
         n

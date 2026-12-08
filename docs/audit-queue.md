@@ -209,11 +209,15 @@ gates.
    its reads on unresolved rows and every cited or queued landing is resolved
    in time. Reads the budget has left re-read kept rows the listing no longer
    shows that a queued goal's assessment cites or whose marker names a section
-   of the queued goals and that were not observed for a day, the least
-   recently observed first. An edit made while a pull request is out of the
-   listing is seen only when its row is next observed this way or listed
-   again; with many such rows and little budget left, that can take several
-   rounds.
+   of the queued goals and that were neither observed nor asked for in a day,
+   the one observed or asked least recently first. A failed read counts as
+   asked and keeps the row as last observed, so a row read in one round goes
+   behind every row not read since, and rows that keep failing take turns
+   with the rest instead of taking the budget every round: each such row is
+   read in time however many others fail. An edit made while a pull request
+   is out of the listing is seen only when its row is next observed this way
+   or listed again; with many such rows and little budget left, that can take
+   several rounds.
 4. Statements: `tauceti-progress audit statements` (no arguments; through
    `TAUCETI_AUDIT_TOOL` when set) prints `source_commit:`, `statements_sha256:`
    and `path:`; it downloads only when the documentation build changed, so a

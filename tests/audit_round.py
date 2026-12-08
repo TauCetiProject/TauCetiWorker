@@ -891,6 +891,41 @@ class QueueLandings(unittest.TestCase):
             self.assertEqual(round_reads(), ([10, 11, 12, 4], [1, 2, 3, 10, 11, 12]))
             self.assertEqual(round_reads(), ([4], [1, 2, 3, 10, 11, 12]))
 
+    def test_stale_rows_that_keep_failing_do_not_crowd_out_a_readable_one(self):
+        from tauceti_worker.targets import MERGED_LIMIT, MergedPRs
+
+        count = ar.MAX_ENRICHED + 1
+        # #1–#40 land work on another section of the goal, #41 on the judged one.
+        rows = [self.merged(n, key="Alg.1.2") for n in range(1, count)] + [self.merged(count)]
+        views = {n: self.view(n) for n in range(1, count + 1)}
+        newer = [self.merged(1000 + n, key=f"Geo.1.{n}", focus="Geo") for n in range(MERGED_LIMIT)]
+        start = 1_800_000_000
+
+        def round_at(at, merged_rows, views):
+            source = Source(merged_rows=merged_rows, views=views)
+            with patch.object(ar.time, "time", return_value=at):
+                facts = ar.landings(source, self.chosen, self.memory)
+            return facts, sorted(n for n, _ in source.viewed)
+
+        # Two listed rounds resolve every landing commit; then the listing moves on.
+        round_at(start, rows, views)
+        facts, _ = round_at(start + 60, rows, views)
+        self.assertTrue(all("revision" in f for f in facts))
+        self.assertEqual(self.judged(facts, count, "1" * 64)[0], "done")
+        # #1–#40 cannot be read any more; #41's body was corrected to a partial marker.
+        corrected = {count: self.view(count, body=self.merged(count, partial=True)["body"])}
+        aged = MergedPRs(newer, complete=False)
+        facts, viewed = round_at(start + 2 * ar.REREAD_S, aged, corrected)
+        self.assertEqual(viewed, list(range(1, count)))
+        self.assertEqual(self.judged(facts, count, "1" * 64)[0], "done")
+        facts, viewed = round_at(start + 4 * ar.REREAD_S, aged, corrected)
+        self.assertEqual(viewed, [*range(1, count - 1), count])
+        self.assertEqual(self.judged(facts, count, "1" * 64)[0], "open")
+        # The failed reads kept every row as last observed.
+        kept = json.loads(self.memory.read_text())["kept"]
+        self.assertEqual(sum(bool(kept[f"org/lib#{n}"]["markers"]) for n in range(1, count)), count - 1)
+        self.assertEqual(sum("revision" in f for f in facts if f["number"] < count), count - 1)
+
 
 class Choosing(unittest.TestCase):
     def ctx(self, **extra):
