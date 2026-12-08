@@ -245,6 +245,30 @@ class Queue(Fixture):
             "conflicting-assessments", [e["reason"] for e in self.queue(rows, [confirms, rejects, settle])]
         )
 
+    def test_a_mixed_reaudit_settles_the_conflict_that_queued_it(self):
+        r5 = "5" * 40
+        revisions = {**POSITIONS, r5: 5}
+        rows = [pull(10, "Alg.1.1", revision=R1), pull(11, "Alg.1.1", revision=R1)]
+        both = assessment("a1", "Alg.1.1", "confirms", [("marker", "10"), ("marker", "11")], revision=R2)
+        rejects = assessment("a2", "Alg.1.1", "rejects", [("marker", "10")], at="2026-12-02T00:00:00Z")
+        (entry,) = self.queue(rows, [both, rejects], revisions=revisions)
+        self.assertEqual(entry["reason"], "conflicting-assessments")
+        self.assertEqual(entry["evidence"], [{"kind": "marker", "ref": "10"}, {"kind": "marker", "ref": "11"}])
+
+        def mixed(n, revision, at):
+            # What `audit apply` writes for a confirms answer that judged some evidence insufficient:
+            # one record per verdict, alike but for id, verdict and evidence.
+            shared = {"revision": revision, "at": at, "reason": "11 completes the section; 10 does not"}
+            return [
+                assessment(f"c{n}", "Alg.1.1", "confirms", [("marker", "11")], **shared),
+                assessment(f"r{n}", "Alg.1.1", "rejects", [("marker", "10")], **shared),
+            ]
+
+        settled = [both, rejects, *mixed(4, R4, "2026-12-03T00:00:00Z")]
+        self.assertEqual(self.queue(rows, settled, revisions=revisions), [])
+        again = [*settled, *mixed(5, r5, "2026-12-04T00:00:00Z")]
+        self.assertEqual(self.queue(rows, again, revisions=revisions), [])
+
     def test_classifications_are_read_and_roadmap_entries_reported(self):
         directory = self.roadmap / "goals" / "fingerprint-changes"
         directory.mkdir()
