@@ -6002,6 +6002,54 @@ class StalledEmergencyHead(ControllerCase):
         self.assertEqual(len(self.ejections()), 1, "once")
         self.assertEqual(self.controller.input_for(PROJECT, 102)["state"], "inserted", "the queue moves on")
 
+    def test_a_crash_loop_ends_the_emergency_batch_but_keeps_the_approval(self):
+        # Batch 506's repair task 1521 was given back 332 times as `KeyError: 'members'`: a worker bug.
+        for _ in range(6):
+            self.release(error="KeyError: 'members'")
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": self.emergency["id"]})["state"], "removed")
+        [ended] = self.controller.store.journal_entries("emergency-ended")
+        self.assertEqual(ended["detail"]["cause"], "stalled")
+        self.assertNotEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled", "no approval withdrawn")
+        [escalated] = [
+            e
+            for e in self.controller.store.journal_entries("escalated")
+            if e["detail"]["action"] == "stalled-head-ejected"
+        ]
+        self.assertIn("its approval stands", escalated["detail"]["detail"])
+        self.assertIn("KeyError", " ".join(escalated["detail"]["lines"]))
+
+    def test_one_infrastructure_release_keeps_the_approval(self):
+        for _ in range(5):
+            self.release()
+        self.release(reason="artifacts_unavailable", error="the build cache is unreachable")
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": self.emergency["id"]})["state"], "removed")
+        self.assertNotEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+
+    def reject(self):
+        task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+        self.assertIsNotNone(task, "the task is still offered")
+        # A chain that drops the member (its tip is the base) is rejected as `invalid-chain`.
+        result = self.controller.submit_task(task.task_id, task.claim_token, self.emergency["base"], "")
+        self.assertEqual(result.reason, "invalid-chain")
+        self.clock.advance(1200)
+        return result
+
+    def test_rejected_results_in_a_row_eject_the_head(self):
+        for _ in range(5):
+            self.reject()
+        self.controller.tick()
+        self.assertEqual(self.ejections(), [], "five rejected results")
+        reason = self.reject().reason
+        self.controller.tick()
+        [entry] = self.ejections()
+        self.assertEqual(entry["detail"]["releases"], 6)
+        self.assertIn("rejected", entry["detail"]["rule"])
+        self.assertIn(f"rejected {reason}", entry["detail"]["reasons"])
+        row = self.controller.input_for(PROJECT, 101)
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "unapproved"), "the agent's own results")
+
     def test_a_submission_starts_the_count_again(self):
         for _ in range(5):
             self.release()
@@ -6035,7 +6083,7 @@ class StalledEmergencyHead(ControllerCase):
         self.release()
         self.controller.tick()
         [entry] = self.ejections()
-        self.assertIn("no submission for", entry["detail"]["rule"])
+        self.assertIn("no accepted result for", entry["detail"]["rule"])
 
     def test_a_live_claim_is_waited_for(self):
         self.controller.set_setting("stalled_head_eject_releases", 0, "t")

@@ -136,18 +136,31 @@ emergency batch is one PR an admin forced to the front, so the controller now do
 (`Controller._eject_stalled_head`):
 
 - **When.** The head is an emergency batch and its open `repair` or `rebase_conflict` task has been
-  given back `stalled_head_eject_releases` (6) times since the claim of its last submission (or
-  since the task was created), or has gone `stalled_head_eject_seconds` (3 hours) since then while
-  given back at least 3 times. Any submission starts the count again, a checkpoint or a rejected
-  result included, so a repair that still submits is never ejected. Releases as `worker-stopped`,
-  `inference_unavailable`, `prepared_clean` or `superseded` do not count, so a head that workers
-  could not try (stopped workers, an inference outage) is not ejected by the clock alone.
+  given back, or had a result rejected, `stalled_head_eject_releases` (6) times since the claim of
+  its last adopted result or checkpoint (or since the task was created), or has gone
+  `stalled_head_eject_seconds` (3 hours) since then with at least 3 such events. Each claim counts
+  once. An adopted result or a checkpoint starts the count again, so a repair that makes progress is
+  never ejected; a repair that keeps submitting results the queue rejects (`invalid-chain`,
+  `no-repair-edited`, ...) is a loop like one that keeps giving the task back. Releases as
+  `worker-stopped`, `inference_unavailable`, `prepared_clean` or `superseded` do not count, so a
+  head that workers could not try (stopped workers, an inference outage) is not ejected by the clock
+  alone.
+- **Crash loops keep the approval.** An event is the agent's judgement when it is a release as
+  `agent_failed` whose error is not a worker exception (`<ExceptionClass>: <message>`, as batch
+  506's `KeyError: 'members'`, which the worker also reports as `agent_failed`) or a timeout
+  (`STALLED_HEAD_CRASH`, matched on the `released` journal entry), or a result rejected for its own
+  content. Every other counted event is a crash or infrastructure event: another release reason
+  (`artifacts_unavailable`, `agent_launch_failed`, `expired`, ...) or a rejection that says nothing
+  about the result (`claim-expired`, `claim-superseded`, `version-mismatch`, `policy-changed`,
+  `scope-unavailable`, `not-authorized`, `tip-unavailable`). If any event of the stall is one, the
+  emergency batch still ends as below, but the PR's approval is not withdrawn: it waits again as an
+  ordinary PR, and the message quotes the crash errors.
 - **Waiting for the claim.** Once due, the task is no longer offered; a claim still live is waited
   for, and the head is not ejected while it is about to land (a pending promotion or a passed
   attempt).
 - **What.** As `gerat emergency-`: the emergency batch ends (`emergency-ended`, cause `stalled`), its
-  member goes back where it was, and its tasks, claims and runs are retired. Then as `gerat r-`:
-  the PR's approval is withdrawn (input `cancelled`, reason `unapproved`, actor
+  member goes back where it was, and its tasks, claims and runs are retired. Then as `gerat r-`,
+  unless the stall held a crash (above): the PR's approval is withdrawn (input `cancelled`, reason `unapproved`, actor
   `controller:stalled-head`); a new `r+` brings it back. A PR that went back to an ordinary batch
   that is sealed or claimed stays there, and the message says so.
 - **The repair work is kept.** The batch ref (`refs/tauceti-queue/batches/<id>/v<version>`) and the
@@ -229,5 +242,5 @@ that report (`tauceti_queue/stuck_heads.py`):
 | `repair_stall_retry_seconds` | `1800` | first wait before a stalled task is offered again |
 | `repair_stall_retry_max_seconds` | `14400` | the most that wait doubles to |
 | `head_progress_alert_seconds` | `10800` | how long the head may stay unchanged before its progress alert; 0: off |
-| `stalled_head_eject_releases` | `6` | releases of an emergency head's open repair task, since its last submission, that eject the head; 0: off |
-| `stalled_head_eject_seconds` | `10800` | time without a submission, with at least 3 releases, that ejects an emergency head; 0: off |
+| `stalled_head_eject_releases` | `6` | releases or rejected results of an emergency head's open repair task, since its last adopted result or checkpoint, that eject the head; 0: off |
+| `stalled_head_eject_seconds` | `10800` | time without an adopted result or checkpoint, with at least 3 releases or rejected results, that ejects an emergency head; 0: off |
