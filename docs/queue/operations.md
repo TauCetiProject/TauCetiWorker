@@ -697,6 +697,21 @@ succeeds before then continues the claim.
   build and the helpers' builds together: the serial build keeps `TAUCETI_REPAIR_LEAN_JOBS` and the
   helpers share the rest, which caps both their number and each one's jobs (by default 8 helpers at
   1 job each; decisions 219 and 231).
+- **Host-wide Lean job budget.** The next head's pre-rebased preparation builds at up to
+  `critical_lean_jobs` (32) Lean jobs while the other workers' builds narrow to their share of
+  `repair_lean_job_budget` (48), with memory watched (decision 330, option A; [repair-task.md](repair-task.md),
+  "Host-wide Lean job budget"). Turn it off without a deploy with
+  `uv run tauceti-queue settings set critical_lean_jobs 0`: the next renewal (within 15 s for a
+  preparation) plus the worker's next 10 s memory check lowers a running boosted build's limit to
+  16, its extra compilers finish their current modules, and every later build stays at 16. The workers'
+  leases, the boosted build's slot `limit` and any memory fallback (`fallback.json`, with its reason and
+  `until`) are in `~/TauCetiQueue-data/lean-jobs/`; deleting `fallback.json` ends a fallback early. The
+  worker journals log `[lean-budget]` lines: a critical preparation that builds at 16 and why, a
+  fallback and its reason, and each task's grants with the lowest memory available and the highest
+  memory pressure its watch saw.
+  Each worker takes its lease when it starts, and a boost starts only once both other repair workers
+  hold leases there, so a live rollout needs no ordering: until all three units run the budget's
+  code, every build stays at 16.
 - The content clone named by `TAUCETI_QUEUE_CLONE` (the installer creates it).
 
 ### Terminal repair worktree cleanup
@@ -1036,6 +1051,8 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `repair_concurrency` | `1` | integer, at least 1 |
 | `background_start_limit` | `2` | integer, at least 0; 0 disables new background claims |
 | `stall_interval_seconds` | `900` | integer, at least 1 |
+| `critical_lean_jobs` | `32` | integer, at least 0; at most 16 (the per-build cap) turns the host-wide Lean job budget off (Repair workers below) |
+| `repair_lean_job_budget` | `48` | integer, at least 0; 0 turns the host-wide Lean job budget off |
 | `publication_enabled` | `false` | `true` or `false` |
 | `claim_ttl_seconds` | `900` | integer, at least 0 |
 | `dispatch_timeout_seconds` | `600` | integer, at least 0 |
@@ -1089,7 +1106,8 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `forgejo_placement_enabled` | `true` | `true` or `false`; `false` keeps waiting Forgejo inputs out of insertion while Forgejo is unavailable ([mixed-sources.md](mixed-sources.md), "Landing GitHub work while Forgejo is unavailable") |
 | `forgejo_recent_listing` | `true` | `true` or `false`; between full Forgejo listings, list the open Forgejo PRs updated since the last listing on every pass ([mixed-sources.md](mixed-sources.md)) |
 | `forgejo_recheck_seconds` | `21600` | integer, at least 0; a settled Forgejo PR whose listed facts are unchanged is evaluated again this long after its last attempt ([mixed-sources.md](mixed-sources.md)) |
-| `control_lane_enabled` | `false` | `true` or `false`; stage GitHub control-file PRs in their own lane batch ([mixed-sources.md](mixed-sources.md), "The control-file lane") |
+| `control_lane_enabled` | `false` | `true` or `false`; stage GitHub control-file PRs in their own lane batch ([mixed-sources.md](mixed-sources.md), "The control-file lane"). Off (decision 344), an admin-approved control-file PR joins ordinary batches ("Admin scope grants in ordinary batches"); on is the rollback |
+| `control_lane_yields_to_prepared` | `true` | `true` or `false`; the control-file lane batch waits one turn behind a next batch whose preparation on `main` is finished or claimed, instead of discarding it; `false` lets it overtake as before ([mixed-sources.md](mixed-sources.md), "The control-file lane") |
 | `sprint_label` | empty | text; while set, only PRs carrying this label enter batches, and setting it dissolves the open batches (below, "Sprint mode"); empty is normal batching |
 
 Escalations (the start and end of an infrastructure backoff) are sent as Zulip direct messages when
@@ -1388,6 +1406,15 @@ an open emergency batch is kept, and `bors emergency` (with `emergency_evict` to
 it is asked to, labelled or not.
 
 ### Landing a PR urgently: `bors emergency`, not an admin merge
+
+Approval and speed are separate commands. An admin's `gerat r+` (or `bors r+`) on a PR that changes
+human-owned paths (`AGENTS.md`, `README.md`, docs, `.github/`, `scripts/`) only authorizes their
+scope: the PR joins ordinary batches like any other ([mixed-sources.md](mixed-sources.md), "Admin
+scope grants in ordinary batches"). To make any approved PR faster, choose one:
+
+- `gerat p=10` (or `gerat r+ p=10` when approving): ahead of lower priorities in the insertion
+  window, so it normally joins the next ordinary batch; no batch is overtaken. A reviewer may set it.
+- `gerat emergency`: lands it next, as below; admins only.
 
 To land an approved PR ahead of the queue (a harness or staging fix, a broken `main`), a repository
 admin comments `bors emergency` on it (withdraw with `bors emergency-`), or runs

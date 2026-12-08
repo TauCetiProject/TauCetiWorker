@@ -102,6 +102,7 @@ RUN_STDLIB=(
   local_lint.py
   lean_pressure.py
   repair_pressure.py
+  repair_lean_budget.py
   repair_agent_tools.py
   repair_parallel_fold.py
   round_storage.py
@@ -331,6 +332,7 @@ RUN_STDLIB=(
   round_worktrees.py
   direct_run_isolation.py
   background_relink.py
+  lake_prune.py
   checkout_without_pull_ref.py
 )
 # special-cased python tests (handled explicitly in run_one)

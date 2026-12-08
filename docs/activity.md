@@ -187,6 +187,12 @@ their share of this overhead. Costs used to estimate a landed PR's share include
 windows, but exclude work after landing. The spending numerator retains the displayed
 time window, so daily rates still fluctuate with landing delays.
 
+Review records come from `records/rounds/<pr>/*.json` in the freshest TauCetiData clone. A real
+clone is read through its Git objects at the commit validated against FETCH_HEAD or origin/main
+(one read-only `git cat-file --batch`, never a fetch), never from its files, so a clone without
+a working tree reads the same as one with it. A PR whose records cannot be read keeps its cached
+records but is not counted as verified until a later pass reads them.
+
 `Landed PRs with attribution data` reports coverage. Missing exact LOC, review records,
 cost links or calibration samples supply no attributed output. With no covered PRs the
 attributed rate is unavailable; partial output is shown with its coverage rather than

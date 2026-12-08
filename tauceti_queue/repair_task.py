@@ -79,6 +79,7 @@ from tauceti_queue import (
     repair_audit,
     repair_cache,
     repair_context,
+    repair_lean_budget,
     repair_lookahead,
     repair_numproj,
     repair_parallel,
@@ -587,6 +588,8 @@ class TaskClient:
             interval = payload.get("renew_after")
             if type(interval) in (int, float) and 0 < interval <= 300:
                 task.renew_after = float(interval)
+            # The operator's current Lean job budget settings, applied to the running task.
+            repair_lean_budget.update_settings(task, payload.get(repair_lean_budget.EXTRA_KEY))
         return float(value)
 
     def submit(self, task: Task, tip: str, pushed_ref: str, notes: dict | None, *, checkpoint: bool = False) -> dict:
@@ -1091,6 +1094,11 @@ class RunnerConfig:
     # took 58 of a session's 60 minutes). ``lake build`` and ``check-findings`` are not limited; 0 turns
     # the limit off.
     fix_lean_limit: float = repair.FIX_LEAN_LIMIT_SECONDS
+    # Any one command the agent runs in any turn, whatever the program, builds excepted (``lake build`` and
+    # the listings' ``build``, ``check`` and ``check-findings``; ``repair_agent_tools.unlimited``). Task
+    # 2046's agent held the queue's head for most of an hour in Python scans of the whole library's
+    # imports. 0 turns the limit off.
+    command_limit: float = repair.COMMAND_LIMIT_SECONDS
     build_timeout: float = 3 * 3600
     agent_attempts: int = 2  # ordinary agent failures or locally invalid chains
     validation_retries: int = 1  # ``adopted: false`` with a validation reason
@@ -1796,11 +1804,13 @@ def prompt_context(
     artifacts: dict | None = None,
     listings: Path | None = None,
     shell_limit: int = repair.SHELL_LIMIT_SECONDS,
+    command_limit: int = repair.COMMAND_LIMIT_SECONDS,
     worker_verifies: bool = False,
 ) -> PromptContext:
     """``artifacts`` is the ``prepare_artifacts`` record (the prompt says when the build is cold);
     ``listings`` is where the member listings and the check script go (``repair.listings_path``);
-    ``shell_limit`` is the agent's foreground shell limit in seconds, as ``run_repair_agent`` sets it."""
+    ``shell_limit`` is the agent's foreground shell limit in seconds, and ``command_limit`` its limit on any
+    command but a build, as ``run_repair_agent`` sets them."""
     findings = findings if findings is not None else task_findings(task)
     # Streaming/verification replaces errors, not the retained admission observations.
     knowledge = task_findings(task).get("admission_predictions")
@@ -1839,6 +1849,7 @@ def prompt_context(
         worker_verifies=worker_verifies and not cold,
         listings_path=listings,
         shell_limit=shell_limit,
+        command_limit=command_limit,
         pre_rebased=pre_rebased(task) is not None,
         scope_failure_only=scope_only_repair(task),
     )
@@ -2166,6 +2177,9 @@ def run_repair_agent(
             changes[repair_agent_tools.LEAN_LIMIT_VARIABLE] = (
                 f"{lean_limit:g}" if lean_limit and lean_limit > 0 else None
             )
+            changes[repair_agent_tools.COMMAND_LIMIT_VARIABLE] = (
+                f"{cfg.command_limit:g}" if cfg.command_limit and cfg.command_limit > 0 else None
+            )
             started = time.monotonic()
             session_resume = sessions.get(provider)
             state.write(
@@ -2451,7 +2465,13 @@ def run_parallel_groups(
     )
     state.write("agent_running", agent_label="parallel", groups=[g.summary() for g in groups])
     context = prompt_context(
-        task, None, findings, artifacts=state.record.get("artifacts"), listings=None, shell_limit=int(cfg.shell_limit)
+        task,
+        None,
+        findings,
+        artifacts=state.record.get("artifacts"),
+        listings=None,
+        shell_limit=int(cfg.shell_limit),
+        command_limit=int(cfg.command_limit),
     )
     context.repair_context = ownership
     record.update(
@@ -2652,8 +2672,19 @@ def run_task(
     cache_cleanup = before_task(cache_root)
     if cache_cleanup["state"] != "busy":
         log(f"repair cache retention: {json.dumps(cache_cleanup, sort_keys=True)}")
-    with cache_lease(cache_root), worktree_lease(cfg.root, task.task_id):
+    with cache_lease(cache_root), worktree_lease(cfg.root, task.task_id), lean_budget_lease(task):
         return _run_task(cfg, task, client, resume_state=resume_state, stop=stop)
+
+
+def lean_budget_lease(task: Task) -> repair_lean_budget.Lease:
+    """The task's place in the host-wide Lean job budget (``repair_lean_budget``): the next head's
+    pre-rebased preparation is the critical prepare, which may build wider while the others narrow."""
+    return repair_lean_budget.Lease(
+        task,
+        repair_sandbox.lean_jobs(),
+        repair_lean_budget.directory(),
+        critical=pre_rebased(task) is not None,
+    )
 
 
 def no_repair_problem(clone: Path, task: Task, source_pr: str, prefix: str, tip: str) -> str | None:
@@ -2949,6 +2980,7 @@ def resolve_one(
             artifacts=artifacts,
             listings=repair.listings_path(worktree),
             shell_limit=int(cfg.shell_limit),
+            command_limit=int(cfg.command_limit),
             worker_verifies=cfg.worker_audits,
         )
         context.repair_context = ownership
@@ -3941,6 +3973,7 @@ def _run_task(
                     artifacts=outcome.get("artifacts") or state.record.get("artifacts"),
                     listings=repair.listings_path(worktree),
                     shell_limit=int(cfg.shell_limit),
+                    command_limit=int(cfg.command_limit),
                     worker_verifies=cfg.worker_audits,
                 )
                 context.repair_context = ownership
@@ -4910,6 +4943,11 @@ def serve(
 
     require_task_execution(cfg=cfg)
     admin = admin or AdminCheck(cfg)
+    # This worker's lease in the host-wide Lean job budget, idle until it claims: another worker's
+    # critical prepare boosts only once every worker holds one (``repair_lean_budget.grant``).
+    lean_budget_root = repair_lean_budget.directory()
+    if lean_budget_root is not None and repair_sandbox.lean_jobs():
+        repair_lean_budget.register(lean_budget_root)
     summary: dict = {
         "schema": HEARTBEAT_SCHEMA,
         "pid": os.getpid(),

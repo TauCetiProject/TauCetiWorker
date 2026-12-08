@@ -46,7 +46,16 @@ LAKE = re.compile(r"^error: (" + PATH + r"):(\d+):(\d+):")
 DOT_NOTATION = re.compile(r"^(" + PATH + r"):(\d+):\d+: error: dot-notation namespace lint: (\S{1,1024}) ")
 STYLE = re.compile(r"^error: (?:\./)?(" + PATH + r"):(\d+): (.+)$")
 # Their `linter` names; the environment lint driver cannot check these.
-SOURCE_LINTERS = ("dot-notation", "style")
+SOURCE_LINTERS = ("dot-notation", "style", "source-options", "import-boundary")
+# TauCetiTools `check_source_options.py` ("Reject option overrides and metaprogramming") prints
+# `path:line: forbidden library source token(s): ...`, with no column. The sandboxed PR build runs it
+# on the checkout under `pr/`, the project's own CI on the project root. A root `TauCeti.lean` hit is
+# left unread: its module `TauCeti` is no module the targeted checks accept.
+SOURCE_OPTIONS = re.compile(r"^(?:pr/|\./)?(" + PATH + r"):(\d{1,9}): (forbidden library source token\(s\): .+)$")
+# The sandboxed PR build's import-boundary guard greps `pr/` for imports of the roadmap
+# (`TauCetiRoadmap`) or review packages and prints each hit as `pr/path:line:import ...`.
+IMPORT_BOUNDARY = re.compile(r"^pr/(" + PATH + r"):(\d{1,9}):(\s*import\s+TauCeti(?:Roadmap|Review)\b.*)$")
+IMPORT_BOUNDARY_MESSAGE = "the library must not import the roadmap or TauCetiReview"
 # The style lint's header check (TauCetiTools `HeaderStyle.lean`) prints `path: message`. Other
 # scripts use that shape too (`check-imports.py`), so only the style lint's own output is read for it.
 HEADER_STYLE = re.compile(r"^(" + PATH + r"): (.+)$")
@@ -107,6 +116,14 @@ RUNNER_LOST = re.compile(
 )
 MAX_MESSAGE = 512
 MAX_FINDINGS = 2000
+# Bump when `parse_log` learns a pattern: the controller then reads the log of an open repair task
+# whose findings name no module once more (`Controller._refresh_unlocated_diagnostics`).
+PARSER_REVISION = 1
+
+
+def located(findings: Iterable[dict]) -> bool:
+    """Some source finding names a project module."""
+    return any(f.get("kind") != "infrastructure" and str(f.get("module") or "").startswith("TauCeti") for f in findings)
 
 
 def module_of(path: str) -> str:
@@ -202,6 +219,25 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
                     linter="dot-notation",
                     declaration=dot.group(3),
                     line_number=int(dot.group(2)),
+                ),
+            )
+            continue
+        if (options := SOURCE_OPTIONS.match(line) or IMPORT_BOUNDARY.match(line)) and len(options.group(1)) <= 512:
+            path, number = options.group(1), int(options.group(2))
+            if options.re is SOURCE_OPTIONS:
+                linter, text = "source-options", options.group(3)
+            else:
+                linter, text = "import-boundary", f"{options.group(3).strip()}: {IMPORT_BOUNDARY_MESSAGE}"
+            located.setdefault(
+                ("lint", path, number, linter),
+                _finding(
+                    "lint",
+                    module_of(path),
+                    line,
+                    path=path,
+                    linter=linter,
+                    declaration=f"line {number}: {text}"[:MAX_MESSAGE],
+                    line_number=number,
                 ),
             )
             continue

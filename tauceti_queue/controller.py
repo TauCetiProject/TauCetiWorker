@@ -39,6 +39,7 @@ from . import (
     admission_planning,
     chain,
     declaration_names,
+    diagnostics,
     escalation,
     forgejo_pr_build,
     main_integration,
@@ -114,6 +115,12 @@ LANE_CONTROL = "control"
 CONTROL_EVIDENCE = "control_files"
 # `inputs.last_probe` of a GitHub input the lane could not classify yet (its head is unavailable).
 CONTROL_UNCLASSIFIED = "control-lane: waits for its head to be classified"
+# Beside `CONTROL_EVIDENCE`: the input's own paths outside the native path policy (None when more than
+# `CONTROL_PATHS_LIMIT`) and the merge base they were read from (None when there was none), which an
+# admin approval must name for the input to join ordinary batches (`_scope_grant`, decision 344).
+CONTROL_PATHS = "control_paths"
+CONTROL_MERGE_BASE = "control_merge_base"
+CONTROL_PATHS_LIMIT = 1000
 MERGED_TITLE_PREFIX = "[Merged by Bors] - "  # what bors-ng writes when it closes a squash-landed member
 # Approvals whose status comment starts at approval (a person's `bors` or `gerat` command); an
 # approval by review policy gets its first status comment when it enters staging.
@@ -320,6 +327,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # same normalized error (and no submission in between) is stalled too: a worker failing the same way
     # before it can submit. The queue alerts once and keeps offering the task. 0: off.
     "repair_stall_releases": 4,
+    # The host-wide Lean job budget of the repair workers (decision 330 A, `repair_lean_budget`): the
+    # next head's pre-rebased preparation builds at up to this many Lean jobs while the other workers'
+    # builds share what it leaves of `repair_lean_job_budget`, with memory watched. Sent in every claim
+    # and renewal, so a change reaches running tasks. At most the workers' per-build cap (16), or a
+    # budget of 0: every build at the per-build cap, as before.
+    "critical_lean_jobs": 32,
+    "repair_lean_job_budget": 48,
     # A head whose version, tip, base, CI attempt and open task have all stayed the same this long has
     # made no progress: one alert, and one message when it moves again. 0: off.
     "head_progress_alert_seconds": 10800,
@@ -342,8 +356,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # The control-file lane (`_control_lane_active`, docs/queue/mixed-sources.md): with mixed sources
     # admitted under GitHub primary, a GitHub PR whose own diff leaves the native path policy is staged
     # in its own batch, which becomes the head ahead of every ordinary open batch, and is never repaired.
-    # Off: every lane rule is off and a live lane batch is staged as an ordinary open batch.
+    # Off (decision 344): such a PR joins ordinary batches once a repository admin approved its head
+    # (`_scope_grant`), is still never repaired, and a live lane batch is staged as an ordinary open batch.
     "control_lane_enabled": False,
+    # Decision 330 B: when the head slot frees, the control-file lane batch waits one turn behind the
+    # next ordinary batch if that batch has a finished or claimed preparation on `main`
+    # (`_lane_yields_to`), instead of overtaking it and discarding that work; it then goes next. Off:
+    # the lane batch always becomes the head first, as before. `bors emergency` still lands one PR
+    # ahead of both.
+    "control_lane_yields_to_prepared": True,
     # Sprint mode (docs/queue/operations.md, "Sprint mode"): while non-empty, only waiting inputs whose
     # PR carries this label (case-insensitive, `inputs.labels`) enter batches, the control-file lane's
     # included; every other approved input keeps its approval and waits. Setting a label dissolves
@@ -453,6 +474,9 @@ PRE_REBASE_USABLE = (PRE_REBASE_CLEAN, PRE_REBASE_ADOPTED)
 OUTCOME_PENDING = "pending"
 OUTCOME_PASS = "pass"
 OUTCOME_SOURCE_FAILURE = "source-failure"
+# `_refresh_unlocated_diagnostics`: a failed read of a run's log is retried this often, this many times.
+DIAGNOSTICS_REFRESH_RETRY_SECONDS = 300
+DIAGNOSTICS_REFRESH_TRIES = 12  # an hour: longer than a GitHub rate-limit hold
 OUTCOME_INFRASTRUCTURE = "infrastructure"
 OUTCOME_SUPERSEDED = "superseded"
 # `ci_attempts.outcome_detail` prefix of a closed attempt that a re-adoption of an older attempt of the
@@ -939,6 +963,14 @@ class Controller:
         if key not in DEFAULT_SETTINGS:
             raise ControllerError("unknown-setting", key)
         return self.store.get_setting(key, DEFAULT_SETTINGS[key])
+
+    def lean_budget(self) -> dict[str, int]:
+        """The repair workers' host-wide Lean job budget settings, as claims and renewals carry them
+        (`repair_lean_budget.settings`)."""
+        return {
+            "critical_jobs": int(self.setting("critical_lean_jobs")),
+            "host_jobs": int(self.setting("repair_lean_job_budget")),
+        }
 
     def effective_settings(self) -> dict[str, Any]:
         return {key: self.setting(key) for key in DEFAULT_SETTINGS}
@@ -2857,13 +2889,20 @@ class Controller:
                     for m in edited_no_repair
                 ]
                 return reject("no-repair-edited", violations)
+            scope_supported = True
             if (
                 self.mixed is not None
                 and self.mixed.mode == "admit"
                 and self._candidate_coordinator(batch_id=batch["id"]) is not None
-                and not self.mixed.supports_candidate(task["onto"], tip_sha)
             ):
-                # Source-candidate CI would pass this chain and promotion would then refuse it
+                try:
+                    scope_supported = self._scope_supported(task["onto"], tip_sha, self._batch_grants(batch))
+                except chain.ChainError as error:
+                    # Unknown rather than refused: the worker may submit the same tip again.
+                    self.log.warning("scope of task %s submission %s could not be read: %s", task_id, tip_sha, error)
+                    return reject("scope-unavailable")
+            if not scope_supported:
+                # Source-candidate CI would refuse this chain's scope, and promotion would refuse it too
                 # (`MixedCandidateCI.verify_promotion`), holding the head: refuse it here instead.
                 self._count("chain_validation_failures")
                 violations = [
@@ -2871,7 +2910,8 @@ class Controller:
                         "source-ci-scope",
                         "the chain changes files outside the native path policy, which a batch with a "
                         "Forgejo member cannot land: leave control files (`.github/`, the lakefile, "
-                        "scripts and other files outside the project's sources) as the members have them",
+                        "scripts and other files outside the project's sources) as the members have them; "
+                        "only a member a repository admin approved may change them, exactly as approved",
                     )
                 ]
                 self.store.journal(
@@ -3463,6 +3503,7 @@ class Controller:
                 }
                 refs.append(checkpoint["retained_ref"])
                 warm_revs = list(dict.fromkeys([tip, *warm_revs]))
+        extra["lean_budget"] = self.lean_budget()
         if task["kind"] in BACKGROUND_TASKS or batch["state"] == BATCH_OPEN:
             extra["renew_after"] = HANDOFF_RENEW_SECONDS
             extra["background"] = True  # work for a later batch: its builds yield the CPU to the head's
@@ -3687,17 +3728,20 @@ class Controller:
 
     # --- the control-file lane ---------------------------------------------------------------------
 
-    def _control_lane_active(self) -> bool:
-        """Whether the control-file lane applies: on, with mixed sources admitted under GitHub primary
-        and no source-candidate CI for GitHub batches. Under Forgejo primary every batch goes through
-        source-candidate CI, which cannot authorize control files, so such a PR keeps waiting there."""
+    def _control_routing_active(self) -> bool:
+        """Whether control-file inputs are classified and routed: mixed sources admitted under GitHub
+        primary and no source-candidate CI for GitHub batches. Under Forgejo primary every batch goes
+        through source-candidate CI and lands on Forgejo first, so such a PR keeps waiting there."""
         return bool(
-            self.setting("control_lane_enabled")
-            and self.mixed is not None
+            self.mixed is not None
             and self.mixed.mode == "admit"
             and self.mixed.primary == "github"
             and self.candidate_ci is None
         )
+
+    def _control_lane_active(self) -> bool:
+        """Whether the control-file lane applies: `control_lane_enabled` and `_control_routing_active`."""
+        return bool(self.setting("control_lane_enabled") and self._control_routing_active())
 
     @staticmethod
     def _control_input(row: dict[str, Any]) -> bool:
@@ -3764,63 +3808,166 @@ class Controller:
                 request()
 
     def _ordinary_waiting(self) -> list[dict[str, Any]]:
-        """`_waiting` without the inputs the active lane takes, which ordinary insertion never probes: a
-        GitHub input enters an ordinary batch only once it is classified as not a control-file change
-        (one approved while the tick ran is classified in the next)."""
+        """`_waiting` without the inputs ordinary insertion never probes. While control-file inputs are
+        routed, a GitHub input enters an ordinary batch only once it is classified (one approved while
+        the tick ran is classified in the next), so its admin grant is known when it is probed; with the
+        lane on, the lane takes every control-file input instead.
+
+        With the lane off, a control-file input is probed like any other: with a `_scope_grant` it may
+        share a batch with Forgejo members (decision 344); without one, a batch with a Forgejo member
+        refuses it (`source-ci-scope`) and it goes into a GitHub-only batch in its turn, whose GitHub CI
+        checks the admin approval of every restricted path."""
         rows = self._sprint_inputs([row for row in self._waiting() if not self._label_blocked(row)])
         if not self.setting("forgejo_placement_enabled"):
             rows = [row for row in rows if not isinstance(row["number"], SourceNumber)]
-        if not self._control_lane_active():
+        if not self._control_routing_active():
             return rows
-        return [
-            row
-            for row in rows
-            if isinstance(row["number"], SourceNumber) or loads(row["evidence"], {}).get(CONTROL_EVIDENCE) is False
-        ]
+        lane = self._control_lane_active()
 
-    def _control_change(self, number: Any, head: str, canonical: str) -> bool | None:
-        """Whether a GitHub PR's own diff (its head against its merge base with `canonical`) leaves the
-        native path policy, the paths source-candidate CI refuses; None when that cannot be read now.
-        Run without the lock: it may fetch the head."""
+        def ordinary(row: dict[str, Any]) -> bool:
+            if isinstance(row["number"], SourceNumber):
+                return True
+            control = loads(row["evidence"], {}).get(CONTROL_EVIDENCE)
+            return control is False or (control is True and not lane)
+
+        return [row for row in rows if ordinary(row)]
+
+    def _control_change(self, number: Any, head: str, canonical: str) -> tuple[list[str] | None, str | None] | None:
+        """A GitHub PR's own paths outside the native path policy (its head against its merge base with
+        `canonical`), the paths source-candidate CI refuses without an admin grant, with that merge base;
+        the paths are None beyond `CONTROL_PATHS_LIMIT`, the merge base None when there is none (the
+        whole difference from `canonical` then counts). None when this cannot be read now. Run without
+        the lock: it may fetch the head."""
         if not self._fetch_head(number, head):
             return None
+        merge_base: str | None
         try:
-            base = chain.git(self.clone, "merge-base", canonical, head).strip()
+            merge_base = chain.git(self.clone, "merge-base", canonical, head).strip() or None
         except chain.ChainError:
-            base = canonical  # no merge base: the whole difference from `main` counts
+            merge_base = None
         try:
-            return not self.mixed.supports_candidate(base, head)
+            paths = self.mixed.restricted_paths(merge_base or canonical, head)
         except chain.ChainError as error:
             self.log.warning("control-file classification of #%s failed: %s", number, error)
             return None
+        return (paths if len(paths) <= CONTROL_PATHS_LIMIT else None), merge_base
 
     def _classify_control_inputs(self, now: float) -> None:
-        """Classify each waiting GitHub input once, before routing: a control-file change goes to the lane
-        and is never repaired (`inputs.no_repair`, durable, see `_no_repair_event`). An input row is one
-        accepted head (a push makes a new row), so the classification never needs to change."""
+        """Classify each waiting GitHub input once, before routing: a control-file change is never
+        repaired (`inputs.no_repair`, durable, see `_no_repair_event`) and goes to the lane, or with the
+        lane off to ordinary insertion (`_ordinary_waiting`). An input row is one accepted head (a push
+        makes a new row), so the classification never needs to change; one classified before its paths
+        were recorded is classified again."""
         canonical = self._canonical
-        if canonical is None or not self._control_lane_active():
+        if canonical is None or not self._control_routing_active():
             return
         for row in self._waiting():
-            if isinstance(row["number"], SourceNumber) or CONTROL_EVIDENCE in loads(row["evidence"], {}):
+            if isinstance(row["number"], SourceNumber):
+                continue
+            recorded = loads(row["evidence"], {})
+            if CONTROL_EVIDENCE in recorded and (recorded[CONTROL_EVIDENCE] is False or CONTROL_PATHS in recorded):
                 continue
             with self._lock.unlocked():
-                control = self._control_change(row["number"], row["head_sha"], canonical)
+                classified = self._control_change(row["number"], row["head_sha"], canonical)
             fresh = self.store.row("inputs", {"id": row["id"]})
             if fresh is None or fresh["state"] not in (INPUT_WAITING, INPUT_RESERVED):
                 continue
-            if control is None:
+            if classified is None:
                 if fresh["last_probe"] != CONTROL_UNCLASSIFIED:
                     self.store.update("inputs", {"id": row["id"]}, last_probe=CONTROL_UNCLASSIFIED)
                 continue
+            paths, merge_base = classified
+            control = paths is None or bool(paths)
             evidence = loads(fresh["evidence"], {})
+            first = CONTROL_EVIDENCE not in evidence
             evidence[CONTROL_EVIDENCE] = control
+            if control:
+                evidence[CONTROL_PATHS] = paths
+                evidence[CONTROL_MERGE_BASE] = merge_base
             with self.store.transaction():
                 self.store.update(
                     "inputs", {"id": row["id"]}, evidence=dumps(evidence), **({"no_repair": 1} if control else {})
                 )
-                if control:
+                if control and first:
                     self.store.journal(now, "control-classified", number=row["number"], head=row["head_sha"])
+
+    def _scope_grant(self, row: dict[str, Any], *, live_admin: bool = False) -> frozenset[str] | None:
+        """The paths outside the native path policy a repository admin's approval lets this GitHub input
+        carry into an ordinary batch (decision 344), or None. The approval must be recorded for the
+        input's own accepted head (`feeds._admin_scope`, the record the Bors feed and GitHub's scope
+        check read) and name the merge base its paths were classified against; lakefile changes are
+        never granted (`scope_grants.UNGRANTED_PATHS`). `live_admin` also asks GitHub, uncached, whether
+        the recorded approver (login and actor ID) is an admin now, as landing does; when that cannot be
+        read it raises (`GitHubUnavailable`), so landing waits rather than refusing."""
+        from . import scope_grants
+        from .feeds import _admin_scope
+
+        if isinstance(row.get("number"), SourceNumber) or not row.get("head_sha"):
+            return None
+        evidence = loads(row.get("evidence"), {})
+        paths, merge_base = evidence.get(CONTROL_PATHS), evidence.get(CONTROL_MERGE_BASE)
+        if evidence.get(CONTROL_EVIDENCE) is not True or not isinstance(paths, list) or not merge_base:
+            return None
+        if not scope_grants.grantable(paths):
+            return None
+        grant = _admin_scope(evidence, row["head_sha"])
+        if (
+            grant is None
+            or grant.get("head_sha") != row["head_sha"]
+            or grant.get("merge_base_sha") != merge_base
+            or type(grant.get("actor_id")) is not int
+        ):
+            return None
+        if live_admin:
+            # A fresh read, never the admin cache (which serves stale answers through an outage), of
+            # the recorded account: its login must still name the recorded actor ID. An unreadable
+            # answer raises `GitHubUnavailable`.
+            login = str(grant.get("actor_login") or "")
+            if not login or not self.source.repository_admin(login, actor_id=grant["actor_id"]):
+                return None
+        return frozenset(paths)
+
+    def _scope_grants(
+        self, rows: Sequence[dict[str, Any]], *, live_admin: bool = False
+    ) -> dict[tuple[str, str], frozenset[str]]:
+        """`_scope_grant` of each of `rows` (input rows), keyed as a chain commit names its member:
+        `(Source-PR, Accepted-Head)`. Empty unless control-file inputs are routed."""
+        if not self._control_routing_active():
+            return {}
+        grants = {}
+        for row in rows:
+            grant = self._scope_grant(row, live_admin=live_admin)
+            if grant is not None:
+                key = f"{self._member_repository(row['number'])}#{int(row['number'])}"
+                grants[(key, row["head_sha"])] = grant
+        return grants
+
+    def _batch_grants(
+        self, batch: dict[str, Any] | None, row: dict[str, Any] | None = None
+    ) -> dict[tuple[str, str], frozenset[str]]:
+        """`_scope_grants` of the batch's active members' inputs, and of `row` (a prospective member).
+        With `row` (a placement) and the lane on (the rollback), none: no new batch relies on a grant,
+        while one already carrying a granted member still validates its repairs with them."""
+        if row is not None and self._control_lane_active():
+            return {}
+        rows = []
+        if batch is not None:
+            for member in self._active_members(batch):
+                found = self.store.row("inputs", {"id": member["input_id"]})
+                if found is not None:
+                    rows.append(found)
+        if row is not None:
+            rows.append(row)
+        return self._scope_grants(rows)
+
+    def _scope_supported(self, base: str, tip: str, grants: dict[tuple[str, str], frozenset[str]]) -> bool:
+        """Whether source-candidate CI's scope check accepts `base..tip`: no path outside the native path
+        policy, or each such change made by a member holding a grant (`scope_grants.violations`). Raises
+        `chain.ChainError` when that cannot be read, which callers treat as unknown, never as refused."""
+        problems = self.mixed.scope_violations(base, tip, grants)  # ChainError: unknown, the caller retries
+        if problems:
+            self.log.info("source-candidate scope refuses %s..%s: %s", base[:12], tip[:12], "; ".join(problems[:3]))
+        return not problems
 
     def _lane_probe_eligible(self, row: dict[str, Any], batch: dict[str, Any]) -> bool:
         """`_probe_eligible` for the lane batch. A `source-ci-scope` refusal says nothing about this
@@ -3832,9 +3979,9 @@ class Controller:
     def _control_lane_insertion(self, now: float, probed: set[tuple[int, int]], started: float, budget: float) -> None:
         """Probe the waiting control-file inputs into the lane batch, first in first out, creating it on
         the canonical commit when none is open. Shares the tick's probe budget and `probed` set."""
+        self._classify_control_inputs(now)
         if not self._control_lane_active():
             return
-        self._classify_control_inputs(now)
         canonical = self._canonical
         rows = self._sprint_inputs(
             [row for row in self._waiting() if self._control_input(row) and not self._label_blocked(row)]
@@ -4360,6 +4507,9 @@ class Controller:
             step(now)
         offer()
         self._drain_outbox(self.clock())
+        # Last: an optional log read must not delay the head's reconciliation or the outbox.
+        offer()
+        self._refresh_unlocated_diagnostics(now)
         self._set_state("last_tick_at", now)
         return list(self._reasons)
 
@@ -5035,12 +5185,15 @@ class Controller:
         scan_unavailable: str | None = None
         scope_supported = True
         held: str | None = None
+        grants = self._batch_grants(batch, row)
         try:
             with self._lock.unlocked():
                 if not self._fetch_head(row["number"], row["head_sha"]):
                     raise chain.ChainError(f"accepted head {row['head_sha']} is not available")
                 result = chain.build(self.clone, batch["tip"], [member], chain_id=chain_id)
-                gaps, scan_unavailable, scope_supported = self._replay_preflight(batch["base"], batch["tip"], result)
+                gaps, scan_unavailable, scope_supported = self._replay_preflight(
+                    batch["base"], batch["tip"], result, grants
+                )
                 check = getattr(self.admission, "insertion_check", None)
                 if result.status == chain.CLEAN and callable(check):
                     held = check(row["number"], row["head_sha"])
@@ -5355,17 +5508,18 @@ class Controller:
         return True
 
     def _replay_preflight(
-        self, base: str, tip: str, result: chain.ChainResult
+        self, base: str, tip: str, result: chain.ChainResult, grants: dict[tuple[str, str], frozenset[str]]
     ) -> tuple[list[tuple[str, str]], str | None, bool]:
         """The checks a clean replay onto `tip` (on `base`) gets before insertion, run without the lock:
         the new import gaps, why the import scan was unavailable, and whether the source-candidate scope
-        supports the candidate (`_source_ci_required` says whether that applies)."""
+        supports the candidate under the members' admin `grants` (`_source_ci_required` says whether that
+        applies)."""
         if result.status != chain.CLEAN:
             return [], None, True
         gaps, scan_unavailable = self._new_import_gaps(tip, result)
         scope_supported = True
         if self.mixed is not None and self.mixed.mode == "admit":
-            scope_supported = self.mixed.supports_candidate(base, result.tip)
+            scope_supported = self._scope_supported(base, result.tip, grants)
         return gaps, scan_unavailable, scope_supported
 
     def _source_ci_required(self, number: Any, batch: dict[str, Any] | None) -> bool:
@@ -6155,12 +6309,13 @@ class Controller:
         result: chain.ChainResult | None = None
         gaps: list[tuple[str, str]] = []
         scope_supported = True
+        grants = self._batch_grants(None, row)
         try:
             with self._lock.unlocked():
                 if not self._fetch_head(row["number"], row["head_sha"]):
                     raise chain.ChainError(f"accepted head {row['head_sha']} is not available")
                 result = chain.build(self.clone, canonical, [member], chain_id=chain_id)
-                gaps, _, scope_supported = self._replay_preflight(canonical, canonical, result)
+                gaps, _, scope_supported = self._replay_preflight(canonical, canonical, result, grants)
         except chain.ChainError as error:
             failure = error
         finally:
@@ -6915,8 +7070,19 @@ class Controller:
             self._seal_successor(now)
             return
         # The emergency batch is staged ahead of every open batch (`_emergency_ready`), and the
-        # control-file lane batch next (`_lane_ready`): it never waits behind an ordinary batch.
-        batch = self._emergency_ready() or self._lane_ready() or self._open_batch()
+        # control-file lane batch next (`_lane_ready`), unless it yields its turn once to an ordinary
+        # batch whose preparation it would otherwise discard (`_lane_yields_to`).
+        batch = self._emergency_ready()
+        yielded_to = None
+        if batch is None and (lane := self._lane_ready()) is not None:
+            yielded_to = self._lane_yields_to(lane)
+            batch = lane if yielded_to is None else yielded_to
+            if yielded_to is not None:
+                self._reasons.append(
+                    f"control-file lane batch {lane['id']} goes after open batch {yielded_to['id']}, "
+                    f"whose preparation on main it would discard"
+                )
+        batch = batch or self._open_batch()
         if batch is None or not self._members(batch["id"]):
             return
         blocked = self._seal_blocked(batch)
@@ -6929,8 +7095,70 @@ class Controller:
                 self._seal_successor(now)
             self._reasons.append(reason)
             return
-        self._make_head(batch, now)
+        with self.store.transaction():  # the yield is recorded with the seal, or neither happens
+            self._make_head(batch, now)
+            if yielded_to is not None:
+                self._record_lane_yield(lane, batch, now)
         self._seal_successor(now)
+
+    def _lane_yields_to(self, lane: dict[str, Any]) -> dict[str, Any] | None:
+        """The ordinary open batch the ready lane batch lets go first, or None when the lane goes now.
+
+        Decision 330 B. A lane head lands on `main` ahead of the next ordinary batch, so that batch's
+        preparation on `main` (the tip the previous head landed as, or its own base when that is
+        still `main`) is carried by replay onto the lane and must be verified again: about one prepare (1504 lost 62 minutes for one PR on 4 Dec, 1554
+        overtook a preparation 65 minutes in on 6 Dec). So the lane waits behind the batch when its
+        preparation on `main` is finished (`pre_rebase_prepared` is its pre-rebased tip) or claimed by
+        a worker. A claimed one has normally run for at least the previous head's CI round (it starts
+        before that head is sent), so most of it is done; an unclaimed task or a preparation on an
+        older tip has nothing left to lose and does not hold the lane.
+
+        The lane yields at most once (`state:control_lane_yielded`), so it goes right after that
+        batch and is never starved by later preparations; `_pre_rebased_prepare_blocked` holds the
+        preparation of the batch after it on its tip, which the lane would discard in turn. Off with
+        `control_lane_yields_to_prepared`; an emergency request still goes ahead of both."""
+        if not self.setting("control_lane_yields_to_prepared"):
+            return None
+        yielded = self._state("control_lane_yielded") or {}
+        if yielded.get("lane") == lane["id"]:
+            return None
+        batch = self._open_batch()
+        canonical = self._canonical
+        if batch is None or canonical is None or not self._members(batch["id"]):
+            return None
+        if (
+            batch["pre_rebase_state"] in PRE_REBASE_USABLE
+            and batch["pre_rebase_onto"] == canonical
+            and batch["pre_rebase_tip"]
+            and batch["pre_rebase_prepared"] == batch["pre_rebase_tip"]
+        ):
+            return batch
+        if batch["base"] == canonical and batch["prepared_version"] == batch["version"]:
+            return batch  # prepared on its own base, which is `main` (no head moved it since)
+        for task in (self._open_pre_rebased_prepare(batch), self._open_own_base_prepare(batch)):
+            on_main = task is not None and (
+                task["onto"] == canonical if self._pre_rebased_prepare(task) else batch["base"] == canonical
+            )
+            if on_main and self._active_claims(batch["id"], task_id=task["id"]):
+                return batch
+        return None
+
+    def _record_lane_yield(self, lane: dict[str, Any], batch: dict[str, Any], now: float) -> None:
+        """Record that `lane` let `batch` become the head first; it goes next (`_lane_yields_to`)."""
+        self._set_state("control_lane_yielded", {"lane": lane["id"], "to": batch["id"]})
+        self._count("control_lane_yields")
+        self.store.journal(now, "control-lane-yielded", lane["id"], to=batch["id"])
+
+    def _lane_waits_behind(self) -> dict[str, Any] | None:
+        """The ready lane batch when it has used its one yield, so it is the next head after the
+        running one and any emergency batch; else None."""
+        if not self.setting("control_lane_yields_to_prepared"):
+            return None
+        yielded = self._state("control_lane_yielded") or {}
+        lane = self._lane_ready()
+        if lane is None or yielded.get("lane") != lane["id"]:
+            return None
+        return lane
 
     def _seal_blocked(self, batch: dict[str, Any]) -> tuple[str, bool] | None:
         """Why `batch` cannot become the head now, and whether that is a claim on it; None when it can."""
@@ -7067,6 +7295,7 @@ class Controller:
                 # Like the emergency batch, the lane head goes ahead of the batch pre-rebased onto the
                 # previous head: claimed successor work may still submit onto that tip.
                 self._preserve_successor_tasks(now)
+                self._clear_state("control_lane_yielded")
                 self.store.journal(now, "control-lane-head", batch["id"], version=batch["version"])
             if self._canonical is not None and not self._unsealed_batches():
                 self._create_open_batch(self._canonical, now)
@@ -8618,6 +8847,12 @@ class Controller:
             # The head is about to land: a preparation started now would be preserved across the landing
             # and the seal would wait for it with staging idle (510's 1555 after 509, 24 Nov).
             return f"head {head['id']} passed CI and is landing"
+        lane = self._lane_waits_behind()
+        if lane is not None:
+            # Decision 330 B: the lane batch has yielded once and goes next, so a preparation on the
+            # head's tip (also an emergency head's) would be carried onto the lane and verified again.
+            # It starts on the lane head's tip instead (decision 299 C).
+            return f"control-file lane batch {lane['id']} goes after head {head['id']}"
         if batch["pre_rebase_onto"] != self._pre_rebase_target() or batch["pre_rebase_source"] != batch["tip"]:
             return "the pre-rebase is not up to date"
         if batch["pre_rebase_prepared"] == batch["pre_rebase_tip"]:
@@ -11784,6 +12019,116 @@ class Controller:
             channel="progress-alert",
             extra={"task_id": stall["task_id"]},
         )
+
+    def _refresh_unlocated_diagnostics(self, now: float) -> None:
+        """Read the failed run's log again for an open repair task whose findings name no module.
+
+        The findings are parsed once, when the run completes; a log `diagnostics.parse_log` could not
+        read then leaves the task's repair without a module to fix. Once per task and parser revision
+        (`diagnostics.PARSER_REVISION`), at most one run per pass, the run is read again (a verified
+        source CI attempt through its coordinator's `observe`, which reads the log only for a verified
+        failure; any other through `read_run`). When it now yields a finding that names a module, the
+        attempt's and the task's findings are replaced, keeping the task's own context (admission
+        predictions and the like). A failed read is retried after `DIAGNOSTICS_REFRESH_RETRY_SECONDS`,
+        at most `DIAGNOSTICS_REFRESH_TRIES` times."""
+        done = dict(self._state("diagnostics_refreshed", {}) or {})
+        open_tasks = self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN, "kind": TASK_REPAIR})
+        open_ids = {str(t["id"]) for t in open_tasks}
+        if set(done) - open_ids:
+            done = {k: v for k, v in done.items() if k in open_ids}
+            self._set_state("diagnostics_refreshed", done)
+        for task in open_tasks:
+            record = done.get(str(task["id"]))
+            record = (
+                record if isinstance(record, dict) and record.get("revision") == diagnostics.PARSER_REVISION else None
+            )
+            if (
+                task["ci_attempt_id"] is None
+                or (
+                    record is not None
+                    and (record.get("read") or record.get("failures", 0) >= DIAGNOSTICS_REFRESH_TRIES)
+                )
+                or (record is not None and now < record.get("retry_at", 0))
+            ):
+                continue
+            stored = loads(task["diagnostics"], [])
+            attempt = self.store.row("ci_attempts", {"id": task["ci_attempt_id"]})
+            if (
+                diagnostics.located(stored)
+                or attempt is None
+                or attempt["outcome"] != OUTCOME_SOURCE_FAILURE
+                or not attempt["run_id"]
+            ):
+                continue
+            try:
+                with self._lock.unlocked():
+                    coordinator = self._candidate_coordinator(attempt_id=attempt["id"])
+                    if coordinator is not None:
+                        observation = coordinator.observe(attempt["id"])
+                        verified = (observation.result or {}).get("classification")
+                        if verified not in ("source_failure", "policy_failure"):
+                            raise RuntimeError("no verified failure result readable now")
+                        run = observation.run
+                    else:
+                        run = self._read_run(attempt["run_id"], with_jobs=True)
+                    if run is not None and not run.diagnostics and coordinator is not None:
+                        raise RuntimeError("the verified failure's log was not readable")
+                    if run is not None and any(d.get("reason") == "log_unavailable" for d in run.diagnostics):
+                        raise RuntimeError("the build job's log was not readable")
+            except Exception as error:  # noqa: BLE001 - context only; the task keeps its findings
+                failures = (record or {}).get("failures", 0) + 1
+                done[str(task["id"])] = {
+                    "revision": diagnostics.PARSER_REVISION,
+                    "failures": failures,
+                    "retry_at": now + DIAGNOSTICS_REFRESH_RETRY_SECONDS,
+                }
+                self._set_state("diagnostics_refreshed", done)
+                self._reasons.append(f"task {task['id']}: run {attempt['run_id']} not read again: {error}")
+                return
+            # A completed read, whatever it found. A rerun of the run (a newer attempt) hides the
+            # original attempt's jobs from this read; that task keeps its findings.
+            done[str(task["id"])] = {"revision": diagnostics.PARSER_REVISION, "read": True}
+            identity = (str(attempt["run_id"]), int(attempt["run_attempt"] or 1))
+            if (
+                run is None
+                or (str(run.run_id), int(run.attempt or 1)) != identity
+                or not diagnostics.located(run.diagnostics)
+            ):
+                self._set_state("diagnostics_refreshed", done)
+                return
+            fresh = [d for d in run.diagnostics if d.get("kind") != "infrastructure"]
+            with self.store.transaction():
+                current = self.store.row("tasks", {"id": task["id"]})
+                observed = self.store.row("ci_attempts", {"id": attempt["id"]})
+                if (
+                    current is None
+                    or current["state"] != TASK_OPEN
+                    or current["ci_attempt_id"] != attempt["id"]
+                    or current["diagnostics"] != task["diagnostics"]
+                    or observed is None
+                    or observed["outcome"] != OUTCOME_SOURCE_FAILURE
+                    or (str(observed["run_id"]), int(observed["run_attempt"] or 1)) != identity
+                    or observed["diagnostics"] != attempt["diagnostics"]
+                ):
+                    self._set_state("diagnostics_refreshed", done)
+                    return
+                self._set_state("diagnostics_refreshed", done)
+                previous = loads(attempt["diagnostics"], [])
+                context = [d for d in stored if d not in previous]
+                self.store.update("ci_attempts", {"id": attempt["id"]}, diagnostics=dumps(fresh))
+                self.store.update("tasks", {"id": task["id"]}, diagnostics=dumps([*fresh, *context]))
+                self.store.journal(
+                    now,
+                    "task-diagnostics-refreshed",
+                    task["batch_id"],
+                    task_id=task["id"],
+                    attempt_id=attempt["id"],
+                    run_id=attempt["run_id"],
+                    findings=len(fresh),
+                    parser_revision=diagnostics.PARSER_REVISION,
+                )
+            self._reasons.append(f"task {task['id']}: findings read again from run {attempt['run_id']}")
+            return
 
     def _settle_repair_stalls(self, now: float) -> None:
         """End the stalls of tasks that are no longer open: adopted, superseded by a new batch version
