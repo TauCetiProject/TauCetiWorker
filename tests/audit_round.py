@@ -700,8 +700,13 @@ class QueueLandings(unittest.TestCase):
 
     def test_landing_commits_beyond_one_rounds_reads_are_resolved_in_later_rounds(self):
         count = ar.MAX_ENRICHED + 5
-        rows = [{"number": n, "state": "MERGED", "baseRefName": "main", "body": marker_body("Alg.1.1")} for n in range(1, count + 1)]
-        views = {n: {"mergedAt": "2026-12-01T00:00:00Z", "mergeCommit": {"oid": f"{n:040x}"}} for n in range(1, count + 1)}
+        rows = [
+            {"number": n, "state": "MERGED", "baseRefName": "main", "body": marker_body("Alg.1.1")}
+            for n in range(1, count + 1)
+        ]
+        views = {
+            n: {"mergedAt": "2026-12-01T00:00:00Z", "mergeCommit": {"oid": f"{n:040x}"}} for n in range(1, count + 1)
+        }
         first = Source(merged_rows=rows, views=views)
         facts = ar.landings(first, self.chosen, self.memory)
         self.assertEqual(len(first.viewed), ar.MAX_ENRICHED)
