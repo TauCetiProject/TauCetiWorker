@@ -266,7 +266,9 @@ class Validity(Fixture):
             at="2026-12-02T00:00:00Z",
             declarations=relied("b" * 64),
         )
-        lost = assessment("a3", "Alg.1.1", "confirms", [("marker", "10")], revision=unplaced, declarations=relied("a" * 64))
+        lost = assessment(
+            "a3", "Alg.1.1", "confirms", [("marker", "10")], revision=unplaced, declarations=relied("a" * 64)
+        )
         cases = (
             ("still B at R4", [at_a, at_b], {"Lib.thm": "b" * 64}, R4, []),
             ("an unplaced older hash", [at_a, at_b, lost], {"Lib.thm": "b" * 64}, R4, []),
