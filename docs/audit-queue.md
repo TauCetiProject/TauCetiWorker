@@ -222,9 +222,11 @@ gates.
    replaces it for that round. A pull request that an
    assessment of the queued goals cites as marker evidence and that is
    neither listed nor kept (a fresh state directory) is read with `pr_view`
-   and kept from then on. Those reads share one budget of 40 `pr_view` reads a
-   round with the merge commit and time of merged rows whose marker names a
-   section of the queued goals: the reads asked longest ago first and, on a
+   and kept from then on; only a round whose source is the GitHub content
+   repository reads these, since an assessment's marker ref is a number there.
+   Those reads share one budget of 40 `pr_view` reads a round with the merge
+   commit and time of merged rows whose marker names a section of the queued
+   goals: the reads asked longest ago first and, on a
    tie, a rebuild first. Landing commits found are reused by later rounds
    without asking again, since a landing does not move, so each round spends
    its reads on unresolved rows and every cited or queued landing is resolved
@@ -249,6 +251,11 @@ gates.
    queue is built without declaration validity. None of these fails or ends the
    round; its queue log line says which happened.
 5. Build the queue over the goals (`TAUCETI_AUDIT_GOALS`, default every goal).
+   Each landing row names the repository the round's source reads, so a round
+   whose source is not the GitHub content repository (a Forgejo round) puts no
+   target marker in the queue (see Target landings). Its queue log line ends
+   with the count left out, in the command's words: `; 1 landing(s) outside
+   the GitHub content repository left out of the marker evidence (...)`.
 6. Take the first entry that can be audited now. The exclusions below that
    need no further read run over the whole queue first, so entries that can
    never be audited do not hold back the ones behind them; the lease is then
@@ -260,8 +267,9 @@ gates.
    - one of its credits is not in the claims clone, so its record cannot be
      given (a credit at an earlier fingerprint of the section is cited like
      any other);
-   - its evidence cannot be checked by the assessments gate: markers when the
-     round's source is Forgejo, credits when the credit store is Forgejo's;
+   - its evidence cannot be checked by the assessments gate: credits when the
+     credit store is Forgejo's (a round on Forgejo queues no marker evidence
+     at all, step 5);
    - an assessment pull request for the section's roadmap is open, from any
      account or fork (a head branch `assess/*/<Area>`): it appends to that
      roadmap's `ASSESSMENTS.md`, so a second one would collide with it once the

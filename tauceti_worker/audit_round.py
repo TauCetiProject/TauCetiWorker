@@ -239,7 +239,6 @@ class Context:
     area_of: dict = field(default_factory=dict)
     open_areas: dict = field(default_factory=dict)
     given_up: dict = field(default_factory=dict)
-    markers_unverifiable: str = ""
     credits_unverifiable: str = ""
 
 
@@ -257,8 +256,6 @@ def skip_reason(entry: dict, ctx: Context, now: float) -> str | None:
     if len(evidence) > aq.MAX_EVIDENCE:
         return f"{len(evidence)} pieces of evidence; one assessment lists at most {aq.MAX_EVIDENCE}"
     kinds = {e["kind"] for e in evidence}
-    if "marker" in kinds and ctx.markers_unverifiable:
-        return ctx.markers_unverifiable
     if "credit" in kinds and ctx.credits_unverifiable:
         return ctx.credits_unverifiable
     for e in evidence:
@@ -422,7 +419,8 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
     listing no longer shows, cited or naming one of `sections`, neither observed nor asked for
     REREAD_S, the least recently observed or asked first. A listed row replaces a kept one for the round; a kept row is dropped
     once its pull request is seen open again, and kept when a later queue proof fails, which cannot
-    be told from a failed read."""
+    be told from a failed read. Every row names the repository the source reads (`source`); `cited`
+    are GitHub numbers of the content repository, so another source reads none of them."""
     from .config import SourceUnavailable
     from .github import _parse_iso8601
     from .targets import MERGED_LIMIT, MERGED_SEARCH, _markers, content_base
@@ -436,6 +434,9 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
         saved.get(name) if isinstance(saved.get(name), dict) else {} for name in ("kept", "resolved", "tried", "seen")
     )
     prefix = _source_key(source) + "#"
+    origin = aq.source_of(source)
+    if (origin or aq.CONTENT_SOURCE) != aq.CONTENT_SOURCE:
+        cited = ()
 
     def key(fact):
         return prefix + str(fact["number"])
@@ -480,6 +481,8 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
 
     def rebuilt(k, row):
         fact, known = _kept_fact(row), resolved.get(k)
+        if origin is not None:
+            fact["source"] = origin
         if isinstance(known, dict) and isinstance(known.get("revision"), str):
             fact["revision"] = known["revision"]
             if type(known.get("merged_at")) is int:
@@ -821,6 +824,7 @@ def _round(w, opts, roadmap) -> int | None:
         if statements is not None:
             inputs.validity = (aq.StatementsValidity(statements),)
         due = aq.entries(chosen, inputs)
+        foreign = aq.left_out(chosen, inputs.landings)
     except aq.AuditQueueError as error:
         raise Die(f"audit: {error}") from None
     ctx = Context(
@@ -830,8 +834,6 @@ def _round(w, opts, roadmap) -> int | None:
         open_areas=roadmap.open_assessments(),
         given_up=given_up(w.cfg),
     )
-    if getattr(w.gh, "direct_source", False):
-        ctx.markers_unverifiable = "the assessments gate resolves target markers on GitHub only"
     if credits.credit_forge() == "forgejo":
         ctx.credits_unverifiable = "the assessments gate reads credits from the GitHub claims repository only"
     # The cheap exclusions run over the whole queue, so entries that cannot be audited never
@@ -845,7 +847,7 @@ def _round(w, opts, roadmap) -> int | None:
             skipped.append((candidate["key"], why))
     log(
         f"audit: {len(due)} section(s) due, {len(candidates)} auditable now, {remaining} audit(s) left today;"
-        f" declaration validity: {validity}"
+        f" declaration validity: {validity}" + (f"; {aq.left_out_note(foreign)}" if foreign else "")
     )
     entry, claim = None, None
     for candidate in candidates[:QUEUE_LIMIT]:

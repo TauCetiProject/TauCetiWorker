@@ -30,7 +30,7 @@ from tauceti_worker import audit_round as ar  # noqa: E402
 from tauceti_worker import credits as cr  # noqa: E402
 from tauceti_worker import work_units as wu  # noqa: E402
 from tauceti_worker.config import Die, NoProgress  # noqa: E402
-from tauceti_worker.constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY  # noqa: E402
+from tauceti_worker.constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY, TAUCETI  # noqa: E402
 
 try:
     from tauceti_tools import section_state  # noqa: F401
@@ -141,7 +141,7 @@ class Counters(dict):
 class Source:
     """The round's forge source: listings, landing proof and pull request projections."""
 
-    repo = "org/lib"
+    repo = TAUCETI
 
     def __init__(self, open_rows=(), merged_rows=(), views=None):
         self.open_rows, self.merged_rows, self.views, self.viewed = list(open_rows), list(merged_rows), views or {}, []
@@ -159,6 +159,12 @@ class Source:
         self.viewed.append((number, tuple(fields)))
         row = self.views.get(number)
         return {f: row[f] for f in fields if f in row} if row else None
+
+
+class NativeSource(Source):
+    """A source on another forge: its pull requests are not the GitHub content repository's."""
+
+    repository = SimpleNamespace(url="https://forge.invalid/org/lib", key="forgejo:https://forge.invalid/org/lib")
 
 
 class Roadmap:
@@ -572,6 +578,23 @@ class Round(unittest.TestCase):
         line = next(str(c.args[0]) for c in log.call_args_list if "declaration validity" in str(c.args[0]))
         return commit, line
 
+    def test_a_round_on_another_forge_queues_no_marker_and_names_the_landings_it_leaves_out(self):
+        queued, build = {}, aq.entries
+
+        def entries(chosen, inputs):
+            due = build(chosen, inputs)
+            queued[type(self.worker.gh).__name__] = {e["key"]: [x["kind"] for x in e["evidence"]] for e in due}
+            return due
+
+        for source in (self.source, NativeSource(merged_rows=self.source.merged_rows, views=self.source.views)):
+            self.worker.gh = source
+            with patch.object(ar.aq, "entries", entries), patch.object(ar, "log") as log:
+                self.assertEqual(self.run_round(["GOOD"])[0], 0)
+            line = next(str(c.args[0]) for c in log.call_args_list if "declaration validity" in str(c.args[0]))
+        self.assertEqual(queued["Source"]["Alg.1.1"], ["marker"])
+        self.assertEqual(queued["NativeSource"], {"Alg.1.2": ["credit"]})
+        self.assertTrue(line.endswith(f"; {aq.left_out_note(1)}"), line)
+
     def test_the_statements_export_is_fetched_each_round(self):
         commit, line = self.validity_round()
         self.assertEqual(commit, "5" * 40)
@@ -732,7 +755,7 @@ class QueueLandings(unittest.TestCase):
         return {
             **self.merged(number),
             "title": "x",
-            "url": f"https://forge.invalid/org/lib/pull/{number}",
+            "url": f"https://github.com/{TAUCETI}/pull/{number}",
             "author": {"login": "writer"},
             "mergedAt": "2026-12-01T00:00:00Z",
             "mergeCommit": {"oid": self.landed},
@@ -791,7 +814,7 @@ class QueueLandings(unittest.TestCase):
         facts = ar.landings(source, self.chosen, self.memory, cited)
         self.assertEqual(source.viewed, [(42, tuple(ar._VIEW_FIELDS))])
         self.assertEqual(self.judged(facts, 42, "2" * 64), ("open", "declaration-changed", True))
-        kept = json.loads(self.memory.read_text())["kept"]["org/lib#42"]
+        kept = json.loads(self.memory.read_text())["kept"][f"{TAUCETI}#42"]
         self.assertEqual(kept["author"], "writer")
         self.assertEqual([m["id"] for m in kept["markers"]], ["Alg.1.1"])
         # Kept from then on: a later round reads nothing for it.
@@ -799,6 +822,22 @@ class QueueLandings(unittest.TestCase):
         facts = ar.landings(again, self.chosen, self.memory, cited)
         self.assertEqual(again.viewed, [])
         self.assertEqual(self.judged(facts, 42, "1" * 64), ("done", None, False))
+
+    def test_another_forges_landings_name_it_and_read_no_cited_github_number(self):
+        from tauceti_worker.targets import MergedPRs
+
+        native = NativeSource(merged_rows=[self.merged(42)], views={42: self.view(42)})
+        facts = ar.landings(native, self.chosen, self.memory, {43})
+        self.assertNotIn(43, [n for n, _ in native.viewed])
+        self.assertEqual({f["source"] for f in facts}, {"forge.invalid/org/lib"})
+        # Rebuilt out of the listing, a kept landing still names its forge.
+        again = NativeSource(merged_rows=MergedPRs([], complete=False))
+        (kept,) = ar.landings(again, self.chosen, self.memory)
+        self.assertEqual((kept["number"], kept["source"]), (42, "forge.invalid/org/lib"))
+        section = next(s for s in self.chosen if s.key == "Alg.1.1")
+        inputs = aq.Inputs(now=time.time(), landings=[kept], revisions=self.positions, base="main")
+        self.assertEqual(aq.gather(section, inputs).records["markers"], [])
+        self.assertEqual(aq.left_out(self.chosen, [kept]), 1)
 
     def test_a_kept_landing_seen_open_again_is_forgotten(self):
         from tauceti_worker.targets import MergedPRs
@@ -850,20 +889,20 @@ class QueueLandings(unittest.TestCase):
         self.assertEqual(source.viewed, [])
         self.assertEqual([f for f in facts if f["number"] == 42], [])
         self.assertNotEqual(self.judged(facts, 42, "1" * 64)[0], "done")
-        self.assertEqual(json.loads(self.memory.read_text())["kept"]["org/lib#42"]["markers"], [])
+        self.assertEqual(json.loads(self.memory.read_text())["kept"][f"{TAUCETI}#42"]["markers"], [])
 
     def test_a_kept_landing_is_reread_when_stale_and_a_failed_read_leaves_it_as_kept(self):
         ar.landings(Source(merged_rows=[self.merged(42)], views={42: self.view(42)}), self.chosen, self.memory)
-        before = json.loads(self.memory.read_text())["kept"]["org/lib#42"]
+        before = json.loads(self.memory.read_text())["kept"][f"{TAUCETI}#42"]
         with patch.object(ar, "REREAD_S", 0):
             facts, source = self.aged_out({42})  # no view of #42: the read fails
             self.assertEqual(source.viewed, [(42, tuple(ar._VIEW_FIELDS))])
-            self.assertEqual(json.loads(self.memory.read_text())["kept"]["org/lib#42"], before)
+            self.assertEqual(json.loads(self.memory.read_text())["kept"][f"{TAUCETI}#42"], before)
             self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "done")
             # A view without a body is no observation either.
             source = Source(views={42: {"number": 42, "state": "MERGED"}})
             facts = ar.landings(source, self.chosen, self.memory, {42})
-            self.assertEqual(json.loads(self.memory.read_text())["kept"]["org/lib#42"], before)
+            self.assertEqual(json.loads(self.memory.read_text())["kept"][f"{TAUCETI}#42"], before)
             self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "done")
             # Edited while out of the listing, the body is seen on the next read.
             edited = self.view(42, body=self.merged(42, partial=True)["body"], mergeCommit=None)
@@ -923,7 +962,7 @@ class QueueLandings(unittest.TestCase):
         self.assertEqual(self.judged(facts, count, "1" * 64)[0], "open")
         # The failed reads kept every row as last observed.
         kept = json.loads(self.memory.read_text())["kept"]
-        self.assertEqual(sum(bool(kept[f"org/lib#{n}"]["markers"]) for n in range(1, count)), count - 1)
+        self.assertEqual(sum(bool(kept[f"{TAUCETI}#{n}"]["markers"]) for n in range(1, count)), count - 1)
         self.assertEqual(sum("revision" in f for f in facts if f["number"] < count), count - 1)
 
 
@@ -958,9 +997,6 @@ class Choosing(unittest.TestCase):
         # A credit recorded at an earlier fingerprint of the section is cited like any other.
         self.assertIsNone(ar.skip_reason(self.entry(("credit", "d" * 40)), ctx, now))
         self.assertIn("not in the claims clone", ar.skip_reason(self.entry(("credit", "f" * 40)), ctx, now))
-        gate = self.ctx(markers_unverifiable="markers on GitHub only")
-        self.assertEqual(ar.skip_reason(self.entry(("marker", "10")), gate, now), "markers on GitHub only")
-        self.assertIsNone(ar.skip_reason(self.entry(("credit", "c" * 40)), gate, now))
         self.assertEqual(
             ar.skip_reason(self.entry(("marker", "1")), self.ctx(open_areas={"Alg": 7}), now),
             "an assessment pull request for Alg is open (#7)",
