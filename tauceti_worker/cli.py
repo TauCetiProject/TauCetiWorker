@@ -64,6 +64,7 @@ from .config import (
     NoProgress,
     ProgressPreparationUnavailable,
     acquire_slot,
+    audits_per_day,
     auto_assign_wid,
     extra_roadmap_prompt,
     goal,
@@ -83,6 +84,7 @@ from .constants import (
     AGENTS,
     ALLOWED_TASKS,
     CLAIMS,
+    CONFIGURED_TASKS,
     EX_ADMISSION_WAIT,
     EX_CLAIM_COLLISION,
     EX_DOCUMENTATION_WAIT,
@@ -148,6 +150,7 @@ the cascade (priority order; a round does the first that applies):
   bump      adapt a red bump-mathlib PR (the worker never authors one)
   lint-repair  fix what TauCeti's daily full lint found on main, on its red lint-repair PR
   progress  write a roadmap's STATUS.md / PROGRESS.md report (globally paced at 8h)
+  audit     assess one goal section and open the assessment PR (only with --audits)
   fix-ci    fix red CI on one of our PRs
   fix       address review feedback on one of our PRs
   review    review an open PR (runs the tauceti-review engine)
@@ -188,6 +191,8 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_EXTRA_ROADMAP_PROMPT   extra guidance for roadmap rounds; default for --extra-roadmap-prompt
   TAUCETI_ROADMAP_TARGETS        operator target list for roadmap rounds; default for --roadmap-targets
   TAUCETI_GOAL / TAUCETI_GOAL_ONLY   defaults for --goal and --goal-only
+  TAUCETI_AUDITS / TAUCETI_AUDITS_PER_DAY   defaults for --audits and --audits-per-day
+  TAUCETI_AUDIT_GOALS    comma-separated goals audit rounds queue sections from (default: every goal)
   TAUCETI_ROADMAP_LISTS_REF      roadmap branch to read instead of the default branch (fresher generated lists)
   TAUCETI_PR             comma-separated PR numbers; default for --pr
   TAUCETI_QUOTA_CMD      default for --quota-cmd
@@ -308,7 +313,7 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=[],
         metavar="TASKS",
         help="restrict the round to these work units, a comma list of: "
-        + ", ".join((*ALLOWED_TASKS, *EXPLICIT_TASKS))
+        + ", ".join((*ALLOWED_TASKS, *CONFIGURED_TASKS, *EXPLICIT_TASKS))
         + " (default: walk the whole cascade)",
     )
     p.add_argument(
@@ -467,6 +472,20 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         help="have agents run all five quality-pass checks; by default they run Q1, Q2 and Q5 and decline the others",
     )
     p.add_argument(
+        "--audits",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="run audit rounds: assess goal sections and open assessment PRs (docs/audit-queue.md#audit-rounds; "
+        "or $TAUCETI_AUDITS=1)",
+    )
+    p.add_argument(
+        "--audits-per-day",
+        type=int,
+        default=None,
+        metavar="N",
+        help="assessments this account records in a day; 0 turns audits off (env TAUCETI_AUDITS_PER_DAY; default 30)",
+    )
+    p.add_argument(
         "--extra-roadmap-prompt",
         dest="extra_roadmap_prompt",
         default=None,
@@ -588,9 +607,9 @@ def parse_only(values: list[str], flag: str = "--only") -> list[str]:
         for tok in v.replace(" ", "").split(","):
             if not tok:
                 continue
-            if tok not in (*ALLOWED_TASKS, *EXPLICIT_TASKS):
+            if tok not in (*ALLOWED_TASKS, *CONFIGURED_TASKS, *EXPLICIT_TASKS):
                 raise SystemExit(
-                    f"unknown {flag} task '{tok}' (valid: {', '.join(ALLOWED_TASKS)})"
+                    f"unknown {flag} task '{tok}' (valid: {', '.join((*ALLOWED_TASKS, *CONFIGURED_TASKS))})"
                 )  # exit 1; argparse uses 2
             tasks.append(tok)
     return tasks
@@ -607,7 +626,7 @@ def resolve_tasks(only_vals: list[str], skip_vals: list[str]) -> list[str]:
     if not skip:
         return only
     allowed = set(only) if only else set(ALLOWED_TASKS)
-    tasks = [t for t in (*ALLOWED_TASKS, *EXPLICIT_TASKS) if t in allowed and t not in skip]
+    tasks = [t for t in (*ALLOWED_TASKS, *CONFIGURED_TASKS, *EXPLICIT_TASKS) if t in allowed and t not in skip]
     if not tasks:
         raise SystemExit("--only/--skip leave no work units enabled")
     return tasks
@@ -1570,6 +1589,11 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         os.environ["TAUCETI_SELF_TESTED"] = "1" if args.self_tested else "0"
     if getattr(args, "full_quality", None) is not None:
         os.environ["TAUCETI_FULL_QUALITY"] = "1" if args.full_quality else "0"
+    if getattr(args, "audits", None) is not None:
+        os.environ["TAUCETI_AUDITS"] = "1" if args.audits else "0"
+    if getattr(args, "audits_per_day", None) is not None:
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = str(args.audits_per_day)
+    audits_per_day()
     # --extra-roadmap-prompt likewise: validated here, at the boundary, then read live by do_roadmap via
     # extra_roadmap_prompt() so loop children see it without a flag of their own.
     if getattr(args, "extra_roadmap_prompt", None) is not None:

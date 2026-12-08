@@ -32,7 +32,7 @@ from typing import NoReturn
 
 from . import worker_scopes
 from .config import positive_integer, security_audit_problem, validate_extra_roadmap_prompt
-from .constants import AGENTS, ALLOWED_TASKS, DRAIN_SIGNAL, EXPLICIT_TASKS, MAX_OPEN_PRS
+from .constants import AGENTS, ALLOWED_TASKS, CONFIGURED_TASKS, DRAIN_SIGNAL, EXPLICIT_TASKS, MAX_OPEN_PRS
 from .github import unselected_github_env, validate_github_account
 from .paths import HERE, ensure_ssl_cert_file, entry_cmd, fleet_dir, self_argv, self_env
 from .quota import PACE_PROVIDERS, effective_pace_specs, pace_env, parse_pace_curve
@@ -71,6 +71,8 @@ _WORKER_KEYS = {
     "extra_roadmap_prompt",
     "self_tested",
     "full_quality",
+    "audits",
+    "audits_per_day",
     "source",
     "author_model",
     "author_effort",
@@ -376,6 +378,8 @@ class WorkerSpec:
     extra_roadmap_prompt: str | None = None
     self_tested: bool = False
     full_quality: bool = False
+    audits: bool = False
+    audits_per_day: int | None = None  # None leaves TAUCETI_AUDITS_PER_DAY to the worker's environment
     source: str | None = None
     author_model: str | None = None
     author_effort: str | None = None
@@ -408,7 +412,7 @@ class WorkerSpec:
         if agent not in AGENTS:
             raise WorkersError(f"workers[{index}].agent must be one of: {', '.join(AGENTS)}")
         only = _strings(raw.get("only", []), f"workers[{index}].only")
-        bad_tasks = [task for task in only if task not in (*ALLOWED_TASKS, *EXPLICIT_TASKS)]
+        bad_tasks = [task for task in only if task not in (*ALLOWED_TASKS, *CONFIGURED_TASKS, *EXPLICIT_TASKS)]
         if bad_tasks:
             raise WorkersError(f"workers[{index}].only has unknown task(s): {', '.join(bad_tasks)}")
         sandbox = _string(raw.get("sandbox", "host"), f"workers[{index}].sandbox")
@@ -423,6 +427,9 @@ class WorkerSpec:
             raise WorkersError(f"workers[{index}].max_open_prs {error}") from None
         if not isinstance(raw.get("max_open_prs", MAX_OPEN_PRS), int):
             raise WorkersError(f"workers[{index}].max_open_prs must be an integer")
+        per_day = raw.get("audits_per_day")
+        if per_day is not None and (type(per_day) is not int or per_day < 0):
+            raise WorkersError(f"workers[{index}].audits_per_day must be a non-negative integer")
         spec = WorkerSpec(
             id=wid,
             conf=_string(raw.get("conf"), f"workers[{index}].conf", optional=True),
@@ -458,6 +465,8 @@ class WorkerSpec:
             ),
             self_tested=_boolean(raw.get("self_tested", False), f"workers[{index}].self_tested"),
             full_quality=_boolean(raw.get("full_quality", False), f"workers[{index}].full_quality"),
+            audits=_boolean(raw.get("audits", False), f"workers[{index}].audits"),
+            audits_per_day=per_day,
             respect_claims=_boolean(raw.get("respect_claims", True), f"workers[{index}].respect_claims"),
             extra_roadmap_prompt=_extra_roadmap_prompt(
                 raw.get("extra_roadmap_prompt"), f"workers[{index}].extra_roadmap_prompt"
@@ -562,6 +571,10 @@ class WorkerSpec:
             value["self_tested"] = True
         if self.full_quality:
             value["full_quality"] = True
+        if self.audits:
+            value["audits"] = True
+        if self.audits_per_day is not None:
+            value["audits_per_day"] = self.audits_per_day
         if not self.respect_claims:
             value["respect_claims"] = False
         for name in (
@@ -658,6 +671,10 @@ class WorkerSpec:
             argv.append("--self-tested")
         if self.full_quality:
             argv.append("--full-quality")
+        if self.audits:
+            argv.append("--audits")
+        if self.audits_per_day is not None:
+            argv += ["--audits-per-day", str(self.audits_per_day)]
         if self.extra_roadmap_prompt is not None:
             # One argument: free text may begin with `-`, which argparse would otherwise read as a flag.
             argv.append(f"--extra-roadmap-prompt={self.extra_roadmap_prompt}")
@@ -1191,6 +1208,8 @@ def _defer_read_policy_reload(spec: WorkerSpec, live: dict) -> bool:
         "github_state_token_file",
         "self_tested",
         "full_quality",
+        "audits",
+        "audits_per_day",
         "github",
         "forgejo",
         "new_pr_forge",

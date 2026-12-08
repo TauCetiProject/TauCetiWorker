@@ -670,6 +670,26 @@ class Publication(unittest.TestCase):
 
 
 class Configuration(unittest.TestCase):
+    def test_workers_toml_keys_reach_the_worker_command_line(self):
+        from tauceti_worker.worker_manager import WorkersError, WorkerSpec
+
+        spec = WorkerSpec.from_dict({"id": "w", "audits": True, "audits_per_day": 12, "only": ["audit"]}, 0)
+        self.assertEqual(spec.as_dict()["audits"], True)
+        self.assertEqual(spec.as_dict()["audits_per_day"], 12)
+        argv = spec.work_argv()
+        self.assertIn("--audits", argv)
+        self.assertEqual(argv[argv.index("--audits-per-day") + 1], "12")
+        self.assertNotIn("audits", WorkerSpec.from_dict({"id": "w"}, 0).as_dict())
+        for bad in (-1, "3", True):
+            with self.assertRaises(WorkersError):
+                WorkerSpec.from_dict({"id": "w", "audits_per_day": bad}, 0)
+
+    def test_the_cli_takes_audit_as_a_task(self):
+        from tauceti_worker.cli import parse_only, resolve_tasks
+
+        self.assertEqual(parse_only(["review,audit"]), ["review", "audit"])
+        self.assertEqual(resolve_tasks(["audit,review"], ["review"]), ["audit"])
+
     def test_audit_goals(self):
         from tauceti_worker.config import audit_goals
 
