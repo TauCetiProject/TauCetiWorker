@@ -82,8 +82,8 @@ class ProgressStrategyTests(unittest.TestCase):
         self.plan_result = lambda args: self.wrote(args)
         self.while_writing, self.on_publish = None, None
 
-    def wrote(self, args):
-        Path(args[args.index("--out") + 1]).write_text(json.dumps(PLAN))
+    def wrote(self, args, roadmap="Area"):
+        Path(args[args.index("--out") + 1]).write_text(json.dumps({**PLAN, "roadmap": roadmap}))
         return subprocess.CompletedProcess([], 0, "wrote plan", "")
 
     def not_due(self, next_qualifies_at, message="not due: no roadmap qualifies yet: 2 have new pull requests"):
@@ -117,9 +117,10 @@ class ProgressStrategyTests(unittest.TestCase):
                 stack.enter_context(patch("tauceti_worker.survey.time.time", return_value=at))
             return (*progress_due(self.cfg, self.counters), tool.call_count)
 
-    def round(self, *, retained=None, listing=None, apply=0, worker=None, claimed=False):
+    def round(self, *, retained=None, listing=None, apply=0, worker=None, claimed=False, receipts=False):
         """One `_do_progress_inner`, with GitHub, git, the tool and the writer stubbed; `claimed`,
-        the whole `do_progress` with its host lock and the real claim.sh."""
+        the whole `do_progress` with its host lock and the real claim.sh; `receipts`, with the real
+        publication receipts in the worker's state."""
 
         def pr_list(_self, fields, *, author=None, state="open", limit=200):
             self.listings += 1
@@ -144,12 +145,15 @@ class ProgressStrategyTests(unittest.TestCase):
             (Path(directory) / "section-body.md").write_text("section")
             return 0
 
+        receipt_stubs = [
+            (publication, "retained", retained),
+            (publication, "save", {}),
+            (publication, "defer", retained or {}),
+        ]
         with contextlib.ExitStack() as stack:
             for obj, attr, value in (
-                (publication, "retained", retained),
+                *([] if receipts else receipt_stubs),
                 (publication, "parked_window", None),
-                (publication, "save", {}),
-                (publication, "defer", retained or {}),
                 (wu, "prepare_checkout", True),
                 (wu, "fill_prompt", "prompt"),
                 (wu, "me", "fixture"),
@@ -431,6 +435,71 @@ class ProgressStrategyTests(unittest.TestCase):
         self.on_host("b")
         self.assertEqual(self.round(worker=host_b, claimed=True), 0)
         self.assertEqual(len(self.plans), 2)
+
+    def test_threshold_counts_again_before_publishing_a_report_whose_claim_ran_out(self):
+        """Host A's renewals fail for longer than a term while it writes Area, so its claim runs out;
+        host B then counts without A's report, writes Beta and opens it, taking the account's last
+        place. A keeps its written report and publishes it only once a count finds it a place,
+        charging no attempt while it waits."""
+        os.environ.update(TAUCETI_PROGRESS_STRATEGY="threshold", TAUCETI_GITHUB_ACCOUNT="fixture")
+        self.open_reports = [{"number": 5, "headRefName": "progress/aaaaaaa-bbbbbbb/Gamma"}]
+        beta = {"number": 7, "headRefName": "progress/ccccccc-ddddddd/Beta"}
+        host_b, published, failed, down = self.host_worker("b"), [], [], set()
+        claim_sh = wu._ProgressClaim._run
+
+        def claims(claim, *args, **kwargs):
+            """claim.sh, except that renewals from the hosts in `down` fail, as in an outage."""
+            if args[0] == "renew" and claim.env["CLAIM_GITDIR_BASE"] in down:
+                failed.append(args[1])
+                return subprocess.CompletedProcess(args, 2, "", "claim: unexpected push error")
+            return claim_sh(claim, *args, **kwargs)
+
+        def publishing(host, report=None):
+            def publish(*_args):
+                published.append(host)
+                if report:
+                    self.open_reports.append(report)
+                return 0
+
+            return publish
+
+        def outage_while_a_writes():
+            self.while_writing = None
+            down.add(os.environ["CLAIM_GITDIR_BASE"])
+            time.sleep(wu.CLAIM_TTL_S + 0.5)  # every renewal fails, and A's claim on Area runs out
+            self.on_host("b")
+            self.plan_result = lambda args: self.wrote(args, "Beta")
+            self.on_publish = publishing("B", beta)
+            self.assertEqual(self.round(worker=host_b, claimed=True), 0)
+            self.on_host("a")
+            down.clear()  # A's claim on Area is still its own: no other round took it
+
+        def a_round():
+            self.on_publish = publishing("A")
+            return self.round(claimed=True, receipts=True)
+
+        def receipt():
+            return json.loads((self.work / "publication.json").read_text())
+
+        with patch.object(wu, "CLAIM_TTL_S", 2), patch.object(wu._ProgressClaim, "_run", claims):
+            self.on_host("a")
+            self.while_writing = outage_while_a_writes
+            self.assertIsNone(a_round())
+            self.assertEqual((len(self.plans), published), (2, ["B"]), "A wrote Area and kept it")
+            self.assertTrue(failed and set(failed) == {"progress-report/Area"}, failed)
+            self.assertEqual((receipt()["place"], receipt().get("attempts", 0)), (True, 0))
+            self.assertEqual(
+                progress_due(self.cfg, self.counters),
+                (False, "prepared progress report waiting for a place under progress_max_open"),
+            )
+
+            self.assertIsNone(a_round())  # B's report is still open
+            self.assertEqual((published, receipt()["place"], receipt().get("attempts", 0)), (["B"], True, 0))
+
+            self.open_reports.remove(beta)  # and lands
+            self.assertEqual(a_round(), 0)
+            self.assertEqual((published, "place" in receipt(), receipt()["attempts"]), (["B", "A"], False, 1))
+        self.assertEqual(len(self.plans), 2, "no new plan, nor a second writer for Area")
 
     def test_threshold_does_not_plan_while_reports_being_written_are_unknown(self):
         os.environ["TAUCETI_PROGRESS_STRATEGY"] = "threshold"

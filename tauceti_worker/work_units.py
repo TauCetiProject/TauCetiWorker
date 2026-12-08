@@ -7,6 +7,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -3260,6 +3261,10 @@ class _ProgressClaim:
             owner += "@" + self.account
         self.env = {**os.environ, "CLAIM_REPO": claims_repo(), "TAUCETI_WORKER_ID": owner}
         self.held = []
+        # The time each held lease certainly runs until (its term, counted from before claim.sh was
+        # asked), and whether one may have run out while held, when other rounds stopped counting it.
+        self.until: dict[str, float] = {}
+        self.lapsed = False
 
     def _run(self, *args, **kwargs):
         return subprocess.run([CLAIM_SH, *args], capture_output=True, env=self.env, **kwargs)
@@ -3267,19 +3272,36 @@ class _ProgressClaim:
     def acquire(self, key: str) -> int:
         """claim.sh's verdict, asked every time. A lease in `held` is renewed, never taken anew: one
         that lapsed and is another worker's, or was that worker's and is released, is lost and dropped."""
+        asked = time.time()
         rc = self._run("renew" if key in self.held else "acquire", key, str(CLAIM_TTL_S)).returncode
-        if rc == 0 and key not in self.held:
-            self.held.append(key)
+        if rc == 0:
+            if key not in self.held:
+                self.held.append(key)
+            elif time.time() > self.until.get(key, math.inf):
+                self.lapsed = True  # renewed, but perhaps only after its term ran out
+            self.until[key] = asked + CLAIM_TTL_S
         elif rc == 1 and key in self.held:
             self.held.remove(key)
+            self.until.pop(key, None)
+            self.lapsed = True
         return rc
 
     def renew(self) -> bool:
         """Whether every lease in `held` is still this round's, each with a full term from now."""
         return all([self.acquire(key) == 0 for key in list(self.held)])
 
+    def kept(self) -> bool:
+        """Whether the held leases are this round's and none has run out since it was taken (or since
+        `lapsed` was last cleared), renewing them now; False whenever that cannot be confirmed."""
+        try:
+            return self.renew() and not self.lapsed
+        except (OSError, subprocess.SubprocessError):
+            return False
+
     def release(self, keep: str | None = None) -> None:
         for key in [key for key in self.held if key != keep]:
+            if time.time() > self.until.pop(key, math.inf):
+                self.lapsed = True  # e.g. `progress` ran out under a long `plan`
             self._run("release", key)
             self.held.remove(key)
 
@@ -3296,12 +3318,18 @@ class _ProgressClaim:
 
     @contextlib.contextmanager
     def renewing(self):
-        """Renew the held leases every third of their term while the body runs."""
+        """Renew the held leases every third of their term while the body runs. A renewal that fails
+        is tried again at the next third; one that comes too late or not at all is in `kept()`."""
         stop = threading.Event()
 
         def renew():
             while not stop.wait(CLAIM_TTL_S / 3):
-                self.renew()
+                try:
+                    renewed = self.renew()
+                except (OSError, subprocess.SubprocessError):
+                    renewed = False
+                if not renewed:
+                    _best_effort_log("progress: could not renew this round's claim; trying again")
 
         thread = threading.Thread(target=renew, daemon=True)
         thread.start()
@@ -3560,6 +3588,36 @@ def _progress_reports_held(w, claim=None) -> str | None:
             reason = f"{' and '.join(counted)}, the limit is {limit}; waiting for one to land or close"
     progress_poll_wait(w.cfg, w.counters, PROGRESS_TTL, reason)
     return reason
+
+
+def _progress_place_lost(w, claim, area) -> str | None:
+    """Why a threshold round whose claims are not `kept()` may not write or publish `area`'s report
+    now, or None. The round's place under progress_max_open is its claims: while none has run out
+    since the round counted the account's reports, it keeps that place. Once one may have (a claims
+    outage outlasting the term stops renewal), another round of the account can have counted without
+    this report and taken the last place, so the round counts again, under the `progress` claim that
+    every count is made under."""
+
+    def taken(rc):
+        return "held by another worker" if rc == 1 else f"unavailable (rc={rc})"
+
+    key = f"{PROGRESS_REPORT_CLAIMS}/{area}"
+    report_claim = bool(_PROGRESS_AREA_KEY.fullmatch(area))  # otherwise the round writes under `progress`
+    if report_claim and key not in claim.held:
+        return f"this round's claim on {area}'s report ran out, and another worker took it"
+    if rc := claim.acquire("progress"):
+        return f"this round's claim ran out, and the progress claim is {taken(rc)}"
+    try:
+        if report_claim and (rc := claim.acquire(key)):
+            return f"this round's claim ran out, and {area}'s report claim is {taken(rc)}"
+        # Renewed under `progress` just now, the report's claim is in every later count.
+        if held := _progress_reports_held(w, claim):
+            return f"this round's claim ran out, and {held}"
+        claim.lapsed = False
+        return None
+    finally:
+        if report_claim:
+            claim.release(keep=key)
 
 
 def _progress_threshold_wait(w, table, proc):
@@ -3896,6 +3954,13 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
             area = json.loads((w.cfg.state / "progress/work/plan.json").read_text())["roadmap"]
         except (OSError, ValueError, KeyError, TypeError):
             area = None
+        # A report whose round's claims ran out while it was written lost its place under
+        # progress_max_open (_progress_place_lost): it is published only once a count, made under
+        # the `progress` claim this round still holds, finds it one. Nor is waiting for one an attempt.
+        if retained.get("place") and progress_strategy() == "threshold" and (held := _progress_reports_held(w, claim)):
+            publication.wait_for_place(w.cfg, retained, PROGRESS_TTL)
+            log(f"progress: the written report waits for a place: {held}")
+            return None
         if isinstance(area, str) and not _progress_narrow_claim(claim, area):
             return None
         retained = publication.defer(w.cfg, retained)
@@ -3999,11 +4064,15 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
     prepared = _prepare_progress(w, run_tool, roadmap_dir, work, claim)
     if prepared is None:
         return None
-    if claim and not claim.renew():
-        log("progress: this round's claim lapsed while it prepared — not writing")
-        return _progress_contended(w)
     new_plan, new_facts = prepared
     plan = json.loads(new_plan.read_text())
+    if claim and progress_strategy() == "threshold":
+        if not claim.kept() and (lost := _progress_place_lost(w, claim, plan["roadmap"])):
+            log(f"progress: {lost} — not writing")
+            return _progress_contended(w)
+    elif claim and not claim.renew():
+        log("progress: this round's claim lapsed while it prepared — not writing")
+        return _progress_contended(w)
     publication.begin_writing(w.cfg)
 
     def identity(p, f):
@@ -4102,8 +4171,16 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
 
     _install_progress_body(status_out, status_body)
     _install_progress_body(section_out, section_body)
-    receipt = publication.save(w.cfg, me(), PROGRESS_REF)
+    # Under the threshold strategy the round's claims were the report's place under progress_max_open.
+    # If one may have run out while it was written, the receipt says the report needs a place again:
+    # kept, it is published only once a count finds it one, in this round or a later one.
+    lapsed = bool(claim) and progress_strategy() == "threshold" and not claim.kept()
+    receipt = publication.save(w.cfg, me(), PROGRESS_REF, place=lapsed)
     shutil.rmtree(writing, ignore_errors=True)  # the receipted canonical bodies now retain the paid output
+    if lapsed and (lost := _progress_place_lost(w, claim, plan["roadmap"])):
+        publication.wait_for_place(w.cfg, receipt, PROGRESS_TTL)
+        log(f"progress: {lost}; the written report waits for a place")
+        return None
     receipt = publication.defer(w.cfg, receipt)
     return _publish_written_progress(w, run_tool, roadmap_dir, work, receipt)
 

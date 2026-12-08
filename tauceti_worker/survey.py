@@ -870,6 +870,8 @@ def progress_due(cfg: Config, counters: Counters) -> tuple[bool, str]:
         if prepared["actor"] != selected:
             return False, "prepared progress belongs to another GitHub actor"
         if prepared.get("retry_at", 0) > time.time():
+            if prepared.get("place"):
+                return False, "prepared progress report waiting for a place under progress_max_open"
             return False, "prepared progress publication waiting for reconciliation"
         return True, "prepared progress report ready to resume publication"
     if (cfg.state / "progress/work/publication.json").exists():

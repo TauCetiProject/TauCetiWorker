@@ -566,8 +566,13 @@ At `--progress-max-open` (default 2) it plans nothing and looks again ten minute
 suppression reason names the reports. When either listing fails it also plans nothing.
 The worker does nothing to a report once it is open, so one the merge gate never lands holds its
 place until someone closes it.
-A report that was already written and is waiting to be published is published regardless. A
-published report clears the eight-hour attempt gap, which then spaces only failed attempts. The
+A report that was already written and is waiting to be published is published regardless, unless
+its round's claim may have run out while it was written: renewal can fail for a whole term (a
+claims outage), and other rounds then stop counting the report. Such a round counts again under
+the `progress` claim before it publishes, as it does before it writes if its claim ran out while
+it prepared. Without a place it writes nothing, and a report it has already written is kept and
+waits (the survey says it is waiting for a place under `progress_max_open`) until a later count
+finds it one. A published report clears the eight-hour attempt gap, which then spaces only failed attempts. The
 count and the plan run under the `progress` claim, and the chosen report is then written under its
 roadmap's claim, as under the default strategy, so workers that share a claim namespace take turns
 choosing and do not write the same report twice.

@@ -169,6 +169,84 @@ class ExchangeTests(unittest.TestCase):
         self.assertGreaterEqual(renewed, 2)
         self.assertEqual(set(script.calls), {("renew", "progress-report/Alpha")})
         self.assertEqual(len(script.calls), renewed, "no renewal once the writer is done")
+        self.assertFalse(claim.lapsed)
+
+    def frozen_clock(self):
+        self.now = 1_000_000.0
+        clock = patch.object(wu.time, "time", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_a_lease_is_kept_until_its_term_may_have_run_out(self):
+        """A renewal that fails costs nothing within the lease's term. Once the term may have run out,
+        other rounds may have stopped counting the lease, and a later renewal does not undo that."""
+        self.frozen_clock()
+        ttl = wu.CLAIM_TTL_S
+        claim, script = self.choosing(verdicts={("renew", "progress-report/Alpha"): [2, 0, 2, 0]})
+        claim.narrow("Alpha")
+        self.now += ttl * 2 / 3
+        self.assertFalse(claim.renew())  # claims unreachable
+        self.now += ttl / 4
+        self.assertTrue(claim.kept())
+        self.now += ttl + 1
+        self.assertFalse(claim.renew())
+        self.assertFalse(claim.kept())  # renewed, but after its term
+        self.assertEqual(claim.held, ["progress-report/Alpha"])
+        self.assertFalse(claim.kept(), "a lease that may have run out stays so")
+
+    def test_progress_that_ran_out_under_the_plan_or_a_lost_lease_is_not_kept(self):
+        self.frozen_clock()
+        claim, script = self.choosing()
+        self.now += wu.CLAIM_TTL_S + 1  # a long `plan`
+        claim.narrow("Alpha")
+        self.assertFalse(claim.kept())
+        claim, script = self.choosing(verdicts={("renew", "progress-report/Alpha"): 1})
+        claim.narrow("Alpha")
+        self.assertFalse(claim.kept())
+        self.assertEqual(claim.held, [])
+
+    def test_a_round_whose_claim_ran_out_counts_again_under_progress(self):
+        full = "2 report(s) of this account open (#1, #2), the limit is 2; waiting for one to land or close"
+        claim, script = self.choosing()
+        claim.narrow("Alpha")
+        counted = []
+        for verdict, expected in ((full, f"this round's claim ran out, and {full}"), (None, None)):
+            claim.lapsed = True
+            script.calls.clear()
+            counted.clear()
+
+            def count(_w, c, verdict=verdict):
+                counted.append(sorted(c.held))
+                return verdict
+
+            with patch.object(wu, "_progress_reports_held", count):
+                self.assertEqual(wu._progress_place_lost(None, claim, "Alpha"), expected)
+            self.assertEqual(counted, [["progress", "progress-report/Alpha"]], "counted under `progress`")
+            self.assertEqual(
+                script.calls, [("acquire", "progress"), ("renew", "progress-report/Alpha"), ("release", "progress")]
+            )
+            self.assertEqual((claim.held, claim.lapsed), (["progress-report/Alpha"], bool(verdict)))
+        self.assertTrue(claim.kept(), "a place found again is kept from then on")
+
+    def test_a_round_whose_claim_ran_out_does_not_count_without_its_claims(self):
+        alpha = ["progress-report/Alpha"]
+        cases = (
+            # verdicts, whether Alpha's lease was already lost, the leases held after, the reason
+            ({("renew", alpha[0]): 1}, True, [], "claim on Alpha's report ran out, and another worker took it"),
+            ({("acquire", "progress"): [0, 1]}, False, alpha, "the progress claim is held by another worker"),
+            ({("acquire", "progress"): [0, 2]}, False, alpha, "the progress claim is unavailable (rc=2)"),
+            ({("renew", alpha[0]): 2}, False, alpha, "Alpha's report claim is unavailable (rc=2)"),
+            ({("renew", alpha[0]): 1}, False, [], "Alpha's report claim is held by another worker"),
+        )
+        for verdicts, lost, held, reason in cases:
+            claim, script = self.choosing(verdicts=verdicts)
+            claim.narrow("Alpha")
+            claim.lapsed = True
+            if lost:
+                self.assertFalse(claim.kept())
+            with patch.object(wu, "_progress_reports_held", side_effect=AssertionError("counted")):
+                self.assertIn(reason, wu._progress_place_lost(None, claim, "Alpha"))
+            self.assertEqual(claim.held, held, reason)
 
 
 class PlanTests(unittest.TestCase):
