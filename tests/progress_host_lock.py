@@ -36,7 +36,7 @@ class HostLockTests(unittest.TestCase):
         try:
             with (
                 patch.object(wu, "_do_progress_claimed") as claimed,
-                patch.object(wu.subprocess, "run") as run,
+                patch.object(wu, "_claim_call") as run,
             ):
                 self.assertIsNone(wu.do_progress(None, None, None, None, None))
             claimed.assert_not_called()
@@ -49,7 +49,7 @@ class HostLockTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"CLAIM_REPO": "fixture/claims"}),
             patch.object(wu, "_do_progress_inner") as inner,
-            patch.object(wu.subprocess, "run", return_value=subprocess.CompletedProcess([], 2)) as run,
+            patch.object(wu, "_claim_call", return_value=subprocess.CompletedProcess([], 2)) as run,
         ):
             self.assertIsNone(wu.do_progress(None, None, None, None, None))
         inner.assert_not_called()
@@ -59,7 +59,7 @@ class HostLockTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"CLAIM_REPO": "fixture/claims"}),
             patch.object(wu, "_do_progress_inner", return_value=7) as inner,
-            patch.object(wu.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
+            patch.object(wu, "_claim_call", return_value=subprocess.CompletedProcess([], 0)) as run,
         ):
             self.assertEqual(wu.do_progress(None, None, None, None, None), 7)
         inner.assert_called_once()

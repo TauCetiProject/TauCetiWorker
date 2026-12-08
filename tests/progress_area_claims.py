@@ -4,11 +4,13 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import contextlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -27,22 +29,41 @@ def plan_for(area):
 
 
 class Scripted:
-    """claim.sh with its verdicts scripted: `calls` is every (subcommand, key)."""
+    """claim.sh with its verdicts scripted: `calls` is every (subcommand, key), `details` the
+    CLAIM_DETAIL each was given."""
 
     def __init__(self, verdicts=None, listing=""):
-        self.verdicts, self.listing, self.calls = dict(verdicts or {}), listing, []
+        self.verdicts, self.listing, self.calls, self.details = dict(verdicts or {}), listing, [], []
 
     def __call__(self, argv, **kwargs):
         sub, key = argv[1], argv[2] if len(argv) > 2 else ""
         if argv[0] != wu.CLAIM_SH:
             return subprocess.CompletedProcess(argv, 0)  # the roadmap clone's fetch
         self.calls.append((sub, key))
+        self.details.append(kwargs["env"].get("CLAIM_DETAIL"))
         if sub == "list":
             return subprocess.CompletedProcess(argv, self.verdicts.get("list", 0), self.listing, "")
         verdict = self.verdicts.get((sub, key), 0)
         if isinstance(verdict, list):  # one verdict per call, then 0
             verdict = verdict.pop(0) if verdict else 0
         return subprocess.CompletedProcess(argv, verdict)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    with contextlib.suppress(OSError):  # a zombie is dead, whoever reaps it
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    return True
+
+
+@contextlib.contextmanager
+def scripted(script):
+    """`script` answers claim.sh, and the roadmap clone's fetch."""
+    with patch.object(wu.subprocess, "run", side_effect=script), patch.object(wu, "_claim_call", side_effect=script):
+        yield
 
 
 class ExchangeTests(unittest.TestCase):
@@ -53,12 +74,11 @@ class ExchangeTests(unittest.TestCase):
 
     def choosing(self, **kwargs):
         script = Scripted(**kwargs)
-        run = patch.object(wu.subprocess, "run", side_effect=script)
-        run.start()
-        self.addCleanup(run.stop)
+        self.enterContext(scripted(script))
         claim = wu._ProgressClaim()
         self.assertEqual(claim.acquire("progress"), 0)
         script.calls.clear()
+        script.details.clear()
         return claim, script
 
     def test_the_roadmaps_lease_is_taken_before_progress_is_released(self):
@@ -111,7 +131,7 @@ class ExchangeTests(unittest.TestCase):
             return 7
 
         with (
-            patch.object(wu.subprocess, "run", side_effect=script),
+            scripted(script),
             patch.object(wu, "_do_progress_inner", inner),
             patch.object(wu, "me", return_value="author"),
         ):
@@ -130,29 +150,54 @@ class ExchangeTests(unittest.TestCase):
         self.assertTrue(wu._ProgressClaim("Author").env["TAUCETI_WORKER_ID"].endswith("@author"))
         self.assertNotIn("@", wu._ProgressClaim().env["TAUCETI_WORKER_ID"])
 
+    def test_each_report_lease_names_the_report_it_is_for(self):
+        claim, script = self.choosing()
+        alpha = "progress/ccccccc-bbbbbbb/Alpha"
+        self.assertEqual(wu._progress_report_branch(plan_for("Alpha")), alpha)
+        self.assertIsNone(wu._progress_report_branch({"roadmap": "Alpha"}))
+        self.assertTrue(wu._progress_narrow_claim(claim, "Alpha", alpha))
+        claim.renew()
+        self.assertTrue(wu._progress_narrow_claim(claim, "Alpha", "progress/bbbbbbb-ddddddd/Alpha"))  # a replan
+        claim.narrow("Beta")
+        claim.release()
+        self.assertEqual(
+            list(zip(script.calls, script.details, strict=True)),
+            [
+                (("acquire", "progress-report/Alpha"), alpha),
+                (("release", "progress"), None),
+                (("renew", "progress-report/Alpha"), alpha),
+                (("renew", "progress-report/Alpha"), "progress/bbbbbbb-ddddddd/Alpha"),
+                (("acquire", "progress-report/Beta"), None),
+                (("release", "progress-report/Alpha"), "progress/bbbbbbb-ddddddd/Alpha"),
+                (("release", "progress-report/Beta"), None),
+            ],
+        )
+        self.assertEqual((claim.held, claim.reports), ([], {}))
+
     def test_reports_being_written_by_this_account(self):
         live, old = 2**40, 5
         listing = "".join(
-            f"{key}\t{json.dumps({'owner': owner, 'expires_at': expires})}\n"
-            for key, owner, expires in (
-                ("progress-report/Alpha", "worker1.1@author", live),
-                ("progress-report/Beta", "worker1.2@author", old),
-                ("progress-report/Gamma", "worker1.3@peer", live),
-                ("progress-report/Delta", "worker1.4", live),
-                ("progress-report/Mine", "worker1.5@author", live),
-                ("branch/7", "worker1.6@author", live),
+            f"{key}\t{json.dumps({'owner': owner, 'expires_at': expires, **extra})}\n"
+            for key, owner, expires, extra in (
+                ("progress-report/Alpha", "worker1.1@author", live, {"detail": "progress/a-b/Alpha"}),
+                ("progress-report/Beta", "worker1.2@author", old, {}),
+                ("progress-report/Gamma", "worker1.3@peer", live, {}),
+                ("progress-report/Delta", "worker1.4", live, {}),
+                ("progress-report/Mine", "worker1.5@author", live, {}),
+                ("progress-report/Zeta", "worker1.6@author", live, {"detail": ["not", "a", "branch"]}),
+                ("branch/7", "worker1.7@author", live, {}),
             )
         )
         script = Scripted(listing=listing)
-        with patch.object(wu.subprocess, "run", side_effect=script):
+        with scripted(script):
             claim = wu._ProgressClaim("author")
             claim.held.append("progress-report/Mine")
-            self.assertEqual(claim.written_by_account(), ["Alpha"])
-            self.assertEqual(claim.written_elsewhere(), ["Alpha", "Delta", "Gamma"])
+            self.assertEqual(claim.written_by_account(), {"Alpha": "progress/a-b/Alpha", "Zeta": None})
+            self.assertEqual(claim.written_elsewhere(), ["Alpha", "Delta", "Gamma", "Zeta"])
             self.assertIsNone(wu._ProgressClaim().written_by_account(), "a round without an account")
             script.listing += "progress-report/Epsilon\t\n"  # a lease whose body could not be fetched
             self.assertIsNone(claim.written_by_account())
-            self.assertEqual(claim.written_elsewhere(), ["Alpha", "Delta", "Gamma"])
+            self.assertEqual(claim.written_elsewhere(), ["Alpha", "Delta", "Gamma", "Zeta"])
             script.verdicts["list"] = 2
             self.assertIsNone(claim.written_by_account())
             self.assertEqual(claim.written_elsewhere(), [])
@@ -287,7 +332,7 @@ class PlanTests(unittest.TestCase):
 
     def prepare(self, **kwargs):
         script = Scripted(**kwargs)
-        with patch.object(wu.subprocess, "run", side_effect=script):
+        with scripted(script):
             claim = wu._ProgressClaim()
             claim.acquire("progress")
             result = wu._prepare_progress(self.worker, self.run_tool, self.roadmap, self.work, claim)
@@ -332,7 +377,7 @@ class PlanTests(unittest.TestCase):
         for verdict in (1, 2):
             self.stages.clear()
             script = Scripted(verdicts={("acquire", "progress"): [0, verdict]})
-            with patch.object(wu.subprocess, "run", side_effect=script):
+            with scripted(script):
                 claim = wu._ProgressClaim()
                 claim.acquire("progress")
                 result = wu._prepare_progress(self.worker, self.stale_facts_once, self.roadmap, self.work, claim)
@@ -351,7 +396,7 @@ class PlanTests(unittest.TestCase):
         for verdict, stages in ((1, ["plan"]), (0, ["plan", "plan", "facts"])):
             self.stages.clear()
             script = Scripted(verdicts={("renew", "progress"): verdict})
-            with patch.object(wu.subprocess, "run", side_effect=script):
+            with scripted(script):
                 claim = wu._ProgressClaim()
                 claim.acquire("progress")
                 result = wu._prepare_progress(self.worker, plan_again_once, self.roadmap, self.work, claim)
@@ -362,7 +407,7 @@ class PlanTests(unittest.TestCase):
 
     def test_a_replan_chooses_under_progress_and_gives_it_up_again(self):
         script = Scripted()
-        with patch.object(wu.subprocess, "run", side_effect=script):
+        with scripted(script):
             claim = wu._ProgressClaim()
             claim.acquire("progress")
             result = wu._prepare_progress(self.worker, self.stale_facts_once, self.roadmap, self.work, claim)
@@ -391,7 +436,7 @@ class PlanTests(unittest.TestCase):
                 script.listing = f"progress-report/Alpha\t{json.dumps({'owner': 'peer', 'expires_at': 2**40})}\n"
             return self.stale_facts_once(stage, *args, **kwargs)
 
-        with patch.object(wu.subprocess, "run", side_effect=script):
+        with scripted(script):
             claim = wu._ProgressClaim()
             claim.acquire("progress")
             result = wu._prepare_progress(self.worker, run_tool, self.roadmap, self.work, claim)
@@ -416,7 +461,7 @@ class PlanTests(unittest.TestCase):
                 return work / "plan.json", work / "facts.json"
 
             with (
-                patch.object(wu.subprocess, "run", side_effect=script),
+                scripted(script),
                 patch.object(wu, "_progress_mechanical_delay") as delay,
                 patch.object(wu, "prepare_checkout", return_value=True),
                 patch.object(wu, "_prepare_progress", prepared),
@@ -439,7 +484,7 @@ class PlanTests(unittest.TestCase):
         receipt = {"actor": "author", "attempts": publication.MAX_ATTEMPTS - 1}
         script = Scripted(verdicts={("acquire", "progress-report/Alpha"): [1, 2, 0]})
         with (
-            patch.object(wu.subprocess, "run", side_effect=script),
+            scripted(script),
             patch.object(wu, "me", return_value="author"),
             patch.object(wu, "bust_progress_cache"),
             patch.object(publication, "retained", return_value=receipt),
@@ -455,7 +500,7 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(claim.held, ["progress-report/Alpha"])
 
     def test_without_a_claim_the_plan_is_as_before(self):
-        with patch.object(wu.subprocess, "run", side_effect=Scripted()):
+        with scripted(Scripted()):
             self.assertIsNotNone(wu._prepare_progress(self.worker, self.run_tool, self.roadmap, self.work))
         self.assertFalse([a for a in self.stages[0][1] if a.startswith("--skip-area")])
 
@@ -516,6 +561,59 @@ class NamespaceTests(unittest.TestCase):
             claim.held.append("progress-report/Alpha")
             self.assertFalse(claim.renew())
             self.assertEqual((claim.held, claim.written_elsewhere()), ([], ["Alpha"]))
+
+    def test_a_lease_renewed_while_the_listing_runs_is_counted(self):
+        """claim.sh lists the refs first and then reads each lease in turn, so a lease read early can
+        be renewed before the listing ends, by when the term the listing read is over. Its holder
+        never let it run out: it counts, as one that was live when the listing began."""
+        writer_env, report = {**self.env, "TAUCETI_WORKER_ID": "worker-A"}, "progress/ccccccc-bbbbbbb/Zeta"
+        with patch.dict(os.environ, writer_env):
+            writer = wu._ProgressClaim("author")
+            self.assertEqual(writer.narrow("Zeta", report), 0)
+        self.now = time.time()
+        run, renewed = wu._ProgressClaim._run, []
+
+        def slow_listing(claim, *args, **kwargs):
+            proc = run(claim, *args, **kwargs)
+            if args[0] == "list" and not renewed:
+                line = next(line for line in proc.stdout.splitlines() if line.startswith("progress-report/Zeta\t"))
+                with patch.dict(os.environ, writer_env):
+                    renewed.append(writer.renew())  # within its term
+                self.now = json.loads(line.partition("\t")[2])["expires_at"] + 1  # the listing ends after it
+            return proc
+
+        with (
+            patch.dict(os.environ, self.env),
+            patch.object(wu._ProgressClaim, "_run", slow_listing),
+            patch.object(wu.time, "time", lambda: self.now),
+        ):
+            self.assertEqual(wu._ProgressClaim("author").written_by_account(), {"Zeta": report})
+        self.assertEqual(renewed, [True])
+        self.assertEqual(json.loads(self.claim("read", "progress-report/Zeta").stdout)["detail"], report)  # renewed
+
+    def test_a_claim_call_that_hangs_is_stopped_with_its_children(self):
+        """A claim.sh call that outlasts its time, or that is cancelled (a renewal still running when
+        the writer is done), is killed with the Git processes it started, and reads as an error."""
+        script = Path(self.env["CLAIM_GITDIR_BASE"]) / "hang.sh"
+        script.write_text('#!/usr/bin/env bash\nsleep 30 & echo $! > "$0.pid"; wait\n')
+        script.chmod(0o755)
+        pid = Path(f"{script}.pid")
+        for timeout, cancel in ((0.5, None), (30, threading.Event())):
+            pid.unlink(missing_ok=True)
+            if cancel:
+                threading.Timer(0.5, cancel.set).start()
+            started = time.monotonic()
+            proc = wu._claim_call([str(script)], env=self.env, timeout=timeout, text=True, cancel=cancel)
+            self.assertEqual((proc.returncode, proc.stdout), (2, ""))
+            self.assertLess(time.monotonic() - started, 5)
+            child, deadline = int(pid.read_text()), time.monotonic() + 5
+            while time.monotonic() < deadline and alive(child):
+                time.sleep(0.05)
+            self.assertFalse(alive(child), "its `sleep` was killed with it")
+        pid.unlink()
+        self.assertEqual(wu._claim_call([str(script)], env=self.env, timeout=30, cancel=cancel).returncode, 2)
+        self.assertFalse(pid.exists(), "a call cancelled before it began does not start")
+        self.assertEqual(wu._claim_call(["true"], env=self.env, timeout=30).returncode, 0)
 
     def test_a_lease_a_peer_took_and_released_is_lost_not_taken_anew(self):
         with patch.dict(os.environ, self.env), patch.object(wu, "CLAIM_TTL_S", -5):

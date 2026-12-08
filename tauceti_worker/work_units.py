@@ -137,7 +137,7 @@ from .review_diagnostics import (
     recover_review_failures,
 )
 from .review_state import ReviewState
-from .round import Claims, RoundContext
+from .round import RENEW_TIMEOUT_S, Claims, RoundContext
 from .runtime_status import report_failure, report_runtime, runtime_snapshot
 from .survey import (
     TARGET_MARKER_RE,
@@ -3247,6 +3247,47 @@ PROGRESS_REPORT_CLAIMS = "progress-report"
 _PROGRESS_AREA_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # scripts/claim.sh require_key, without `/`
 
 
+def _progress_report_branch(plan) -> str | None:
+    """The branch `apply` publishes `plan`'s report on, `progress/<from7>-<to7>/<roadmap>`
+    (TauCetiProgress's `branch_name`, a pure function of the window); None for a plan without one."""
+    parts = [plan.get(key) if isinstance(plan, dict) else None for key in ("from_sha", "to_sha", "roadmap")]
+    if not all(isinstance(part, str) and part for part in parts):
+        return None
+    start, end, roadmap = parts
+    return f"progress/{start[:7]}-{end[:7]}/{roadmap}"
+
+
+def _claim_call(argv, *, env, timeout, text=False, cancel=None) -> subprocess.CompletedProcess:
+    """`argv` (one claim.sh call) run with its output captured, in a process group of its own.
+
+    A call still running after `timeout` seconds, or once `cancel` is set, is killed with its whole
+    group, claim.sh's Git children too, and reads as exit 2: an error, which says nothing about who
+    holds the lease. A call `cancel` stopped before it began is not started."""
+    if cancel is not None and cancel.is_set():
+        empty = "" if text else b""
+        return subprocess.CompletedProcess(argv, 2, empty, empty)
+    proc = subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=text, start_new_session=True
+    )
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            left = max(0.0, deadline - time.monotonic())
+            try:
+                out, err = proc.communicate(timeout=min(left, 0.1) if cancel is not None else left)
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
+                    break
+            else:
+                return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+    return subprocess.CompletedProcess(argv, 2, out, err)
+
+
 class _ProgressClaim:
     """The leases a progress round holds: `progress` whenever `plan` chooses a roadmap, and
     `progress-report/<roadmap>` from then on, so the next worker can choose while this one writes."""
@@ -3260,14 +3301,22 @@ class _ProgressClaim:
         if self.account:
             owner += "@" + self.account
         self.env = {**os.environ, "CLAIM_REPO": claims_repo(), "TAUCETI_WORKER_ID": owner}
+        self.env.pop("CLAIM_DETAIL", None)
         self.held = []
+        # The branch of the report each held `progress-report/<roadmap>` lease is for, which the
+        # lease records: an open report of the roadmap on another window is another report.
+        self.reports: dict[str, str] = {}
         # The time each held lease certainly runs until (its term, counted from before claim.sh was
         # asked), and whether one may have run out while held, when other rounds stopped counting it.
         self.until: dict[str, float] = {}
         self.lapsed = False
+        self.stopping: threading.Event | None = None  # set once `renewing()` stops its renewals
 
-    def _run(self, *args, **kwargs):
-        return subprocess.run([CLAIM_SH, *args], capture_output=True, env=self.env, **kwargs)
+    def _run(self, *args, text=False):
+        env = self.env
+        if len(args) > 1 and (report := self.reports.get(args[1])):
+            env = {**env, "CLAIM_DETAIL": report}
+        return _claim_call([CLAIM_SH, *args], env=env, timeout=RENEW_TIMEOUT_S, text=text, cancel=self.stopping)
 
     def acquire(self, key: str) -> int:
         """claim.sh's verdict, asked every time. A lease in `held` is renewed, never taken anew: one
@@ -3283,6 +3332,7 @@ class _ProgressClaim:
         elif rc == 1 and key in self.held:
             self.held.remove(key)
             self.until.pop(key, None)
+            self.reports.pop(key, None)
             self.lapsed = True
         return rc
 
@@ -3304,23 +3354,34 @@ class _ProgressClaim:
                 self.lapsed = True  # e.g. `progress` ran out under a long `plan`
             self._run("release", key)
             self.held.remove(key)
+            self.reports.pop(key, None)
 
-    def narrow(self, area: str) -> int:
-        """Exchange the held leases for `area`'s, taking the new one first. claim.sh's verdict: on 0
-        the others are released; otherwise they are kept. A name that is no claim key keeps them."""
+    def narrow(self, area: str, report: str | None = None) -> int:
+        """Exchange the held leases for `area`'s, taking the new one first; its lease names `report`,
+        the branch of the report the round writes. claim.sh's verdict: on 0 the others are released;
+        otherwise they are kept. A name that is no claim key keeps them."""
         key = f"{PROGRESS_REPORT_CLAIMS}/{area}"
         if not _PROGRESS_AREA_KEY.fullmatch(area):
             return 0
+        if report:
+            self.reports[key] = report
+        else:
+            self.reports.pop(key, None)
         rc = self.acquire(key)
         if rc == 0:
             self.release(keep=key)
+        elif key not in self.held:
+            self.reports.pop(key, None)
         return rc
 
     @contextlib.contextmanager
     def renewing(self):
         """Renew the held leases every third of their term while the body runs. A renewal that fails
-        is tried again at the next third; one that comes too late or not at all is in `kept()`."""
+        is tried again at the next third; one that comes too late or not at all is in `kept()`. Once
+        the body is done, a renewal still running is stopped, Git children and all (_claim_call), so
+        a renewal stuck in Git cannot keep the round from saving what the body made."""
         stop = threading.Event()
+        self.stopping = stop
 
         def renew():
             while not stop.wait(CLAIM_TTL_S / 3):
@@ -3328,7 +3389,7 @@ class _ProgressClaim:
                     renewed = self.renew()
                 except (OSError, subprocess.SubprocessError):
                     renewed = False
-                if not renewed:
+                if not renewed and not stop.is_set():
                     _best_effort_log("progress: could not renew this round's claim; trying again")
 
         thread = threading.Thread(target=renew, daemon=True)
@@ -3338,12 +3399,20 @@ class _ProgressClaim:
         finally:
             stop.set()
             thread.join()
+            self.stopping = None
 
-    def _report_leases(self) -> list[tuple[str, dict | None]] | None:
-        """Each report lease other than this round's, with its body (None if unreadable); None when
-        the namespace cannot be listed."""
+    def _report_leases(self) -> tuple[list[tuple[str, dict | None]], float] | None:
+        """Each report lease other than this round's, with its body (None if unreadable), and the time
+        the listing began; None when the namespace cannot be listed.
+
+        claim.sh lists the refs and then reads their leases one at a time, so a lease read early can
+        be renewed by its holder before the listing ends, by when the term that was read is over.
+        Leases are judged at the time the listing began: a lease its holder renewed in time was live
+        when its ref was listed, after that, and counts. One that ran out while the listing ran
+        counts too, which errs only towards waiting."""
+        begun = time.time()
         try:
-            listing = self._run("list", "--full", PROGRESS_REPORT_CLAIMS, text=True, timeout=60)
+            listing = self._run("list", "--full", PROGRESS_REPORT_CLAIMS, text=True)
         except (OSError, subprocess.SubprocessError):
             return None
         if listing.returncode or not isinstance(listing.stdout, str):
@@ -3358,30 +3427,33 @@ class _ProgressClaim:
             except ValueError:
                 lease = None
             leases.append((key[len(PROGRESS_REPORT_CLAIMS) + 1 :], lease if isinstance(lease, dict) else None))
-        return leases
+        return leases, begun
 
     @staticmethod
-    def _live(lease: dict) -> bool:
+    def _live(lease: dict, at: float) -> bool:
         expires = lease.get("expires_at")
-        return type(expires) is int and expires > time.time()
+        return type(expires) is int and expires > at
 
     def written_elsewhere(self) -> list[str]:
         """The roadmaps other workers hold an unexpired report lease on; none when the listing fails."""
-        return sorted({area for area, lease in self._report_leases() or () if lease and self._live(lease)})
+        leases, begun = self._report_leases() or ((), 0.0)
+        return sorted({area for area, lease in leases if lease and self._live(lease, begun)})
 
-    def written_by_account(self) -> list[str] | None:
-        """The roadmaps this round's account is writing reports on in other rounds; None when that
-        cannot be known: the namespace cannot be listed, a lease in it cannot be read, or the round
-        has no account."""
-        leases = self._report_leases()
-        if leases is None or not self.account or any(lease is None for _, lease in leases):
+    def written_by_account(self) -> dict[str, str | None] | None:
+        """The roadmaps this round's account is writing reports on in other rounds, each with the
+        branch of the report its lease names (None if it names none); None when that cannot be known:
+        the namespace cannot be listed, a lease in it cannot be read, or the round has no account."""
+        listed = self._report_leases()
+        if listed is None or not self.account or any(lease is None for _, lease in listed[0]):
             return None
-        areas = set()
+        leases, begun = listed
+        writing = {}
         for area, lease in leases:
             _, at, account = str(lease.get("owner") or "").rpartition("@")
-            if at and account == self.account and self._live(lease):
-                areas.add(area)
-        return sorted(areas)
+            if at and account == self.account and self._live(lease, begun):
+                report = lease.get("detail")
+                writing[area] = report if isinstance(report, str) else None
+        return writing
 
 
 def _do_progress_claimed(w, opts) -> int | None:
@@ -3556,7 +3628,7 @@ def _progress_reports_held(w, claim=None) -> str | None:
     limit = progress_max_open()
     # Claims before pull requests: a round that opens its report and then releases its claim between
     # the two listings is seen by one of them only in this order.
-    writing = claim.written_by_account() if claim else []
+    writing = claim.written_by_account() if claim else {}
     try:
         # A state mirror or cached listing can predate a report this account opened moments ago.
         with read_context(fresh=True, direct=True, retry=False):
@@ -3575,8 +3647,11 @@ def _progress_reports_held(w, claim=None) -> str | None:
         elif writing is None:
             reason = "could not count the reports this account is writing (its report claims could not be listed)"
         else:
-            # `progress/<from7>-<to7>/<roadmap>`: a report opened since its claim was listed counts once.
-            writing = [area for area in writing if area not in {h.rpartition("/")[2] for h in reports.values()}]
+            # A report opened since its claim was listed counts once: the lease names the report's
+            # branch. An open report on another window of the roadmap is another report (the planner
+            # sets one aside after 72 hours), and a lease that names no branch counts on its own.
+            heads = set(reports.values())
+            writing = sorted(area for area, report in writing.items() if report not in heads)
             if len(held) + len(writing) < limit:
                 return None
             counted = [
@@ -3778,7 +3853,7 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
                         w.counters.write("progress-docs-retry-at", 0)
                         _progress_mechanical_delay(w, PROGRESS_ATTEMPT_GAP)
                         return None
-                    if not _progress_narrow_claim(claim, plan["roadmap"]):
+                    if not _progress_narrow_claim(claim, plan["roadmap"], _progress_report_branch(plan)):
                         return _progress_contended(w)
             else:
                 try:
@@ -3895,11 +3970,12 @@ def _install_progress_tree(source, work):
     return target
 
 
-def _progress_narrow_claim(claim, area) -> bool:
-    """Whether the round may go on with `area`: its report lease is this round's, or there is no claim."""
+def _progress_narrow_claim(claim, area, report=None) -> bool:
+    """Whether the round may go on with `area` (writing the report on branch `report`): its report
+    lease is this round's, or there is no claim."""
     if claim is None:
         return True
-    rc = claim.narrow(area)
+    rc = claim.narrow(area, report)
     if rc == 1:
         log(f"progress: another worker is writing {area}'s report — skipping (COOP dedup)")
     elif rc:
@@ -3951,9 +4027,10 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
             return None
         # Before the attempt is charged: a roadmap held elsewhere is no attempt at publication.
         try:
-            area = json.loads((w.cfg.state / "progress/work/plan.json").read_text())["roadmap"]
+            prepared = json.loads((w.cfg.state / "progress/work/plan.json").read_text())
+            area = prepared["roadmap"]
         except (OSError, ValueError, KeyError, TypeError):
-            area = None
+            prepared = area = None
         # A report whose round's claims ran out while it was written lost its place under
         # progress_max_open (_progress_place_lost): it is published only once a count, made under
         # the `progress` claim this round still holds, finds it one. Nor is waiting for one an attempt.
@@ -3961,7 +4038,7 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
             publication.wait_for_place(w.cfg, retained, PROGRESS_TTL)
             log(f"progress: the written report waits for a place: {held}")
             return None
-        if isinstance(area, str) and not _progress_narrow_claim(claim, area):
+        if isinstance(area, str) and not _progress_narrow_claim(claim, area, _progress_report_branch(prepared)):
             return None
         retained = publication.defer(w.cfg, retained)
     elif progress_strategy() == "threshold" and (held := _progress_reports_held(w, claim)):

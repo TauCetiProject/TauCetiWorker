@@ -34,7 +34,6 @@ from tauceti_worker.constants import (
 from tauceti_worker.github import GitHubError
 from tauceti_worker.survey import progress_due
 
-REAL_RUN = subprocess.run
 SHA = "b" * 40
 PLAN = {
     "roadmap": "Area",
@@ -53,6 +52,16 @@ REJECTED = (
 
 def iso(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    with contextlib.suppress(OSError):  # a zombie is dead, whoever reaps it
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    return True
 
 
 class ProgressStrategyTests(unittest.TestCase):
@@ -130,8 +139,6 @@ class ProgressStrategyTests(unittest.TestCase):
             return self.open_reports[:limit]
 
         def execute(args, **kwargs):
-            if args[0] == wu.CLAIM_SH:
-                return REAL_RUN(args, **kwargs)
             if args[0] == "git":
                 return subprocess.CompletedProcess(args, 0, "", "")
             if args[1] in ("plan", "facts"):
@@ -419,7 +426,7 @@ class ProgressStrategyTests(unittest.TestCase):
             self.on_host("a")
 
         def publish(*_args):
-            self.open_reports.append({"number": 6, "headRefName": "progress/ccccccc-ddddddd/Area"})
+            self.open_reports.append({"number": 6, "headRefName": "progress/ccccccc-bbbbbbb/Area"})
             round_on_b()  # A's report is open and A still holds Area's claim
             return 0
 
@@ -435,6 +442,82 @@ class ProgressStrategyTests(unittest.TestCase):
         self.on_host("b")
         self.assertEqual(self.round(worker=host_b, claimed=True), 0)
         self.assertEqual(len(self.plans), 2)
+
+    def test_threshold_counts_a_report_being_written_beside_an_older_report_of_its_roadmap(self):
+        """The account's report on an earlier window of Area is still open (the planner sets such a
+        report aside once it has been open 72 hours), and host A writes Area's next window. Host B
+        counts both, as two reports; once A's report is open, A's claim and pull request are one."""
+        os.environ["TAUCETI_PROGRESS_STRATEGY"] = "threshold"
+        self.open_reports = [{"number": 101, "headRefName": "progress/aaaaaaa-ccccccc/Area"}]
+        host_b, seen_by_b, rounds_on_b = self.host_worker("b"), [], []
+
+        def round_on_b():
+            self.while_writing = None
+            self.on_host("b")
+            self.plan_result = lambda args: self.wrote(args, "Beta")
+            self.on_publish = lambda *_args: (
+                self.open_reports.append({"number": 103, "headRefName": "progress/ccccccc-bbbbbbb/Beta"}) or 0
+            )
+            rounds_on_b.append(self.round(worker=host_b, claimed=True))
+            seen_by_b.append(progress_due(host_b.cfg, host_b.counters)[1])
+            self.on_host("a")
+
+        def publish(*_args):
+            self.open_reports.append({"number": 102, "headRefName": "progress/ccccccc-bbbbbbb/Area"})
+            round_on_b()  # A's report is open and A still holds Area's claim
+            return 0
+
+        self.on_host("a")
+        self.while_writing, self.on_publish = round_on_b, publish
+        self.assertEqual(self.round(claimed=True), 0)
+        self.assertEqual(
+            [r["number"] for r in self.open_reports], [101, 102], "host B opened no third report at the limit of 2"
+        )
+        self.assertEqual((rounds_on_b, len(self.plans)), ([None, None], 1))
+        self.assertIn(
+            "1 report(s) of this account open (#101) and 1 being written (Area), the limit is 2", seen_by_b[0]
+        )
+        self.assertIn("2 report(s) of this account open (#101, #102), the limit is 2;", seen_by_b[1])
+
+    def test_a_stuck_renewal_does_not_hold_back_a_written_report(self):
+        """The writer finishes while a renewal of the round's claim hangs in Git. The round stops that
+        renewal, with its children, and goes on to keep the report and publish it, instead of waiting
+        in the renewal (until the round's timeout, with the prose never kept)."""
+        stuck = self.root / "stuck"
+        wrapper = self.root / "claim.sh"
+        wrapper.write_text(
+            "#!/usr/bin/env bash\n"
+            '[[ $1 == renew && -e $STUCK ]] && { sleep 20 & echo $! > "$STUCK.pid"; wait; exit 0; }\n'
+            'exec "$REAL_CLAIM_SH" "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        os.environ.update(STUCK=str(stuck), REAL_CLAIM_SH=wu.CLAIM_SH)
+        pid_file, kept = Path(f"{stuck}.pid"), []
+
+        def writing():
+            stuck.touch()
+            deadline = time.monotonic() + 10
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists(), "a renewal was stuck while the writer ran")
+            stuck.unlink()
+
+        def publish(*_args):
+            kept.append(((self.work / "publication.json").exists(), (self.work / "status-body.md").read_text()))
+            return 0
+
+        self.on_host("a")
+        self.while_writing, self.on_publish = writing, publish
+        with patch.object(wu, "CLAIM_TTL_S", 3), patch.object(wu, "CLAIM_SH", str(wrapper)):
+            started = time.monotonic()
+            self.assertEqual(self.round(claimed=True, receipts=True), 0)
+            took = time.monotonic() - started
+        self.assertEqual(kept, [(True, "status")], "the report was kept before it was published")
+        self.assertLess(took, 10, "the round did not wait for the stuck renewal")
+        sleeper, deadline = int(pid_file.read_text()), time.monotonic() + 5
+        while time.monotonic() < deadline and alive(sleeper):
+            time.sleep(0.05)
+        self.assertFalse(alive(sleeper), "the stuck renewal's children were stopped with it")
 
     def test_threshold_counts_again_before_publishing_a_report_whose_claim_ran_out(self):
         """Host A's renewals fail for longer than a term while it writes Area, so its claim runs out;
