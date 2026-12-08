@@ -25,6 +25,7 @@ from tauceti_worker import audit_queue as aq  # noqa: E402
 from tauceti_worker import audits_cli  # noqa: E402
 from tauceti_worker import credits as cr  # noqa: E402
 from tauceti_worker.config import Die, audits_per_day  # noqa: E402
+from tauceti_worker.constants import TAUCETI  # noqa: E402
 from tauceti_worker.targets import parse_targets  # noqa: E402
 
 try:
@@ -160,8 +161,8 @@ class Queue(Fixture):
         ]
         self.assertEqual(self.queue(rows), [])
 
-    def test_a_partial_clause_names_a_pull_request_whether_or_not_its_row_has_a_url(self):
-        own, other = "https://github.com/org/lib/pull/42", "https://github.com/else/lib/pull/42"
+    def test_a_partial_clause_names_a_content_pull_request_whether_or_not_its_row_has_a_url(self):
+        own, other = f"https://github.com/{TAUCETI}/pull/42", "https://github.com/else/lib/pull/42"
         forgejo = "https://forge.invalid/org/lib/pull/42"
         confirms = assessment("a1", "Alg.1.1", "confirms", [("marker", "42")])
         self.write_assessments([confirms])
@@ -185,15 +186,59 @@ class Queue(Fixture):
         cases = (
             ("#42", None, "open"),
             ("#42", own, "open"),  # the same pull request once a targeted read adds its URL
-            ("#42", forgejo, "done"),  # `#N` names a GitHub pull request
             (own.upper(), own, "open"),
+            (own, None, "open"),  # the URL of a row GitHub's listing gives without one
             (other, own, "done"),
             (forgejo, own, "done"),
-            (forgejo, forgejo, "open"),
-            (own, forgejo, "done"),
+            # A row of another repository is no marker evidence, so nothing confirms the section.
+            ("#7", forgejo, "open"),
+            ("#7", other, "open"),
         )
         for clause, url, want in cases:
             self.assertEqual(status(clause, url), want, (clause, url))
+
+    def test_same_numbered_landings_on_two_forges_give_only_the_github_one_as_evidence(self):
+        native = {**pull(42, "Alg.1.1", merged_at=1000), "source": "forge.invalid/org/lib"}
+        github = pull(42, "Alg.1.1", merged_at=3000)
+        later = pull(43, "Alg.1.2", merged_at=2000)
+        rows = [native, github, later]
+        self.write_assessments([])
+        section = next(s for s in self.chosen() if s.key == "Alg.1.1")
+        inputs = aq.Inputs(now=5000, landings=rows, revisions=dict(POSITIONS), base="main")
+        got = aq.gather(section, inputs)
+        self.assertEqual([m["ref"] for m in got.records["markers"]], ["42"])
+        self.assertEqual(got.times, {"marker:42": 3000})
+        state = section_state.effective(section.spec(), got.records)
+        self.assertEqual((state.reason, list(state.due_evidence)), ("unreviewed-marker", ["marker:42"]))
+        # Aged by the GitHub landing alone, Alg.1.1 waits behind the older Alg.1.2.
+        due = self.queue(rows)
+        self.assertEqual([e["key"] for e in due], ["Alg.1.2", "Alg.1.1"])
+        self.assertEqual(due[1]["evidence"], [{"kind": "marker", "ref": "42"}])
+        self.assertEqual(aq.left_out(self.chosen(), rows), 1)
+
+    def test_a_landing_on_another_forge_is_no_evidence_whatever_github_pull_request_has_its_number(self):
+        native = {**pull(42, "Alg.1.1"), "url": "https://forge.invalid/org/lib/pulls/42"}
+        github = pull(42, "Alg.1.2")
+        confirms = assessment("a1", "Alg.1.1", "confirms", [("marker", "42")])
+        self.write_assessments([confirms])
+        section = next(s for s in self.chosen() if s.key == "Alg.1.1")
+
+        def state(rows):
+            inputs = aq.Inputs(
+                now=5000,
+                assessments=aq.read_assessments(self.roadmap),
+                landings=rows,
+                revisions=dict(POSITIONS),
+                base="main",
+            )
+            got = aq.gather(section, inputs)
+            found = section_state.effective(section.spec(), got.records)
+            return got.records["markers"], (found.status, found.reason, list(found.due_evidence))
+
+        self.assertEqual(state([native, github]), state([]))
+        self.assertEqual(state([native, github])[0], [])
+        due = self.queue([native, github], [confirms])
+        self.assertEqual([(e["key"], e["evidence"]) for e in due], [("Alg.1.2", [{"kind": "marker", "ref": "42"}])])
 
     def test_order_is_reason_then_oldest_evidence_then_key(self):
         rows = [
@@ -489,6 +534,39 @@ class Credits(Fixture):
         self.assertEqual([e["key"] for e in written["entries"]], ["Alg.1.1"])
         self.assertIn("no --claims", err.getvalue())
         self.assertIn("1 of 2 due", err.getvalue())
+        self.assertNotIn("left out of the marker evidence", err.getvalue())
+
+    def test_the_command_names_the_landings_it_leaves_out_of_the_marker_evidence(self):
+        native = {**pull(42, "Alg.1.1", merged_at=1000), "source": "forge.invalid/org/lib"}
+        landings = self.tmp / "landings.json"
+        landings.write_text(
+            json.dumps({"schema": aq.LANDINGS_SCHEMA, "base": "main", "pulls": [native, pull(42, "Alg.1.1")]})
+        )
+        self.write_assessments([])
+        out = self.tmp / "queue.json"
+        args = argparse.Namespace(
+            roadmap=self.roadmap,
+            lists=None,
+            goal=["G"],
+            all_goals=False,
+            claims=None,
+            landings=landings,
+            statements=None,
+            content=None,
+            content_ref="HEAD",
+            limit=None,
+            out=out,
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(audits_cli.command(args), 0)
+        (entry,) = json.loads(out.read_text())["entries"]
+        self.assertEqual(entry["evidence"], [{"kind": "marker", "ref": "42"}])
+        self.assertIn(
+            "audits queue: 1 landing(s) outside the GitHub content repository left out of the marker evidence"
+            " (an assessment record cites a target marker only by its pull request number in the GitHub content"
+            " repository)\n",
+            err.getvalue(),
+        )
 
 
 class Landings(unittest.TestCase):
@@ -511,6 +589,25 @@ class Landings(unittest.TestCase):
             facts = aq.landing_facts(rows, source)
             self.assertEqual([f["verified"] for f in facts], [proof, False, True])
             self.assertEqual(source.asked, [(7, "main")])
+
+    def test_each_landing_names_the_repository_its_source_reads(self):
+        class GitHub:
+            repo = TAUCETI
+
+        class Repository:
+            url = "https://forge.invalid/sub/Org/Lib"
+
+        class Forgejo:
+            repository = Repository()
+
+        rows = [{"number": 7, "state": "MERGED", "baseRefName": "main", "body": body("Alg.1.1")}]
+        self.assertEqual([f["source"] for f in aq.landing_facts(rows, GitHub())], [aq.CONTENT_SOURCE])
+        self.assertEqual([f["source"] for f in aq.landing_facts(rows, Forgejo())], ["forge.invalid/sub/org/lib"])
+        # A source that names no repository leaves it to the row: its URL, else GitHub's listing.
+        named = [{**rows[0], "url": "https://forge.invalid/org/lib/pulls/7"}, rows[0]]
+        self.assertEqual(
+            [f["source"] for f in aq.landing_facts(named, object())], ["forge.invalid/org/lib", aq.CONTENT_SOURCE]
+        )
 
 
 class Budget(unittest.TestCase):
