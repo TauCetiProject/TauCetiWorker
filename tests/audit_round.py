@@ -532,9 +532,8 @@ class Choosing(unittest.TestCase):
         self.assertEqual(ar.skip_reason(self.entry(marks=["m"]), ctx, now), "no evidence an assessment can cite")
         many = self.entry(*(("marker", str(n)) for n in range(21)))
         self.assertIn("21 pieces of evidence", ar.skip_reason(many, ctx, now))
-        self.assertIn(
-            f"is at fp 1:{OLD}, not the entry's 1:{FP}", ar.skip_reason(self.entry(("credit", "d" * 40)), ctx, now)
-        )
+        # A credit recorded at an earlier fingerprint of the section is cited like any other.
+        self.assertIsNone(ar.skip_reason(self.entry(("credit", "d" * 40)), ctx, now))
         self.assertIn("not in the claims clone", ar.skip_reason(self.entry(("credit", "f" * 40)), ctx, now))
         gate = self.ctx(markers_unverifiable="markers on GitHub only")
         self.assertEqual(ar.skip_reason(self.entry(("marker", "10")), gate, now), "markers on GitHub only")

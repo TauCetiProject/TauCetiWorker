@@ -165,8 +165,9 @@ gates.
    - it has no evidence to cite (a `malformed-chain` entry whose chains are
      unreadable and that has no readable evidence, or one with marks only);
    - it lists more than 20 pieces of evidence;
-   - one of its credits is at a fingerprint other than the entry's `fp`, or
-     is not in the claims clone (the audit command refuses these);
+   - one of its credits is not in the claims clone, so its record cannot be
+     given (a credit at an earlier fingerprint of the section is cited like
+     any other);
    - its evidence cannot be checked by the assessments gate: markers when the
      round's source is Forgejo, credits when the credit store is Forgejo's;
    - this worker has an open assessment pull request for the section's

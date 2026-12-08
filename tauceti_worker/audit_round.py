@@ -239,15 +239,8 @@ def skip_reason(entry: dict, ctx: Context, now: float) -> str | None:
     for e in evidence:
         if e["kind"] != "credit":
             continue
-        found = ctx.credits.get(e["ref"])
-        if found is None:
+        if e["ref"] not in ctx.credits:
             return f"credit {e['ref'][:12]} is not in the claims clone"
-        pair = found[0]
-        if (pair.fp_rule, aq.shown(pair.fp)) != (entry["fp_rule"], entry["fp"]):
-            return (
-                f"credit {e['ref'][:12]} is at fp {pair.fp_rule}:{aq.shown(pair.fp)}, not the entry's "
-                f"{entry['fp_rule']}:{entry['fp']}; the audit command cites credits at the section's own fingerprint"
-            )
     area = ctx.area_of.get(entry["key"])
     if area in ctx.open_areas:
         return f"this worker's assessment pull request #{ctx.open_areas[area]} for {area} is open"
