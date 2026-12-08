@@ -272,19 +272,21 @@ def read_landings(path: Path) -> dict:
     return data
 
 
-def landing_facts(rows: Iterable[dict], source) -> list[dict]:
+def landing_facts(rows: Iterable[dict], source, known: dict | None = None) -> list[dict]:
     """Pull request rows as a forge source lists them (`open_prs`, `merged_prs`) as landing rows,
     verified as `targets.verified_landings` verifies them: a merged row is a landing, a queue closure
-    is one when `source.target_queue_landed` proves it. Proof is fetched only for rows with a marker."""
+    is one when the source's queue proof proves it, and then carries the landing commit that proof
+    established (`target_queue_landing`; a source with only `target_queue_landed` gives none). Proof
+    is fetched only for rows with a marker. `known` maps a pull request number to a queue landing
+    proven before (`{revision, merged_at?}`), taken without asking again: a landing does not move."""
     out = []
     for row in rows:
         state, body = row.get("state"), row.get("body") or ""
         if state not in ("OPEN", "MERGED", "CLOSED") or type(row.get("number")) is not int:
             continue
-        verified = state == "MERGED"
+        verified, proven = state == "MERGED", {}
         if state == "CLOSED" and any(True for _ in _markers(body)):
-            verifier = getattr(source, "target_queue_landed", None)
-            verified = bool(verifier is not None and verifier(row["number"], row.get("baseRefName") or content_base()))
+            verified, proven = _queue_landing(source, row, (known or {}).get(row["number"]))
         fact = {
             "number": row["number"],
             "state": state,
@@ -295,8 +297,31 @@ def landing_facts(rows: Iterable[dict], source) -> list[dict]:
         for name in ("url", "revision", "merged_at", "reviewer"):
             if row.get(name) is not None:
                 fact[name] = row[name]
+            elif proven.get(name) is not None:
+                fact[name] = proven[name]
         out.append(fact)
     return out
+
+
+def _queue_landing(source, row: dict, known: dict | None) -> tuple[bool, dict]:
+    if isinstance(known, dict) and isinstance(known.get("revision"), str) and _SHA40.fullmatch(known["revision"]):
+        return True, known
+    branch = row.get("baseRefName") or content_base()
+    prover = getattr(source, "target_queue_landing", None)
+    if prover is None:
+        verifier = getattr(source, "target_queue_landed", None)
+        return bool(verifier is not None and verifier(row["number"], branch)), {}
+    landing = prover(row["number"], branch)
+    if not isinstance(landing, dict):
+        return False, {}
+    proven = {}
+    if isinstance(landing.get("revision"), str) and _SHA40.fullmatch(landing["revision"]):
+        proven["revision"] = landing["revision"]
+    from .github import _parse_iso8601
+
+    if (at := _parse_iso8601(landing.get("at") if isinstance(landing.get("at"), str) else None)) is not None:
+        proven["merged_at"] = at
+    return True, proven
 
 
 def _excused(item: TargetItem | None, row: dict) -> bool:

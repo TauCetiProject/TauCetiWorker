@@ -76,8 +76,9 @@ the assessments it is given; the assessment records are the queue's only memory.
 The worker learns that a pull request landed from its forge listings
 (`targets.verified_landings`). `audit_queue.landing_facts(rows, source)` turns
 those rows into landing rows with the same verification (a merged row is a
-landing; a queue closure is one when the source proves it), so a round can
-write them where the queue reads them:
+landing; a queue closure is one when the source proves it, and carries as its
+`revision` the landing commit that proof established, so an assessment can
+settle it like a merge), so a round can write them where the queue reads them:
 
 ```json
 {"schema": "tauceti-target-landings/v1", "base": "main", "pulls": [
@@ -162,9 +163,15 @@ gates.
    the queue's claims clone.
 2. Count the audits left; none left ends the round.
 3. Landings: the round's source's open and recently merged pull requests
-   (`open_prs`, `merged_prs`), through `landing_facts`. A merged row whose
-   marker names a section of the queued goals gets its merge commit and merge
-   time from `pr_view`, at most 40 per round.
+   (`open_prs`, `merged_prs`), through `landing_facts`. A queue closure takes
+   its landing commit from the queue proof (`target_queue_landing`) and the
+   proving comment's time. A merged row whose marker names a section of the
+   queued goals gets its merge commit and merge time from `pr_view`, at most 40
+   per round, the rows asked about longest ago first. Landing commits found are
+   kept in `audit/landings.json` in the worker's state and reused by later
+   rounds without asking again, since a landing does not move, so each round
+   spends its reads on unresolved rows and every queued landing is resolved in
+   time.
 4. Statements: `tauceti-progress audit statements` (no arguments; through
    `TAUCETI_AUDIT_TOOL` when set) prints `source_commit:`, `statements_sha256:`
    and `path:`; it downloads only when the documentation build changed, so a
@@ -226,6 +233,6 @@ and a round would run for as many model calls as it batched.
 ### Forges
 
 Every read goes through the round's source and so works on GitHub and
-Forgejo: `open_prs`, `merged_prs`, `target_queue_landed`, `pr_view` and the
+Forgejo: `open_prs`, `merged_prs`, `target_queue_landing`, `pr_view` and the
 credit store. The pull request goes to the roadmap repository, which the
 worker knows on GitHub only, as the assessments gate does.

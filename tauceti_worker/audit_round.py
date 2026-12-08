@@ -178,11 +178,7 @@ def record_give_up(cfg, entry: dict, why: str, now: float) -> None:
         "until": int(now + GIVE_UP_S),
         "why": why[:500],
     }
-    path = _given_up_file(cfg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    _write_json(_given_up_file(cfg), value)
 
 
 # --- the survey's verdict --------------------------------------------------------------------------
@@ -334,10 +330,37 @@ def refresh_clone(path: Path, url: str) -> bool:
     return subprocess.run(["git", "clone", "-q", url, str(path)]).returncode == 0
 
 
-def landings(source, sections) -> list[dict]:
-    """The source's open and recently merged pull requests as landing rows (audit_queue.landing_facts).
-    A merged row whose marker names one of `sections` gets its merge commit and time from `pr_view`,
-    at most MAX_ENRICHED a round."""
+def _landings_file(cfg) -> Path:
+    return audit_dir(cfg) / "landings.json"
+
+
+def _source_key(source) -> str:
+    repository = getattr(source, "repository", None)
+    return str(getattr(repository, "key", None) or getattr(source, "repo", None) or type(source).__name__)
+
+
+def _read_json(path: Path | None) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8")) if path else {}
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _write_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def landings(source, sections, memory: Path | None = None) -> list[dict]:
+    """The source's open and recently merged pull requests as landing rows (audit_queue.landing_facts),
+    a queue landing with the commit its proof established. A merged row whose marker names one of
+    `sections` gets its merge commit and time from `pr_view`, at most MAX_ENRICHED a round, the rows
+    asked about longest ago first. Landing commits found are kept in `memory`, `{"resolved":
+    {"<source>#<number>": {revision, merged_at?, queue?}}, "tried": {...: time}}`, and later rounds
+    take them from there, so every queued landing is resolved in time however many there are."""
     from .config import SourceUnavailable
     from .github import _parse_iso8601
     from .targets import MERGED_LIMIT, MERGED_SEARCH, _markers, content_base
@@ -346,24 +369,54 @@ def landings(source, sections) -> list[dict]:
     if rows is None:
         raise SourceUnavailable("open pull requests are unavailable")
     rows = [*rows, *source.merged_prs(f"{MERGED_SEARCH} base:{content_base()} sort:updated-desc", limit=MERGED_LIMIT)]
-    facts = aq.landing_facts(rows, source)
+    saved = _read_json(memory)
+    resolved = saved.get("resolved") if isinstance(saved.get("resolved"), dict) else {}
+    tried = saved.get("tried") if isinstance(saved.get("tried"), dict) else {}
+    prefix = _source_key(source) + "#"
+
+    def key(fact):
+        return prefix + str(fact["number"])
+
+    queued = {
+        int(k[len(prefix) :]): v
+        for k, v in resolved.items()
+        if k.startswith(prefix) and k[len(prefix) :].isdigit() and isinstance(v, dict) and v.get("queue")
+    }
+    facts = aq.landing_facts(rows, source, known=queued)
     keys = {(s.area, s.key) for s in sections}
-    budget = MAX_ENRICHED
+    wanted, changed = [], False
     for fact in facts:
-        if fact["state"] != "MERGED" or ("revision" in fact and "merged_at" in fact):
+        if fact["state"] == "CLOSED" and fact["verified"] and "revision" in fact and key(fact) not in resolved:
+            resolved[key(fact)] = {"revision": fact["revision"], "queue": True}
+            if "merged_at" in fact:
+                resolved[key(fact)]["merged_at"] = fact["merged_at"]
+            changed = True
+        if fact["state"] != "MERGED" or "revision" in fact:
             continue
-        if not any(key in keys for key, _ in _markers(fact["body"])):
+        if not any(k in keys for k, _ in _markers(fact["body"])):
             continue
-        if budget == 0:
-            break
-        budget -= 1
+        known = resolved.get(key(fact))
+        if isinstance(known, dict) and isinstance(known.get("revision"), str):
+            fact["revision"] = known["revision"]
+            if type(known.get("merged_at")) is int:
+                fact.setdefault("merged_at", known["merged_at"])
+            continue
+        wanted.append(fact)
+    wanted.sort(key=lambda f: tried.get(key(f), 0) if isinstance(tried.get(key(f), 0), (int, float)) else 0)
+    now = int(time.time())
+    for fact in wanted[:MAX_ENRICHED]:
         view = source.pr_view(fact["number"], ["mergedAt", "mergeCommit"]) or {}
+        tried[key(fact)], changed = now, True
         commit = (view.get("mergeCommit") or {}).get("oid")
-        if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit):
-            fact.setdefault("revision", commit)
         when = _parse_iso8601(view.get("mergedAt"))
         if when is not None:
             fact.setdefault("merged_at", when)
+        if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit):
+            fact["revision"] = commit
+            resolved[key(fact)] = {"revision": commit, **({"merged_at": when} if when is not None else {})}
+            tried.pop(key(fact), None)
+    if memory is not None and changed:
+        _write_json(memory, {"resolved": resolved, "tried": tried})
     return facts
 
 
@@ -596,7 +649,7 @@ def _round(w, opts, roadmap) -> int | None:
         classifications, _ = aq.read_classifications(clone)
         inputs = aq.Inputs(now=now, assessments=aq.read_assessments(clone), classifications=classifications)
         inputs.ledger = ledger
-        inputs.landings = landings(w.gh, chosen)
+        inputs.landings = landings(w.gh, chosen, _landings_file(w.cfg))
         inputs.revisions.update(aq.content_positions(w.cfg.checkout))
         statements, validity = round_statements(w.cfg)
         if statements is not None:

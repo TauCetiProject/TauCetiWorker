@@ -141,6 +141,8 @@ class Counters(dict):
 class Source:
     """The round's forge source: listings, landing proof and pull request projections."""
 
+    repo = "org/lib"
+
     def __init__(self, open_rows=(), merged_rows=(), views=None):
         self.open_rows, self.merged_rows, self.views, self.viewed = list(open_rows), list(merged_rows), views or {}, []
 
@@ -578,6 +580,93 @@ class Round(unittest.TestCase):
         self.assertTrue(ar.audit_due(cfg, counters)[0])
         counters[AUDIT_ATTEMPT_KEY] = int(time.time()) - 3600
         self.assertIn("the last 3 audit rounds failed", ar.audit_due(cfg, counters)[1])
+
+
+@NEEDS_STATE
+class QueueLandings(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="audit-landings-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        content = self.tmp / "content"
+        git("init", "-q", "-b", "main", str(content))
+        for n in (1, 2):
+            git("commit", "-q", "--allow-empty", "-m", f"library {n}", cwd=content)
+        self.positions = aq.content_positions(content)
+        self.landed, self.assessed = sorted(self.positions, key=self.positions.get)
+        from tauceti_worker.targets import parse_targets
+
+        self.chosen, _ = aq.sections([parse_targets(GOAL)], self.tmp)
+        self.memory = self.tmp / "state" / "audit" / "landings.json"
+
+    def closed(self, number, key="Alg.1.1"):
+        return {
+            "number": number,
+            "state": "CLOSED",
+            "title": "[Merged by Bors] - x",
+            "baseRefName": "main",
+            "body": marker_body(key),
+        }
+
+    def state(self, facts):
+        section = next(s for s in self.chosen if s.key == "Alg.1.1")
+        confirms = {
+            "id": "a" * 64,
+            "section": {"focus": "Alg", "id": "Alg.1.1"},
+            "fp": FP,
+            "fp_rule": 1,
+            "revision": self.assessed,
+            "verdict": "confirms",
+            "evidence": [{"kind": "marker", "ref": "12"}],
+        }
+        inputs = aq.Inputs(
+            now=time.time(), assessments=[confirms], landings=facts, revisions=self.positions, base="main"
+        )
+        return section_state.effective(section.spec(), aq.gather(section, inputs).records)
+
+    def test_a_queue_landing_keeps_its_landing_commit_and_an_assessment_settles_it(self):
+        landed = self.landed
+
+        class Proving(Source):
+            def target_queue_landing(self, number, branch):
+                self.asked = (number, branch)
+                return {"revision": landed, "at": "2026-12-01T00:00:00Z"}
+
+        source = Proving(merged_rows=[self.closed(12)])
+        facts = ar.landings(source, self.chosen, self.memory)
+        (fact,) = facts
+        self.assertEqual((fact["verified"], fact["revision"]), (True, landed))
+        self.assertEqual(source.asked, (12, "main"))
+        state = self.state(facts)
+        self.assertEqual((state.status, state.due_for_audit), ("done", False))
+        # Proof reduced to a yes leaves the landing at no revision, which no assessment can settle.
+        boolean = Source(merged_rows=[self.closed(12)])
+        boolean.target_queue_landed = lambda number, branch: True
+        state = self.state(aq.landing_facts(boolean.merged_rows, boolean))
+        self.assertEqual((state.status, state.reason), ("provisional", "unreviewed-marker"))
+
+        # A later round takes the proven landing from the round's state without asking again.
+        class Silent(Source):
+            def target_queue_landing(self, number, branch):
+                raise AssertionError("asked again")
+
+        (again,) = ar.landings(Silent(merged_rows=[self.closed(12)]), self.chosen, self.memory)
+        self.assertEqual(again["revision"], landed)
+
+    def test_landing_commits_beyond_one_rounds_reads_are_resolved_in_later_rounds(self):
+        count = ar.MAX_ENRICHED + 5
+        rows = [{"number": n, "state": "MERGED", "baseRefName": "main", "body": marker_body("Alg.1.1")} for n in range(1, count + 1)]
+        views = {n: {"mergedAt": "2026-12-01T00:00:00Z", "mergeCommit": {"oid": f"{n:040x}"}} for n in range(1, count + 1)}
+        first = Source(merged_rows=rows, views=views)
+        facts = ar.landings(first, self.chosen, self.memory)
+        self.assertEqual(len(first.viewed), ar.MAX_ENRICHED)
+        self.assertEqual(sum("revision" in f for f in facts), ar.MAX_ENRICHED)
+        second = Source(merged_rows=rows, views=views)
+        facts = ar.landings(second, self.chosen, self.memory)
+        self.assertEqual(sorted(n for n, _ in second.viewed), list(range(ar.MAX_ENRICHED + 1, count + 1)))
+        self.assertEqual([f["revision"] for f in facts], [f"{n:040x}" for n in range(1, count + 1)])
+        third = Source(merged_rows=rows, views=views)
+        ar.landings(third, self.chosen, self.memory)
+        self.assertEqual(third.viewed, [])
 
 
 class Choosing(unittest.TestCase):
