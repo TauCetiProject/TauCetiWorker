@@ -120,3 +120,91 @@ records themselves, as the worker counts its own credits: assessments whose
 once, read from the roadmap checkout and from any audit branch held locally
 (`audit_queue.assessment_records_at`). `audit_queue.audits_remaining` gives what
 is left.
+
+## Audit rounds
+
+An audit round takes one entry of the queue, has a model judge it with the
+Progress repository's audit command (`tauceti-progress audit`), and opens the
+assessment as a pull request to the roadmap repository. It is a sibling of the
+progress-report round: the same pinned tool, the same host model run, the same
+gates.
+
+### When a round is eligible
+
+- Audit rounds are on (`audits = true` in `workers.toml`, `--audits`,
+  `TAUCETI_AUDITS=1`) and the daily budget is not 0.
+- The attempt gap has passed: a day divided by the daily budget since the last
+  attempt, so a budget of 30 spreads its rounds over the day. After three
+  failed rounds in a row the next waits six hours.
+- Audits are left today (`audits_remaining`), counted from the records in the
+  worker's roadmap clone and its local `assess/*` branches. The survey counts
+  from the clone as it stands; the round counts again after refreshing it.
+- Every gate a round obeys applies as it does to the other kinds: admission,
+  the host's load and capacity, provider quota and pacing, the account check,
+  the agent binary on `PATH`.
+
+`--only audit` with audit rounds off reports why instead of doing nothing.
+
+### The steps
+
+1. Refresh the inputs through the layers that fetch them already: the roadmap
+   clone the round writes to (`origin/main`), the lists snapshot goals are read
+   from (`TAUCETI_ROADMAP_LISTS_REF`), the content checkout (`prepare_checkout`)
+   and the credit store (`credits.store_for`), whose local bare repository is
+   the queue's claims clone.
+2. Count the audits left; none left ends the round.
+3. Landings: the round's source's open and recently merged pull requests
+   (`open_prs`, `merged_prs`), through `landing_facts`. A merged row whose
+   marker names a section of the queued goals gets its merge commit and merge
+   time from `pr_view`, at most 40 per round.
+4. Build the queue over the goals (`TAUCETI_AUDIT_GOALS`, default every goal),
+   first 10 entries. Declaration validity uses the statements export the last
+   audit plan kept beside it, when there is one.
+5. Take the first entry that can be audited now. Each entry passed over is
+   named with its reason in the round's log line:
+   - it has no evidence to cite (a `malformed-chain` entry whose chains are
+     unreadable and that has no readable evidence, or one with marks only);
+   - it lists more than 20 pieces of evidence;
+   - one of its credits is at a fingerprint other than the entry's `fp`, or
+     is not in the claims clone (the audit command refuses these);
+   - its evidence cannot be checked by the assessments gate: markers when the
+     round's source is Forgejo, credits when the credit store is Forgejo's;
+   - this worker has an open assessment pull request for the section's
+     roadmap (an assessment pull request appends to that roadmap's file, so a
+     second one would be refused once the first lands);
+   - another worker holds its lease (`audit-section/<key>`);
+   - a round gave up on it within the last day, at the same fingerprint and
+     evidence.
+   Among entries of one reason, those whose credits were all written by other
+   accounts come first. Marker authors are not read for this, since that is a
+   read per marker.
+6. Material: `python3 .github/scripts/gen_goals.py --material KEY` in the
+   roadmap clone.
+7. Evidence file (`tauceti-audit-evidence/v1`): each credit with its record
+   from the claims clone; each marker with the author, title and body the
+   source's `pr_view` gives.
+8. `audit plan` (on the entry alone, written as a one-entry queue without its
+   `chains` and `marks`, which the command does not take), `audit facts`,
+   `audit prompt`.
+9. The model writes its answer to one file in a fresh directory: the
+   progress-report round's model path (`run_agent_host`, the worker's agent
+   and authoring profile, on the host). The prompt fences the untrusted text;
+   the round adds only where to write the answer.
+10. `audit check`. A refused answer is sent back once with the refusal; a
+    second refusal gives the entry up for a day, recorded with the reason.
+    A refused answer writes no record, so it spends no audit.
+11. `audit apply --auditor LOGIN` writes the record(s); the round commits them
+    on `assess/<R7>/<Area>`, pushes the branch (to the roadmap repository when
+    the account may push there, else to its fork) and opens the pull request.
+
+One entry per round, one pull request per entry. Batching entries of one
+roadmap into one pull request would save pull requests but not model runs,
+which are the cost; it would make one refused record hold back the others,
+and a round would run for as many model calls as it batched.
+
+### Forges
+
+Every read goes through the round's source and so works on GitHub and
+Forgejo: `open_prs`, `merged_prs`, `target_queue_landed`, `pr_view` and the
+credit store. The pull request goes to the roadmap repository, which the
+worker knows on GitHub only, as the assessments gate does.
