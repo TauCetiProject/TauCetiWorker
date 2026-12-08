@@ -31,7 +31,8 @@ without `measured` from an older TauCetiTools) goes to repair like any other fai
 only satisfy it by emptying the member.
 
 Operators keep their explicit commands: `bors r-`, the admin endpoints `rebuild-head`, `retry-ci`
-and `/admin/evict-native` ([mixed-sources.md](mixed-sources.md)), and the emergency lane.
+and `/admin/evict-native` ([mixed-sources.md](mixed-sources.md)), and the emergency lane. A head that cannot make
+progress is pulled by an operator agent at once ("Pulling a stalled head" below).
 
 ### Earlier state
 
@@ -46,6 +47,48 @@ the `failures` table and its rows are kept as history and no longer written; inp
 `state:escalations` stay on the status page until they age out; and a `state:escalation_hold` is no
 longer read, so a head held before the change is repaired again at once. A stored value of a removed
 setting is ignored. The configuration file never accepted these settings.
+
+## Pulling a stalled head
+
+The queue repairs a failing head however long that takes, so a head whose repair cannot succeed
+blocks every PR behind it until someone takes it out. On 8 and 9 Dec 2026 the Mathlib bump
+https://github.com/TauCetiProject/TauCeti/pull/54880 was the emergency batch 1585 at the head. Its
+CI attempt 597 failed without building (the identity feed timed out), was taken for a source
+failure, and its repair task 2165 was claimed about 48 times in 18 hours without a submission.
+Nothing landed for 26 hours, until an operator ran `gerat emergency-` and `gerat r-` on the PR.
+
+"I want it to be really clear that this can't happen again, and you absolutely have permission to pull a PR if everything is otherwise stalled." (Kim, 9 Dec 2026)
+
+**When.** The head cannot make progress, and nothing has landed for over an hour with no head CI run
+in progress. Signs that it cannot make progress:
+
+- its repair (or rebase-conflict) task is claimed again and again without a submission: the
+  `repair-stalled` and `head-no-progress` progress alerts, or the task's `claims` rising in
+  `tauceti-queue status --json` while its `submissions` stay the same;
+- a failed head that nobody will retry: an infrastructure failure past the automatic backoff that
+  needs a fix first, or a repair no worker can claim;
+- an emergency batch that is not progressing towards landing.
+
+**What.** Any operator agent pulls the blocking PR at once, without asking first; this includes
+posting the command comments without a draft:
+
+1. Keep the repair work. Note the head's tip and the open task's retained refs
+   (`refs/tauceti-queue/batches/<batch>/submissions/<sha>` and the task's `retained_refs` in the
+   content repository; `refs/tauceti-queue/task/<id>/attempt-<n>` in the repair worker's clone). If a
+   retained repair is worth keeping, push it to the PR's branch, or name the published candidate or
+   ref in a comment on the PR, so its author does not start again.
+2. If the head is an emergency batch (`status.emergency.batch`), comment `gerat emergency-` on its PR
+   (or run `uv run tauceti-queue emergency cancel TauCetiProject/TauCeti <pr>`). This ends the
+   emergency batch: its member goes back where it was before, and its tasks, claims and runs are
+   retired.
+3. Comment `gerat r-` (or `bors r-`) on the blocking PR. It withdraws the approval of a waiting PR
+   and takes a member out of an open, unsealed batch. A new `gerat r+` brings it back once the
+   problem is fixed.
+4. Report to Kim: the PR, the batch and task, how long nothing landed, what was kept and where.
+
+`r-` cannot take a member out of an ordinary head: the queue answers that the PR is a member and
+journals `withdrawal-refused` (why `sealed`). No command takes one member out of an ordinary head, so
+when an ordinary head is the one stalled, tell Kim at once with the evidence above.
 
 ## Infrastructure failures
 
