@@ -157,10 +157,18 @@ gates.
    (`open_prs`, `merged_prs`), through `landing_facts`. A merged row whose
    marker names a section of the queued goals gets its merge commit and merge
    time from `pr_view`, at most 40 per round.
-4. Build the queue over the goals (`TAUCETI_AUDIT_GOALS`, default every goal),
-   first 10 entries. Declaration validity uses the statements export the last
-   audit plan kept beside it, when there is one.
-5. Take the first entry that can be audited now. Each entry passed over is
+4. Statements: `tauceti-progress audit statements` (no arguments; through
+   `TAUCETI_AUDIT_TOOL` when set) prints `source_commit:`, `statements_sha256:`
+   and `path:`; it downloads only when the documentation build changed, so a
+   call per round is cheap. On exit 0 the file at `path:` is the export
+   declaration validity is checked against. When it exits 76 (the documentation
+   is mid-deploy), fails, or names a file that cannot be read, the round uses
+   the newest export an earlier audit plan kept beside it, and with none the
+   queue is built without declaration validity. None of these fails or ends the
+   round; its queue log line says which happened.
+5. Build the queue over the goals (`TAUCETI_AUDIT_GOALS`, default every goal),
+   first 10 entries.
+6. Take the first entry that can be audited now. Each entry passed over is
    named with its reason in the round's log line:
    - it has no evidence to cite (a `malformed-chain` entry whose chains are
      unreadable and that has no readable evidence, or one with marks only);
@@ -183,22 +191,22 @@ gates.
    Among entries of one reason, those whose credits were all written by other
    accounts come first. Marker authors are not read for this, since that is a
    read per marker.
-6. Material: `python3 .github/scripts/gen_goals.py --material KEY` in the
+7. Material: `python3 .github/scripts/gen_goals.py --material KEY` in the
    roadmap clone.
-7. Evidence file (`tauceti-audit-evidence/v1`): each credit with its record
+8. Evidence file (`tauceti-audit-evidence/v1`): each credit with its record
    from the claims clone; each marker with the author, title and body the
    source's `pr_view` gives.
-8. `audit plan` (on the entry alone, written as a one-entry queue without its
+9. `audit plan` (on the entry alone, written as a one-entry queue without its
    `chains` and `marks`, which the command does not take), `audit facts`,
    `audit prompt`.
-9. The model writes its answer to one file in a fresh directory: the
-   progress-report round's model path (`run_agent_host`, the worker's agent
-   and authoring profile, on the host). The prompt fences the untrusted text;
-   the round adds only where to write the answer.
-10. `audit check`. A refused answer is sent back once with the refusal; a
+10. The model writes its answer to one file in a fresh directory: the
+    progress-report round's model path (`run_agent_host`, the worker's agent
+    and authoring profile, on the host). The prompt fences the untrusted text;
+    the round adds only where to write the answer.
+11. `audit check`. A refused answer is sent back once with the refusal; a
     second refusal gives the entry up for a day, recorded with the reason.
     A refused answer writes no record, so it spends no audit.
-11. `audit apply --auditor LOGIN` writes the record(s); the round commits them
+12. `audit apply --auditor LOGIN` writes the record(s); the round commits them
     on `assess/<R7>/<Area>`, pushes the branch (to the roadmap repository when
     the account may push there, else to its fork) and opens the pull request.
 

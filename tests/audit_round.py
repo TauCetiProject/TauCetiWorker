@@ -5,6 +5,7 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import gzip
 import json
 import os
 import re
@@ -66,7 +67,18 @@ with open(os.environ["AUDIT_LOG"], "a") as log:
 stage = argv[1]
 def arg(name):
     return argv[argv.index(name) + 1]
-if stage == "plan":
+if stage == "statements":
+    mode = os.environ.get("FAKE_STATEMENTS", "ok")
+    if mode == "ok":
+        print("source_commit: " + "5" * 40)
+        print("statements_sha256: " + "0" * 64)
+        print("path: " + os.environ["FAKE_STATEMENTS_PATH"])
+    elif mode == "redeploying":
+        sys.exit(76)
+    else:
+        sys.stderr.write("audit statements: the export is unreadable\\n")
+        sys.exit(1)
+elif stage == "plan":
     refuse = os.environ.get("FAKE_PLAN_REFUSE")
     if refuse:
         sys.stderr.write("audit plan: " + refuse + "\\n")
@@ -101,6 +113,13 @@ elif stage == "apply":
 def marker_body(key, fp=FP):
     data = json.dumps({"focus": "Alg", "id": key, "fp": fp, "fp_rule": 1}, separators=(",", ":"))
     return f"Work.\n\n<!--tauceti-target:v1 {data}-->\n"
+
+
+def write_statements(path, commit):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {"schema": aq.STATEMENTS_SCHEMA, "source_commit": commit, "declarations": {}}
+    path.write_bytes(gzip.compress(json.dumps(data).encode()))
+    return path
 
 
 def git(*args, cwd=None):
@@ -226,6 +245,7 @@ class Round(unittest.TestCase):
         )
         self.credit = cr.record_credit(self.store, pair, data)
         self.credit_data = data
+        fetched = write_statements(self.tmp / "docs" / "statements.json.gz", "5" * 40)
         tool = self.tmp / "fake-tool.py"
         tool.write_text(TOOL)
         self.tool = f"{sys.executable} {tool}"
@@ -238,12 +258,14 @@ class Round(unittest.TestCase):
                 "TAUCETI_AUDIT_TOOL": self.tool,
                 "AUDIT_LOG": str(self.log),
                 "FAKE_REVISION": REVISION,
+                "FAKE_STATEMENTS_PATH": str(fetched),
                 "FAKE_AT": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             },
         )
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop("FAKE_PLAN_REFUSE", None)
+        os.environ.pop("FAKE_STATEMENTS", None)
         os.environ.pop("TAUCETI_CREDIT_FORGE", None)
 
         def fetch(repo, directory):
@@ -303,8 +325,8 @@ class Round(unittest.TestCase):
     def test_a_round_audits_the_first_entry_and_opens_its_pull_request(self):
         rc, model = self.run_round(["GOOD answer"])
         self.assertEqual(rc, 0)
-        self.assertEqual(self.stages(), ["material", "plan", "facts", "prompt", "check", "apply"])
-        material, plan, facts, prompt, check, apply = self.calls
+        self.assertEqual(self.stages(), ["statements", "material", "plan", "facts", "prompt", "check", "apply"])
+        statements, material, plan, facts, prompt, check, apply = self.calls
         clone = ar.clone_dir(self.worker.cfg)
         self.assertEqual(material["argv"], [".github/scripts/gen_goals.py", "--material", "Alg.1.2"])
         self.assertEqual(Path(material["cwd"]).resolve(), clone.resolve())
@@ -314,6 +336,8 @@ class Round(unittest.TestCase):
         work = Path(plan["argv"][plan["argv"].index("--queue") + 1]).parent
         tool = self.tool.split()
         code = str(self.content)
+        self.assertEqual(statements["argv"], [*tool[1:], "audit", "statements"])
+        self.assertEqual(ar.tool_argv(Path("/state"), "statements"), [*tool, "audit", "statements"])
         self.assertEqual(
             plan["argv"],
             [
@@ -424,7 +448,9 @@ class Round(unittest.TestCase):
     def test_a_refused_answer_is_retried_once_with_the_refusal(self):
         rc, model = self.run_round(["BAD answer", "GOOD answer"])
         self.assertEqual(rc, 0)
-        self.assertEqual(self.stages(), ["material", "plan", "facts", "prompt", "check", "check", "apply"])
+        self.assertEqual(
+            self.stages(), ["statements", "material", "plan", "facts", "prompt", "check", "check", "apply"]
+        )
         first, second = model.prompts
         self.assertNotIn("previous answer was refused", first)
         self.assertIn("-----BEGIN REFUSAL-----\nthe verdict is not one of the four\n-----END REFUSAL-----", second)
@@ -432,7 +458,7 @@ class Round(unittest.TestCase):
     def test_a_second_refusal_gives_the_entry_up_and_the_next_round_takes_the_next_entry(self):
         with self.assertRaisesRegex(NoProgress, "gave up on Alg.1.2 for a day: the answer was refused twice"):
             self.run_round(["BAD", "BAD again"])
-        self.assertEqual(self.stages(), ["material", "plan", "facts", "prompt", "check", "check"])
+        self.assertEqual(self.stages(), ["statements", "material", "plan", "facts", "prompt", "check", "check"])
         clone = ar.clone_dir(self.worker.cfg)
         self.assertEqual(ar.local_branches(clone), [])
         self.assertEqual(aq.audits_used(ar.records(clone), "auditor", time.time()), 0)
@@ -446,7 +472,7 @@ class Round(unittest.TestCase):
         self.assertIn("skipped 1: Alg.1.2 (given up until", lines)
         evidence = json.loads(
             (
-                Path(self.calls[1]["argv"][self.calls[1]["argv"].index("--queue") + 1]).parent / "evidence.json"
+                Path(self.calls[2]["argv"][self.calls[2]["argv"].index("--queue") + 1]).parent / "evidence.json"
             ).read_text()
         )
         self.assertEqual(
@@ -466,13 +492,13 @@ class Round(unittest.TestCase):
         Claim.busy = set()
         with self.assertRaisesRegex(NoProgress, "nothing to audit among 2"):
             self.run_round([])
-        self.assertEqual(self.calls, [])
+        self.assertEqual(self.stages(), ["statements"])
 
     def test_the_audit_commands_refusal_of_an_entry_gives_it_up_without_an_error(self):
         os.environ["FAKE_PLAN_REFUSE"] = "the queue entry is at fp 1:bbbbbbbbbbbb; rebuild it"
         with self.assertRaisesRegex(NoProgress, "plan: the queue entry is at fp"):
             self.run_round([])
-        self.assertEqual(self.stages(), ["material", "plan"])
+        self.assertEqual(self.stages(), ["statements", "material", "plan"])
         self.assertFalse(self.counters.get(AUDIT_ERROR_KEY))
 
     def test_no_audits_left_ends_the_round_before_any_work(self):
@@ -482,6 +508,56 @@ class Round(unittest.TestCase):
         with self.assertRaisesRegex(NoProgress, "no audits left today"):
             self.run_round([])
         self.assertEqual(self.calls, [])
+
+    def validity_round(self):
+        """Run a round; the statements commit the queue was built with (None without) and the log."""
+        used, build = [], aq.entries
+
+        def entries(chosen, inputs):
+            used.append(inputs.validity[0].statements.commit if inputs.validity else None)
+            return build(chosen, inputs)
+
+        with patch.object(ar.aq, "entries", entries), patch.object(ar, "log") as log:
+            rc, _ = self.run_round(["GOOD"])
+        self.assertEqual(rc, 0)
+        (commit,) = used
+        line = next(str(c.args[0]) for c in log.call_args_list if "declaration validity" in str(c.args[0]))
+        return commit, line
+
+    def test_the_statements_export_is_fetched_each_round(self):
+        commit, line = self.validity_round()
+        self.assertEqual(commit, "5" * 40)
+        self.assertTrue(line.endswith("declaration validity: the fetched statements at 555555555555"), line)
+
+    def test_without_a_fetched_export_the_copy_a_plan_kept_is_used_or_none(self):
+        rounds = ar.audit_dir(self.worker.cfg) / "rounds"
+        os.environ["FAKE_STATEMENTS"] = "fail"
+        commit, line = self.validity_round()
+        self.assertIsNone(commit)
+        self.assertTrue(
+            line.endswith(
+                "declaration validity: not checked (fetching failed: audit statements: the export is unreadable;"
+                " no copy a plan kept)"
+            ),
+            line,
+        )
+        write_statements(rounds / "old" / "plan.json.statements-1.json.gz", "6" * 40)
+        time.sleep(0.01)
+        write_statements(rounds / "new" / "plan.json.statements-2.json.gz", "7" * 40)
+        commit, line = self.validity_round()
+        self.assertEqual(commit, "7" * 40)
+        self.assertTrue(
+            line.endswith(
+                "the statements a plan kept at 777777777777 (fetching failed: audit statements: the export is"
+                " unreadable)"
+            ),
+            line,
+        )
+        # Mid-deploy is not the round's NoProgress here: the round goes on with the kept copy.
+        os.environ["FAKE_STATEMENTS"] = "redeploying"
+        commit, line = self.validity_round()
+        self.assertEqual(commit, "7" * 40)
+        self.assertTrue(line.endswith("(fetching failed: the documentation is redeploying)"), line)
 
     def test_the_survey_verdict(self):
         cfg = self.worker.cfg

@@ -2,11 +2,11 @@
 
 docs/audit-queue.md#audit-rounds has the steps, when a round is eligible and why a round takes one
 entry. In short: refresh the roadmap clone, the lists snapshot, the content checkout and the credit
-store; count the audits left today; build the queue (audit_queue) from those inputs and the source's
-pull requests; take the first entry that can be audited now (`skip_reason`, then its lease); run the
-Progress repository's audit command (material, plan, facts, prompt), the model, `check` (one retry
-with the refusal) and `apply`; commit the record(s) on `assess/<R7>/<Area>`, push and open the pull
-request through the roadmap repository's publisher.
+store; count the audits left today; fetch the statements export; build the queue (audit_queue)
+from those inputs and the source's pull requests; take the first entry that can be audited now
+(`skip_reason`, then its lease); run the Progress repository's audit command (material, plan, facts,
+prompt), the model, `check` (one retry with the refusal) and `apply`; commit the record(s) on
+`assess/<R7>/<Area>`, push and open the pull request through the roadmap repository's publisher.
 
     audit_due(cfg, counters)         the survey's cheap verdict, never raising
     do_audit(w, sv, c, opts, bubble) the round
@@ -89,6 +89,25 @@ def tool_argv(state: Path, *args: str) -> list[str]:
     from .survey import progress_argv
 
     return progress_argv(state, "audit", *args)
+
+
+def run_tool(cfg, *args: str) -> subprocess.CompletedProcess:
+    """`tool_argv(cfg.state, *args)` with the facts cache set; a command that cannot start is exit 127."""
+    log(f"  $ tauceti-progress audit {args[0]} …")
+    try:
+        return subprocess.run(
+            tool_argv(cfg.state, *args),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env={
+                **os.environ,
+                "TAUCETI_FACTS_CACHE": os.environ.get("TAUCETI_FACTS_CACHE")
+                or str(Path(cfg.state) / "progress/facts-cache"),
+            },
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(args, 127, "", f"{type(exc).__name__}: {exc}")
 
 
 def material_argv(key: str) -> list[str]:
@@ -356,6 +375,39 @@ def latest_statements(cfg) -> Path | None:
     return found[-1] if found else None
 
 
+def round_statements(cfg) -> tuple[aq.Statements | None, str]:
+    """The statements export declaration validity is checked against, and how it was found: fetched
+    this round (`audit statements`), else the newest copy a plan kept, else none. Never raises."""
+    proc = run_tool(cfg, "statements")
+    if proc.returncode == 0:
+        path = _field(proc.stdout, "path")
+        if path:
+            try:
+                found = aq.read_statements(Path(path))
+                return found, f"the fetched statements at {found.commit[:12]}"
+            except aq.AuditQueueError as error:
+                why = str(error)
+        else:
+            why = "audit statements named no path"
+    elif proc.returncode == EX_GENERATION_CHANGED:
+        why = "the documentation is redeploying"
+    else:
+        why = _last_line(proc.stderr) or f"audit statements exited {proc.returncode}"
+    kept = latest_statements(cfg)
+    if kept is None:
+        return None, f"not checked (fetching failed: {why}; no copy a plan kept)"
+    try:
+        found = aq.read_statements(kept)
+    except aq.AuditQueueError as error:
+        return None, f"not checked (fetching failed: {why}; the kept copy: {error})"
+    return found, f"the statements a plan kept at {found.commit[:12]} (fetching failed: {why})"
+
+
+def _field(text: str | None, name: str) -> str:
+    prefix = f"{name}: "
+    return next((line[len(prefix) :].strip() for line in (text or "").splitlines() if line.startswith(prefix)), "")
+
+
 def evidence_file(entry: dict, ctx: Context, source) -> dict:
     """The `tauceti-audit-evidence/v1` document for `entry`: each credit with its record, each marker
     with the author, title and body the source reports (left out when it cannot be read)."""
@@ -546,17 +598,17 @@ def _round(w, opts, roadmap) -> int | None:
         inputs.ledger = ledger
         inputs.landings = landings(w.gh, chosen)
         inputs.revisions.update(aq.content_positions(w.cfg.checkout))
-        statements = latest_statements(w.cfg)
+        statements, validity = round_statements(w.cfg)
         if statements is not None:
-            try:
-                inputs.validity = (aq.StatementsValidity(aq.read_statements(statements)),)
-            except aq.AuditQueueError as error:
-                log(f"audit: declaration validity not checked ({error})")
+            inputs.validity = (aq.StatementsValidity(statements),)
         due = aq.entries(chosen, inputs)
     except aq.AuditQueueError as error:
         raise Die(f"audit: {error}") from None
     entries = due[:QUEUE_LIMIT]
-    log(f"audit: {len(due)} section(s) due, {remaining} audit(s) left today; considering {len(entries)}")
+    log(
+        f"audit: {len(due)} section(s) due, {remaining} audit(s) left today; considering {len(entries)};"
+        f" declaration validity: {validity}"
+    )
 
     ctx = Context(
         login=login,
@@ -642,21 +694,7 @@ def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sou
     material.write_text(made.stdout, encoding="utf-8")
 
     def tool(*args: str):
-        log(f"  $ tauceti-progress audit {args[0]} …")
-        try:
-            return subprocess.run(
-                tool_argv(w.cfg.state, *args),
-                capture_output=True,
-                text=True,
-                errors="replace",
-                env={
-                    **os.environ,
-                    "TAUCETI_FACTS_CACHE": os.environ.get("TAUCETI_FACTS_CACHE")
-                    or str(Path(w.cfg.state) / "progress/facts-cache"),
-                },
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return subprocess.CompletedProcess(args, 127, "", f"{type(exc).__name__}: {exc}")
+        return run_tool(w.cfg, *args)
 
     def mechanical(stage: str, *args: str):
         proc = tool(stage, *args)
@@ -732,8 +770,7 @@ def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sou
         ctx.login,
     )
     out = applied.stdout or ""
-    branch = next((line[8:].strip() for line in out.splitlines() if line.startswith("branch: ")), "")
-    path = next((line[6:].strip() for line in out.splitlines() if line.startswith("path: ")), "")
+    branch, path = _field(out, "branch"), _field(out, "path")
     verdicts = [line for line in out.splitlines() if line.startswith("record ")]
     if not _BRANCH.fullmatch(branch) or not path:
         raise Die(f"audit: apply named no assessment branch and path: {_last_line(out)!r}")
