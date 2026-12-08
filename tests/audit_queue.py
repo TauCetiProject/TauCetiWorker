@@ -235,15 +235,47 @@ class Queue(Fixture):
 
 @NEEDS_STATE
 class Validity(Fixture):
-    def statements(self, hashes):
+    def statements(self, hashes, commit=R4):
         path = self.tmp / "statements.json.gz"
         declarations = {name: {"statement_sha256": digest} for name, digest in hashes.items()}
         path.write_bytes(
             gzip.compress(
-                json.dumps({"schema": aq.STATEMENTS_SCHEMA, "source_commit": R4, "declarations": declarations}).encode()
+                json.dumps(
+                    {"schema": aq.STATEMENTS_SCHEMA, "source_commit": commit, "declarations": declarations}
+                ).encode()
             )
         )
         return aq.StatementsValidity(aq.read_statements(path))
+
+    def test_a_reconfirmation_replaces_the_earlier_baseline(self):
+        r5, unplaced = "5" * 40, "9" * 40
+        revisions = {**POSITIONS, r5: 5}
+        row = pull(10, "Alg.1.1", revision=R1)
+        row["reviewer"] = "reader"
+
+        def relied(digest):
+            return [{"name": "Lib.thm", "in": "TauCeti", "statement_sha256": digest}]
+
+        at_a = assessment("a1", "Alg.1.1", "confirms", [("marker", "10")], revision=R2, declarations=relied("a" * 64))
+        at_b = assessment(
+            "a2",
+            "Alg.1.1",
+            "confirms",
+            [("marker", "10")],
+            revision=R3,
+            at="2026-12-02T00:00:00Z",
+            declarations=relied("b" * 64),
+        )
+        lost = assessment("a3", "Alg.1.1", "confirms", [("marker", "10")], revision=unplaced, declarations=relied("a" * 64))
+        cases = (
+            ("still B at R4", [at_a, at_b], {"Lib.thm": "b" * 64}, R4, []),
+            ("an unplaced older hash", [at_a, at_b, lost], {"Lib.thm": "b" * 64}, R4, []),
+            ("C at R5", [at_a, at_b], {"Lib.thm": "c" * 64}, r5, ["declaration-changed"]),
+            ("removed at R5", [at_a, at_b], {}, r5, ["declaration-changed"]),
+        )
+        for name, records, hashes, commit, want in cases:
+            got = self.queue([row], records, revisions=revisions, validity=(self.statements(hashes, commit),))
+            self.assertEqual([e["reason"] for e in got], want, name)
 
     def test_a_confirmed_landing_is_due_again_when_its_declaration_changes_or_goes(self):
         row = pull(10, "Alg.1.1")
