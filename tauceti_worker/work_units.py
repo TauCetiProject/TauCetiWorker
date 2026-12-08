@@ -1417,14 +1417,25 @@ def _progressed_direct(w: Worker, c: Candidate, pre: dict | None) -> bool | None
     new = now - pre["prs"]
     if not new:
         return False
-    # A new PR appeared — but only one carrying a tauceti-target marker is THIS round's authoring work.
-    # An unrelated/human PR (or, under multi-worker, another worker's concurrent PR) that shows up
-    # mid-round must not mask this round's no-op. Conservative: if we can't read a body, assume ours.
+    # A new PR appeared — but only one this account opened with a tauceti-target marker is THIS
+    # round's authoring work. Every worker-authored PR carries that marker, so the marker alone would
+    # let any contributor's PR opened mid-round mask this round's no-op, and on a busy repository
+    # one nearly always is: a worker pinned to an exhausted roadmap then reruns at once, every round.
+    # Conservative: if we can't read a PR, or cannot tell whose it is, the outcome stays unknown.
+    try:
+        login = me().lower()
+    except (Die, GitHubError, ForgeError, OSError):
+        login = ""
     for num in new:
-        v = w.gh.pr_view(num, ["body"])
+        v = w.gh.pr_view(num, ["body", "author"])
         if v is None:
             return None
-        if TARGET_MARKER_RE.search(v.get("body") or ""):
+        if not TARGET_MARKER_RE.search(v.get("body") or ""):
+            continue
+        author = str((v.get("author") or {}).get("login") or "").lower()
+        if not login or not author:
+            return None
+        if author == login:
             return True
     return False
 

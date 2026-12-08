@@ -673,6 +673,44 @@ def main():
             tc.work_units._progressed(types.SimpleNamespace(gh=gh), roadmap, pre) is expected,
         )
 
+    # Without a published branch the open listing decides, and every worker-authored PR carries a
+    # target marker. A marked PR another contributor opened during the round is not this round's
+    # work: counting it let a worker pinned to an exhausted roadmap rerun at once, every round.
+    def listed_gh(views):
+        return types.SimpleNamespace(
+            pull_for_head=lambda _owner, _branch: None,
+            pr_view=lambda number, _fields: views.get(number),
+            pr_list=lambda *_args, **_kwargs: [{"number": n} for n in (1, *views)],
+        )
+
+    def view(body, login):
+        return {"body": body, "author": {"login": login} if login else None}
+
+    roadmap.progress = None
+    for name, views, account, expected in (
+        ("this account's marked PR", {9: view(marker, "Me")}, "me", True),
+        ("another contributor's marked PR", {9: view(marker, "peer")}, "me", False),
+        ("a peer's marked PR beside this account's", {8: view(marker, "peer"), 9: view(marker, "me")}, "me", True),
+        ("this account's unmarked PR", {9: view("plain", "me")}, "me", False),
+        ("a marked PR with no readable author", {9: view(marker, "")}, "me", None),
+        ("a marked PR while this account is unknown", {9: view(marker, "peer")}, "", None),
+        ("an unreadable new PR", {9: None}, "me", None),
+    ):
+        with patch.object(tc.work_units, "me", return_value=account):
+            check(
+                "roadmap progress from the listing: " + name,
+                tc.work_units._progressed_direct(types.SimpleNamespace(gh=listed_gh(views)), roadmap, {"prs": {1}})
+                is expected,
+            )
+    with patch.object(tc.work_units, "me", side_effect=tc.work_units.GitHubError("no login")):
+        check(
+            "roadmap progress from the listing: an unresolvable login stays unknown",
+            tc.work_units._progressed_direct(
+                types.SimpleNamespace(gh=listed_gh({9: view(marker, "peer")})), roadmap, {"prs": {1}}
+            )
+            is None,
+        )
+
     # The hook is wired only where an agent edits the host checkout.
     src = (REPO / "tauceti_worker" / "work_units.py").read_text()
     check("review is not in scope", "review" not in tc.work_units.FILE_CHANGE_STAGES)
