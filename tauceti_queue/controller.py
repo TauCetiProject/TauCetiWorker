@@ -85,6 +85,31 @@ INCOMPLETE_BUILD_DESCRIPTION = "sandboxed merge-group build did not complete"
 # ("bors identity unavailable"). Nothing was built, so it is no verdict on the source either;
 # TauCetiTools' `self_tested.CUT_OFF_DESCRIPTION` treats the same text as a retryable cut-off.
 IDENTITY_CUT_OFF_DESCRIPTION = "build not run — tested H/B/T identity missing or invalid"
+# The other `build` descriptions with which pr-build.yml's report step says a staging run never built
+# the candidate for a reason outside its source: the complete source fetch failed, a runner setup step
+# (elan, bubblewrap, the toolchain, a cache) failed, or the frozen candidate's integration record
+# could not be prepared from its Git objects. Matched as prefixes, since the setup failure names its
+# step and the report step may append the repair outputs' state.
+NOT_BUILT_DESCRIPTIONS = (
+    IDENTITY_CUT_OFF_DESCRIPTION,
+    "build not run — complete source fetch failed",
+    "build not run — runner setup failed (",
+    "build not run — integration preparation failed",
+)
+# The `build` description for a run that stopped before building because of something the `scope`
+# status names. It is infrastructure only when that `scope` status says the checks themselves did not
+# complete (an unreadable identity, scope or diff); a red bump validator or an oversized diff is a
+# verdict on the source.
+SCOPE_CHECK_DESCRIPTION = "build not run — see the scope check"
+SCOPE_INCOMPLETE_DESCRIPTIONS = (
+    "trusted scope guard did not complete",
+    "trusted scope/config checks did not complete",
+    "could not measure the PR diff from local Git objects",
+)
+# The `build` description when the dot-notation lint could not run (its exit 2; a finding is exit 1
+# and reported as a failed source check). A queue batch builds on past it, so a log finding from that
+# build is still a source failure; without one, nothing judged the source.
+LINT_INCOMPLETE_DESCRIPTION = "dot-notation lint did not complete"
 LOG_GRACE_SECONDS = 600  # publication grace for a completed run's bound verdicts and failed-build log
 # A source-candidate run's GitHub job and step phases are read at most this often while it runs, and
 # once more when it completes; observation itself stays on `polling_interval_seconds`. Only the head's
@@ -11383,9 +11408,19 @@ class Controller:
                 self.store.update("ci_attempts", {"id": attempt["id"], "outcome": OUTCOME_PENDING}, **values)
                 return
             # The finalizer's "did not complete" status says the build produced no verdict at all, and
-            # the identity cut-off says the build never ran.
-            no_verdict = status.description.lower().startswith("infrastructure") or (
-                status.description in (INCOMPLETE_BUILD_DESCRIPTION, IDENTITY_CUT_OFF_DESCRIPTION)
+            # the not-built descriptions say the build never ran for a reason outside the source.
+            scope = statuses["scope"]
+            no_verdict = (
+                status.description.lower().startswith("infrastructure")
+                or status.description == INCOMPLETE_BUILD_DESCRIPTION
+                or status.description.startswith(NOT_BUILT_DESCRIPTIONS)
+                or (
+                    status.description.startswith(SCOPE_CHECK_DESCRIPTION)
+                    and bound["scope"]
+                    and scope.state != "success"
+                    and scope.description.startswith(SCOPE_INCOMPLETE_DESCRIPTIONS)
+                )
+                or (status.description.startswith(LINT_INCOMPLETE_DESCRIPTION) and not source)
             )
             if no_verdict or (infrastructure and not source):
                 values.update(

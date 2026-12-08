@@ -175,7 +175,8 @@ class FakeRun:
     batch_id: str
     members: list[int]
     created_at: float
-    verdict: str  # pass, fail, infrastructure, scope-fail, bump-guard-fail, build-only, cancel, lost, no-status
+    # pass, fail, infrastructure, scope-fail, bump-guard-fail, build-only, not-built, cancel, lost, no-status
+    verdict: str
     diagnostics: list[dict[str, Any]] = field(default_factory=list)
     status: str = "queued"
     conclusion: str | None = None
@@ -245,6 +246,9 @@ class FakeGitHub:
         self.dispatches: list[dict[str, Any]] = []
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.ci_policy: CIPolicy = always_pass
+        # The statuses a `not-built` run's report step posts in place of the in-scope defaults,
+        # by context: `build` and, for "see the scope check", `scope`.
+        self.not_built_statuses: dict[str, tuple[str, str]] = {}
         self.fail_next: dict[str, int] = {}
         self.lose_fast_forward_response = False
         # The review App's `merge eligibility` check runs by head SHA (REST-shaped records), and the
@@ -406,11 +410,15 @@ class FakeGitHub:
                     # "Resolve PR head" could not read the train identity: the report step posts this.
                     run.conclusion = "failure"
                     post("build", "failure", "build not run \u2014 tested H/B/T identity missing or invalid")
+                elif run.verdict == "not-built":
+                    # The report step says the candidate was never built (`not_built_statuses`).
+                    run.conclusion = "failure"
+                    policy.update(self.not_built_statuses)
                 elif run.verdict == "cancel":
                     run.conclusion = "cancelled"
                 elif run.verdict == "no-status":
                     run.conclusion = "failure"
-                if run.verdict in ("pass", "fail", "infrastructure", "scope-fail", "bump-guard-fail"):
+                if run.verdict in ("pass", "fail", "infrastructure", "scope-fail", "bump-guard-fail", "not-built"):
                     for context, (state, description) in policy.items():
                         post(context, state, description)
                 completed.append(run)
