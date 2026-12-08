@@ -89,6 +89,8 @@ def command(args) -> int:
         else:
             notes.append("no --content: library revisions are compared only when equal")
         due = aq.entries(chosen, inputs)
+        if foreign := aq.left_out(chosen, inputs.landings):
+            notes.append(aq.left_out_note(foreign))
     except aq.AuditQueueError as error:
         raise Die(f"audits queue: {error}") from None
     if skipped:

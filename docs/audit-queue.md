@@ -62,7 +62,8 @@ the assessments it is given; the assessment records are the queue's only memory.
   and assessment records carry it.
 - `evidence` is the evidence behind the reason, the state function's
   `due_evidence`, in the form of `audit plan --evidence KIND:REF`: a credit by
-  its record's commit, a target marker by its pull request number. At most 20,
+  its record's commit, a target marker by its pull request number in the GitHub
+  content repository (below). At most 20,
   one record's limit, credits first, oldest first. For `conflicting-assessments`
   it is every piece the unsettled disputing assessments name, never cut, since
   only an assessment naming all of them settles the dispute.
@@ -93,16 +94,36 @@ settle it like a merge), so a round can write them where the queue reads them:
 ], "revisions": {"<commit>": 1}}
 ```
 
-`url`, `revision`, `merged_at` (seconds since the epoch) and `reviewer` (who
-compared the landing with the whole section) are optional, as is `revisions`,
-positions of library commits for a caller without a content checkout. A
-pull request's `partial:` clause in the goal's item makes its landing partial,
-as it does for the target list: a URL there names the pull request at that
-URL (any case, no trailing slash), and `#N`, the list's form for a GitHub pull
-request, names number N of a GitHub row, whether the row has no `url` (as
-GitHub's listings give it) or one on `github.com` (as a targeted read gives
-it), so the same pull request is partial or not however much of it the source
-supplied. A row on another forge is named by its URL only.
+`source`, `url`, `revision`, `merged_at` (seconds since the epoch) and
+`reviewer` (who compared the landing with the whole section) are optional, as
+is `revisions`, positions of library commits for a caller without a content
+checkout.
+
+`source` names the repository the pull request belongs to, as
+`host/owner/name` (with any path the forge is served under) in any case;
+`landing_facts` writes the repository its source reads. A row without it
+belongs to the repository of its `url`, and a row without either to the GitHub
+content repository, as GitHub's listings give it. A target marker is evidence
+only from a landing of the GitHub content repository: an assessment record
+cites a marker by pull request number there, the only form its gate reads, so
+a landing anywhere else, a native Forgejo pull request included, is left out
+of the state and the queue, and its number never stands for the GitHub pull
+request that has it. The command names how many such landings with a marker
+for a queued section it left out on standard error:
+
+```
+audits queue: 1 landing(s) outside the GitHub content repository left out of the marker evidence (an assessment record cites a target marker only by its pull request number in the GitHub content repository)
+```
+
+`audit_queue.marker_ref` is where a landing's ref is made, so a record format
+that names a forge as well is one change there.
+
+A pull request's `partial:` clause in the goal's item makes its landing
+partial, as it does for the target list: `#N`, the list's form for a GitHub
+pull request, names number N, and a URL names the pull request at that URL (any
+case, no trailing slash), whether the row has that `url` or none (GitHub's
+listings give none), so the same pull request is partial or not however much
+of it the source supplied.
 
 ## Declaration validity
 

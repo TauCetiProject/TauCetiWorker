@@ -32,6 +32,8 @@ and a content checkout. Fetching them is the caller's.
     queue_file(entries, limit)                 the `tauceti-audit-queue/v1` document
     StatementsValidity(statements)             declaration validity from a statements export
     landing_facts(rows, source)                pull request rows as `tauceti-target-landings/v1` rows
+    marker_ref(source, number)                 the evidence ref of a landing, or None
+    left_out(sections, landings)               landings with a marker no assessment can cite
     audits_used(records, auditor, now)         this auditor's assessments in the last day
 """
 
@@ -50,7 +52,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import credits as cr
-from .constants import ROADMAP_DIR
+from .constants import ROADMAP_DIR, TAUCETI
 from .targets import TargetItem, Targets, _markers, content_base, partial_prs, ref_key
 
 SCHEMA = "tauceti-audit-queue/v1"
@@ -62,6 +64,8 @@ CHANGES_DIR = "goals/fingerprint-changes"
 COMPLETED_DIR = os.environ.get("TAUCETI_COMPLETED_DIR", "Completed")
 FP_SHOWN = 12
 GITHUB_HOST = "github.com"
+# A landing's source is `host/owner/name` (with any path the forge is served under), casefolded.
+CONTENT_SOURCE = f"{GITHUB_HOST}/{TAUCETI}".casefold()
 # One assessment record lists at most this much evidence.
 MAX_EVIDENCE = 20
 DAY_S = 86400
@@ -248,9 +252,10 @@ def read_classifications(roadmap: Path) -> tuple[list[dict], list[str]]:
 
 def read_landings(path: Path) -> dict:
     """A `tauceti-target-landings/v1` file: `{"schema", "base"?, "pulls": [row], "revisions"?}`, each
-    row `{number, state (OPEN, MERGED or CLOSED), baseRefName, body, verified, url?, revision?,
-    merged_at?, reviewer?}`. `verified` is the caller's finding that the pull request landed on the
-    base (`landing_facts`); `revision` its landing commit; `merged_at` seconds since the epoch."""
+    row `{number, state (OPEN, MERGED or CLOSED), baseRefName, body, verified, source?, url?,
+    revision?, merged_at?, reviewer?}`. `verified` is the caller's finding that the pull request
+    landed on the base (`landing_facts`); `source` the repository it belongs to (`landing_source`);
+    `revision` its landing commit; `merged_at` seconds since the epoch."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as error:
@@ -265,6 +270,7 @@ def read_landings(path: Path) -> dict:
             and row.get("state") in ("OPEN", "MERGED", "CLOSED")
             and isinstance(row.get("body"), str)
             and type(row.get("verified")) is bool
+            and isinstance(row.get("source", ""), str)
         ):
             raise AuditQueueError(
                 f"landings {path}: a pull is not {{number, state, body, verified, ...}}: {row!r:.200}"
@@ -275,13 +281,70 @@ def read_landings(path: Path) -> dict:
     return data
 
 
+def _source_at(url: str) -> str:
+    parts = urlsplit(url)
+    return (parts.netloc + parts.path.rstrip("/")).casefold()
+
+
+def source_of(forge) -> str | None:
+    """The repository a forge source object reads (`repository.url`, else GitHub's `repo`), or None
+    when it names none."""
+    url = getattr(getattr(forge, "repository", None), "url", None)
+    if isinstance(url, str) and url:
+        return _source_at(url)
+    repo = getattr(forge, "repo", None)
+    return f"{GITHUB_HOST}/{repo}".casefold() if isinstance(repo, str) and repo else None
+
+
+def landing_source(row: dict) -> str:
+    """The repository a landing row's pull request belongs to: its `source`, else the repository of
+    its `url`, else the GitHub content repository, whose listings give rows without a URL."""
+    if isinstance(row.get("source"), str) and row["source"]:
+        return row["source"].casefold()
+    url = row.get("url")
+    if isinstance(url, str) and url:
+        return _source_at(re.sub(r"/pulls?/[0-9]+/?$", "", url))
+    return CONTENT_SOURCE
+
+
+def marker_ref(source: str, number: int) -> str | None:
+    """The ref an assessment record cites the target marker of pull request `number` of `source` by,
+    or None when no record can cite it. A marker ref is a pull request number of the GitHub content
+    repository, the only repository the assessments gate reads markers from, so a landing anywhere
+    else gives no marker evidence; a forge-qualified ref for it would be made here."""
+    return str(number) if source == CONTENT_SOURCE else None
+
+
+UNCITABLE = (
+    "an assessment record cites a target marker only by its pull request number in the GitHub content repository"
+)
+
+
+def left_out(sections: Iterable[Section], landings: Iterable[dict]) -> int:
+    """How many landings, one per source and number, carry a target marker for one of `sections`
+    and are left out of the marker evidence, since `marker_ref` gives them no ref."""
+    keys = {(s.area, s.key) for s in sections}
+    out = set()
+    for row in landings:
+        source = landing_source(row)
+        if marker_ref(source, row["number"]) is None and any(k in keys for k, _ in _markers(row["body"])):
+            out.add((source, row["number"]))
+    return len(out)
+
+
+def left_out_note(count: int) -> str:
+    return f"{count} landing(s) outside the GitHub content repository left out of the marker evidence ({UNCITABLE})"
+
+
 def landing_facts(rows: Iterable[dict], source, known: dict | None = None) -> list[dict]:
     """Pull request rows as a forge source lists them (`open_prs`, `merged_prs`) as landing rows,
     verified as `targets.verified_landings` verifies them: a merged row is a landing, a queue closure
     is one when the source's queue proof proves it, and then carries the landing commit that proof
     established (`target_queue_landing`; a source with only `target_queue_landed` gives none). Proof
     is fetched only for rows with a marker. `known` maps a pull request number to a queue landing
-    proven before (`{revision, merged_at?}`), taken without asking again: a landing does not move."""
+    proven before (`{revision, merged_at?}`), taken without asking again: a landing does not move.
+    Each row names the repository `source` reads as its `source`."""
+    origin = source_of(source)
     out = []
     for row in rows:
         state, body = row.get("state"), row.get("body") or ""
@@ -296,6 +359,7 @@ def landing_facts(rows: Iterable[dict], source, known: dict | None = None) -> li
             "baseRefName": row.get("baseRefName"),
             "body": body,
             "verified": verified,
+            "source": origin or landing_source(row),
         }
         for name in ("url", "revision", "merged_at", "reviewer"):
             if row.get(name) is not None:
@@ -327,33 +391,37 @@ def _queue_landing(source, row: dict, known: dict | None) -> tuple[bool, dict]:
     return True, proven
 
 
-def _excused(item: TargetItem | None, row: dict) -> bool:
-    """Whether the item's `partial:` clause names this pull request. A URL names the pull request it
-    is the URL of (`ref_key`). `#N`, the target list's form for a GitHub pull request, names number N
-    of a GitHub row: one without a URL, as GitHub's listings give it, or with a URL on GitHub's host,
-    as its targeted read gives it. A row on another forge is named by its URL only."""
+def _excused(item: TargetItem | None, source: str, row: dict) -> bool:
+    """Whether the item's `partial:` clause names this pull request of `source`. A URL names the pull
+    request it is the URL of (`ref_key`): the row's own, or for the GitHub content repository the one
+    GitHub gives it, which its listings leave out. `#N`, the target list's form for a GitHub pull
+    request, names number N of the GitHub content repository."""
     if item is None:
         return False
-    url = row.get("url")
-    if (not url or urlsplit(url).netloc.lower() == GITHUB_HOST) and row["number"] in partial_prs(item):
+    if source == CONTENT_SOURCE and row["number"] in partial_prs(item):
         return True
-    if not url:
-        return False
+    own = {ref_key(row["url"])} if row.get("url") else set()
+    if source == CONTENT_SOURCE:
+        own.add(ref_key(f"https://{GITHUB_HOST}/{TAUCETI}/pull/{row['number']}"))
     clauses = " ".join(c for c in item.meta if c.partition(":")[0].strip().lower() == "partial")
-    return ref_key(url) in {ref_key(u) for u in re.findall(r"https?://[^\s,;]+", clauses, re.I)}
+    return not own.isdisjoint(ref_key(u) for u in re.findall(r"https?://[^\s,;]+", clauses, re.I))
 
 
 def _marker_rows(section: Section, landings: Iterable[dict], base: str) -> list[tuple[dict, int | None]]:
+    """The target markers for `section` among `landings`, each with its landing time. A landing with
+    no `marker_ref` is left out, so its number never stands for another source's pull request."""
     out = []
     for row in landings:
+        source = landing_source(row)
+        ref = marker_ref(source, row["number"])
         found = [data for key, data in _markers(row["body"]) if key == (section.area, section.key)]
-        if not found:
+        if ref is None or not found:
             continue
         complete = [d for d in found if d.get("partial") is not True]
         basis = (complete or found)[0]
         marker = {
-            "ref": str(row["number"]),
-            "partial": not complete or _excused(section.item, row),
+            "ref": ref,
+            "partial": not complete or _excused(section.item, source, row),
         }
         if row["state"] == "OPEN":
             marker.update(landing="open", verified=False)
