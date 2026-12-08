@@ -6,6 +6,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 # isort: split
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -444,6 +445,63 @@ class AllStages(Fixture):
         self.assertEqual(second["fingerprint"], first["fingerprint"])
         self.assertFalse(self.olean("Z"))
         self.assertEqual(self.audits[0][-1], "--scoped")
+
+    def interrupted_before_axioms(self, patched):
+        """An all-stage lazy verification interrupted after the build, before the axioms command is recorded."""
+        os.environ["FIXTURE_NO_TOOLS"] = "1"
+        with patch.object(verification, "module_system_scopes", return_value=True), patched:
+            result = self.verify(stage="all", lazy_build=True)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["phases"]["build"]["status"], "success")
+        self.assertEqual(result["phases"]["build"]["lazy"]["built"], 2)
+        self.assertNotIn("lazy", result["phases"]["axioms"])
+        self.assertEqual([c["phase"] for c in result["commands"]].count("axioms"), 0)
+        return result
+
+    def test_a_source_edit_before_the_next_phase_keeps_the_incomplete_result(self):
+        original = Verification.phase_commands
+
+        def phase_commands(this, phase, modules):
+            commands = original(this, phase, modules)
+            if phase == "axioms":
+                path = self.root / "TauCeti/A.lean"
+                path.write_text(path.read_text() + "\n-- concurrent edit\n")
+                this.last_watch = float("-inf")
+            return commands
+
+        result = self.interrupted_before_axioms(patch.object(Verification, "phase_commands", phase_commands))
+        self.assertIn("mutated during execution", result["error"])
+
+    def test_sigterm_before_the_next_phase_keeps_the_incomplete_result(self):
+        real = verification.report_runtime
+
+        def report_runtime(*args, **kwargs):
+            if kwargs.get("verification_phase") == "axioms":
+                os.kill(os.getpid(), signal.SIGTERM)
+            return real(*args, **kwargs)
+
+        result = self.interrupted_before_axioms(patch.object(verification, "report_runtime", report_runtime))
+        self.assertEqual(result["incomplete_reason"], "signal")
+
+    def test_only_the_build_is_watched_for_a_stalled_download(self):
+        os.environ["FIXTURE_NO_TOOLS"] = "1"
+        limits = {}
+        outer = Verification.command
+
+        def command(this, phase, argv, **kwargs):
+            limits.setdefault(phase, set()).add(kwargs.get("idle"))
+            return outer(this, phase, argv, **kwargs)
+
+        with (
+            patch.object(Verification, "command", command),
+            patch.object(verification, "module_system_scopes", return_value=True),
+        ):
+            result = self.verify(stage="all", lazy_build=True)
+        self.assertEqual(result["status"], "success", result.get("error"))
+        self.assertEqual(limits["build"], {lazy.idle_limit()})
+        self.assertIsNotNone(lazy.idle_limit())
+        for phase in ("shim-expiry", "axioms", "module-system", "lint"):
+            self.assertEqual(limits.get(phase, {None}), {None}, phase)
 
     def test_installed_tools_scope_the_audit_or_the_build_is_whole(self):
         result = self.verify(stage="all", lazy_build=True)

@@ -987,11 +987,12 @@ class Verification:
                     self.prepare_lazy_build(record)
                 if phase == "module-system" and (plan := self.lazy_plan()) and plan.mode == "lazy":
                     record["scoped"] = True
+                downloading = phase == "build" and self.lazy_fetching()  # only the build lets Lake download
                 for argv, env in self.phase_commands(phase, modules):
                     if early_sources and phase == "lint" and "sources" in argv:
                         continue
                     try:
-                        self.command(phase, argv, env=env, idle=lazy.idle_limit() if self.lazy_fetching() else None)
+                        self.command(phase, argv, env=env, idle=lazy.idle_limit() if downloading else None)
                     except subprocess.CalledProcessError as error:
                         if phase == "shim-expiry":
                             self.check_tools()  # A removed runtime dependency is not a source defect.
@@ -1003,7 +1004,7 @@ class Verification:
                             ) from error
                         raise
                     finally:
-                        if self.lazy_fetching():
+                        if downloading:
                             self.note_lazy_build(record)
                 self.validate_inputs(inputs)
                 record.update(status="success", ended_at=time.time(), validated_fingerprint=fingerprint)
