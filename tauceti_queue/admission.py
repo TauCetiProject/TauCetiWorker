@@ -385,18 +385,20 @@ class AdmissionPoller:
             if not isinstance(row["number"], SourceNumber)
         ]
 
-    def _reevaluate_other_policies(self, waiting, *, retest=False, closed=True):
+    def _reevaluate_other_policies(self, waiting, *, retest=False):
         """Evaluates again every PR last evaluated under another policy or signer listing, the
-        waiting approvals first. `closed=False` leaves closed PRs as they are: each would cost a
-        read, and discovery evaluates one that reopens."""
+        waiting approvals first. A closed PR is read again for another policy only: a new listing
+        decides nothing about it, each would cost a read, and discovery evaluates one that reopens."""
         revision, waiting_numbers = self.policy.revision, {row["number"] for row in waiting}
         for work in self.controller.store.rows("admission_work", {"repository": self.repo}):
-            if not closed and work["disposition"] == "closed":
-                continue
             decision = loads(work["decision"], {})
             previous_policy = decision.get("evidence", {}).get("policy_digest")
             refused_evidence = retest and str(decision.get("reason", "")).startswith(SELF_TESTED_REFUSALS)
-            if work["generation"] == work["evaluated_generation"] and (previous_policy != revision or refused_evidence):
+            # For a closed row, the policy as it reads under the listing that decided the row, so that
+            # only the rest of the policy is compared. A row from before listings were recorded differs.
+            closed = work["disposition"] == "closed"
+            expected = self.policy.revision_under(evaluated_listing(work)) if closed else revision
+            if work["generation"] == work["evaluated_generation"] and (previous_policy != expected or refused_evidence):
                 self.state.dirty(work["number"], head=work["head_sha"], urgent=work["number"] in waiting_numbers)
 
     def is_current(self, number, head):
@@ -655,7 +657,7 @@ class AdmissionPoller:
         listing = self.policy.signers.digest()  # refreshes a due listing, whether or not a PR is read this pass
         if listing != self._listing:
             # `is_current` holds what the old listing approved; this has it evaluated again now.
-            self._reevaluate_other_policies(self._waiting(), closed=False)
+            self._reevaluate_other_policies(self._waiting())
             self._listing = listing
         summary = {
             "at": self.clock(),

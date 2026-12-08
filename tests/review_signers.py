@@ -275,6 +275,20 @@ class NativeSigners(unittest.TestCase):
                 with self.subTest(forges=forges), mock.patch.dict(os.environ, {"TAUCETI_WORKER_FORGES": forges}):
                     self.assertEqual(cli._review_memberships(None), expected)
 
+    def test_a_forgejo_source_that_cannot_be_set_up_leaves_the_github_answer(self):
+        from tauceti_worker import cli
+        from tauceti_worker.config import Die
+
+        def unusable(cfg):
+            raise Die("the Forgejo credential file is readable by others")
+
+        with (
+            mock.patch.object(github, "scoreboard_membership", lambda source=None: True),
+            mock.patch("tauceti_worker.worker_sources.native_source", unusable),
+            mock.patch.dict(os.environ, {"TAUCETI_WORKER_FORGES": "both"}),
+        ):
+            self.assertEqual(cli._review_memberships(None), [True, None])
+
 
 class SurveyBoards(unittest.TestCase):
     """A worker that counts signers only settles each board the shared survey reports once per host."""

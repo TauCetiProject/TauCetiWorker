@@ -207,6 +207,20 @@ class InsertionCheckTests(unittest.TestCase):
         read = [args[0] for name, args in self.github.calls[before:] if name == "admission_snapshot"]
         self.assertEqual(read, [2])
         self.assertTrue(self.intake.is_current(2, head))
+        # Nor does a restart under the same listing, which finds the closed row's old listing saved.
+        before = len(self.github.calls)
+        self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
+        self.assertEqual(self.intake.run_once()["evaluated"], 0)
+        self.assertNotIn("admission_snapshot", [name for name, _ in self.github.calls[before:]])
+        # A restart under another policy still reads it.
+        self.config = AdmissionPolicy(
+            rubrics=["correctness"], prefix="TauCeti/", allow_files=[], signers=self.config.signers
+        )
+        before = len(self.github.calls)
+        self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
+        self.intake.run_once()
+        read = [args[0] for name, args in self.github.calls[before:] if name == "admission_snapshot"]
+        self.assertEqual(sorted(read), [2, 3])
 
     def test_an_unreadable_source_holds_the_insertion(self):
         self.controller.set_setting("admission_insertion_check", True, "test")

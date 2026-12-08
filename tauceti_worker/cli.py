@@ -1985,8 +1985,9 @@ def _review_memberships(cfg: Config) -> list:
     if forges != "github":
         try:
             answers.append(scoreboard_membership(native_source(cfg)))
-        except (ForgeError, OSError, ValueError) as error:
-            log(f"review: the Forgejo source is unavailable ({type(error).__name__})")
+        except (Die, ForgeError, OSError, ValueError) as error:
+            why = error if isinstance(error, Die) else type(error).__name__
+            log(f"review: the Forgejo source is unavailable ({why})")
             answers.append(None)
     return answers
 

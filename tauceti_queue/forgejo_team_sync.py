@@ -18,7 +18,8 @@ organization ownership or site administration).
 
 `--github-team ORG/SLUG` mirrors a GitHub team's members instead of the claim repository's
 collaborators. The queue host runs it to keep the Forgejo `reviewers` team, whose scoreboards
-count toward admission there (tauceti_queue.signers), equal to `@TauCetiProject/reviewers`.
+count toward admission there (tauceti_queue.signers), equal to `@TauCetiProject/reviewers`. A team
+with no members empties the mirror; an empty collaborator list changes nothing.
 """
 
 from __future__ import annotations
@@ -105,14 +106,13 @@ def plan(users, members, github_ids, source_id):
 
 def sync(args, get=request):
     if getattr(args, "github_team", None):
-        github_ids, origin = github_team_member_ids(args.github_team, args.github_token, get), args.github_team
+        # A team GitHub lists as empty is mirrored as empty: a failed listing raises instead, and a
+        # mirror that kept its last members would let admission count them for as long as it stayed so.
+        github_ids = github_team_member_ids(args.github_team, args.github_token, get)
     else:
-        github_ids, origin = (
-            github_collaborator_ids(args.github_repository, args.github_token, get),
-            args.github_repository,
-        )
-    if not github_ids:
-        raise SystemExit(f"{origin} reported no members; changing nothing")
+        github_ids = github_collaborator_ids(args.github_repository, args.github_token, get)
+        if not github_ids:
+            raise SystemExit(f"{args.github_repository} reported no members; changing nothing")
     base = args.forgejo_url.rstrip("/")
     teams = forgejo_pages(base, f"orgs/{quote(args.org)}/teams", args.forgejo_token, get)
     [team] = [team for team in teams if team["name"] == args.team]

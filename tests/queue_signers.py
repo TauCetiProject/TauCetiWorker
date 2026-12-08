@@ -201,6 +201,43 @@ class TeamMirrorTests(unittest.TestCase):
         # The configuration writes the team as `@org/slug`; the flag takes either form.
         self.assertEqual(forgejo_team_sync.github_team_member_ids("@TauCetiProject/reviewers", "g", get), {11, 12})
 
+    def test_a_team_github_lists_as_empty_empties_the_mirror(self):
+        calls, github = [], [[]]
+
+        def get(method, url, token, scheme="token"):
+            calls.append((method, url))
+            if "api.github.com" in url:
+                if isinstance(github[0], Exception):
+                    raise github[0]
+                return github[0], ""
+            if "/orgs/TauCetiProject/teams" in url:
+                return ([{"id": 3, "name": "reviewers"}] if "page=1" in url else []), ""
+            if "/admin/users" in url:
+                return ([{"login": "bob", "login_name": "13", "source_id": 1}] if "page=1" in url else []), ""
+            if "/teams/3/members" in url and method == "GET":
+                return ([{"login": "bob"}] if "page=1" in url else []), ""
+            return None, ""
+
+        args = types.SimpleNamespace(
+            github_team="TauCetiProject/reviewers",
+            github_repository=None,
+            github_token="g",
+            forgejo_url="https://forge.example",
+            forgejo_token="f",
+            org="TauCetiProject",
+            team="reviewers",
+            github_source_id=1,
+            dry_run=False,
+        )
+        forgejo_team_sync.sync(args, get=get)
+        self.assertEqual([(m, u.rsplit("/", 1)[-1]) for m, u in calls if m != "GET"], [("DELETE", "bob")])
+        # A listing that fails is no answer, and removes nobody.
+        calls.clear()
+        github[0] = OSError("unavailable")
+        with self.assertRaises(OSError):
+            forgejo_team_sync.sync(args, get=get)
+        self.assertEqual([m for m, _ in calls if m != "GET"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
