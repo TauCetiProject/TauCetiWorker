@@ -10,6 +10,7 @@ prompt), the model, `check` (one retry with the refusal) and `apply`; commit the
 
     audit_due(cfg, counters)         the survey's cheap verdict, never raising
     do_audit(w, sv, c, opts, bubble) the round
+    landings(source, sections, ...)  landing rows: the listing and every verified landing kept
     tool_argv / material_argv        the command lines the round runs
     skip_reason(entry, ctx, now)     why an entry cannot be audited now, or None
     GitHubRoadmap                    where assessment pull requests are opened
@@ -34,7 +35,7 @@ from .config import Die, NoProgress, audit_goals, audits_enabled, audits_per_day
 from .constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY, ROADMAP
 
 QUEUE_LIMIT = 10
-MAX_ENRICHED = 40  # pr_view reads per round for landing commits and times
+MAX_ENRICHED = 40  # pr_view reads per round: rebuilding cited landings, landing commits and times
 MAX_AUDIT_ERRORS = 3
 ERROR_BACKOFF_S = 6 * 3600
 GIVE_UP_S = aq.DAY_S
@@ -364,13 +365,60 @@ def _write_json(path: Path, value: dict) -> None:
     os.replace(temporary, path)
 
 
-def landings(source, sections, memory: Path | None = None) -> list[dict]:
+_MARKER_FIELDS = ("focus", "id", "fp", "fp_rule", "roadmap_sha", "partial")
+_VIEW_FIELDS = ["number", "state", "baseRefName", "title", "body", "url", "author", "mergedAt", "mergeCommit"]
+
+
+def cited_markers(assessments, sections) -> set[int]:
+    """The pull requests the assessments of `sections` cite as marker evidence."""
+    keys = {(s.area, s.key) for s in sections}
+    return {
+        int(e["ref"])
+        for r in assessments
+        if (r["section"].get("focus"), r["section"].get("id")) in keys
+        for e in r["evidence"]
+        if isinstance(e, dict) and e.get("kind") == "marker" and str(e.get("ref", "")).isdigit()
+    }
+
+
+def _kept_row(fact: dict, view: dict | None = None) -> dict | None:
+    """What a verified landing keeps of itself: enough to rebuild its landing row with no listing."""
+    from .targets import _markers
+
+    markers = [{k: d[k] for k in _MARKER_FIELDS if k in d} for _, d in _markers(fact["body"])]
+    if not (fact["verified"] and fact["state"] in ("MERGED", "CLOSED") and markers):
+        return None
+    row = {"number": fact["number"], "state": fact["state"], "baseRefName": fact.get("baseRefName"), "markers": markers}
+    if fact.get("url"):
+        row["url"] = fact["url"]
+    author = ((view or {}).get("author") or {}).get("login")
+    if isinstance(author, str) and author:
+        row["author"] = author
+    return row
+
+
+def _kept_fact(row: dict) -> dict:
+    body = "".join(f"<!--tauceti-target:v1 {json.dumps(m, separators=(',', ':'))}-->\n" for m in row["markers"])
+    fact = {"number": row["number"], "state": row["state"], "baseRefName": row.get("baseRefName"), "body": body}
+    fact["verified"] = True
+    if row.get("url"):
+        fact["url"] = row["url"]
+    return fact
+
+
+def landings(source, sections, memory: Path | None = None, cited=()) -> list[dict]:
     """The source's open and recently merged pull requests as landing rows (audit_queue.landing_facts),
-    a queue landing with the commit its proof established. A merged row whose marker names one of
-    `sections` gets its merge commit and time from `pr_view`, at most MAX_ENRICHED a round, the rows
-    asked about longest ago first. Landing commits found are kept in `memory`, `{"resolved":
-    {"<source>#<number>": {revision, merged_at?, queue?}}, "tried": {...: time}}`, and later rounds
-    take them from there, so every queued landing is resolved in time however many there are."""
+    a queue landing with the commit its proof established, together with every verified landing an
+    earlier round kept. The merged listing is cut at MERGED_LIMIT, so each verified landing with a
+    marker is kept in `memory` when first seen and rebuilt from there once it leaves the listing.
+
+    `memory` is `{"kept": {"<source>#<number>": row}, "resolved": {...: {revision, merged_at?,
+    queue?}}, "tried": {...: time}}`. Reads by `pr_view` share one budget of MAX_ENRICHED a round,
+    the least recently asked first and on a tie a rebuild first: rebuilding
+    each pull request of `cited` (numbers) that is neither listed nor kept, and the merge commit and
+    time of a merged row whose marker names one of `sections`. A listed row replaces a kept one for
+    the round; a kept row is dropped once its pull request is seen open again, and kept when a later
+    queue proof fails, which cannot be told from a failed read."""
     from .config import SourceUnavailable
     from .github import _parse_iso8601
     from .targets import MERGED_LIMIT, MERGED_SEARCH, _markers, content_base
@@ -380,27 +428,57 @@ def landings(source, sections, memory: Path | None = None) -> list[dict]:
         raise SourceUnavailable("open pull requests are unavailable")
     rows = [*rows, *source.merged_prs(f"{MERGED_SEARCH} base:{content_base()} sort:updated-desc", limit=MERGED_LIMIT)]
     saved = _read_json(memory)
-    resolved = saved.get("resolved") if isinstance(saved.get("resolved"), dict) else {}
-    tried = saved.get("tried") if isinstance(saved.get("tried"), dict) else {}
+    kept, resolved, tried = (
+        saved.get(name) if isinstance(saved.get(name), dict) else {} for name in ("kept", "resolved", "tried")
+    )
     prefix = _source_key(source) + "#"
 
     def key(fact):
         return prefix + str(fact["number"])
 
-    queued = {
-        int(k[len(prefix) :]): v
-        for k, v in resolved.items()
-        if k.startswith(prefix) and k[len(prefix) :].isdigit() and isinstance(v, dict) and v.get("queue")
-    }
-    facts = aq.landing_facts(rows, source, known=queued)
-    keys = {(s.area, s.key) for s in sections}
-    wanted, changed = [], False
-    for fact in facts:
+    def queued():
+        return {
+            int(k[len(prefix) :]): v
+            for k, v in resolved.items()
+            if k.startswith(prefix) and k[len(prefix) :].isdigit() and isinstance(v, dict) and v.get("queue")
+        }
+
+    changed = False
+
+    def observe(fact, view=None):
+        """Keep a verified landing seen for the first time; forget a kept one seen open again."""
+        nonlocal changed
+        row = _kept_row(fact, view)
+        if row is not None and key(fact) not in kept:
+            kept[key(fact)], changed = row, True
+        elif fact["state"] == "OPEN" and key(fact) in kept:
+            kept.pop(key(fact))
+            resolved.pop(key(fact), None)
+            changed = True
         if fact["state"] == "CLOSED" and fact["verified"] and "revision" in fact and key(fact) not in resolved:
             resolved[key(fact)] = {"revision": fact["revision"], "queue": True}
             if "merged_at" in fact:
                 resolved[key(fact)]["merged_at"] = fact["merged_at"]
             changed = True
+
+    facts = aq.landing_facts(rows, source, known=queued())
+    for fact in facts:
+        observe(fact)
+    listed = {f["number"] for f in facts}
+    for k, row in sorted(kept.items()):
+        if not (k.startswith(prefix) and isinstance(row, dict) and row.get("number") not in listed):
+            continue
+        fact, known = _kept_fact(row), resolved.get(k)
+        if isinstance(known, dict) and isinstance(known.get("revision"), str):
+            fact["revision"] = known["revision"]
+            if type(known.get("merged_at")) is int:
+                fact["merged_at"] = known["merged_at"]
+        facts.append(fact)
+    present = {f["number"] for f in facts}
+
+    keys = {(s.area, s.key) for s in sections}
+    wanted = []
+    for fact in facts:
         if fact["state"] != "MERGED" or "revision" in fact:
             continue
         if not any(k in keys for k, _ in _markers(fact["body"])):
@@ -411,12 +489,30 @@ def landings(source, sections, memory: Path | None = None) -> list[dict]:
             if type(known.get("merged_at")) is int:
                 fact.setdefault("merged_at", known["merged_at"])
             continue
-        wanted.append(fact)
-    wanted.sort(key=lambda f: tried.get(key(f), 0) if isinstance(tried.get(key(f), 0), (int, float)) else 0)
+        wanted.append((1, fact))
+    wanted += [(0, {"number": n}) for n in sorted(set(cited) - present)]
+
+    def asked(item):
+        at = tried.get(key(item[1]), 0)
+        return (at if isinstance(at, (int, float)) else 0, item[0], item[1]["number"])
+
     now = int(time.time())
-    for fact in wanted[:MAX_ENRICHED]:
-        view = source.pr_view(fact["number"], ["mergedAt", "mergeCommit"]) or {}
+    for rank, fact in sorted(wanted, key=asked)[:MAX_ENRICHED]:
+        view = source.pr_view(fact["number"], _VIEW_FIELDS if rank == 0 else ["mergedAt", "mergeCommit"]) or {}
         tried[key(fact)], changed = now, True
+        if rank == 0:
+            if view.get("number") != fact["number"] or not isinstance(view.get("body"), str):
+                continue
+            found = aq.landing_facts([{**view, "state": str(view.get("state", "")).upper()}], source, queued())
+            if not found:
+                continue
+            fact = found[0]
+            observe(fact, view)
+            facts.append(fact)
+            if fact["state"] != "MERGED":
+                if key(fact) in kept:
+                    tried.pop(key(fact), None)
+                continue
         commit = (view.get("mergeCommit") or {}).get("oid")
         when = _parse_iso8601(view.get("mergedAt"))
         if when is not None:
@@ -426,7 +522,7 @@ def landings(source, sections, memory: Path | None = None) -> list[dict]:
             resolved[key(fact)] = {"revision": commit, **({"merged_at": when} if when is not None else {})}
             tried.pop(key(fact), None)
     if memory is not None and changed:
-        _write_json(memory, {"resolved": resolved, "tried": tried})
+        _write_json(memory, {"kept": kept, "resolved": resolved, "tried": tried})
     return facts
 
 
@@ -652,7 +748,8 @@ def _round(w, opts, roadmap) -> int | None:
     clone = clone_dir(w.cfg)
     if not refresh_clone(clone, roadmap.clone_url):
         raise Die(f"audit: refreshing the roadmap clone {clone} failed")
-    remaining = aq.audits_remaining(limit, records(clone), login, now)
+    recorded = records(clone)
+    remaining = aq.audits_remaining(limit, recorded, login, now)
     if remaining == 0:
         raise NoProgress(f"audit: no audits left today ({limit} a day for {login})")
     lists = Path(w.cfg.state) / "refs" / "roadmap"
@@ -673,7 +770,7 @@ def _round(w, opts, roadmap) -> int | None:
         classifications, _ = aq.read_classifications(clone)
         inputs = aq.Inputs(now=now, assessments=aq.read_assessments(clone), classifications=classifications)
         inputs.ledger = ledger
-        inputs.landings = landings(w.gh, chosen, _landings_file(w.cfg))
+        inputs.landings = landings(w.gh, chosen, _landings_file(w.cfg), cited_markers(recorded, chosen))
         inputs.revisions.update(aq.content_positions(w.cfg.checkout))
         statements, validity = round_statements(w.cfg)
         if statements is not None:

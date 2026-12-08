@@ -177,13 +177,24 @@ gates.
 3. Landings: the round's source's open and recently merged pull requests
    (`open_prs`, `merged_prs`), through `landing_facts`. A queue closure takes
    its landing commit from the queue proof (`target_queue_landing`) and the
-   proving comment's time. A merged row whose marker names a section of the
-   queued goals gets its merge commit and merge time from `pr_view`, at most 40
-   per round, the rows asked about longest ago first. Landing commits found are
-   kept in `audit/landings.json` in the worker's state and reused by later
-   rounds without asking again, since a landing does not move, so each round
-   spends its reads on unresolved rows and every queued landing is resolved in
-   time.
+   proving comment's time. The merged listing holds the latest 200 marker pull
+   requests only, so every verified landing with a marker is kept in
+   `audit/landings.json` in the worker's state when first seen (its number,
+   state, base, parsed target markers, URL and author when known; its landing
+   commit and time beside it) and each round adds the kept landings the
+   listing no longer shows: evidence an assessment judged stays in the state
+   calculation however many pull requests land after it. A kept row is not
+   rewritten; it is dropped when its pull request is seen open again, and a
+   row the listing shows replaces it for that round. A pull request that an
+   assessment of the queued goals cites as marker evidence and that is
+   neither listed nor kept (a fresh state directory) is read with `pr_view`
+   and kept from then on. Those reads share one budget of 40 `pr_view` reads a
+   round with the merge commit and time of merged rows whose marker names a
+   section of the queued goals: the reads asked longest ago first and, on a
+   tie, a rebuild first. Landing commits found are reused by later rounds
+   without asking again, since a landing does not move, so each round spends
+   its reads on unresolved rows and every cited or queued landing is resolved
+   in time.
 4. Statements: `tauceti-progress audit statements` (no arguments; through
    `TAUCETI_AUDIT_TOOL` when set) prints `source_commit:`, `statements_sha256:`
    and `path:`; it downloads only when the documentation build changed, so a

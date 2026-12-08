@@ -635,10 +635,10 @@ class QueueLandings(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         content = self.tmp / "content"
         git("init", "-q", "-b", "main", str(content))
-        for n in (1, 2):
+        for n in (1, 2, 3):
             git("commit", "-q", "--allow-empty", "-m", f"library {n}", cwd=content)
         self.positions = aq.content_positions(content)
-        self.landed, self.assessed = sorted(self.positions, key=self.positions.get)
+        self.landed, self.assessed, self.checked = sorted(self.positions, key=self.positions.get)
         from tauceti_worker.targets import parse_targets
 
         self.chosen, _ = aq.sections([parse_targets(GOAL)], self.tmp)
@@ -697,6 +697,10 @@ class QueueLandings(unittest.TestCase):
 
         (again,) = ar.landings(Silent(merged_rows=[self.closed(12)]), self.chosen, self.memory)
         self.assertEqual(again["revision"], landed)
+        # Out of the listing, the kept queue landing keeps its landing commit.
+        (kept,) = ar.landings(Silent(), self.chosen, self.memory)
+        self.assertEqual((kept["number"], kept["verified"], kept["revision"]), (12, True, landed))
+        self.assertEqual(self.state([kept]).status, "done")
 
     def test_landing_commits_beyond_one_rounds_reads_are_resolved_in_later_rounds(self):
         count = ar.MAX_ENRICHED + 5
@@ -718,6 +722,107 @@ class QueueLandings(unittest.TestCase):
         third = Source(merged_rows=rows, views=views)
         ar.landings(third, self.chosen, self.memory)
         self.assertEqual(third.viewed, [])
+
+    def merged(self, number, key="Alg.1.1", focus="Alg"):
+        data = json.dumps({"focus": focus, "id": key, "fp": FP, "fp_rule": 1}, separators=(",", ":"))
+        body = f"Work.\n\n<!--tauceti-target:v1 {data}-->\n"
+        return {"number": number, "state": "MERGED", "baseRefName": "main", "body": body}
+
+    def view(self, number, **extra):
+        return {
+            **self.merged(number),
+            "title": "x",
+            "url": f"https://forge.invalid/org/lib/pull/{number}",
+            "author": {"login": "writer"},
+            "mergedAt": "2026-12-01T00:00:00Z",
+            "mergeCommit": {"oid": self.landed},
+            **extra,
+        }
+
+    def confirms(self, ref, digest):
+        return {
+            "id": "c" * 64,
+            "section": {"focus": "Alg", "id": "Alg.1.1"},
+            "fp": FP,
+            "fp_rule": 1,
+            "revision": self.assessed,
+            "verdict": "confirms",
+            "evidence": [{"kind": "marker", "ref": str(ref)}],
+            "declarations": [{"name": "Lib.thm", "in": "TauCeti", "statement_sha256": digest}],
+        }
+
+    def judged(self, facts, ref, digest_now):
+        section = next(s for s in self.chosen if s.key == "Alg.1.1")
+        validity = aq.StatementsValidity(aq.Statements(self.checked, {"Lib.thm": digest_now}))
+        inputs = aq.Inputs(
+            now=time.time(),
+            assessments=[self.confirms(ref, "1" * 64)],
+            landings=facts,
+            revisions=self.positions,
+            validity=(validity,),
+            base="main",
+        )
+        state = section_state.effective(section.spec(), aq.gather(section, inputs).records)
+        return state.status, state.reason, state.due_for_audit
+
+    def test_an_assessed_marker_that_leaves_the_listing_is_still_due_when_its_declaration_changes(self):
+        from tauceti_worker.targets import MERGED_LIMIT, MergedPRs
+
+        first = Source(merged_rows=MergedPRs([self.merged(42)], complete=False), views={42: self.view(42)})
+        facts = ar.landings(first, self.chosen, self.memory)
+        self.assertEqual(self.judged(facts, 42, "1" * 64), ("done", None, False))
+        self.assertEqual(self.judged(facts, 42, "2" * 64), ("open", "declaration-changed", True))
+        # Newer target pull requests of another roadmap push #42 out of the cut listing.
+        newer = [self.merged(1000 + n, key=f"Geo.1.{n}", focus="Geo") for n in range(MERGED_LIMIT)]
+        later = Source(merged_rows=MergedPRs(newer, complete=False))
+        facts = ar.landings(later, self.chosen, self.memory)
+        self.assertEqual(later.viewed, [])
+        (kept,) = [f for f in facts if f["number"] == 42]
+        self.assertEqual((kept["verified"], kept["revision"]), (True, self.landed))
+        self.assertEqual(self.judged(facts, 42, "2" * 64), ("open", "declaration-changed", True))
+        self.assertEqual(self.judged(facts, 42, "1" * 64), ("done", None, False))
+
+    def test_a_cited_marker_absent_from_the_listing_is_rebuilt_by_a_targeted_read(self):
+        from tauceti_worker.targets import MergedPRs
+
+        cited = ar.cited_markers([self.confirms(42, "1" * 64)], self.chosen)
+        self.assertEqual(cited, {42})
+        source = Source(merged_rows=MergedPRs([], complete=False), views={42: self.view(42)})
+        facts = ar.landings(source, self.chosen, self.memory, cited)
+        self.assertEqual(source.viewed, [(42, tuple(ar._VIEW_FIELDS))])
+        self.assertEqual(self.judged(facts, 42, "2" * 64), ("open", "declaration-changed", True))
+        kept = json.loads(self.memory.read_text())["kept"]["org/lib#42"]
+        self.assertEqual(kept["author"], "writer")
+        self.assertEqual([m["id"] for m in kept["markers"]], ["Alg.1.1"])
+        # Kept from then on: a later round reads nothing for it.
+        again = Source(merged_rows=MergedPRs([], complete=False))
+        facts = ar.landings(again, self.chosen, self.memory, cited)
+        self.assertEqual(again.viewed, [])
+        self.assertEqual(self.judged(facts, 42, "1" * 64), ("done", None, False))
+
+    def test_a_kept_landing_seen_open_again_is_forgotten(self):
+        from tauceti_worker.targets import MergedPRs
+
+        ar.landings(Source(merged_rows=[self.merged(42)], views={42: self.view(42)}), self.chosen, self.memory)
+        reopened = dict(self.merged(42), state="OPEN")
+        (fact,) = ar.landings(Source(open_rows=[reopened]), self.chosen, self.memory)
+        self.assertEqual(fact["state"], "OPEN")
+        self.assertEqual(ar.landings(Source(merged_rows=MergedPRs([])), self.chosen, self.memory), [])
+
+    def test_rebuilds_and_landing_commits_share_one_read_budget_across_rounds(self):
+        listed = [self.merged(n) for n in (10, 11, 12)]
+        views = {n: self.view(n) for n in (1, 2, 3, 10, 11, 12)}
+        cited = {1, 2, 3, 4}  # 4 cannot be read
+
+        def round_reads():
+            source = Source(merged_rows=listed, views=views)
+            facts = ar.landings(source, self.chosen, self.memory, cited)
+            return [n for n, _ in source.viewed], sorted(f["number"] for f in facts if f.get("revision"))
+
+        with patch.object(ar, "MAX_ENRICHED", 4):
+            self.assertEqual(round_reads(), ([1, 2, 3, 4], [1, 2, 3]))
+            self.assertEqual(round_reads(), ([10, 11, 12, 4], [1, 2, 3, 10, 11, 12]))
+            self.assertEqual(round_reads(), ([4], [1, 2, 3, 10, 11, 12]))
 
 
 class Choosing(unittest.TestCase):
