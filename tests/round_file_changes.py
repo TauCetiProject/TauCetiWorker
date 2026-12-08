@@ -711,6 +711,83 @@ def main():
             is None,
         )
 
+    # A host roadmap round pushes only through git-safe-push, which records each attempt under the
+    # round's scope. A round that recorded none sent nothing, so a sibling worker's PR on the same
+    # account is not its work; only a PR on this worker's own branch suffix can be (an agent that
+    # pushed around the wrapper). A Bubble round has no such record and keeps the listing check.
+    def quiet_gh(views, listing=True):
+        def listed(*_args, **_kwargs):
+            if not listing:
+                raise tc.work_units.ForgeError("listing page timed out")
+            return [{"number": n} for n in (1, *views)]
+
+        return types.SimpleNamespace(
+            pull_for_head=lambda _owner, _branch: None,
+            pr_view=lambda number, _fields: views.get(number),
+            pr_list=listed,
+        )
+
+    def headed(login, ref):
+        return {"body": marker, "author": {"login": login}, "headRefName": ref}
+
+    mac = types.SimpleNamespace(wid="mac")
+    for name, record, views, pre, listing, expected in (
+        ("a sibling worker's PR on this account", False, {9: headed("me", "roadmap/x-pc")}, {"prs": {1}}, True, False),
+        ("another contributor's PR", False, {9: headed("peer", "roadmap/x-mac")}, {"prs": {1}}, True, False),
+        ("a PR on this worker's branch suffix", False, {9: headed("me", "roadmap/x-mac")}, {"prs": {1}}, True, True),
+        ("an unreadable new PR", False, {9: None}, {"prs": {1}}, True, False),
+        ("an unreadable listing", False, {}, {"prs": {1}}, False, False),
+        ("no baseline", False, {}, None, True, False),
+        (
+            "an attempted push keeps the listing check",
+            True,
+            {9: headed("me", "roadmap/x-pc")},
+            {"prs": {1}},
+            True,
+            True,
+        ),
+        ("no record keeps the listing check", None, {9: headed("me", "roadmap/x-pc")}, {"prs": {1}}, True, True),
+        ("no record and an unreadable listing", None, {}, {"prs": {1}}, False, None),
+    ):
+        roadmap.progress = None if record is None else {"push_attempted": record}
+        with patch.object(tc.work_units, "me", return_value="me"):
+            check(
+                "roadmap progress with a push record: " + name,
+                tc.work_units._progressed(types.SimpleNamespace(gh=quiet_gh(views, listing), cfg=mac), roadmap, pre)
+                is expected,
+            )
+    roadmap.progress = None
+
+    with tempfile.TemporaryDirectory() as scoped:
+        scoped = Path(scoped)
+        subprocess.run(["git", "init", "-q", str(scoped)], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(scoped),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+            check=True,
+        )
+        attempted = tc.self_tested_label.scoped_push_attempted
+        check("a scope with no push refs attempted nothing", attempted(scoped, "round-a") is False)
+        for kind in ("push-attempt-scope", "pending-push", "push-rejected-scope", "published/scope"):
+            ref = f"refs/tauceti/{kind}/round-a/roadmap/x-mac"
+            subprocess.run(["git", "-C", str(scoped), "update-ref", ref, "HEAD"], check=True)
+            check(f"a {kind} ref is an attempt", attempted(scoped, "round-a") is True)
+            check(f"a {kind} ref in one scope is not another's", attempted(scoped, "round-b") is False)
+            subprocess.run(["git", "-C", str(scoped), "update-ref", "-d", ref], check=True)
+        check("an unreadable checkout is unknown", attempted(scoped / "missing", "round-a") is None)
+
     # The hook is wired only where an agent edits the host checkout.
     src = (REPO / "tauceti_worker" / "work_units.py").read_text()
     check("review is not in scope", "review" not in tc.work_units.FILE_CHANGE_STAGES)

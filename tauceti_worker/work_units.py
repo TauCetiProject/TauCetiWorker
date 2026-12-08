@@ -1385,9 +1385,14 @@ def _progressed(w: Worker, c: Candidate, pre: dict | None) -> bool | None:
 
 def _progressed_direct(w: Worker, c: Candidate, pre: dict | None) -> bool | None:
     """True if the round left an observable mark (push / new PR / new issue-or-review comment).
-    Missing evidence stays unknown; it never becomes an admission dependency."""
+    Missing evidence stays unknown; it never becomes an admission dependency. A host roadmap round's
+    record that git-safe-push attempted nothing (`push_attempted` False) is evidence, not its absence."""
+    # Only a host roadmap round records this. A Bubble round has no host-visible push markers.
+    quiet = not c.pr and (getattr(c, "progress", None) or {}).get("push_attempted") is False
     if pre is None:
         # A roadmap round's own published branch still identifies its PR without a baseline.
+        if quiet:
+            return False
         return True if not c.pr and getattr(c, "progress", None) and _published_branch_pr(w, c, {}) else None
     if c.pr:
         if pre.get("published"):
@@ -1413,7 +1418,7 @@ def _progressed_direct(w: Worker, c: Candidate, pre: dict | None) -> bool | None
         return True
     now = _open_pr_numbers(w)
     if now is None:
-        return None
+        return False if quiet else None
     new = now - pre["prs"]
     if not new:
         return False
@@ -1422,17 +1427,30 @@ def _progressed_direct(w: Worker, c: Candidate, pre: dict | None) -> bool | None
     # let any contributor's PR opened mid-round mask this round's no-op, and on a busy repository
     # one nearly always is: a worker pinned to an exhausted roadmap then reruns at once, every round.
     # Conservative: if we can't read a PR, or cannot tell whose it is, the outcome stays unknown.
+    #
+    # The account does not settle it where several workers share one, as a fleet does: a sibling's
+    # PR is this account's too. A quiet round sent nothing through git-safe-push, so the only PR that
+    # can be its own is one an agent pushed around the wrapper, on the branch suffix the prompt
+    # assigns this worker (`roadmap/<slug>-<worker id>`). Anything else new is another worker's, and
+    # what cannot be read cannot overturn the record.
     try:
         login = me().lower()
     except (Die, GitHubError, ForgeError, OSError):
         login = ""
+    suffix = f"-{getattr(getattr(w, 'cfg', None), 'wid', '')}"
     for num in new:
-        v = w.gh.pr_view(num, ["body", "author"])
+        v = w.gh.pr_view(num, ["body", "author", "headRefName"] if quiet else ["body", "author"])
         if v is None:
+            if quiet:
+                continue
             return None
         if not TARGET_MARKER_RE.search(v.get("body") or ""):
             continue
         author = str((v.get("author") or {}).get("login") or "").lower()
+        if quiet:
+            if login and author == login and suffix != "-" and str(v.get("headRefName") or "").endswith(suffix):
+                return True
+            continue
         if not login or not author:
             return None
         if author == login:
@@ -4490,9 +4508,17 @@ other contributors' claims, or the hard rules of the repo.
             )
         return _agent_never_ran("roadmap", rc)
     finally:
-        from .self_tested_label import scoped_publications
+        from .self_tested_label import scoped_publications, scoped_push_attempted
 
-        if (w.cfg.checkout / ".git").exists() and (published := scoped_publications(w.cfg.checkout, push_scope)):
+        if (w.cfg.checkout / ".git").exists():
+            published = scoped_publications(w.cfg.checkout, push_scope)
+            attempted = True if published else scoped_push_attempted(w.cfg.checkout, push_scope)
             if c.progress is None:
                 c.progress = {}
-            c.progress.update(published_branches=published, published_owner=fork_owner)
+            if attempted is not None:
+                # A host round pushes only through git-safe-push, which records every attempt under
+                # this round's scope. False is therefore knowledge that the round sent nothing, and
+                # _progressed_direct need not guess from the open PR listing.
+                c.progress["push_attempted"] = attempted
+            if published:
+                c.progress.update(published_branches=published, published_owner=fork_owner)
