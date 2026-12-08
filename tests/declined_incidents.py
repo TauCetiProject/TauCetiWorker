@@ -19,6 +19,7 @@ import hashlib
 import importlib
 import json
 import os
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -186,6 +187,39 @@ def test_records(root):
             (root / "declined-fix-30.json", root / "declined-fix-30.json", "A"),
         )
         check("…and leave no temporary file", sorted(p.name for p in root.glob(".*.tmp")), [])
+
+    def mode(path):
+        return stat.S_IMODE(Path(path).stat().st_mode)
+
+    check(
+        "a directory the worker makes is private, and so are its records",
+        (mode(root), mode(root / "declined-fix-30.json")),
+        (0o700, 0o600),
+    )
+    with settings(root):
+        # Workers under other Unix users share a group directory: a record is as readable as its
+        # directory, already when it is renamed into place, whatever the writer's umask.
+        rename, staged, published = os.replace, [], []
+
+        def replace(src, dst):
+            staged.append(mode(src))
+            rename(src, dst)
+
+        umask = os.umask(0o077)
+        try:
+            with patch.object(incidents.os, "replace", replace):
+                for directory_mode in (0o2770, 0o755, 0o700):
+                    root.chmod(directory_mode)
+                    written = incidents.record("declined", "fix-31", pr=31)
+                    published.append((oct(directory_mode), oct(staged.pop()), oct(mode(written))))
+        finally:
+            os.umask(umask)
+            root.chmod(0o700)
+        check(
+            "a record takes its directory's group and other read access, and no more",
+            published,
+            [("0o2770", "0o640", "0o640"), ("0o755", "0o644", "0o644"), ("0o700", "0o600", "0o600")],
+        )
 
     blocked = root / "torn.json" / "below"
     with settings(blocked), patch.object(incidents, "log") as said:

@@ -15,7 +15,7 @@ change no selection.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `TAUCETI_INCIDENTS_DIR` | _(unset)_ | Directory for the records. Give every worker of a fleet the same one. Created with mode `0700` when missing. |
+| `TAUCETI_INCIDENTS_DIR` | _(unset)_ | Directory for the records. Give every worker of a fleet the same one. Created with mode `0700` when missing; see [Directory layout](#directory-layout) for sharing it between Unix users. |
 | `TAUCETI_HOLD_DECLINED` | _(unset)_ | `1` keeps a stage off a pull request head that a `declined` record names. Needs the directory. |
 
 A [managed worker](workers.md) gets both through its `env` table.
@@ -30,6 +30,15 @@ A [managed worker](workers.md) gets both through its `env` table.
 The worker writes live files only, each by a rename from a temporary file in
 the same directory (`.<name>.<random>.tmp`, one per write), so a reader never
 sees a partial record. It never moves or deletes a file.
+
+A record is as readable as the directory: its owner may read and write it, and
+group and others may read it where the directory gives them read access,
+whatever the writing worker's umask. A directory the worker creates is `0700`,
+so its records are `0600`. For workers running as different Unix users, give
+them a common group and make the directory group-owned, setgid and
+group-writable (`chgrp GROUP DIR && chmod 2770 DIR`): each record is then
+`0640` in that group, and every worker can read the others' holds and replace
+their records.
 
 Whoever reads the records acknowledges one by moving it into `acked/` under the
 same name, and discards one by deleting it. A hyphen can occur in both `<kind>`

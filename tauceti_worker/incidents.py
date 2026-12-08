@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -146,8 +147,13 @@ def record(kind: str, key: str, **fields) -> Path | None:
     try:
         text = json.dumps(value, indent=1, sort_keys=True) + "\n"
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # mkstemp makes its file 0600. Publish the record as readable as its directory is, whatever
+        # this process's umask: group and others get read where the directory lets them list it,
+        # so a peer under another user can see a hold, and a private directory's records stay private.
+        readable = stat.S_IMODE(root.stat().st_mode) & (stat.S_IRGRP | stat.S_IROTH)
         fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=root)
         with os.fdopen(fd, "w") as out:
+            os.fchmod(out.fileno(), stat.S_IRUSR | stat.S_IWUSR | readable)
             out.write(text)
         os.replace(temporary, path)
     except (OSError, TypeError, ValueError) as error:
