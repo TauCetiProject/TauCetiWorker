@@ -28,7 +28,7 @@ from tauceti_worker import audit_queue as aq  # noqa: E402
 from tauceti_worker import audit_round as ar  # noqa: E402
 from tauceti_worker import credits as cr  # noqa: E402
 from tauceti_worker import work_units as wu  # noqa: E402
-from tauceti_worker.config import NoProgress  # noqa: E402
+from tauceti_worker.config import Die, NoProgress  # noqa: E402
 from tauceti_worker.constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY  # noqa: E402
 
 try:
@@ -149,7 +149,7 @@ class Roadmap:
     def login(self):
         return "auditor"
 
-    def open_assessments(self, login):
+    def open_assessments(self):
         return dict(self.open_areas)
 
     def publish(self, clone, branch, title, body, login):
@@ -538,8 +538,9 @@ class Choosing(unittest.TestCase):
         gate = self.ctx(markers_unverifiable="markers on GitHub only")
         self.assertEqual(ar.skip_reason(self.entry(("marker", "10")), gate, now), "markers on GitHub only")
         self.assertIsNone(ar.skip_reason(self.entry(("credit", "c" * 40)), gate, now))
-        self.assertIn(
-            "#7 for Alg is open", ar.skip_reason(self.entry(("marker", "1")), self.ctx(open_areas={"Alg": 7}), now)
+        self.assertEqual(
+            ar.skip_reason(self.entry(("marker", "1")), self.ctx(open_areas={"Alg": 7}), now),
+            "an assessment pull request for Alg is open (#7)",
         )
         # A malformed chain with readable evidence is audited on that evidence, without its chains.
         chained = self.entry(("marker", "10"), chains=["refs/x"], marks=["m"])
@@ -644,28 +645,63 @@ class Publication(unittest.TestCase):
             git("rev-parse", "HEAD", cwd=self.clone),
         )
 
-    def test_open_assessment_pull_requests_are_read_by_area(self):
+    def test_open_assessment_pull_requests_of_any_account_are_read_by_area(self):
         roadmap = ar.GitHubRoadmap("Owner/Roadmap")
-        rows = [{"number": 3, "headRefName": "assess/1234567/Alg"}, {"number": 4, "headRefName": "progress/x"}]
+        rows = [
+            {"number": 9, "headRefName": "assess/1234567/Alg"},
+            {"number": 3, "headRefName": "assess/abc1234/Alg"},
+            {"number": 4, "headRefName": "progress/x"},
+            {"number": 5, "headRefName": "assess/Num"},
+        ]
         with patch.object(roadmap, "_gh", self.gh(rows)):
-            self.assertEqual(roadmap.open_assessments("auditor"), {"Alg": 3})
+            self.assertEqual(roadmap.open_assessments(), {"Alg": 3})
         self.assertEqual(
-            self.calls[0],
+            self.calls,
             [
-                "pr",
-                "list",
-                "--repo",
-                "Owner/Roadmap",
-                "--state",
-                "open",
-                "--author",
-                "auditor",
-                "--limit",
-                "100",
-                "--json",
-                "number,headRefName",
+                [
+                    "pr",
+                    "list",
+                    "--repo",
+                    "Owner/Roadmap",
+                    "--state",
+                    "open",
+                    "--limit",
+                    "1000",
+                    "--json",
+                    "number,headRefName",
+                ]
             ],
         )
+
+    def test_another_accounts_open_assessment_skips_its_area_only(self):
+        roadmap = ar.GitHubRoadmap("Owner/Roadmap")
+        # Opened by another account from its fork: the listing carries the head branch without the owner.
+        rows = [{"number": 12, "headRefName": "assess/abc1234/Alg"}]
+        with patch.object(roadmap, "_gh", self.gh(rows)):
+            ctx = ar.Context(
+                login="auditor",
+                area_of={"Alg.1.1": "Alg", "Num.2.1": "Num"},
+                open_areas=roadmap.open_assessments(),
+            )
+        now = time.time()
+
+        def entry(key):
+            return {
+                "key": key,
+                "fp": FP,
+                "fp_rule": 1,
+                "reason": "unreviewed-marker",
+                "evidence": [{"kind": "marker", "ref": "1"}],
+            }
+
+        self.assertEqual(ar.skip_reason(entry("Alg.1.1"), ctx, now), "an assessment pull request for Alg is open (#12)")
+        self.assertIsNone(ar.skip_reason(entry("Num.2.1"), ctx, now))
+
+    def test_a_cut_listing_of_open_pull_requests_fails_the_round(self):
+        roadmap = ar.GitHubRoadmap("Owner/Roadmap")
+        rows = [{"number": n, "headRefName": f"x/{n}"} for n in range(ar.OPEN_LIST_LIMIT)]
+        with patch.object(roadmap, "_gh", self.gh(rows)), self.assertRaisesRegex(Die, "the listing is cut"):
+            roadmap.open_assessments()
 
 
 class Configuration(unittest.TestCase):

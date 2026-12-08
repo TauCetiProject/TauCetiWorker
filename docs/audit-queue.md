@@ -170,9 +170,13 @@ gates.
      any other);
    - its evidence cannot be checked by the assessments gate: markers when the
      round's source is Forgejo, credits when the credit store is Forgejo's;
-   - this worker has an open assessment pull request for the section's
-     roadmap (an assessment pull request appends to that roadmap's file, so a
-     second one would be refused once the first lands);
+   - an assessment pull request for the section's roadmap is open, from any
+     account or fork (a head branch `assess/*/<Area>`): it appends to that
+     roadmap's `ASSESSMENTS.md`, so a second one would collide with it once the
+     first lands. The round lists the roadmap repository's open pull requests
+     once (`gh pr list`, at most 1000; a longer listing fails the round). The
+     survey's eligibility check reads local state only and does not see these;
+     the round does;
    - another worker holds its lease (`audit-section/<key>`);
    - a round gave up on it within the last day, at the same fingerprint and
      evidence.

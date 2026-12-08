@@ -47,6 +47,8 @@ ROADMAP_BASE = "main"
 ANSWER = "answer.md"
 EX_GENERATION_CHANGED = 76
 _BRANCH = re.compile(r"assess/([0-9a-f]{7})/([A-Za-z0-9]+)")
+_ANY_ASSESSMENT = re.compile(r"assess/[^/]+/([A-Za-z0-9]+)")
+OPEN_LIST_LIMIT = 1000
 _CLAIM_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 ANSWER_NOTE = """
@@ -207,7 +209,8 @@ def _clock(at: float) -> str:
 @dataclass
 class Context:
     """What `skip_reason` judges an entry by. `credits` maps a credit record's commit to its pair and
-    record; `open_areas` maps a roadmap area to this worker's open assessment pull request for it."""
+    record; `open_areas` maps a roadmap area to an open assessment pull request for it, from any
+    account."""
 
     login: str
     credits: dict = field(default_factory=dict)
@@ -243,7 +246,7 @@ def skip_reason(entry: dict, ctx: Context, now: float) -> str | None:
             return f"credit {e['ref'][:12]} is not in the claims clone"
     area = ctx.area_of.get(entry["key"])
     if area in ctx.open_areas:
-        return f"this worker's assessment pull request #{ctx.open_areas[area]} for {area} is open"
+        return f"an assessment pull request for {area} is open (#{ctx.open_areas[area]})"
     held = ctx.given_up.get(entry["key"])
     if (
         isinstance(held, dict)
@@ -383,7 +386,7 @@ def queue_entry_file(entry: dict) -> dict:
 
 class GitHubRoadmap:
     """The roadmap repository, on GitHub as the assessments gate is: who this worker publishes as,
-    its open assessment pull requests, and the push and pull request of one assessment branch."""
+    the open assessment pull requests, and the push and pull request of one assessment branch."""
 
     def __init__(self, repo: str = ROADMAP, base_url: str = "https://github.com"):
         self.repo, self.base_url = repo, base_url.rstrip("/")
@@ -402,8 +405,9 @@ class GitHubRoadmap:
 
         return _github_me()
 
-    def open_assessments(self, login: str) -> dict[str, int]:
-        """`{area: number}` for this account's open assessment pull requests."""
+    def open_assessments(self) -> dict[str, int]:
+        """`{area: number}` for the open pull requests from a head branch `assess/*/<Area>`, whoever
+        opened them and from whichever fork: one listing of the repository's open pull requests."""
         p = self._gh(
             [
                 "pr",
@@ -412,21 +416,23 @@ class GitHubRoadmap:
                 self.repo,
                 "--state",
                 "open",
-                "--author",
-                login,
                 "--limit",
-                "100",
+                str(OPEN_LIST_LIMIT),
                 "--json",
                 "number,headRefName",
             ]
         )
         if p.returncode:
             raise Die(f"audit: cannot list open pull requests in {self.repo}: {(p.stderr or '').strip()[-200:]}")
+        rows = json.loads(p.stdout or "[]")
+        if len(rows) >= OPEN_LIST_LIMIT:
+            # A cut listing could hide an area's open assessment, and a second one would collide with it.
+            raise Die(f"audit: {self.repo} has {OPEN_LIST_LIMIT} or more open pull requests; the listing is cut")
         out = {}
-        for row in json.loads(p.stdout or "[]"):
-            m = _BRANCH.fullmatch(str(row.get("headRefName") or ""))
+        for row in sorted(rows, key=lambda r: r["number"]):
+            m = _ANY_ASSESSMENT.fullmatch(str(row.get("headRefName") or ""))
             if m:
-                out.setdefault(m.group(2), row["number"])
+                out.setdefault(m.group(1), row["number"])
         return out
 
     def push_owner(self, login: str) -> str:
@@ -556,7 +562,7 @@ def _round(w, opts, roadmap) -> int | None:
         login=login,
         credits=credit_index(ledger),
         area_of={s.key: s.area for s in chosen},
-        open_areas=roadmap.open_assessments(login),
+        open_areas=roadmap.open_assessments(),
         given_up=given_up(w.cfg),
     )
     if getattr(w.gh, "direct_source", False):
