@@ -186,7 +186,9 @@ outcomes. CI run duration percentiles include setup, result reporting and public
 they are not build-only durations. No GitHub calls, source fetches or reconciliation
 are triggered. The retired Bors `/repositories/1/statistics` snapshot is historical
 and must not be presented as current queue history. Native source statistics require
-an explicit qualified public scope and are not exposed by this endpoint.
+an explicit qualified public scope and are not exposed by this endpoint. The server computes the
+snapshot at most every 30 seconds (`server.STATISTICS_CACHE_SECONDS`) and serves it to every request
+in between, so its windows can lag the ledger by that much.
 
 `GET /statistics/landings?days=N` (N from 1 to 35, default 14) lists each pull
 request whose input recorded a landing in the last N days, as

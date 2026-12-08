@@ -356,6 +356,15 @@ implements `FeedSource`, else `ControllerFeedSource`, which reads the controller
 `ok`, a removed one `canceled`; a candidate is one CI attempt (generation = batch version); an
 admission is one member row with its input's approval evidence.
 
+`ControllerFeedSource` reads only the records it reports: the inputs and batches of the members in
+the documents (`WHERE id IN (...)`, 500 ids per statement) and, for `scope_approvals`, the inputs in
+the states it reports, never the ledger's whole input history. The HTTP server keeps each computed
+document for up to 2 seconds (`server.FEED_CACHE_SECONDS`) and gives it to identical requests (same
+route, base, `batch_id` and `promoted`) while the ledger's `PRAGMA data_version` is unchanged, so a
+burst of identical polls is computed once and a request made after any commit gets a fresh document.
+A cached document differs from a fresh one only in `handoff.observed_at`, the time its computation
+began. `tests/queue_feed_scale.py --benchmark` times the feeds over a 40,000-input ledger.
+
 ### The schema fixture
 
 `tests/fixtures/bors-feeds-schema.json` is derived by `python -m tauceti_queue.feeds derive

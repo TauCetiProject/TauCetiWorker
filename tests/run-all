@@ -208,6 +208,7 @@ RUN_STDLIB=(
   queue_main_integration.py
   queue_forgejo_pr_build.py
   queue_feeds.py
+  queue_feed_scale.py
   queue_landing_receipts.py
   queue_server.py
   queue_bump_push.py
