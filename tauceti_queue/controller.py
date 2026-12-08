@@ -37,6 +37,7 @@ from typing import Any
 
 from . import (
     admission_planning,
+    bump_auto,
     chain,
     declaration_names,
     diagnostics,
@@ -402,6 +403,21 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # (`_evict`) unless that head is about to land or publishing its final oleans. Off: it waits for
     # the running head to land.
     "emergency_evict": False,
+    # The automatic Mathlib bump (`bump_auto.py`, docs/queue/operations.md, "Automatic Mathlib bumps"):
+    # while on, the controller itself approves the open bump PR and requests the emergency lane for it,
+    # inside the daily UTC window [start, end), at least `bump_auto_min_gap_seconds` after the previous
+    # automatic attempt ended, and withdraws it as `gerat emergency-` and `gerat r-` would when it has
+    # not landed `bump_auto_max_seconds` after it started. `bump_auto_toolchain` also allows a bump that
+    # moves `lean-toolchain`; off, only Mathlib-only bumps. The controller sets `bump_auto_blocked` when
+    # an attempt is withdrawn or ends without landing after holding the head; nothing starts again
+    # until an admin sets it back to false.
+    "bump_auto_emergency": False,
+    "bump_auto_toolchain": False,
+    "bump_auto_window_start_hour": 14,
+    "bump_auto_window_end_hour": 18,
+    "bump_auto_min_gap_seconds": 144000,
+    "bump_auto_max_seconds": 14400,
+    "bump_auto_blocked": False,
     # The control-file lane (`_control_lane_active`, docs/queue/mixed-sources.md): with mixed sources
     # admitted under GitHub primary, a GitHub PR whose own diff leaves the native path policy is staged
     # in its own batch, which becomes the head ahead of every ordinary open batch, and is never repaired.
@@ -4592,6 +4608,9 @@ class Controller:
         # Before sealing, so a member it takes out never reaches the next head (decision 175 B).
         main_integration.run(self, now)
         forgejo_pr_build.run(self, now)
+        # Before the emergency step, so a request it makes is served in the same pass.
+        offer()
+        bump_auto.run(self, now)
         for step in (
             self._supersede_stale_pre_rebase,
             self._eject_stalled_head,
@@ -13300,7 +13319,9 @@ class Controller:
     def _notice_content(self, record: dict[str, Any], marker: str) -> str:
         lines = [
             f"**Tau Ceti merge queue: {record['action']} on head batch {record['batch_id']} "
-            f"(version {record['version']})**",
+            f"(version {record['version']})**"
+            if record["batch_id"] is not None
+            else f"**Tau Ceti merge queue: {record['action']}**",
             "",
             f"Why: {escalation.quote(record['cause'], 500)}",
             f"What the queue did: {escalation.quote(record['detail'], 1000)}",
@@ -14949,6 +14970,7 @@ class Controller:
                 )
             alerts.extend(self._progress_alerts(now))
             alerts.extend(self._emergency_alerts(now))
+            alerts.extend(bump_auto.alerts(self))
             loop_termination = {
                 "infrastructure_backoff": backoff or None,
                 "repair_stalls": list(self._repair_stalls().values()),
@@ -15013,6 +15035,7 @@ class Controller:
                 ),
                 "head": head_status,
                 "emergency": self._emergency_status(),
+                "bump_auto": bump_auto.status(self),
                 "external_head": self._external_head_status(),
                 "approvals": {
                     "webhook": counters.get("approvals_webhook", 0),

@@ -4,11 +4,12 @@ A failing head is repaired by agents however often it fails, and while its repai
 progress (adopted results or checkpoints) the queue never withdraws, bisects, evicts or holds a member of it on its own: there is no
 eviction cap on failures and no human in the repair loop. It does notice a repair that keeps
 producing the same result, slows its retries and alerts ("Stalled repair" below), but it never stops
-repairing. The one exception is a head whose repair keeps giving its task back, or keeps submitting
+repairing. There are two exceptions. One is a head whose repair keeps giving its task back, or keeps submitting
 results the queue rejects, with nothing adopted in between: the controller ejects an emergency head ("Ejecting a stalled emergency head" below) and, only
 while `stalled_head_eject_ordinary` is on (it is off by default), pulls the blocking member out of
 an ordinary one, or requeues the whole batch once when no one member is to blame ("Pulling a
-stalled ordinary head" below).
+stalled ordinary head" below). The other is a PR the controller itself sent through the emergency
+lane: an automatic Mathlib bump is withdrawn at its time cap, progress or not ("Automatic bump time cap" below).
 
 ## Repair
 
@@ -385,6 +386,32 @@ service's environment (`~/.config/tauceti-queue/environment`) at a mode-0600 JSO
 entry completes as `notifier-unconfigured` and only the status alert remains; a file that cannot be
 read is itself reported as an alert.
 
+## Automatic bump time cap
+
+An automatic Mathlib bump ([operations.md](operations.md), "Automatic Mathlib bumps") is the
+controller's own emergency request, so the controller also bounds it. If it has not landed
+`bump_auto_max_seconds` (4 hours) after the controller requested the emergency lane, the next pass
+withdraws it exactly as `gerat emergency-` and then `gerat r-` would, with actor
+`controller:bump-auto`: `cancel_emergency` ends the emergency batch (its tasks superseded, claims
+released, runs cancelled; the evicted head becomes the head again), then the approval is withdrawn,
+taking the PR out of any batch it was returned to. The cap is measured from the request, so time
+spent waiting for the running head (with `emergency_evict` off) counts. A batch that is already
+landing (a passed attempt or a pending promotion) is left to land. The withdrawal is recorded first
+(`bump-auto-time-cap` in the journal, `withdrawing` in `state:bump_auto`), so a pass cut short is
+finished by the next one.
+
+The repair work is kept: the batch ref (`refs/tauceti-queue/batches/<id>/v<version>`) and the repair
+tasks' retained submissions, which the queue does not delete. The controller then:
+
+- sets `bump_auto_blocked`, so no automatic bump starts until an admin sets it back to `false`;
+- records one `bump-auto-withdrawn` escalation (status alert and direct message) naming the PR, the
+  start time and the kept refs; `status.alerts` also says that automatic bumps are paused;
+- posts one `:robot:` comment on the PR with the same facts and how to resume.
+
+An automatic attempt that ends without landing some other way after its batch held the head, or
+whose emergency request was withdrawn while its approval stood, also sets the block, with a
+`bump-auto-ended` or `bump-auto-emergency-withdrawn` escalation.
+
 ## Stuck PR heads
 
 The hourly CI recovery pass on the queue host (TauCetiTools `services/ci-recovery`) writes the open
@@ -420,3 +447,5 @@ that report (`tauceti_queue/stuck_heads.py`):
 | `stalled_head_eject_releases` | `6` | releases or rejected results of an emergency head's open repair task, since its last adopted result or checkpoint, that eject the head; 0: off |
 | `stalled_head_eject_seconds` | `10800` | time without an adopted result or checkpoint, with at least 3 releases or rejected results, that ejects an emergency head; 0: off |
 | `stalled_head_eject_ordinary` | `false` | apply those two rules to an ordinary head too ("Pulling a stalled ordinary head"); `false`: ordinary heads are only reported, and `gerat eject` pulls their blocking PR by hand |
+| `bump_auto_max_seconds` | `14400` | how long an automatic Mathlib bump may take, from its emergency request, before it is withdrawn |
+| `bump_auto_blocked` | `false` | set by the controller after an automatic bump is withdrawn or ends without landing after holding the head; no automatic bump starts until it is `false` again |

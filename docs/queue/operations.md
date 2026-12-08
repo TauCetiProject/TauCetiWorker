@@ -1106,6 +1106,13 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `stalled_head_eject_ordinary` | `false` | `true` or `false`; apply the two rules above to an ordinary head: pull the member its stalled task names, else requeue the batch once ([escalation.md](escalation.md), "Pulling a stalled ordinary head") |
 | `emergency_enabled` | `false` | `true` or `false`; accept `bors emergency` requests (below, after Rebuilding the head) |
 | `emergency_evict` | `false` | `true` or `false`; let the emergency batch take the head from a running head that is neither about to land nor publishing its final oleans |
+| `bump_auto_emergency` | `false` | `true` or `false`; land the open Mathlib bump PR through the emergency lane on its own (below, "Automatic Mathlib bumps") |
+| `bump_auto_toolchain` | `false` | `true` or `false`; also land a bump that moves `lean-toolchain`; `false` lands Mathlib-only bumps |
+| `bump_auto_window_start_hour` | `14` | integer, UTC hour from which an automatic bump may start (14 UTC is 01:00 AEDT) |
+| `bump_auto_window_end_hour` | `18` | integer, UTC hour from which none may start; a window may wrap past midnight, and start = end is never |
+| `bump_auto_min_gap_seconds` | `144000` | integer, at least 0; how long after the previous automatic bump ended the next may start (40 hours) |
+| `bump_auto_max_seconds` | `14400` | integer; an automatic bump not landed this long after it started is withdrawn; 0 starts none |
+| `bump_auto_blocked` | `false` | `true` or `false`; set by the controller when an automatic bump is withdrawn or ends without landing after holding the head; while `true` none starts. Set it back to `false` to resume |
 | `forgejo_placement_enabled` | `true` | `true` or `false`; `false` keeps waiting Forgejo inputs out of insertion while Forgejo is unavailable ([mixed-sources.md](mixed-sources.md), "Landing GitHub work while Forgejo is unavailable") |
 | `forgejo_recent_listing` | `true` | `true` or `false`; between full Forgejo listings, list the open Forgejo PRs updated since the last listing on every pass ([mixed-sources.md](mixed-sources.md)) |
 | `forgejo_recheck_seconds` | `21600` | integer, at least 0; a settled Forgejo PR whose listed facts are unchanged is evaluated again this long after its last attempt ([mixed-sources.md](mixed-sources.md)) |
@@ -1152,6 +1159,14 @@ diff guards the label does not lift (the new-file cap) pass; and, when a pin cha
 Apply the label after the final push, then post `bors r+`; any later push cancels the input. The
 decision records the approval as `large_refactor_approval`. Staging's build, audit, pin and scope
 checks still apply before anything lands.
+
+The controller's own automatic Mathlib bump ("Automatic Mathlib bumps") stands in for that admin
+label and `r+` on the bump App's PR. Intake keeps an approval of kind `bump_auto` only while the
+automatic bump's live record names that input and head, the PR is the bump App's, its changed paths
+include `lake-manifest.json` and nothing outside the mathematics prefix but the Lake pins
+(`lean-toolchain` only while `bump_auto_toolchain` is on), no diff guard failed, and the live
+`check-bump.sh` verdict passes. The decision records it as `bump_auto_approval`. Staging's checks
+still apply, including the review-size file cap (a pin bump is exempt only from the line caps).
 
 The existing approval-poll thread runs intake. Relevant authenticated webhooks persist dirty PRs
 in `admission_work` in the existing SQLite database before acknowledgment. Reads and git fetches
@@ -1466,6 +1481,86 @@ then, once the batch has ended, `gerat r-` on its PR, checking that each took ef
 work, then a report to Kim ([escalation.md](escalation.md), "Pulling a stalled head"). A stalled
 ordinary head is pulled at once the same way, with `gerat eject` on the blocking PR once the
 controller has that command and `gerat r-` until then.
+
+### Automatic Mathlib bumps
+
+TauCeti's `update.yml` keeps one Mathlib bump PR open (`bump-mathlib/<target>`, authored by the
+review App, `tauceti-review-bot[bot]`) while Fleet `bump` rounds repair it, and retargets it once its
+target is two days old. The PR practically never goes green against a `main` that lands a batch every
+hour or two, so bumps have landed only when an admin applied `large-refactor` and commented `gerat
+r+` and `gerat emergency`. With `bump_auto_emergency` on, the controller does that itself
+(`tauceti_queue/bump_auto.py`), at a quiet hour, about every two days.
+
+It starts an attempt only when all of these hold:
+
+- `bump_auto_emergency` and `emergency_enabled` are on, `bump_auto_blocked` is off, publication is on
+  and `bump_auto_max_seconds` is above 0;
+- the current UTC hour is in [`bump_auto_window_start_hour`, `bump_auto_window_end_hour`), by default
+  14:00 to 18:00 UTC (01:00 to 05:00 AEDT);
+- the previous automatic attempt ended at least `bump_auto_min_gap_seconds` (40 hours) ago, whatever
+  its outcome;
+- no emergency batch or emergency request exists;
+- the queue is not stalled: no inference hold, no head-progress alert, no stalled repair of the
+  head and no stalled-head ejection under way;
+- exactly one open PR by the review App (GitHub account type `Bot`) has its head on a
+  `bump-mathlib/` branch of TauCeti, and it targets `main`, is not a draft, is mergeable, carries
+  none of `keep`, `hold`, `wip`, `human`, `do-not-close`, `stacked-pr`, `on-hold` or a
+  `no_repair_labels` label, and is not already in the queue;
+- its own changes (merge base to head, read in the controller's clone) include `lake-manifest.json`
+  and nothing outside `TauCeti/` but the Lake pins, and include `lean-toolchain` only when
+  `bump_auto_toolchain` is on.
+
+The search for the PR (one GraphQL query, `author:app/tauceti-review-bot`) runs at most every five
+minutes while the other conditions hold. An attempt then:
+
+1. records itself (`state:bump_auto`, journal `bump-auto-start`);
+2. approves the exact head with evidence of kind `bump_auto` (actor `controller:bump-auto`).
+   Admission keeps that approval without a scoreboard or PR CI only while the record names this
+   input and head, the PR is the bump App's, its paths are as above and the live Mathlib-bump check
+   passes ("Primary admission"); otherwise the approval is withdrawn `review-unsafe`;
+3. requests the emergency lane (surface `bump-auto`), so the PR becomes the next head in a batch of
+   its own, with its own staging run and the queue's repair, as for an admin's `gerat emergency`;
+4. posts a `:robot:` comment on the PR saying what it did and why, journals `bump-auto-started`,
+   and sends the operator a direct message.
+
+A refusal at step 2 or 3 abandons the attempt (journal `bump-auto-abandoned`) with no gap and no
+block. Once requested, the attempt ends in one of these ways:
+
+- **It lands.** `status.bump_auto.last` records it; the next may start after the gap.
+- **The time cap.** If it has not landed `bump_auto_max_seconds` (4 hours) after it started, the
+  controller withdraws it as `gerat emergency-` and then `gerat r-` would: the emergency batch ends
+  (`emergency-ended`, actor `controller:bump-auto`), and the approval is withdrawn. A batch already
+  landing (a passed attempt or a pending promotion) is left to land. The batch ref and the repair
+  task's retained submissions are kept and named in the PR comment and the escalation. The
+  controller sets `bump_auto_blocked`.
+- **It is ended otherwise.** A push to the branch, `gerat r-`, `gerat emergency-` or the queue
+  ending the batch ends the attempt; any approval still standing is withdrawn, so the PR never
+  drifts into an ordinary batch. If its batch had held the head, or its emergency request was
+  withdrawn while the approval stood, the controller sets `bump_auto_blocked`. An attempt that ends
+  before its batch held the head (for example `conflicts-with-main` when the batch is built) only
+  waits for the gap.
+
+Every end except a landing posts a `:robot:` comment and an escalation (`bump-auto-withdrawn`,
+`bump-auto-ended`, `bump-auto-emergency-withdrawn`, `bump-auto-lost`), which is a status alert and a
+direct message when it sets the block; a landing is a direct message only. While
+`bump_auto_blocked` is on, `status.alerts` says so. Turning `bump_auto_emergency` off stops new
+attempts; one already in flight keeps its time cap.
+
+`status.bump_auto` shows the switches, the window, the attempt in flight (`active`, with `cap_at`
+and `held_at`), the last attempt (`last`) and why none is starting now (`waiting`).
+
+**Turning it on** (repository admins; the settings endpoint checks admin permission):
+
+```sh
+uv run tauceti-queue settings set bump_auto_emergency true
+```
+
+`emergency_enabled` must already be on (it is in production). To let it land toolchain bumps too:
+`uv run tauceti-queue settings set bump_auto_toolchain true`. **After a withdrawal**, look at the
+PR and the kept refs, then resume with `uv run tauceti-queue settings set bump_auto_blocked false`.
+To keep one bump PR out, label it `on-hold`; to stop altogether, set `bump_auto_emergency` to
+`false`, and withdraw an attempt in flight with `gerat emergency-` (the controller then withdraws the
+approval and blocks further attempts).
 
 ## Monitoring
 

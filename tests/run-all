@@ -206,6 +206,7 @@ RUN_STDLIB=(
   queue_commands.py
   queue_github_adapter.py
   queue_main_integration.py
+  queue_bump_auto.py
   queue_forgejo_pr_build.py
   queue_feeds.py
   queue_feed_scale.py
