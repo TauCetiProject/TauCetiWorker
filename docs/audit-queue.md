@@ -95,14 +95,22 @@ as it does for the target list.
 ## Declaration validity
 
 A confirmation stands only while the declarations it relied on say the same
-thing. With `--statements`, each TauCeti declaration a confirming assessment
+thing. With `--statements`, each piece of evidence is checked against its
+baseline: the confirming assessments of it at the latest library revision, by
+position on the `--content` history. A re-audit therefore replaces what earlier
+confirmations recorded, and a statement that changed and was then reconfirmed
+is not due again. Confirmations at revisions the history does not place are a
+baseline only while no confirmation of that evidence is placed; the state
+function counts no confirmation it cannot place, so such a record cannot reopen
+evidence a placed re-audit settled. Each TauCeti declaration the baseline
 recorded with a `statement_sha256` is looked up by name in the export: a missing
-name is `removed`, a different hash `changed`, and the evidence that assessment
-confirmed is due again as `declaration-changed`, checked at the export's
-`source_commit`. Mathlib declarations, and declarations recorded without a hash,
-are not checked. Validity is a list of providers (`Inputs.validity`); a second
-one, for a statement that is unchanged while what it rests on changed, would sit
-beside this one.
+name is `removed`, a different hash `changed`, and the evidence is due again as
+`declaration-changed`, checked at the export's `source_commit`. Mathlib
+declarations, and declarations recorded without a hash, are not checked; a
+baseline recording none leaves its evidence unchecked. Validity is a list of
+providers (`Inputs.validity`), each given the section, its assessments and the
+revision positions; a second one, for a statement that is unchanged while what
+it rests on changed, would sit beside this one.
 
 ## Fingerprint classifications
 

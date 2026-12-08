@@ -341,10 +341,11 @@ def _marker_rows(section: Section, landings: Iterable[dict], base: str) -> list[
 
 # --- declaration validity --------------------------------------------------------------------------
 
-# A provider answers, for one section's assessments, whether the declarations each piece of evidence
-# was judged by still say the same thing: evidence fact rows `{kind, ref, validity, checked_at}`,
-# validity `current`, `changed` or `removed`, checked at the revision `checked_at`.
-ValidityProvider = Callable[[Section, list[dict]], list[dict]]
+# A provider answers, for one section's assessments and the library's revision positions, whether
+# the declarations each piece of evidence was judged by still say the same thing: evidence fact rows
+# `{kind, ref, validity, checked_at}`, validity `current`, `changed` or `removed`, checked at the
+# revision `checked_at`.
+ValidityProvider = Callable[[Section, list[dict], dict[str, int]], list[dict]]
 
 
 @dataclass(frozen=True)
@@ -375,44 +376,57 @@ def read_statements(path: Path) -> Statements:
     return Statements(commit, hashes)
 
 
+def baselines(confirming: list[dict], revisions: dict[str, int]) -> list[dict]:
+    """The confirmations of one piece of evidence that stand as its baseline: those no other one is
+    at a revision strictly after. A confirmation at a revision `revisions` does not place is one only
+    while none is placed, since the state counts no confirmation it cannot place."""
+    placed = [r for r in confirming if r["revision"] in revisions]
+    if not placed:
+        return confirming
+    last = max(revisions[r["revision"]] for r in placed)
+    return [r for r in placed if revisions[r["revision"]] == last]
+
+
 class StatementsValidity:
-    """Declaration validity from a statements export: each TauCeti declaration a confirming
-    assessment relied on, with the `statement_sha256` it recorded, is looked up by name. A name the
-    export lacks is `removed`, a different hash `changed`; the evidence the assessment confirmed takes
-    the worst finding among its declarations, checked at the export's `source_commit`."""
+    """Declaration validity from a statements export. Each piece of evidence is checked against its
+    baseline (`baselines`), the latest confirmations of it in library order, so a re-audit replaces
+    what earlier ones recorded: each TauCeti declaration a baseline relied on, with the
+    `statement_sha256` it recorded, is looked up by name. A name the export lacks is `removed`, a
+    different hash `changed`; the evidence takes the worst finding among its baseline's declarations,
+    checked at the export's `source_commit`."""
 
     def __init__(self, statements: Statements):
         self.statements = statements
 
-    def __call__(self, section: Section, assessments: list[dict]) -> list[dict]:
-        rows = []
+    def _validity(self, record: dict) -> str | None:
+        relied = [
+            d
+            for d in record.get("declarations") or []
+            if isinstance(d, dict) and d.get("in") == "TauCeti" and isinstance(d.get("statement_sha256"), str)
+        ]
+        if not relied:
+            return None
+        found = [self.statements.hashes.get(d["name"]) for d in relied]
+        if any(h is None for h in found):
+            return "removed"
+        if any(h != d["statement_sha256"] for h, d in zip(found, relied, strict=True)):
+            return "changed"
+        return "current"
+
+    def __call__(self, section: Section, assessments: list[dict], revisions: dict[str, int]) -> list[dict]:
+        confirming: dict[tuple, list[dict]] = {}
         for record in assessments:
             if record.get("verdict") != "confirms":
                 continue
-            relied = [
-                d
-                for d in record.get("declarations") or []
-                if isinstance(d, dict) and d.get("in") == "TauCeti" and isinstance(d.get("statement_sha256"), str)
-            ]
-            if not relied:
-                continue
-            found = [self.statements.hashes.get(d["name"]) for d in relied]
-            if any(h is None for h in found):
-                validity = "removed"
-            elif any(h != d["statement_sha256"] for h, d in zip(found, relied, strict=True)):
-                validity = "changed"
-            else:
-                validity = "current"
             for e in record["evidence"]:
                 if isinstance(e, dict):
-                    rows.append(
-                        {
-                            "kind": e.get("kind"),
-                            "ref": e.get("ref"),
-                            "validity": validity,
-                            "checked_at": self.statements.commit,
-                        }
-                    )
+                    confirming.setdefault((e.get("kind"), e.get("ref")), []).append(record)
+        rows = []
+        for (kind, ref), records in confirming.items():
+            for record in baselines(records, revisions):
+                validity = self._validity(record)
+                if validity is not None:
+                    rows.append({"kind": kind, "ref": ref, "validity": validity, "checked_at": self.statements.commit})
         return rows
 
 
@@ -507,7 +521,7 @@ def gather(section: Section, inputs: Inputs) -> Gathered:
 
     own = _for_section(inputs.assessments, section)
     for provider in inputs.validity:
-        facts += provider(section, own)
+        facts += provider(section, own, inputs.revisions)
     records = {
         "markers": markers,
         "credit_chains": chains,
