@@ -28,7 +28,7 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--roadmap-extra-identities LOGIN[,LOGIN...]` | Extra GitHub logins, beyond your `gh auth` identity, whose claimed intentions the worker treats as its own (won't avoid). |
 | `--ignore-claims` | Don't avoid targets others have claimed on the intentions board (claim-respect is on by default). |
 | `--progress-strategy threshold` | How progress rounds find a report to write. Unset, the pinned TauCetiProgress's project-wide `due` check and default plan apply. `threshold` plans per roadmap on a timer of the worker's own. See [progress report strategy](#progress-report-strategy). |
-| `--progress-max-open N` | Under `--progress-strategy threshold`, plan no new report while `N` progress reports of this account are open in the roadmap repository (default 2). |
+| `--progress-max-open N` | Under `--progress-strategy threshold`, plan no new report while `N` progress reports of this account are open in the roadmap repository or being written (default 2). |
 | `--progress-skip AREA[,AREA...]` | Roadmap areas progress rounds never report on, under either strategy. |
 | `--auto-refresh` | Renew this worker's Claude access token when it expires, instead of reporting Claude unavailable until a human runs `claude` again. Off by default, and only safe when nothing else uses the same credential file — the refresh token is single-use, so the rotation logs out an interactive `claude`, a second refresher, or a copy of the credential elsewhere. Codex has its own opt-in, `TAUCETI_CODEX_AUTO_REFRESH`. See [quota and pacing](quota.md). |
 | `--ignore-quota` | Ignore soft pacing for an explicit `--agent codex\|claude\|agy`; unreadable usage and provider hard limits still stop the round. Kiro and OpenRouter agents do not use the subscription pacer. |
@@ -439,7 +439,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
 | `TAUCETI_PROGRESS_STRATEGY` | _(unset)_ | `threshold`, for `--progress-strategy`. |
-| `TAUCETI_PROGRESS_MAX_OPEN` | `2` | Open progress reports of this account at which a `threshold` worker stops planning, for `--progress-max-open`. |
+| `TAUCETI_PROGRESS_MAX_OPEN` | `2` | Progress reports of this account, open or being written, at which a `threshold` worker stops planning, for `--progress-max-open`. |
 | `TAUCETI_PROGRESS_SKIP` | _(unset)_ | Comma-separated roadmap areas never reported on, for `--progress-skip`. |
 | `TAUCETI_ROADMAP_REPORT_LABEL` | _(unset)_ | Label of the open library issue, on the round's own forge (GitHub or Forgejo), that collects [roadmap reports](roadmap-reports.md) from authoring rounds that open no PR. A short plain name (letters, digits, `.`, `_`, `:`, `-`; at most 50 characters); unset, empty or anything else, the prompt does not mention it and nothing is posted. |
 | `TAUCETI_FORGEJO_CLAIM_REPO` | per content repository | Testing override (`owner/name`) for where native Forgejo leases, review and branch, live; read by TauCetiTools, so the review engine follows it too. By default leases on TauCetiProject/TauCeti pull requests live in TauCetiProject/tauceti-claims on the same Forgejo, and other content repositories lease in themselves; naming the content repository keeps leases there. Leases elsewhere do not exclude each other, so production leaves it unset. A malformed value, or a lease repository that cannot be read, makes leases unavailable rather than moving them. |
@@ -557,9 +557,12 @@ at least ten minutes and at most `TAUCETI_PROGRESS_POLL` seconds (new merges can
 qualify sooner than the table could know). The plan reads closed pull requests through the same
 host-wide label cache as the default plan.
 
-Before planning, a `threshold` round counts the open pull requests of its GitHub account in the
-roadmap repository whose head branch starts with `progress/`. At `--progress-max-open` (default 2)
-it plans nothing and looks again ten minutes later; the suppression reason names the open reports.
+Before planning, a `threshold` round counts its GitHub account's reports: the open pull requests
+in the roadmap repository whose head branch starts with `progress/`, and the reports the account's
+other rounds are writing, which hold `progress-report/<roadmap>` claims naming the account (a round
+renews its claim while the report is written). A report that is open and still claimed counts once.
+At `--progress-max-open` (default 2) it plans nothing and looks again ten minutes later; the
+suppression reason names the reports. When either listing fails it also plans nothing.
 The worker does nothing to a report once it is open, so one the merge gate never lands holds its
 place until someone closes it.
 A report that was already written and is waiting to be published is published regardless. A

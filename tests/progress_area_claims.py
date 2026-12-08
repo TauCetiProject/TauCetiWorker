@@ -38,7 +38,7 @@ class Scripted:
             return subprocess.CompletedProcess(argv, 0)  # the roadmap clone's fetch
         self.calls.append((sub, key))
         if sub == "list":
-            return subprocess.CompletedProcess(argv, 0, self.listing, "")
+            return subprocess.CompletedProcess(argv, self.verdicts.get("list", 0), self.listing, "")
         verdict = self.verdicts.get((sub, key), 0)
         if isinstance(verdict, list):  # one verdict per call, then 0
             verdict = verdict.pop(0) if verdict else 0
@@ -110,7 +110,11 @@ class ExchangeTests(unittest.TestCase):
             claim.narrow("Alpha")
             return 7
 
-        with patch.object(wu.subprocess, "run", side_effect=script), patch.object(wu, "_do_progress_inner", inner):
+        with (
+            patch.object(wu.subprocess, "run", side_effect=script),
+            patch.object(wu, "_do_progress_inner", inner),
+            patch.object(wu, "me", return_value="author"),
+        ):
             self.assertEqual(wu._do_progress_claimed(None, None), 7)
         self.assertEqual(
             script.calls,
@@ -121,6 +125,50 @@ class ExchangeTests(unittest.TestCase):
                 ("release", "progress-report/Alpha"),
             ],
         )
+
+    def test_the_rounds_leases_name_its_account(self):
+        self.assertTrue(wu._ProgressClaim("Author").env["TAUCETI_WORKER_ID"].endswith("@author"))
+        self.assertNotIn("@", wu._ProgressClaim().env["TAUCETI_WORKER_ID"])
+
+    def test_reports_being_written_by_this_account(self):
+        live, old = 2**40, 5
+        listing = "".join(
+            f"{key}\t{json.dumps({'owner': owner, 'expires_at': expires})}\n"
+            for key, owner, expires in (
+                ("progress-report/Alpha", "worker1.1@author", live),
+                ("progress-report/Beta", "worker1.2@author", old),
+                ("progress-report/Gamma", "worker1.3@peer", live),
+                ("progress-report/Delta", "worker1.4", live),
+                ("progress-report/Mine", "worker1.5@author", live),
+                ("branch/7", "worker1.6@author", live),
+            )
+        )
+        script = Scripted(listing=listing)
+        with patch.object(wu.subprocess, "run", side_effect=script):
+            claim = wu._ProgressClaim("author")
+            claim.held.append("progress-report/Mine")
+            self.assertEqual(claim.written_by_account(), ["Alpha"])
+            self.assertEqual(claim.written_elsewhere(), ["Alpha", "Delta", "Gamma"])
+            self.assertIsNone(wu._ProgressClaim().written_by_account(), "a round without an account")
+            script.listing += "progress-report/Epsilon\t\n"  # a lease whose body could not be fetched
+            self.assertIsNone(claim.written_by_account())
+            self.assertEqual(claim.written_elsewhere(), ["Alpha", "Delta", "Gamma"])
+            script.verdicts["list"] = 2
+            self.assertIsNone(claim.written_by_account())
+            self.assertEqual(claim.written_elsewhere(), [])
+
+    def test_held_leases_are_renewed_while_the_report_is_written(self):
+        claim, script = self.choosing()
+        claim.narrow("Alpha")
+        script.calls.clear()
+        with patch.object(wu, "CLAIM_TTL_S", 0.15):
+            with claim.renewing():
+                time.sleep(0.2)
+            renewed = len(script.calls)
+            time.sleep(0.1)
+        self.assertGreaterEqual(renewed, 2)
+        self.assertEqual(set(script.calls), {("renew", "progress-report/Alpha")})
+        self.assertEqual(len(script.calls), renewed, "no renewal once the writer is done")
 
 
 class PlanTests(unittest.TestCase):

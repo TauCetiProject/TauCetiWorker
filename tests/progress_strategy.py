@@ -34,6 +34,7 @@ from tauceti_worker.constants import (
 from tauceti_worker.github import GitHubError
 from tauceti_worker.survey import progress_due
 
+REAL_RUN = subprocess.run
 SHA = "b" * 40
 PLAN = {
     "roadmap": "Area",
@@ -79,6 +80,7 @@ class ProgressStrategyTests(unittest.TestCase):
             os.environ.pop(name, None)
         self.plans, self.open_reports, self.listings = [], [], 0
         self.plan_result = lambda args: self.wrote(args)
+        self.while_writing, self.on_publish = None, None
 
     def wrote(self, args):
         Path(args[args.index("--out") + 1]).write_text(json.dumps(PLAN))
@@ -115,8 +117,9 @@ class ProgressStrategyTests(unittest.TestCase):
                 stack.enter_context(patch("tauceti_worker.survey.time.time", return_value=at))
             return (*progress_due(self.cfg, self.counters), tool.call_count)
 
-    def round(self, *, retained=None, listing=None, apply=0):
-        """One `_do_progress_inner`, with GitHub, git, the tool and the writer stubbed."""
+    def round(self, *, retained=None, listing=None, apply=0, worker=None, claimed=False):
+        """One `_do_progress_inner`, with GitHub, git, the tool and the writer stubbed; `claimed`,
+        the whole `do_progress` with its host lock and the real claim.sh."""
 
         def pr_list(_self, fields, *, author=None, state="open", limit=200):
             self.listings += 1
@@ -126,6 +129,8 @@ class ProgressStrategyTests(unittest.TestCase):
             return self.open_reports[:limit]
 
         def execute(args, **kwargs):
+            if args[0] == wu.CLAIM_SH:
+                return REAL_RUN(args, **kwargs)
             if args[0] == "git":
                 return subprocess.CompletedProcess(args, 0, "", "")
             if args[1] in ("plan", "facts"):
@@ -133,6 +138,8 @@ class ProgressStrategyTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, "writer prompt", "")
 
         def writer(directory, *_args, **_kwargs):
+            if self.while_writing:
+                self.while_writing()
             (Path(directory) / "status-body.md").write_text("status")
             (Path(directory) / "section-body.md").write_text("section")
             return 0
@@ -148,12 +155,17 @@ class ProgressStrategyTests(unittest.TestCase):
                 (wu, "me", "fixture"),
             ):
                 stack.enter_context(patch.object(obj, attr, return_value=value))
-            self.applied = stack.enter_context(patch.object(wu, "_apply_prepared_progress", return_value=apply))
+            self.applied = stack.enter_context(
+                patch.object(wu, "_apply_prepared_progress", side_effect=self.on_publish, return_value=apply)
+            )
             stack.enter_context(patch.object(wu.GitHub, "pr_list", pr_list))
             stack.enter_context(patch.object(wu, "progress_argv", side_effect=lambda _state, *args: ["tool", *args]))
             stack.enter_context(patch.object(wu.subprocess, "run", side_effect=execute))
             stack.enter_context(patch.object(wu, "run_agent_host", side_effect=writer))
-            return wu._do_progress_inner(self.worker, SimpleNamespace(agent_name="fixture", work_model="fixture"))
+            opts = SimpleNamespace(agent_name="fixture", work_model="fixture")
+            if claimed:
+                return wu.do_progress(worker or self.worker, None, None, opts, None)
+            return wu._do_progress_inner(worker or self.worker, opts)
 
     # ------------------------------------------------------------------ unset
 
@@ -354,6 +366,79 @@ class ProgressStrategyTests(unittest.TestCase):
         self.assertEqual(self.round(retained={"actor": "fixture", "attempts": 1}), 0)
         self.assertEqual((self.plans, self.listings), ([], 0))
         self.applied.assert_called_once()
+
+    # ------------------------------------------------------------------ threshold: hosts sharing a namespace
+
+    def on_host(self, name):
+        """The settings of a worker on host `name`: the same worker id everywhere, a host lock and a
+        claim scratch repository of its own, one claim namespace (a local bare repository)."""
+        remote = self.root / "claims.git"
+        if not remote.exists():
+            subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        os.environ.update(
+            TAUCETI_WORKER_ID="worker1",
+            TAUCETI_PROGRESS_HOST_DIR=str(self.root / name / "progress-host"),
+            CLAIM_REPO="fixture/claims",
+            CLAIM_GITDIR_BASE=str(self.root / name / "claims"),
+            GIT_CONFIG_COUNT="1",
+            GIT_CONFIG_KEY_0=f"url.file://{remote}.insteadOf",
+            GIT_CONFIG_VALUE_0="https://github.com/fixture/claims",
+        )
+
+    def host_worker(self, name):
+        values = {}
+        state = self.root / name / "state"
+        return SimpleNamespace(
+            cfg=SimpleNamespace(state=state, logdir=state / "logs", checkout=state / "code"),
+            counters=SimpleNamespace(
+                read=lambda key: values.get(key, 0),
+                write=lambda key, value: values.__setitem__(key, value),
+                incr=lambda key: values.__setitem__(key, values.get(key, 0) + 1),
+            ),
+        )
+
+    def test_threshold_counts_reports_another_host_is_writing(self):
+        os.environ["TAUCETI_PROGRESS_STRATEGY"] = "threshold"
+        self.on_host("peers")
+        for owner, area in (("worker1.0@someone-else", "Beta"), ("worker9.1", "Delta")):
+            # Another account's report, and one whose round does not name its account: neither counts.
+            env = {**os.environ, "TAUCETI_WORKER_ID": owner}
+            subprocess.run([wu.CLAIM_SH, "acquire", f"progress-report/{area}", "600"], env=env, check=True)
+        self.open_reports = [{"number": 5, "headRefName": "progress/aaaaaaa-bbbbbbb/Gamma"}]
+        host_b, seen_by_b = self.host_worker("b"), []
+
+        def round_on_b():
+            self.while_writing = self.on_publish = None
+            self.on_host("b")
+            self.assertIsNone(self.round(worker=host_b, claimed=True))
+            seen_by_b.append(progress_due(host_b.cfg, host_b.counters)[1])
+            self.on_host("a")
+
+        def publish(*_args):
+            self.open_reports.append({"number": 6, "headRefName": "progress/ccccccc-ddddddd/Area"})
+            round_on_b()  # A's report is open and A still holds Area's claim
+            return 0
+
+        # Host A plans Area, then host B's round runs while A writes, and again once A's report is open.
+        self.on_host("a")
+        self.while_writing, self.on_publish = round_on_b, publish
+        self.assertEqual(self.round(claimed=True), 0)
+        self.assertEqual(len(self.plans), 1, "host B planned nothing")
+        self.assertIn("1 report(s) of this account open (#5) and 1 being written (Area), the limit is 2", seen_by_b[0])
+        self.assertIn("2 report(s) of this account open (#5, #6), the limit is 2;", seen_by_b[1])
+
+        os.environ["TAUCETI_PROGRESS_MAX_OPEN"] = "3"
+        self.on_host("b")
+        self.assertEqual(self.round(worker=host_b, claimed=True), 0)
+        self.assertEqual(len(self.plans), 2)
+
+    def test_threshold_does_not_plan_while_reports_being_written_are_unknown(self):
+        os.environ["TAUCETI_PROGRESS_STRATEGY"] = "threshold"
+        claim = SimpleNamespace(written_by_account=lambda: None)
+        with patch.object(wu.GitHub, "pr_list", return_value=[]), patch.object(wu, "me", return_value="fixture"):
+            reason = wu._progress_reports_held(self.worker, claim)
+        self.assertIn("could not count the reports this account is writing", reason or "")
+        self.assertIn("could not count the reports this account is writing", self.due()[1])
 
     # ------------------------------------------------------------------ a revision without the flags
 

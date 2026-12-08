@@ -14,6 +14,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -3248,10 +3249,14 @@ class _ProgressClaim:
     """The leases a progress round holds: `progress` whenever `plan` chooses a roadmap, and
     `progress-report/<roadmap>` from then on, so the next worker can choose while this one writes."""
 
-    def __init__(self):
+    def __init__(self, account: str = ""):
         # claim.sh lets equal owner strings renew and delete each other's leases, and a worker id
         # (`worker1`) is unique only on its host: the round owns its leases under a token of its own.
+        # The account after `@` is how a threshold round finds its account's reports being written.
         owner = f"{os.environ.get('TAUCETI_WORKER_ID') or socket.gethostname()}.{uuid.uuid4().hex}"
+        self.account = account.lower()
+        if self.account:
+            owner += "@" + self.account
         self.env = {**os.environ, "CLAIM_REPO": claims_repo(), "TAUCETI_WORKER_ID": owner}
         self.held = []
 
@@ -3288,33 +3293,70 @@ class _ProgressClaim:
             self.release(keep=key)
         return rc
 
-    def written_elsewhere(self) -> list[str]:
-        """The roadmaps other workers hold an unexpired report lease on; none when the listing fails."""
+    @contextlib.contextmanager
+    def renewing(self):
+        """Renew the held leases every third of their term while the body runs."""
+        stop = threading.Event()
+
+        def renew():
+            while not stop.wait(CLAIM_TTL_S / 3):
+                self.renew()
+
+        thread = threading.Thread(target=renew, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+
+    def _report_leases(self) -> list[tuple[str, dict | None]] | None:
+        """Each report lease other than this round's, with its body (None if unreadable); None when
+        the namespace cannot be listed."""
         try:
             listing = self._run("list", "--full", PROGRESS_REPORT_CLAIMS, text=True, timeout=60)
         except (OSError, subprocess.SubprocessError):
-            return []
+            return None
         if listing.returncode or not isinstance(listing.stdout, str):
-            return []
-        areas, now = set(), time.time()
+            return None
+        leases = []
         for line in listing.stdout.splitlines():
-            key, _, lease = line.partition("\t")
-            try:
-                expires = json.loads(lease).get("expires_at")
-            except (ValueError, AttributeError):
+            key, _, body = line.partition("\t")
+            if key in self.held or not key.startswith(PROGRESS_REPORT_CLAIMS + "/"):
                 continue
-            if (
-                key not in self.held
-                and key.startswith(PROGRESS_REPORT_CLAIMS + "/")
-                and type(expires) is int
-                and expires > now
-            ):
-                areas.add(key[len(PROGRESS_REPORT_CLAIMS) + 1 :])
+            try:
+                lease = json.loads(body)
+            except ValueError:
+                lease = None
+            leases.append((key[len(PROGRESS_REPORT_CLAIMS) + 1 :], lease if isinstance(lease, dict) else None))
+        return leases
+
+    @staticmethod
+    def _live(lease: dict) -> bool:
+        expires = lease.get("expires_at")
+        return type(expires) is int and expires > time.time()
+
+    def written_elsewhere(self) -> list[str]:
+        """The roadmaps other workers hold an unexpired report lease on; none when the listing fails."""
+        return sorted({area for area, lease in self._report_leases() or () if lease and self._live(lease)})
+
+    def written_by_account(self) -> list[str] | None:
+        """The roadmaps this round's account is writing reports on in other rounds; None when that
+        cannot be known: the namespace cannot be listed, a lease in it cannot be read, or the round
+        has no account."""
+        leases = self._report_leases()
+        if leases is None or not self.account or any(lease is None for _, lease in leases):
+            return None
+        areas = set()
+        for area, lease in leases:
+            _, at, account = str(lease.get("owner") or "").rpartition("@")
+            if at and account == self.account and self._live(lease):
+                areas.add(area)
         return sorted(areas)
 
 
 def _do_progress_claimed(w, opts) -> int | None:
-    claim = _ProgressClaim()
+    claim = _ProgressClaim(me())
     rc_claim = claim.acquire("progress")
     if rc_claim == 1:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
@@ -3476,12 +3518,16 @@ def _progress_documentation_wait(w, reason, *, recovery=False):
 PROGRESS_REPORT_SCAN = 1000
 
 
-def _progress_reports_held(w) -> str | None:
-    """Why the threshold strategy may not plan a report now, or None: the account's open reports
-    in the roadmap repository have reached progress_max_open, or could not be counted."""
+def _progress_reports_held(w, claim=None) -> str | None:
+    """Why the threshold strategy may not plan a report now, or None: the account's reports open in
+    the roadmap repository or being written under its report claims have reached progress_max_open,
+    or could not be counted."""
     from .github_transport import read_context
 
     limit = progress_max_open()
+    # Claims before pull requests: a round that opens its report and then releases its claim between
+    # the two listings is seen by one of them only in this order.
+    writing = claim.written_by_account() if claim else []
     try:
         # A state mirror or cached listing can predate a report this account opened moments ago.
         with read_context(fresh=True, direct=True, retry=False):
@@ -3489,19 +3535,28 @@ def _progress_reports_held(w) -> str | None:
     except GitHubError as exc:
         reason = f"could not count this account's open reports ({one_line(str(exc), 120)})"
     else:
-        held = sorted(r["number"] for r in rows if str(r.get("headRefName") or "").startswith("progress/"))
+        reports = {r["number"]: str(r.get("headRefName") or "") for r in rows}
+        reports = {n: head for n, head in reports.items() if head.startswith("progress/")}
+        held = sorted(reports)
         if len(rows) >= PROGRESS_REPORT_SCAN:
             reason = (
                 f"could not count this account's open reports (more than {PROGRESS_REPORT_SCAN} "
                 "open pull requests in the roadmap repository)"
             )
-        elif len(held) < limit:
-            return None
+        elif writing is None:
+            reason = "could not count the reports this account is writing (its report claims could not be listed)"
         else:
-            reason = (
-                f"{len(held)} report(s) of this account open ({', '.join(f'#{n}' for n in held)}), "
-                f"the limit is {limit}; waiting for one to land or close"
-            )
+            # `progress/<from7>-<to7>/<roadmap>`: a report opened since its claim was listed counts once.
+            writing = [area for area in writing if area not in {h.rpartition("/")[2] for h in reports.values()}]
+            if len(held) + len(writing) < limit:
+                return None
+            counted = [
+                f"{len(held)} report(s) of this account open"
+                + (f" ({', '.join(f'#{n}' for n in held)})" if held else "")
+            ]
+            if writing:
+                counted.append(f"{len(writing)} being written ({', '.join(writing)})")
+            reason = f"{' and '.join(counted)}, the limit is {limit}; waiting for one to land or close"
     progress_poll_wait(w.cfg, w.counters, PROGRESS_TTL, reason)
     return reason
 
@@ -3774,7 +3829,7 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
         if isinstance(area, str) and not _progress_narrow_claim(claim, area):
             return None
         retained = publication.defer(w.cfg, retained)
-    elif progress_strategy() == "threshold" and (held := _progress_reports_held(w)):
+    elif progress_strategy() == "threshold" and (held := _progress_reports_held(w, claim)):
         log(f"progress: {held}")
         return None
     # Reserve separate mechanical spacing before checkout and every fallible preparation step.
@@ -3955,7 +4010,9 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
     )
     w.counters.write("progress-mechanical-retry-at", 0)
     w.counters.write("progress-attempt-ts", int(time.time()))
-    rc = run_agent_host(writing, prompt, opts.work_model, w.cfg.logdir, quota_cfg=w.cfg)
+    # The roadmap's lease is also this report's place under progress_max_open, however long it takes.
+    with claim.renewing() if claim else contextlib.nullcontext():
+        rc = run_agent_host(writing, prompt, opts.work_model, w.cfg.logdir, quota_cfg=w.cfg)
     if rc != 0:
         from .claude_api import blocked_failure
 

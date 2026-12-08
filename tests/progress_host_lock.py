@@ -23,9 +23,12 @@ class HostLockTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.host = Path(tmp.name) / "progress-host"
-        env = patch.dict(os.environ, {"TAUCETI_PROGRESS_HOST_DIR": str(self.host)})
-        env.start()
-        self.addCleanup(env.stop)
+        for stub in (
+            patch.dict(os.environ, {"TAUCETI_PROGRESS_HOST_DIR": str(self.host)}),
+            patch.object(wu, "me", return_value="author"),
+        ):
+            stub.start()
+            self.addCleanup(stub.stop)
 
     def test_second_worker_skips_without_touching_the_claim(self):
         held = wu._progress_host_lock()
