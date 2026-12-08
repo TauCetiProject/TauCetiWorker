@@ -402,6 +402,10 @@ class FakeGitHub:
                     # The `sandboxed-build` runner died before its report step: the finalizer posts this.
                     run.conclusion = "failure"
                     post("build", "failure", "sandboxed merge-group build did not complete")
+                elif run.verdict == "identity-cut-off":
+                    # "Resolve PR head" could not read the train identity: the report step posts this.
+                    run.conclusion = "failure"
+                    post("build", "failure", "build not run \u2014 tested H/B/T identity missing or invalid")
                 elif run.verdict == "cancel":
                     run.conclusion = "cancelled"
                 elif run.verdict == "no-status":

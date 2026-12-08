@@ -80,6 +80,11 @@ VERDICT_CONTEXTS = (BUILD_CONTEXT, "bump-guard", "scope")
 # before its report step ran. The report step always writes its own description, so this text is
 # never a verdict on the source; a bound failed status carrying it is infrastructure.
 INCOMPLETE_BUILD_DESCRIPTION = "sandboxed merge-group build did not complete"
+# The `build` description pr-build.yml's report step posts when the run never recorded the tested
+# H/B/T identity, for example when "Resolve PR head" could not read the queue's train identity feed
+# ("bors identity unavailable"). Nothing was built, so it is no verdict on the source either;
+# TauCetiTools' `self_tested.CUT_OFF_DESCRIPTION` treats the same text as a retryable cut-off.
+IDENTITY_CUT_OFF_DESCRIPTION = "build not run — tested H/B/T identity missing or invalid"
 LOG_GRACE_SECONDS = 600  # publication grace for a completed run's bound verdicts and failed-build log
 # A source-candidate run's GitHub job and step phases are read at most this often while it runs, and
 # once more when it completes; observation itself stays on `polling_interval_seconds`. Only the head's
@@ -11377,9 +11382,10 @@ class Controller:
                 self._reasons.append(f"head {head['id']}: run {run.run_id} failed, waiting for its log")
                 self.store.update("ci_attempts", {"id": attempt["id"], "outcome": OUTCOME_PENDING}, **values)
                 return
-            # The finalizer's "did not complete" status says the build produced no verdict at all.
+            # The finalizer's "did not complete" status says the build produced no verdict at all, and
+            # the identity cut-off says the build never ran.
             no_verdict = status.description.lower().startswith("infrastructure") or (
-                status.description == INCOMPLETE_BUILD_DESCRIPTION
+                status.description in (INCOMPLETE_BUILD_DESCRIPTION, IDENTITY_CUT_OFF_DESCRIPTION)
             )
             if no_verdict or (infrastructure and not source):
                 values.update(
