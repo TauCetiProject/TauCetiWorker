@@ -500,6 +500,7 @@ def gather(section: Section, inputs: Inputs) -> Gathered:
                 "fp": shown(pair.fp),
                 "fp_rule": pair.fp_rule,
                 "state": state.state,
+                **({} if state.window_spent is None else {"window_spent": state.window_spent}),
                 "credits": [
                     {
                         "id": c.record.oid,

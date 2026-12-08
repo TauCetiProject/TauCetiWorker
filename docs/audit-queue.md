@@ -32,7 +32,13 @@ Each section is judged by `effective` in TauCetiTools' `section_state`, from its
 target markers, credit chains (with their pair state now), assessments,
 classifications and the validity of the declarations its evidence was judged
 by; a section it calls due for audit becomes an entry, with its reason and the
-evidence behind that reason. The
+evidence behind that reason. Each credit chain carries `window_spent`
+(`credits.PairState.window_spent`, computed by `pair_state` from the same
+records and clock): whether some credit of the pair has ever been expired or
+unconfirmed, including one confirmed or withdrawn since, that is, whether its
+window ended while a credit had neither a withdrawal nor a confirmation by
+another account dated by then. A pair whose window is spent keeps a new live
+credit at an editorially equal text from holding the section again. The
 worker decides nothing about a section itself, so this branch needs a
 TauCetiTools checkout that has `tauceti_tools/section_state.py`.
 

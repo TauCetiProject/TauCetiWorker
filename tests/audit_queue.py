@@ -307,6 +307,65 @@ class Credits(Fixture):
             ("Alg.1.2", "unconfirmed-credit", [{"kind": "credit", "ref": oid}]),
         )
 
+    T0 = 1_765_000_000
+    EVIDENCE = {"declarations": [{"name": "Lib.thm", "in": "TauCeti"}], "coverage": "Lib.thm is the section."}
+
+    def credit(self, oid, pair, at, author="writer"):
+        data = cr.credit_record(pair, repository="org/lib", revision=R2, evidence=self.EVIDENCE, author=author, now=at)
+        return cr.Record(oid * 40, data)
+
+    def test_the_window_is_spent_once_any_credit_was_expired_or_unconfirmed(self):
+        pair = cr.Pair("Alg", "Alg.1.2", 1, FP)
+        a = self.credit("a", pair, self.T0)
+        end = a.data["expires_at"]
+
+        def spent(*others, now=end + 10):
+            return cr.pair_state(pair, [a, *others], now).window_spent
+
+        confirm_late = cr.Record("b" * 40, cr.confirmation_record(a.oid, "reader", now=end + 5))
+        confirm_early = cr.Record("b" * 40, cr.confirmation_record(a.oid, "reader", now=end - 5))
+        withdraw_early = cr.Record("c" * 40, cr.withdrawal_record(a.oid, "writer", "wrong", now=end - 5))
+        withdraw_late = cr.Record("c" * 40, cr.withdrawal_record(a.oid, "writer", "wrong", now=end + 5))
+        self.assertEqual(cr.pair_state(pair, [a, confirm_late], end + 10).state, "confirmed")
+        self.assertTrue(spent(confirm_late))
+        self.assertFalse(spent(confirm_early))
+        self.assertFalse(spent(withdraw_early))
+        self.assertTrue(spent(withdraw_late))
+        self.assertTrue(spent())
+        self.assertFalse(spent(now=end - 10))
+        # A confirmation by the credit's author does not count, so it settles nothing.
+        self.assertTrue(spent(cr.Record("b" * 40, cr.confirmation_record(a.oid, "writer", now=end - 5))))
+
+    def test_a_spent_window_at_an_editorially_equal_text_is_not_reopened_by_a_new_credit(self):
+        # At OLD, carried editorially to FP, a credit expired (B confirmed beside it, or A itself
+        # confirmed after expiring); the confirmed one is rejected at FP; a new live credit at FP
+        # must not hold the section for a second window.
+        old, new = cr.Pair("Alg", "Alg.1.2", 1, OLD), cr.Pair("Alg", "Alg.1.2", 1, FP)
+        a = self.credit("a", old, self.T0)
+        b = self.credit("b", old, self.T0 + 10)
+        late = a.data["expires_at"] + 5
+        now = a.data["expires_at"] + 100
+        c = self.credit("d", new, now - 50)
+        change = {"id": "c#section1", "key": "Alg.1.2", "kind": "editorial", "from_fp": OLD, "to_fp": FP, "fp_rule": 1}
+        section = next(s for s in self.chosen() if s.key == "Alg.1.2")
+        for name, confirmed in (("beside", b), ("itself", a)):
+            confirmation = cr.Record("c" * 40, cr.confirmation_record(confirmed.oid, "reader", now=late))
+            records = (a, b, confirmation) if confirmed is b else (a, confirmation)
+            ledger = {old: cr.Chain(confirmation.oid, records), new: cr.Chain(c.oid, (c,))}
+            self.write_assessments([assessment("a1", "Alg.1.2", "rejects", [("credit", confirmed.oid)])])
+            inputs = aq.Inputs(
+                now=now,
+                assessments=aq.read_assessments(self.roadmap),
+                classifications=[change],
+                ledger=ledger,
+                revisions=dict(POSITIONS),
+                base="main",
+            )
+            got = aq.gather(section, inputs)
+            spent = {chain["fp"]: chain["window_spent"] for chain in got.records["credit_chains"]}
+            self.assertEqual(spent, {OLD: True, FP: False}, name)
+            self.assertEqual(section_state.effective(section.spec(), got.records).status, "open", name)
+
     def test_an_unreadable_chain_is_named_and_the_readable_evidence_carried(self):
         pair = cr.Pair("Alg", "Alg.1.2", 1, FP)
         ledger = {pair: cr.Chain("f" * 40, (cr.Record("f" * 40, {"unreadable": "not JSON"}),))}

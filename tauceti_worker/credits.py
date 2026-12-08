@@ -310,6 +310,10 @@ class PairState:
     withdrawn   every credit was withdrawn: holds nothing
     malformed   a record of the chain cannot be read: hand the item to nobody, and do not count it
                 as done, until the chain is repaired
+
+    `window_spent` is whether some credit has ever been `expired` or `unconfirmed`, including one
+    confirmed or withdrawn since; None only when a credit dated after `now` makes the credits'
+    states disagree about whether the window has ended.
     """
 
     pair: Pair
@@ -317,6 +321,7 @@ class PairState:
     credits: tuple[CreditState, ...] = ()
     window_end: int | None = None
     problem: str = ""
+    window_spent: bool | None = False
 
     @property
     def holds(self) -> bool:
@@ -378,7 +383,22 @@ def pair_state(pair: Pair, records: Iterable[Record], now: float) -> PairState:
         (name for state, name in (("confirmed", "confirmed"), ("live", "live")) if state in found),
         "expired" if found & {"expired", "unconfirmed"} else "withdrawn",
     )
-    return PairState(pair, overall, tuple(states), window_end)
+    return PairState(pair, overall, tuple(states), window_end, window_spent=_window_spent(states, window_end, now))
+
+
+def _window_spent(states: list[CreditState], window_end: int, now: float) -> bool | None:
+    """Whether some credit was ever `expired` or `unconfirmed`: past the window, it had no
+    withdrawal or counting confirmation dated by the window's end or by its own creation if later."""
+    found = {s.state for s in states}
+    if found & {"expired", "unconfirmed"}:
+        return None if "live" in found else True
+    if now < window_end:
+        return False
+    for s in states:
+        settled = [r.data["at"] for r in (*s.withdrawn_by, *s.confirmed_by)]
+        if not settled or min(settled) > max(window_end, s.record.data["created_at"]):
+            return True
+    return False
 
 
 def states(ledger: dict[Pair, Chain], now: float | None = None) -> dict[Pair, PairState]:
