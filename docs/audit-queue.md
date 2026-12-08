@@ -1,0 +1,116 @@
+# Audit queue
+
+An audit is an assessment of one section of a [goal](target-lists.md#goals):
+an auditor compares the section's evidence (landed pull requests carrying its
+target marker, [credits](credits.md)) with the section's whole text and records
+a verdict in the roadmap's `ASSESSMENTS.md`. The audit queue says which sections
+need one, in the order to take them.
+
+```bash
+tauceti audits queue --roadmap ~/roadmap --goal PadicSimpson \
+    --claims ~/claims.git --landings landings.json \
+    --statements statements.json.gz --content ~/content --limit 30 --out queue.json
+```
+
+The command reads only the local inputs it is given and contacts no forge:
+
+| Input | What is read |
+| --- | --- |
+| `--roadmap DIR` | `TauCetiRoadmap/<Area>/ASSESSMENTS.md` and `Completed/<Area>/ASSESSMENTS.md` (assessments), `goals/fingerprint-changes/*.toml` (fingerprint classifications), and which roadmaps are archived |
+| `--lists DIR` | the checkout goals are read from, `goals/NAME-items.md` (default: `--roadmap`); `--goal NAME` (repeatable) or `--all-goals` |
+| `--claims DIR` | a local clone holding the credit refs, `refs/tauceti-credits/v1/*` (`git fetch <claims> '+refs/tauceti-credits/v1/*:refs/tauceti-credits/v1/*'`) |
+| `--landings FILE` | a `tauceti-target-landings/v1` file, below |
+| `--statements FILE` | a `tauceti-statements/v1` export, `statements.json.gz` |
+| `--content DIR` | a content checkout; library revisions are placed along the first-parent history of `--content-ref` (default `HEAD`) |
+
+An input left out is named on standard error, and the queue is computed without
+it. Items without a fingerprint and its rule are left out and named.
+
+## What makes a section due
+
+Each section is judged by `effective` in TauCetiTools' `section_state`, from its
+target markers, credit chains (with their pair state now), assessments,
+classifications and the validity of the declarations its evidence was judged
+by; a section it calls due for audit becomes an entry, with its reason. The
+worker decides nothing about a section itself, so this branch needs a
+TauCetiTools checkout that has `tauceti_tools/section_state.py`.
+
+An assessment settles what it covers: a section is not due again while an
+assessment of the same section, text and evidence exists at a library revision
+that holds all the material it cites. That rule is the state function's, through
+the assessments it is given; the assessment records are the queue's only memory.
+
+## The queue file
+
+```json
+{"schema": "tauceti-audit-queue/v1", "entries": [
+  {"key": "Alg.1.1", "fp": "302be7b1582b", "fp_rule": 1, "reason": "unreviewed-marker",
+   "evidence": [{"kind": "credit", "ref": "<credit record commit>"}, {"kind": "marker", "ref": "102"}],
+   "last_assessed": {"revision": "<library commit>", "id": "<assessment record id>"}}
+]}
+```
+
+- `fp` is the shown form, the first 12 hex digits, as lists, credits, markers
+  and assessment records carry it.
+- `evidence` is what an audit of the section can cite, in the form of
+  `audit plan --evidence KIND:REF`: its credits at the current fingerprint that
+  are not withdrawn, then its landed, verified, complete target markers; at most
+  20, one record's limit. For `conflicting-assessments` it starts with every
+  piece the section's confirming, rejecting and `incomplete` assessments name
+  (at its current text or one editorial changes carry to it), never cut, since
+  only an assessment naming all of them settles the dispute.
+- `last_assessed`, when the current text has an assessment, names the latest.
+- Order: by the reason's place in `section_state.REASONS`; within a reason, the
+  section whose evidence is oldest first (a credit's `created_at`, a landing's
+  `merged_at`; evidence of unknown age counts as oldest), so no section waits
+  behind newer ones forever; then by key. `--limit N` keeps the first N.
+
+## Target landings
+
+The worker learns that a pull request landed from its forge listings
+(`targets.verified_landings`). `audit_queue.landing_facts(rows, source)` turns
+those rows into landing rows with the same verification (a merged row is a
+landing; a queue closure is one when the source proves it), so a round can
+write them where the queue reads them:
+
+```json
+{"schema": "tauceti-target-landings/v1", "base": "main", "pulls": [
+  {"number": 102, "state": "MERGED", "baseRefName": "main", "body": "...", "verified": true,
+   "revision": "<landing commit>", "merged_at": 1765000000, "reviewer": "<login>"}
+], "revisions": {"<commit>": 1}}
+```
+
+`url`, `revision`, `merged_at` (seconds since the epoch) and `reviewer` (who
+compared the landing with the whole section) are optional, as is `revisions`,
+positions of library commits for a caller without a content checkout. A
+pull request's `partial:` clause in the goal's item makes its landing partial,
+as it does for the target list.
+
+## Declaration validity
+
+A confirmation stands only while the declarations it relied on say the same
+thing. With `--statements`, each TauCeti declaration a confirming assessment
+recorded with a `statement_sha256` is looked up by name in the export: a missing
+name is `removed`, a different hash `changed`, and the evidence that assessment
+confirmed is due again as `declaration-changed`, checked at the export's
+`source_commit`. Mathlib declarations, and declarations recorded without a hash,
+are not checked. Validity is a list of providers (`Inputs.validity`); a second
+one, for a statement that is unchanged while what it rests on changed, would sit
+beside this one.
+
+## Fingerprint classifications
+
+`[[section]]` entries are read as they are. A `[[roadmap]]` entry is bound to its
+set of changes by a digest alone, so the sections it covers cannot be read from
+it; the command names such entries on standard error and they classify nothing
+here.
+
+## Daily budget
+
+`TAUCETI_AUDITS_PER_DAY` (default 30; `0` turns audits off) bounds how many
+assessments one auditor account records in a day. The count is taken from the
+records themselves, as the worker counts its own credits: assessments whose
+`auditor` is the account and whose `at` falls in the last 24 hours, each record
+once, read from the roadmap checkout and from any audit branch held locally
+(`audit_queue.assessment_records_at`). `audit_queue.audits_remaining` gives what
+is left.

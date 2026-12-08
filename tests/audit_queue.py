@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""The audit queue over synthetic roadmap checkouts, a local claims repository and local files. No
+forge is contacted; tauceti_tools.section_state must be importable."""
+
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
+import argparse
+import contextlib
+import gzip
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+from tauceti_worker import audit_queue as aq  # noqa: E402
+from tauceti_worker import audits_cli  # noqa: E402
+from tauceti_worker import credits as cr  # noqa: E402
+from tauceti_worker.config import Die, audits_per_day  # noqa: E402
+from tauceti_worker.targets import parse_targets  # noqa: E402
+
+try:
+    from tauceti_tools import section_state  # noqa: F401
+except ImportError:
+    section_state = None
+NEEDS_STATE = unittest.skipIf(section_state is None, "tauceti_tools.section_state is not importable")
+
+FP, OLD = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
+R1, R2, R3, R4 = ("1" * 40, "2" * 40, "3" * 40, "4" * 40)
+POSITIONS = {R1: 1, R2: 2, R3: 3, R4: 4}
+GOAL = f"""<!-- tauceti-targets:v1 -->
+<!-- fingerprint-rule: 1 -->
+# Goal
+
+## Alg
+- [ ] `Alg.1.1` — first (fp: {FP}; needs: none)
+- [ ] `Alg.1.2` — second (fp: {FP}; needs: none)
+- [ ] `Alg.1.3` — third (fp: {FP}; needs: none)
+- [ ] `Alg.1.4` — no fingerprint (needs: none)
+"""
+
+
+def body(key, fp=FP, rule=1, partial=False):
+    data = {"focus": "Alg", "id": key}
+    if partial:
+        data["partial"] = True
+    if fp is not None:
+        data.update(fp=fp, fp_rule=rule)
+    return f"Work.\n\n<!--tauceti-target:v1 {json.dumps(data, separators=(',', ':'))}-->\n"
+
+
+def pull(number, key, *, revision=R2, merged_at=1000, state="MERGED", verified=True, **marker):
+    return {
+        "number": number,
+        "state": state,
+        "baseRefName": "main",
+        "body": body(key, **marker),
+        "verified": verified,
+        "revision": revision,
+        "merged_at": merged_at,
+    }
+
+
+def assessment(ident, key, verdict, evidence, revision=R3, fp=FP, at="2026-12-01T00:00:00Z", **extra):
+    record = {
+        "id": ident.ljust(64, "0"),
+        "section": {"focus": "Alg", "id": key},
+        "fp": fp,
+        "fp_rule": 1,
+        "roadmap_commit": R1,
+        "revision": revision,
+        "mathlib": R1,
+        "verdict": verdict,
+        "evidence": [{"kind": k, "ref": r} for k, r in evidence],
+        "independent": True,
+        "declarations": [],
+        "auditor": "auditor-a",
+        "at": at,
+    }
+    record.update(extra)
+    return record
+
+
+def assessments_file(records):
+    text = '<!--tauceti-assessments:v1 {"roadmap":"Alg"}-->\n# Section assessments: Alg\n'
+    for r in records:
+        text += (
+            f"\n<!--tauceti-assessment:v1 {json.dumps(r, sort_keys=True, separators=(',', ':'))}-->\n## x\n\nreason\n"
+        )
+    return text
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="audit-queue-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.roadmap = self.tmp / "roadmap"
+        (self.roadmap / "goals").mkdir(parents=True)
+        (self.roadmap / "TauCetiRoadmap" / "Alg").mkdir(parents=True)
+        (self.roadmap / "goals" / "G-items.md").write_text(GOAL)
+
+    def chosen(self):
+        chosen, skipped = aq.sections([parse_targets(GOAL)], self.roadmap)
+        self.assertEqual(skipped, ["Alg.1.4"])
+        return chosen
+
+    def write_assessments(self, records):
+        (self.roadmap / "TauCetiRoadmap" / "Alg" / "ASSESSMENTS.md").write_text(assessments_file(records))
+
+    def queue(self, landings=(), records=(), **inputs):
+        self.write_assessments(records)
+        inputs.setdefault("revisions", dict(POSITIONS))
+        inputs.setdefault("base", "main")
+        data = aq.Inputs(now=5000, assessments=aq.read_assessments(self.roadmap), landings=list(landings), **inputs)
+        return aq.entries(self.chosen(), data)
+
+
+@NEEDS_STATE
+class Queue(Fixture):
+    def test_an_unreviewed_landing_is_due_until_an_assessment_covers_its_material(self):
+        landing = [pull(10, "Alg.1.1")]
+        (entry,) = self.queue(landing)
+        self.assertEqual(
+            entry,
+            {
+                "key": "Alg.1.1",
+                "fp": FP,
+                "fp_rule": 1,
+                "reason": "unreviewed-marker",
+                "evidence": [{"kind": "marker", "ref": "10"}],
+            },
+        )
+        covered = assessment("a1", "Alg.1.1", "confirms", [("marker", "10")], revision=R3)
+        self.assertEqual(self.queue(landing, [covered]), [])
+        # An assessment at a revision before the landing does not cover it.
+        early = assessment("a2", "Alg.1.1", "confirms", [("marker", "10")], revision=R1)
+        (entry,) = self.queue(landing, [early])
+        self.assertEqual(entry["reason"], "unreviewed-marker")
+        self.assertEqual(entry["last_assessed"], {"revision": R1, "id": "a2".ljust(64, "0")})
+
+    def test_partial_open_and_unverified_landings_are_not_due(self):
+        rows = [
+            pull(10, "Alg.1.1", partial=True),
+            pull(11, "Alg.1.2", state="OPEN", verified=False),
+            pull(12, "Alg.1.3", state="CLOSED", verified=False),
+        ]
+        self.assertEqual(self.queue(rows), [])
+
+    def test_order_is_reason_then_oldest_evidence_then_key(self):
+        rows = [
+            pull(10, "Alg.1.1", merged_at=3000),
+            pull(11, "Alg.1.2", merged_at=1000),
+            pull(12, "Alg.1.3", fp=None),
+        ]
+        due = self.queue(rows)
+        self.assertEqual(
+            [(e["key"], e["reason"]) for e in due],
+            [("Alg.1.2", "unreviewed-marker"), ("Alg.1.1", "unreviewed-marker"), ("Alg.1.3", "unknown-basis-marker")],
+        )
+        self.assertEqual(aq.queue_file(due, 1), {"schema": aq.SCHEMA, "entries": due[:1]})
+
+    def test_an_editorial_change_carries_a_reviewed_landing_and_a_strengthened_one_does_not(self):
+        row = pull(10, "Alg.1.1", fp=OLD)
+        row["reviewer"] = "reader"
+        (entry,) = self.queue([row])
+        self.assertEqual(entry["reason"], "spec-changed")
+        change = {"id": "c#section1", "key": "Alg.1.1", "kind": "editorial", "from_fp": OLD, "to_fp": FP, "fp_rule": 1}
+        self.assertEqual(self.queue([row], classifications=[change]), [])
+        self.assertEqual(
+            self.queue([row], classifications=[dict(change, kind="strengthened")])[0]["reason"], "spec-changed"
+        )
+
+    def test_conflicting_assessments_carry_every_piece_either_names(self):
+        rows = [pull(10, "Alg.1.1"), pull(11, "Alg.1.1"), pull(12, "Alg.1.1")]
+        for row in rows:
+            row["reviewer"] = "reader"
+        confirms = assessment("a1", "Alg.1.1", "confirms", [("marker", "10"), ("marker", "11")])
+        rejects = assessment(
+            "a2", "Alg.1.1", "rejects", [("marker", "10"), ("marker", "13")], at="2026-12-02T00:00:00Z"
+        )
+        (entry,) = self.queue(rows, [confirms, rejects])
+        self.assertEqual(entry["reason"], "conflicting-assessments")
+        refs = [e["ref"] for e in entry["evidence"]]
+        self.assertEqual(refs[:3], ["10", "11", "13"])
+        self.assertEqual(sorted(refs), ["10", "11", "12", "13"])
+        # An assessment naming all of them, later than both, settles the dispute.
+        settle = assessment(
+            "a3",
+            "Alg.1.1",
+            "confirms",
+            [("marker", r) for r in ("10", "11", "12", "13")],
+            revision=R4,
+            at="2026-12-03T00:00:00Z",
+        )
+        self.assertNotIn(
+            "conflicting-assessments", [e["reason"] for e in self.queue(rows, [confirms, rejects, settle])]
+        )
+
+    def test_classifications_are_read_and_roadmap_entries_reported(self):
+        directory = self.roadmap / "goals" / "fingerprint-changes"
+        directory.mkdir()
+        (directory / "Alg-1.toml").write_text(
+            f'[[section]]\nkey = "Alg.1.1"\nfrom_fp = "{OLD}"\nto_fp = "{FP}"\nfp_rule = 1\nkind = "editorial"\n\n'
+            f'[[roadmap]]\nroadmap = "Alg"\nkind = "editorial"\nfp_rule = 1\nsections = 2\ndigest = "{"c" * 64}"\n'
+        )
+        rows, bulk = aq.read_classifications(self.roadmap)
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "id": "goals/fingerprint-changes/Alg-1.toml#section1",
+                    "key": "Alg.1.1",
+                    "kind": "editorial",
+                    "from_fp": OLD,
+                    "to_fp": FP,
+                    "fp_rule": 1,
+                }
+            ],
+        )
+        self.assertEqual(bulk, ["goals/fingerprint-changes/Alg-1.toml#roadmap1"])
+
+
+@NEEDS_STATE
+class Validity(Fixture):
+    def statements(self, hashes):
+        path = self.tmp / "statements.json.gz"
+        declarations = {name: {"statement_sha256": digest} for name, digest in hashes.items()}
+        path.write_bytes(
+            gzip.compress(
+                json.dumps({"schema": aq.STATEMENTS_SCHEMA, "source_commit": R4, "declarations": declarations}).encode()
+            )
+        )
+        return aq.StatementsValidity(aq.read_statements(path))
+
+    def test_a_confirmed_landing_is_due_again_when_its_declaration_changes_or_goes(self):
+        row = pull(10, "Alg.1.1")
+        relied = [{"name": "Lib.thm", "in": "TauCeti", "statement_sha256": "d" * 64}]
+        confirms = assessment("a1", "Alg.1.1", "confirms", [("marker", "10")], declarations=relied)
+        for hashes, due in (({"Lib.thm": "d" * 64}, False), ({"Lib.thm": "e" * 64}, True), ({}, True)):
+            got = self.queue([row], [confirms], validity=(self.statements(hashes),))
+            self.assertEqual([e["reason"] for e in got], ["declaration-changed"] if due else [], hashes)
+
+
+@NEEDS_STATE
+class Credits(Fixture):
+    def test_a_live_credit_from_a_local_clone_is_due_with_its_record_as_evidence(self):
+        remote = self.tmp / "claims.git"
+        subprocess.run(["git", "init", "--quiet", "--bare", str(remote)], check=True)
+        store = cr.Store(str(remote), self.tmp / "cache.git")
+        pair = cr.Pair("Alg", "Alg.1.2", 1, FP)
+        evidence = {"declarations": [{"name": "Lib.thm", "in": "TauCeti"}], "coverage": "Lib.thm is the section."}
+        data = cr.credit_record(pair, repository="org/lib", revision=R2, evidence=evidence, author="writer", now=4000)
+        oid = cr.record_credit(store, pair, data)
+        ledger = cr.local_ledger(remote)
+        self.assertEqual(list(ledger), [pair])
+        (entry,) = self.queue(ledger=ledger)
+        self.assertEqual(
+            (entry["key"], entry["reason"], entry["evidence"]),
+            ("Alg.1.2", "unconfirmed-credit", [{"kind": "credit", "ref": oid}]),
+        )
+
+    def test_the_command_writes_the_queue_from_local_inputs(self):
+        landings = self.tmp / "landings.json"
+        landings.write_text(
+            json.dumps(
+                {"schema": aq.LANDINGS_SCHEMA, "base": "main", "pulls": [pull(10, "Alg.1.1"), pull(11, "Alg.1.2")]}
+            )
+        )
+        self.write_assessments([])
+        out = self.tmp / "queue.json"
+        args = argparse.Namespace(
+            roadmap=self.roadmap,
+            lists=None,
+            goal=["G"],
+            all_goals=False,
+            claims=None,
+            landings=landings,
+            statements=None,
+            content=None,
+            content_ref="HEAD",
+            limit=1,
+            out=out,
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(audits_cli.command(args), 0)
+        written = json.loads(out.read_text())
+        self.assertEqual(written["schema"], "tauceti-audit-queue/v1")
+        self.assertEqual([e["key"] for e in written["entries"]], ["Alg.1.1"])
+        self.assertIn("no --claims", err.getvalue())
+        self.assertIn("1 of 2 due", err.getvalue())
+
+
+class Landings(unittest.TestCase):
+    def test_a_queue_closure_is_verified_only_with_proof(self):
+        class Source:
+            def __init__(self, proof):
+                self.proof, self.asked = proof, []
+
+            def target_queue_landed(self, number, branch):
+                self.asked.append((number, branch))
+                return self.proof
+
+        rows = [
+            {"number": 7, "state": "CLOSED", "baseRefName": "main", "body": body("Alg.1.1")},
+            {"number": 8, "state": "CLOSED", "baseRefName": "main", "body": "no marker"},
+            {"number": 9, "state": "MERGED", "baseRefName": "main", "body": body("Alg.1.2")},
+        ]
+        for proof in (True, False):
+            source = Source(proof)
+            facts = aq.landing_facts(rows, source)
+            self.assertEqual([f["verified"] for f in facts], [proof, False, True])
+            self.assertEqual(source.asked, [(7, "main")])
+
+
+class Budget(unittest.TestCase):
+    def test_audits_count_this_auditors_records_of_the_last_day_once_each(self):
+        now = 1_765_000_000  # 2025-12-06T05:46:40Z
+        rows = [
+            {"id": "1", "auditor": "Auditor-A", "at": "2025-12-06T00:00:00Z"},
+            {"id": "1", "auditor": "auditor-a", "at": "2025-12-06T00:00:00Z"},
+            {"id": "2", "auditor": "auditor-a", "at": "2025-12-05T05:46:41Z"},
+            {"id": "3", "auditor": "auditor-a", "at": "2025-12-05T05:46:40Z"},
+            {"id": "4", "auditor": "auditor-b", "at": "2025-12-06T00:00:00Z"},
+        ]
+        self.assertEqual(aq.audits_used(rows, "auditor-a", now), 2)
+        self.assertEqual(aq.audits_remaining(30, rows, "auditor-a", now), 28)
+        self.assertEqual(aq.audits_remaining(2, rows, "auditor-a", now), 0)
+        self.assertEqual(aq.audits_remaining(0, [], "auditor-a", now), 0)
+
+    def test_records_on_a_local_branch_are_read(self):
+        tmp = Path(tempfile.mkdtemp(prefix="audit-branch-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "TauCetiRoadmap" / "Alg").mkdir(parents=True)
+        (tmp / "TauCetiRoadmap" / "Alg" / "ASSESSMENTS.md").write_text(
+            assessments_file([assessment("a1", "Alg.1.1", "incomplete", [])])
+        )
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        }
+        for cmd in (["init", "--quiet", "-b", "assess/x"], ["add", "-A"], ["commit", "--quiet", "-m", "a"]):
+            subprocess.run(["git", "-C", str(tmp), *cmd], check=True, env=env)
+        (record,) = aq.assessment_records_at(tmp, "assess/x")
+        self.assertEqual(record["verdict"], "incomplete")
+
+    def test_the_daily_setting(self):
+        for value, want in (("", 30), ("0", 0), ("12", 12)):
+            with patch.dict(os.environ, {"TAUCETI_AUDITS_PER_DAY": value}):
+                self.assertEqual(audits_per_day(), want)
+        with patch.dict(os.environ, {"TAUCETI_AUDITS_PER_DAY": "-1"}), self.assertRaises(Die):
+            audits_per_day()
+
+
+if __name__ == "__main__":
+    unittest.main()

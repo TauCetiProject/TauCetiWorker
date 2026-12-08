@@ -317,6 +317,7 @@ RUN_STDLIB=(
   status_labels.py
   target_list.py
   credits.py
+  audit_queue.py
   roadmap_reports.py
   target_landings.py
   target_maintenance.py

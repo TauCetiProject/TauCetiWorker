@@ -7,7 +7,8 @@ finds it already there. While a credit is live the section is not handed out
 again, but it is not done: what depends on it waits until another account
 confirms the credit. Credits exist only for items with a fingerprint (an `fp:`
 clause under a `fingerprint-rule` line); every rule below is about one section
-and one fingerprint, which this page calls a pair.
+and one fingerprint, which this page calls a pair. Credits and target landings
+are audited from the [audit queue](audit-queue.md).
 
 ## Records
 
