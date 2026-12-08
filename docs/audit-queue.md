@@ -187,10 +187,12 @@ gates.
    the newest export an earlier audit plan kept beside it, and with none the
    queue is built without declaration validity. None of these fails or ends the
    round; its queue log line says which happened.
-5. Build the queue over the goals (`TAUCETI_AUDIT_GOALS`, default every goal),
-   first 10 entries.
-6. Take the first entry that can be audited now. Each entry passed over is
-   named with its reason in the round's log line:
+5. Build the queue over the goals (`TAUCETI_AUDIT_GOALS`, default every goal).
+6. Take the first entry that can be audited now. The exclusions below that
+   need no further read run over the whole queue first, so entries that can
+   never be audited do not hold back the ones behind them; the lease is then
+   tried on at most the first 10 entries left. The round's log line counts the
+   entries passed over and names the first five with their reasons:
    - it has no evidence to cite (a `malformed-chain` entry whose chains are
      unreadable and that has no readable evidence, or one with marks only);
    - it lists more than 20 pieces of evidence;

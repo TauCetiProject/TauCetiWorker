@@ -293,8 +293,13 @@ def prefer_independent(entries: list[dict], ctx: Context) -> list[dict]:
     return sorted(entries, key=lambda e: (first[e["reason"]], _own_evidence(e, ctx)))
 
 
+SKIPS_SHOWN = 5
+
+
 def _summary(skipped: list[tuple[str, str]]) -> str:
-    return "; ".join(f"{key} ({why})" for key, why in skipped)
+    shown = "; ".join(f"{key} ({why})" for key, why in skipped[:SKIPS_SHOWN])
+    more = len(skipped) - SKIPS_SHOWN
+    return shown + (f"; and {more} more" if more > 0 else "")
 
 
 # --- inputs ----------------------------------------------------------------------------------------
@@ -657,12 +662,6 @@ def _round(w, opts, roadmap) -> int | None:
         due = aq.entries(chosen, inputs)
     except aq.AuditQueueError as error:
         raise Die(f"audit: {error}") from None
-    entries = due[:QUEUE_LIMIT]
-    log(
-        f"audit: {len(due)} section(s) due, {remaining} audit(s) left today; considering {len(entries)};"
-        f" declaration validity: {validity}"
-    )
-
     ctx = Context(
         login=login,
         credits=credit_index(ledger),
@@ -674,11 +673,22 @@ def _round(w, opts, roadmap) -> int | None:
         ctx.markers_unverifiable = "the assessments gate resolves target markers on GitHub only"
     if credits.credit_forge() == "forgejo":
         ctx.credits_unverifiable = "the assessments gate reads credits from the GitHub claims repository only"
-    skipped, entry, claim = [], None, None
-    for candidate in prefer_independent(entries, ctx):
+    # The cheap exclusions run over the whole queue, so entries that cannot be audited never
+    # starve the ones behind them; only the lease attempts are bounded.
+    skipped, candidates = [], []
+    for candidate in prefer_independent(due, ctx):
         why = skip_reason(candidate, ctx, now)
         if why is None:
-            claim, why = _lease(candidate["key"])
+            candidates.append(candidate)
+        else:
+            skipped.append((candidate["key"], why))
+    log(
+        f"audit: {len(due)} section(s) due, {len(candidates)} auditable now, {remaining} audit(s) left today;"
+        f" declaration validity: {validity}"
+    )
+    entry, claim = None, None
+    for candidate in candidates[:QUEUE_LIMIT]:
+        claim, why = _lease(candidate["key"])
         if why is None:
             entry = candidate
             break
@@ -686,7 +696,7 @@ def _round(w, opts, roadmap) -> int | None:
     if skipped:
         log(f"audit: skipped {len(skipped)}: {_summary(skipped)}")
     if entry is None:
-        raise NoProgress(f"audit: nothing to audit among {len(entries)} due section(s)")
+        raise NoProgress(f"audit: nothing to audit among {len(due)} due section(s)")
     try:
         return audit_entry(w, opts, roadmap, entry, ctx, clone, source=w.gh)
     except GiveUp as refused:

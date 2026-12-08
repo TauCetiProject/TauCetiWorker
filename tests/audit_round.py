@@ -48,7 +48,7 @@ GOAL = f"""<!-- tauceti-targets:v1 -->
 - [ ] `Alg.1.1` — first (fp: {FP}; needs: none)
 - [ ] `Alg.1.2` — second (fp: {FP}; needs: none)
 - [ ] `Alg.1.3` — third (fp: {FP}; needs: none)
-"""
+""" + "".join(f"- [ ] `Alg.2.{n}` — more (fp: {FP}; needs: none)\n" for n in range(1, 11))
 GIT = ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid"]
 
 MATERIAL = """#!/usr/bin/env python3
@@ -495,6 +495,24 @@ class Round(unittest.TestCase):
         with self.assertRaisesRegex(NoProgress, "nothing to audit among 2"):
             self.run_round([])
         self.assertEqual(self.stages(), ["statements"])
+
+    def test_entries_that_cannot_be_audited_do_not_starve_the_queue(self):
+        # Ten malformed chains without citable evidence rank first, ahead of the live credit and
+        # the landed marker; the candidate limit is ten.
+        ledger = self.store.read()
+        for n in range(1, 11):
+            oid = f"{n:040x}"
+            ledger[cr.Pair("Alg", f"Alg.2.{n}", 1, FP)] = cr.Chain(oid, (cr.Record(oid, {"unreadable": "x"}),))
+        store = SimpleNamespace(read=lambda: dict(ledger))
+        with patch.object(cr, "store_for", lambda state, source=None: store), patch.object(ar, "log") as log:
+            rc, _ = self.run_round(["GOOD"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.roadmap.published[-1]["title"], "Assess Alg.1.2 at 1234567")
+        lines = [str(c.args[0]) for c in log.call_args_list]
+        self.assertTrue(any(line.startswith("audit: 12 section(s) due, 2 auditable now") for line in lines), lines)
+        (skips,) = [line for line in lines if line.startswith("audit: skipped")]
+        self.assertTrue(skips.startswith("audit: skipped 10: Alg.2.1 (only unreadable credit chains (1)"), skips)
+        self.assertTrue(skips.endswith("; and 5 more"), skips)
 
     def test_the_audit_commands_refusal_of_an_entry_gives_it_up_without_an_error(self):
         os.environ["FAKE_PLAN_REFUSE"] = "the queue entry is at fp 1:bbbbbbbbbbbb; rebuild it"
