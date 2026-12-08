@@ -1765,6 +1765,7 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
             f"{stage}: GitHub API exhausted — waiting for reset, not charged to the PR", retry_at=retry_at
         )
 
+    finished = True
     try:
         try:
             rc = fn(w, sv, c, opts, bubble)
@@ -1806,9 +1807,15 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
         if rc != 0 and blocked_since(started):
             pause()
         return rc
+    except (SystemExit, KeyboardInterrupt):
+        # SIGTERM or SIGINT (RoundContext) abandoned the stage, perhaps before its agent started: its
+        # charge stays spent but is no completed attempt, as when the worker dies mid-stage.
+        finished = False
+        raise
     finally:
         # A peer may close a PR on its completed attempts, so an attempt counts there once its stage ends.
-        settle_counters(w.counters, before)
+        if finished:
+            settle_counters(w.counters, before)
 
 
 def _check_stage_read_quota(stage):
@@ -2649,9 +2656,16 @@ def _do_fixlike(
         for key in charged:
             w.counters.write(key, max(0, w.counters.read(key) - 1))
         return None
-    if label == "fix" and getattr(c, "final_resolution", False):
-        # Under the claim, a peer's reservation is about to be refunded; only completed attempts are spent.
-        c.final_resolution = completed_attempts(w.counters, f"fix-{pr}-{head[:12]}") >= MAX_FIX_ATTEMPTS - 1
+    if label == "fix" and (
+        getattr(c, "final_resolution", False)
+        or (owns_pr(sv, p, casefold_legacy=True) and not getattr(p, "automatic_bump", False))
+    ):
+        # Under the claim, recount the attempts finished before this one: a peer's reservation counted at
+        # the survey may since have been refunded, or a peer's attempt finished since may make this the last.
+        # Ownership is tested as for the prompt's close authority (may_close below).
+        fix_key = f"fix-{pr}-{head[:12]}"
+        prior = completed_attempts(w.counters, fix_key, charged=fix_key in charged)
+        c.final_resolution = prior >= MAX_FIX_ATTEMPTS - 1
 
     def decline_repair():
         # Dispatch can immediately try another candidate. Stop/release only the
@@ -3152,7 +3166,9 @@ def do_bump(w, sv, c, opts, bubble) -> int | None:
     pr, head = c.pr, c.head
     keys = (f"bump-{pr}-{head[:12]}", f"bump-pr-{pr}")  # count up front so an un-checkout-able PR can't loop
     unlimited = _automatic_bump(sv, pr)
-    limits = {keys[0]: None if unlimited else MAX_BUMP_ATTEMPTS, keys[1]: None if unlimited else MAX_BUMP_PR_ATTEMPTS}
+    # One round per pending automatic-bump head, as the survey allows; a red build's retries are unlimited.
+    per_head = 1 if getattr(c, "bump_pending", False) else None if unlimited else MAX_BUMP_ATTEMPTS
+    limits = {keys[0]: per_head, keys[1]: None if unlimited else MAX_BUMP_PR_ATTEMPTS}
     if not _charge(w, c, "bump", limits):
         return None
     return _do_fixlike(w, sv, c, opts, bubble, prompt_file="bump.md", label="bump", charged=keys)

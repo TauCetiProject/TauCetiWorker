@@ -75,6 +75,9 @@ SHARED_ATTEMPT_RE = re.compile(
     r"(?:fix|ci|bump|lint-repair)-\d+-\w+|(?:ci|bump|lint-repair)-pr-\d+|rebase-pr-\d+(?:-\w+)?"
     r"|infra-(?:fix|fix-ci|rebase|bump|lint-repair)-\d+|rebase-progress-\d+\.json"
 )
+# The GitHub repository whose shared counters sit at the top of the directory; another TAUCETI_REPO
+# keeps them in `github/<owner>/<name>/`.
+DEFAULT_TAUCETI = "TauCetiProject/TauCeti"
 
 # How long an engine "already published at this head" result suppresses re-dispatching a PR whose
 # review history is incomplete. A new push changes the head and is reviewed at once; the TTL bounds
@@ -105,10 +108,13 @@ def settle_counters(counters, saved: dict[str, tuple[int, int]]) -> None:
         settle(saved)
 
 
-def completed_attempts(counters, name: str) -> int:
-    """Attempts on `name` whose stage has finished: a peer's attempt still in progress may yet be refunded."""
+def completed_attempts(counters, name: str, *, charged: bool = False) -> int:
+    """Attempts on `name` whose stage has finished: a peer's attempt still in progress may yet be refunded.
+    `charged`: the calling stage has charged its own attempt to `name`, which is left out."""
     completed = getattr(counters, "completed", None)
-    return completed(name) if completed else counters.read(name)
+    if completed:
+        return completed(name, charged=charged)
+    return max(0, counters.read(name) - charged)
 
 
 def charge_attempts(counters, limits: dict[str, int | None]) -> bool:
@@ -141,6 +147,9 @@ class Counters:
             # A forge source's state is `sources/<repository digest>` (worker_sources.source_config), and
             # the digest names the same repository on every host.
             self.shared = self._shared_root / "sources" / self.state.name
+        elif self._shared_root is not None and TAUCETI.casefold() != DEFAULT_TAUCETI.casefold():
+            # Another GitHub repository (TAUCETI_REPO) numbers its pull requests independently.
+            self.shared = self._shared_root.joinpath("github", *TAUCETI.casefold().split("/"))
         self._seen: dict[str, int] = {}
         self._added: dict[str, int] = {}
 
@@ -193,9 +202,10 @@ class Counters:
         if change < 0:
             change = -min(-change, stored, self._added.get(name, 0))
         if change:
-            self._added[name] = self._added.get(name, 0) + change
             stored += change
             self._atomic_write(name, str(stored))
+            # Only a published change is this process's: `settle` counts what it added as attempts made.
+            self._added[name] = self._added.get(name, 0) + change
         return stored
 
     def checkpoint(self, names) -> dict[str, tuple[int, int]]:
@@ -221,9 +231,12 @@ class Counters:
             with self._locked():
                 self._atomic_write(COMPLETED_PREFIX + name, str(self._read(COMPLETED_PREFIX + name) + finished))
 
-    def completed(self, name: str) -> int:
-        """In the shared directory, the attempts whose stage has settled; otherwise the counter itself."""
-        return self.read(name) if self._store(name) is self.state else self._read(COMPLETED_PREFIX + name)
+    def completed(self, name: str, *, charged: bool = False) -> int:
+        """In the shared directory, the attempts whose stage has settled; otherwise the counter itself,
+        less the caller's own unfinished attempt when it has `charged` one."""
+        if self._store(name) is self.state:
+            return max(0, self.read(name) - charged)
+        return self._read(COMPLETED_PREFIX + name)
 
     def _make_shared(self) -> None:
         self._shared_root.mkdir(parents=True, exist_ok=True)
@@ -364,13 +377,18 @@ class Counters:
         if at is not None and (type(at) is not int or at <= 0):
             return
         name = f"rebase-progress-{patch.number}.json"
-        lock = self._locked() if self._store(name) is self.shared else contextlib.nullcontext()
+        shared = self._store(name) is self.shared
         try:
-            with lock:
+            with self._locked() if shared else contextlib.nullcontext():
                 stored = self._rebase_checkpoint(patch.number)
-                if stored is not None and (
-                    stored["head"] == patch.head_oid or not self._rebase_checkpoint_is_newer(at, stored)
-                ):
+                if stored is not None and stored["head"] == patch.head_oid:
+                    # The budget key names only the head, so recording its build time, once known, keeps
+                    # its budget and lets the time reject a delayed survey's older head.
+                    if not shared or at is None or stored["build_status_at"] is not None:
+                        return
+                elif stored is not None and shared and not self._rebase_checkpoint_is_newer(at, stored):
+                    # Workers survey at different times, so a shared checkpoint moves only forward. A
+                    # worker's own surveys are in order: any new healthy head renews its private budget.
                     return
                 checkpoint = {"head": patch.head_oid, "build_status_at": at}
                 self._atomic_write(name, json.dumps({"schema": "tauceti-rebase-progress/v1", "checkpoint": checkpoint}))
@@ -1602,9 +1620,10 @@ def classify_survey(
                     )
                     completed = completed_attempts(counters, f"fix-{p.number}-{p.head_oid[:12]}")
                     c.final_resolution = completed >= c.budget - 1 and sv.owns(p) and not p.automatic_bump
+                    # With every attempt reserved, only closure is left, and only on completed attempts.
                     (
                         sv.needs_fix.suppressed
-                        if c.attempts >= c.budget and not c.final_resolution
+                        if c.attempts >= c.budget and not (c.final_resolution and completed >= c.budget)
                         else sv.needs_fix.actionable
                     ).append(c)
                 continue
@@ -1650,7 +1669,10 @@ def classify_survey(
                 c = Candidate(
                     p.number, p.head_oid, "blocking review at head", attempts=per_head, budget=MAX_FIX_ATTEMPTS
                 )
-                if sv.owns(p) and not p.automatic_bump:
+                # No attempt is left to reserve, so the only action is closure, which waits until every
+                # reserved attempt has completed; one a stopped worker abandoned never does.
+                completed = completed_attempts(counters, f"fix-{p.number}-{p.head_oid[:12]}")
+                if sv.owns(p) and not p.automatic_bump and completed >= MAX_FIX_ATTEMPTS:
                     c.final_resolution = True
                     c.reason = "fix attempts spent; resolve or close the authored PR"
                     sv.needs_fix.actionable.append(c)

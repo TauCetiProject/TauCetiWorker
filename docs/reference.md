@@ -400,18 +400,21 @@ allowance of provider-outage refunds. A head no agent can change is then retired
 budget of attempts, whichever workers made them. Review counters, retry deadlines and
 progress-report state stay with the worker.
 
-GitHub pull requests keep their counters at the top of the directory. A Forgejo source keeps
-them in `sources/<digest>/`, where `<digest>` is the name of that source's state directory: it
-is derived from the repository and its native ID, so every worker of every host working that
-repository shares it, and pull request N on Forgejo never shares a budget with pull request N
-on GitHub. Subdirectories take the top directory's mode.
+Pull requests of `TauCetiProject/TauCeti` keep their counters at the top of the directory, and
+those of another GitHub repository named by `TAUCETI_REPO` in `github/<owner>/<name>/`, in
+lower case. A Forgejo source keeps them in `sources/<digest>/`, where `<digest>` is the name of
+that source's state directory: it is derived from the repository and its native ID, so every
+worker of every host working that repository shares it, and pull request N on Forgejo never
+shares a budget with pull request N on GitHub. Subdirectories take the top directory's mode.
 
 Set it in the environment the workers start from, or in each worker's `env` table. A charge
 or refund takes an exclusive `flock` on the directory, which must be on a local filesystem,
 and one synced write. A stage checks its budgets and charges its attempt under one lock, so a
 candidate surveyed before another worker spent the last attempt is skipped at dispatch. A
 refund hands back only what the refunding process charged, so it leaves a peer's concurrent
-attempt counted.
+attempt counted. A worker closes its spent pull request only on attempts whose stage has ended;
+one whose worker was stopped or died mid-stage stays charged but never counts as ended, so that
+head is not closed automatically.
 Counter files take the directory's read and write bits. Workers running as different users
 share a budget through a directory their common group can write, with the setgid bit so new
 files carry that group and without the sticky bit so one user can replace another's file:

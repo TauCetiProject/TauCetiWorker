@@ -435,6 +435,228 @@ class SharedAttemptsTests(unittest.TestCase):
                 work_units.do_fix_ci(SimpleNamespace(counters=private), sv, candidate, None, False)
             self.assertEqual(private.read(ci[0]), survey_mod.MAX_CI_ATTEMPTS + 1)
 
+    def run_fix_stage(self, counters, candidate, *, stage=None):
+        """Run `_run_github_stage` with a stage that charges its fix attempt, or with `stage`."""
+
+        def charged(*_args):
+            self.assertTrue(counters.charge({FIX: survey_mod.MAX_FIX_ATTEMPTS}))
+            return 0
+
+        with patch.dict(os.environ, {"TAUCETI_GITHUB_SHARED_DIR": str(self.root / "github")}):
+            return work_units._run_github_stage(
+                "fix", stage or charged, SimpleNamespace(counters=counters, cfg=None), None, candidate, None, False
+            )
+
+    def test_a_stopped_stage_leaves_its_reservation_uncompleted(self):
+        first, second = self.counters("first"), self.counters("second")
+        candidate = SimpleNamespace(pr=7, head=HEAD, foreign_repair_base="")
+        sv = SimpleNamespace(open_prs=[], owns=lambda _pr: True)
+        claims = SimpleNamespace(begin_branch_work=Mock(return_value=True))
+        for _ in range(survey_mod.MAX_FIX_ATTEMPTS - 1):
+            self.run_fix_stage(first, candidate)
+
+        for signal_exit in (SystemExit(143), KeyboardInterrupt()):
+
+            def stopped(*_args, signal_exit=signal_exit):
+                # RoundContext turns SIGTERM into SystemExit(143) while the claim is being taken.
+                self.assertTrue(first.charge({FIX: None}))
+                raise signal_exit
+
+            with self.assertRaises(type(signal_exit)):
+                self.run_fix_stage(first, candidate, stage=stopped)
+        self.assertEqual(second.read(FIX), survey_mod.MAX_FIX_ATTEMPTS + 1)
+        self.assertEqual(survey_mod.completed_attempts(second, FIX), survey_mod.MAX_FIX_ATTEMPTS - 1)
+        self.assertIsNone(work_units._close_spent_pr(SimpleNamespace(counters=second, claims=claims), sv, candidate))
+        claims.begin_branch_work.assert_not_called()
+
+    def test_a_charge_that_was_not_published_is_not_completed(self):
+        first = self.counters("first")
+        candidate = SimpleNamespace(pr=7, head=HEAD)
+        for _ in range(survey_mod.MAX_FIX_ATTEMPTS - 1):
+            self.run_fix_stage(first, candidate)
+        real_replace, failed = os.replace, []
+
+        def replace_once(source, target, *args, **kwargs):
+            if Path(target).name == FIX and not failed:
+                failed.append(Path(target))
+                raise OSError("no space left on device")
+            return real_replace(source, target, *args, **kwargs)
+
+        # Replacing fix-* fails once; the done-fix-* write the stage's end makes still succeeds.
+        with patch.object(survey_mod.os, "replace", side_effect=replace_once), self.assertRaises(OSError):
+            self.run_fix_stage(first, candidate)
+        self.assertEqual(failed, [self.shared / FIX])
+        second = self.counters("second")
+        self.assertEqual(second.read(FIX), survey_mod.MAX_FIX_ATTEMPTS - 1)
+        self.assertEqual(survey_mod.completed_attempts(second, FIX), survey_mod.MAX_FIX_ATTEMPTS - 1)
+        # The failed charge is not this process's to refund either.
+        first.write(FIX, max(0, first.read(FIX) - 1))
+        self.assertEqual(second.read(FIX), survey_mod.MAX_FIX_ATTEMPTS - 2)
+
+    def test_a_peer_finishing_an_attempt_under_the_claim_makes_this_the_last(self):
+        first, second = self.counters("first"), self.counters("second")
+        candidate = SimpleNamespace(pr=7, head=HEAD, foreign_repair_base="")
+        self.run_fix_stage(first, candidate)
+        claims = SimpleNamespace(begin_branch_work=lambda *_args: True, held=("branch/7", "claims"))
+        seen = []
+
+        def snapshot(_w, c):
+            seen.append(c.final_resolution)
+            raise NoProgress("stop after the claim")
+
+        def under_claim(counters, *, owned=True, automatic=False):
+            pr = SimpleNamespace(
+                number=7,
+                author="me" if owned else "peer",
+                automatic_bump=automatic,
+                head_ref="feature",
+                head_owner="me",
+                head_repo="TauCeti",
+            )
+            sv = SimpleNamespace(open_prs=[pr], me_login="me")
+            # The fresh fix check ran when fewer attempts had finished.
+            candidate.final_resolution = False
+            with patch.object(work_units, "_progress_snapshot", side_effect=snapshot), self.assertRaises(NoProgress):
+                work_units._do_fixlike(
+                    SimpleNamespace(counters=counters, claims=claims),
+                    sv,
+                    candidate,
+                    None,
+                    False,
+                    prompt_file="fix.md",
+                    label="fix",
+                    charged=(FIX,),
+                )
+
+        # A peer finishes the second attempt before this worker reserves the third and takes the claim.
+        self.run_fix_stage(first, candidate)
+        self.assertTrue(second.charge({FIX: survey_mod.MAX_FIX_ATTEMPTS}))
+        under_claim(second)
+        under_claim(second, owned=False)
+        under_claim(second, automatic=True)
+        self.assertEqual(seen, [True, False, False])
+
+        # A private counter already holds this stage's own charge: the second attempt is not the last.
+        private = self.counters("private", shared=False)
+        private.write(FIX, 1)
+        private.incr(FIX)
+        under_claim(private)
+        private.incr(FIX)
+        under_claim(private)
+        self.assertEqual(seen[3:], [False, True])
+
+    def test_a_pending_automatic_bump_head_gets_one_attempt(self):
+        first, second = self.counters("first"), self.counters("second")
+        sv = SimpleNamespace(open_prs=[SimpleNamespace(number=7, automatic_bump=True)])
+        pending = SimpleNamespace(pr=7, head=HEAD, bump_pending=True)
+        with patch.object(work_units, "_do_fixlike", return_value=0) as launched:
+            self.assertEqual(work_units.do_bump(SimpleNamespace(counters=first), sv, pending, None, False), 0)
+            # A peer selected the same pending head at zero attempts and dispatches it after that round.
+            self.assertIsNone(work_units.do_bump(SimpleNamespace(counters=second), sv, pending, None, False))
+            self.assertEqual(launched.call_count, 1)
+            # Once its build is red, an automatic bump is retried without limit.
+            red = SimpleNamespace(pr=7, head=HEAD, bump_pending=False)
+            for _ in range(survey_mod.MAX_BUMP_ATTEMPTS + 1):
+                self.assertEqual(work_units.do_bump(SimpleNamespace(counters=second), sv, red, None, False), 0)
+            self.assertEqual(launched.call_count, survey_mod.MAX_BUMP_ATTEMPTS + 2)
+
+    def test_a_shared_checkpoint_keeps_its_heads_build_time(self):
+        first, second = self.counters("first"), self.counters("second")
+        older = replace(healthy(), head_oid="a" * 40, build_status_at=100)
+        newer = replace(healthy(), head_oid="b" * 40, build_status_at=None)
+        second.observe_rebase_progress(newer, handoff=False)
+        current = second.rebase_budget_key(7)
+        for _ in range(survey_mod.MAX_REBASE_ATTEMPTS):
+            second.incr(current)
+        second.observe_rebase_progress(replace(newer, build_status_at=200), handoff=False)
+        self.assertEqual(second.rebase_budget_key(7), current)
+        checkpoint = second._rebase_checkpoint(7)
+        self.assertEqual((checkpoint["head"], checkpoint["build_status_at"]), (newer.head_oid, 200))
+
+        # A delayed survey of the previous head cannot reopen its budget.
+        first.observe_rebase_progress(older, handoff=False)
+        self.assertEqual(first.rebase_budget_key(7), current)
+        self.assertEqual(first.read(current), survey_mod.MAX_REBASE_ATTEMPTS)
+        # A later observation without a time does not erase it.
+        second.observe_rebase_progress(newer, handoff=False)
+        self.assertEqual(second._rebase_checkpoint(7)["build_status_at"], 200)
+
+    def test_a_private_checkpoint_renews_on_every_new_healthy_head(self):
+        private = self.counters("private", shared=False)
+        private.observe_rebase_progress(replace(healthy(), head_oid="a" * 40, build_status_at=200), handoff=False)
+        spent = private.rebase_budget_key(7)
+        # Built no later than the head before it: at the same time, earlier, or with no time at all.
+        for head, at in (("b", 200), ("c", 100), ("d", None)):
+            for _ in range(survey_mod.MAX_REBASE_ATTEMPTS):
+                private.incr(spent)
+            private.observe_rebase_progress(replace(healthy(), head_oid=head * 40, build_status_at=at), handoff=False)
+            renewed = private.rebase_budget_key(7)
+            self.assertNotEqual(renewed, spent, head)
+            self.assertEqual(private.read(renewed), 0)
+            spent = renewed
+        self.assertFalse(self.shared.exists())
+
+    def test_a_survey_offers_a_spent_head_for_closure_only_on_completed_attempts(self):
+        first = self.counters("first")
+        candidate = SimpleNamespace(pr=7, head=HEAD)
+        for _ in range(survey_mod.MAX_FIX_ATTEMPTS - 1):
+            self.run_fix_stage(first, candidate)
+        # A stopped worker reserved the last attempt and never finished it.
+        self.assertTrue(first.charge({FIX: survey_mod.MAX_FIX_ATTEMPTS}))
+        meta = SimpleNamespace(data={"head_sha": HEAD, "states": {"rubric": "blocking"}}, provenance="fresh")
+        rs = SimpleNamespace(
+            gh_meta=lambda *_args, **_kwargs: meta,
+            ledger_blocking=lambda *_args: True,
+            newest_contest_reply=lambda *_args, **_kwargs: None,
+        )
+
+        def classify(*, partial):
+            pr = replace(healthy(), labels=("awaiting-author",))
+            sv = survey_mod.Survey(worker_id="test", me_login="me", open_prs=[pr])
+            survey_mod.classify_survey(
+                None,
+                None,
+                rs,
+                self.counters("surveyor"),
+                sv,
+                enabled={"fix"},
+                compact=[{"pr": {"number": 7}, "review": {}}] if partial else (),
+                cached_only=partial,
+                pending=set(),
+            )
+            return [(c.pr, c.final_resolution) for c in sv.needs_fix.actionable], len(sv.needs_fix.suppressed)
+
+        for partial in (False, True):
+            self.assertEqual(classify(partial=partial), ([], 1), partial)
+        # Once the last attempt completes, the owned head is offered for closure.
+        first.settle({FIX: (0, 0)})
+        for partial in (False, True):
+            self.assertEqual(classify(partial=partial), ([(7, True)], 0), partial)
+
+    def test_another_github_repository_has_its_own_budgets(self):
+        self.shared.mkdir()
+        self.shared.chmod(0o2770)
+        workers = {}
+        for name, repository in (
+            ("fork", "Fork/TauCeti"),
+            ("same", "fork/tauceti"),
+            ("default", "TauCetiProject/TauCeti"),
+        ):
+            with patch.object(survey_mod, "TAUCETI", repository):
+                workers[name] = self.counters(name)
+        workers["fork"].incr(FIX)
+        self.assertEqual(workers["same"].incr(FIX), 2)
+        self.assertEqual(workers["default"].read(FIX), 0)
+        workers["fork"].observe_rebase_progress(healthy(), handoff=False)
+        self.assertEqual(workers["default"].rebase_budget_key(7), "rebase-pr-7")
+        self.assertNotEqual(workers["same"].rebase_budget_key(7), "rebase-pr-7")
+        fork = self.shared / "github" / "fork" / "tauceti"
+        self.assertEqual((fork / FIX).read_text(), "2")
+        self.assertTrue((fork / "rebase-progress-7.json").is_file())
+        self.assertEqual(sorted(path.name for path in self.shared.iterdir()), ["github"])
+        for directory in (self.shared / "github", self.shared / "github" / "fork", fork):
+            self.assertEqual(directory.stat().st_mode, self.shared.stat().st_mode)
+
     def test_the_outage_refund_allowance_is_shared(self):
         first, second = self.counters("first"), self.counters("second")
         candidate = SimpleNamespace(pr=7, head=HEAD)
