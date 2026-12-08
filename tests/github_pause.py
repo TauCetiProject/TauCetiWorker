@@ -146,6 +146,9 @@ class GitHubPauseTests(unittest.TestCase):
 
         gh = GitHub("org/repo")
         with (
+            tempfile.TemporaryDirectory() as shared,
+            # The claim is also recorded on the host: keep it out of the real shared directory.
+            patch.dict(os.environ, {"TAUCETI_GITHUB_SHARED_DIR": shared}),
             patch.object(
                 gh, "_gh", return_value=subprocess.CompletedProcess([], 0, json.dumps({"id": 99}), "")
             ) as send,

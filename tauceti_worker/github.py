@@ -1568,7 +1568,7 @@ class GitHub:
         """Seconds since the newest `emoji` reaction on this comment, or None if there is none (or the
         fetch failed — fail OPEN: a transient API error must not let a stale claim block work forever,
         and the worst case of a missed claim is a rare double-review, which we've accepted). A claim
-        a worker on this host recorded locally (TAUCETI_REACTIONS=0) counts like a reaction."""
+        a worker on this host recorded locally (see add_reaction) counts like a reaction."""
         with transport.read_context(fresh=True, direct=True):
             rs = self.reactions(comment_id)
         newest = _local_claim(comment_id, emoji)[0]
@@ -1583,13 +1583,17 @@ class GitHub:
         return max(0, int(time.time()) - newest)
 
     def add_reaction(self, comment_id: int, emoji: str = CONTEST_CLAIM_EMOJI) -> bool | None:
-        """Add `emoji` to a review comment (idempotent per (login, content)). False on failure — a
-        claim we couldn't post just means a peer may double up, which is acceptable. With
-        TAUCETI_REACTIONS=0 the claim is a file under the shared GitHub state directory instead: the
-        workers sharing that directory honour it, workers elsewhere cannot see it, and None means a
-        peer sharing it holds an unexpired claim."""
-        if not reactions_enabled():
-            return _record_local_claim(comment_id, emoji)
+        """Claim a contest: add `emoji` to a review comment (idempotent per (login, content)). False on
+        failure — a claim we couldn't post just means a peer may double up, which is acceptable.
+
+        Whatever TAUCETI_REACTIONS says, the claim is first a file under the shared GitHub state
+        directory, taken under its lock, so the workers sharing that directory exclude each other
+        even when only some of them post reactions; None means one of them holds an unexpired claim,
+        and then nothing is posted. With TAUCETI_REACTIONS=0 that file is the whole claim, and workers
+        elsewhere cannot see it."""
+        local = _record_local_claim(comment_id, emoji)
+        if local is None or not reactions_enabled():
+            return local
         p = self._gh(
             ["api", "-X", "POST", f"/repos/{self.repo}/pulls/comments/{comment_id}/reactions", "-f", f"content={emoji}"]
         )
@@ -1604,10 +1608,16 @@ class GitHub:
         return p.returncode == 0
 
     def remove_reaction(self, comment_id: int, emoji: str = CONTEST_CLAIM_EMOJI) -> bool:
-        """Remove our own `emoji` reaction from a review comment (releases the claim). Looks up the
-        reaction id for THIS login, then deletes it; a no-op (True) if we hold none."""
+        """Release the claim add_reaction took: this process's record on the host and, with reactions
+        on, our own `emoji` reaction on the review comment."""
+        released = _release_local_claim(comment_id, emoji)
         if not reactions_enabled():
-            return _release_local_claim(comment_id, emoji)
+            return released
+        deleted = self._delete_own_reaction(comment_id, emoji)
+        return released and deleted
+
+    def _delete_own_reaction(self, comment_id: int, emoji: str) -> bool:
+        """Looks up the reaction id for THIS login, then deletes it; a no-op (True) if we hold none."""
         ids = getattr(self, "_claim_reaction_ids", {})
         rid = ids.get((comment_id, emoji))
         if rid is None:
