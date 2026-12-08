@@ -326,29 +326,44 @@ REVALIDATE_S = 7 * 86400
 
 
 def _fingerprint(item: TargetItem) -> str:
-    """What a remembered search result depends on besides the forge: the item's clauses (a
-    `partial:` clause can excuse the landing) and the content branch."""
+    """What a remembered search result depends on besides the source searched (which the record
+    keeps beside it): the item's clauses (a `partial:` clause can excuse the landing) and the
+    content branch."""
     text = json.dumps([item.area, item.slug, list(item.meta), content_base()], ensure_ascii=False)
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+def source_key(source) -> str:
+    """The repository a target-list source reads, as the prerequisite record names it: a native
+    (Forgejo) source's qualified repository key, any other `github:` and its GitHub `repo`."""
+    if getattr(source, "direct_source", False) is True:
+        return str(source.repository.key)
+    return "github:" + str(getattr(source, "repo", None) or "").casefold()
+
+
 class PrerequisiteMemory:
     """Per-worker record of the prerequisite searches of earlier rounds (`memory` of live_targets):
-    when each item was last searched and the landings found. An entry counts only while its
-    item's fingerprint is unchanged; an unreadable file is an empty memory and an unwritable one
-    leaves the round as it would be without it."""
+    when each item was last searched on each source, and the landings found, each with the source
+    that showed it (`source_key`). `sources` are the keys of the sources this round searches: a
+    search counts only on them, and a landing only while its source is one of them, so a source
+    turned off (TAUCETI_ROADMAP_TARGETS_GITHUB=0) or no longer seen leaves its landings aside
+    until it is back. An entry counts only while its item's fingerprint is unchanged; an unreadable
+    file is an empty memory and an unwritable one leaves the round as it would be without it."""
 
-    def __init__(self, path: Path | None, now: float):
-        self.path, self.now = path, now
-        self.searched: dict[str, tuple[str, float]] = {}  # id -> (fingerprint, time)
+    def __init__(self, path: Path | None, now: float, sources: Iterable[str] = ()):
+        self.path, self.now, self.sources = path, now, tuple(sources)
+        self.searched: dict[str, tuple[str, dict[str, float]]] = {}  # id -> (fingerprint, {source: time})
         self.landed: dict[str, dict] = {}
         if path is None:
             return
         try:
             data = json.loads(Path(path).read_text())
-            searched = {str(k): (str(v[0]), float(v[1])) for k, v in data.get("searched", {}).items()}
+            searched = {
+                str(k): (str(v[0]), {str(s): float(at) for s, at in v[1].items()})
+                for k, v in data.get("searched", {}).items()
+            }
             landed = {
-                str(k): {"print": str(v["print"]), "pr": v.get("pr"), "at": float(v["at"])}
+                str(k): {"print": str(v["print"]), "source": str(v["source"]), "pr": v.get("pr"), "at": float(v["at"])}
                 for k, v in data.get("landed", {}).items()
             }
         except FileNotFoundError:
@@ -363,24 +378,29 @@ class PrerequisiteMemory:
         return f"{item.area}/{item.slug}"
 
     def last_searched(self, item: TargetItem) -> float:
-        fp, at = self.searched.get(self._id(item), ("", 0.0))
-        return at if fp == _fingerprint(item) else 0.0
+        """When the item was last searched on all of this round's sources; 0 if one never was."""
+        fp, at = self.searched.get(self._id(item), ("", {}))
+        return min((at.get(s, 0.0) for s in self.sources), default=0.0) if fp == _fingerprint(item) else 0.0
 
     def remembered(self, item: TargetItem) -> dict | None:
         entry = self.landed.get(self._id(item))
-        return entry if entry is not None and entry["print"] == _fingerprint(item) else None
+        held = entry is not None and entry["print"] == _fingerprint(item) and entry["source"] in self.sources
+        return entry if held else None
 
     def stale(self, item: TargetItem) -> bool:
         entry = self.remembered(item)
         return entry is not None and self.now - entry["at"] >= REVALIDATE_S
 
-    def record(self, item: TargetItem, pr) -> None:
+    def record(self, item: TargetItem, pr, source: str | None = None) -> None:
+        """This round's search of `item` on its sources: the landing `pr` that `source` showed, or
+        None, which drops a recorded landing of one of them but keeps another source's."""
         ident, fp = self._id(item), _fingerprint(item)
-        self.searched[ident] = (fp, self.now)
-        if pr is None:
-            self.landed.pop(ident, None)
-        else:
-            self.landed[ident] = {"print": fp, "pr": pr, "at": self.now}
+        old, at = self.searched.get(ident, ("", {}))
+        self.searched[ident] = (fp, {**(at if old == fp else {}), **dict.fromkeys(self.sources, self.now)})
+        if pr is not None:
+            self.landed[ident] = {"print": fp, "source": source, "pr": pr, "at": self.now}
+        elif self.landed.get(ident, {}).get("source") in self.sources:
+            del self.landed[ident]
 
     def save(self, targets: Targets) -> None:
         if self.path is None:
@@ -405,7 +425,8 @@ def live_targets(targets: Targets, gh, others: Iterable = (), memory: Path | Non
     old landing still unlocks its children after it leaves the recent listing: at most
     PREREQUISITE_SEARCHES items a round, BLOCKED_SEARCHES of them kept for those that wait on
     others, least recently searched first in each group. `memory` (a JSON file, PrerequisiteMemory)
-    carries the search times and the landings found from round to round; without it the order
+    carries the search times and the landings found from round to round, each bound to the source
+    searched, so a landing counts only while that source is one of the round's; without it the order
     within a group is random. Raises GitHubError or SourceUnavailable when a required source read
     fails."""
     inflight: set[Key] = set()
@@ -427,7 +448,8 @@ def live_targets(targets: Targets, gh, others: Iterable = (), memory: Path | Non
     live = overlay_live(targets, inflight, done)
     if not incomplete:
         return live
-    seen = PrerequisiteMemory(memory, time.time())
+    keyed = [(source_key(source), source) for source in incomplete]
+    seen = PrerequisiteMemory(memory, time.time(), [k for k, _ in keyed])
     recalled = {(it.area, it.slug) for it in live.items() if it.status != "done" and seen.remembered(it)}
     live = overlay_live(targets, inflight, done | recalled)
     needed = {slug for item in live.items() if item.status == "open" for slug in item.needs}
@@ -456,8 +478,8 @@ def live_targets(targets: Targets, gh, others: Iterable = (), memory: Path | Non
     try:
         for item in chosen:
             key = (item.area, item.slug)
-            pr = next((n for source in incomplete if (n := landed_pr(item, source)) is not None), None)
-            seen.record(item, pr)
+            pr, by = next(((n, k) for k, source in keyed if (n := landed_pr(item, source)) is not None), (None, None))
+            seen.record(item, pr, by)
             if pr is None:
                 recalled.discard(key)
             else:
@@ -506,6 +528,11 @@ class GitHubMarkerReads:
         self.gh = gh if gh is not None else GitHub()
         self._rows: list[dict] | None = None
         self._items: dict[str, list[dict]] = {}
+
+    @property
+    def repo(self) -> str | None:
+        """The GitHub repository read, which names this source in the prerequisite record."""
+        return getattr(self.gh, "repo", None)
 
     def _read(self, fetch):
         from .config import GitHubUnavailable

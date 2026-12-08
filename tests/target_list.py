@@ -312,6 +312,21 @@ class LiveView(unittest.TestCase):
         self.assertEqual(len(items), count)
         self.assertEqual(len(set(items)), count)
 
+    def test_a_search_counts_only_on_the_sources_it_read(self):
+        listed = t.parse_targets("<!-- tauceti-targets:v1 -->\n## Algebra\n- [ ] `old` — x\n")
+        item = listed.find("old")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / t.PREREQUISITES_FILE
+            memory = t.PrerequisiteMemory(path, 100.0, ["forgejo:one"])
+            memory.record(item, None)
+            memory.save(listed)
+            self.assertEqual(t.PrerequisiteMemory(path, 200.0, ["forgejo:one"]).last_searched(item), 100.0)
+            both = t.PrerequisiteMemory(path, 200.0, ["forgejo:one", "github:two"])
+            self.assertEqual(both.last_searched(item), 0.0)  # never searched on github:two
+            both.record(item, None)
+            both.save(listed)
+            self.assertEqual(t.PrerequisiteMemory(path, 300.0, ["github:two"]).last_searched(item), 200.0)
+
     def test_a_long_area_is_assigned_with_the_item_and_its_needs_only(self):
         lines = ["<!-- tauceti-targets:v1 -->", "Goal: one theorem.", "## Algebra", "- [x] `base` — the foundation"]
         lines += [f"- [ ] `filler{i}` — {'x' * 60} (needs: base)" for i in range(600)]
@@ -1125,6 +1140,28 @@ class ForgejoRound(unittest.TestCase):
         with patch.dict(os.environ, {"TAUCETI_ROADMAP_TARGETS_GITHUB": "0"}):
             self.assertIn("Your target is assigned: `first` in `Algebra`", self.author())
         self.github_reads.assert_not_called()
+
+    def test_a_remembered_github_landing_counts_only_in_a_round_that_reads_github(self):
+        from tauceti_worker.constants import TAUCETI
+
+        self.api.max_pages = 1  # the Forgejo listing is incomplete, so `first` is searched there as well
+        self.fixture.closed = [[Forgejo.pull(40, marker("Algebra", "elsewhere"))]]
+        self.github_rows = GitHubHistoryLookup.NEWER
+        self.github_found = [
+            {"number": 2, "title": "t", "body": marker("Algebra", "first"), "state": "MERGED", "baseRefName": "main"}
+        ]
+        record = self.tmp / t.PREREQUISITES_FILE
+        with patch.object(t, "log"):
+            self.assertIn("Your target is assigned: `second` in `Algebra`", self.author())
+            landed = json.loads(record.read_text())["landed"]["Algebra/first"]
+            self.assertEqual((landed["pr"], landed["source"]), (2, f"github:{TAUCETI.casefold()}"))
+            self.github_found = []  # from here on only the record knows of #2
+            with patch.dict(os.environ, {"TAUCETI_ROADMAP_TARGETS_GITHUB": "0"}):
+                prompt = self.author()
+            self.assertIn("Your target is assigned: `first` in `Algebra`", prompt)
+            self.assertIn("  - [ ] `second` — b (needs: `first` [ ])", prompt)
+            self.assertIn("Algebra/first", json.loads(record.read_text())["landed"])
+            self.assertIn("Your target is assigned: `second` in `Algebra`", self.author())
 
     def test_the_common_dispatch_takes_a_roadmap_round_on_forgejo(self):
         """dispatch → _still_actionable → the Forgejo adapter's candidate authorization → do_roadmap.

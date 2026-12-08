@@ -3882,6 +3882,11 @@ class _SharedGitHubReads:
     def __init__(self, gh):
         self.gh = gh
 
+    @property
+    def repo(self):
+        """The GitHub repository read, which names this source in the prerequisite record."""
+        return getattr(self.gh, "repo", None)
+
     def open_prs(self):
         from .worker_sources import shared_github_environment
 
