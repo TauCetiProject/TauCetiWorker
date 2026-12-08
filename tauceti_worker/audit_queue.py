@@ -31,7 +31,6 @@ and a content checkout. Fetching them is the caller's.
     entries(sections, inputs)                  the due sections, in queue order
     queue_file(entries, limit)                 the `tauceti-audit-queue/v1` document
     StatementsValidity(statements)             declaration validity from a statements export
-    texts_carried_to(current, classifications) the texts editorial changes carry to the current one
     landing_facts(rows, source)                pull request rows as `tauceti-target-landings/v1` rows
     audits_used(records, auditor, now)         this auditor's assessments in the last day
 """
@@ -80,10 +79,11 @@ class AuditQueueError(Exception):
 def _state():
     try:
         from tauceti_tools import section_state
+        from tauceti_tools.section_state import carried_texts  # noqa: F401
     except ImportError as error:
         raise AuditQueueError(
             f"tauceti_tools.section_state is not importable ({error}); the audit queue needs a TauCetiTools "
-            "checkout that has it"
+            "checkout that has it with carried_texts"
         ) from None
     return section_state
 
@@ -385,28 +385,6 @@ def read_statements(path: Path) -> Statements:
     return Statements(commit, hashes)
 
 
-def texts_carried_to(current: tuple[int, str], classifications: Iterable[dict]) -> set[tuple[int, str]]:
-    """The texts `(fp_rule, fp)` that editorial changes carry to `current`, `current` among them, by
-    the rule `section_state.effective` applies: a change classified both editorial and strengthened
-    carries nothing. `classifications` are one section's rows in `effective`'s shape."""
-    kinds: dict[tuple, set[str]] = {}
-    for row in classifications:
-        if row.get("fp_rule") is not None:
-            start = end = row["fp_rule"]
-        else:
-            start, end = row["from_rule"], row["to_rule"]
-        kinds.setdefault(((start, row["from_fp"]), (end, row["to_fp"])), set()).add(row["kind"])
-    editorial = [edge for edge, k in kinds.items() if k == {"editorial"}]
-    seen, todo = {current}, [current]
-    while todo:
-        node = todo.pop()
-        for source, target in editorial:
-            if target == node and source not in seen:
-                seen.add(source)
-                todo.append(source)
-    return seen
-
-
 def baselines(confirming: list[dict], revisions: dict[str, int]) -> list[dict]:
     """The confirmations of one piece of evidence that stand as its baseline: those no other one is
     at a revision strictly after. A confirmation at a revision `revisions` does not place is one only
@@ -421,10 +399,10 @@ def baselines(confirming: list[dict], revisions: dict[str, int]) -> list[dict]:
 class StatementsValidity:
     """Declaration validity from a statements export. Each piece of evidence is checked against its
     baseline (`baselines`), the latest in library order of the confirmations of it that judge the
-    current text or one editorial changes carry to it (`texts_carried_to`), so a re-audit replaces
-    what earlier ones recorded and a confirmation of another text, kept as history, decides nothing
-    here: each TauCeti declaration a baseline relied on, with the
-    `statement_sha256` it recorded, is looked up by name. A name the export lacks is `removed`, a
+    current text or one editorial changes carry to it (`section_state.carried_texts`), so a re-audit
+    replaces what earlier ones recorded and a confirmation of another text, kept as history, decides
+    nothing here: each TauCeti declaration a baseline relied on, with the `statement_sha256` it
+    recorded, is looked up by name. A name the export lacks is `removed`, a
     different hash `changed`; the evidence takes the worst finding among its baseline's declarations,
     checked at the export's `source_commit`."""
 
@@ -449,7 +427,7 @@ class StatementsValidity:
     def __call__(
         self, section: Section, assessments: list[dict], revisions: dict[str, int], classifications: list[dict]
     ) -> list[dict]:
-        applicable = texts_carried_to((section.fp_rule, section.fp), classifications)
+        applicable = _state().carried_texts(classifications, (section.fp_rule, section.fp))
         confirming: dict[tuple, list[dict]] = {}
         for record in assessments:
             if record.get("verdict") != "confirms" or (record["fp_rule"], shown(record["fp"])) not in applicable:
@@ -631,8 +609,8 @@ def entries(chosen: Iterable[Section], inputs: Inputs) -> list[dict]:
     reasons = state_module.REASONS
     ranked = []
     for section in chosen:
-        got = gather(section, inputs)
         try:
+            got = gather(section, inputs)
             state = state_module.effective(section.spec(), got.records)
         except ValueError as error:
             raise AuditQueueError(f"{section.key}: the records about it are not consistent: {error}") from None

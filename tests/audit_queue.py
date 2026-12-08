@@ -29,6 +29,7 @@ from tauceti_worker.targets import parse_targets  # noqa: E402
 
 try:
     from tauceti_tools import section_state  # noqa: F401
+    from tauceti_tools.section_state import carried_texts  # noqa: F401
 except ImportError:
     section_state = None
 NEEDS_STATE = unittest.skipIf(section_state is None, "tauceti_tools.section_state is not importable")
@@ -335,30 +336,6 @@ class Validity(Fixture):
         for name, kind, records, want in cases:
             got = self.queue([row], records, classifications=[dict(change, kind=kind)], validity=validity)
             self.assertEqual([e["reason"] for e in got], want, name)
-
-    def test_texts_carried_to_agrees_with_the_state(self):
-        c, d, e = "cccccccccccc", "dddddddddddd", "eeeeeeeeeeee"
-
-        def change(n, a, b, kind, **rules):
-            return {"id": f"c#section{n}", "from_fp": a, "to_fp": b, "kind": kind, **(rules or {"fp_rule": 1})}
-
-        rows = [
-            change(1, OLD, FP, "editorial"),
-            change(2, c, OLD, "editorial"),
-            change(3, d, FP, "strengthened"),
-            change(4, e, FP, "editorial"),
-            change(5, e, FP, "strengthened", from_rule=1, to_rule=1),
-            change(6, "f" * 12, OLD, "editorial", from_rule=0, to_rule=1),
-        ]
-        carried = aq.texts_carried_to((1, FP), rows)
-        self.assertEqual(carried, {(1, FP), (1, OLD), (1, c), (0, "f" * 12)})
-        for version in [(1, v) for v in (FP, OLD, c, d, e)] + [(0, "f" * 12), (2, FP)]:
-            marker = {"ref": "10", "landing": "merged", "verified": True, "partial": False, "reviewer": "reader"}
-            marker.update(fp_rule=version[0], fp=version[1])
-            state = section_state.effective(
-                {"key": "Alg.1.1", "fp": FP, "fp_rule": 1}, {"markers": [marker], "classifications": rows}
-            )
-            self.assertEqual(state.status == "done", version in carried, version)
 
     def test_a_confirmed_landing_is_due_again_when_its_declaration_changes_or_goes(self):
         row = pull(10, "Alg.1.1")
