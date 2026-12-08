@@ -48,6 +48,7 @@ import zlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import credits as cr
 from .constants import ROADMAP_DIR
@@ -61,6 +62,7 @@ ASSESSMENTS_FILE = "ASSESSMENTS.md"
 CHANGES_DIR = "goals/fingerprint-changes"
 COMPLETED_DIR = os.environ.get("TAUCETI_COMPLETED_DIR", "Completed")
 FP_SHOWN = 12
+GITHUB_HOST = "github.com"
 # One assessment record lists at most this much evidence.
 MAX_EVIDENCE = 20
 DAY_S = 86400
@@ -301,13 +303,19 @@ def landing_facts(rows: Iterable[dict], source) -> list[dict]:
 
 
 def _excused(item: TargetItem | None, row: dict) -> bool:
-    """Whether the item's `partial:` clause names this pull request."""
+    """Whether the item's `partial:` clause names this pull request. A URL names the pull request it
+    is the URL of (`ref_key`). `#N`, the target list's form for a GitHub pull request, names number N
+    of a GitHub row: one without a URL, as GitHub's listings give it, or with a URL on GitHub's host,
+    as its targeted read gives it. A row on another forge is named by its URL only."""
     if item is None:
         return False
-    if row.get("url"):
-        clauses = " ".join(c for c in item.meta if c.partition(":")[0].strip().lower() == "partial")
-        return ref_key(row["url"]) in {ref_key(u) for u in re.findall(r"https?://[^\s,;]+", clauses, re.I)}
-    return row["number"] in partial_prs(item)
+    url = row.get("url")
+    if (not url or urlsplit(url).netloc.lower() == GITHUB_HOST) and row["number"] in partial_prs(item):
+        return True
+    if not url:
+        return False
+    clauses = " ".join(c for c in item.meta if c.partition(":")[0].strip().lower() == "partial")
+    return ref_key(url) in {ref_key(u) for u in re.findall(r"https?://[^\s,;]+", clauses, re.I)}
 
 
 def _marker_rows(section: Section, landings: Iterable[dict], base: str) -> list[tuple[dict, int | None]]:

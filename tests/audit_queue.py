@@ -159,6 +159,41 @@ class Queue(Fixture):
         ]
         self.assertEqual(self.queue(rows), [])
 
+    def test_a_partial_clause_names_a_pull_request_whether_or_not_its_row_has_a_url(self):
+        own, other = "https://github.com/org/lib/pull/42", "https://github.com/else/lib/pull/42"
+        forgejo = "https://forge.invalid/org/lib/pull/42"
+        confirms = assessment("a1", "Alg.1.1", "confirms", [("marker", "42")])
+        self.write_assessments([confirms])
+
+        def status(clause, url=None):
+            goal = GOAL.replace(f"first (fp: {FP}; needs: none)", f"first (fp: {FP}; needs: none; partial: {clause})")
+            section = next(s for s in aq.sections([parse_targets(goal)], self.roadmap)[0] if s.key == "Alg.1.1")
+            row = pull(42, "Alg.1.1")
+            if url is not None:
+                row["url"] = url
+            inputs = aq.Inputs(
+                now=5000,
+                assessments=aq.read_assessments(self.roadmap),
+                landings=[row],
+                revisions=POSITIONS,
+                base="main",
+            )
+            return section_state.effective(section.spec(), aq.gather(section, inputs).records).status
+
+        self.assertEqual(status("#7"), "done")
+        cases = (
+            ("#42", None, "open"),
+            ("#42", own, "open"),  # the same pull request once a targeted read adds its URL
+            ("#42", forgejo, "done"),  # `#N` names a GitHub pull request
+            (own.upper(), own, "open"),
+            (other, own, "done"),
+            (forgejo, own, "done"),
+            (forgejo, forgejo, "open"),
+            (own, forgejo, "done"),
+        )
+        for clause, url, want in cases:
+            self.assertEqual(status(clause, url), want, (clause, url))
+
     def test_order_is_reason_then_oldest_evidence_then_key(self):
         rows = [
             pull(10, "Alg.1.1", merged_at=3000),
