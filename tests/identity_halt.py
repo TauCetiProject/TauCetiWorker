@@ -858,6 +858,24 @@ class ForgejoHaltTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from the selected worker"):
                 load_source()
 
+    def test_a_configured_id_is_compared_as_a_number(self):
+        from tauceti_worker.source_cli import load_source
+        from tauceti_worker.worker_sources import verify_forgejo_identity
+
+        # `0003` is user 3: neither the round's check nor activation halts on the spelling.
+        os.environ["TAUCETI_FORGEJO_USER_ID"] = "0003"
+        self.assertEqual(self.run_cli("_round", "--worker-id", "w1", "--forgejo"), (0, True))
+        self.serve({"id": 3, "login": "worker"})
+        with self.activation():
+            self.assertEqual(os.environ["TAUCETI_FORGEJO_USER_ID"], "3")
+            self.assertEqual(load_source().repo, "one/project")
+        self.assertFalse(self.halt.exists())
+        # Another user still halts, and the record names the configured user as Forgejo spells it.
+        self.serve({"id": 4, "login": "other"})
+        with self.assertRaises(Halted) as raised:
+            verify_forgejo_identity()
+        self.assertIn("expected user 3,", str(raised.exception))
+
     def test_shared_github_coordination_uses_the_verified_account(self):
         from tauceti_tools import git_credentials
 

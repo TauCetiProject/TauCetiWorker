@@ -196,13 +196,16 @@ def native_source(cfg):
 
 
 def forgejo_identity():
-    """The native user ID the selected Forgejo source must act as, or None when none is configured."""
+    """The native user ID the selected Forgejo source must act as, or None when none is configured.
+
+    Returned in canonical form (`0017` is user `17`), as Forgejo and the source's actor spell it.
+    """
     expected = os.environ.get("TAUCETI_FORGEJO_USER_ID")
     if os.environ.get("TAUCETI_WORKER_FORGES", "github") == "github" or not expected:
         return None
     if not expected.isascii() or not expected.isdigit() or int(expected) < 1:
         raise Die("TAUCETI_FORGEJO_USER_ID must be a native Forgejo user ID")
-    return expected
+    return str(int(expected))
 
 
 def verify_forgejo_identity():
