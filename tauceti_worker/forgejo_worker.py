@@ -214,7 +214,7 @@ class ForgejoWorkerSource(ForgejoReadSource):
                     return self.api.request("GET", path)
                 except ForgeError as error:
                     suffix = path.split("/", 3)[-1]
-                    candidate_read = suffix.startswith(("compare/", "git/commits/"))
+                    candidate_read = suffix.startswith(("compare/", "git/commits/", "commits?"))
                     oversized_compare = (
                         suffix.startswith("compare/")
                         and isinstance(error, Incomplete)

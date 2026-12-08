@@ -59,7 +59,9 @@ def commit_on_base(read_json: Callable[[str], object], repository: str, branch: 
     """Prove ancestry against one immutable observation of the configured branch.
 
     Forgejo Compare has no GitHub status, and zero commits can also mean no common
-    history. Distinct native tips therefore need a nonempty reverse comparison.
+    history. Distinct native tips therefore also need the commits reachable from
+    ``sha`` and not from the tip to be none, which holds exactly when ``sha`` is on
+    the branch and costs one listed commit however much has landed since.
     The caller owns caching, authorization and the API origin of ``read_json``.
     """
     try:
@@ -86,14 +88,8 @@ def commit_on_base(read_json: Callable[[str], object], repository: str, branch: 
             or forward.get("commits") != []
         ):
             return False
-        reverse = read_json(f"{path}/compare/{sha}...{tip}{suffix}")
-        return (
-            isinstance(reverse, dict)
-            and type(reverse.get("total_commits")) is int
-            and reverse["total_commits"] > 0
-            and isinstance(reverse.get("commits"), list)
-            and bool(reverse["commits"])
-        )
+        unreached = read_json(f"{path}/commits?sha={sha}&not={tip}&limit=1&stat=false&verification=false&files=false")
+        return unreached == []
     except Exception:  # unavailable or malformed proof cannot complete a milestone
         return False
 
