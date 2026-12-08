@@ -97,7 +97,12 @@ settle it like a merge), so a round can write them where the queue reads them:
 compared the landing with the whole section) are optional, as is `revisions`,
 positions of library commits for a caller without a content checkout. A
 pull request's `partial:` clause in the goal's item makes its landing partial,
-as it does for the target list.
+as it does for the target list: a URL there names the pull request at that
+URL (any case, no trailing slash), and `#N`, the list's form for a GitHub pull
+request, names number N of a GitHub row, whether the row has no `url` (as
+GitHub's listings give it) or one on `github.com` (as a targeted read gives
+it), so the same pull request is partial or not however much of it the source
+supplied. A row on another forge is named by its URL only.
 
 ## Declaration validity
 
@@ -105,8 +110,8 @@ A confirmation stands only while the declarations it relied on say the same
 thing. With `--statements`, each piece of evidence is checked against its
 baseline: the confirming assessments of it at the latest library revision, by
 position on the `--content` history, among those of the section's current text
-or of a text editorial changes carry to it (`texts_carried_to`, the state
-function's rule: a change classified both ways carries nothing). A confirmation
+or of a text editorial changes carry to it (`section_state.carried_texts`, the
+state function's own rule: a change classified both ways carries nothing). A confirmation
 of another text, such as a later assessment of an earlier, weaker text, stays
 in the assessments the state function reads as history but is never a baseline,
 so it cannot hide that a declaration the current text's confirmation relied on

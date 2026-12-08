@@ -29,6 +29,7 @@ from tauceti_worker.targets import parse_targets  # noqa: E402
 
 try:
     from tauceti_tools import section_state  # noqa: F401
+    from tauceti_tools.section_state import carried_texts  # noqa: F401
 except ImportError:
     section_state = None
 NEEDS_STATE = unittest.skipIf(section_state is None, "tauceti_tools.section_state is not importable")
@@ -159,6 +160,41 @@ class Queue(Fixture):
         ]
         self.assertEqual(self.queue(rows), [])
 
+    def test_a_partial_clause_names_a_pull_request_whether_or_not_its_row_has_a_url(self):
+        own, other = "https://github.com/org/lib/pull/42", "https://github.com/else/lib/pull/42"
+        forgejo = "https://forge.invalid/org/lib/pull/42"
+        confirms = assessment("a1", "Alg.1.1", "confirms", [("marker", "42")])
+        self.write_assessments([confirms])
+
+        def status(clause, url=None):
+            goal = GOAL.replace(f"first (fp: {FP}; needs: none)", f"first (fp: {FP}; needs: none; partial: {clause})")
+            section = next(s for s in aq.sections([parse_targets(goal)], self.roadmap)[0] if s.key == "Alg.1.1")
+            row = pull(42, "Alg.1.1")
+            if url is not None:
+                row["url"] = url
+            inputs = aq.Inputs(
+                now=5000,
+                assessments=aq.read_assessments(self.roadmap),
+                landings=[row],
+                revisions=POSITIONS,
+                base="main",
+            )
+            return section_state.effective(section.spec(), aq.gather(section, inputs).records).status
+
+        self.assertEqual(status("#7"), "done")
+        cases = (
+            ("#42", None, "open"),
+            ("#42", own, "open"),  # the same pull request once a targeted read adds its URL
+            ("#42", forgejo, "done"),  # `#N` names a GitHub pull request
+            (own.upper(), own, "open"),
+            (other, own, "done"),
+            (forgejo, own, "done"),
+            (forgejo, forgejo, "open"),
+            (own, forgejo, "done"),
+        )
+        for clause, url, want in cases:
+            self.assertEqual(status(clause, url), want, (clause, url))
+
     def test_order_is_reason_then_oldest_evidence_then_key(self):
         rows = [
             pull(10, "Alg.1.1", merged_at=3000),
@@ -208,6 +244,30 @@ class Queue(Fixture):
         self.assertNotIn(
             "conflicting-assessments", [e["reason"] for e in self.queue(rows, [confirms, rejects, settle])]
         )
+
+    def test_a_mixed_reaudit_settles_the_conflict_that_queued_it(self):
+        r5 = "5" * 40
+        revisions = {**POSITIONS, r5: 5}
+        rows = [pull(10, "Alg.1.1", revision=R1), pull(11, "Alg.1.1", revision=R1)]
+        both = assessment("a1", "Alg.1.1", "confirms", [("marker", "10"), ("marker", "11")], revision=R2)
+        rejects = assessment("a2", "Alg.1.1", "rejects", [("marker", "10")], at="2026-12-02T00:00:00Z")
+        (entry,) = self.queue(rows, [both, rejects], revisions=revisions)
+        self.assertEqual(entry["reason"], "conflicting-assessments")
+        self.assertEqual(entry["evidence"], [{"kind": "marker", "ref": "10"}, {"kind": "marker", "ref": "11"}])
+
+        def mixed(n, revision, at):
+            # What `audit apply` writes for a confirms answer that judged some evidence insufficient:
+            # one record per verdict, alike but for id, verdict and evidence.
+            shared = {"revision": revision, "at": at, "reason": "11 completes the section; 10 does not"}
+            return [
+                assessment(f"c{n}", "Alg.1.1", "confirms", [("marker", "11")], **shared),
+                assessment(f"r{n}", "Alg.1.1", "rejects", [("marker", "10")], **shared),
+            ]
+
+        settled = [both, rejects, *mixed(4, R4, "2026-12-03T00:00:00Z")]
+        self.assertEqual(self.queue(rows, settled, revisions=revisions), [])
+        again = [*settled, *mixed(5, r5, "2026-12-04T00:00:00Z")]
+        self.assertEqual(self.queue(rows, again, revisions=revisions), [])
 
     def test_classifications_are_read_and_roadmap_entries_reported(self):
         directory = self.roadmap / "goals" / "fingerprint-changes"
@@ -300,30 +360,6 @@ class Validity(Fixture):
         for name, kind, records, want in cases:
             got = self.queue([row], records, classifications=[dict(change, kind=kind)], validity=validity)
             self.assertEqual([e["reason"] for e in got], want, name)
-
-    def test_texts_carried_to_agrees_with_the_state(self):
-        c, d, e = "cccccccccccc", "dddddddddddd", "eeeeeeeeeeee"
-
-        def change(n, a, b, kind, **rules):
-            return {"id": f"c#section{n}", "from_fp": a, "to_fp": b, "kind": kind, **(rules or {"fp_rule": 1})}
-
-        rows = [
-            change(1, OLD, FP, "editorial"),
-            change(2, c, OLD, "editorial"),
-            change(3, d, FP, "strengthened"),
-            change(4, e, FP, "editorial"),
-            change(5, e, FP, "strengthened", from_rule=1, to_rule=1),
-            change(6, "f" * 12, OLD, "editorial", from_rule=0, to_rule=1),
-        ]
-        carried = aq.texts_carried_to((1, FP), rows)
-        self.assertEqual(carried, {(1, FP), (1, OLD), (1, c), (0, "f" * 12)})
-        for version in [(1, v) for v in (FP, OLD, c, d, e)] + [(0, "f" * 12), (2, FP)]:
-            marker = {"ref": "10", "landing": "merged", "verified": True, "partial": False, "reviewer": "reader"}
-            marker.update(fp_rule=version[0], fp=version[1])
-            state = section_state.effective(
-                {"key": "Alg.1.1", "fp": FP, "fp_rule": 1}, {"markers": [marker], "classifications": rows}
-            )
-            self.assertEqual(state.status == "done", version in carried, version)
 
     def test_a_confirmed_landing_is_due_again_when_its_declaration_changes_or_goes(self):
         row = pull(10, "Alg.1.1")
