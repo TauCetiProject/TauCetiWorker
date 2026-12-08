@@ -103,7 +103,13 @@ as it does for the target list.
 A confirmation stands only while the declarations it relied on say the same
 thing. With `--statements`, each piece of evidence is checked against its
 baseline: the confirming assessments of it at the latest library revision, by
-position on the `--content` history. A re-audit therefore replaces what earlier
+position on the `--content` history, among those of the section's current text
+or of a text editorial changes carry to it (`texts_carried_to`, the state
+function's rule: a change classified both ways carries nothing). A confirmation
+of another text, such as a later assessment of an earlier, weaker text, stays
+in the assessments the state function reads as history but is never a baseline,
+so it cannot hide that a declaration the current text's confirmation relied on
+changed. A re-audit therefore replaces what earlier
 confirmations recorded, and a statement that changed and was then reconfirmed
 is not due again. Confirmations at revisions the history does not place are a
 baseline only while no confirmation of that evidence is placed; the state
@@ -114,8 +120,8 @@ name is `removed`, a different hash `changed`, and the evidence is due again as
 `declaration-changed`, checked at the export's `source_commit`. Mathlib
 declarations, and declarations recorded without a hash, are not checked; a
 baseline recording none leaves its evidence unchecked. Validity is a list of
-providers (`Inputs.validity`), each given the section, its assessments and the
-revision positions; a second one, for a statement that is unchanged while what
+providers (`Inputs.validity`), each given the section, its assessments, the
+revision positions and the section's classifications; a second one, for a statement that is unchanged while what
 it rests on changed, would sit beside this one.
 
 ## Fingerprint classifications

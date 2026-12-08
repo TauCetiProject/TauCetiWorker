@@ -279,6 +279,52 @@ class Validity(Fixture):
             got = self.queue([row], records, revisions=revisions, validity=(self.statements(hashes, commit),))
             self.assertEqual([e["reason"] for e in got], want, name)
 
+    def test_a_later_confirmation_of_a_weaker_earlier_text_is_not_the_baseline(self):
+        # A → B strengthened; B confirmed at R2 relying on `2 ≤ 3`; the declaration is weakened to
+        # `1 ≤ 3` and an assessment of the historical A text confirms that at R3.
+        row = pull(10, "Alg.1.1", revision=R1)
+        row["reviewer"] = "reader"
+        relied = [{"name": "Lib.thm", "in": "TauCeti", "statement_sha256": "2" * 64}]
+        at_b = assessment("a1", "Alg.1.1", "confirms", [("marker", "10")], revision=R2, declarations=relied)
+        weaker = [{"name": "Lib.thm", "in": "TauCeti", "statement_sha256": "1" * 64}]
+        at_a = assessment(
+            "a2", "Alg.1.1", "confirms", [("marker", "10")], revision=R3, fp=OLD, roadmap_commit=R1, declarations=weaker
+        )
+        change = {"id": "c#section1", "key": "Alg.1.1", "from_fp": OLD, "to_fp": FP, "fp_rule": 1}
+        validity = (self.statements({"Lib.thm": "1" * 64}),)
+        cases = (
+            ("strengthened: B/R2 is the baseline", "strengthened", [at_b, at_a], ["declaration-changed"]),
+            ("without the historical record", "strengthened", [at_b], ["declaration-changed"]),
+            ("editorial: A/R3 carries and replaces B/R2", "editorial", [at_b, at_a], []),
+        )
+        for name, kind, records, want in cases:
+            got = self.queue([row], records, classifications=[dict(change, kind=kind)], validity=validity)
+            self.assertEqual([e["reason"] for e in got], want, name)
+
+    def test_texts_carried_to_agrees_with_the_state(self):
+        c, d, e = "cccccccccccc", "dddddddddddd", "eeeeeeeeeeee"
+
+        def change(n, a, b, kind, **rules):
+            return {"id": f"c#section{n}", "from_fp": a, "to_fp": b, "kind": kind, **(rules or {"fp_rule": 1})}
+
+        rows = [
+            change(1, OLD, FP, "editorial"),
+            change(2, c, OLD, "editorial"),
+            change(3, d, FP, "strengthened"),
+            change(4, e, FP, "editorial"),
+            change(5, e, FP, "strengthened", from_rule=1, to_rule=1),
+            change(6, "f" * 12, OLD, "editorial", from_rule=0, to_rule=1),
+        ]
+        carried = aq.texts_carried_to((1, FP), rows)
+        self.assertEqual(carried, {(1, FP), (1, OLD), (1, c), (0, "f" * 12)})
+        for version in [(1, v) for v in (FP, OLD, c, d, e)] + [(0, "f" * 12), (2, FP)]:
+            marker = {"ref": "10", "landing": "merged", "verified": True, "partial": False, "reviewer": "reader"}
+            marker.update(fp_rule=version[0], fp=version[1])
+            state = section_state.effective(
+                {"key": "Alg.1.1", "fp": FP, "fp_rule": 1}, {"markers": [marker], "classifications": rows}
+            )
+            self.assertEqual(state.status == "done", version in carried, version)
+
     def test_a_confirmed_landing_is_due_again_when_its_declaration_changes_or_goes(self):
         row = pull(10, "Alg.1.1")
         relied = [{"name": "Lib.thm", "in": "TauCeti", "statement_sha256": "d" * 64}]
