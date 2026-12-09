@@ -63,32 +63,51 @@ Nothing landed for 26 hours, until an operator ran `gerat emergency-` and `gerat
 in progress. Signs that it cannot make progress:
 
 - its repair (or rebase-conflict) task is claimed again and again without a submission: the
-  `repair-stalled` and `head-no-progress` progress alerts, or the task's `claims` rising in
-  `tauceti-queue status --json` while its `submissions` stay the same;
-- a failed head that nobody will retry: an infrastructure failure past the automatic backoff that
-  needs a fix first, or a repair no worker can claim;
+  task's `claims` rising in `tauceti-queue status --json` while its `submissions` stay the same;
+- a failed head that nobody will retry: a repair no worker can claim, or an infrastructure failure
+  that fails the same way on every retry and needs a fix first;
 - an emergency batch that is not progressing towards landing.
 
-**What.** Any operator agent pulls the blocking PR at once, without asking first; this includes
-posting the command comments without a draft:
+The `repair-stalled` and `head-no-progress` alerts are prompts to look, not the decision: they can
+fire during a repair that is still working. It is not a stall while a CI dispatch is queued or not
+yet resolved, a passed run is waiting for its verdicts to be bound, the next infrastructure retry is
+still scheduled after a failure that need not repeat, or the repair is making progress (new
+submissions, adopted results or checkpoints).
 
-1. Keep the repair work. Note the head's tip and the open task's retained refs
-   (`refs/tauceti-queue/batches/<batch>/submissions/<sha>` and the task's `retained_refs` in the
-   content repository; `refs/tauceti-queue/task/<id>/attempt-<n>` in the repair worker's clone). If a
-   retained repair is worth keeping, push it to the PR's branch, or name the published candidate or
-   ref in a comment on the PR, so its author does not start again.
-2. If the head is an emergency batch (`status.emergency.batch`), comment `gerat emergency-` on its PR
-   (or run `uv run tauceti-queue emergency cancel TauCetiProject/TauCeti <pr>`). This ends the
-   emergency batch: its member goes back where it was before, and its tasks, claims and runs are
-   retired.
+**What.** Any operator agent pulls the blocking PR at once, without asking first; this includes
+posting the command comments without a draft. Read `tauceti-queue status --json` again immediately
+before acting, and take the PR from the head itself (`head.members`), not from another field.
+
+1. Keep the repair work. Record `head.retained_ref` and the SHA it names, and the open task's
+   recorded submission refs (`refs/tauceti-queue/batches/<batch>/submissions/<sha>`, present only for
+   results the controller received). A worker's `refs/tauceti-queue/task/<id>/attempt-<n>` exists only
+   in that worker's clone and may never have been written; if it holds a result worth keeping,
+   publish it to a ref in the content repository first. Check that a ref exists remotely before
+   naming it. A retained tip is a whole batch chain and may hold other PRs' changes or a rejected
+   result: to update the PR's branch, take only that PR's repair and check it against the PR's
+   current head; otherwise name the ref in a comment on the PR, so its author does not start again.
+2. If the head is an emergency batch (`head.emergency` is true and `head.id` is
+   `status.emergency.batch.batch_id`; an emergency batch waiting behind an ordinary head is not the
+   one stalled), comment `gerat emergency-` on its PR (or run
+   `uv run tauceti-queue emergency cancel <source repository> <pr>`, with `TauCetiProject/TauCeti` for
+   a GitHub PR and the qualified source repository for a Forgejo one). It needs a repository admin. It
+   ends the emergency batch: its member goes back where it was before (which may be a slot in a sealed
+   ordinary batch), and its tasks, claims and runs are retired; the approval stays. Confirm the batch
+   ended (the reply says `cancelled` and the journal has `emergency-ended`) before the next step. A
+   refusal `promotion-pending` means the batch is about to land: leave it.
 3. Comment `gerat r-` (or `bors r-`) on the blocking PR. It withdraws the approval of a waiting PR
-   and takes a member out of an open, unsealed batch. A new `gerat r+` brings it back once the
-   problem is fixed.
-4. Report to Kim: the PR, the batch and task, how long nothing landed, what was kept and where.
+   and takes a member out of an open, unsealed batch. Confirm the withdrawal (the reply, and a
+   `withdrawn` journal entry). If it is refused (the PR went back into a sealed batch, or the batch is
+   claimed or cannot be replayed without it), report that and the PR's current batch to Kim. A new
+   `gerat r+` brings the PR back once the problem is fixed.
+4. Report to Kim: the PR, the batch and task, how long nothing landed, what was kept and where, and
+   whether each command took effect.
 
 `r-` cannot take a member out of an ordinary head: the queue answers that the PR is a member and
-journals `withdrawal-refused` (why `sealed`). No command takes one member out of an ordinary head, so
-when an ordinary head is the one stalled, tell Kim at once with the evidence above.
+journals `withdrawal-refused` (why `sealed`). No routine command takes one member out of an ordinary
+head (`/admin/evict-native` is only for the Forgejo outage procedure in
+[mixed-sources.md](mixed-sources.md)), so when an ordinary head is the one stalled, do not post `r-`:
+tell Kim at once with the evidence above.
 
 ## Infrastructure failures
 

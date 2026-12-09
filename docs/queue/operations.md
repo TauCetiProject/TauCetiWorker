@@ -1438,8 +1438,8 @@ CI run still being cancelled.
 
 An emergency batch that cannot make progress (its repair claimed again and again without a
 submission, nothing landed for over an hour, no head CI run in progress) is pulled at once by any
-operator agent, without asking: `gerat emergency-`, then `gerat r-` on its PR, keeping the repair
-work, then a report to Kim ([escalation.md](escalation.md), "Pulling a stalled head").
+operator agent, without asking: `gerat emergency-`, then, once the batch has ended, `gerat r-` on its
+PR, checking that each took effect, keeping the repair work, then a report to Kim ([escalation.md](escalation.md), "Pulling a stalled head").
 
 ## Monitoring
 
