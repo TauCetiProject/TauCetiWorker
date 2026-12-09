@@ -122,11 +122,23 @@ restore it with `gerat r+` or a new emergency request.
 4. Report to Kim: the PR, the batch and task, how long nothing landed, what was kept and where, and
    whether each command took effect.
 
-`r-` cannot take a member out of an ordinary head: the queue answers that the PR is a member and
-journals `withdrawal-refused` (why `sealed`). No routine command takes one member out of an ordinary
-head (`/admin/evict-native` is only for the Forgejo outage procedure in
-[mixed-sources.md](mixed-sources.md)), so when an ordinary head is the one stalled, do not post `r-`:
-tell Kim at once with the evidence above.
+**An ordinary head.** A stalled ordinary head is pulled at once too, without asking. Keep the
+repair work as in step 1, then take out the PR that blocks the head: the member of `head.members`
+that the head's failure, or its repair's findings, name.
+
+- Once the controller runs a revision with `gerat eject`
+  (https://github.com/TauCetiProject/TauCetiWorker/pull/1248 "feat: pull the member that blocks an
+  ordinary head"; `services/queue/release.sh status` shows the controller's revision), comment
+  `gerat eject` (or `bors eject`) on the blocking PR. It needs a repository admin. It ends the head
+  batch, the other members wait again with their approvals, and the PR's approval is withdrawn as
+  `r-` would withdraw it. Confirm it from the `head-pulled` journal entry and the input's state.
+- Until then, comment `gerat r-` (or `bors r-`) on the blocking PR. The controller may refuse it for
+  a member of a sealed batch (it answers that the PR is a member and journals `withdrawal-refused`,
+  why `sealed`); check the journal for which happened.
+
+Then report to Kim as in step 4: the PR, the batch and task, how long nothing landed, what was kept
+and where, the command you posted and whether it took effect, with the evidence above if it was
+refused.
 
 ## Infrastructure failures
 

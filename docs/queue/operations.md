@@ -1440,7 +1440,9 @@ An emergency batch that cannot make progress (its repair claimed again and again
 submission, nothing landed for over an hour, no head CI run in progress) is pulled at once by any
 operator agent, without asking, once a live status read shows that batch is the head: `gerat emergency-`,
 then, once the batch has ended, `gerat r-` on its PR, checking that each took effect, keeping the repair
-work, then a report to Kim ([escalation.md](escalation.md), "Pulling a stalled head").
+work, then a report to Kim ([escalation.md](escalation.md), "Pulling a stalled head"). A stalled
+ordinary head is pulled at once the same way, with `gerat eject` on the blocking PR once the
+controller has that command and `gerat r-` until then.
 
 ## Monitoring
 
