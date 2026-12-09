@@ -25,6 +25,15 @@ WORST_FILE_RSS_BYTES = 9_431_461_888
 MEMORY_FLOOR_PERCENT = 60
 CPU_LIMIT_PERCENT = 90
 MARKER = ".tauceti-lean.json"
+# A boosted TauCeti repair build (TauCetiWorker's tauceti_queue/repair_lean_budget.py): Lake's pool is
+# wider than today's per-build cap, and the worker can narrow it while it runs. Each Lean holds one of
+# the slot directory's slot-<n> files' flocks, n below the number in its `limit`, and gets the
+# per-process thread count. Unset (every other caller): no slots.
+SLOTS_VARIABLE = "TAUCETI_LEAN_SLOTS"
+PROCESS_THREADS_VARIABLE = "TAUCETI_LEAN_PROCESS_THREADS"
+# Set in a slot holder's environment: a Lean it starts runs under its slot, never waits for another
+# (all slots held by Leans waiting for their own children would never free one).
+SLOT_HELD_VARIABLE = "TAUCETI_LEAN_SLOT_HELD"
 
 _TRACE = None
 
@@ -199,6 +208,48 @@ def wait_for_capacity():
         )
 
 
+def take_slot():
+    """Wait for a free slot below the build's current limit and keep its flock across exec, so Lean
+    holds it until it exits. No slot directory, an unreadable limit or no slot files: no wait."""
+    directory = os.environ.get(SLOTS_VARIABLE)
+    if not directory or os.environ.get(SLOT_HELD_VARIABLE) == "1":
+        return None
+    while True:
+        try:
+            limit = int((Path(directory) / "limit").read_text().strip())
+        except (OSError, ValueError):
+            return None
+        opened = 0
+        for index in range(max(1, limit)):
+            try:
+                descriptor = os.open(Path(directory) / f"slot-{index}", os.O_RDONLY | os.O_CLOEXEC)
+            except OSError:
+                continue
+            opened += 1
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(descriptor)
+                continue
+            except OSError:
+                # Not contention: the slots cannot work here, so never wait on them.
+                os.close(descriptor)
+                return None
+            os.set_inheritable(descriptor, True)
+            os.environ[SLOT_HELD_VARIABLE] = "1"
+            return descriptor
+        if not opened:
+            return None
+        time.sleep(random.uniform(0.2, 1.0))
+
+
+def process_threads():
+    """The per-process thread count of a boosted build's Lean, else LEAN_NUM_THREADS as it is."""
+    threads = os.environ.get(PROCESS_THREADS_VARIABLE, "")
+    if os.environ.get(SLOTS_VARIABLE) and threads.isdigit() and int(threads) > 0:
+        os.environ["LEAN_NUM_THREADS"] = threads
+
+
 def is_wrapper(binary):
     with Path(binary).open("rb") as stream:
         header = stream.read(4096)
@@ -364,6 +415,8 @@ def main(args=None):
         # Lake probes these during discovery. Keep them fast and stdout pristine.
         if args not in (["--githash"], ["--version"], ["-v"], ["--help"], ["-h"], ["--print-libdir"]):
             _TRACE = None if "--server" in args else Trace()
+            take_slot()
+            process_threads()
             wait_for_capacity()
             if _TRACE:
                 _TRACE.event("run")

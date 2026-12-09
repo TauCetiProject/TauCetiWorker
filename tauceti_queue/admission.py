@@ -18,6 +18,7 @@ from datetime import datetime
 
 from runner import admission_policy as policy
 
+from . import bump_auto
 from .admission_state import AdmissionState
 from .controller import COMMENT_MARKER
 from .eligibility import KEEP
@@ -97,6 +98,7 @@ def source_version(source: dict, revision: str, no_repair_labels=()) -> str:
                 {s.lower() for s in source.get("labels", ())}
                 & (
                     KEEP
+                    | bump_auto.HOLD_LABELS
                     | {s.lower() for s in no_repair_labels}
                     | {"needs-rebase", "self-tested", "full-lint", "lint-repair", "large-refactor"}
                 )
@@ -485,6 +487,7 @@ class AdmissionPoller:
                 label = label_payload.get("name") if isinstance(label_payload, dict) else None
                 relevant_labels = (
                     KEEP
+                    | bump_auto.HOLD_LABELS
                     | self.controller._no_repair_labels()
                     | {"needs-rebase", "self-tested", "full-lint", "lint-repair", "large-refactor"}
                 )
@@ -837,6 +840,25 @@ class AdmissionPoller:
                     "evaluated_at": self.clock(),
                 },
             }
+        bump_auto_review = (
+            not human_review and not large_refactor_review and self._bump_auto_approval(snapshot, current_input)
+        )
+        if bump_auto_review:
+            # The controller's own automatic Mathlib bump (`bump_auto.py`), switched on by an admin: it
+            # stands in for the admin's `large-refactor` label and `r+` on the bump App's PR. Staging
+            # still builds, audits and checks the bump of the batch before anything lands.
+            result = {**result, "review_safe": True, "reason": "automatic Mathlib bump"}
+            evidence = {
+                **evidence,
+                "command": result["reason"],
+                "bump_auto_approval": {
+                    "actor_login": bump_auto.ACTOR,
+                    "head_sha": snapshot.pull.head_sha,
+                    "toolchain": bump_auto.TOOLCHAIN in snapshot.paths,
+                    "bump_guard": True,
+                    "evaluated_at": self.clock(),
+                },
+            }
         if human_review:
             # Human-owned infrastructure does not receive an automatic scoreboard.
             # Preserve the operator's recorded intent; staging must still establish
@@ -869,7 +891,9 @@ class AdmissionPoller:
             disposition = "waiting"
             pull = snapshot.pull
             current = self.controller._input_for(work["number"])
-            if (human_review or large_refactor_review) and approval_binding(current) != approval_binding(current_input):
+            if (human_review or large_refactor_review or bump_auto_review) and approval_binding(
+                current
+            ) != approval_binding(current_input):
                 self.state.dirty(work["number"], urgent=True)
                 return
             self._sync_large_refactor(current, pull.head_sha, snapshot.large_refactor)
@@ -917,6 +941,22 @@ class AdmissionPoller:
                     self.clock(),
                 )
                 disposition = "closed" if pull.state != "open" else "draft"
+            elif (
+                not bump_auto_review
+                and current
+                and current["state"] in ("waiting", "reserved", "inserted")
+                and current["head_sha"] == pull.head_sha
+                and bump_auto.automatic(current)
+            ):
+                # The automatic bump's approval stands only on its own checks (`_bump_auto_approval`):
+                # once they fail, a green scoreboard does not keep it. The attempt's own durable
+                # withdrawal ends its emergency batch too; without an attempt, withdraw it here.
+                if not bump_auto.refuse(self.controller, current, self.clock()):
+                    withdrawn = self.controller._withdraw(
+                        self.repo, pull.number, "review-unsafe", "tauceti-queue policy", remove_member=True
+                    )
+                    summary["revoked"] += int(withdrawn["withdrawn"])
+                disposition = "bump-auto-refused"
             elif not result["review_safe"]:
                 withdrawn = self.controller._withdraw(self.repo, pull.number, "review-unsafe", "tauceti-queue policy")
                 summary["revoked"] += int(withdrawn["withdrawn"])
@@ -1078,6 +1118,39 @@ class AdmissionPoller:
         if self._admin_approval(snapshot, current) is None:
             return False
         return not (set(snapshot.paths) & LAKE_PINS) or bool(self.adapter.bump_guard(self.repo, snapshot.pull.head_sha))
+
+    def _bump_auto_approval(self, snapshot, current):
+        """Keep the controller's automatic Mathlib-bump approval without machine review or PR CI.
+
+        It needs all of: an approval recorded with evidence kind `bump_auto` for this exact head, which
+        the automatic bump's live record still names (`bump_auto.vouches`); the PR open, ready and on the
+        canonical branch, authored by the bump App; its own changes a bump (`lake-manifest.json`, library
+        files, and `lean-toolchain` only while `bump_auto_toolchain` allows it, `bump_auto.path_problem`);
+        no failed diff guard; and a passing live Mathlib-bump check. An unreadable bump check leaves the
+        evaluation pending, as for a large refactor.
+        """
+        if not current or current["state"] not in ("waiting", "reserved", "inserted"):
+            return False
+        pull = snapshot.pull
+        if pull.state != "open" or pull.draft or pull.base_ref != self.controller.canonical_branch:
+            return False
+        if {label.lower() for label in pull.labels} & bump_auto.hold_labels(self.controller):
+            return False
+        approval = loads(current["evidence"], {})
+        if (
+            approval.get("kind") != bump_auto.EVIDENCE_KIND
+            or approval.get("head_sha") != pull.head_sha
+            or current["head_sha"] != pull.head_sha
+            or pull.author_login not in bump_auto.BUMP_AUTHORS
+            or not bump_auto.vouches(self.controller, current, pull.head_sha)
+        ):
+            return False
+        if snapshot.diff_guard or not snapshot.paths:
+            return False
+        toolchain = bool(self.controller.setting("bump_auto_toolchain"))
+        if bump_auto.path_problem(snapshot.paths, toolchain=toolchain, library=self.policy.prefix) is not None:
+            return False
+        return bool(self.adapter.bump_guard(self.repo, pull.head_sha))
 
     def _human_owned_approval(self, snapshot, current, scoreboard):
         """Keep an exact, live admin approval only where machine review is absent.

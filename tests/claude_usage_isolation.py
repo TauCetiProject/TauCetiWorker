@@ -192,7 +192,7 @@ class Isolation(unittest.TestCase):
     def test_review_engine_and_probe_environments_do_not_receive_usage_paths(self):
         os.environ["TAUCETI_CLAUDE_USAGE_OPERATOR_HOME"] = str(self.home)
         with patch.object(agents, "run_process", return_value=SimpleNamespace(returncode=0)) as run:
-            agents._codex_model_probe(SimpleNamespace(state=self.root / "probe"), "model")
+            agents._codex_model_probe(self.config(), "model")
         self.assertNotIn(USAGE_VAR, run.call_args.kwargs["env"])
         with (
             patch.object(agents, "run_process", return_value=SimpleNamespace(returncode=0)) as run,

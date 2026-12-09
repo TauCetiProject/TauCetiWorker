@@ -3,6 +3,7 @@ argv path and the repo-scoped bubble sandbox path (plus per-worker $HOME isolati
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import fcntl
 import functools
@@ -53,6 +54,7 @@ from .processes import run as run_process
 from .quota import (
     Quota,
     _claude_keychain_creds_interactive,
+    _codex_store_setting,
     _read_json_file,
     _safe_exists,
     _write_json_atomic,
@@ -284,8 +286,14 @@ def _codex_model_probe(cfg: Config, model: str) -> subprocess.CompletedProcess[s
         "--ephemeral",
         "--ignore-user-config",
         "--ignore-rules",
-        _CODEX_MODEL_ACCESS_PROMPT,
     ]
+    # --ignore-user-config also drops the user's credential store, leaving the system or workspace
+    # default to choose it. Repeat an explicit `file` only when no project layer above a launch
+    # directory sets the store: a -c override outranks project layers, which authoring honours.
+    quota = Quota(cfg)
+    if _codex_store_setting(codex_dir(cfg.home) / "config.toml") == "file" and quota._codex_project_store() is None:
+        command += ["-c", 'cli_auth_credentials_store="file"']
+    command.append(_CODEX_MODEL_ACCESS_PROMPT)
     try:
         return run_process(
             command,
@@ -1598,8 +1606,7 @@ def run_agent_proc(
     # of stdin. Otherwise close stdin explicitly: Bubble reaches the agent through a non-PTY SSH
     # channel, so an inherited terminal becomes a non-TTY stream there; Codex then treats it as
     # additional prompt input and waits forever for EOF.
-    renderer = AgentTranscriptRenderer(provider)
-    quota_reader, launch_credential = None, None
+    quota_reader, launch_credential, stream_identity = None, None, None
     if (
         quota_cfg is not None
         and provider in {"claude", "codex", "agy"}
@@ -1610,8 +1617,20 @@ def run_agent_proc(
         try:
             quota_reader = Quota(quota_cfg)
             launch_credential = quota_reader.launch_credential(provider)
+            if provider == "claude":
+                stream_identity = quota_reader.claude_stream_identity(env)
         except Exception:
             quota_reader = None  # optional failure evidence must never become a launch dependency
+    # Each Claude rate_limit_event restates both quota windows from the agent's own model responses;
+    # sharing them keeps the usage cache fresh without asking the rate-limited usage endpoint.
+    renderer = AgentTranscriptRenderer(
+        provider,
+        on_rate_limit=(
+            (lambda windows: quota_reader.note_claude_stream_windows(windows, stream_identity))
+            if quota_reader is not None and stream_identity is not None
+            else None
+        ),
+    )
     tail: deque[str] = deque(maxlen=20)
 
     def write_rendered(destination, rendered: str) -> None:
@@ -2734,6 +2753,23 @@ def _parse_agy_token_json(raw: str) -> str | None:
     return text if isinstance(parsed, dict) and parsed else None
 
 
+_GO_KEYRING_B64_PREFIX = "go-keyring-base64:"
+_GO_KEYRING_HEX_PREFIX = "go-keyring-encoded:"  # older go-keyring releases wrote hex
+
+
+def _decode_agy_keyring_value(raw: str) -> str:
+    """Decode Antigravity's OS keyring payload, including go-keyring's macOS wrappers."""
+    text = (raw or "").strip()
+    try:
+        if text.startswith(_GO_KEYRING_B64_PREFIX):
+            return base64.b64decode(text[len(_GO_KEYRING_B64_PREFIX) :].strip(), validate=True).decode("utf-8")
+        if text.startswith(_GO_KEYRING_HEX_PREFIX):
+            return bytes.fromhex(text[len(_GO_KEYRING_HEX_PREFIX) :].strip()).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return ""
+    return text
+
+
 def _agy_keyring_token() -> str | None:
     """Read only Antigravity's OAuth token entry from the OS keyring when available."""
     if sys.platform.startswith("linux"):
@@ -2754,7 +2790,7 @@ def _agy_keyring_token() -> str | None:
         return None
     if proc.returncode != 0:
         return None
-    return _parse_agy_token_json(proc.stdout)
+    return _parse_agy_token_json(_decode_agy_keyring_value(proc.stdout))
 
 
 def _read_agy_oauth_token(cfg: Config) -> str | None:
@@ -3276,9 +3312,10 @@ def run_in_bubble(
     (rounddir / "prompt.txt").write_text(prompt)
     # Stage the write wrappers (contract §1/§4): mounted read-only at /opt/round and put on PATH inside
     # the container, so the agent's ONLY push path is the branch-CAS git-safe-push.
-    for f in ("git-safe-push", "gh-safe-pr-create", "claim.sh", "tauceti-lean"):
+    for f in ("git-safe-push", "gh-safe-pr-create", "claim.sh", "tauceti-lean", "roadmap-report-check"):
         shutil.copy(HERE / "scripts" / f, rounddir / f)
         os.chmod(rounddir / f, 0o755)
+    shutil.copy(Path(__file__).with_name("roadmap_reports.py"), rounddir / "roadmap_reports.py")
     shutil.copy(HERE / "scripts/tauceti-lean", rounddir / "lean")
     (rounddir / "lean").chmod(0o755)
     (rounddir / "tauceti-tools").write_text('#!/bin/sh\nexec python3 -m tauceti_tools "$@"\n')

@@ -391,6 +391,30 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(s["interrupted_unfinished"], 1)
         self.assertEqual(s["running"], 0)
 
+    def test_a_target_list_with_no_eligible_item_has_its_own_outcome(self):
+        from tauceti_worker.config import NoEligibleTarget, NoProgress, SourceUnavailable, TargetsPassedOver
+
+        rounds = {}
+        for name, exc in (
+            ("none", NoEligibleTarget("the target list offers nothing to author")),
+            ("plain", NoProgress("cannot read pull requests for the target list")),
+            ("passed", TargetsPassedOver("none of the 8 eligible target(s) tried this round can be taken")),
+            ("read", SourceUnavailable("open pull requests are unavailable")),
+        ):
+            r = a.Round("worker")
+            r.select("roadmap")
+            r.finish(exc)
+            rounds[name] = r.id
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            outcome = {
+                name: db.execute("SELECT outcome FROM rounds WHERE id=?", (rid,)).fetchone()[0]
+                for name, rid in rounds.items()
+            }
+        self.assertEqual(
+            outcome, {"none": "no-eligible-target", "plain": "no-progress", "passed": "no-progress", "read": "failed"}
+        )
+
     def test_live_round_kind_follows_its_latest_selection(self):
         def kind(rid):
             with contextlib.closing(a._connect()) as db, db:
@@ -917,6 +941,16 @@ class ActivityTests(unittest.TestCase):
         r = a.Round("worker")
         with patch("tauceti_worker.github_transport.blocking_event_since", return_value={"reset": self.now + 60}):
             r.finish(Die("GitHub quota wait"))
+        a.prepare(now=time.time())
+        self.assertEqual(a.cached()["summary"]["rounds"]["total"], {})
+
+    def test_transport_wait_with_no_eligible_target_is_a_wait(self):
+        from tauceti_worker.config import NoEligibleTarget
+
+        r = a.Round("worker")
+        r.select("roadmap")
+        with patch("tauceti_worker.github_transport.blocking_event_since", return_value={"reset": self.now + 60}):
+            r.finish(NoEligibleTarget("the target list offers nothing to author"))
         a.prepare(now=time.time())
         self.assertEqual(a.cached()["summary"]["rounds"]["total"], {})
 

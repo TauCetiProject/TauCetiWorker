@@ -151,6 +151,79 @@ round, a round resolving the model it will launch, and the launch stage. Reading
 commands stay reads: `tauceti status` and the dashboard report an expired token
 rather than rotating it behind you.
 
+## Keeping the Codex token alive: `$TAUCETI_CODEX_AUTO_REFRESH`
+
+The Codex CLI renews its login only while it runs, and the pacer reads usage
+before launching it, so an expired access token parks the worker at
+`codex token expired; refresh left to the operator`. `--auto-refresh` does not
+change that. Codex renewal has its own opt-in, `TAUCETI_CODEX_AUTO_REFRESH=1`,
+because nothing serializes the token exchange between the worker and the Codex
+CLI. Codex rereads `auth.json` before it refreshes and after a 401, so a renewal
+the worker has already saved is picked up; but when both start an exchange with
+the same single-use refresh token, the second is refused as a reused token and
+that side needs the new file reread, or a fresh `codex login`, before it works
+again. Neither TauCeti's lock nor Codex's own locks cover the exchange. Setting
+the variable asserts that the worker is the only process that ever renews that
+`auth.json`: no interactive `codex`, no second refresher, and no copy of the
+file on another machine. Give the worker its own `$CODEX_HOME` and Codex login
+nobody signs into interactively. For a managed worker, set it in the worker's
+`env` table in `workers.toml`:
+
+```toml
+[[workers]]
+id = "worker2"
+agent = "codex"
+env = { TAUCETI_CODEX_AUTO_REFRESH = "1" }
+```
+
+A worker started by hand takes it from its environment:
+`TAUCETI_CODEX_AUTO_REFRESH=1 tauceti work --loop`.
+
+`0` or unset leaves it off; any other value stops the worker at startup.
+
+With it on, the worker renews the operator's `~/.codex/auth.json` once the
+access token, which lasts about ten days, is within two days of expiry, or when
+the usage endpoint answers 401. It runs on macOS too, where Codex also keeps a
+file. It leaves the file alone unless `cli_auth_credentials_store` resolves to
+`file` both for the worker's own Codex directory and for the one that holds that
+`auth.json`, counting `/etc/codex/config.toml`, the requirements files in
+`/etc/codex` and any managed `com.openai.codex` preference as Codex does. It also
+leaves it alone when a project `.codex/config.toml` sets another store (or cannot
+be read) in any directory the worker starts Codex from, or in any parent of one:
+the checkout, the state directory and the progress-writer and overlap-scan
+directories inside it, and the temporary directory. A stop signal that arrives
+between the wait for TauCeti's refresh lock and the save takes effect once the
+new token is saved; the wait is capped at 20 seconds, after which the poll gives
+up and the next one retries. A symlinked `auth.json` is renewed at its target, so
+the link survives; a hard-linked one, or one that is also the
+`$TAUCETI_REFRESH_MIRROR`, is left alone. The marker,
+placeholder and caller rules of the Claude section above apply unchanged.
+
+Two more sources can set the store: a workspace's cloud policy, which Codex
+fetches for business, education and enterprise plans, and a `config_server`
+enrolled in a requirements file in `/etc/codex` (directly or through a
+`[gateway]` table), which applies to any plan. Either can supply a default below
+the user's `config.toml` or a requirement above it, and the worker cannot read
+them, so whatever the user's `config.toml` says, the worker renews only plans
+that Codex fetches no cloud policy for, plus any named in
+`$TAUCETI_CODEX_REFRESH_PLANS`, and nothing at all while a configuration server
+is enrolled. The variable is a comma-separated list of plan names exactly as
+Codex's tokens carry them, such as `edu_pro`. It is unset by default and changes
+only the plan rule: it widens what the opt-in renews and does nothing without
+`TAUCETI_CODEX_AUTO_REFRESH=1`. A malformed value stops the worker at startup.
+Set it per worker through the `env` table in `workers.toml`.
+
+Naming a plan asserts that your workspace's policy leaves Codex on the file store
+for this login, which `codex doctor` on the worker's host reports as the auth
+storage mode. If the policy defaults the store to the keyring, Codex keeps the
+login there, under a key derived from the Codex directory, and deletes
+`auth.json` whenever it saves to it. Renewing a leftover file is then usually
+just wasted: Codex never reads it, or the exchange fails because its refresh
+token was already spent. It
+logs you out only when the leftover file and the keyring hold the same refresh
+token, for example after a failed delete or a restored copy: the exchange retires
+the keyring's token, and that login needs `codex login` again.
+
 ## Agents on a setup-token: a separate usage login
 
 A `claude setup-token` token lasts a year and never rotates, which suits an
@@ -312,6 +385,17 @@ window away rather than `null`, which Tau Ceti treats as an idle window
 refusal from agy (Google's `RESOURCE_EXHAUSTED`, or "quota exceeded") is not
 charged to the PR and starts the same bounded model-refusal retry as Claude's
 and Codex's.
+
+The probe runs in the worker's state directory, so `agy` never indexes the
+caller's working directory. An isolated worker home that still has no
+`antigravity-oauth-token` after seeding (from the source home's token file,
+or from the OS keyring, including the `go-keyring-base64:` and
+`go-keyring-encoded:` values `agy` writes to the macOS Keychain) reports
+`agy authentication required` without running the probe, because `agy` print
+mode would otherwise open a browser sign-in and block until its timeout. The
+same applies to an empty or unreadable token file. Nothing is recorded for this
+verdict, so the next probe retries seeding: a keyring that was briefly
+unavailable recovers without a new sign-in.
 
 ## Why "strictly under"
 

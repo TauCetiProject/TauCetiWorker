@@ -300,7 +300,7 @@ class Selection(unittest.TestCase):
             ("auto", ["MeasureTheory"], "every area with an eligible item is in --roadmap-skip: MeasureTheory"),
             ("Topology", [], r"in Topology \(no open items\)"),
         ):
-            with self.assertRaisesRegex(tc.NoProgress, why):
+            with self.assertRaisesRegex(tc.NoEligibleTarget, why):
                 t.candidates(self.listed, only, skip)
 
     def test_file_order_within_an_area(self):
@@ -471,8 +471,10 @@ class Round(unittest.TestCase):
         self.claims.begin_target_work.side_effect = None
         self.claims.begin_target_work.reset_mock(return_value=True)
         self.claims.begin_target_work.return_value = 1
-        with self.assertRaisesRegex(tc.NoProgress, r"none of the 8 eligible target\(s\) of targets.md tried"):
+        with self.assertRaisesRegex(tc.NoProgress, r"none of the 8 eligible target\(s\) of targets.md tried") as scan:
             self.author()
+        self.assertNotIsInstance(scan.exception, tc.NoEligibleTarget)
+        self.assertIsInstance(scan.exception, tc.TargetsPassedOver)
         self.assertEqual(self.claims.begin_target_work.call_count, work.MAX_TARGET_TRIES)
 
     def ten_items_the_first_eight_held(self):
@@ -490,7 +492,7 @@ class Round(unittest.TestCase):
 
     def test_the_items_past_the_eighth_get_a_turn(self):
         self.ten_items_the_first_eight_held()
-        with self.assertRaisesRegex(t.NothingOffered, r"none of the 8 .* the next round starts at Algebra/s8"):
+        with self.assertRaisesRegex(tc.TargetsPassedOver, r"none of the 8 .* the next round starts at Algebra/s8"):
             self.author("Algebra")
         self.assertEqual(self.tried(), [f"s{i}" for i in range(8)])
         self.assertIn("Your target is assigned: `s8` in `Algebra`", self.author("Algebra"))
@@ -501,14 +503,16 @@ class Round(unittest.TestCase):
         self.assertEqual(self.tried(), ["s9"])
         # Past the last candidate it is back at the head, and a round that tries them all leaves no record.
         self.w.gh = github(open_bodies=[marker("Algebra", "s8"), marker("Algebra", "s9")])
-        with self.assertRaisesRegex(t.NothingOffered, r"none of the 8 eligible target\(s\) .*\(8 eligible; [^;]*\)$"):
+        with self.assertRaisesRegex(
+            tc.TargetsPassedOver, r"none of the 8 eligible target\(s\) .*\(8 eligible; [^;]*\)$"
+        ):
             self.author("Algebra")
         self.assertEqual(self.tried(), [f"s{i}" for i in range(8)])
         self.assertFalse((self.tmp / work.TARGET_SCAN).exists())
 
     def test_a_round_that_takes_an_item_from_the_head_leaves_no_record(self):
         self.ten_items_the_first_eight_held()
-        with self.assertRaises(t.NothingOffered):
+        with self.assertRaises(tc.TargetsPassedOver):
             self.author("Algebra")
         self.claims.begin_target_work.side_effect = None
         self.claims.begin_target_work.return_value = 0
@@ -529,15 +533,16 @@ class Round(unittest.TestCase):
         self.claims.begin_target_work.assert_called_once_with("Algebra", "new")
 
     def test_nothing_is_authored_without_an_eligible_item_or_a_live_view(self):
-        with self.assertRaisesRegex(tc.NoProgress, "offers nothing to author in Probability"):
+        with self.assertRaisesRegex(tc.NoEligibleTarget, "offers nothing to author in Probability"):
             self.author("Probability")
 
         def unreadable():
             raise tc.GitHubError("HTTP 504")
 
         self.w.gh.open_prs = unreadable
-        with self.assertRaisesRegex(tc.NoProgress, "cannot read pull requests for the target list"):
+        with self.assertRaisesRegex(tc.NoProgress, "cannot read pull requests for the target list") as read:
             self.author()
+        self.assertNotIsInstance(read.exception, tc.NoEligibleTarget)
         self.assertEqual(self.prompts, [])
         self.claims.begin_target_work.assert_not_called()
 
@@ -1066,7 +1071,7 @@ class OpenFallback(unittest.TestCase):
     def test_off_by_default(self):
         os.environ.pop("TAUCETI_ROADMAP_TARGETS_FALLBACK")
         self.assertFalse(tc.roadmap_targets_fallback())
-        with self.assertRaisesRegex(t.NothingOffered, "offers nothing to author in Probability"):
+        with self.assertRaisesRegex(tc.NoEligibleTarget, "offers nothing to author in Probability"):
             self.author("Probability")
         self.assertEqual(self.prompts, [])
 
