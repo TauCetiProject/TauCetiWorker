@@ -138,6 +138,17 @@ def deduplicate(observations):
     github_targets = {target for pr in github for target in pr.work_targets}
     github_urls = {url for name, _, url in known if name == "github"}
     native_origins = {pr.origin_pr for pr in github if pr.origin_pr}
+    # A fallback Forgejo listing may still hold an original that has since closed; only a current
+    # listing is evidence that the GitHub copy is a duplicate.
+    current_native = {
+        url
+        for name, worker, result in observations
+        if name == "forgejo"
+        and not result.github_failed
+        and worker is not None
+        and not getattr(result, "inventory_fallback", False)
+        for url in (worker.gh.repository.pull_url(pr.number) for pr in result.open_prs)
+    }
     for name, _, result in observations:
         duplicates = set()
         for pr in result.open_prs:
@@ -153,7 +164,7 @@ def deduplicate(observations):
                 )
                 if source not in native_origins:
                     duplicates.add(pr.number)
-            if name == "github" and pr.origin_pr in {url for forge, _, url in known if forge == "forgejo"}:
+            if name == "github" and pr.origin_pr in current_native:
                 duplicates.add(pr.number)
         for stage in ("rebase", "review", "fix", "fix-ci", "bump", "lint-repair"):
             kind = result.kind(stage)
@@ -436,10 +447,16 @@ def display_survey(cfg, gh):
     result.github_failed = all(value.github_failed for _, _, value in observations)
     result.source_states = {}
     for name, _, value in observations:
-        result.source_states[name] = "unavailable" if value.github_failed else "available"
+        fallback = getattr(value, "inventory_fallback", False)
+        result.source_states[name] = (
+            "unavailable" if value.github_failed else "stale (open-PR count unknown)" if fallback else "available"
+        )
         result.errors.extend(f"{name}: {error}" for error in value.errors)
         result.open_prs.extend(value.open_prs)
-        result._mine_open_prs.extend(value._mine_open_prs)
+        if not fallback:  # a fallback listing's count is unknown, never a tally
+            result._mine_open_prs.extend(value._mine_open_prs)
+        if not value.github_failed and not getattr(value, "open_totals_complete", True):
+            result._stale_totals = (*getattr(result, "_stale_totals", ()), name)
         result.n_open_nondraft += value.n_open_nondraft
         for stage in (
             "rebase",
@@ -473,9 +490,12 @@ def display_survey(cfg, gh):
     # The combined survey holds every surveyed forge's own PRs; the dashboard's dials rescope those
     # and keep the other forges' counts, so an unknown one stays blocked. A Fleet-focused survey
     # counts every roadmap, which its focused rows do not hold: keep those totals as they are.
+    # A surveyed forge whose own count is unknown (a fallback listing) stays unknown, as another
+    # forge's would.
+    counted = {name for name in healthy if account.get(name) is not None}
     if any(getattr(value, "_automatic_open_count", None) is not None for value in healthy.values()):
-        result._automatic_open_count = sum(account[name] for name in healthy)
-    result.count_account({name: count for name, count in account.items() if name not in healthy})
+        result._automatic_open_count = sum(account[name] for name in counted)
+    result.count_account({name: count for name, count in account.items() if name not in counted})
     result.next_auto_stage = next((stage for stage in AUTO_STAGES if result.kind(stage).actionable), None)
     if result.next_auto_stage is None and not result.roadmap_backpressure and not result.errors:
         result.next_auto_stage = "roadmap"
