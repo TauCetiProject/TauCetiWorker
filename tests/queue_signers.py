@@ -152,6 +152,8 @@ class SignerTests(unittest.TestCase):
             requests.append(path)
             if path.startswith("orgs/"):
                 return {"ok": True, "data": [{"id": 5, "name": "reviewers"}, {"id": 6, "name": "reviewers-old"}]}
+            if path == "user":
+                return {"id": 9, "login": "tauceti-queue"}
             return [{"login": "Alice"}] if path.endswith("page=1") else []
 
         signers = forgejo_signers("@TauCetiProject/reviewers", types.SimpleNamespace(request=request))
@@ -161,6 +163,71 @@ class SignerTests(unittest.TestCase):
         missing = forgejo_signers("@TauCetiProject/nobody", types.SimpleNamespace(request=lambda m, p: {"data": []}))
         with self.assertRaises(RequestDeferred):
             missing.current()
+
+
+class ForgejoVisibilityTests(unittest.TestCase):
+    """Forgejo shows a team, and lists its members, to the queue's account only while that account is
+    on it (routers/api/v1/org/team.go `SearchTeam`, permissions/req_team_membership.go)."""
+
+    def setUp(self):
+        self.teams = [{"id": 5, "name": "reviewers"}]
+        self.members = [{"id": 9, "login": "tauceti-queue"}, {"id": 11, "login": "Alice"}, {"id": 12, "login": "bob"}]
+        self.me = {"id": 9, "login": "tauceti-queue"}
+
+    def request(self, method, path):
+        if path.startswith("orgs/"):
+            return {"ok": True, "data": self.teams}
+        if path == "user":
+            return self.me
+        return self.members if path.endswith("page=1") else []
+
+    def test_the_queues_own_account_is_on_the_team_but_never_signs(self):
+        clock = Clock()
+        signers = forgejo_signers("@TauCetiProject/reviewers", types.SimpleNamespace(request=self.request), clock=clock)
+        self.assertEqual(signers.current(), {"alice", "bob"})
+        comments = [{"body": BOARD, "user": {"login": "tauceti-queue"}}, {"body": BOARD, "user": {"login": "bob"}}]
+        self.assertEqual([c["user"]["login"] for c in signed_comments(comments, signers.current())], ["bob"])
+        # Matched by ID, so a renamed account is still dropped; by login when a row has no ID.
+        self.me, clock.now = {"id": 9, "login": "renamed-queue"}, clock.now + 601
+        self.assertEqual(signers.current(), {"alice", "bob"})
+        self.members, self.me, clock.now = (
+            [{"login": "Tauceti-Queue"}, {"login": "bob"}],
+            {"login": "tauceti-queue"},
+            clock.now + 601,
+        )
+        self.assertEqual(signers.current(), {"bob"})
+        # The account alone on the team is a team that names nobody: nothing is decided by it.
+        self.members, clock.now = [{"id": 9, "login": "tauceti-queue"}], clock.now + 3601
+        with self.assertRaises(RequestDeferred):
+            signers.current()
+
+    def test_an_unseen_team_defers_with_its_cause_in_the_status_and_the_log(self):
+        clock = Clock()
+        self.teams = []  # the queue's account is not on the team
+        signers = forgejo_signers("@TauCetiProject/reviewers", types.SimpleNamespace(request=self.request), clock=clock)
+        self.assertEqual(signers.status()["listed"], False)
+        with (
+            self.assertLogs("tauceti_queue.signers", "WARNING") as logged,
+            self.assertRaises(RequestDeferred) as deferred,
+        ):
+            signers.current()
+        self.assertIn("cannot see team TauCetiProject/reviewers", str(deferred.exception))
+        self.assertIn("must be a member of reviewers", logged.output[0])
+        status = signers.status()
+        self.assertEqual((status["listed"], status["listed_at"]), (False, None))
+        self.assertIn("cannot see team", status["error"])
+        # The same cause a minute later is not logged again; the PRs still wait.
+        clock.now += 61
+        with self.assertNoLogs("tauceti_queue.signers", "WARNING"), self.assertRaises(RequestDeferred):
+            signers.current()
+        self.teams, clock.now = [{"id": 5, "name": "reviewers"}], clock.now + 61
+        with self.assertLogs("tauceti_queue.signers", "INFO") as logged:
+            self.assertEqual(signers.current(), {"alice", "bob"})
+        self.assertIn("listed again", logged.output[-1])
+        self.assertEqual(
+            signers.status(),
+            {"label": "forgejo:@TauCetiProject/reviewers", "listed": True, "listed_at": clock.now, "error": None},
+        )
 
 
 class TeamMirrorTests(unittest.TestCase):
@@ -200,6 +267,45 @@ class TeamMirrorTests(unittest.TestCase):
         self.assertEqual(writes, [("PUT", "alice"), ("DELETE", "bob")])
         # The configuration writes the team as `@org/slug`; the flag takes either form.
         self.assertEqual(forgejo_team_sync.github_team_member_ids("@TauCetiProject/reviewers", "g", get), {11, 12})
+
+    def test_a_kept_account_is_neither_removed_nor_added(self):
+        calls = []
+
+        def get(method, url, token, scheme="token"):
+            calls.append((method, url))
+            if "api.github.com" in url:
+                return [{"id": 11}], ""
+            if "/orgs/TauCetiProject/teams" in url:
+                return ([{"id": 3, "name": "reviewers"}] if "page=1" in url else []), ""
+            if "/admin/users" in url:
+                users = [
+                    {"login": "alice", "login_name": "11", "source_id": 1},
+                    {"login": "tauceti-queue", "login_name": "", "source_id": 0},
+                ]
+                return (users if "page=1" in url else []), ""
+            if "/teams/3/members" in url and method == "GET":
+                return ([{"login": "Tauceti-Queue"}, {"login": "mallory"}] if "page=1" in url else []), ""
+            return None, ""
+
+        args = types.SimpleNamespace(
+            github_team="TauCetiProject/reviewers",
+            github_repository=None,
+            github_token="g",
+            forgejo_url="https://forge.example",
+            forgejo_token="f",
+            org="TauCetiProject",
+            team="reviewers",
+            github_source_id=1,
+            dry_run=False,
+            keep=["tauceti-queue"],
+        )
+        forgejo_team_sync.sync(args, get=get)
+        writes = [(m, u.rsplit("/", 1)[-1]) for m, u in calls if m != "GET"]
+        self.assertEqual(writes, [("PUT", "alice"), ("DELETE", "mallory")])
+        self.assertEqual(
+            forgejo_team_sync.plan([{"login": "alice", "login_name": "11", "source_id": 1}], [], {11}, 1, ["ALICE"]),
+            ([], [], []),
+        )
 
     def test_a_team_github_lists_as_empty_empties_the_mirror(self):
         calls, github = [], [[]]

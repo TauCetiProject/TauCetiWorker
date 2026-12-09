@@ -4,6 +4,10 @@
 #
 # WARNING: never add a systemd drop-in (*.service.d/*.conf) for this unit: drop-ins silently
 # override what install-monitoring.sh installs, and the installer refuses to run while one exists.
+# The queue's own Forgejo source account is on the `reviewers` team so that it can list it, and is
+# never counted as a signer; set TAUCETI_QUEUE_REVIEWERS_SYNC_ARGS="--keep <that login>" in
+# ~/.config/tauceti-queue/environment so that this sync does not remove it (docs/queue/mixed-sources.md).
+#
 # The installer renders this file with the code paths below pointing at the unit's own release
 # directory, ~/TauCetiQueue-releases/<sha>-<time> (services/queue/release.sh). It runs origin/main
 # HEAD; running any other revision requires explicit permission from a human operator and must be
@@ -18,6 +22,7 @@ Type=oneshot
 WorkingDirectory=%h/TauCetiQueue
 Environment=PYTHONUNBUFFERED=1
 Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-ExecStart=%h/TauCetiQueue/.venv/bin/python -m tauceti_queue.forgejo_team_sync --github-team TauCetiProject/reviewers --team reviewers --github-user tauceti-ai-for-science --forgejo-token-file %h/.config/tauceti-queue/forgejo-team-sync-token
+EnvironmentFile=-%h/.config/tauceti-queue/environment
+ExecStart=%h/TauCetiQueue/.venv/bin/python -m tauceti_queue.forgejo_team_sync --github-team TauCetiProject/reviewers --team reviewers --github-user tauceti-ai-for-science --forgejo-token-file %h/.config/tauceti-queue/forgejo-team-sync-token $TAUCETI_QUEUE_REVIEWERS_SYNC_ARGS
 TimeoutStartSec=5min
 UMask=0077

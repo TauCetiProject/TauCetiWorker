@@ -678,6 +678,7 @@ class AdmissionPoller:
             if not self._process_one(summary, prefer_urgent=self._prefer_urgent):
                 break
             self._prefer_urgent = not self._prefer_urgent
+        summary["signers"] = self.policy.signers.status()
         self.last_summary = summary | self.state.summary()
         self.controller.record_approval_poll(self.last_summary)
         return self.last_summary

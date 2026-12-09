@@ -2027,7 +2027,7 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
             "preflight: host authoring (the default) needs an elan/lake toolchain on PATH "
             "(bubble work rounds are refused: they would build a private Mathlib in the container)"
         )
-    from .github import signer_spec
+    from .github import UNSEEN, signer_spec
 
     answers: list = []
 
@@ -2045,6 +2045,14 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
                 f"review: cannot read whether this worker's account is a member of {signer_spec()} (see "
                 "the log lines above). The merge queue counts only scoreboards its members post; try "
                 "again once the forge answers."
+            )
+        if UNSEEN in answers:
+            raise Die(
+                f"review: not reviewing: cannot see the reviewers team {signer_spec()} on Forgejo (the log "
+                "lines above say more). Forgejo shows an account only the teams it is on, so this worker's "
+                "Forgejo account is most likely not a member; it is asked again with a growing wait. The "
+                "merge queue counts only scoreboards its members post. Reviewers join by invitation; "
+                "author, fix and rebase work needs no membership."
             )
         raise Die(
             f"review: this worker's account is not a member of {signer_spec()} on any forge it works on "

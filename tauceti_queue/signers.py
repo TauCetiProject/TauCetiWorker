@@ -11,7 +11,13 @@ A listing that fails, or names nobody, raises `RequestDeferred`, which leaves th
 it as "no signed scoreboard" would withdraw every queued approval. A failed refresh keeps the last
 good set for `max_stale_seconds`; past that nothing is decided by it, and an approval already
 recorded waits (`listed`) rather than being withdrawn. The team is asked at most once a minute,
-whatever the answer.
+whatever the answer. Each new cause of failure is logged once, and `status` puts the listing's state
+and the last cause in the pollers' summaries (the service's /status).
+
+Forgejo shows an account that is not a site administrator only the teams that account is on, and
+lists a team's members only to its members and the organization's owners. The queue's Forgejo source
+account is therefore a plain member of the team it lists, and it never signs: `forgejo_signers`
+drops it from every listing.
 """
 
 from __future__ import annotations
@@ -151,17 +157,33 @@ class Signers:
                 if not logins:
                     raise ValueError("the listing names nobody")
             except Exception as error:  # noqa: BLE001 - any failure defers; the cause is in the message
-                self._error = error
+                new_cause, self._error = str(error) != str(self._error), error
                 if usable:
                     log.warning("signers %s: refresh failed, keeping the last listing: %s", self.label, error)
                     return self._value
+                if new_cause:  # asked each minute: the PRs show the wait, the log each new cause once
+                    log.warning("signers %s: cannot list, so admission waits: %s", self.label, error)
                 raise RequestDeferred(
                     f"scoreboard signers {self.label} unavailable: {error}", retry_at=now + 60, resource="signers"
                 ) from error
             if self._value is not None and logins | self._extra != self._value:
                 log.info("signers %s changed", self.label)
-            self._value, self._fetched_at = logins | self._extra, now
+            if self._error is not None:
+                log.info("signers %s: listed again", self.label)
+            self._value, self._fetched_at, self._error = logins | self._extra, now, None
             return self._value
+
+    def status(self):
+        """The listing's state for the admission summaries: whether it decides now (`listed`), when
+        it last listed, and why the last attempt failed (None after a listing). Asks nothing."""
+        if self._unchecked:
+            return {"label": "unchecked", "listed": True}
+        return {
+            "label": self.label,
+            "listed": self.listed(),
+            "listed_at": None if self._value is None else self._fetched_at,
+            "error": None if self._error is None else str(self._error),
+        }
 
     def listed(self):
         """Is the last listing young enough to decide by? Asks nothing, so the controller may call
@@ -217,16 +239,32 @@ def forgejo_signers(spec, client, **kwargs):
         found = client.request("GET", f"orgs/{quote(org)}/teams/search?" + urlencode({"q": team}))
         rows = (found or {}).get("data") if isinstance(found, dict) else None
         ids = [row["id"] for row in rows or () if isinstance(row, dict) and row.get("name") == team]
+        if isinstance(rows, list) and not ids:
+            raise ValueError(
+                f"the queue's Forgejo account cannot see team {org}/{team}: Forgejo shows an account that "
+                f"is not a site administrator only the teams it is on, so that account must be a member "
+                f"of {team} (docs/queue/mixed-sources.md)"
+            )
         if len(ids) != 1:
             raise ValueError(f"no single Forgejo team {org}/{team}")
-        logins, page = [], 1
+        members, page = [], 1
         while True:
             batch = client.request("GET", f"teams/{ids[0]}/members?" + urlencode({"limit": 50, "page": page}))
             if not isinstance(batch, list):
                 raise ValueError("malformed Forgejo team member page")
             if not batch:
-                return logins
-            logins.extend(row["login"] for row in batch)
+                break
+            members.extend(batch)
             page += 1
+        # The queue's own account is on the team only so that it may list it; it never signs.
+        me = client.request("GET", "user")
+        if not isinstance(me, dict) or not isinstance(me.get("login"), str) or not me["login"]:
+            raise ValueError("cannot read the queue's own Forgejo account")
+
+        def own(row):
+            same_id = me.get("id") is not None and row.get("id") == me.get("id")
+            return same_id or str(row.get("login", "")).lower() == me["login"].lower()
+
+        return [row["login"] for row in members if not own(row)]
 
     return Signers(fetch, label=f"forgejo:@{org}/{team}", extra=extra, **kwargs)

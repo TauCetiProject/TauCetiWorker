@@ -20,6 +20,10 @@ organization ownership or site administration).
 collaborators. The queue host runs it to keep the Forgejo `reviewers` team, whose scoreboards
 count toward admission there (tauceti_queue.signers), equal to `@TauCetiProject/reviewers`. A team
 with no members empties the mirror; an empty collaborator list changes nothing.
+
+`--keep LOGIN` names an account the sync never removes and never adds: the queue's own Forgejo
+source account, which must be on the `reviewers` team to list it (Forgejo shows an account that is
+not a site administrator only its own teams) and which the queue never counts as a signer.
 """
 
 from __future__ import annotations
@@ -88,9 +92,9 @@ def forgejo_pages(base, path, token, get=request):
         page += 1
 
 
-def plan(users, members, github_ids, source_id):
+def plan(users, members, github_ids, source_id, keep=()):
     """(add, remove, unlinked): Forgejo logins to add to and remove from the team, and accounts
-    that are not GitHub sign-ins, so cannot be matched."""
+    that are not GitHub sign-ins, so cannot be matched. Logins in `keep` are neither."""
     linked = {}
     unlinked = []
     for user in users:
@@ -99,9 +103,14 @@ def plan(users, members, github_ids, source_id):
             linked[user["login"]] = int(name)
         else:
             unlinked.append(user["login"])
+    kept = {login.lower() for login in keep}
     desired = {login for login, github_id in linked.items() if github_id in github_ids}
     current = {member["login"] for member in members}
-    return sorted(desired - current), sorted(current - desired), sorted(unlinked)
+    return (
+        sorted(login for login in desired - current if login.lower() not in kept),
+        sorted(login for login in current - desired if login.lower() not in kept),
+        sorted(unlinked),
+    )
 
 
 def sync(args, get=request):
@@ -118,7 +127,12 @@ def sync(args, get=request):
     [team] = [team for team in teams if team["name"] == args.team]
     users = forgejo_pages(base, "admin/users", args.forgejo_token, get)
     members = forgejo_pages(base, f"teams/{team['id']}/members", args.forgejo_token, get)
-    add, remove, unlinked = plan(users, members, github_ids, args.github_source_id)
+    keep = getattr(args, "keep", None) or ()
+    add, remove, unlinked = plan(users, members, github_ids, args.github_source_id, keep)
+    current = {member["login"].lower() for member in members}
+    for login in keep:
+        if login.lower() not in current:
+            log(f"{login} is not a member of {args.team}; it is kept, not added, so add it by hand")
     if unlinked:
         log(f"skipped Forgejo accounts not signed in through GitHub: {', '.join(unlinked)}")
     for verb, method, logins in (("add", "PUT", add), ("remove", "DELETE", remove)):
@@ -142,6 +156,13 @@ def main(argv=None):
     parser.add_argument("--org", default="TauCetiProject")
     parser.add_argument("--team", default="contributor-fleets")
     parser.add_argument("--github-source-id", type=int, default=1, help="Forgejo's GitHub OAuth source")
+    parser.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        metavar="LOGIN",
+        help="a Forgejo account never removed or added: the queue's own source account on the reviewers team",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     args.github_token = subprocess.run(

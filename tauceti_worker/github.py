@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import http.client
 import json
 import os
@@ -24,6 +25,8 @@ from .constants import (
     _GH_PRIMARY_RE,
     _GH_SECONDARY_RE,
     _GH_TRANSIENT_RE,
+    BACKOFF_BASE,
+    BACKOFF_MAX,
     CLAIMS,
     CONTEST_CLAIM_EMOJI,
     FALLBACK_PACING,
@@ -445,43 +448,120 @@ def _native(source):
     return source if getattr(source, "direct_source", False) is True else None
 
 
+class TeamUnseen(Exception):
+    """Forgejo answered the team search without the team. It shows an account that is not a site
+    administrator only the teams that account is on (routers/api/v1/org/team.go `SearchTeam`), so
+    the account is most likely not on it, or the team has another name. `until` is when to ask again."""
+
+    def __init__(self, message, until):
+        super().__init__(message)
+        self.until = until
+
+
+class _Unseen:
+    """scoreboard_membership's answer when the Forgejo team was not visible (TeamUnseen): no review,
+    as for a non-member, but reported as what it is. False in a test, unequal to True and None."""
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return "UNSEEN"
+
+
+UNSEEN = _Unseen()
+
+
+def _unseen_path(source, spec):
+    from .budget import budget_dir
+
+    name = hashlib.sha256(f"{source.cache_namespace}\0{spec}".encode()).hexdigest()[:32]
+    return budget_dir() / "review-team-unseen" / f"{name}.json"
+
+
+def _unseen_record(source, spec):
+    """The host's record of the team search's last answers without the team, for this credential and
+    spec: `{"count", "until", "problem"}`, or None. An unreadable or implausible record is none."""
+    try:
+        record = json.loads(_unseen_path(source, spec).read_text())
+        count, until, problem = record["count"], float(record["until"]), str(record["problem"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if not isinstance(count, int) or count < 1 or until > time.time() + BACKOFF_MAX + 60:
+        return None
+    return {"count": count, "until": until, "problem": problem}
+
+
+def _unseen_backoff(count):
+    """Seconds until the team is searched again after `count` answers in a row without it: the
+    worker loop's escalating no-progress backoff (loop.py), so a minute, then doubling to its cap."""
+    return min(BACKOFF_BASE * (1 << min(count, 5)), BACKOFF_MAX)
+
+
 def _native_signers(source, spec) -> frozenset[str]:
     """The lowercased signer logins on a Forgejo source: the listed logins, or the members of its
     own team of that name. A login means something only on the forge that issued it, and no App
     signs there. The forge refuses the listing (403 or 404) to an account outside the team's
     organization, and to a token without the `read:organization` scope; either way the account
     cannot be shown to sign. That answer and a listing are kept for fifteen minutes, any other
-    failure for one."""
+    failure for one. A search that answers without the team raises TeamUnseen; the host then asks
+    again only after `_unseen_backoff`, which grows while the answer stays the same, and a search
+    that shows the team forgets it."""
     from urllib.parse import quote, urlencode
 
     from tauceti_tools.forge import ForgeError
+
+    from .runtime_status import atomic_json
 
     if not spec.startswith("@"):
         return frozenset(s.strip().lower() for s in spec.split(",") if s.strip())
     org, _, team = spec[1:].partition("/")
     key = (source.cache_namespace, spec)
-    until, logins, problem, status = _NATIVE_SIGNERS.get(key, (0, None, "", 0))
+    until, logins, problem, status, unseen = _NATIVE_SIGNERS.get(key, (0, None, "", 0, False))
     if time.time() >= until:
-        try:
-            found = source.api.request("GET", f"orgs/{quote(org)}/teams/search?" + urlencode({"q": team}))
-            rows = found.get("data") if isinstance(found, dict) else None
-            ids = [row.get("id") for row in rows or () if isinstance(row, dict) and row.get("name") == team]
-            if len(ids) != 1:
-                raise ForgeError(f"no single Forgejo team {org}/{team}")
-            logins = frozenset(row["login"].lower() for row in source.api.collection(f"teams/{ids[0]}/members"))
-            if not logins:
-                raise ForgeError(f"the listing of {org}/{team} names nobody")
-            until, problem, status = time.time() + 900, "", 0
-        except (ForgeError, KeyError, TypeError, AttributeError) as error:
-            logins, problem, status = None, str(error) or type(error).__name__, getattr(error, "status", 0)
-            until = time.time() + (900 if status in (403, 404) else 60)
-        _NATIVE_SIGNERS[key] = (until, logins, problem, status)
+        record = _unseen_record(source, spec)
+        if record is not None and time.time() < record["until"]:
+            until, logins, problem, status, unseen = record["until"], None, record["problem"], 0, True
+        else:
+            try:
+                found = source.api.request("GET", f"orgs/{quote(org)}/teams/search?" + urlencode({"q": team}))
+                rows = found.get("data") if isinstance(found, dict) else None
+                ids = [row.get("id") for row in rows or () if isinstance(row, dict) and row.get("name") == team]
+                if isinstance(rows, list) and not ids:
+                    raise TeamUnseen(f"Forgejo lists no team {org}/{team} to this account", 0)
+                if record is not None:
+                    _unseen_path(source, spec).unlink(missing_ok=True)
+                if len(ids) != 1:
+                    raise ForgeError(f"no single Forgejo team {org}/{team}")
+                logins = frozenset(row["login"].lower() for row in source.api.collection(f"teams/{ids[0]}/members"))
+                if not logins:
+                    raise ForgeError(f"the listing of {org}/{team} names nobody")
+                until, problem, status, unseen = time.time() + 900, "", 0, False
+            except TeamUnseen as error:
+                count = (record or {}).get("count", 0) + 1
+                logins, problem, status, unseen = None, str(error), 0, True
+                until = time.time() + _unseen_backoff(count)
+                with contextlib.suppress(OSError):
+                    atomic_json(
+                        _unseen_path(source, spec),
+                        {"count": count, "until": until, "problem": problem},
+                        durable=False,
+                    )
+            except (ForgeError, KeyError, TypeError, AttributeError) as error:
+                logins, problem, status, unseen = (
+                    None,
+                    str(error) or type(error).__name__,
+                    getattr(error, "status", 0),
+                    False,
+                )
+                until = time.time() + (900 if status in (403, 404) else 60)
+        _NATIVE_SIGNERS[key] = (until, logins, problem, status, unseen)
     if logins is None:
-        raise ForgeError(problem, status=status)
+        raise TeamUnseen(problem, until) if unseen else ForgeError(problem, status=status)
     return logins
 
 
-def _native_membership(source, spec) -> bool | None:
+def _native_membership(source, spec):
     from tauceti_tools.forge import ForgeError
 
     where = source.repository.forge.url
@@ -491,6 +571,14 @@ def _native_membership(source, spec) -> bool | None:
         return None
     try:
         member = actor.login.lower() in _native_signers(source, spec)
+    except TeamUnseen as error:
+        wait = max(0, round((error.until - time.time()) / 60))
+        log(
+            f"review: not reviewing on {where} this round; {actor.login} cannot see {spec} there. Forgejo "
+            f"shows an account only the teams it is on, so {actor.login} is most likely not a member "
+            f"(or the team has another name). Asked again in about {wait} min ({one_line(str(error))})"
+        )
+        return UNSEEN
     except ForgeError as error:
         if error.status not in (403, 404):
             log(f"review: skipped on {where} for now; cannot list {spec} there ({one_line(str(error))})")
@@ -508,11 +596,12 @@ def _native_membership(source, spec) -> bool | None:
     return member
 
 
-def scoreboard_membership(source=None) -> bool | None:
+def scoreboard_membership(source=None):
     """Does the account this worker publishes as sign scoreboards on `source` (a Forgejo source, or
     GitHub; by default the forge the round is bound to)? Each forge is asked about its own account
     and its own team. None when the forge did not say: only an answer (a member, or a refusal) is
-    kept for fifteen minutes, and a failed read is asked again after a minute."""
+    kept for fifteen minutes, and a failed read is asked again after a minute. UNSEEN (false) when
+    Forgejo's team search did not show the team to this account: no review, asked again with backoff."""
     spec = signer_spec()
     if spec is None:
         return True

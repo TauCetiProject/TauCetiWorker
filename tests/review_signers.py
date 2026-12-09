@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -192,6 +193,10 @@ class NativeSigners(unittest.TestCase):
 
         self.ForgeError = ForgeError
         self.asked, self.members, self.refusal = [], ["Alice-Native", "bob"], None
+        # The teams Forgejo's search shows: to an account that is not a site administrator, only its own.
+        self.teams = [{"id": 4, "name": "reviewers"}, {"id": 5, "name": "reviewers-emeriti"}]
+        budget = tempfile.TemporaryDirectory()  # the host's record of unseen teams, this test's own
+        self.addCleanup(budget.cleanup)
         api = SimpleNamespace(request=self.request, collection=self.collection)
         self.source = SimpleNamespace(
             direct_source=True,
@@ -202,7 +207,10 @@ class NativeSigners(unittest.TestCase):
         )
         self.logged = []
         patches = [
-            mock.patch.dict(os.environ, {"TAUCETI_SCOREBOARD_SIGNERS": "@TauCetiProject/reviewers"}),
+            mock.patch.dict(
+                os.environ,
+                {"TAUCETI_SCOREBOARD_SIGNERS": "@TauCetiProject/reviewers", "TAUCETI_BUDGET_DIR": budget.name},
+            ),
             mock.patch.dict(github._NATIVE_SIGNERS, clear=True),
             mock.patch.object(github, "log", self.logged.append),
             # Any GitHub account on the host is beside the point.
@@ -217,7 +225,7 @@ class NativeSigners(unittest.TestCase):
         self.asked.append(path)
         if self.refusal:
             raise self.ForgeError("refused", status=self.refusal)
-        return {"data": [{"id": 4, "name": "reviewers"}, {"id": 5, "name": "reviewers-emeriti"}]}
+        return {"ok": True, "data": self.teams}
 
     def collection(self, path):
         self.asked.append(path)
@@ -250,6 +258,86 @@ class NativeSigners(unittest.TestCase):
             self.now, self.refusal = 1061.0, None
             self.assertTrue(github.scoreboard_membership(self.source))
         self.assertNotIn("not a member", " ".join(self.logged))
+
+    def test_an_unseen_team_is_no_review_and_is_asked_again_with_a_growing_wait(self):
+        self.teams = []  # Forgejo's search shows this account no team of that name
+        with mock.patch.object(github.time, "time", lambda: self.now):
+            self.now = 1000.0
+            self.assertIs(github.scoreboard_membership(self.source), github.UNSEEN)
+            self.assertFalse(want([], "review", self.source))
+            self.assertFalse(want(["review"], "review", self.source))
+            self.assertIsNone(github.signer_logins(self.source))  # every board stays readable
+            self.assertEqual(len(self.asked), 1)
+            self.assertIn("cannot see @TauCetiProject/reviewers", self.logged[0])
+            self.assertIn("most likely not a member", self.logged[0])
+            self.assertNotIn("for now", " ".join(self.logged))  # not reported as an outage
+            first = github.BACKOFF_BASE * 2
+            # The wait is the host's: a later round (a new process) does not ask before it ends.
+            github._NATIVE_SIGNERS.clear()
+            self.now = 1000.0 + first - 1
+            self.assertIs(github.scoreboard_membership(self.source), github.UNSEEN)
+            self.assertEqual(len(self.asked), 1)
+            github._NATIVE_SIGNERS.clear()
+            self.now = 1000.0 + first
+            self.assertIs(github.scoreboard_membership(self.source), github.UNSEEN)
+            self.assertEqual(len(self.asked), 2)
+            self.assertEqual(github._NATIVE_SIGNERS[("fixture", "@TauCetiProject/reviewers")][0], self.now + 2 * first)
+            for _ in range(3, 9):  # doubling, up to the loop's cap
+                self.now = github._NATIVE_SIGNERS[("fixture", "@TauCetiProject/reviewers")][0]
+                github._NATIVE_SIGNERS.clear()
+                github.scoreboard_membership(self.source)
+            waited = github._NATIVE_SIGNERS[("fixture", "@TauCetiProject/reviewers")][0] - self.now
+            self.assertEqual(waited, github.BACKOFF_MAX)
+
+    def test_a_team_seen_again_decides_as_before_and_forgets_the_wait(self):
+        for members, expected in ((["Alice-Native"], True), (["bob"], False)):
+            with self.subTest(members=members), mock.patch.object(github.time, "time", lambda: self.now):
+                self.teams, self.members, self.now = [], members, 1000.0
+                github._NATIVE_SIGNERS.clear()
+                self.assertIs(github.scoreboard_membership(self.source), github.UNSEEN)
+                self.teams = [{"id": 4, "name": "reviewers"}]  # e.g. the account was added to the team
+                self.now += github.BACKOFF_BASE * 2
+                github._NATIVE_SIGNERS.clear()
+                self.assertIs(github.scoreboard_membership(self.source), expected)
+                self.assertIs(want([], "review", self.source), expected)
+                self.assertFalse(any(Path(os.environ["TAUCETI_BUDGET_DIR"]).rglob("*.json")))
+                # The next unseen answer starts the wait over.
+                self.teams = []
+                self.now += 900
+                github._NATIVE_SIGNERS.clear()
+                github.scoreboard_membership(self.source)
+                waited = github._NATIVE_SIGNERS[("fixture", "@TauCetiProject/reviewers")][0] - self.now
+                self.assertEqual(waited, github.BACKOFF_BASE * 2)
+        self.assertIn("alice-native is not a member", " ".join(self.logged))
+
+    def test_an_outage_is_not_taken_for_an_unseen_team(self):
+        self.refusal = 503
+        self.assertIsNone(github.scoreboard_membership(self.source))
+        self.assertIn("cannot list @TauCetiProject/reviewers there", self.logged[0])
+        self.assertFalse(any(Path(os.environ["TAUCETI_BUDGET_DIR"]).rglob("*.json")))
+        github._NATIVE_SIGNERS.clear()
+        self.refusal, self.asked = None, []
+        with mock.patch.object(self.source.api, "request", lambda method, path: {"message": "not JSON we know"}):
+            self.assertIsNone(github.scoreboard_membership(self.source))  # a malformed answer is no answer either
+
+    def test_review_only_preflight_names_an_unseen_team(self):
+        from tauceti_worker import cli
+
+        opts = SimpleNamespace(only=["review"], work_model="claude", dry_run=False)
+        for answers, expected in (
+            ([github.UNSEEN], "not reviewing: cannot see the reviewers team"),
+            ([False, github.UNSEEN], "not reviewing: cannot see the reviewers team"),
+            ([None, github.UNSEEN], "cannot read whether"),
+            ([False], "is not a member of"),
+        ):
+            with (
+                self.subTest(answers=answers),
+                mock.patch.object(cli, "_have", lambda tool: True),
+                mock.patch.object(cli, "_review_memberships", lambda cfg, answers=answers: list(answers)),
+                self.assertRaises(cli.Die) as raised,
+            ):
+                cli.preflight(SimpleNamespace(), opts)
+            self.assertIn(expected, str(raised.exception))
 
     def test_a_bound_round_asks_its_own_forge(self):
         from tauceti_worker import worker_sources

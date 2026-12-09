@@ -473,6 +473,17 @@ class Mixed(MixedFixture, unittest.TestCase):
         self.assertEqual(poller.run_once()["listed"], 0)
         self.assertEqual(self.controller.input_for(self.native_id.repository.key, 1)["state"], "cancelled")
 
+        # A team that cannot be listed holds every PR: the observation says so, with the cause.
+        def unlisted():
+            raise RuntimeError("the queue's Forgejo account cannot see team TauCetiProject/reviewers")
+
+        signers._fetch = unlisted
+        self.clock.advance(3601)
+        observed = poller.run_once()["signers"]
+        self.assertEqual((observed["label"], observed["listed"]), ("test", False))
+        self.assertIn("cannot see team", observed["error"])
+        self.assertEqual(self.controller.store.get_setting("state:forgejo_observation")["signers"], observed)
+
     def test_native_listing_runs_once_per_approval_poll_interval_and_evaluations_continue(self):
         registry = self.registry()
         poller = NativePoller(registry, self.controller)

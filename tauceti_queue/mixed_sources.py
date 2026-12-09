@@ -693,6 +693,8 @@ class NativePoller:
                 self.state.defer(work, retry, type(error).__name__)
             if time.monotonic() - started >= registry.poll_seconds:
                 break
+        # Every PR waits while the signers cannot be listed: say so, with the cause, not only per PR.
+        summary["signers"] = registry.native.admission_policy.signers.status()
         self.last_summary = summary
         controller.store.set_setting("state:forgejo_observation", summary, "native queue policy", controller.clock())
         if summary["evaluated"]:

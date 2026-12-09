@@ -188,9 +188,23 @@ repository permissions; membership alone is what admission reads. The sync remov
 it cannot match to a GitHub team member, and no App signs on Forgejo, so an account created on
 Forgejo itself can never sign: reviews there must be posted from accounts that sign in with GitHub.
 
+The one exception is the queue's own Forgejo source account, which must be a plain member of the
+team for the queue to list it at all: Forgejo's team search shows an account that is not a site
+administrator only the teams it is on, and `teams/{id}/members` answers only the team's members and
+the organization's owners (an organization member outside the team gets 403). No site
+administrator or owner rights are needed. The queue drops that account from every listing, so it
+never signs, and the sync keeps it when given `--keep <its login>`, which the unit reads from
+`TAUCETI_QUEUE_REVIEWERS_SYNC_ARGS` in `~/.config/tauceti-queue/environment`
+([mixed sources](queue/mixed-sources.md)).
+
 A worker decides whether to review on Forgejo from the same team: it lists it with its Forgejo
 credential, which needs the `read:organization` scope for that (Forgejo access, above), and looks
-for its Forgejo login. `--no-github --forgejo --only review` therefore needs
+for its Forgejo login. For the same reason as the queue's, a worker whose account is not on the team
+sees no team of that name at all. It then does not review, logs that it cannot see the team (most
+likely because its account is not a member), and searches again only after a minute, then after
+doubling waits up to fifteen minutes, which the host's workers sharing that token share; seeing the
+team ends the wait. `--only review` then stops with "not reviewing: cannot see the reviewers team".
+A failed search (an outage, not an answer) is asked again after a minute, as before. `--no-github --forgejo --only review` therefore needs
 no GitHub account, and a GitHub account on the host that is on the GitHub team does not stand in
 for a Forgejo account that is not on the Forgejo one.
 
