@@ -188,23 +188,29 @@ repository permissions; membership alone is what admission reads. The sync remov
 it cannot match to a GitHub team member, and no App signs on Forgejo, so an account created on
 Forgejo itself can never sign: reviews there must be posted from accounts that sign in with GitHub.
 
-The one exception is the queue's own Forgejo source account, which must be a plain member of the
-team for the queue to list it at all: Forgejo's team search shows an account that is not a site
-administrator only the teams it is on, and `teams/{id}/members` answers only the team's members and
-the organization's owners (an organization member outside the team gets 403). No site
-administrator or owner rights are needed. The queue drops that account from every listing, so it
-never signs, and the sync keeps it when given `--keep <its login>`, which the unit reads from
-`TAUCETI_QUEUE_REVIEWERS_SYNC_ARGS` in `~/.config/tauceti-queue/environment`
+The queue lists the team with its Forgejo source account, which needs no site-administrator
+rights. It finds the team in the organization's team list, which Forgejo gives every member of the
+organization (its team search would show an account that is not a site administrator only the
+teams that account is on, owners included), and Forgejo lists a team's members only to the
+organization's owners and the team's own members: a member of the organization outside the team
+is refused (403). The supported role is an owner of the organization outside `reviewers`. A plain
+member of `reviewers` also works: the queue drops its own account from every listing, so it never
+signs, and the sync then has to keep it (`--keep <its login>`, which the unit reads from
+`TAUCETI_QUEUE_REVIEWERS_SYNC_ARGS` in `~/.config/tauceti-queue/environment`). A source account with
+neither role cannot list the team: every Forgejo PR stays pending, and the queue logs the cause
+once, naming the role it lacks, and shows it under `signers` in `/status`
 ([mixed sources](queue/mixed-sources.md)).
 
 A worker decides whether to review on Forgejo from the same team: it lists it with its Forgejo
 credential, which needs the `read:organization` scope for that (Forgejo access, above), and looks
-for its Forgejo login. For the same reason as the queue's, a worker whose account is not on the team
-sees no team of that name at all. It then does not review, logs that it cannot see the team (most
-likely because its account is not a member), and searches again only after a minute, then after
-doubling waits up to fifteen minutes, which the host's workers sharing that token share; seeing the
-team ends the wait. `--only review` then stops with "not reviewing: cannot see the reviewers team".
-A failed search (an outage, not an answer) is asked again after a minute, as before. `--no-github --forgejo --only review` therefore needs
+for its Forgejo login, finding the team in the organization's team list as the queue does. An
+account in the organization but not on the team is refused the team's members (403), and one
+outside the organization, or a token without `read:organization`, is refused the list. Either way
+the worker does not review, logs the refusal, and lists the team again only after a minute, then
+after doubling waits of up to fifteen minutes, which the host's workers using that token share; a
+listing ends the wait. If the organization lists no team of that name, the worker likewise does not
+review and backs off, and `--only review` stops with "not reviewing: cannot see the reviewers team".
+A failed listing (an outage, not an answer) is asked again after a minute, as before. `--no-github --forgejo --only review` therefore needs
 no GitHub account, and a GitHub account on the host that is on the GitHub team does not stand in
 for a Forgejo account that is not on the Forgejo one.
 

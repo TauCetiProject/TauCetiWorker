@@ -150,84 +150,137 @@ class SignerTests(unittest.TestCase):
 
         def request(method, path):
             requests.append(path)
-            if path.startswith("orgs/"):
-                return {"ok": True, "data": [{"id": 5, "name": "reviewers"}, {"id": 6, "name": "reviewers-old"}]}
             if path == "user":
                 return {"id": 9, "login": "tauceti-queue"}
+            if path.startswith("orgs/"):
+                teams = [{"id": 5, "name": "reviewers"}, {"id": 6, "name": "reviewers-old"}]
+                return teams if path.endswith("page=1") else []
             return [{"login": "Alice"}] if path.endswith("page=1") else []
 
         signers = forgejo_signers("@TauCetiProject/reviewers", types.SimpleNamespace(request=request))
         self.assertEqual(signers.current(), {"alice"})
-        self.assertEqual(requests[0], "orgs/TauCetiProject/teams/search?q=reviewers")
-        self.assertTrue(requests[1].startswith("teams/5/members?"))
-        missing = forgejo_signers("@TauCetiProject/nobody", types.SimpleNamespace(request=lambda m, p: {"data": []}))
-        with self.assertRaises(RequestDeferred):
+        self.assertEqual(
+            requests[:2], ["orgs/TauCetiProject/teams?limit=50&page=1", "orgs/TauCetiProject/teams?limit=50&page=2"]
+        )
+        self.assertTrue(requests[2].startswith("teams/5/members?"))
+        missing = forgejo_signers("@TauCetiProject/nobody", types.SimpleNamespace(request=request))
+        with self.assertRaisesRegex(RequestDeferred, "no single Forgejo team TauCetiProject/nobody"):
             missing.current()
 
 
-class ForgejoVisibilityTests(unittest.TestCase):
-    """Forgejo shows a team, and lists its members, to the queue's account only while that account is
-    on it (routers/api/v1/org/team.go `SearchTeam`, permissions/req_team_membership.go)."""
+class ForgejoRoleTests(unittest.TestCase):
+    """Which source accounts can list the Forgejo team, answered as Forgejo 17.0.2 answers an account
+    that is not a site administrator: the organization's team list to any member of the organization
+    (routers/api/v1/api.go, `orgs/{org}/teams`), a team's members to the organization's owners and the
+    team's own members only, 403 to another member of the organization
+    (routers/api/v1/permissions/req_team_membership.go L21-L38), and a team search filtered to the
+    caller's own teams, owners included (routers/api/v1/org/team.go L795-L798)."""
 
     def setUp(self):
-        self.teams = [{"id": 5, "name": "reviewers"}]
-        self.members = [{"id": 9, "login": "tauceti-queue"}, {"id": 11, "login": "Alice"}, {"id": 12, "login": "bob"}]
+        from tauceti_tools.forge import ForgeError
+
+        self.ForgeError = ForgeError
+        self.role = (
+            "owner"  # of the organization, outside the team; or "member" (of the team), "organization", "outsider"
+        )
+        self.teams = [{"id": 5, "name": "reviewers"}, {"id": 6, "name": "owners"}]
+        self.members = [{"id": 11, "login": "Alice"}, {"id": 12, "login": "bob"}]
         self.me = {"id": 9, "login": "tauceti-queue"}
+        self.clock = Clock()
+        self.signers = forgejo_signers(
+            "@TauCetiProject/reviewers", types.SimpleNamespace(request=self.request), clock=self.clock
+        )
 
     def request(self, method, path):
-        if path.startswith("orgs/"):
-            return {"ok": True, "data": self.teams}
         if path == "user":
             return self.me
-        return self.members if path.endswith("page=1") else []
+        page = 1 if path.endswith("page=1") else 2
+        if path.startswith("orgs/TauCetiProject/teams/search"):
+            mine = [5] if self.role == "member" else []
+            return {"ok": True, "data": [t for t in self.teams if t["id"] in mine]}
+        if path.startswith("orgs/TauCetiProject/teams?"):
+            if self.role == "outsider":
+                raise self.ForgeError("Must be an organization member", status=403)
+            return self.teams if page == 1 else []
+        if path.startswith("teams/5/members?"):
+            if self.role in ("organization", "outsider"):
+                raise self.ForgeError("Must be a team member", status=403)
+            members = self.members + ([self.me] if self.role == "member" else [])
+            return members if page == 1 else []
+        raise AssertionError(path)
 
-    def test_the_queues_own_account_is_on_the_team_but_never_signs(self):
-        clock = Clock()
-        signers = forgejo_signers("@TauCetiProject/reviewers", types.SimpleNamespace(request=self.request), clock=clock)
-        self.assertEqual(signers.current(), {"alice", "bob"})
+    def test_an_owner_outside_the_team_lists_its_members(self):
+        # The team search shows this owner no team: the queue no longer depends on it.
+        self.assertEqual(self.request("GET", "orgs/TauCetiProject/teams/search?q=reviewers")["data"], [])
+        self.assertEqual(self.signers.current(), {"alice", "bob"})
+        self.assertEqual(self.signers.status()["error"], None)
+
+    def test_the_queues_own_account_on_the_team_never_signs(self):
+        self.role = "member"
+        self.assertEqual(self.signers.current(), {"alice", "bob"})
         comments = [{"body": BOARD, "user": {"login": "tauceti-queue"}}, {"body": BOARD, "user": {"login": "bob"}}]
-        self.assertEqual([c["user"]["login"] for c in signed_comments(comments, signers.current())], ["bob"])
-        # Matched by ID, so a renamed account is still dropped; by login when a row has no ID.
-        self.me, clock.now = {"id": 9, "login": "renamed-queue"}, clock.now + 601
-        self.assertEqual(signers.current(), {"alice", "bob"})
-        self.members, self.me, clock.now = (
-            [{"login": "Tauceti-Queue"}, {"login": "bob"}],
-            {"login": "tauceti-queue"},
-            clock.now + 601,
-        )
-        self.assertEqual(signers.current(), {"bob"})
+        self.assertEqual([c["user"]["login"] for c in signed_comments(comments, self.signers.current())], ["bob"])
+        # Matched by ID, so a renamed account is still dropped; by login where a row has no ID.
+        self.me, self.clock.now = {"id": 9, "login": "renamed-queue"}, self.clock.now + 601
+        self.members = [{"id": 11, "login": "Alice"}]
+        self.assertEqual(self.signers.current(), {"alice"})
+        self.members, self.me = [{"login": "Tauceti-Queue"}, {"login": "bob"}], {"login": "tauceti-queue"}
+        self.clock.now += 601
+        self.assertEqual(self.signers.current(), {"bob"})
         # The account alone on the team is a team that names nobody: nothing is decided by it.
-        self.members, clock.now = [{"id": 9, "login": "tauceti-queue"}], clock.now + 3601
+        self.members, self.clock.now = [], self.clock.now + 3601
         with self.assertRaises(RequestDeferred):
-            signers.current()
+            self.signers.current()
 
-    def test_an_unseen_team_defers_with_its_cause_in_the_status_and_the_log(self):
-        clock = Clock()
-        self.teams = []  # the queue's account is not on the team
-        signers = forgejo_signers("@TauCetiProject/reviewers", types.SimpleNamespace(request=self.request), clock=clock)
-        self.assertEqual(signers.status()["listed"], False)
-        with (
-            self.assertLogs("tauceti_queue.signers", "WARNING") as logged,
-            self.assertRaises(RequestDeferred) as deferred,
+    def test_a_source_with_neither_role_waits_and_says_which_role_it_lacks(self):
+        for role, lacks in (
+            ("organization", "make the account an owner of the organization or a member of the team"),
+            ("outsider", "it must be in that organization, and its token needs read:organization"),
         ):
+            with self.subTest(role=role):
+                self.role, self.clock.now = role, self.clock.now + 3601
+                signers = forgejo_signers(
+                    "@TauCetiProject/reviewers", types.SimpleNamespace(request=self.request), clock=self.clock
+                )
+                self.assertFalse(signers.status()["listed"])
+                with (
+                    self.assertLogs("tauceti_queue.signers", "WARNING") as logged,
+                    self.assertRaises(RequestDeferred) as deferred,
+                ):
+                    signers.current()
+                self.assertIn("HTTP 403", str(deferred.exception))
+                self.assertIn(lacks, str(deferred.exception))
+                self.assertIn(lacks, logged.output[0])
+                status = signers.status()
+                self.assertEqual((status["listed"], status["listed_at"]), (False, None))
+                self.assertIn(lacks, status["error"])
+                # The same cause a minute later is not logged again; the PRs still wait.
+                self.clock.now += 61
+                with self.assertNoLogs("tauceti_queue.signers", "WARNING"), self.assertRaises(RequestDeferred):
+                    signers.current()
+                self.role, self.clock.now = "owner", self.clock.now + 61
+                with self.assertLogs("tauceti_queue.signers", "INFO") as logged:
+                    self.assertEqual(signers.current(), {"alice", "bob"})
+                self.assertIn("listed again", logged.output[-1])
+                self.assertEqual(
+                    signers.status(),
+                    {
+                        "label": "forgejo:@TauCetiProject/reviewers",
+                        "listed": True,
+                        "listed_at": self.clock.now,
+                        "error": None,
+                    },
+                )
+
+    def test_an_outage_is_not_reported_as_a_role(self):
+        def request(method, path):
+            raise self.ForgeError("Forgejo unavailable", status=503)
+
+        signers = forgejo_signers("@TauCetiProject/reviewers", types.SimpleNamespace(request=request), clock=self.clock)
+        with self.assertRaises(RequestDeferred) as deferred:
             signers.current()
-        self.assertIn("cannot see team TauCetiProject/reviewers", str(deferred.exception))
-        self.assertIn("must be a member of reviewers", logged.output[0])
-        status = signers.status()
-        self.assertEqual((status["listed"], status["listed_at"]), (False, None))
-        self.assertIn("cannot see team", status["error"])
-        # The same cause a minute later is not logged again; the PRs still wait.
-        clock.now += 61
-        with self.assertNoLogs("tauceti_queue.signers", "WARNING"), self.assertRaises(RequestDeferred):
-            signers.current()
-        self.teams, clock.now = [{"id": 5, "name": "reviewers"}], clock.now + 61
-        with self.assertLogs("tauceti_queue.signers", "INFO") as logged:
-            self.assertEqual(signers.current(), {"alice", "bob"})
-        self.assertIn("listed again", logged.output[-1])
-        self.assertEqual(
-            signers.status(),
-            {"label": "forgejo:@TauCetiProject/reviewers", "listed": True, "listed_at": clock.now, "error": None},
-        )
+        self.assertIn("Forgejo unavailable", str(deferred.exception))
+        self.assertNotIn("owner", str(deferred.exception))
 
 
 class TeamMirrorTests(unittest.TestCase):

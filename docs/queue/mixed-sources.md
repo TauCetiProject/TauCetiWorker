@@ -137,16 +137,21 @@ Validate an enabled configuration against a disposable queue before applying it
 to the live service. A configuration check alone is insufficient for rollout.
 The source account needs repository access sufficient to read the
 repository permissions of commit-status creators. It also lists the Forgejo
-`reviewers` team for review admission, so its token needs `read:organization`,
-and the account must be a plain member of that team: Forgejo shows an account
-that is not a site administrator only the teams it is on, and lists a team's
-members only to its members and the organization's owners. The queue drops its
-own account from every listing, so that membership never makes its comments
-count as reviews, and `forgejo_team_sync --keep <login>` (set through
-`TAUCETI_QUEUE_REVIEWERS_SYNC_ARGS` in `~/.config/tauceti-queue/environment`)
-stops the reviewers sync from removing it. A listing that fails leaves Forgejo
-PRs pending; the cause is logged once and shown under `signers` in the Forgejo
-observation of `/status` (`listed`, `listed_at`, `error`). In admission mode its authenticated native ID must match
+`reviewers` team for review admission, so its token needs `read:organization`.
+It finds the team in the organization's team list, which Forgejo gives every
+member of the organization, and Forgejo lists a team's members only to the
+organization's owners and the team's own members (and site administrators),
+not to other members of the organization. No site-administrator rights are
+needed: the supported role is an owner of the organization outside `reviewers`,
+and a plain member of `reviewers` also works. The queue drops its own account
+from every listing, so it never signs whatever its role; as a member of
+`reviewers` it must also be kept by the reviewers sync (`forgejo_team_sync
+--keep <login>`, set through `TAUCETI_QUEUE_REVIEWERS_SYNC_ARGS` in
+`~/.config/tauceti-queue/environment`). With neither role the listing is
+refused. A listing that fails for any reason leaves Forgejo PRs pending; the
+cause, naming the role a refusal lacks, is logged once and shown under
+`signers` in the Forgejo observation of `/status` (`listed`, `listed_at`,
+`error`). In admission mode its authenticated native ID must match
 `publisher_id` before source publication or retention. Protect the native CI
 retention namespace for that actor. The protected-main writer must use a
 separate actor and token. The GitHub execution App role is repository-ID-scoped

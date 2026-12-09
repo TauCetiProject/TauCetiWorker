@@ -2049,10 +2049,10 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
         if UNSEEN in answers:
             raise Die(
                 f"review: not reviewing: cannot see the reviewers team {signer_spec()} on Forgejo (the log "
-                "lines above say more). Forgejo shows an account only the teams it is on, so this worker's "
-                "Forgejo account is most likely not a member; it is asked again with a growing wait. The "
-                "merge queue counts only scoreboards its members post. Reviewers join by invitation; "
-                "author, fix and rebase work needs no membership."
+                "lines above say more): the organization lists no team of that name to this worker's "
+                "account, so its membership cannot be established. The team is listed again after a "
+                "growing wait. The merge queue counts only scoreboards its members post; author, fix and "
+                "rebase work needs no membership."
             )
         raise Die(
             f"review: this worker's account is not a member of {signer_spec()} on any forge it works on "

@@ -14,10 +14,14 @@ recorded waits (`listed`) rather than being withdrawn. The team is asked at most
 whatever the answer. Each new cause of failure is logged once, and `status` puts the listing's state
 and the last cause in the pollers' summaries (the service's /status).
 
-Forgejo shows an account that is not a site administrator only the teams that account is on, and
-lists a team's members only to its members and the organization's owners. The queue's Forgejo source
-account is therefore a plain member of the team it lists, and it never signs: `forgejo_signers`
-drops it from every listing.
+On Forgejo the team is found in the organization's paginated team list, which Forgejo gives every
+member of the organization; its team search would show an account that is not a site administrator
+only the teams that account is on, organization owners included (routers/api/v1/org/team.go
+`SearchTeam`). Forgejo lists a team's members only to the organization's owners, the team's own
+members and site administrators (routers/api/v1/permissions/req_team_membership.go), so the queue's
+Forgejo source account needs one of those roles and no other: an owner of the organization outside
+the team, or a plain member of the team. A refused listing names that requirement. Whatever the
+role, the source account never signs: `forgejo_signers` drops it from every listing.
 """
 
 from __future__ import annotations
@@ -235,28 +239,46 @@ def forgejo_signers(spec, client, **kwargs):
         return Signers(lambda: logins, label=",".join(logins), extra=extra, **kwargs)
     org, team = rest
 
-    def fetch():
-        found = client.request("GET", f"orgs/{quote(org)}/teams/search?" + urlencode({"q": team}))
-        rows = (found or {}).get("data") if isinstance(found, dict) else None
-        ids = [row["id"] for row in rows or () if isinstance(row, dict) and row.get("name") == team]
-        if isinstance(rows, list) and not ids:
-            raise ValueError(
-                f"the queue's Forgejo account cannot see team {org}/{team}: Forgejo shows an account that "
-                f"is not a site administrator only the teams it is on, so that account must be a member "
-                f"of {team} (docs/queue/mixed-sources.md)"
-            )
-        if len(ids) != 1:
-            raise ValueError(f"no single Forgejo team {org}/{team}")
-        members, page = [], 1
+    def pages(path):
+        rows, page = [], 1
         while True:
-            batch = client.request("GET", f"teams/{ids[0]}/members?" + urlencode({"limit": 50, "page": page}))
+            batch = client.request("GET", f"{path}?" + urlencode({"limit": 50, "page": page}))
             if not isinstance(batch, list):
-                raise ValueError("malformed Forgejo team member page")
+                raise ValueError(f"malformed Forgejo page of {path}")
             if not batch:
-                break
-            members.extend(batch)
+                return rows
+            rows.extend(batch)
             page += 1
-        # The queue's own account is on the team only so that it may list it; it never signs.
+
+    def refused(error, what, needs):
+        """A refusal (403 or 404) named with the role it lacks; any other failure as it is."""
+        status = getattr(error, "status", None)
+        if status not in (403, 404):
+            raise error
+        raise ValueError(
+            f"Forgejo refused the queue's source account {what} (HTTP {status}): {needs} (docs/queue/mixed-sources.md)"
+        ) from error
+
+    def fetch():
+        try:
+            teams = pages(f"orgs/{quote(org)}/teams")
+        except Exception as error:  # noqa: BLE001 - refused() re-raises anything but a refusal
+            refused(
+                error, f"the teams of {org}", "it must be in that organization, and its token needs read:organization"
+            )
+        ids = [row["id"] for row in teams if isinstance(row, dict) and row.get("name") == team]
+        if len(ids) != 1:
+            raise ValueError(f"no single Forgejo team {org}/{team} among the organization's teams")
+        try:
+            members = pages(f"teams/{ids[0]}/members")
+        except Exception as error:  # noqa: BLE001 - refused() re-raises anything but a refusal
+            refused(
+                error,
+                f"the members of {org}/{team}",
+                f"Forgejo lists them only to the owners of {org} and the members of {team}, so make the account "
+                "an owner of the organization or a member of the team",
+            )
+        # The queue's own account never signs, though it may be on the team so as to list it.
         me = client.request("GET", "user")
         if not isinstance(me, dict) or not isinstance(me.get("login"), str) or not me["login"]:
             raise ValueError("cannot read the queue's own Forgejo account")

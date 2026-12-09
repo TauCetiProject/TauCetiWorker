@@ -22,8 +22,8 @@ count toward admission there (tauceti_queue.signers), equal to `@TauCetiProject/
 with no members empties the mirror; an empty collaborator list changes nothing.
 
 `--keep LOGIN` names an account the sync never removes and never adds: the queue's own Forgejo
-source account, which must be on the `reviewers` team to list it (Forgejo shows an account that is
-not a site administrator only its own teams) and which the queue never counts as a signer.
+source account when it is a member of `reviewers` so as to list the team (Forgejo lists a team's
+members only to its members and the organization's owners); the queue never counts it as a signer.
 """
 
 from __future__ import annotations
@@ -161,7 +161,7 @@ def main(argv=None):
         action="append",
         default=[],
         metavar="LOGIN",
-        help="a Forgejo account never removed or added: the queue's own source account on the reviewers team",
+        help="a Forgejo account never removed or added: the queue's own source account, if on the team",
     )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
