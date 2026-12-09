@@ -215,22 +215,28 @@ There are now two ways out, both through `Controller._finish_head_pull`:
   result) was the agent's judgement (above, "Crash loops keep the approval"): a stall with any
   worker crash, timeout or infrastructure event is treated as one no member explains, so a worker bug never withdraws a PR.
   When every finding that says what failed names the same single member, that member is pulled exactly as `gerat eject` would pull it (actor `controller:stalled-head`): a
-  rebase conflict or a review-size policy rejection names its PR, and any other finding names the
-  member whose commit is the only one in the batch changing the finding's module file. One
+  rebase conflict names its PR (only when the conflict is against the current `main`), a review-size
+  policy rejection names the member with that number and that accepted head, and any other finding
+  names the member whose commit is the only one in the batch changing the finding's module file
+  (only when the findings are the CI findings or a checkpoint at the head's own tip: a checkpoint
+  whose chain rewrote the members' commits names no member by file). One
   escalation `stalled-head-member-pulled` and one comment on the PR follow. When the findings name no
   member or several (an infrastructure finding, an unlocated one, a module no member changes or
   several change, findings that point at different members, or a crash in the stall), no member is
   withdrawn: the batch ends
   with every member waiting again, and the operator gets one escalation `stalled-head-requeued`
-  naming the stall and why no member was named; the set of requeued PRs is kept in
-  `state:stalled_head_requeued`. If a later head holding any of those PRs stalls in a way no one
+  naming the stall and why no member was named; each requeued PR is added to
+  `state:stalled_head_requeued` with the batch that requeued it, and kept there while it is live. If a later head holding any of those PRs stalls in a way no one
   member explains, it is not requeued again: it stays the head, its repair goes on, and the operator
   gets one `stalled-head-not-requeued` escalation saying which PRs came back, so that `gerat eject`
   on the blocking one can pull it.
 
 In both cases the batch ref and the open task's latest retained submissions are kept and named, as
 for an emergency head, and the steps are recorded in `state:stalled_head_eject` first, so a pass cut
-short is finished by the next one.
+short is finished by the next one, before it places any waiting PR. The pulled PR is withdrawn
+before the cancellation of the batch's runs, and only the input the record names: a PR approved
+again in between keeps its new approval. `gerat eject` is also refused while a landing of the head
+observed on `main` is being recorded.
 
 This does not bring back the machinery removed on 2026-11-20 (Earlier state, above). That machinery
 fired on failures the repair was still working on (a repeated failure fingerprint, a count of

@@ -6426,6 +6426,26 @@ class StalledEmergencyHead(ControllerCase):
         self.assertIsNotNone(entry)
         self.assertEqual(json.loads(entry["payload"])["remove"], ["bors-staging"])
 
+    def test_a_crash_loop_record_from_before_attribution_is_finished(self):
+        for _ in range(6):
+            self.release(error="KeyError: 'members'")
+        with mock.patch.object(self.controller, "_record_escalation", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.controller.tick()
+        record = self.controller._state("stalled_head_eject")
+        # #1245's record: the counts, no `mode` or `attribution`.
+        old = {k: v for k, v in record.items() if k not in ("mode", "attribution")} | {"crashes": 6}
+        with self.controller.store.transaction():
+            self.controller._set_state("stalled_head_eject", old)
+        self.controller.tick()
+        self.assertIsNone(self.controller._state("stalled_head_eject"))
+        [escalated] = [
+            e
+            for e in self.controller.store.journal_entries("escalated")
+            if e["detail"]["action"] == "stalled-head-ejected"
+        ]
+        self.assertIn("6 of the 6 events of the stall were worker crashes", escalated["detail"]["detail"])
+
     def test_turned_off_nothing_is_ejected(self):
         self.controller.set_setting("stalled_head_eject_releases", 0, "t")
         self.controller.set_setting("stalled_head_eject_seconds", 0, "t")
@@ -6610,6 +6630,7 @@ class StalledOrdinaryHead(ControllerCase):
     def test_a_conflict_or_policy_rejection_names_its_pr_and_findings_must_agree(self):
         head = self.head_of_two()
         task = self.controller._open_task(head)
+        a = next(m for m in self.controller._members(head["id"]) if m["number"] == 101)
         b = next(m for m in self.controller._members(head["id"]) if m["number"] == 102)
 
         def named(*findings):
@@ -6618,12 +6639,56 @@ class StalledOrdinaryHead(ControllerCase):
             return member and member["number"]
 
         self.assertEqual(named({"kind": "conflict", "source_pr": b["source_pr"], "paths": ["x"]}), 102)
-        self.assertEqual(named({"kind": "policy", "source_pr": 101, "module": ""}), 101)
+        policy = {"kind": "policy", "source_pr": 101, "module": "", "member_head": a["accepted_head"]}
+        self.assertEqual(named(policy), 101)
+        # The same number on another forge (another accepted head), or no head at all, names no member.
+        self.assertIsNone(named(dict(policy, member_head="f" * 40)))
+        self.assertIsNone(named({"kind": "policy", "source_pr": 101, "module": ""}))
         self.assertEqual(named({"kind": "audit", "module": "TauCeti.B", "message": "dup"}), 102)
         self.assertIsNone(
             named({"kind": "compiler", "module": "TauCeti.A", "message": "x"}, {"kind": "lint", "module": "TauCeti.B"})
         )
         self.assertIsNone(named({"kind": "admission_predictions", "records": []}), "context names no failure")
+
+    def test_a_checkpoint_on_a_rewritten_chain_names_no_member_by_file(self):
+        head = self.head_of_two(module="TauCeti.Elsewhere")
+        task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+        notes = {"repair_checkpoint": [{"kind": "lint", "module": "TauCeti.B", "message": "x"}]}
+        self.controller.submit_task(task.task_id, task.claim_token, task.tip, json.dumps(notes), checkpoint=True)
+        checkpoint = self.controller.store.row("submissions", {"task_id": task.task_id}, order="id DESC")
+        self.controller.store.update("submissions", {"id": checkpoint["id"]}, tip="e" * 40)
+        member, why = self.controller._stalled_member(head, self.controller._open_task(head))
+        self.assertIsNone(member)
+        self.assertIn("rewritten chain", why)
+
+    def test_a_rebase_conflict_against_an_earlier_main_names_no_member(self):
+        head = self.head_of_two()
+        task = self.controller._open_task(head)
+        b = next(m for m in self.controller._members(head["id"]) if m["number"] == 102)
+        self.controller.store.update(
+            "tasks",
+            {"id": task["id"]},
+            kind="rebase_conflict",
+            onto="d" * 40,
+            diagnostics=json.dumps([{"kind": "conflict", "source_pr": b["source_pr"], "paths": ["x"]}]),
+        )
+        member, why = self.controller._stalled_member(head, self.controller._open_task(head))
+        self.assertIsNone(member)
+        self.assertIn("earlier `main`", why)
+
+    def test_requeues_add_to_the_memory_and_forget_finished_inputs(self):
+        self.approve(101, {"TauCeti/A.lean": "a\n"})
+        self.approve(102, {"TauCeti/B.lean": "b\n"})
+        self.approve(103, {"TauCeti/C.lean": "c\n"})
+        first, second, third = (self.controller.input_for(PROJECT, n)["id"] for n in (101, 102, 103))
+        with self.controller.store.transaction():
+            self.controller._remember_requeued(7, [first, second])
+            self.controller._remember_requeued(8, [third])
+        self.assertEqual(self.controller._requeued_inputs(), {first: 7, second: 7, third: 8})
+        self.controller.store.update("inputs", {"id": second}, state="cancelled", reason="unapproved")
+        with self.controller.store.transaction():
+            self.controller._remember_requeued(9, [])
+        self.assertEqual(self.controller._requeued_inputs(), {first: 7, third: 8})
 
     def test_turned_off_an_ordinary_head_is_never_ejected(self):
         self.controller.set_setting("stalled_head_eject_ordinary", False, "t")
@@ -6681,10 +6746,23 @@ class EjectFromHead(ControllerCase):
         self.assertEqual(self.controller._head()["id"], self.head["id"])
 
     def test_refused_while_the_head_is_landing(self):
-        with mock.patch.object(self.controller, "_head_landing", return_value=True):
-            result = self.controller.eject_from_head(PROJECT, 101, "kim")
-        self.assertEqual(result, {"ejected": False, "reason": "landing"})
+        refused = {"ejected": False, "reason": "landing"}
+        # A pass for the head's exact tip on the current `main`.
+        attempt = self.controller._current_attempt(self.head)
+        self.controller.store.update("ci_attempts", {"id": attempt["id"]}, outcome="pass")
+        self.assertEqual(self.controller.eject_from_head(PROJECT, 101, "kim"), refused)
+        self.controller.store.update("ci_attempts", {"id": attempt["id"]}, outcome="source-failure")
+        # A pending promotion.
+        with self.controller.store.transaction():
+            self.controller._enqueue("promote", f"promote:{self.head['id']}:1:{self.head['tip']}", {})
+        self.assertEqual(self.controller.eject_from_head(PROJECT, 101, "kim"), refused)
+        self.controller.store.update("outbox", {"kind": "promote"}, state="done")
+        # A landing observed on `main` being recorded while the controller lock is free.
+        self.controller._recording_landing = self.head["id"]
+        self.assertEqual(self.controller.eject_from_head(PROJECT, 101, "kim"), refused)
+        self.controller._recording_landing = None
         self.assertEqual(self.controller.input_for(PROJECT, 101)["state"], "inserted")
+        self.assertTrue(self.controller.eject_from_head(PROJECT, 101, "kim")["ejected"])
 
     def test_a_pull_cut_short_is_finished_by_the_next_pass(self):
         with mock.patch.object(self.controller, "_withdraw", side_effect=RuntimeError("crash")):

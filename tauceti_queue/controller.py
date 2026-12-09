@@ -979,6 +979,8 @@ class Controller:
         ):
             raise ValueError("controller source repository or branch differs from its CI policy")
         self._canonical: str | None = self.store.get_setting("state:canonical_sha")
+        # The batch whose observed landing `_landed` is recording while the controller lock is free.
+        self._recording_landing: int | None = None
         # The canonical commit and active batch tips `_recheck_missing_sources` last looked at.
         self._missing_source_signature: tuple[Any, ...] | None = None
         # Labels this process has made sure exist in the repository (`_ensure_labels`).
@@ -12464,14 +12466,37 @@ class Controller:
             member, why = self._stalled_member(head, found["task"])
         if member is not None:
             return {"mode": "member", "member": member, "why": why}
-        requeued = self._state("stalled_head_requeued") or {}
+        requeued = self._requeued_inputs()
         again = sorted(
-            {m["input_id"] for m in self._members(head["id"]) if not m["withdrawn"]}
-            & set(requeued.get("input_ids") or [])
+            m["input_id"] for m in self._members(head["id"]) if not m["withdrawn"] and m["input_id"] in requeued
         )
         if again:
-            return {"mode": "report", "why": why, "requeued": requeued, "again": again}
+            batches = sorted({requeued[i] for i in again})
+            return {"mode": "report", "why": why, "batches": batches, "again": again}
         return {"mode": "requeue", "why": why}
+
+    def _requeued_inputs(self) -> dict[int, int]:
+        """Input id to the batch whose unattributed stall requeued it (`state:stalled_head_requeued`),
+        for every input requeued that way that is still live. Each requeue adds its inputs; none
+        replaces another's."""
+        state = self._state("stalled_head_requeued") or {}
+        inputs = state.get("inputs")
+        if not isinstance(inputs, dict):
+            # The first form of the record held one batch's inputs.
+            inputs = {str(i): state.get("batch_id") for i in state.get("input_ids") or []}
+        return {int(i): b for i, b in inputs.items()}
+
+    def _remember_requeued(self, batch_id: int, input_ids: list[int]) -> None:
+        """Add a requeue's inputs to `state:stalled_head_requeued`, dropping inputs that are no longer
+        live. Inside the caller's transaction."""
+        inputs = {**self._requeued_inputs(), **{int(i): batch_id for i in input_ids}}
+        live = {
+            i: b
+            for i, b in inputs.items()
+            if (row := self.store.row("inputs", {"id": i})) is not None
+            and row["state"] in (INPUT_WAITING, INPUT_RESERVED, INPUT_INSERTED)
+        }
+        self._set_state("stalled_head_requeued", {"inputs": {str(i): b for i, b in sorted(live.items())}})
 
     def _stalled_member(self, head: dict[str, Any], task: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
         """The one member of head `head` that the findings of its stalled task name, with how; else None
@@ -12487,6 +12512,9 @@ class Controller:
         )
         findings = repair_stall.notes_of(checkpoint["worker_notes"]).get("repair_checkpoint") if checkpoint else None
         where = "its latest checkpoint" if findings else "its diagnostics"
+        # A checkpoint's chain may rewrite the members' commits, so a file it changes says nothing about
+        # which of the head's commits changed it; only a finding that names its PR is attributed then.
+        rewritten = bool(findings) and checkpoint is not None and checkpoint["tip"] != head["tip"]
         if not isinstance(findings, list) or not findings:
             findings = loads(task["diagnostics"], [])
         failures = [f for f in findings if isinstance(f, dict) and f.get("kind") in STALLED_HEAD_FAILURES]
@@ -12501,11 +12529,22 @@ class Controller:
             if kind == "infrastructure":
                 return None, f"{where} include an infrastructure failure"
             if kind == "conflict":
+                if task["kind"] == TASK_REBASE_CONFLICT and self._canonical and task["onto"] != self._canonical:
+                    return None, "the rebase conflict was against an earlier `main`"
                 hits = [m for m in members if m["source_pr"] == finding.get("source_pr")]
                 label = f"the rebase conflict at {finding.get('source_pr')}"
             elif kind == "policy":
-                hits = [m for m in members if str(m["number"]) == str(finding.get("source_pr"))]
+                # The number alone is ambiguous across forges: the member's accepted head must match too.
+                hits = [
+                    m
+                    for m in members
+                    if str(m["number"]) == str(finding.get("source_pr"))
+                    and finding.get("member_head")
+                    and m["accepted_head"] == finding.get("member_head")
+                ]
                 label = f"the review-size rejection of #{finding.get('source_pr')}"
+            elif rewritten:
+                return None, f"{kind} `{module or 'unlocated'}` in {where} is on a rewritten chain"
             else:
                 if paths is None:
                     shas = [m["commit_sha"] for m in members]
@@ -12706,7 +12745,7 @@ class Controller:
                 ),
                 detail=(
                     f"not requeued: {len(numbers)} of its members were already requeued by the stall of batch "
-                    f"{plan['requeued'].get('batch_id')}, and a stall no one member explains requeues a PR only "
+                    f"{', '.join(str(b) for b in plan['batches'])}, and a stall no one member explains requeues a PR only "
                     "once; the repair goes on; `gerat eject` on the blocking PR pulls it"
                 ),
                 lines=numbers,
@@ -12731,8 +12770,8 @@ class Controller:
             withdrawal = {"withdrawn": False, "reason": "crash-loop"}
             # A record written before `attribution` existed (#1245) has only the counts.
             because = pending.get("attribution") or (
-                f"{pending.get('crashes')} of the {pending.get('releases')} events of the stall were worker "
-                "crashes or infrastructure, not the agent's judgement"
+                f"{pending.get('crashes', 'some')} of the {pending.get('releases')} events of the stall were "
+                "worker crashes or infrastructure, not the agent's judgement"
             )
             outcome = (
                 f"its approval stands, because {because}; it waits again as an ordinary PR, "
@@ -12838,19 +12877,23 @@ class Controller:
         pulled PR, one comment on it."""
         batch = self.store.row("batches", {"id": pending["batch_id"]})
         automatic = pending["actor"] == STALLED_HEAD_ACTOR
-        if batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD):
+        dissolved = batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD)
+        if dissolved:
             with self.store.transaction():
                 self._dissolve_batch(batch, "head-ejected", pending["actor"], now)
                 self._write_cancel_intents(batch, "head pulled", now)
-            self._settle_cancel_intents(now)
         head = batch or {"id": pending["batch_id"], "version": pending["version"]}
         others = [i for i in pending.get("input_ids") or [] if i != pending.get("input_id")]
         row = None
         withdrawal: dict[str, Any] = {}
         outcome = ""
+        # The withdrawal comes before the cancellation's GitHub I/O, which frees the controller lock:
+        # the pulled PR is never placed again in between.
         if pending["mode"] == "member":
             row = self.store.row("inputs", {"id": pending["input_id"]})
             withdrawal, outcome = self._withdraw_ejected(row, pending["actor"])
+        if dissolved:
+            self._settle_cancel_intents(now)
         pr = self._stalled_head_pr(row)
         with self.store.transaction():
             self.store.journal(
@@ -12911,10 +12954,7 @@ class Controller:
                         key=f"stalled-head-requeued:{pending['batch_id']}:{pending['task_id']}",
                         extra={"task_id": pending["task_id"], "kept": pending["kept"]},
                     )
-                    self._set_state(
-                        "stalled_head_requeued",
-                        {"batch_id": pending["batch_id"], "input_ids": pending.get("input_ids") or [], "at": now},
-                    )
+                    self._remember_requeued(pending["batch_id"], pending.get("input_ids") or [])
                 self._count("stalled_head_ejections")
             else:
                 self._count("head_pulls")
@@ -12960,7 +13000,7 @@ class Controller:
                 return refused("not-head")
             if head["urgent"] == URGENT_EMERGENCY:
                 return refused("emergency")
-            if self._stalled_head_landing(head):
+            if self._stalled_head_landing(head) or self._recording_landing == head["id"]:
                 return refused("landing")
             task = self._open_task(head)
             record = {
@@ -13186,8 +13226,13 @@ class Controller:
         if getattr(self.store, "_depth", 0):
             facts = self._landing_facts(batch, candidates, landed_ranges, publish=publish, partial=True)
         else:
-            with self._lock.unlocked():
-                facts = self._landing_facts(batch, candidates, landed_ranges, publish=publish, partial=True)
+            # `gerat eject` is refused for this batch while the lock is free (`eject_from_head`).
+            self._recording_landing = batch["id"]
+            try:
+                with self._lock.unlocked():
+                    facts = self._landing_facts(batch, candidates, landed_ranges, publish=publish, partial=True)
+            finally:
+                self._recording_landing = None
             current = self.store.row("batches", {"id": batch["id"]}) or batch
             if current["state"] == BATCH_LANDED:
                 return  # another path recorded this landing while the lock was free
