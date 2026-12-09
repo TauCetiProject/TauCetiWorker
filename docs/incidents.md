@@ -161,8 +161,8 @@ record written after the survey or by a peer that just released the claim.
 
 The hold ends when the head moves, or when the record is deleted from both
 folders. It covers every action of the stage at that head, including the final
-resolution attempt and the closure after spent attempts that `fix` makes on a
-pull request the account authored: a held head is left for a person.
+resolution attempt that `fix` makes and the closure after spent `fix` or `rebase`
+attempts on a pull request the account authored: a held head is left for a person.
 
 ## Stale records
 

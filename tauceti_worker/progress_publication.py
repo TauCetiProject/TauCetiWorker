@@ -214,6 +214,7 @@ def park(cfg, value, reason):
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with tempfile.TemporaryDirectory(prefix=".pending-", dir=parent) as tmp:
             staged = Path(tmp)
+            # Not facts.json's tree index: 200 MB that `facts` rebuilds from the pinned documentation.
             names = [*FILES, "facts.json", "progress-prompt.md"]
             for locate in (facts_bundle, history_policy):
                 try:

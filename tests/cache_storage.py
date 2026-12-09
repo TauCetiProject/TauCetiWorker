@@ -141,6 +141,22 @@ class Storage(unittest.TestCase):
         self.assertEqual(result["deferred"], ["shared-cache-inventory"])
         self.assertFalse(old.exists())
 
+    def test_an_expired_entry_reused_before_its_lock_is_taken_is_kept(self):
+        old = self.entry(age=4 * 86400)
+        real = cache.locked
+
+        def reused_first(pool, key, **kwargs):
+            # A round hydrated the entry (refreshing its stamp) after the collector sorted it as
+            # expired but before the collector's exclusive lock.
+            if key == old.name:
+                os.utime(old / "entry.json", None)
+            return real(pool, key, **kwargs)
+
+        with patch.object(cache, "locked", reused_first):
+            result = storage.collect([], deadline=time.monotonic() + 600)
+        self.assertTrue((old / "entry.json").is_file())
+        self.assertNotIn(str(old), result["removed"])
+
     def test_overlapping_roots_still_count_each_file_once(self):
         outer = self.root / "outer"
         inner = outer / "inner"
@@ -536,16 +552,27 @@ class Storage(unittest.TestCase):
             self.assertLess(walked.call_args.kwargs["deadline"], start + 400)  # no deferral yet: half the slice
             with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
                 storage.collect([], deadline=start + 400, run_deadline=start + 1000)
-            # Within the retry backoff a walk for the cap keeps its short slice, so deletion keeps its time.
+            # After a deferral, with no long walk yet, the first one is due at once.
             with patch.object(
                 storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")
             ) as walked:
                 storage.collect([], deadline=start + 400, run_deadline=start + 1000)
-            self.assertLess(walked.call_args.kwargs["deadline"], start + 400)
-            self.age_inventory(attempted_at=storage.INVENTORY_RETRY * 2)
+            self.assertGreaterEqual(walked.call_args.kwargs["deadline"], start + 940)
+            # A long walk that missed: short walks, so deletion keeps its time, until the backoff
+            # from it has elapsed, however often they rewrite attempted_at.
+            for _ in range(3):
+                with patch.object(
+                    storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")
+                ) as walked:
+                    storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+                self.assertLess(walked.call_args.kwargs["deadline"], start + 400)
+            wait = storage._retry_wait(json.loads(self.inventory_record.read_text()))
+            self.age_inventory(extended_at=wait)
             with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
                 result = storage.collect([], deadline=start + 400, run_deadline=start + 1000)
         self.assertGreaterEqual(walked.call_args.kwargs["deadline"], start + 940)
+        self.assertNotIn("extended_at", json.loads(self.inventory_record.read_text()))
+        self.assertTrue(storage._retry_due(dict(deferrals=1, extended_at=10**400), time.time()))
         self.assertIsNotNone(walked.call_args.kwargs["abort"])  # space running short still stops it
         self.assertEqual(result["inventory"]["mode"], "full")
 

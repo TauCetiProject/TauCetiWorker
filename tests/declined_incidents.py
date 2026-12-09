@@ -236,8 +236,14 @@ def test_survey(root):
             incidents.record_declined(stage, number, f"head-{number}", message="declined")
         check("records alone change no selection", classify()[0], everything)
         spent = classify(counters=SimpleNamespace(read=lambda name: tc.MAX_REBASE_ATTEMPTS * (name == "rebase-pr-1")))
-        rebase = spent[1].rebaseable.suppressed
-        check("a spent rebase count is suppressed as spent", [(c.pr, c.budget_unread) for c in rebase], [(1, False)])
+        check(
+            "a spent rebase count on an owned PR is offered for closure, not suppressed",
+            (
+                [(c.pr, c.final_resolution, c.budget_unread) for c in spent[1].rebaseable.actionable],
+                spent[1].rebaseable.suppressed,
+            ),
+            ([(1, True, False)], []),
+        )
 
         def unreadable(*_args, **_kwargs):
             raise survey_mod.RebaseBudgetUnavailable("rebase checkpoint is unreadable")
@@ -250,6 +256,12 @@ def test_survey(root):
             [(1, True)],
         )
     with settings(root, hold=True):
+        spent = classify(counters=SimpleNamespace(read=lambda name: tc.MAX_REBASE_ATTEMPTS * (name == "rebase-pr-1")))
+        check(
+            "held: a declined head with a spent rebase budget is suppressed, not closed",
+            [(c.pr, c.reason, c.final_resolution) for c in spent[1].rebaseable.suppressed],
+            [(1, incidents.HELD, False)],
+        )
         got, sv = classify()
         check(
             "held: declined heads are suppressed", got, {"rebase": ([], [1]), "fix": ([], [3, 4]), "fix-ci": ([], [2])}
@@ -476,6 +488,26 @@ def test_claim_race(root):
         got = work_units._close_spent_pr(w, sv, c)
         check(
             "a spent head declined during the claim is left open",
+            (got, close.called, released),
+            (None, False, [30]),
+        )
+
+    def claim_rebase(*_args):
+        incidents.record_declined("rebase", 30, "head-30", message="peer declined")
+        claims.held = ("branch/30", "token")
+        return True
+
+    claims.begin_branch_work, released[:] = claim_rebase, []
+    counts["rebase-pr-30"] = tc.MAX_REBASE_ATTEMPTS
+    rebase = tc.Candidate(30, "head-30", "conflicting", rebase_budget_key="rebase-pr-30")
+    with (
+        settings(root, hold=True),
+        patch.object(work_units, "_still_actionable", return_value=True),
+        patch.object(work_units, "gh_run") as close,
+    ):
+        got = work_units._close_spent_pr(w, sv, rebase, stage="rebase")
+        check(
+            "a spent rebase head declined during the claim is left open",
             (got, close.called, released),
             (None, False, [30]),
         )

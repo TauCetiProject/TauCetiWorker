@@ -75,9 +75,11 @@ from tauceti_queue import diagnostics as diagnostics_tool
 from tauceti_queue import (
     repair,
     repair_additive,
+    repair_agent_tools,
     repair_audit,
     repair_cache,
     repair_context,
+    repair_lean_budget,
     repair_lookahead,
     repair_numproj,
     repair_parallel,
@@ -586,6 +588,8 @@ class TaskClient:
             interval = payload.get("renew_after")
             if type(interval) in (int, float) and 0 < interval <= 300:
                 task.renew_after = float(interval)
+            # The operator's current Lean job budget settings, applied to the running task.
+            repair_lean_budget.update_settings(task, payload.get(repair_lean_budget.EXTRA_KEY))
         return float(value)
 
     def submit(self, task: Task, tip: str, pushed_ref: str, notes: dict | None, *, checkpoint: bool = False) -> dict:
@@ -1084,6 +1088,17 @@ class RunnerConfig:
     # The agent's foreground shell limit (``TAUCETI_SHELL_LIMIT_SECONDS``): a repair runs whole-library
     # builds in the foreground, so it gets two hours where the fleet's authoring rounds default to an hour per command.
     shell_limit: float = repair.SHELL_LIMIT_SECONDS
+    # One Lean elaboration the agent runs itself (`lean`, `lake env`, `lake lean`) in a fix turn after the
+    # chain already builds: the early lint's turn, or a verification that failed only on lint or audit.
+    # The worker reruns the whole-library checks after it, so a longer one is a runaway experiment (one
+    # took 58 of a session's 60 minutes). ``lake build`` and ``check-findings`` are not limited; 0 turns
+    # the limit off.
+    fix_lean_limit: float = repair.FIX_LEAN_LIMIT_SECONDS
+    # Any one command the agent runs in any turn, whatever the program, builds excepted (``lake build`` and
+    # the listings' ``build``, ``check`` and ``check-findings``; ``repair_agent_tools.unlimited``). Task
+    # 2046's agent held the queue's head for most of an hour in Python scans of the whole library's
+    # imports. 0 turns the limit off.
+    command_limit: float = repair.COMMAND_LIMIT_SECONDS
     build_timeout: float = 3 * 3600
     agent_attempts: int = 2  # ordinary agent failures or locally invalid chains
     validation_retries: int = 1  # ``adopted: false`` with a validation reason
@@ -1422,6 +1437,23 @@ def parallel_check_task(task: Task) -> bool:
     return isinstance(check, dict) and bool(check.get("proactive"))
 
 
+def heavy_check_priority(task: Task) -> bool:
+    """Whether the task's checks go ahead of other workers' for the host's heavy-check lock
+    (``repair_audit.heavy_lock``): it is on the queue's critical path. That is the preparation of the
+    next head's pre-rebased chain (`pre_rebased`), which staging runs as soon as the head lands, and the
+    head's own repair or rebase conflict, which the queue waits for, but not the head's proactive
+    parallel check (`parallel_check_task`) or proactive prediction repair, which run while staging
+    checks the same tip and are superseded when staging passes it. Everything else waits in turn, as
+    before. The claim fixes the answer: a proactive task the controller converts to the required
+    repair while it runs (staging failed the tip) keeps waiting without priority, as all tasks did."""
+    if pre_rebased(task) is not None:
+        return True
+    proactive = parallel_check_task(task) or bool(
+        (task_findings(task).get("admission_predictions") or {}).get("proactive")
+    )
+    return task.kind in HEAD_KINDS and not background_task(task) and not proactive
+
+
 def driver_failure_only(task: Task) -> bool:
     """Every source finding is a check whose driver failed without naming a module or file.
 
@@ -1551,10 +1583,11 @@ def admission_verification(task: Task, tip: str, outcome: dict, stream_findings:
 
 
 ARTIFACT_ANCESTORS = 50  # first-parent ancestors of the build revision asked for a published cache mapping
-# The task kinds whose verification runs the early changed-module lint (`repair_audit.early_lint`) after
-# its green build and hands its findings to the agent's own session before the audit (ref 330, item 2):
-# a prepare's batch is new, and 5 of 9 prepares on 3 and 4 Dec 2026 failed their first verification
-# on lint findings that compile, mostly cross-member `simpNF`. ``EARLY_LINT_HANDOFFS`` bounds those
+# The task kinds whose verification runs the early checks (`repair_audit.early_lint`: the changed-module
+# lint with its neighbours and the whole-library duplicate-declaration check) after its green build and
+# hands their findings to the agent's own session before the audit (ref 330, item 2): a prepare's batch
+# is new, and 5 of 9 prepares on 3 and 4 Dec 2026 failed their first verification on lint findings that
+# compile, mostly cross-member `simpNF`; batch 1514's also on a name two members declared. ``EARLY_LINT_HANDOFFS`` bounds those
 # turns per task; after them the verification runs as without the early lint.
 EARLY_LINT_KINDS = ("prepare",)
 EARLY_LINT_HANDOFFS = 2
@@ -1771,11 +1804,13 @@ def prompt_context(
     artifacts: dict | None = None,
     listings: Path | None = None,
     shell_limit: int = repair.SHELL_LIMIT_SECONDS,
+    command_limit: int = repair.COMMAND_LIMIT_SECONDS,
     worker_verifies: bool = False,
 ) -> PromptContext:
     """``artifacts`` is the ``prepare_artifacts`` record (the prompt says when the build is cold);
     ``listings`` is where the member listings and the check script go (``repair.listings_path``);
-    ``shell_limit`` is the agent's foreground shell limit in seconds, as ``run_repair_agent`` sets it."""
+    ``shell_limit`` is the agent's foreground shell limit in seconds, and ``command_limit`` its limit on any
+    command but a build, as ``run_repair_agent`` sets them."""
     findings = findings if findings is not None else task_findings(task)
     # Streaming/verification replaces errors, not the retained admission observations.
     knowledge = task_findings(task).get("admission_predictions")
@@ -1814,6 +1849,7 @@ def prompt_context(
         worker_verifies=worker_verifies and not cold,
         listings_path=listings,
         shell_limit=shell_limit,
+        command_limit=command_limit,
         pre_rebased=pre_rebased(task) is not None,
         scope_failure_only=scope_only_repair(task),
     )
@@ -2023,6 +2059,17 @@ def prework_failure(provider: str, rc: int, run: dict | None, infra_reason: str 
     return f"exited {rc} before any work"
 
 
+def built_lint_or_audit_failure(verification: dict) -> bool:
+    """Whether a failed verification built the chain and failed only on lint or audit findings, so the
+    agent's next turn needs no build of its own (``RunnerConfig.fix_lean_limit``)."""
+    diagnostics = verification.get("diagnostics") or []
+    return (
+        (verification.get("build") or {}).get("rc") == 0
+        and bool(diagnostics)
+        and all(isinstance(d, dict) and d.get("kind") in ("audit", "lint") for d in diagnostics)
+    )
+
+
 def run_repair_agent(
     cfg: RunnerConfig,
     task: Task,
@@ -2037,9 +2084,13 @@ def run_repair_agent(
     resume_provider: str | None = None,
     label: str = "repair",
     preselected: list[str] | None = None,
+    lean_limit: float | None = None,
 ) -> dict:
     """One agent run through the worker's host path, over the task's provider chain, with bounded
     retries on inference unavailability.
+
+    ``lean_limit`` (seconds) stops each Lean elaboration the agent runs itself at that limit
+    (``repair_agent_tools.LEAN_LIMIT_VARIABLE``); None or 0 leaves them unlimited.
 
     ``preselected`` is an eligible chain the caller already chose (the parallel path chooses once for
     every group agent, in the worker, and hands it to each group's child process); without it the
@@ -2123,6 +2174,12 @@ def run_repair_agent(
             changes = repair.isolation_env(cfg.root, env_lake, provider, api_key=cfg.api_key)
             changes["TAUCETI_ROUND_DEADLINE"] = str(time.time() + cfg.agent_session_seconds)
             changes["TAUCETI_SHELL_LIMIT_SECONDS"] = str(int(cfg.shell_limit))
+            changes[repair_agent_tools.LEAN_LIMIT_VARIABLE] = (
+                f"{lean_limit:g}" if lean_limit and lean_limit > 0 else None
+            )
+            changes[repair_agent_tools.COMMAND_LIMIT_VARIABLE] = (
+                f"{cfg.command_limit:g}" if cfg.command_limit and cfg.command_limit > 0 else None
+            )
             started = time.monotonic()
             session_resume = sessions.get(provider)
             state.write(
@@ -2408,7 +2465,13 @@ def run_parallel_groups(
     )
     state.write("agent_running", agent_label="parallel", groups=[g.summary() for g in groups])
     context = prompt_context(
-        task, None, findings, artifacts=state.record.get("artifacts"), listings=None, shell_limit=int(cfg.shell_limit)
+        task,
+        None,
+        findings,
+        artifacts=state.record.get("artifacts"),
+        listings=None,
+        shell_limit=int(cfg.shell_limit),
+        command_limit=int(cfg.command_limit),
     )
     context.repair_context = ownership
     record.update(
@@ -2609,8 +2672,19 @@ def run_task(
     cache_cleanup = before_task(cache_root)
     if cache_cleanup["state"] != "busy":
         log(f"repair cache retention: {json.dumps(cache_cleanup, sort_keys=True)}")
-    with cache_lease(cache_root), worktree_lease(cfg.root, task.task_id):
+    with cache_lease(cache_root), worktree_lease(cfg.root, task.task_id), lean_budget_lease(task):
         return _run_task(cfg, task, client, resume_state=resume_state, stop=stop)
+
+
+def lean_budget_lease(task: Task) -> repair_lean_budget.Lease:
+    """The task's place in the host-wide Lean job budget (``repair_lean_budget``): the next head's
+    pre-rebased preparation is the critical prepare, which may build wider while the others narrow."""
+    return repair_lean_budget.Lease(
+        task,
+        repair_sandbox.lean_jobs(),
+        repair_lean_budget.directory(),
+        critical=pre_rebased(task) is not None,
+    )
 
 
 def no_repair_problem(clone: Path, task: Task, source_pr: str, prefix: str, tip: str) -> str | None:
@@ -2894,6 +2968,9 @@ def resolve_one(
     log(f"task {task.task_id}: resolving {source_pr}'s commit {commit[:12]} onto {prefix[:12]}")
     feedback: str | None = None
     tip, report = prefix, {}
+    # An agent run that ended abnormally (killed, or an exit other than 0 or 1): the unresolved
+    # conflict is then no judgement of the agent, and the release says so (`controller.STALLED_HEAD_CRASH`).
+    abnormal: list[int] = []
     for attempt in range(1, cfg.agent_attempts + 1):
         if attempt > 1:
             # The agent continues from its own files, on the clean prefix as before.
@@ -2906,6 +2983,7 @@ def resolve_one(
             artifacts=artifacts,
             listings=repair.listings_path(worktree),
             shell_limit=int(cfg.shell_limit),
+            command_limit=int(cfg.command_limit),
             worker_verifies=cfg.worker_audits,
         )
         context.repair_context = ownership
@@ -2926,6 +3004,7 @@ def resolve_one(
         agent_records.append(agent)
         if agent["status"] == "cancelled" or agent["status"] in RELEASED_AGENT_STATUSES:
             return {"status": agent["status"], "reason": agent.get("reason")}
+        abnormal += _abnormal_exit(agent)
         tip, report = repair.commit_resolution(cfg.clone, worktree, prefix, commit, paths, task.large_refactor_heads)
         if report["ok"] and report["unexplained"] and not cancel.is_set():
             follow = run_repair_agent(
@@ -2946,6 +3025,7 @@ def resolve_one(
             agent_records.append(follow)
             if follow["status"] == "cancelled" or follow["status"] in RELEASED_AGENT_STATUSES:
                 return {"status": follow["status"], "reason": follow.get("reason")}
+            abnormal += _abnormal_exit(follow)
             tip, report = repair.commit_resolution(
                 cfg.clone, worktree, prefix, commit, paths, task.large_refactor_heads
             )
@@ -2955,7 +3035,16 @@ def resolve_one(
             return {"status": "ok", "tip": tip, "accepted": accepted, "agent": agent}
         feedback = "Local validation of the previous attempt's resolution:\n" + format_report(report)
         log(f"task {task.task_id}: the resolution of {source_pr} is not acceptable (attempt {attempt})")
-    return {"status": "agent_failed", "reason": f"{source_pr}: the conflict stays unresolved\n{format_report(report)}"}
+    reason = f"{source_pr}: the conflict stays unresolved\n{format_report(report)}"
+    if abnormal:
+        reason = f"the repair agent did not finish normally (exit {abnormal[-1]}); {reason}"
+    return {"status": "agent_failed", "reason": reason}
+
+
+def _abnormal_exit(agent: dict) -> list[int]:
+    """The exit code of an agent run that failed other than by exiting 1, as a one-element list."""
+    rc = agent.get("rc")
+    return [rc] if agent.get("status") == "failed" and isinstance(rc, int) and rc not in (0, 1) else []
 
 
 ADDITIVE_REFUSED_PREFIX = "refs/tauceti-queue/additive-refused"
@@ -3623,6 +3712,7 @@ def _run_task(
                 lake=tuple(cfg.lake),
                 logdir=logdir,
                 policy_commit=task.extra.get("policy_commit"),
+                priority=heavy_check_priority(task),
             )
         if streaming and (outcome.get("artifacts") or {}).get("available"):
             stream = repair_stream.start_build(
@@ -3643,6 +3733,7 @@ def _run_task(
                     logdir=logdir,
                     lake=tuple(cfg.lake),
                     timeout=cfg.build_timeout,
+                    priority=heavy_check_priority(task),
                 )
                 if cfg.worker_audits
                 else None,
@@ -3721,6 +3812,11 @@ def _run_task(
             if continuation
             else None
         )
+        # The next agent turn fixes lint or audit findings of a chain that builds: a retained checkpoint's,
+        # or a verification's that built the chain and failed only on them.
+        built_fix = bool(continuation) and bool(cfg.fix_lean_limit)
+        if built_fix and feedback:
+            feedback += "\n\n" + repair.fix_lean_limit_note(cfg.fix_lean_limit)
         pushed: str | None = state.record.get("pushed_tip") if pending_delivery else None
         attempt = 0
         validation_retries = 0
@@ -3831,6 +3927,7 @@ def _run_task(
                     resume=agent.get("session"),
                     resume_provider=agent.get("provider"),
                     label=f"attempt-{attempt}-early-lint-{early_handoffs}",
+                    lean_limit=cfg.fix_lean_limit,
                 )
                 early_prompt = None
                 agent_records.append(follow)
@@ -3890,6 +3987,7 @@ def _run_task(
                     artifacts=outcome.get("artifacts") or state.record.get("artifacts"),
                     listings=repair.listings_path(worktree),
                     shell_limit=int(cfg.shell_limit),
+                    command_limit=int(cfg.command_limit),
                     worker_verifies=cfg.worker_audits,
                 )
                 context.repair_context = ownership
@@ -3913,7 +4011,9 @@ def _run_task(
                     state,
                     env_lake,
                     label=f"attempt-{attempt}",
+                    lean_limit=cfg.fix_lean_limit if built_fix else None,
                 )
+                built_fix = False
                 agent_records.append(agent)
                 outcome["agent"] = agent_records
                 if agent["status"] == "cancelled":
@@ -4054,6 +4154,7 @@ def _run_task(
                         and not rebasing
                     ),
                     cancel=cancel,
+                    priority=heavy_check_priority(task),
                 )
                 if cancel.is_set():
                     # Stopped or the claim lost, perhaps while waiting for the host's heavy-check lock.
@@ -4068,6 +4169,9 @@ def _run_task(
                     # with them, then verify again. This is not a failed verification.
                     early_handoffs += 1
                     findings = repair.findings_from_diagnostics(verification["diagnostics"])
+                    observed = set(outcome.get("observed_duplicate_names", []))
+                    observed.update(d["declaration"] for d in findings.get("duplicate_declarations", []))
+                    outcome["observed_duplicate_names"] = sorted(observed)
                     from tauceti_queue import repair_targeted
 
                     repair_targeted.write(worktree / repair.LISTINGS_DIR, candidate=tip, findings=findings)
@@ -4076,9 +4180,13 @@ def _run_task(
                         read_chain(cfg.clone, task.validation_base, tip),
                         cfg.clone,
                         base=task.validation_base,
+                        whole_library=bool(
+                            ((verification.get("early_lint") or {}).get("lint") or {}).get("imported_all")
+                        ),
+                        lean_limit=cfg.fix_lean_limit,
                     )
                     log(
-                        f"task {task.task_id}: the early changed-module lint found "
+                        f"task {task.task_id}: the early lint and duplicate check found "
                         f"{len(verification['diagnostics'])} finding(s); handing them to the agent's session"
                     )
                     attempt -= 1  # the follow-up turn continues this attempt
@@ -4106,6 +4214,14 @@ def _run_task(
                     detail = "The worker's verification of the chain failed:\n" + repair_audit.format_findings(
                         verification["diagnostics"]
                     )
+                    rc = (verification.get("build") or {}).get("rc")
+                    if rc == 124:
+                        # Killed at its time limit: the queue's stalled-head rule reads this release as a
+                        # timeout, not the agent's judgement (`controller.STALLED_HEAD_CRASH`).
+                        detail = "The worker's verification build timed out (exit 124).\n" + detail
+                    elif isinstance(rc, int) and rc not in (0, 1):
+                        # Killed, not launched, or its cleanup failed: no verdict on the chain either.
+                        detail = f"The worker's verification build did not finish normally (exit {rc}).\n" + detail
                     state.write("verification_failed", attempt=attempt, tip=tip, detail=detail)
                     hits = additive_findings(outcome.get("additive"), verification["diagnostics"])
                     if hits:
@@ -4137,6 +4253,9 @@ def _run_task(
                             + "\n\nThe findings are listed above as diagnostics and appended to "
                             + f"`{repair.LISTINGS_DIR}/{repair_audit.ERRORS_FILE}`."
                         )
+                        built_fix = built_lint_or_audit_failure(verification) and bool(cfg.fix_lean_limit)
+                        if built_fix:
+                            feedback += "\n\n" + repair.fix_lean_limit_note(cfg.fix_lean_limit)
                         log(f"attempt {attempt}: verification failed; running the agent on its findings")
                         continue
                     elif rebased:
@@ -4251,7 +4370,9 @@ def _run_task(
                     what="result",
                 )
             except EndpointMissing as error:
-                return release_task(cfg, client, task, state, "agent_failed", str(error), outcome, lease)
+                return release_task(
+                    cfg, client, task, state, "agent_failed", f"EndpointMissing: {error}", outcome, lease
+                )
             except ClaimRefused as error:
                 return discard(f"result refused: {error}")
             except ServiceError as error:
@@ -4846,6 +4967,11 @@ def serve(
 
     require_task_execution(cfg=cfg)
     admin = admin or AdminCheck(cfg)
+    # This worker's lease in the host-wide Lean job budget, idle until it claims: another worker's
+    # critical prepare boosts only once every worker holds one (``repair_lean_budget.grant``).
+    lean_budget_root = repair_lean_budget.directory()
+    if lean_budget_root is not None and repair_sandbox.lean_jobs():
+        repair_lean_budget.register(lean_budget_root)
     summary: dict = {
         "schema": HEARTBEAT_SCHEMA,
         "pid": os.getpid(),

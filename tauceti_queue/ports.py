@@ -58,6 +58,26 @@ class PullRequest:
 
 
 @dataclass(frozen=True)
+class BotPullRequest:
+    """An open PR authored by a GitHub App, as the automatic bump (`bump_auto.py`) reads it.
+
+    `author_bot` is GitHub's own account type (`Bot`), so a user called `tauceti-review-bot[bot]` cannot
+    pass for the App; `mergeable` is GitHub's `MERGEABLE`, `CONFLICTING` or `UNKNOWN`."""
+
+    number: int
+    head_sha: str
+    head_ref: str
+    head_repo: str
+    base_ref: str
+    author_login: str
+    author_bot: bool
+    draft: bool
+    labels: tuple[str, ...]
+    mergeable: str
+    title: str = ""
+
+
+@dataclass(frozen=True)
 class OpenPullRequest:
     """One open PR from the repository listing, with the review App's `merge eligibility` check runs on its head.
 
