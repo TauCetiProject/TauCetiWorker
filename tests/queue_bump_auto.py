@@ -258,9 +258,9 @@ class Starting(BumpAutoCase):
         self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "inserted")
         self.assertEqual(len(self.comments("started")), 1)
 
-    def test_a_start_cut_short_after_its_request_is_finished(self):
-        # The request committed, and the process died before the record said so: the next pass must
-        # recognise its own request rather than take it for another emergency.
+    def test_a_request_and_its_record_commit_together(self):
+        # A crash right after the request leaves neither the request nor a record of it, so a restart
+        # never finds a request the record does not know about.
         self.bump()
         self.enable()
         real = self.controller.request_emergency
@@ -272,12 +272,24 @@ class Starting(BumpAutoCase):
         with mock.patch.object(self.controller, "request_emergency", side_effect=request_then_crash):
             with self.assertRaises(RuntimeError):
                 self.controller.tick()
+        row = self.controller.input_for(PROJECT, BUMP)
+        self.assertFalse(self.controller._emergency_requested(row))
         self.assertFalse(self.bump_status()["active"]["requested"])
         self.controller.tick()
-        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "inserted")
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "cancelled")
+        self.assertIsNone(self.bump_status()["active"])
+        self.assertFalse(self.controller.setting("bump_auto_blocked"))
+
+    def test_a_start_whose_request_was_made_is_finished_after_a_restart(self):
+        # A record written before this change could say `requested: false` with the request made.
+        self.bump()
+        self.enable()
+        self.controller.tick()
+        record = self.controller._state(bump_auto.ACTIVE)
+        self.controller._set_state(bump_auto.ACTIVE, {**record, "requested": False})
+        self.controller.tick()
         self.assertTrue(self.bump_status()["active"]["requested"])
-        self.assertEqual(len(self.controller.store.rows("inputs", {"number": BUMP})), 1, "approved once")
-        self.assertEqual(len(self.comments("started")), 1)
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "inserted")
         self.assertFalse(self.controller.setting("bump_auto_blocked"))
 
     def test_a_hold_label_added_after_the_search_stops_the_start(self):
@@ -302,6 +314,15 @@ class Starting(BumpAutoCase):
         self.controller.tick()
         self.assertIsNone(self.controller.input_for(PROJECT, BUMP))
         self.assertIn("already matches", self.bump_status()["waiting"]["reason"])
+
+    def test_a_bump_failing_the_diff_guards_is_not_landed(self):
+        self.bump()
+        self.enable()
+        with mock.patch.object(bump_auto.diff_guard, "violations", return_value=("too many new files",)) as guard:
+            self.controller.tick()
+        self.assertTrue(guard.call_args.kwargs["large_refactor"], "the line caps do not apply to a bump")
+        self.assertIsNone(self.controller.input_for(PROJECT, BUMP))
+        self.assertIn("too many new files", self.bump_status()["waiting"]["reason"])
 
     def test_nothing_starts_without_policy_admission(self):
         self.admission_running.return_value = False
@@ -505,6 +526,52 @@ class Ending(BumpAutoCase):
         self.assertIsNone(self.bump_status()["active"])
         self.assertEqual(self.bump_status()["last"]["outcome"], "withdrawn")
 
+    def test_pins_landed_on_main_before_it_holds_the_head_end_it_without_a_block(self):
+        self.bump()
+        self.enable()
+        with mock.patch.object(self.controller, "_pick_emergency", return_value=None):
+            self.controller.tick()
+        self.assertTrue(self.bump_status()["active"]["requested"])
+        self.repo.advance_main({"lake-manifest.json": '{"mathlib": "new"}\n'}, "bump Mathlib by hand")
+        self.controller.tick()
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "cancelled")
+        last = self.bump_status()["last"]
+        self.assertEqual((last["outcome"], last["blocked"]), ("pins-on-main", False))
+        self.assertIsNone(self.controller._emergency_batch())
+
+    def test_an_admin_r_plus_takes_the_attempt_over(self):
+        self.fail_ci()
+        self.start()
+        row = self.controller.input_for(PROJECT, BUMP)
+        self.controller.approve(
+            PROJECT,
+            BUMP,
+            row["head_sha"],
+            "kim-em",
+            0,
+            {"kind": "command", "admin": True, "actor_id": 7, "actor_login": "kim-em", "merge_base_sha": "b" * 40},
+        )
+        self.assertIn("admin_reapproval", self.evidence())
+        self.controller.tick()
+        self.assertIsNone(self.bump_status()["active"])
+        last = self.bump_status()["last"]
+        self.assertEqual((last["outcome"], last["blocked"]), ("taken-over", False))
+        self.clock.advance(5 * HOUR)
+        self.controller.tick()
+        after = self.controller.input_for(PROJECT, BUMP)
+        self.assertEqual(after["id"], row["id"])
+        self.assertIn(after["state"], ("waiting", "reserved", "inserted"), "no time cap withdraws it")
+
+    def test_an_external_merge_is_not_a_failure(self):
+        self.fail_ci()
+        self.start()
+        row = self.controller.input_for(PROJECT, BUMP)
+        self.controller.store.update("inputs", {"id": row["id"]}, state="cancelled", reason="merged-externally")
+        self.controller.tick()
+        last = self.bump_status()["last"]
+        self.assertEqual((last["outcome"], last["blocked"]), ("landed-externally", False))
+        self.assertFalse(self.controller.setting("bump_auto_blocked"))
+
     def test_turning_it_off_keeps_the_time_cap(self):
         self.fail_ci()
         self.start()
@@ -614,7 +681,9 @@ class Admission(BumpAutoCase):
         self.controller.set_setting("bump_auto_toolchain", False, "t")
         self.controller.tick()
         self.assertIsNone(self.controller._emergency_batch(), "the cached evaluation does not stage it")
-        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "waiting")
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "cancelled")
+        last = self.bump_status()["last"]
+        self.assertEqual((last["outcome"], last["blocked"]), ("toolchain-off", False))
 
 
 if __name__ == "__main__":

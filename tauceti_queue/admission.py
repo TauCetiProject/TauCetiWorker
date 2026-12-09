@@ -98,6 +98,7 @@ def source_version(source: dict, revision: str, no_repair_labels=()) -> str:
                 {s.lower() for s in source.get("labels", ())}
                 & (
                     KEEP
+                    | bump_auto.HOLD_LABELS
                     | {s.lower() for s in no_repair_labels}
                     | {"needs-rebase", "self-tested", "full-lint", "lint-repair", "large-refactor"}
                 )
@@ -486,6 +487,7 @@ class AdmissionPoller:
                 label = label_payload.get("name") if isinstance(label_payload, dict) else None
                 relevant_labels = (
                     KEEP
+                    | bump_auto.HOLD_LABELS
                     | self.controller._no_repair_labels()
                     | {"needs-rebase", "self-tested", "full-lint", "lint-repair", "large-refactor"}
                 )

@@ -1536,7 +1536,10 @@ attempt (journal `bump-auto-abandoned`) with no gap and no block; a manual appro
 over or withdrawn. A start cut short by a restart is finished by the next pass only if its emergency
 request was already made; otherwise its approval is withdrawn, the attempt abandoned, and the next
 check (five minutes later) starts afresh from a new read of the PR. Every withdrawal acts only while
-the PR's input is still the attempt's own. Once requested, the attempt ends in one of these ways:
+the PR's input is still the attempt's own. The emergency request and the record that it was made
+commit in one transaction. The start also runs the diff guards on the PR's own diff (the review-size
+line caps excepted, as for `large-refactor`), and `on-hold` is an admission input, so adding it
+after admission evaluated the bump has the PR evaluated again and the approval withdrawn. Once requested, the attempt ends in one of these ways:
 
 - **It lands.** `status.bump_auto.last` records it; the next may start after the gap.
 - **The time cap.** If it has not landed `bump_auto_max_seconds` (4 hours) after it started, the
@@ -1552,6 +1555,13 @@ the PR's input is still the attempt's own. Once requested, the attempt ends in o
   never draw an automatic bump's approval into an ordinary batch meanwhile. Every such end sets
   `bump_auto_blocked`, except a textual conflict found when the batch is built
   (`conflicts-with-main`) before it held the head, which only waits for the gap.
+- **It no longer applies.** Before it holds the head, the next pass withdraws it, without a block,
+  when `main` already has its Mathlib pins (`pins-on-main`: someone landed the same bump) or when it
+  moves `lean-toolchain` and `bump_auto_toolchain` was turned off (`toolchain-off`). A merge outside
+  the queue (`landed-externally`) also ends it without a block.
+- **An admin takes it over.** An admin's own `gerat r+` of the same head makes the approval an
+  ordinary admin approval (`evidence.admin_reapproval`): the attempt ends (`taken-over`, no block)
+  and no time cap applies to it any more; admission then treats it as any admin approval.
 
 Every end except a landing posts a `:robot:` comment and an escalation (`bump-auto-withdrawn`,
 `bump-auto-ended`, `bump-auto-emergency-withdrawn`, `bump-auto-lost`), which is a status alert and a
