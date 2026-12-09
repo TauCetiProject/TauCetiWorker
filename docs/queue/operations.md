@@ -1103,7 +1103,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `head_progress_alert_seconds` | `10800` | integer, at least 0; 0 disables the head-progress alert |
 | `stalled_head_eject_releases` | `6` | integer, at least 0; releases or rejected results of an emergency head's repair (or an ordinary head's, with `stalled_head_eject_ordinary`) without an adopted result before the controller ejects it; 0 disables this rule ([escalation.md](escalation.md), "Ejecting a stalled emergency head") |
 | `stalled_head_eject_seconds` | `10800` | integer, at least 0; time without an adopted result (with at least 3 releases or rejected results) before the controller ejects an emergency head; 0 disables this rule |
-| `stalled_head_eject_ordinary` | `true` | `true` or `false`; apply the two rules above to an ordinary head: pull the member its stalled task names, else requeue the batch once ([escalation.md](escalation.md), "Pulling a stalled ordinary head") |
+| `stalled_head_eject_ordinary` | `false` | `true` or `false`; apply the two rules above to an ordinary head: pull the member its stalled task names, else requeue the batch once ([escalation.md](escalation.md), "Pulling a stalled ordinary head") |
 | `emergency_enabled` | `false` | `true` or `false`; accept `bors emergency` requests (below, after Rebuilding the head) |
 | `emergency_evict` | `false` | `true` or `false`; let the emergency batch take the head from a running head that is neither about to land nor publishing its final oleans |
 | `forgejo_placement_enabled` | `true` | `true` or `false`; `false` keeps waiting Forgejo inputs out of insertion while Forgejo is unavailable ([mixed-sources.md](mixed-sources.md), "Landing GitHub work while Forgejo is unavailable") |
@@ -1394,11 +1394,12 @@ submissions. It is refused for a PR that is not in the head, for an emergency he
 emergency-`, then `gerat r-`) and for a head about to land. The journal has `head-pull` and
 `head-pulled` entries naming the admin.
 
-The controller does the same by itself when the head's repair stalls without submitting anything,
-pulling the member the failure names, or requeueing the whole batch once when it names none, with an
-escalation each time ([escalation.md](escalation.md), "Pulling a stalled ordinary head"). `uv run
-tauceti-queue settings set stalled_head_eject_ordinary false` turns that off; `gerat eject` still
-works.
+With `uv run tauceti-queue settings set stalled_head_eject_ordinary true` the controller does the
+same by itself when the head's repair stalls without submitting anything, pulling the member the
+failure names, or requeueing the whole batch once when it names none, with an escalation each time
+([escalation.md](escalation.md), "Pulling a stalled ordinary head"). It is off by default until the
+attribution follow-ups in https://github.com/TauCetiProject/TauCetiWorker/issues/1250 are addressed; `gerat eject` works
+either way.
 
 ### Sprint mode: batching only PRs with one label
 

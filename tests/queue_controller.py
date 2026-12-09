@@ -6459,7 +6459,12 @@ class StalledEmergencyHead(ControllerCase):
 class StalledOrdinaryHead(ControllerCase):
     """The stalled-head rule on an ordinary head (docs/queue/escalation.md, "Pulling a stalled ordinary
     head"): the member the stalled task names is pulled as `gerat eject` would pull it; a stall no one
-    member explains ends the batch with every member waiting again, once per member."""
+    member explains ends the batch with every member waiting again, once per member. The rule is off
+    by default, so these tests turn it on."""
+
+    def setUp(self):
+        super().setUp()
+        self.controller.set_setting("stalled_head_eject_ordinary", True, "t")
 
     def head_of_two(self, module="TauCeti.A"):
         self.github.ci_policy = lambda *_: ("fail", [{"kind": "compiler", "module": module, "message": "boom"}])
@@ -6753,8 +6758,9 @@ class StalledOrdinaryHead(ControllerCase):
             self.controller._remember_requeued(9, [])
         self.assertEqual(self.controller._requeued_inputs(), {first: 7, third: 8})
 
-    def test_turned_off_an_ordinary_head_is_never_ejected(self):
-        self.controller.set_setting("stalled_head_eject_ordinary", False, "t")
+    def test_by_default_an_ordinary_head_is_never_ejected(self):
+        self.assertIs(DEFAULT_SETTINGS["stalled_head_eject_ordinary"], False)
+        self.controller.set_setting("stalled_head_eject_ordinary", False, "t")  # setUp turned it on
         head = self.head_of_two()
         self.release(8)
         self.controller.tick()

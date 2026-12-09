@@ -5,9 +5,10 @@ progress (adopted results or checkpoints) the queue never withdraws, bisects, ev
 eviction cap on failures and no human in the repair loop. It does notice a repair that keeps
 producing the same result, slows its retries and alerts ("Stalled repair" below), but it never stops
 repairing. The one exception is a head whose repair keeps giving its task back, or keeps submitting
-results the queue rejects, with nothing adopted in between: the controller ejects an emergency head ("Ejecting a stalled emergency head" below) and
-pulls the blocking member out of an ordinary one, or requeues the whole batch once when no one
-member is to blame ("Pulling a stalled ordinary head" below).
+results the queue rejects, with nothing adopted in between: the controller ejects an emergency head ("Ejecting a stalled emergency head" below) and, only
+while `stalled_head_eject_ordinary` is on (it is off by default), pulls the blocking member out of
+an ordinary one, or requeues the whole batch once when no one member is to blame ("Pulling a
+stalled ordinary head" below).
 
 ## Repair
 
@@ -207,7 +208,9 @@ There are now two ways out, both through `Controller._finish_head_pull`:
   takes a PR out of an open batch that is not sealed), when the head is an emergency batch (use
   `gerat emergency-` and `gerat r-`), while the head is about to land, and while an earlier ejection
   is still being finished. Journaled `head-pull` and `head-pulled`; the counter `head_pulls`.
-- **Automatically**, while `stalled_head_eject_ordinary` (on by default), under the emergency rule
+- **Automatically**, while `stalled_head_eject_ordinary` is on (off by default until the
+  attribution follow-ups in https://github.com/TauCetiProject/TauCetiWorker/issues/1250 are addressed: infrastructure
+  findings stripped on the CI path, and a checkpoint's findings overriding the CI findings), under the emergency rule
   above: the same thresholds, the same uncounted releases, the same wait for a live claim and for a
   head about to land. The stalled task's findings decide what happens (`_stalled_member`). They are
   the findings of its latest checkpoint, else the task's own diagnostics (the CI findings, or the
@@ -323,4 +326,4 @@ that report (`tauceti_queue/stuck_heads.py`):
 | `head_progress_alert_seconds` | `10800` | how long the head may stay unchanged before its progress alert; 0: off |
 | `stalled_head_eject_releases` | `6` | releases or rejected results of an emergency head's open repair task, since its last adopted result or checkpoint, that eject the head; 0: off |
 | `stalled_head_eject_seconds` | `10800` | time without an adopted result or checkpoint, with at least 3 releases or rejected results, that ejects an emergency head; 0: off |
-| `stalled_head_eject_ordinary` | `true` | apply those two rules to an ordinary head too ("Pulling a stalled ordinary head"); `false`: ordinary heads are only reported |
+| `stalled_head_eject_ordinary` | `false` | apply those two rules to an ordinary head too ("Pulling a stalled ordinary head"); `false`: ordinary heads are only reported, and `gerat eject` pulls their blocking PR by hand |

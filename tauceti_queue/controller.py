@@ -352,9 +352,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "stalled_head_eject_seconds": 10800,
     # The same rule for an ordinary head (docs/queue/escalation.md, "Pulling a stalled ordinary head"):
     # the member its stalled task names is pulled as `gerat eject` would pull it; a stall no one member
-    # explains ends the batch with every member waiting again, once per member. false: ordinary heads
-    # are only reported.
-    "stalled_head_eject_ordinary": True,
+    # explains ends the batch with every member waiting again, once per member. Off by default until
+    # the attribution follow-ups in https://github.com/TauCetiProject/TauCetiWorker/issues/1250 are
+    # addressed: ordinary heads are then only reported, and `gerat eject` pulls their blocking PR by hand.
+    "stalled_head_eject_ordinary": False,
     # Staging is dispatched only on a base whose exact Lake revision map (or that of an ancestor with
     # the same build inputs) is published at this public endpoint, the one `pr-build.yml` reads
     # (`LAKE_CACHE_REVISION_ENDPOINT_PUBLIC`). Empty disables the requirement. A base found
