@@ -679,14 +679,19 @@ class SharedDiscovery(unittest.TestCase):
         self.assertEqual(self.read(), [dict(number=2)])
 
     def test_expiry_and_unavailable_reads_are_not_reused(self):
+        from tauceti_worker.source_survey import DISCOVERY_FAILURE_BACKOFF, DISCOVERY_TTL
+
         now = time.time()
         self.assertEqual(self.read(), [dict(number=1)])
-        with patch("tauceti_worker.github_transport.time.time", return_value=now + 61):
+        with patch("tauceti_worker.github_transport.time.time", return_value=now + DISCOVERY_TTL + 1):
             self.assertEqual(self.read(), [dict(number=2)])
         self.source.cache_namespace = "c" * 64
         self.source.open_prs.side_effect = [None, [dict(number=3)]]
         self.assertIsNone(self.read())
-        self.assertEqual(self.read(), [dict(number=3)])
+        self.assertIsNone(self.read(), "the host backs off after a failed listing")
+        self.assertEqual(self.source.open_prs.call_count, 3)
+        with patch("tauceti_worker.github_transport.time.time", return_value=time.time() + DISCOVERY_FAILURE_BACKOFF):
+            self.assertEqual(self.read(), [dict(number=3)])
 
     def test_an_expired_wait_behind_a_running_leader_is_unavailable_not_a_second_fetch(self):
         from tauceti_worker import github_transport as transport
@@ -725,6 +730,7 @@ class SharedDiscovery(unittest.TestCase):
     def test_an_expired_or_invalidated_listing_is_refreshed_from_the_stored_one(self):
         from tauceti_worker import github_transport as transport
         from tauceti_worker.source_identity import discovery_scope
+        from tauceti_worker.source_survey import DISCOVERY_TTL
 
         bases = []
 
@@ -739,7 +745,7 @@ class SharedDiscovery(unittest.TestCase):
         self.assertEqual(self.read(), [dict(number=1)], "a current listing is shared as before")
         transport.invalidate_shared(discovery_scope(self.source))
         self.assertEqual(self.read(), [dict(number=2)])
-        with patch("tauceti_worker.github_transport.time.time", return_value=time.time() + 61):
+        with patch("tauceti_worker.github_transport.time.time", return_value=time.time() + DISCOVERY_TTL + 1):
             self.assertEqual(self.read(), [dict(number=3)])
         with transport.read_context(fresh=True):
             self.assertEqual(self.read(), [dict(number=4)])
@@ -747,6 +753,83 @@ class SharedDiscovery(unittest.TestCase):
             [base and base["sweep"] for base in bases], [None, 1, 2, None], "a fresh read lists without a base"
         )
         self.source.open_prs.assert_not_called()
+
+    def worker(self, **changes):
+        """Another worker on the host: its own source adapter on the same repository and credential."""
+        return SimpleNamespace(**{**vars(self.source), **changes})
+
+    def test_a_hosts_workers_share_one_listing_within_its_freshness_window(self):
+        from tauceti_worker.source_survey import DISCOVERY_TTL, discovery_inventory
+
+        now = time.time()
+        with patch("tauceti_worker.github_transport.time.time", return_value=now):
+            for _ in range(20):
+                self.assertEqual(discovery_inventory(self.worker()), [dict(number=1)])
+        with patch("tauceti_worker.github_transport.time.time", return_value=now + DISCOVERY_TTL - 1):
+            for _ in range(20):
+                self.assertEqual(discovery_inventory(self.worker()), [dict(number=1)])
+        self.assertEqual(self.source.open_prs.call_count, 1)
+        with patch("tauceti_worker.github_transport.time.time", return_value=now + DISCOVERY_TTL + 1):
+            for _ in range(20):
+                self.assertEqual(discovery_inventory(self.worker()), [dict(number=2)])
+        self.assertEqual(self.source.open_prs.call_count, 2)
+
+    def test_a_failed_refresh_answers_with_the_last_good_listing_for_a_bounded_time(self):
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker.source_survey import (
+            DISCOVERY_FAILURE_BACKOFF,
+            DISCOVERY_STALE_LIMIT,
+            DISCOVERY_TTL,
+            discovery_inventory,
+        )
+
+        now = time.time()
+        self.source.open_prs.side_effect = [[dict(number=1)]] + [None] * 20
+
+        def at(offset, workers=5):
+            with patch("tauceti_worker.github_transport.time.time", return_value=now + offset):
+                answers = []
+                for _ in range(workers):
+                    with transport.read_context():
+                        answers.append(discovery_inventory(self.worker()))
+                        # A reused listing never reads as a fresh observation.
+                        if answers[-1] == [dict(number=1)] and offset > 0:
+                            self.assertTrue(transport.cache_hit())
+                return answers
+
+        self.assertEqual(at(0, 1), [[dict(number=1)]])
+        # The refresh fails: that worker and the host's others answer with the last good listing,
+        # and only one of them asked the server.
+        self.assertEqual(at(DISCOVERY_TTL + 1), [[dict(number=1)]] * 5)
+        self.assertEqual(self.source.open_prs.call_count, 2)
+        # Once the backoff ends, one worker tries again; the rest wait out the new backoff.
+        self.assertEqual(at(DISCOVERY_TTL + 1 + DISCOVERY_FAILURE_BACKOFF), [[dict(number=1)]] * 5)
+        self.assertEqual(self.source.open_prs.call_count, 3)
+        # Past the staleness bound the listing is unavailable, never zero PRs, and still backs off.
+        self.assertEqual(at(DISCOVERY_STALE_LIMIT + 1), [None] * 5)
+        self.assertEqual(self.source.open_prs.call_count, 4)
+        # A successful refresh ends the backoff for everyone.
+        self.source.open_prs.side_effect = [[dict(number=2)]]
+        self.assertEqual(at(DISCOVERY_STALE_LIMIT + 1 + DISCOVERY_FAILURE_BACKOFF), [[dict(number=2)]] * 5)
+        self.assertEqual(self.source.open_prs.call_count, 5)
+
+    def test_fresh_and_targeted_reads_still_list_while_the_host_backs_off(self):
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker.source_identity import discovery_scope
+
+        self.assertEqual(self.read(), [dict(number=1)])
+        transport.invalidate_shared(discovery_scope(self.source))  # a write; the next read refreshes
+        self.source.open_prs.side_effect = [None, [dict(number=3)], [dict(number=4)], [dict(number=5)]]
+        self.assertEqual(self.read(), [dict(number=1)], "the failed refresh answers with the last good listing")
+        self.assertEqual(self.source.open_prs.call_count, 2)
+        with transport.read_context(fresh=True):
+            self.assertEqual(self.read(), [dict(number=3)], "a fresh read lists, backoff or not")
+        self.assertEqual(self.read(numbers={3}), [dict(number=4)], "and so does an explicit target")
+        with transport.read_context(fresh=True):
+            self.source.open_prs.side_effect = [None]
+            self.assertIsNone(self.read(), "and is never answered by a stale listing")
+        self.assertEqual(self.read(), [dict(number=1)])
+        self.assertEqual(self.source.open_prs.call_count, 5)
 
     def concurrent(self, outcome="success"):
         context = multiprocessing.get_context("fork")
@@ -781,8 +864,13 @@ class SharedDiscovery(unittest.TestCase):
         self.assertEqual(self.concurrent(), ["network"])
 
     def test_concurrent_unavailable_read_is_coalesced_without_caching_failure(self):
+        from tauceti_worker.source_survey import DISCOVERY_FAILURE_BACKOFF
+
         self.assertEqual(self.concurrent("unavailable"), ["network"])
-        self.assertEqual(self.read(), [dict(number=1)])
+        self.assertIsNone(self.read(), "the host backs off after the failed listing")
+        self.source.open_prs.assert_not_called()
+        with patch("tauceti_worker.github_transport.time.time", return_value=time.time() + DISCOVERY_FAILURE_BACKOFF):
+            self.assertEqual(self.read(), [dict(number=1)])
         self.assertEqual(self.source.open_prs.call_count, 1)
 
     def test_generation_change_refetches_once_then_shares_under_lock(self):

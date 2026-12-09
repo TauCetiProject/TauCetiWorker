@@ -112,13 +112,25 @@ def discovery_key(source):
     return [*discovery_scope(source), list(source.inventory_fields), "inventory"]
 
 
+# How long a host's workers share one open-PR listing. Each refresh pages the server's
+# update-ordered listing, which a loaded Forgejo answers in tens of seconds a page.
+DISCOVERY_TTL = 120
+# After a refresh fails, how long the host waits before another worker tries one.
+DISCOVERY_FAILURE_BACKOFF = 60
+# How old a last good listing may be and still answer while refreshes fail. Discovery and the
+# account's open-PR count tolerate a few minutes' staleness; an unknown count stops authoring.
+DISCOVERY_STALE_LIMIT = 600
+
+
 def discovery_inventory(source, *, numbers=None):
     """Share advisory discovery, leaving explicit targets and fresh reads direct.
 
-    A shared list can lag writes for 60 seconds after its completed fetch. It
-    never supplies a claim, review verdict or permission to publish; dispatch
-    still validates the selected PR through its source. Selected-state corrections
-    invalidate the qualified discovery generation. A source with `inventory`
+    A shared list can lag writes for DISCOVERY_TTL seconds after its completed fetch, and up to
+    DISCOVERY_STALE_LIMIT seconds while refreshes fail: a failed refresh answers with the last good
+    listing of that age, and for DISCOVERY_FAILURE_BACKOFF seconds the host's other workers answer
+    with it too instead of listing again. It never supplies a claim, review verdict or permission
+    to publish; dispatch still validates the selected PR through its source. Selected-state
+    corrections invalidate the qualified discovery generation. A source with `inventory`
     refreshes the last stored listing, whatever its age, instead of listing again.
     """
     if getattr(source, "shared_inventory", False) is not True or numbers:
@@ -131,21 +143,38 @@ def discovery_inventory(source, *, numbers=None):
 
     def fetch():
         if inventory is not None:
-            return inventory(source, transport.stored_shared(key, identity=identity))
-        rows = source.open_prs(fresh=True)
-        return None if rows is None else {"rows": rows}
+            value = inventory(source, transport.stored_shared(key, identity=identity))
+        else:
+            rows = source.open_prs(fresh=True)
+            value = None if rows is None else {"rows": rows}
+        # Only the worker whose listing failed starts the host's backoff; a write that merely
+        # invalidated a listing in flight is no reason to stop refreshing.
+        transport.note_unavailable(key, identity=identity, unavailable=value is None)
+        return value
 
-    value = transport.shared_read(
-        key,
-        fetch,
-        identity=identity,
-        ttl=60,
-        lock_timeout=300,
-        generation_scope=discovery_scope(source),
-        coalesce_failures=True,
-        # A full listing outlasts many writes; once stored, a refresh brings it up to date.
-        keep_base=True,
-    )
+    def read():
+        return transport.shared_read(
+            key,
+            fetch,
+            identity=identity,
+            ttl=DISCOVERY_TTL,
+            lock_timeout=300,
+            generation_scope=discovery_scope(source),
+            coalesce_failures=True,
+            # A full listing outlasts many writes; once stored, a refresh brings it up to date.
+            keep_base=True,
+        )
+
+    if transport.cache_only():
+        value = read()
+    else:
+        backing_off = transport.recently_unavailable(key, identity=identity, within=DISCOVERY_FAILURE_BACKOFF)
+        value = None if backing_off else read()
+        if value is None:
+            value = transport.stored_shared(key, identity=identity, max_age=DISCOVERY_STALE_LIMIT)
+            if not (isinstance(value, dict) and isinstance(value.get("rows"), list)):
+                return None
+            transport.note_cache_hit()  # A reused observation is never fresh.
     return None if value is None else value["rows"]
 
 

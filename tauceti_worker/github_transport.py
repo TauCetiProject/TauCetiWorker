@@ -386,17 +386,46 @@ def update_shared(key, mutate, *, identity, generation_scope, lock_timeout: floa
         return False
 
 
-def stored_shared(key, *, identity):
-    """The value last stored under `key`, whatever its age or generation, as the base of an
-    incremental refresh, never as an answer. None when there is none or this context bypasses
-    the shared cache."""
+def stored_shared(key, *, identity, max_age=None):
+    """The value last stored under `key`, whatever its generation, as the base of an incremental
+    refresh. With `max_age`, only a value stored at most that many seconds ago: an advisory
+    caller's last good answer while its refresh is unavailable. None when there is none or this
+    context bypasses the shared cache."""
     if not identity or _fresh.get() or os.environ.get("TAUCETI_GITHUB_CACHE_BYPASS") == "1":
         return None
     try:
         cached = json.loads(_shared_path(key, identity).read_text())
+        if max_age is not None and not 0 <= time.time() - cached["time"] <= max_age:
+            return None
         return cached["value"] if cached.get("revision", "") == _revision.get() else None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def note_unavailable(key, *, identity, unavailable=True):
+    """Record (or, with `unavailable=False`, clear) that a shared read of `key` just failed, so
+    the host's other callers back off for a while (recently_unavailable) instead of each repeating
+    a read the server could not answer."""
+    if not identity or _fresh.get() or os.environ.get("TAUCETI_GITHUB_CACHE_BYPASS") == "1":
+        return
+    path = _shared_path([*key, "unavailable"], identity)
+    with contextlib.suppress(OSError):
+        if unavailable:
+            atomic(path, {"time": time.time(), "revision": _revision.get()})
+        else:
+            path.unlink(missing_ok=True)
+
+
+def recently_unavailable(key, *, identity, within) -> bool:
+    """Whether a shared read of `key` was recorded unavailable in the last `within` seconds. Never
+    in a context that bypasses the shared cache, so fresh reads still reach the server."""
+    if not identity or _fresh.get() or os.environ.get("TAUCETI_GITHUB_CACHE_BYPASS") == "1":
+        return False
+    try:
+        marker = json.loads(_shared_path([*key, "unavailable"], identity).read_text())
+        return marker.get("revision", "") == _revision.get() and 0 <= time.time() - marker["time"] < within
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def shared_read(
