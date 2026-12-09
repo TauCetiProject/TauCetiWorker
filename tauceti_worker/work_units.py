@@ -87,6 +87,7 @@ from .constants import (
     MAX_FIX_ATTEMPTS,
     MAX_FIX_ROUNDS_WITHOUT_APPROVAL,
     MAX_INFRA_REFUNDS,
+    MAX_REBASE_ATTEMPTS,
     MAX_REVIEW_ERRORS,
     OPENROUTER_MODELS,
     PR_TASKS,
@@ -127,6 +128,7 @@ from .survey import (
     Candidate,
     Counters,
     PRInfo,
+    RebaseBudgetUnavailable,
     Survey,
     age_spread,
     bump_prs,
@@ -1912,6 +1914,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     os.environ["TAUCETI_GITHUB_PHASE"] = stage
     if stage == "fix" and c.final_resolution and w.counters.read(f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS:
         return _close_spent_pr(w, sv, c, explicit=explicit)
+    if stage == "rebase" and getattr(c, "final_resolution", False):
+        return _close_spent_pr(w, sv, c, stage="rebase", explicit=explicit)
     if stage == "review" and c.close_at_review_cap:
         return _close_review_capped_pr(w, sv, c, explicit=explicit)
     profile = _effective_authoring_profile(opts) if stage != "review" else None
@@ -2956,19 +2960,53 @@ def _adopted_authors_note(sv) -> str:
     return f", or a PR from a branch of this repository whose live author has Forgejo user ID {listed}"
 
 
-def _close_spent_pr(w, sv, c, *, explicit=False) -> int | None:
-    """Retire an owned, still-blocked head after its existing repair attempts; no model call."""
-    if w.counters.read(f"fix-{c.pr}-{c.head[:12]}") < MAX_FIX_ATTEMPTS:
+def _budget_spent(stage, w, c) -> bool:
+    if stage == "fix":
+        return w.counters.read(f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS
+    key_for = getattr(w.counters, "rebase_budget_key", None)
+    try:
+        # A verified progress checkpoint since the survey starts a new budget under a new key.
+        key = key_for(c.pr) if key_for else f"rebase-pr-{c.pr}"
+        return bool(c.rebase_budget_key) and key == c.rebase_budget_key and w.counters.read(key) >= MAX_REBASE_ATTEMPTS
+    except RebaseBudgetUnavailable:
+        return False
+
+
+def _claim_held(w, pr) -> bool:
+    held = getattr(w.claims, "held", None)
+    lost = getattr(w.claims, "lost", None)
+    return bool(held) and held[0] == f"branch/{pr}" and not (lost is not None and lost.is_set())
+
+
+def _close_spent_pr(w, sv, c, *, stage="fix", explicit=False) -> int | None:
+    """Retire an owned, still-blocked head after its existing repair or rebase attempts; no model call."""
+    if not _budget_spent(stage, w, c):
         return None
+    if stage == "rebase":
+        base = os.environ.get("TAUCETI_BASE_BRANCH", "main")
+        detail = "closing owned PR after spent rebase attempts"
+        comment = (
+            f"Closing because {MAX_REBASE_ATTEMPTS} attempts could not bring this branch up to date "
+            f"with `{base}` at head `{c.head}`. The branch is retained; a fresh attempt can start "
+            f"from current `{base}`."
+        )
+    else:
+        detail = "closing owned PR after spent repair attempts"
+        comment = (
+            f"Closing after {MAX_FIX_ATTEMPTS} repair attempts left review findings unresolved "
+            f"at head `{c.head}`. The branch is retained; a fresh attempt can address the "
+            "remaining findings using the current review rubric."
+        )
     return _close_owned_pr(
         w,
         sv,
         c,
         explicit=explicit,
-        detail="closing owned PR after spent repair attempts",
-        comment=f"Closing after {MAX_FIX_ATTEMPTS} repair attempts left review findings unresolved "
-        f"at head `{c.head}`. The branch is retained; a fresh attempt can address the "
-        "remaining findings using the current review rubric.",
+        detail=detail,
+        comment=comment,
+        stage=stage,
+        # A budget renewed during the claim or the fresh reads cancels the closure.
+        still_due=lambda: _budget_spent(stage, w, c),
     )
 
 
@@ -3058,11 +3096,11 @@ def _review_cap_still_holds(w, c) -> bool:
     return True
 
 
-def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix") -> int | None:
+def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix", still_due=None) -> int | None:
     """Close an owned PR still blocked at `c.head` with `comment`, after fresh checks; no model call.
 
-    A fix-stage close first re-confirms the live review still asks for a fix; a review-stage close
-    (the review-error cap) has no verdict to re-confirm, only the live PR's state and labels."""
+    A fix- or rebase-stage close first re-confirms the stage is still actionable; a review-stage close
+    (the review-error cap) has no verdict to re-confirm, only the cap and the live PR's state and labels."""
     from .github_transport import read_context
 
     p = next((p for p in sv.open_prs if p.number == c.pr), None)
@@ -3071,14 +3109,18 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix") -> int 
     if not w.claims.begin_branch_work(c.pr, c.head, p.head_ref, p.head_owner, p.head_repo):
         return None
     try:
+        # Past the claim-outage wait, branch work proceeds unclaimed behind its push CAS; a close has none.
+        if not _claim_held(w, c.pr):
+            log(f"{stage} #{c.pr}: no confirmed branch claim; leaving the PR open")
+            return None
         with read_context(fresh=True, direct=True):
-            if stage == "fix" and not _still_actionable(
-                "fix", w, sv, replace(c, partial_history=False), explicit=explicit
-            ):
+            if stage == "review":
+                if not _review_cap_still_holds(w, c):
+                    return None
+            elif not _still_actionable(stage, w, sv, replace(c, partial_history=False), explicit=explicit):
                 return None
-            if stage == "review" and not _review_cap_still_holds(w, c):
-                return None
-            live = w.gh.pr_view(c.pr, ["state", "headRefOid", "author", "labels", "isDraft"])
+            fields = ["state", "headRefOid", "author", "labels", "isDraft"]
+            live = w.gh.pr_view(c.pr, [*fields, "mergeable"] if stage == "rebase" else fields)
             if (
                 not live
                 or live.get("state") != "OPEN"
@@ -3089,6 +3131,15 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix") -> int 
                 or {str(label.get("name", "")).lower() for label in live.get("labels", [])}
                 & {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}
             ):
+                return None
+            if stage == "rebase":
+                resolver = getattr(type(w.gh), "resolve_mergeability", None)
+                if live.get("mergeable") == "UNKNOWN" and resolver is not None:
+                    live["mergeable"] = resolver(w.gh, w.cfg.state, c.pr, c.head)
+                # A mergeable head with a requested integration repair is a handoff, never closed here.
+                if live.get("mergeable") != "CONFLICTING":
+                    return None
+            if (still_due is not None and not still_due()) or not _claim_held(w, c.pr):
                 return None
             from .activity import select
 
