@@ -7301,6 +7301,11 @@ class Controller:
         blocked = self._external_head_blocks_sealing()
         if blocked:
             return blocked, False
+        if batch["urgent"] == URGENT_EMERGENCY and (input_id := self._emergency_input(batch)) is not None:
+            row = self.store.row("inputs", {"id": input_id})
+            if row is not None and bump_auto.automatic(row) and not bump_auto.vouches(self, row, row["head_sha"]):
+                # An automatic bump being withdrawn, or no longer what the attempt approved (`bump_auto`).
+                return f"emergency batch {batch['id']} is an automatic bump no longer vouched for", False
         if self._active_claims(batch["id"]):
             # Keep the batch open while its owner prepares or pre-rebases it. Adoption uses the
             # ordinary open-batch validation, and the next head keeps the completed work.

@@ -949,9 +949,13 @@ class AdmissionPoller:
                 and bump_auto.automatic(current)
             ):
                 # The automatic bump's approval stands only on its own checks (`_bump_auto_approval`):
-                # once they fail, a green scoreboard does not keep it. `bump_auto` sees the end.
-                withdrawn = self.controller._withdraw(self.repo, pull.number, "review-unsafe", "tauceti-queue policy")
-                summary["revoked"] += int(withdrawn["withdrawn"])
+                # once they fail, a green scoreboard does not keep it. The attempt's own durable
+                # withdrawal ends its emergency batch too; without an attempt, withdraw it here.
+                if not bump_auto.refuse(self.controller, current, self.clock()):
+                    withdrawn = self.controller._withdraw(
+                        self.repo, pull.number, "review-unsafe", "tauceti-queue policy", remove_member=True
+                    )
+                    summary["revoked"] += int(withdrawn["withdrawn"])
                 disposition = "bump-auto-refused"
             elif not result["review_safe"]:
                 withdrawn = self.controller._withdraw(self.repo, pull.number, "review-unsafe", "tauceti-queue policy")

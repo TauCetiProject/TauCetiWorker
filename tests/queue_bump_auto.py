@@ -320,7 +320,7 @@ class Starting(BumpAutoCase):
         self.enable()
         with mock.patch.object(bump_auto.diff_guard, "violations", return_value=("too many new files",)) as guard:
             self.controller.tick()
-        self.assertTrue(guard.call_args.kwargs["large_refactor"], "the line caps do not apply to a bump")
+        self.assertNotIn("large_refactor", guard.call_args.kwargs, "staging's own guards, file caps included")
         self.assertIsNone(self.controller.input_for(PROJECT, BUMP))
         self.assertIn("too many new files", self.bump_status()["waiting"]["reason"])
 
@@ -572,6 +572,22 @@ class Ending(BumpAutoCase):
         self.assertEqual((last["outcome"], last["blocked"]), ("landed-externally", False))
         self.assertFalse(self.controller.setting("bump_auto_blocked"))
 
+    def test_an_open_emergency_batch_no_longer_vouched_for_never_takes_the_head(self):
+        self.bump()
+        self.enable()
+        with mock.patch.object(self.controller, "_seal", return_value=None):
+            self.controller.tick()  # the emergency batch is built and stays open
+        batch = self.controller._emergency_batch()
+        self.assertEqual(batch["state"], "open")
+        self.assertIsNone(self.controller._seal_blocked(batch))
+        row = self.controller.input_for(PROJECT, BUMP)
+        self.assertTrue(bump_auto.refuse(self.controller, row, self.clock()))
+        self.assertIn("no longer vouched for", self.controller._seal_blocked(batch)[0])
+        self.controller.tick()
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "cancelled")
+        self.assertIsNone(self.controller._emergency_batch())
+        self.assertEqual(self.bump_status()["last"]["outcome"], "refused")
+
     def test_turning_it_off_keeps_the_time_cap(self):
         self.fail_ci()
         self.start()
@@ -635,6 +651,7 @@ class Admission(BumpAutoCase):
                 elif case == "toolchain":
                     self.controller.set_setting("bump_auto_toolchain", False, "t")
                 self.intake.run_once()
+                self.controller.tick()  # the attempt carries out a withdrawal admission recorded
                 self.assertEqual(self.controller.input_for(PROJECT, number)["state"], "cancelled")
                 # Clear the way for the next case: this one is over, without a gap or a block.
                 self.controller._set_state(bump_auto.ACTIVE, None)
@@ -668,7 +685,10 @@ class Admission(BumpAutoCase):
         self.green_scoreboard(BUMP, head)
         self.github.bump_verdicts = {head: False}
         self.intake.run_once()
+        self.assertTrue(self.bump_status()["active"]["withdrawing"], "recorded at once, so nothing stages it")
+        self.controller.tick()
         self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "cancelled")
+        self.assertEqual(self.bump_status()["last"]["outcome"], "refused")
         self.controller.tick()
         self.assertIsNone(self.controller._emergency_batch())
         self.assertIsNone(self.bump_status()["active"])

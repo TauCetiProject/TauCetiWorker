@@ -1537,9 +1537,12 @@ over or withdrawn. A start cut short by a restart is finished by the next pass o
 request was already made; otherwise its approval is withdrawn, the attempt abandoned, and the next
 check (five minutes later) starts afresh from a new read of the PR. Every withdrawal acts only while
 the PR's input is still the attempt's own. The emergency request and the record that it was made
-commit in one transaction. The start also runs the diff guards on the PR's own diff (the review-size
-line caps excepted, as for `large-refactor`), and `on-hold` is an admission input, so adding it
-after admission evaluated the bump has the PR evaluated again and the approval withdrawn. Once requested, the attempt ends in one of these ways:
+commit in one transaction, with the start's journal entry, comment and escalation. The start also
+runs staging's diff guards on the PR's own diff (a Lake-pin bump is exempt only from the review-size
+line caps), and `on-hold` is an admission input, so adding it after admission evaluated the bump has
+the PR evaluated again. When admission finds the approval no longer passes, it records the attempt's
+withdrawal (`bump-auto-refused`, a block; `toolchain-off` when that is why, no block), the emergency
+batch may no longer take the head, and the next pass ends it. Once requested, the attempt ends in one of these ways:
 
 - **It lands.** `status.bump_auto.last` records it; the next may start after the gap.
 - **The time cap.** If it has not landed `bump_auto_max_seconds` (4 hours) after it started, the
@@ -1560,8 +1563,9 @@ after admission evaluated the bump has the PR evaluated again and the approval w
   moves `lean-toolchain` and `bump_auto_toolchain` was turned off (`toolchain-off`). A merge outside
   the queue (`landed-externally`) also ends it without a block.
 - **An admin takes it over.** An admin's own `gerat r+` of the same head makes the approval an
-  ordinary admin approval (`evidence.admin_reapproval`): the attempt ends (`taken-over`, no block)
-  and no time cap applies to it any more; admission then treats it as any admin approval.
+  ordinary admin approval (`evidence.admin_reapproval`): the attempt ends (`taken-over`, no block),
+  no time cap applies to it any more, and the automatic waiver no longer covers it; admission then
+  treats it as any admin approval.
 
 Every end except a landing posts a `:robot:` comment and an escalation (`bump-auto-withdrawn`,
 `bump-auto-ended`, `bump-auto-emergency-withdrawn`, `bump-auto-lost`), which is a status alert and a

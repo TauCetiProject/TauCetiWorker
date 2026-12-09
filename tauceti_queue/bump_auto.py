@@ -215,12 +215,35 @@ def vouches(ctl, row: dict[str, Any], head: str) -> bool:
     record = ctl._state(ACTIVE)
     return bool(
         record
+        and automatic(row)
         and not record.get("withdrawing")
         and record.get("number") == row["number"]
         and record.get("head") == head == row["head_sha"]
         and record.get("input_id") in (None, row["id"])
         and (not record.get("toolchain") or bool(ctl.setting("bump_auto_toolchain")))
     )
+
+
+def refuse(ctl, row: dict[str, Any], now: float) -> bool:
+    """Admission found the attempt's approval no longer passes its checks: record the attempt's
+    withdrawal (so nothing stages it meanwhile; the next pass carries it out). False when no attempt
+    names this input, and the caller withdraws it itself."""
+    record = ctl._state(ACTIVE)
+    if (
+        not record
+        or record.get("number") != row["number"]
+        or record.get("head") != row["head_sha"]
+        or record.get("input_id") not in (None, row["id"])
+    ):
+        return False
+    if record.get("withdrawing"):
+        return True
+    cause = "toolchain-off" if record.get("toolchain") and not ctl.setting("bump_auto_toolchain") else "refused"
+    record["withdrawing"] = {"at": now, "cause": cause, "batch_id": record.get("batch_id"), "version": 0, "kept": []}
+    with ctl.store.transaction():
+        ctl._set_state(ACTIVE, record)
+        ctl.store.journal(now, f"bump-auto-{cause}", record.get("batch_id"), number=record["number"])
+    return True
 
 
 def ours(ctl, record: dict[str, Any]) -> dict[str, Any] | None:
@@ -322,13 +345,13 @@ def _try_start(ctl, now: float) -> None:
         try:
             with ctl._lock.unlocked():
                 base = chain.git(ctl.clone, "merge-base", canonical, pull.head_sha).strip()
-                guard = diff_guard.violations(ctl.clone, base, pull.head_sha, large_refactor=True)
+                guard = diff_guard.violations(ctl.clone, base, pull.head_sha)
         except chain.ChainError as error:
             _skip(ctl, f"#{pull.number}'s diff could not be measured: {error}"[:300], now)
             return
         if guard:
-            # The review-size line caps do not apply to a bump (as for an admin's `large-refactor`
-            # label); the new-file cap and the other diff guards do, before it takes the lane.
+            # Staging's own diff guards (which already exempt a Lake-pin bump from the review-size line
+            # caps), before it takes the lane.
             reason = "its diff fails the diff guards: " + "; ".join(guard)[:200]
     if reason is not None:
         _skip(ctl, f"#{pull.number}: {reason}", now)
@@ -443,45 +466,54 @@ def _advance_start(ctl, record: dict[str, Any], now: float, *, pull=None, resume
             made = request.get("accepted") or request.get("reason") == "already-requested"
             if made:
                 ctl._set_state(ACTIVE, {**record, "requested": True})
+                _announce_start(ctl, {**record, "requested": True}, now)
         if not made:
             if ours(ctl, record) is not None:
                 ctl._withdraw(repo, number, "unapproved", ACTOR, remove_member=True)
             _abandon(ctl, record, f"the emergency lane refused #{number} ({request.get('reason')})", now)
             return
     record["requested"] = True
-    with ctl.store.transaction():
-        ctl._set_state(ACTIVE, record)
-        ctl.store.journal(now, "bump-auto-started", number=number, head=head, input_id=record["input_id"])
-        _comment(
-            ctl,
-            number,
-            f"started:{record['input_id']}",
-            "\n".join(
-                [
-                    f":robot: The merge queue started an automatic Mathlib bump: it approved this PR at "
-                    f"`{head[:12]}` and asked the emergency lane to land it next, in a batch of its own. "
-                    "Staging builds it on the current `main`, and the queue's repair fixes breakage in place, "
-                    "as for `gerat r+` and `gerat emergency` by an admin.",
-                    "",
-                    "Why now:",
-                    *(f"- {line}" for line in record["why"]),
-                    "",
-                    f"If it has not landed by {_when(record['cap_at'])}, the queue withdraws it as "
-                    "`gerat emergency-` and `gerat r-` would, keeps the repair work, and pauses automatic bumps "
-                    "until an admin clears `bump_auto_blocked`. `gerat emergency-` ends it sooner, and "
-                    "pauses automatic bumps the same way.",
-                ]
-            ),
-        )
-        ctl._record_escalation(
-            "bump-auto-started",
-            {"id": None, "version": 0},
-            now,
-            cause=f"automatic Mathlib bump of {ctl._source_pr(number)} at {head[:12]}: " + "; ".join(record["why"]),
-            detail=f"approved it and requested the emergency lane; withdrawn at {_when(record['cap_at'])} unless it lands",
-            key=f"bump-auto-started:{record['input_id']}",
-            counted=False,
-        )
+    if resumed:
+        # A record from before the request and the record were committed together.
+        with ctl.store.transaction():
+            ctl._set_state(ACTIVE, record)
+            _announce_start(ctl, record, now)
+
+
+def _announce_start(ctl, record: dict[str, Any], now: float) -> None:
+    """The start's journal entry, comment and escalation, written with the request that starts it."""
+    number, head = record["number"], record["head"]
+    ctl.store.journal(now, "bump-auto-started", number=number, head=head, input_id=record["input_id"])
+    _comment(
+        ctl,
+        number,
+        f"started:{record['input_id']}",
+        "\n".join(
+            [
+                f":robot: The merge queue started an automatic Mathlib bump: it approved this PR at "
+                f"`{head[:12]}` and asked the emergency lane to land it next, in a batch of its own. "
+                "Staging builds it on the current `main`, and the queue's repair fixes breakage in place, "
+                "as for `gerat r+` and `gerat emergency` by an admin.",
+                "",
+                "Why now:",
+                *(f"- {line}" for line in record["why"]),
+                "",
+                f"If it has not landed by {_when(record['cap_at'])}, the queue withdraws it as "
+                "`gerat emergency-` and `gerat r-` would, keeps the repair work, and pauses automatic bumps "
+                "until an admin clears `bump_auto_blocked`. `gerat emergency-` ends it sooner, and "
+                "pauses automatic bumps the same way.",
+            ]
+        ),
+    )
+    ctl._record_escalation(
+        "bump-auto-started",
+        {"id": None, "version": 0},
+        now,
+        cause=f"automatic Mathlib bump of {ctl._source_pr(number)} at {head[:12]}: " + "; ".join(record["why"]),
+        detail=f"approved it and requested the emergency lane; withdrawn at {_when(record['cap_at'])} unless it lands",
+        key=f"bump-auto-started:{record['input_id']}",
+        counted=False,
+    )
 
 
 def _abandon(ctl, record: dict[str, Any], reason: str, now: float) -> None:
@@ -512,7 +544,7 @@ def _follow(ctl, record: dict[str, Any], now: float) -> None:
     if row["state"] == "landed":
         _end(ctl, record, "landed", "it landed", now, block=False)
         return
-    if row["state"] == "cancelled" and row["reason"] in ("merged-externally", "landed-externally"):
+    if _external(row):
         # Merged by hand outside the queue: not a failure of the attempt.
         _end(ctl, record, "landed-externally", f"it was {row['reason'].replace('-', ' ')}", now, block=False)
         return
@@ -537,6 +569,9 @@ def _follow(ctl, record: dict[str, Any], now: float) -> None:
     ours = batch if batch is not None and ctl._emergency_input(batch) == row["id"] else None
     if record.get("held_at") is None:
         why = _no_longer(ctl, record, ours)
+        if why == "unreadable":
+            ctl._reasons.append(f"automatic bump #{number}: its pins could not be compared with main; read again")
+            return
         if why is not None:
             # Before it holds the head (or on the pass it is first seen there): `main` moved, or a
             # setting changed, since the start. Withdraw it, without a block.
@@ -565,6 +600,12 @@ def _follow(ctl, record: dict[str, Any], now: float) -> None:
     _begin_withdrawal(ctl, record, ours, "time-cap", now)
 
 
+def _external(row: dict[str, Any] | None) -> bool:
+    return (
+        row is not None and row["state"] == "cancelled" and row["reason"] in ("merged-externally", "landed-externally")
+    )
+
+
 def _no_longer(ctl, record: dict[str, Any], batch: dict[str, Any] | None) -> str | None:
     """Why an attempt that has not yet held the head may no longer go on, as a withdrawal cause."""
     if record.get("toolchain") and not ctl.setting("bump_auto_toolchain"):
@@ -575,7 +616,7 @@ def _no_longer(ctl, record: dict[str, Any], batch: dict[str, Any] | None) -> str
             with ctl._lock.unlocked():
                 moved = pins_moved(ctl.clone, base, record["head"])
         except chain.ChainError:
-            return None  # read again on the next pass
+            return "unreadable"
         if not moved:
             return "pins-on-main"
         record["pins_checked_on"] = base
@@ -657,6 +698,9 @@ def _finish_withdrawal(ctl, record: dict[str, Any], now: float) -> None:
     if row is not None and row["state"] == "landed":
         _end(ctl, record, "landed", "it landed at its time cap", now, block=False)
         return
+    if _external(row):
+        _end(ctl, record, "landed-externally", f"it was {row['reason'].replace('-', ' ')}", now, block=False)
+        return
     if row is not None and row["state"] in LIVE and taken_over(row):
         _end(ctl, record, "taken-over", "an admin approved it by hand, which takes it over", now, block=False)
         return
@@ -669,6 +713,10 @@ def _finish_withdrawal(ctl, record: dict[str, Any], now: float) -> None:
     if record["withdrawing"].get("cause") in UNBLOCKED:
         cause = record["withdrawing"]["cause"]
         _end(ctl, record, cause, UNBLOCKED[cause], now, block=False, kept=kept)
+        return
+    if record["withdrawing"].get("cause") == "refused":
+        detail = "its approval no longer passed admission's checks (the PR, its paths, a hold label or the bump check)"
+        _end(ctl, record, "refused", detail, now, block=True, kept=kept)
         return
     if record["withdrawing"].get("cause") == "emergency-withdrawn":
         detail = "its emergency request was withdrawn before it landed"
