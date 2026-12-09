@@ -1,11 +1,14 @@
 # Loop termination: repair, infrastructure backoff, stalled repair and notifications
 
-A failing head is repaired by agents however often it fails. The queue never withdraws, bisects,
-evicts or holds a member of an ordinary head on its own: there is no eviction cap and no human in the
-repair loop. It does notice a repair that keeps producing the same result, slows its retries and
-alerts ("Stalled repair" below), but it never stops repairing. The one exception is an emergency
-head whose repair keeps giving its task back without a submission: the controller ejects it
-("Ejecting a stalled emergency head" below).
+A failing head is repaired by agents however often it fails, and while its repair keeps making
+progress (adopted results or checkpoints) the queue never withdraws, bisects, evicts or holds a member of it on its own: there is no
+eviction cap on failures and no human in the repair loop. It does notice a repair that keeps
+producing the same result, slows its retries and alerts ("Stalled repair" below), but it never stops
+repairing. The one exception is a head whose repair keeps giving its task back, or keeps submitting
+results the queue rejects, with nothing adopted in between: the controller ejects an emergency head ("Ejecting a stalled emergency head" below) and, only
+while `stalled_head_eject_ordinary` is on (it is off by default), pulls the blocking member out of
+an ordinary one, or requeues the whole batch once when no one member is to blame ("Pulling a
+stalled ordinary head" below).
 
 ## Repair
 
@@ -32,8 +35,9 @@ before it submits. A rejection measured on the member's accepted head (`accepted
 without `measured` from an older TauCetiTools) goes to repair like any other failure; the agent can
 only satisfy it by emptying the member.
 
-Operators keep their explicit commands: `bors r-`, the admin endpoints `rebuild-head`, `retry-ci`
-and `/admin/evict-native` ([mixed-sources.md](mixed-sources.md)), and the emergency lane. A head that cannot make
+Operators keep their explicit commands: `bors r-`, `gerat eject` ("Pulling a stalled ordinary head"
+below), the admin endpoints `rebuild-head`, `retry-ci` and `/admin/evict-native`
+([mixed-sources.md](mixed-sources.md)), and the emergency lane. A head that cannot make
 progress is pulled by an operator agent at once ("Pulling a stalled head" below).
 
 ### Earlier state
@@ -282,9 +286,70 @@ emergency batch is one PR an admin forced to the front, so the controller now do
   message to the operator, naming the batch, task, rule, release reasons and kept refs), one comment
   on the PR, and the counter `stalled_head_ejections`.
 
-An ordinary head is never ejected: which member to take out is a judgment the queue no longer makes
-(Earlier state, above), so a stalled ordinary head is reported by the alerts above and pulled by an
-operator.
+**Pulling a stalled ordinary head.** `gerat r-` cannot take a member out of a sealed head
+(`withdraw_by_command` refuses it as `sealed`), so before this an ordinary head whose repair could
+make no progress because of one member held the queue until an operator rebuilt state by hand.
+There are now two ways out, both through `Controller._finish_head_pull`:
+
+- **`gerat eject`**, posted by a repository admin on the PR that blocks the head
+  (`Controller.eject_from_head`). The head batch ends: its open tasks are superseded, any live claim
+  is released (`superseded`), its pre-rebases are discarded, and a cancel intent is written for its
+  runs. Its other members wait again at their original age (approval time), with their approvals
+  kept, and form the next batches as any waiting PR does. The PR itself is withdrawn as `gerat r-`
+  would (input `cancelled`, reason `unapproved`, the admin as actor); a new `r+` brings it back. The
+  reply names the kept refs (below). Refused when the PR is not a member of the head (`gerat r-`
+  takes a PR out of an open batch that is not sealed), when the head is an emergency batch (use
+  `gerat emergency-` and `gerat r-`), while the head is about to land, and while an earlier ejection
+  is still being finished. Journaled `head-pull` and `head-pulled`; the counter `head_pulls`.
+- **Automatically**, while `stalled_head_eject_ordinary` is on (off by default until the
+  attribution follow-ups in https://github.com/TauCetiProject/TauCetiWorker/issues/1250 are addressed: infrastructure
+  findings stripped on the CI path, and a checkpoint's findings overriding the CI findings), under the emergency rule
+  above: the same thresholds, the same uncounted releases, the same wait for a live claim and for a
+  head about to land. The stalled task's findings decide what happens (`_stalled_member`). They are
+  the findings of its latest checkpoint, else the task's own diagnostics (the CI findings, or the
+  rebase conflict). A member is pulled only when every counted event of the stall (a release or a rejected
+  result) was the agent's judgement (above, "Crash loops keep the approval"): a stall with any
+  worker crash, timeout or infrastructure event is treated as one no member explains, so a worker bug never withdraws a PR.
+  When every finding that says what failed names the same single member, that member is pulled exactly as `gerat eject` would pull it (actor `controller:stalled-head`): a
+  rebase conflict names its PR (only when the conflict is against the current `main` and that PR is
+  the last member in the chain, since a later member may be the one still conflicting), a review-size
+  policy rejection of a GitHub PR names the GitHub member with that number and that accepted head
+  (one of a Forgejo PR names no member), and any other finding
+  names the member whose commit is the only one in the batch changing the finding's module file
+  (only when the findings are the CI findings or a checkpoint at the head's own tip: a checkpoint
+  whose chain rewrote the members' commits names no member by file). A checkpoint holding the
+  worker's maximum of 20 findings may hide others, so it names no member. One
+  escalation `stalled-head-member-pulled` and one comment on the PR follow. When the findings name no
+  member or several (an infrastructure finding, an unlocated one, a module no member changes or
+  several change, findings that point at different members, or a crash in the stall), no member is
+  withdrawn: the batch ends
+  with every member waiting again, and the operator gets one escalation `stalled-head-requeued`
+  naming the stall and why no member was named; each requeued PR is added to
+  `state:stalled_head_requeued` with the batch that requeued it, and kept there while it is live. If a later head holding any of those PRs stalls in a way no one
+  member explains, it is not requeued again: it stays the head, its repair goes on, and the operator
+  gets one `stalled-head-not-requeued` escalation saying which PRs came back, so that `gerat eject`
+  on the blocking one can pull it.
+
+In both cases the batch ref and the open task's latest retained submissions are kept and named, as
+for an emergency head, and the steps are recorded in `state:stalled_head_eject` first, so a pass cut
+short is finished by the next one, before it places any waiting PR. The pulled PR is withdrawn
+before the cancellation of the batch's runs, and only the input the record names: a PR approved
+again in between keeps its new approval. The cancellation of the batch's runs comes last, after the
+record is closed. `gerat eject` is also refused while the head's tip is already on the fetched
+`main` or a landing of it is being recorded.
+
+This does not bring back the machinery removed on 2026-11-20 (Earlier state, above). That machinery
+fired on failures the repair was still working on (a repeated failure fingerprint, a count of
+source failure rounds, a policy rejection, an adopted repair that changed nothing) and answered them
+by guessing culprits through attribution, bisecting the batch and withdrawing members; on 18 Nov the
+fruitless-claim limit alone sent 270 of batch 453's 540 members back to waiting. Here a head whose
+repair still makes progress (an adopted result or a checkpoint) is never touched; the trigger is a
+repair that keeps giving the task back or keeps submitting results the queue rejects, with nothing
+adopted in between. At most one PR is withdrawn, only one the
+failure itself names, and only when the agent itself kept giving up on it, never on a worker crash or
+an infrastructure failure; there is no attribution search and no bisection, and the rest of the
+batch keeps its approvals and simply waits again. A stall nobody can attribute requeues a PR once at
+most and is then left to the operator.
 
 **Where progress alerts go.** They use their own outbox kind, `progress-alert`, never the
 escalation direct messages. Their target is the Zulip configuration that
@@ -354,3 +419,4 @@ that report (`tauceti_queue/stuck_heads.py`):
 | `head_progress_alert_seconds` | `10800` | how long the head may stay unchanged before its progress alert; 0: off |
 | `stalled_head_eject_releases` | `6` | releases or rejected results of an emergency head's open repair task, since its last adopted result or checkpoint, that eject the head; 0: off |
 | `stalled_head_eject_seconds` | `10800` | time without an adopted result or checkpoint, with at least 3 releases or rejected results, that ejects an emergency head; 0: off |
+| `stalled_head_eject_ordinary` | `false` | apply those two rules to an ordinary head too ("Pulling a stalled ordinary head"); `false`: ordinary heads are only reported, and `gerat eject` pulls their blocking PR by hand |
