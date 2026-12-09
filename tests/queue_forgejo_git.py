@@ -262,19 +262,27 @@ class SourceGit(unittest.TestCase):
         api = Forgejo(self.repository.forge, token="fixture-api-token")
         self.assertEqual(api.timeout, 30)
         source = ForgejoGitSource(self.identity, api, self.clone, token="fixture-source-token")
-        timeouts = []
+        opened = []
 
-        def request(client, method, path, *args, **kwargs):
-            timeouts.append((path.rsplit("/", 1)[-1], client.timeout))
-            return {"id": 41, "full_name": "team/Math"} if path == "repos/team/Math" else []
+        def open_(request, timeout):
+            path = request.full_url.removeprefix(api.forge.api_url + "/")
+            opened.append((path, timeout))
+            body = b'{"id": 41, "full_name": "team/Math"}' if path == "repos/team/Math" else b"[]"
+            response = Mock(status=200, reason="OK", headers={})
+            response.read.return_value = body
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            return response
 
         prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
-        with patch.object(Forgejo, "request", autospec=True, side_effect=request):
+        listing = "repos/team/Math/git/refs/" + prefix.removeprefix("refs/")
+        with patch.object(api, "_opener", Mock(open=Mock(side_effect=open_))):
             source._remote_refs("team/Math", [prefix + "/candidate", prefix + "/member-1"])
-            source._remote_refs("team/Math", ["refs/heads/main"])
-        self.assertIn(("b" * 32, 120), timeouts)
-        self.assertIn(("main", 30), timeouts)
-        self.assertEqual({timeout for path, timeout in timeouts if path != "b" * 32}, {30})
+            source.ref_sha("team/Math", prefix + "/candidate")
+            source.ref_sha("team/Math", "heads/main")
+        self.assertEqual([timeout for path, timeout in opened if path == listing], [120, 120])
+        self.assertIn(("repos/team/Math/git/refs/heads/main", 30), opened)
+        self.assertEqual({timeout for path, timeout in opened if path != listing}, {30})
         self.assertEqual(api.timeout, 30)
 
     def test_retention_of_refs_already_at_their_commits_reads_them_once(self):
