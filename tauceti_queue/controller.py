@@ -12519,13 +12519,17 @@ class Controller:
         rewritten = bool(findings) and checkpoint is not None and checkpoint["tip"] != head["tip"]
         # The worker sends at most `CHECKPOINT_FINDINGS` findings: a full list may hide others.
         truncated = isinstance(findings, list) and len(findings) >= CHECKPOINT_FINDINGS
+        limit = CHECKPOINT_FINDINGS
         if not isinstance(findings, list) or not findings:
             findings = loads(task["diagnostics"], [])
+            # A log parse stops at `diagnostics.MAX_FINDINGS` located findings: a full list may hide others.
+            limit = diagnostics.MAX_FINDINGS
+            truncated = isinstance(findings, list) and len(findings) >= limit
         failures = [f for f in findings if isinstance(f, dict) and f.get("kind") in STALLED_HEAD_FAILURES]
         if not failures:
             return None, f"{where} name no failure"
         if truncated:
-            return None, f"{where} may hold more than its {CHECKPOINT_FINDINGS} findings"
+            return None, f"{where} may hold more than its {limit} findings"
         members = [m for m in self._members(head["id"]) if not m["withdrawn"]]
         paths: dict[str, frozenset[str]] | None = None
         named: dict[int, dict[str, Any]] = {}
@@ -12631,10 +12635,7 @@ class Controller:
         if plan["mode"] == "report":
             self._report_stalled_head(head, found, plan, now)
             return
-        # Any claim not yet released, live or past its lease: an expired one is released (as `expired`,
-        # a counted crash) by the next pass's `_expire_claims`, so the evidence is complete before acting.
-        if self.store.rows("claims", {"batch_id": head["id"], "released_at": None}):
-            self._reasons.append(f"head {head['id']} is stalled ({found['rule']}); ejected once its claims end")
+        if self._stalled_head_waits(head, found):
             return
         if self._stalled_head_landing(head):
             return
@@ -12686,12 +12687,10 @@ class Controller:
         (an expired one is released, as `expired`, a counted crash, by the next pass's `_expire_claims`,
         so the evidence is complete before acting)."""
         if self._state("canonical_stale"):
-            self._reasons.append(f"emergency head {head['id']} is stalled ({found['rule']}); waiting to read main")
+            self._reasons.append(f"head {head['id']} is stalled ({found['rule']}); waiting to read main")
             return True
         if self.store.rows("claims", {"batch_id": head["id"], "released_at": None}):
-            self._reasons.append(
-                f"emergency head {head['id']} is stalled ({found['rule']}); ejected once its claims end"
-            )
+            self._reasons.append(f"head {head['id']} is stalled ({found['rule']}); ejected once its claims end")
             return True
         return False
 
@@ -12774,9 +12773,16 @@ class Controller:
         batch = self.store.row("batches", {"id": pending["batch_id"]})
         if self._stalled_head_eject_overtaken(pending, batch, now):
             return {"ejected": False, "reason": "overtaken", "batch_id": pending["batch_id"]}
+        live = batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD)
+        if live and pending.get("actor", STALLED_HEAD_ACTOR) == STALLED_HEAD_ACTOR:
+            assert batch is not None
+            refreshed = self._refresh_stalled_head_eject(pending, batch, now)
+            if refreshed is None:
+                return {"ejected": False, "reason": "waiting", "batch_id": pending["batch_id"]}
+            pending = refreshed
         if pending.get("mode", "emergency") != "emergency":
             return self._finish_head_pull(pending, now)
-        if batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD) and batch["urgent"] == URGENT_EMERGENCY:
+        if live and batch is not None and batch["urgent"] == URGENT_EMERGENCY:
             self._end_emergency(batch, "stalled", now, actor=STALLED_HEAD_ACTOR)
         row = self.store.row("inputs", {"id": pending["input_id"]}) if pending.get("input_id") is not None else None
         if pending.get("withdraw", True):
@@ -12824,28 +12830,80 @@ class Controller:
         self._reasons.append(f"ejected stalled emergency head {pending['batch_id']} ({pending['rule']})")
         return {"ejected": True, "batch_id": pending["batch_id"], "kept": pending["kept"]}
 
+    def _refresh_stalled_head_eject(
+        self, pending: dict[str, Any], batch: dict[str, Any], now: float
+    ) -> dict[str, Any] | None:
+        """An automatic ejection not yet begun (its batch still live) acts on the evidence as it is now,
+        as a fresh ejection would: None while it must wait (`_stalled_head_waits`), and otherwise the
+        record with the current counts and plan, saved when they changed. A plan that no longer pulls
+        the recorded member, or that only reports, replaces it; a report closes the record."""
+        found = self._stalled_head(batch, now)
+        assert found is not None  # `_stalled_head_eject_overtaken` closed the record otherwise
+        if self._stalled_head_waits(batch, found):
+            return None
+        plan = self._stalled_head_plan(batch, found)
+        if plan["mode"] == "report":
+            with self.store.transaction():
+                self.store.journal(
+                    now,
+                    "stalled-head-eject-abandoned",
+                    pending["batch_id"],
+                    reason="reported",
+                    version=pending["version"],
+                )
+                self._set_state("stalled_head_eject", None)
+            self._report_stalled_head(batch, found, plan, now)
+            return None
+        refreshed = {
+            **pending,
+            "mode": plan["mode"],
+            "since": found["since"],
+            "releases": found["releases"],
+            "reasons": found["reasons"],
+            "rule": found["rule"],
+            "attribution": plan["why"],
+            "crash_lines": found["crash_lines"],
+        }
+        if plan["mode"] == "emergency":
+            refreshed["withdraw"] = plan["withdraw"]
+        elif plan["mode"] == "member":
+            refreshed["input_id"] = plan["member"]["input_id"]
+        else:
+            refreshed["input_id"] = None
+        if refreshed != pending:
+            self._set_state("stalled_head_eject", refreshed)
+        return refreshed
+
     def _withdraw_ejected(self, row: dict[str, Any] | None, actor: str) -> tuple[dict[str, Any], str]:
         """Withdraw an ejected PR's approval as `r-` would; the withdrawal and a sentence saying how it went."""
         withdrawal: dict[str, Any] = {"withdrawn": False, "reason": "no-input"}
         if row is not None:
             number = row["number"]
-            repo = (
-                self.mixed.profile.forgejo.repository.key
-                if isinstance(number, SourceNumber) and self.mixed is not None
-                else self.repository
-            )
-            current = self._input_for(self._source_number(repo, number))
-            if current is None or current["id"] != row["id"]:
-                # A newer approval since the ejection was recorded (after a pass cut short): it stands.
-                withdrawal = {"withdrawn": False, "reason": "newer-approval"}
-            else:
-                try:
+            try:
+                if isinstance(number, SourceNumber):
+                    if self.mixed is None or number.source.repository.key != self.mixed.profile.forgejo.repository.key:
+                        # The Forgejo source is no longer configured: nothing here may act on its PR.
+                        raise ControllerError("forgejo-inert", "the PR's Forgejo source is not configured")
+                    repo = self.mixed.profile.forgejo.repository.key
+                else:
+                    repo = self.repository
+                current = self._input_for(self._source_number(repo, number))
+                if current is None or current["id"] != row["id"]:
+                    # A newer approval since the ejection was recorded (after a pass cut short): it stands.
+                    withdrawal = {"withdrawn": False, "reason": "newer-approval"}
+                else:
                     withdrawal = self._withdraw(repo, number, "unapproved", actor, remove_member=True)
-                except ControllerError as error:
-                    # A Forgejo PR while native admission is off: reported, never retried every pass.
-                    withdrawal = {"withdrawn": False, "reason": error.code}
-                if withdrawal.get("withdrawn"):
-                    self._remove_membership_label(row)
+            except ControllerError as error:
+                # A Forgejo PR while native admission is off or its source is gone: reported, never
+                # retried every pass.
+                withdrawal = {"withdrawn": False, "reason": error.code}
+            if withdrawal.get("withdrawn") or (
+                withdrawal.get("reason") == "not-waiting"
+                and row["state"] == INPUT_CANCELLED
+                and row["reason"] == "unapproved"
+            ):
+                # Also when a pass cut short withdrew it before queueing the label removal (idempotent).
+                self._remove_membership_label(row)
         if withdrawal.get("withdrawn") or (
             # Withdrawn by this ejection in a pass cut short before its record.
             row is not None and row["state"] == INPUT_CANCELLED and row["reason"] == "unapproved"

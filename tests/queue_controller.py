@@ -6539,6 +6539,40 @@ class StalledOrdinaryHead(ControllerCase):
         for number in (101, 102):
             self.assertNotEqual(self.controller.input_for(PROJECT, number)["state"], "cancelled")
 
+    def test_a_resumed_member_pull_withdraws_no_one_after_a_crash_found_since(self):
+        # Recorded as a member pull, then cut short before the batch ended; a crash release found by the
+        # resumed pass makes it a requeue that withdraws no one.
+        head = self.head_of_two()
+        self.release(5)
+        task = self.release()
+        with mock.patch.object(self.controller, "_dissolve_batch", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.controller.tick()
+        self.assertEqual(self.controller._state("stalled_head_eject")["mode"], "member")
+        claim = self.controller.store.rows("claims", {"task_id": task.task_id}, order="id DESC")[0]
+        self.controller.store.update("claims", {"id": claim["id"]}, release_reason="artifacts_unavailable")
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "removed")
+        for number in (101, 102):
+            self.assertNotEqual(self.controller.input_for(PROJECT, number)["state"], "cancelled", "none withdrawn")
+        self.assertEqual(self.escalations("stalled-head-member-pulled"), [])
+        self.assertEqual(len(self.escalations("stalled-head-requeued")), 1)
+        self.assertIsNone(self.controller._state("stalled_head_eject"))
+
+    def test_a_full_log_parse_names_no_member(self):
+        # `parse_log` stops at `MAX_FINDINGS`: a list that long may hide another member's failure.
+        from tauceti_queue import diagnostics as diagnostics_module
+
+        with mock.patch.object(diagnostics_module, "MAX_FINDINGS", 1):
+            head = self.head_of_two()
+            self.release(6)
+            self.controller.tick()
+        self.assertNotEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled", "none withdrawn")
+        self.assertEqual(self.escalations("stalled-head-member-pulled"), [])
+        [escalated] = self.escalations("stalled-head-requeued")
+        self.assertIn("may hold more than its 1 findings", escalated["detail"]["detail"])
+        self.assertEqual(self.controller.store.row("batches", {"id": head["id"]})["state"], "removed")
+
     def test_rejected_results_in_a_row_pull_the_member(self):
         head = self.head_of_two()
         for _ in range(6):
@@ -6783,7 +6817,9 @@ class EjectFromHead(ControllerCase):
         self.controller.store.update("ci_attempts", {"id": attempt["id"]}, outcome="source-failure")
         # A pending promotion.
         with self.controller.store.transaction():
-            self.controller._enqueue("promote", f"promote:{self.head['id']}:1:{self.head['tip']}", {})
+            self.controller._enqueue(
+                "promote", f"promote:{self.head['id']}:{self.head['version']}:{self.head['tip']}", {}
+            )
         self.assertEqual(self.controller.eject_from_head(PROJECT, 101, "kim"), refused)
         self.controller.store.update("outbox", {"kind": "promote"}, state="done")
         # A landing observed on `main` being recorded while the controller lock is free.
