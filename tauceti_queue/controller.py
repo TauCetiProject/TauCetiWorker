@@ -85,6 +85,36 @@ INCOMPLETE_BUILD_DESCRIPTION = "sandboxed merge-group build did not complete"
 # ("bors identity unavailable"). Nothing was built, so it is no verdict on the source either;
 # TauCetiTools' `self_tested.CUT_OFF_DESCRIPTION` treats the same text as a retryable cut-off.
 IDENTITY_CUT_OFF_DESCRIPTION = "build not run — tested H/B/T identity missing or invalid"
+# The other `build` descriptions with which pr-build.yml's report step says a staging run never built
+# the candidate for a reason outside its source: the complete source fetch failed, a runner setup step
+# (elan, bubblewrap, the toolchain, a cache) failed, or the frozen candidate's integration record
+# could not be prepared from its Git objects. Matched as prefixes, since the setup failure names its
+# step and the report step may append the repair outputs' state.
+NOT_BUILT_DESCRIPTIONS = (
+    IDENTITY_CUT_OFF_DESCRIPTION,
+    "build not run — complete source fetch failed",
+    "build not run — runner setup failed (",
+    "build not run — integration preparation failed",
+)
+# The `build` description for a run that stopped before building because of something the `scope`
+# status names. It is infrastructure only when that `scope` status says the checks themselves did not
+# complete (an unreadable identity, scope or diff); a red bump validator or an oversized diff is a
+# verdict on the source.
+SCOPE_CHECK_DESCRIPTION = "build not run — see the scope check"
+# The generic "trusted scope/config checks did not complete" is not among them: the report step posts
+# it for any `INFRA` flag, including an empty diff or a file name the scope list cannot represent,
+# which every retry of the same tree would meet again.
+SCOPE_INCOMPLETE_DESCRIPTIONS = (
+    "trusted scope guard did not complete",
+    "could not measure the PR diff from local Git objects",
+)
+# "dot-notation lint did not complete" is not retried either: the report step names it ahead of a
+# failed build, audit or shim check, so it does not say the source was not judged.
+# A `build` description that is a decided verdict on the source even though nothing was built.
+CONFIG_REJECTED_DESCRIPTION = "build not run — candidate Lake configuration failed trusted attestation"
+# The `bump-guard` description of a decided bump validator rejection (pr-build.yml posts it before
+# `build` and `scope`).
+BUMP_REJECTED_DESCRIPTION = "Lake pin change is not a validated forward bump"
 LOG_GRACE_SECONDS = 600  # publication grace for a completed run's bound verdicts and failed-build log
 # A source-candidate run's GitHub job and step phases are read at most this often while it runs, and
 # once more when it completes; observation itself stays on `polling_interval_seconds`. Only the head's
@@ -11382,12 +11412,44 @@ class Controller:
                 self._reasons.append(f"head {head['id']}: run {run.run_id} failed, waiting for its log")
                 self.store.update("ci_attempts", {"id": attempt["id"], "outcome": OUTCOME_PENDING}, **values)
                 return
-            # The finalizer's "did not complete" status says the build produced no verdict at all, and
-            # the identity cut-off says the build never ran.
-            no_verdict = status.description.lower().startswith("infrastructure") or (
-                status.description in (INCOMPLETE_BUILD_DESCRIPTION, IDENTITY_CUT_OFF_DESCRIPTION)
+            scope = statuses["scope"]
+            guard = statuses["bump-guard"]
+            see_scope = status.description.startswith(SCOPE_CHECK_DESCRIPTION)
+            bump_rejected = (
+                bound["bump-guard"]
+                and guard.state != "success"
+                and guard.description.startswith(BUMP_REJECTED_DESCRIPTION)
             )
-            if no_verdict or (infrastructure and not source):
+            if see_scope and not bound["scope"]:
+                # The report step posts `build` before `scope`: the verdict this one points at may not
+                # be published yet. Wait for it; a run that never publishes it delivered no verdict,
+                # unless its log has a source finding, which still decides as it did before.
+                if now - values["run_completed_at"] < LOG_GRACE_SECONDS:
+                    self._reasons.append(f"head {head['id']}: run {run.run_id} failed, waiting for its scope status")
+                    self.store.update("ci_attempts", {"id": attempt["id"], "outcome": OUTCOME_PENDING}, **values)
+                    return
+            # The finalizer's "did not complete" status says the build produced no verdict at all, and
+            # the not-built descriptions say the build never ran for a reason outside the source.
+            no_verdict = (
+                status.description.lower().startswith("infrastructure")
+                or status.description == INCOMPLETE_BUILD_DESCRIPTION
+                or status.description.startswith(NOT_BUILT_DESCRIPTIONS)
+                or (see_scope and not bound["scope"] and not bump_rejected and not source)
+                or (
+                    see_scope
+                    and bound["scope"]
+                    and scope.state != "success"
+                    and scope.description.startswith(SCOPE_INCOMPLETE_DESCRIPTIONS)
+                )
+            )
+            # A bound scope or bump validator rejection, or a refused Lake configuration, is a verdict on
+            # the source, even when the failed job's log could not be read.
+            decided = (
+                (see_scope and bound["scope"] and scope.state != "success" and not no_verdict)
+                or (see_scope and bump_rejected)
+                or status.description.startswith(CONFIG_REJECTED_DESCRIPTION)
+            )
+            if no_verdict or (infrastructure and not source and not decided):
                 values.update(
                     outcome=OUTCOME_INFRASTRUCTURE, outcome_detail=f"infrastructure-failure: {status.description}"
                 )

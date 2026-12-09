@@ -511,6 +511,180 @@ class Verdicts(ControllerCase):
         self.controller.tick()
         self.assertEqual(len(self.github.dispatches), 2, "an identity cut-off is re-dispatched")
 
+    def not_built(self, statuses, findings=()):
+        """A staging run whose report step posted `statuses` instead of building; its attempt."""
+        self.github.not_built_statuses = statuses
+        self.github.ci_policy = lambda *_: ("not-built", list(findings))
+        self.approve(101, {"A.lean": "a\n"})
+        self.controller.tick()
+        head = self.controller.store.row("batches", {"state": "head"})
+        self.github.complete_runs()
+        self.controller.tick()
+        return head, self.attempt(head)
+
+    def assert_not_built_is_retried(self, statuses):
+        head, attempt = self.not_built(statuses)
+        self.assertEqual(attempt["outcome"], "infrastructure")
+        self.assertIn(statuses["build"][1], attempt["outcome_detail"])
+        self.assertEqual(self.controller.store.count("tasks", {}), 0)
+        self.github.ci_policy = lambda *_: ("pass", [])
+        self.clock.advance(self.controller.setting("infrastructure_retry_backoff_seconds") + 1)
+        self.controller.tick()
+        self.assertEqual(len(self.github.dispatches), 2, "a build that never ran is re-dispatched")
+
+    def test_failed_source_fetch_is_infrastructure(self):
+        self.assert_not_built_is_retried(
+            {"build": ("failure", "build not run \u2014 complete source fetch failed; re-run pr-build")}
+        )
+
+    def test_failed_runner_setup_is_infrastructure(self):
+        self.assert_not_built_is_retried(
+            {"build": ("failure", "build not run \u2014 runner setup failed (Lean toolchain install)")}
+        )
+
+    def test_failed_frozen_integration_record_is_infrastructure(self):
+        self.assert_not_built_is_retried(
+            {"build": ("failure", "build not run \u2014 integration preparation failed; see H/B diagnostics in run")}
+        )
+
+    def test_identity_cut_off_with_repair_outputs_state_is_infrastructure(self):
+        self.assert_not_built_is_retried(
+            {
+                "build": (
+                    "failure",
+                    "build not run \u2014 tested H/B/T identity missing or invalid; reused 3 repair outputs",
+                )
+            }
+        )
+
+    def test_incomplete_scope_checks_are_infrastructure(self):
+        # "Resolve PR head" or the scope guard could not read the candidate's identity or diff: the
+        # report step points at the scope check, which says the checks themselves did not complete.
+        self.assert_not_built_is_retried(
+            {
+                "build": ("failure", "build not run \u2014 see the scope check"),
+                "scope": ("failure", "trusted scope guard did not complete \u2014 re-run pr-build"),
+            }
+        )
+
+    def test_unmeasured_diff_is_infrastructure(self):
+        self.assert_not_built_is_retried(
+            {
+                "build": ("failure", "build not run \u2014 see the scope check"),
+                "scope": ("failure", "could not measure the PR diff from local Git objects \u2014 re-run pr-build"),
+            }
+        )
+
+    def test_incomplete_dot_notation_lint_stays_source_failure(self):
+        # The report step names the interrupted lint ahead of a failed build, audit or shim check whose
+        # output the log parser may not recognise, so the description does not say nothing was judged.
+        head, attempt = self.not_built(
+            {"build": ("failure", "dot-notation lint did not complete; re-run pr-build; no repair outputs")}
+        )
+        self.assertEqual(attempt["outcome"], "source-failure")
+
+    def test_bump_rejection_decides_when_the_scope_status_never_arrives(self):
+        head, attempt = self.not_built(
+            {
+                "build": ("failure", "build not run \u2014 see the scope check"),
+                "bump-guard": ("failure", "Lake pin change is not a validated forward bump \u2014 needs human review"),
+                "scope": None,
+            }
+        )
+        self.clock.advance(LOG_GRACE_SECONDS + 1)
+        self.controller.tick()
+        self.assertEqual(self.attempt(head)["outcome"], "source-failure")
+
+    def test_generic_incomplete_scope_checks_stay_source_failure(self):
+        # The report step posts this for any INFRA flag, an empty diff or an unlistable file name too.
+        head, attempt = self.not_built(
+            {
+                "build": ("failure", "build not run \u2014 see the scope check"),
+                "scope": (
+                    "failure",
+                    "trusted scope/config checks did not complete \u2014 see the run; human review may be required",
+                ),
+            }
+        )
+        self.assertEqual(attempt["outcome"], "source-failure")
+
+    def test_scope_check_waits_for_a_late_scope_rejection(self):
+        # `build` is posted before `scope`: the attempt waits for the verdict it points at.
+        head, attempt = self.not_built(
+            {"build": ("failure", "build not run \u2014 see the scope check"), "scope": None}
+        )
+        self.assertEqual(attempt["outcome"], "pending")
+        self.assertEqual(self.controller.store.count("tasks", {}), 0)
+        build = self.github.statuses[(attempt["head_sha"], "build")]
+        self.github.statuses[(attempt["head_sha"], "scope")] = dataclasses.replace(
+            build, description="Lake pin change failed the trusted bump validator"
+        )
+        self.clock.advance(self.controller.setting("polling_interval_seconds") + 1)
+        self.controller.tick()
+        self.assertEqual(self.attempt(head)["outcome"], "source-failure")
+
+    def test_scope_check_without_scope_status_after_grace_is_infrastructure(self):
+        head, attempt = self.not_built(
+            {"build": ("failure", "build not run \u2014 see the scope check"), "scope": None}
+        )
+        self.assertEqual(attempt["outcome"], "pending")
+        self.clock.advance(LOG_GRACE_SECONDS + 1)
+        self.controller.tick()
+        self.assertEqual(self.attempt(head)["outcome"], "infrastructure")
+        self.assertEqual(self.controller.store.count("tasks", {}), 0)
+
+    def test_scope_check_without_scope_status_but_with_log_finding_stays_source_failure(self):
+        # No scope status ever arrives, but the failed job's log names a source finding: that still
+        # decides, so a rejected candidate is repaired rather than retried.
+        findings = diagnostics.parse_log(["TauCeti/A.lean:1:0: error: unknown identifier 'x'"])
+        head, attempt = self.not_built(
+            {"build": ("failure", "build not run \u2014 see the scope check"), "scope": None}, findings
+        )
+        self.assertEqual(attempt["outcome"], "pending")
+        self.clock.advance(LOG_GRACE_SECONDS + 1)
+        self.controller.tick()
+        self.assertEqual(self.attempt(head)["outcome"], "source-failure")
+
+    def test_scope_rejection_with_unreadable_log_stays_source_failure(self):
+        head, attempt = self.not_built(
+            {
+                "build": ("failure", "build not run \u2014 see the scope check"),
+                "scope": ("failure", "Lake pin change failed the trusted bump validator"),
+            },
+            [{"kind": "infrastructure", "reason": "log_unavailable", "message": "log not published"}],
+        )
+        self.clock.advance(LOG_GRACE_SECONDS + 1)
+        self.controller.tick()
+        self.assertEqual(self.attempt(head)["outcome"], "source-failure")
+
+    def test_refused_lake_configuration_with_unreadable_log_stays_source_failure(self):
+        head, attempt = self.not_built(
+            {"build": ("failure", "build not run \u2014 candidate Lake configuration failed trusted attestation")},
+            [{"kind": "infrastructure", "reason": "log_unavailable", "message": "log not published"}],
+        )
+        self.clock.advance(LOG_GRACE_SECONDS + 1)
+        self.controller.tick()
+        self.assertEqual(self.attempt(head)["outcome"], "source-failure")
+
+    def test_incomplete_dot_notation_lint_with_compiler_finding_stays_source_failure(self):
+        # A queue batch builds on past a lint that could not run; the build's own finding decides.
+        findings = diagnostics.parse_log(["TauCeti/A.lean:1:0: error: unknown identifier 'x'"])
+        head, attempt = self.not_built(
+            {"build": ("failure", "dot-notation lint did not complete; re-run pr-build; no repair outputs")}, findings
+        )
+        self.assertEqual(attempt["outcome"], "source-failure")
+        self.assertEqual(self.controller.store.row("tasks", {"batch_id": head["id"]})["kind"], "repair")
+
+    def test_scope_check_with_red_bump_validator_stays_source_failure(self):
+        # The scope check did complete and rejected the source's Lake pin change.
+        head, attempt = self.not_built(
+            {
+                "build": ("failure", "build not run \u2014 see the scope check"),
+                "scope": ("failure", "Lake pin change failed the trusted bump validator"),
+            }
+        )
+        self.assertEqual(attempt["outcome"], "source-failure")
+
     def test_failed_build_verdict_with_compiler_finding_stays_source_failure(self):
         # The same failed finalizer, but the build reported its own verdict: a source failure.
         findings = diagnostics.parse_log(["TauCeti/A.lean:1:0: error: unknown identifier 'x'"])
