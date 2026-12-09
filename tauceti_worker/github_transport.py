@@ -507,8 +507,20 @@ def shared_read(
     except LockWaitExpired:
         if coalesce_failures:
             # The leader is still fetching. A second fetch would only compete with it (every
-            # waiter of a slow full listing would start its own), so this wait is unavailable.
-            return last_good(stored())
+            # waiter of a slow full listing would start its own), so this wait is unavailable,
+            # unless the leader has just published a current answer.
+            cached = stored()
+            try:
+                if (
+                    (immutable or cached["generation"] == current_generation())
+                    and cached.get("revision", "") == _revision.get()
+                    and 0 <= time.time() - cached["time"] < ttl
+                ):
+                    _cache_hit.set(True)
+                    return cached["value"]
+            except (KeyError, TypeError):
+                pass
+            return last_good(cached)
         return fetch()
     except OSError:
         return fetch()

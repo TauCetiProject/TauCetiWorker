@@ -158,6 +158,9 @@ def render_survey(
     titles = {candidate_key(p): p.title for p in sv.open_prs}
 
     header = f"[bold]{TAUCETI}[/]   worker: {sv.worker_id}   open: {sv.status_label_line()}"
+    if not getattr(sv, "open_totals_complete", True):
+        stale = ", ".join(getattr(sv, "_stale_totals", ())) or "this source"
+        header += f" (incomplete: {stale} listing stale)"
     if account := os.environ.get("TAUCETI_GITHUB_ACCOUNT"):
         header += "\ngithub: " + escape(account)
     if getattr(sv, "source_states", None):

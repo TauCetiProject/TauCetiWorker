@@ -848,6 +848,28 @@ class SharedDiscovery(unittest.TestCase):
         self.assertIsNone(self.read(), "nor while the host backs off")
         self.assertEqual(self.source.open_prs.call_count, 2)
 
+    def test_an_expired_wait_answers_a_just_published_listing_as_current(self):
+        from tauceti_worker import github_transport as transport
+
+        key, identity = ["listing"], self.source.cache_namespace
+        fetch = Mock(return_value=[dict(number=1)])
+        self.assertEqual(transport.shared_read(key, fetch, identity=identity, ttl=60), [dict(number=1)])
+        with transport.locked(transport._shared_path(key, identity).with_suffix(".lock")):
+            fallback = {}
+            value = transport.shared_read(
+                key,
+                fetch,
+                identity=identity,
+                ttl=60,
+                lock_timeout=0.1,
+                coalesce_failures=True,
+                stale_for=600,
+                fallback=fallback,
+            )
+        self.assertEqual(value, [dict(number=1)])
+        self.assertEqual(fallback, {}, "a current entry is not a fallback")
+        self.assertEqual(fetch.call_count, 1)
+
     def test_a_listing_a_write_invalidated_in_flight_is_never_a_fallback(self):
         from tauceti_worker import github_transport as transport
         from tauceti_worker.source_identity import discovery_scope

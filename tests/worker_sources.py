@@ -1759,6 +1759,70 @@ ci="one/project"
         self.assertEqual((authoring["blocked"], authoring["complete"]), (True, False))
         self.assertTrue(native.roadmap_backpressure)
 
+    def test_fallback_rows_serve_discovery_but_never_the_current_totals(self):
+        import time
+
+        from rich.console import Console
+
+        from tauceti_worker.cli import survey_json
+        from tauceti_worker.multi_source import display_survey
+        from tauceti_worker.source_survey import DISCOVERY_TTL
+        from tauceti_worker.tui import render_survey
+
+        self.source.shared_inventory = True
+        self.source.cache_namespace = "f" * 64
+        self.source.inventory_fields = tuple(self.row())
+        now, clock = time.time(), "tauceti_worker.github_transport.time.time"
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared-discovery")):
+            with patch(clock, return_value=now):
+                self.native_survey([self.row(1), self.row(2), self.row(3)])
+            with patch(clock, return_value=now + DISCOVERY_TTL + 1):
+                native = self.native_survey(None)
+        self.assertEqual([pr.number for pr in native.open_prs], [1, 2, 3], "discovery keeps the rows")
+        self.assertEqual((native.n_open_nondraft, native.open_totals_complete), (0, False))
+        self.assertEqual(sum(total for _, total, _ in native.status_labels), 0)
+
+        github = Survey(worker_id="test")
+        github.open_prs = [PRInfo.from_json({"number": n, "headRefOid": "a" * 40}) for n in (7, 8)]
+        github.n_open_nondraft = 2
+        observations = [
+            ("github", SimpleNamespace(gh=SimpleNamespace(repo="one/project")), github),
+            ("forgejo", SimpleNamespace(gh=self.source), native),
+        ]
+        with (
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.multi_source.ReviewState"),
+        ):
+            shown = display_survey(self.cfg, SimpleNamespace(repo="one/project"))
+        self.assertEqual((shown.n_open_nondraft, shown.open_totals_complete), (2, False))
+        console = Console(record=True, width=400)
+        render_survey(shown, console)
+        self.assertIn("incomplete: forgejo listing stale", console.export_text())
+        self.assertFalse(survey_json(shown)["open_totals_complete"])
+        self.assertFalse(survey_json(native)["open_totals_complete"])
+        self.assertTrue(survey_json(github)["open_totals_complete"])
+
+    def test_status_json_completeness_covers_every_selected_forge(self):
+        from tauceti_worker.cli import survey_json
+        from tauceti_worker.source_survey import SourceSurvey
+
+        github = Survey(worker_id="test")
+        native = SourceSurvey(worker_id="test", source_repository=self.repo)
+        native._inventory_fallback_age = 30.0
+        native.rescope_roadmap()
+        sources = [("github", None, github), ("forgejo", None, native)]
+        top = survey_json(github, sources)
+        self.assertEqual((top["open_count_complete"], top["open_totals_complete"]), (False, False))
+        # Each source entry stays its own forge's.
+        self.assertEqual(survey_json(github)["open_count_complete"], True)
+        self.assertEqual(survey_json(native)["open_count_complete"], False)
+        del native._inventory_fallback_age
+        self.assertTrue(survey_json(github, sources)["open_count_complete"])
+        native.github_failed = True  # a failed survey's count is unknown
+        self.assertFalse(survey_json(native)["open_count_complete"])
+        top = survey_json(github, sources)
+        self.assertEqual((top["open_count_complete"], top["open_totals_complete"]), (False, False))
+
     def test_a_github_only_survey_counts_the_accounts_forgejo_prs(self):
         from tauceti_worker.account_pressure import count_account
 

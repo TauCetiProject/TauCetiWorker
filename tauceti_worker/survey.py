@@ -593,8 +593,15 @@ class Survey:
 
     @property
     def open_count_complete(self) -> bool:
-        """Whether n_mine_open counts every project forge; an unknown count blocks authoring."""
-        return None not in self._account_others.values()
+        """Whether n_mine_open counts every project forge; an unknown count blocks authoring. A
+        failed survey's count is unknown."""
+        return not self.github_failed and None not in self._account_others.values()
+
+    @property
+    def open_totals_complete(self) -> bool:
+        """Whether n_open_nondraft and the status-label totals count every surveyed forge's
+        current listing; `_stale_totals` names the forges whose fallback listing they leave out."""
+        return not getattr(self, "_stale_totals", ())
 
     def count_account(self, others: dict[str, int | None]) -> None:
         """Judge authoring against the account's open PRs on every forge: `others` maps each other

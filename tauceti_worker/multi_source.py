@@ -455,6 +455,8 @@ def display_survey(cfg, gh):
         result.open_prs.extend(value.open_prs)
         if not fallback:  # a fallback listing's count is unknown, never a tally
             result._mine_open_prs.extend(value._mine_open_prs)
+        if not value.github_failed and not getattr(value, "open_totals_complete", True):
+            result._stale_totals = (*getattr(result, "_stale_totals", ()), name)
         result.n_open_nondraft += value.n_open_nondraft
         for stage in (
             "rebase",

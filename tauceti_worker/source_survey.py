@@ -53,6 +53,16 @@ class SourceSurvey(Survey):
         return not self.inventory_fallback and super().open_count_complete
 
     @property
+    def open_totals_complete(self) -> bool:
+        return not self.inventory_fallback and super().open_totals_complete
+
+    def omit_stale_totals(self) -> None:
+        """A fallback listing's rows serve discovery; the current open-PR totals leave them out."""
+        if self.inventory_fallback:
+            self.n_open_nondraft = self.n_reviewable = 0
+            self.status_labels, self.n_status_unlabeled = bucket_status_labels([], self.me_login, owns=self.authored)
+
+    @property
     def inventory_fallback(self) -> bool:
         """Whether this survey's listing is a last good copy standing in for a failed refresh."""
         return getattr(self, "_inventory_fallback_age", None) is not None
@@ -241,12 +251,13 @@ def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count
             and {label.lower() for label in p.labels} & {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}
         )
     ]
-    result.n_open_nondraft = len(nondraft)
     result._mine_open_prs = [p for p in nondraft if result.authored(p)]
     result.rescope_roadmap()
+    result.n_open_nondraft = len(nondraft)
     result.status_labels, result.n_status_unlabeled = bucket_status_labels(
         nondraft, result.me_login, owns=result.authored
     )
+    result.omit_stale_totals()
     # rescope_roadmap also chooses authoring for legacy surveys. This inventory
     # supplies no source write, claim or execution authority, including authoring.
     result.next_auto_stage = None
@@ -453,6 +464,7 @@ def worker_survey(
                 supports_external_repair=False,
                 pending=pending,
             )
+        result.omit_stale_totals()  # classification recounts the totals from every listed row
     for stage in ("rebase", "review", "fix", "fix-ci", "bump", "lint-repair"):
         kind = result.kind(stage)
         for candidate in kind.actionable + kind.suppressed:

@@ -1374,12 +1374,18 @@ def cmd_usage(args) -> int:
     return 0 if all(v.get("ok") for v in snap.values()) else 1
 
 
-def survey_json(sv) -> dict:
-    """A survey for `status --json`, saying whether its open-PR count is complete and how old a
-    fallback listing behind it is."""
+def survey_json(sv, sources=None) -> dict:
+    """A survey for `status --json`, saying whether its account open-PR count and its open-PR
+    totals are complete, and how old a fallback listing behind it is. With `sources`, the
+    surveys of every selected forge, completeness covers all of them (the top-level survey);
+    without, it is this survey's own forge's (each `sources` entry)."""
+    surveys = [value for _, _, value in sources] if sources else [sv]
     return {
         **dataclasses.asdict(sv),
-        "open_count_complete": getattr(sv, "open_count_complete", True),
+        "open_count_complete": all(getattr(value, "open_count_complete", True) for value in surveys),
+        "open_totals_complete": all(
+            not value.github_failed and getattr(value, "open_totals_complete", True) for value in surveys
+        ),
         "inventory_fallback_age": getattr(sv, "_inventory_fallback_age", None),
     }
 
@@ -1412,7 +1418,7 @@ def cmd_status(args) -> int:
 
     if getattr(args, "json", False):
         out = {
-            "survey": survey_json(sv),
+            "survey": survey_json(sv, sources),
             "quota": {k: dataclasses.asdict(v) for k, v in quota_snap.items()},
             "pace_curves": effective_pace_specs(),
         }
