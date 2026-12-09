@@ -6069,6 +6069,12 @@ class StalledEmergencyHead(ControllerCase):
         for _ in range(4):
             self.release(reason="worker-stopped", error="stopped")
             self.release(reason="inference_unavailable", error="429")
+        for _ in range(4):
+            task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+            self.controller.store.update(
+                "claims", {"token": task.claim_token}, released_at=self.clock(), release_reason="superseded"
+            )
+            self.clock.advance(1200)
         self.clock.advance(4 * 3600)
         self.controller.tick()
         self.assertEqual(self.ejections(), [])
@@ -6113,6 +6119,110 @@ class StalledEmergencyHead(ControllerCase):
         self.assertEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
         self.assertIsNone(self.controller._state("stalled_head_eject"))
         self.assertEqual(len(self.controller.store.journal_entries("emergency-ended")), 1)
+
+    def test_a_pass_on_a_base_main_has_left_does_not_hold_the_ejection(self):
+        # A pass whose promotion `main` refused (`parent-changed`, then a rebase conflict at the same
+        # version) can never land, so it does not keep a stalled head in place.
+        for _ in range(6):
+            self.release()
+        attempt = self.controller._current_attempt(self.controller._head())
+        self.controller.store.update("ci_attempts", {"id": attempt["id"]}, outcome="pass")
+        self.assertTrue(self.controller._stalled_head_landing(self.controller._head()))
+        self.repo.advance_main({"Z.lean": "z\n"})
+        self.controller.tick()
+        self.assertEqual(len(self.ejections()), 1)
+
+    def test_a_pass_on_the_current_main_holds_the_ejection(self):
+        for _ in range(6):
+            self.release()
+        attempt = self.controller._current_attempt(self.controller._head())
+        self.controller.store.update("ci_attempts", {"id": attempt["id"]}, outcome="pass")
+        with mock.patch.object(self.controller, "_reconcile_head"):
+            self.controller.tick()
+        self.assertEqual(self.ejections(), [])
+
+    def test_a_claim_past_its_lease_is_released_before_the_ejection(self):
+        self.controller.set_setting("stalled_head_eject_releases", 0, "t")
+        for _ in range(3):
+            self.release()
+        self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+        self.clock.advance(3 * 3600)
+        # The lease lapsed after this pass's own expiry sweep: the pass waits rather than act without it.
+        with mock.patch.object(self.controller, "_expire_claims"):
+            self.controller.tick()
+        self.assertEqual(self.ejections(), [])
+        self.controller.tick()
+        [entry] = self.ejections()
+        self.assertFalse(entry["detail"]["withdraw"], "an expired lease is not the agent's judgement")
+
+    def test_a_crash_after_a_rejected_result_keeps_the_approval(self):
+        for _ in range(5):
+            self.release()
+        task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+        self.assertEqual(
+            self.controller.submit_task(task.task_id, task.claim_token, self.emergency["base"], "").reason,
+            "invalid-chain",
+        )
+        self.controller.release_task(task.task_id, task.claim_token, "agent_failed", "KeyError: 'members'")
+        self.controller.tick()
+        [entry] = self.ejections()
+        self.assertFalse(entry["detail"]["withdraw"])
+        self.assertNotEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+
+    def test_a_verification_timeout_or_lost_worktree_keeps_the_approval(self):
+        from tauceti_queue import controller as controller_module
+
+        for error in ("lake build --iofail exited 124:\n...", "delivery retry: the worktree is gone"):
+            with self.subTest(error=error):
+                self.assertTrue(controller_module.STALLED_HEAD_CRASH.search(error))
+        self.assertFalse(controller_module.STALLED_HEAD_CRASH.search("the repair would remove a theorem"))
+
+    def test_a_resumed_ejection_does_not_withdraw_a_newer_approval(self):
+        for _ in range(6):
+            self.release()
+        with mock.patch.object(self.controller, "_record_escalation", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.controller.tick()
+        self.assertEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+        self.approve(101, {"A.lean": "a2\n"})
+        fresh = self.controller.input_for(PROJECT, 101)
+        self.assertEqual(fresh["state"], "waiting")
+        self.controller.tick()
+        self.assertIsNone(self.controller._state("stalled_head_eject"))
+        self.assertNotEqual(self.controller.store.row("inputs", {"id": fresh["id"]})["state"], "cancelled")
+
+    def test_a_resumed_ejection_runs_before_insertion(self):
+        for _ in range(6):
+            self.release()
+        with mock.patch.object(self.controller, "_withdraw", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.controller.tick()
+        order = []
+        resume = self.controller._resume_stalled_head_eject
+        insertion = self.controller._insertion_passes
+        with (
+            mock.patch.object(
+                self.controller,
+                "_resume_stalled_head_eject",
+                side_effect=lambda now: order.append("resume") or resume(now),
+            ),
+            mock.patch.object(
+                self.controller, "_insertion_passes", side_effect=lambda now: order.append("insert") or insertion(now)
+            ),
+        ):
+            self.controller.tick()
+        self.assertEqual(order[:2], ["resume", "insert"])
+        row = self.controller.input_for(PROJECT, 101)
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "unapproved"))
+
+    def test_a_speculative_repair_alongside_staging_is_not_ejected(self):
+        for _ in range(6):
+            task = self.release()
+        row = self.controller.store.row("tasks", {"id": task.task_id})
+        speculative = [*json.loads(row["diagnostics"]), {"kind": "parallel_check", "proactive": True}]
+        self.controller.store.update("tasks", {"id": task.task_id}, diagnostics=json.dumps(speculative))
+        self.controller.tick()
+        self.assertEqual(self.ejections(), [], "staging still decides")
 
     def test_turned_off_nothing_is_ejected(self):
         self.controller.set_setting("stalled_head_eject_releases", 0, "t")

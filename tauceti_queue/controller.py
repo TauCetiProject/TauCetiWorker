@@ -431,12 +431,14 @@ STALLED_HEAD_ACTOR = "controller:stalled-head"
 # A counted release is the agent's judgement only when it is `agent_failed` with an error that is not a
 # worker crash: the repair worker also gives a task back as `agent_failed` when an exception escapes
 # after the agent ran (`repair_task`: "<ExceptionClass>: <message>", as batch 506's `KeyError:
-# 'members'`) or something timed out. Every other counted reason (`artifacts_unavailable`,
+# 'members'`), something timed out (a verification build killed at its limit exits 124, a killed
+# process 137) or a delivery retry found its worktree gone. Every other counted reason (`artifacts_unavailable`,
 # `agent_launch_failed`, `expired`, `error`, ...) is a crash or infrastructure release. A stall with any
 # such release never withdraws a PR.
 STALLED_HEAD_JUDGEMENT = "agent_failed"
 STALLED_HEAD_CRASH = re.compile(
-    r"^\s*(?:Traceback\b|[A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt|Expired|Timeout)\b)|\btimed? ?out\b",
+    r"^\s*(?:Traceback\b|[A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt|Expired|Timeout)\b)|\btimed? ?out\b"
+    r"|\bexit(?:ed)?(?: with)?(?: code| status)? (?:124|137)\b|\bdelivery retry\b|\bworktree is gone\b",
     re.IGNORECASE,
 )
 # A result the queue rejects counts toward the stall as a release does, until a result is adopted (a
@@ -4534,6 +4536,9 @@ class Controller:
             self._reasons.append(f"inference hold since {hold['since']:.0f}: {hold['last_error']}")
         offer()
         self._fetch_declaration_names(now)
+        # Before insertion, so the input of an ejection cut short is not placed in an ordinary batch
+        # before its withdrawal is finished.
+        self._resume_stalled_head_eject(now)
         self._insertion_passes(now)
         offer()
         # Before sealing, so a member it takes out never reaches the next head (decision 175 B).
@@ -12335,6 +12340,9 @@ class Controller:
         task = self._open_task(head)
         if task is None or task["kind"] not in (TASK_REPAIR, TASK_REBASE_CONFLICT):
             return None
+        if self._prediction_task(task):
+            # A speculative repair alongside the head's own staging run: staging still decides.
+            return None
         submissions = self.store.rows("submissions", {"task_id": task["id"]}, order="id")
         progress = [s for s in submissions if s["accepted"] or s["reason"] == REPAIR_CHECKPOINT]
         last = progress[-1] if progress else None
@@ -12358,11 +12366,21 @@ class Controller:
             released = claim["released_at"] is not None and claim["release_reason"] not in STALLED_HEAD_UNCOUNTED
             if not results and not released:
                 continue
-            error = errors.get(claim["released_at"], "") if released else ""
-            # A claim that submitted is judged by its results; how it ended afterwards (given back, expired
-            # while the worker moved on) says nothing more.
+            error = errors.get(claim["released_at"], "") if claim["released_at"] is not None else ""
+            # A claim that submitted is judged by its results, unless it was then given back explicitly as
+            # something other than the agent's judgement (a worker crash after a retried submission). A
+            # lease that expired after the worker gave up on a rejected result, or a claim still open,
+            # says nothing more.
             if results:
-                crash = any(s["reason"] in STALLED_HEAD_STALE_REJECTIONS for s in results)
+                after_results = claim["released_at"] is not None and claim["release_reason"] not in (
+                    "expired",
+                    "submitted",
+                    *STALLED_HEAD_UNCOUNTED,
+                )
+                crash = any(s["reason"] in STALLED_HEAD_STALE_REJECTIONS for s in results) or (
+                    after_results
+                    and (claim["release_reason"] != STALLED_HEAD_JUDGEMENT or bool(STALLED_HEAD_CRASH.search(error)))
+                )
             else:
                 crash = claim["release_reason"] != STALLED_HEAD_JUDGEMENT or bool(STALLED_HEAD_CRASH.search(error))
             label = f"rejected {results[-1]['reason']}" if results else claim["release_reason"] or "released"
@@ -12410,9 +12428,7 @@ class Controller:
         `stalled`), the PR's approval is withdrawn (`_withdraw`, as `r-`), and one escalation (status
         alert and direct message) and one PR comment name the batch, the task and the refs that keep
         its repair work."""
-        pending = self._state("stalled_head_eject")
-        if pending:
-            self._finish_stalled_head_eject(pending, now)
+        if self._resume_stalled_head_eject(now):
             return
         head = self._head()
         found = self._stalled_head(head, now)
@@ -12420,17 +12436,14 @@ class Controller:
             return
         assert head is not None
         task = found["task"]
-        if self._active_claims(head["id"]):
+        # Any claim not yet released, live or past its lease: an expired one is released (as `expired`,
+        # a counted crash) by the next pass's `_expire_claims`, so the evidence is complete before acting.
+        if self.store.rows("claims", {"batch_id": head["id"], "released_at": None}):
             self._reasons.append(
                 f"emergency head {head['id']} is stalled ({found['rule']}); ejected once its claims end"
             )
             return
-        attempt = self._current_attempt(head)
-        promoting = self.store.query(
-            "SELECT 1 FROM outbox WHERE kind='promote' AND state='pending' AND key LIKE ? LIMIT 1",
-            (f"promote:{head['id']}:%",),
-        )
-        if promoting or (attempt is not None and attempt["outcome"] == OUTCOME_PASS):
+        if self._stalled_head_landing(head):
             return
         input_id = self._emergency_input(head)
         row = self.store.row("inputs", {"id": input_id}) if input_id is not None else None
@@ -12469,6 +12482,31 @@ class Controller:
             )
         self._finish_stalled_head_eject(record, now)
 
+    def _resume_stalled_head_eject(self, now: float) -> bool:
+        """Finish an ejection a pass cut short; True when there was one."""
+        pending = self._state("stalled_head_eject")
+        if pending:
+            self._finish_stalled_head_eject(pending, now)
+        return bool(pending)
+
+    def _stalled_head_landing(self, head: dict[str, Any]) -> bool:
+        """The head is about to land: a promotion is pending, or its current attempt passed for exactly
+        its tip on a base that is still the canonical branch. A pass whose promotion was refused because
+        `main` moved (`parent-changed`, then a rebase conflict at the same version) can never land."""
+        promoting = self.store.query(
+            "SELECT 1 FROM outbox WHERE kind='promote' AND state='pending' AND key LIKE ? LIMIT 1",
+            (f"promote:{head['id']}:%",),
+        )
+        if promoting:
+            return True
+        attempt = self._current_attempt(head)
+        return (
+            attempt is not None
+            and attempt["outcome"] == OUTCOME_PASS
+            and (attempt["head_sha"], attempt["base_sha"]) == (head["tip"], head["base"])
+            and (not self._canonical or head["base"] == self._canonical)
+        )
+
     def _finish_stalled_head_eject(self, pending: dict[str, Any], now: float) -> None:
         """The recorded ejection's steps, each a no-op once done."""
         batch = self.store.row("batches", {"id": pending["batch_id"]})
@@ -12483,7 +12521,11 @@ class Controller:
                 if isinstance(number, SourceNumber) and self.mixed is not None
                 else self.repository
             )
-            if pending.get("withdraw", True):
+            current = self._input_for(self._source_number(repo, number))
+            if current is None or current["id"] != row["id"]:
+                # A newer approval since the ejection was recorded (after a pass cut short): it stands.
+                withdrawal = {"withdrawn": False, "reason": "newer-approval"}
+            elif pending.get("withdraw", True):
                 withdrawal = self._withdraw(repo, number, "unapproved", STALLED_HEAD_ACTOR, remove_member=True)
             else:
                 withdrawal = {"withdrawn": False, "reason": "crash-loop"}
@@ -12501,6 +12543,8 @@ class Controller:
             )
         elif withdrawal.get("reason") == "not-waiting":
             outcome = "it was no longer approved"
+        elif withdrawal.get("reason") == "newer-approval":
+            outcome = "it was approved again since, and that approval stands"
         else:
             outcome = f"its approval could not be withdrawn ({withdrawal.get('why') or withdrawal.get('reason')})"
         with self.store.transaction():

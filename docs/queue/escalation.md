@@ -147,17 +147,22 @@ emergency batch is one PR an admin forced to the front, so the controller now do
   alone.
 - **Crash loops keep the approval.** An event is the agent's judgement when it is a release as
   `agent_failed` whose error is not a worker exception (`<ExceptionClass>: <message>`, as batch
-  506's `KeyError: 'members'`, which the worker also reports as `agent_failed`) or a timeout
+  506's `KeyError: 'members'`, which the worker also reports as `agent_failed`), a timeout (also a
+  verification build that `exited 124`), or a delivery retry whose worktree is gone
   (`STALLED_HEAD_CRASH`, matched on the `released` journal entry), or a result rejected for its own
-  content. Every other counted event is a crash or infrastructure event: another release reason
+  content. A claim that submitted a rejected result and was then given back as a crash counts as a
+  crash; one whose lease expired after the rejection is still the agent's judgement. Every other counted event is a crash or infrastructure event: another release reason
   (`artifacts_unavailable`, `agent_launch_failed`, `expired`, ...) or a rejection that says nothing
   about the result (`claim-expired`, `claim-superseded`, `version-mismatch`, `policy-changed`,
   `scope-unavailable`, `not-authorized`, `tip-unavailable`). If any event of the stall is one, the
   emergency batch still ends as below, but the PR's approval is not withdrawn: it waits again as an
   ordinary PR, and the message quotes the crash errors.
-- **Waiting for the claim.** Once due, the task is no longer offered; a claim still live is waited
-  for, and the head is not ejected while it is about to land (a pending promotion or a passed
-  attempt).
+- **Waiting for the claim.** Once due, the task is no longer offered; a claim not yet released (live,
+  or past its lease and released as `expired` by the next pass) is waited for, and the head is not
+  ejected while it is about to land (a pending promotion, or a passed attempt for its exact tip on a
+  base that is still `main`; a pass whose promotion `main` refused no longer counts).
+  A speculative repair that runs alongside the head's own staging run (a parallel check or a
+  predicted repair) is never counted: staging still decides.
 - **What.** As `gerat emergency-`: the emergency batch ends (`emergency-ended`, cause `stalled`), its
   member goes back where it was, and its tasks, claims and runs are retired. Then as `gerat r-`,
   unless the stall held a crash (above): the PR's approval is withdrawn (input `cancelled`, reason `unapproved`, actor
@@ -167,7 +172,9 @@ emergency batch is one PR an admin forced to the front, so the controller now do
   task's latest retained submissions stay in the content repository; the queue never deletes them.
   The message and the PR comment name them.
 - **Record.** The ejection is written to `state:stalled_head_eject` and journaled
-  (`stalled-head-eject`) before any step, so a pass cut short is finished by the next one. Then one
+  (`stalled-head-eject`) before any step, so a pass cut short is finished by the next one, before
+  that pass places any waiting PR. The withdrawal applies only to the input the record names: a PR
+  approved again in between keeps its new approval. Then one
   escalation `stalled-head-ejected` (a status alert for `escalation_alert_seconds` and a direct
   message to the operator, naming the batch, task, rule, release reasons and kept refs), one comment
   on the PR, and the counter `stalled_head_ejections`.
