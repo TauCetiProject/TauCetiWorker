@@ -6025,6 +6025,17 @@ class StalledEmergencyHead(ControllerCase):
         self.assertIn("its approval stands", escalated["detail"]["detail"])
         self.assertIn("KeyError", " ".join(escalated["detail"]["lines"]))
 
+    def test_a_signal_killed_agent_keeps_the_approval(self):
+        # A shell reports SIGABRT as 134 and SIGSEGV as 139: a worker crash, not the agent's judgement.
+        for _ in range(5):
+            self.release()
+        self.release(error="agent exited 139\nlocal validation ...")
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("batches", {"id": self.emergency["id"]})["state"], "removed")
+        [entry] = self.ejections()
+        self.assertFalse(entry["detail"]["withdraw"])
+        self.assertNotEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled", "no approval withdrawn")
+
     def test_one_infrastructure_release_keeps_the_approval(self):
         for _ in range(5):
             self.release()
@@ -6248,11 +6259,25 @@ class StalledEmergencyHead(ControllerCase):
         ):
             with self.subTest(error=error):
                 self.assertTrue(controller_module.STALLED_HEAD_CRASH.search(error))
+        # A shell reports a process a signal killed as 128 + the signal number.
+        for code in (129, 130, 134, 137, 139, 143, 159, 192):
+            error = f"lake build --iofail exited {code}:\n..."
+            with self.subTest(error=error):
+                self.assertTrue(controller_module.STALLED_HEAD_CRASH.search(error))
+        for error in (
+            "agent exited 134\nlocal validation ...",
+            "The worker's verification build exited with code 139.",
+        ):
+            with self.subTest(error=error):
+                self.assertTrue(controller_module.STALLED_HEAD_CRASH.search(error))
         for judgement in (
             "the repair would remove a theorem",
             "The worker's verification of the chain failed:\nTauCeti/A.lean:1:0: error: x",
             "TauCetiProject/TauCeti#101: the conflict stays unresolved",
             "agent exited 1\nlocal validation ...",
+            "agent exited 2\nlocal validation ...",
+            "agent exited 128\nlocal validation ...",
+            "agent exited 193\nlocal validation ...",
         ):
             with self.subTest(judgement=judgement):
                 self.assertFalse(controller_module.STALLED_HEAD_CRASH.search(judgement))

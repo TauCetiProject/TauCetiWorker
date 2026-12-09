@@ -433,14 +433,15 @@ STALLED_HEAD_ACTOR = "controller:stalled-head"
 # after the agent ran (`repair_task`: "<ExceptionClass>: <message>", as batch 506's `KeyError:
 # 'members'`, or any `<CamelCaseName>: ` such as `SandboxUnavailable: ...`), something timed out, or
 # a process ended abnormally (killed by a signal, exit 124 at a time limit, 126/127 not launched, 70
-# for an incomplete child cleanup, 137/143 killed) or a delivery retry found its worktree gone. Every other counted reason (`artifacts_unavailable`,
-# `agent_launch_failed`, `expired`, `error`, ...) is a crash or infrastructure release. A stall with any
-# such release never withdraws a PR.
+# for an incomplete child cleanup, 129 to 192 for a shell's 128 + signal number, such as 134 SIGABRT,
+# 137 SIGKILL, 139 SIGSEGV and 143 SIGTERM) or a delivery retry found its worktree gone. Every other
+# counted reason (`artifacts_unavailable`, `agent_launch_failed`, `expired`, `error`, ...) is a crash or
+# infrastructure release. A stall with any such release never withdraws a PR.
 STALLED_HEAD_JUDGEMENT = "agent_failed"
 STALLED_HEAD_CRASH = re.compile(
     r"^\s*(?:Traceback\b|[A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt|Expired|Timeout)\b|[A-Z]\w*(?:\.\w+)*: )"
     r"|\btimed? ?out\b"
-    r"|\bexit(?:ed)?(?: with)?(?: code| status)? (?:-\d+|70|124|126|127|137|143)\b|\bdid not finish normally\b"
+    r"|\bexit(?:ed)?(?: with)?(?: code| status)? (?:-\d+|70|124|126|127|129|1[3-8]\d|19[0-2])\b|\bdid not finish normally\b"
     r"|\bdelivery retry\b|\bworktree is gone\b",
     re.IGNORECASE,
 )
