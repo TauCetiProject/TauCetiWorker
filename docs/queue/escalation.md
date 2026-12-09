@@ -80,8 +80,13 @@ loop "Stalled repair" below describes.
 posting the command comments without a draft. Read `tauceti-queue status --json` again immediately
 before each command, and use only a live answer (a document with `snapshot: true` is a stale copy
 served while a tick holds the lock; read again). Take the PR from the head itself (`head.members`),
-not from another field, and check that the head's batch id, version and open task are the ones you
-examined, with no CI attempt queued, running or passed since.
+not from another field. Before `emergency-`, check that the head's batch id, version and open task
+are the ones you examined, with no CI attempt queued, running or passed since; after it, the batch
+is gone, so step 3 checks the PR's input instead. Neither command checks what you saw: the
+controller acts on the state it finds when it processes the command. After each command, read the
+journal for that batch and input; if a result was adopted, a CI attempt dispatched or a new
+approval recorded between your last read and the command, say so in the report, so that Kim can
+restore it with `gerat r+` or a new emergency request.
 
 1. Keep the repair work. Record `head.retained_ref` and the SHA it names, and the open task's
    recorded submission refs (`refs/tauceti-queue/batches/<batch>/submissions/<sha>`, present only for
