@@ -11422,7 +11422,8 @@ class Controller:
             )
             if see_scope and not bound["scope"]:
                 # The report step posts `build` before `scope`: the verdict this one points at may not
-                # be published yet. Wait for it; a run that never publishes it delivered no verdict.
+                # be published yet. Wait for it; a run that never publishes it delivered no verdict,
+                # unless its log has a source finding, which still decides as it did before.
                 if now - values["run_completed_at"] < LOG_GRACE_SECONDS:
                     self._reasons.append(f"head {head['id']}: run {run.run_id} failed, waiting for its scope status")
                     self.store.update("ci_attempts", {"id": attempt["id"], "outcome": OUTCOME_PENDING}, **values)
@@ -11433,7 +11434,7 @@ class Controller:
                 status.description.lower().startswith("infrastructure")
                 or status.description == INCOMPLETE_BUILD_DESCRIPTION
                 or status.description.startswith(NOT_BUILT_DESCRIPTIONS)
-                or (see_scope and not bound["scope"] and not bump_rejected)
+                or (see_scope and not bound["scope"] and not bump_rejected and not source)
                 or (
                     see_scope
                     and bound["scope"]

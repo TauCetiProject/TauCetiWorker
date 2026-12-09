@@ -633,6 +633,18 @@ class Verdicts(ControllerCase):
         self.assertEqual(self.attempt(head)["outcome"], "infrastructure")
         self.assertEqual(self.controller.store.count("tasks", {}), 0)
 
+    def test_scope_check_without_scope_status_but_with_log_finding_stays_source_failure(self):
+        # No scope status ever arrives, but the failed job's log names a source finding: that still
+        # decides, so a rejected candidate is repaired rather than retried.
+        findings = diagnostics.parse_log(["TauCeti/A.lean:1:0: error: unknown identifier 'x'"])
+        head, attempt = self.not_built(
+            {"build": ("failure", "build not run \u2014 see the scope check"), "scope": None}, findings
+        )
+        self.assertEqual(attempt["outcome"], "pending")
+        self.clock.advance(LOG_GRACE_SECONDS + 1)
+        self.controller.tick()
+        self.assertEqual(self.attempt(head)["outcome"], "source-failure")
+
     def test_scope_rejection_with_unreadable_log_stays_source_failure(self):
         head, attempt = self.not_built(
             {
