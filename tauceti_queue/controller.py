@@ -12453,12 +12453,7 @@ class Controller:
             return
         assert head is not None
         task = found["task"]
-        # Any claim not yet released, live or past its lease: an expired one is released (as `expired`,
-        # a counted crash) by the next pass's `_expire_claims`, so the evidence is complete before acting.
-        if self.store.rows("claims", {"batch_id": head["id"], "released_at": None}):
-            self._reasons.append(
-                f"emergency head {head['id']} is stalled ({found['rule']}); ejected once its claims end"
-            )
+        if self._stalled_head_waits(head, found):
             return
         if self._stalled_head_landing(head):
             return
@@ -12500,6 +12495,21 @@ class Controller:
             )
         self._finish_stalled_head_eject(record, now)
 
+    def _stalled_head_waits(self, head: dict[str, Any], found: dict[str, Any]) -> bool:
+        """Not yet: a push to `main` arrived since it was last read (the evidence may be about a base
+        that is no longer current), or a claim of the head is not yet released, live or past its lease
+        (an expired one is released, as `expired`, a counted crash, by the next pass's `_expire_claims`,
+        so the evidence is complete before acting)."""
+        if self._state("canonical_stale"):
+            self._reasons.append(f"emergency head {head['id']} is stalled ({found['rule']}); waiting to read main")
+            return True
+        if self.store.rows("claims", {"batch_id": head["id"], "released_at": None}):
+            self._reasons.append(
+                f"emergency head {head['id']} is stalled ({found['rule']}); ejected once its claims end"
+            )
+            return True
+        return False
+
     def _resume_stalled_head_eject(self, now: float) -> bool:
         """Finish an ejection a pass cut short; True when there was one."""
         pending = self._state("stalled_head_eject")
@@ -12507,61 +12517,103 @@ class Controller:
             self._finish_stalled_head_eject(pending, now)
         return bool(pending)
 
+    def _promotion_key(self, head: dict[str, Any], attempt: dict[str, Any], source_ci: bool) -> str:
+        """The outbox key `_promote` uses for promoting `head` on `attempt`'s pass."""
+        key = f"promote:{head['id']}:{head['version']}:{head['tip']}"
+        generation = self.store.get_setting("mixed:primary_generation", 0)
+        if generation or self.mixed is not None and self.mixed.mode == "admit":
+            key += f":primary:{generation}"
+        if source_ci:
+            generation = self.store.get_setting(f"source-ci:promotion-generation:{attempt['id']}", 0)
+            key += f":source:{attempt['id']}:{generation}"
+        return key
+
     def _stalled_head_landing(self, head: dict[str, Any]) -> bool:
-        """The head is about to land: a promotion is pending, or its current attempt passed for exactly
-        its tip on a base that is still the canonical branch. A pass whose promotion was refused because
-        `main` moved (`parent-changed`, then a rebase conflict at the same version) can never land."""
+        """The head is about to land: a promotion of its current revision is pending, or its current
+        attempt passed for exactly its tip on a base that is still the canonical branch and the
+        promotion `_promote` would send for that pass has not been refused. A pass whose promotion was
+        refused because `main` moved (`parent-changed`, then a rebase conflict at the same version) can
+        never land; a promotion left pending for an earlier version or tip lands nothing now."""
         promoting = self.store.query(
             "SELECT 1 FROM outbox WHERE kind='promote' AND state='pending' AND key LIKE ? LIMIT 1",
-            (f"promote:{head['id']}:%",),
+            (f"promote:{head['id']}:{head['version']}:{head['tip']}%",),
         )
         if promoting:
             return True
-        settled = self.store.query(
-            "SELECT 1 FROM outbox WHERE kind='promote' AND state!='pending' AND key LIKE ? LIMIT 1",
-            (f"promote:{head['id']}:{head['version']}:{head['tip']}%",),
-        )
-        if settled:
-            # The promotion of this exact revision was sent and refused; it is never queued again.
-            return False
         attempt = self._current_attempt(head)
-        return (
+        if not (
             attempt is not None
             and attempt["outcome"] == OUTCOME_PASS
             and (attempt["head_sha"], attempt["base_sha"]) == (head["tip"], head["base"])
             and (not self._canonical or head["base"] == self._canonical)
-        )
+        ):
+            return False
+        source_ci = self._candidate_coordinator(attempt_id=attempt["id"]) is not None
+        settled = self.store.row("outbox", {"key": self._promotion_key(head, attempt, source_ci)})
+        # The promotion of this exact pass was sent and refused; it is never queued again.
+        return settled is None or settled["state"] == "pending"
 
     def _finish_stalled_head_eject(self, pending: dict[str, Any], now: float) -> None:
         """The recorded ejection's steps, each a no-op once done."""
         batch = self.store.row("batches", {"id": pending["batch_id"]})
         if self._stalled_head_eject_overtaken(pending, batch, now):
             return
-        if batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD) and batch["urgent"] == URGENT_EMERGENCY:
+        live = batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD) and batch["urgent"] == URGENT_EMERGENCY
+        if live and pending.get("actor", STALLED_HEAD_ACTOR) == STALLED_HEAD_ACTOR:
+            # Not begun (its batch still live): act on the evidence as it is now, as a fresh ejection
+            # would. A crash or infrastructure event found since keeps the approval.
+            assert batch is not None
+            found = self._stalled_head(batch, now)
+            assert found is not None  # `_stalled_head_eject_overtaken` closed the record otherwise
+            if self._stalled_head_waits(batch, found):
+                return
+            refreshed = {
+                **pending,
+                "since": found["since"],
+                "releases": found["releases"],
+                "reasons": found["reasons"],
+                "rule": found["rule"],
+                "withdraw": not found["crashes"],
+                "crash_lines": found["crash_lines"],
+                "crashes": found["crashes"],
+            }
+            if refreshed != pending:
+                pending = refreshed
+                self._set_state("stalled_head_eject", pending)
+        if live:
+            assert batch is not None
             self._end_emergency(batch, "stalled", now, actor=STALLED_HEAD_ACTOR)
         row = self.store.row("inputs", {"id": pending["input_id"]}) if pending.get("input_id") is not None else None
         withdrawal: dict[str, Any] = {"withdrawn": False, "reason": "no-input"}
         if row is not None:
             number = row["number"]
-            repo = (
-                self.mixed.profile.forgejo.repository.key
-                if isinstance(number, SourceNumber) and self.mixed is not None
-                else self.repository
-            )
-            current = self._input_for(self._source_number(repo, number))
-            if current is None or current["id"] != row["id"]:
-                # A newer approval since the ejection was recorded (after a pass cut short): it stands.
-                withdrawal = {"withdrawn": False, "reason": "newer-approval"}
-            elif pending.get("withdraw", True):
-                try:
+            try:
+                if isinstance(number, SourceNumber):
+                    if self.mixed is None or number.source.repository.key != self.mixed.profile.forgejo.repository.key:
+                        # The Forgejo source is no longer configured: nothing here may act on its PR.
+                        raise ControllerError("forgejo-inert", "the PR's Forgejo source is not configured")
+                    repo = self.mixed.profile.forgejo.repository.key
+                else:
+                    repo = self.repository
+                current = self._input_for(self._source_number(repo, number))
+                if current is None or current["id"] != row["id"]:
+                    # A newer approval since the ejection was recorded (after a pass cut short): it stands.
+                    withdrawal = {"withdrawn": False, "reason": "newer-approval"}
+                elif pending.get("withdraw", True):
                     withdrawal = self._withdraw(repo, number, "unapproved", STALLED_HEAD_ACTOR, remove_member=True)
-                except ControllerError as error:
-                    # A Forgejo PR while native admission is off: reported, never retried every pass.
-                    withdrawal = {"withdrawn": False, "reason": error.code}
-                if withdrawal.get("withdrawn"):
-                    self._remove_membership_label(row)
-            else:
-                withdrawal = {"withdrawn": False, "reason": "crash-loop"}
+                else:
+                    withdrawal = {"withdrawn": False, "reason": "crash-loop"}
+            except ControllerError as error:
+                # A Forgejo PR while native admission is off or its source is gone: reported, never
+                # retried every pass.
+                withdrawal = {"withdrawn": False, "reason": error.code}
+            if withdrawal.get("withdrawn") or (
+                withdrawal.get("reason") == "not-waiting"
+                and row["state"] == INPUT_CANCELLED
+                and row["reason"] == "unapproved"
+            ):
+                # Also when a pass cut short withdrew it before queueing the label removal (idempotent).
+                self._remove_membership_label(row)
         head = batch or {"id": pending["batch_id"], "version": pending["version"]}
         if withdrawal.get("withdrawn") or (
             # Withdrawn by this ejection in a pass cut short before its record.
@@ -12773,18 +12825,14 @@ class Controller:
                 f"publication disabled: would fast-forward {self.canonical_branch} from {head['base'][:12]} to {head['tip'][:12]}"
             )
             return
-        key = f"promote:{head['id']}:{head['version']}:{head['tip']}"
+        key = self._promotion_key(head, attempt, candidate_ci is not None)
         primary_binding = {}
         generation = self.store.get_setting("mixed:primary_generation", 0)
         if generation or self.mixed is not None and self.mixed.mode == "admit":
-            key += f":primary:{generation}"
             primary_binding = {
                 "primary": self.store.get_setting("mixed:primary", "github"),
                 "primary_generation": generation,
             }
-        if candidate_ci is not None:
-            generation = self.store.get_setting(f"source-ci:promotion-generation:{attempt['id']}", 0)
-            key += f":source:{attempt['id']}:{generation}"
         if self.store.row("outbox", {"key": key}) is None:
             with self.store.transaction():
                 self.store.update("batches", {"id": head["id"]}, expected_parent=head["base"])

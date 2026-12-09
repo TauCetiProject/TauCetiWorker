@@ -2968,6 +2968,9 @@ def resolve_one(
     log(f"task {task.task_id}: resolving {source_pr}'s commit {commit[:12]} onto {prefix[:12]}")
     feedback: str | None = None
     tip, report = prefix, {}
+    # An agent run that ended abnormally (killed, or an exit other than 0 or 1): the unresolved
+    # conflict is then no judgement of the agent, and the release says so (`controller.STALLED_HEAD_CRASH`).
+    abnormal: list[int] = []
     for attempt in range(1, cfg.agent_attempts + 1):
         if attempt > 1:
             # The agent continues from its own files, on the clean prefix as before.
@@ -3001,6 +3004,7 @@ def resolve_one(
         agent_records.append(agent)
         if agent["status"] == "cancelled" or agent["status"] in RELEASED_AGENT_STATUSES:
             return {"status": agent["status"], "reason": agent.get("reason")}
+        abnormal += _abnormal_exit(agent)
         tip, report = repair.commit_resolution(cfg.clone, worktree, prefix, commit, paths, task.large_refactor_heads)
         if report["ok"] and report["unexplained"] and not cancel.is_set():
             follow = run_repair_agent(
@@ -3021,6 +3025,7 @@ def resolve_one(
             agent_records.append(follow)
             if follow["status"] == "cancelled" or follow["status"] in RELEASED_AGENT_STATUSES:
                 return {"status": follow["status"], "reason": follow.get("reason")}
+            abnormal += _abnormal_exit(follow)
             tip, report = repair.commit_resolution(
                 cfg.clone, worktree, prefix, commit, paths, task.large_refactor_heads
             )
@@ -3030,7 +3035,16 @@ def resolve_one(
             return {"status": "ok", "tip": tip, "accepted": accepted, "agent": agent}
         feedback = "Local validation of the previous attempt's resolution:\n" + format_report(report)
         log(f"task {task.task_id}: the resolution of {source_pr} is not acceptable (attempt {attempt})")
-    return {"status": "agent_failed", "reason": f"{source_pr}: the conflict stays unresolved\n{format_report(report)}"}
+    reason = f"{source_pr}: the conflict stays unresolved\n{format_report(report)}"
+    if abnormal:
+        reason = f"the repair agent did not finish normally (exit {abnormal[-1]}); {reason}"
+    return {"status": "agent_failed", "reason": reason}
+
+
+def _abnormal_exit(agent: dict) -> list[int]:
+    """The exit code of an agent run that failed other than by exiting 1, as a one-element list."""
+    rc = agent.get("rc")
+    return [rc] if agent.get("status") == "failed" and isinstance(rc, int) and rc not in (0, 1) else []
 
 
 ADDITIVE_REFUSED_PREFIX = "refs/tauceti-queue/additive-refused"
