@@ -31,7 +31,8 @@ without `measured` from an older TauCetiTools) goes to repair like any other fai
 only satisfy it by emptying the member.
 
 Operators keep their explicit commands: `bors r-`, the admin endpoints `rebuild-head`, `retry-ci`
-and `/admin/evict-native` ([mixed-sources.md](mixed-sources.md)), and the emergency lane.
+and `/admin/evict-native` ([mixed-sources.md](mixed-sources.md)), and the emergency lane. A head that cannot make
+progress is pulled by an operator agent at once ("Pulling a stalled head" below).
 
 ### Earlier state
 
@@ -46,6 +47,98 @@ the `failures` table and its rows are kept as history and no longer written; inp
 `state:escalations` stay on the status page until they age out; and a `state:escalation_hold` is no
 longer read, so a head held before the change is repaired again at once. A stored value of a removed
 setting is ignored. The configuration file never accepted these settings.
+
+## Pulling a stalled head
+
+The queue repairs a failing head however long that takes, so a head whose repair cannot succeed
+blocks every PR behind it until someone takes it out. On 8 and 9 Dec 2026 the Mathlib bump
+https://github.com/TauCetiProject/TauCeti/pull/54880 was the emergency batch 1585 at the head. Its
+CI attempt 597 failed without building (the identity feed timed out), was taken for a source
+failure, and its repair task 2165 was claimed about 48 times in 18 hours without a submission.
+Nothing landed for 26 hours, until an operator ran `gerat emergency-` and `gerat r-` on the PR.
+
+"I want it to be really clear that this can't happen again, and you absolutely have permission to pull a PR if everything is otherwise stalled." (Kim, 9 Dec 2026)
+
+**When.** The head cannot make progress, and nothing has landed for over an hour with no head CI run
+in progress. Signs that it cannot make progress:
+
+- its repair (or rebase-conflict) task is claimed again and again without a submission: the
+  task's `claims` rising in `tauceti-queue status --json` while its `submissions` stay the same;
+- a failed head that nobody will retry: a repair no worker can claim, or an infrastructure failure
+  that fails the same way on every retry and needs a fix first;
+- an emergency batch that is not progressing towards landing.
+
+The `repair-stalled` and `head-no-progress` alerts are prompts to look, not the decision: they can
+fire during a repair that is still working. It is not a stall while a CI dispatch is queued or not
+yet resolved, a passed run is waiting for its verdicts to be bound, the next infrastructure retry is
+still scheduled after a failure that need not repeat, or the repair is making progress (an adopted
+result, or a checkpoint whose tip or findings changed). Rising `submissions` alone is not progress:
+rejected results count there too, and repeated checkpoints with the same tip and findings are the
+loop "Stalled repair" below describes.
+
+**What.** Any operator agent pulls the blocking PR at once, without asking first; this includes
+posting the command comments without a draft. Read `tauceti-queue status --json` again immediately
+before each command, and use only a live answer (a document with `snapshot: true` is a stale copy
+served while a tick holds the lock; read again). Take the PR from the head itself (`head.members`),
+not from another field. Before `emergency-`, check that the head's batch id, version and open task
+are the ones you examined, with no CI attempt queued, running or passed since; after it, the batch
+is gone, so step 3 checks the PR's input instead. Neither command checks what you saw: the
+controller acts on the state it finds when it processes the command. After each command, read the
+journal for that batch and input; if a result was adopted, a CI attempt dispatched or a new
+approval recorded between your last read and the command, say so in the report, so that Kim can
+restore it with `gerat r+` or a new emergency request.
+
+1. Keep the repair work. Record `head.retained_ref` and the SHA it names, and the open task's
+   recorded submission refs (`refs/tauceti-queue/batches/<batch>/submissions/<sha>`, present only for
+   results the controller received). A worker pushes its claim's `submission_ref` before it reports
+   the result, so a crash can leave the newest result there with no submission record: check the
+   worker's log for the ref and the SHA it pushed. A worker's `refs/tauceti-queue/task/<id>/attempt-<n>` exists only
+   in that worker's clone and may never have been written; if it holds a result worth keeping,
+   publish it to a ref in the content repository first. Check that a ref exists remotely before
+   naming it. A retained tip is a whole batch chain and may hold other PRs' changes or a rejected
+   result. Publish what is worth keeping to a separate ref and name it in a comment on the PR, so its
+   author does not start again. Do not push to the PR's branch before step 3: a new revision can be
+   approved afresh and the `r-` would then withdraw that approval instead.
+2. If the head is an emergency batch (`head.emergency` is true and `head.id` is
+   `status.emergency.batch.batch_id`; an emergency batch waiting behind an ordinary head is not the
+   one stalled), comment `gerat emergency-` on its PR (or run
+   `uv run tauceti-queue emergency cancel <source repository> <pr>`, with `TauCetiProject/TauCeti` for
+   a GitHub PR and the qualified source repository for a Forgejo one). It needs a repository admin. It
+   ends the emergency batch: its member goes back where it was before (which may be a slot in a sealed
+   ordinary batch), and its tasks, claims and runs are retired; the approval stays. Confirm the batch
+   ended before the next step: the comment reply says the emergency request was withdrawn (the CLI
+   returns `cancelled: true`), and the journal has `emergency-ended` with `cause=cancelled` for that
+   batch. A refusal `promotion-pending` means the batch is about to land: leave it, unless promotion
+   keeps failing (a `promotion-refused` journal entry, or the pending `promote` outbox entry retrying
+   with an error and the `promotion_failures` counter rising), which goes to Kim without
+   an `r-`.
+3. Check that the PR's input still carries the approval of the stalled revision (the same head SHA)
+   and is waiting or in an open, unsealed batch; a fresh approval or a sealed batch goes to Kim
+   instead. Then comment `gerat r-` (or `bors r-`) on the blocking PR. It withdraws the approval of a
+   waiting PR and takes a member out of an open, unsealed batch. Confirm the withdrawal from the
+   `withdrawn` journal entry and the input's state (the comment reply can be turned off). If it is refused (the PR went back into a sealed batch, or the batch is
+   claimed or cannot be replayed without it), report that and the PR's current batch to Kim. A new
+   `gerat r+` brings the PR back once the problem is fixed.
+4. Report to Kim: the PR, the batch and task, how long nothing landed, what was kept and where, and
+   whether each command took effect.
+
+**An ordinary head.** A stalled ordinary head is pulled at once too, without asking. Keep the
+repair work as in step 1, then take out the PR that blocks the head: the member of `head.members`
+that the head's failure, or its repair's findings, name.
+
+- Once the controller runs a revision with `gerat eject`
+  (https://github.com/TauCetiProject/TauCetiWorker/pull/1248 "feat: pull the member that blocks an
+  ordinary head"; `services/queue/release.sh status` shows the controller's revision), comment
+  `gerat eject` (or `bors eject`) on the blocking PR. It needs a repository admin. It ends the head
+  batch, the other members wait again with their approvals, and the PR's approval is withdrawn as
+  `r-` would withdraw it. Confirm it from the `head-pulled` journal entry and the input's state.
+- Until then, comment `gerat r-` (or `bors r-`) on the blocking PR. The controller may refuse it for
+  a member of a sealed batch (it answers that the PR is a member and journals `withdrawal-refused`,
+  why `sealed`); check the journal for which happened.
+
+Then report to Kim as in step 4: the PR, the batch and task, how long nothing landed, what was kept
+and where, the command you posted and whether it took effect, with the evidence above if it was
+refused.
 
 ## Infrastructure failures
 
