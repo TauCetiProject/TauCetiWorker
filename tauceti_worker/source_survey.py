@@ -42,7 +42,20 @@ class SourceSurvey(Survey):
 
     def rescope_roadmap(self) -> None:
         super().rescope_roadmap()
+        if self.inventory_fallback:
+            self.roadmap_backpressure = True
         self.next_auto_stage = None
+
+    @property
+    def inventory_fallback(self) -> bool:
+        """Whether this survey's listing is a last good copy standing in for a failed refresh."""
+        return getattr(self, "_inventory_fallback_age", None) is not None
+
+    @property
+    def own_open(self) -> int | None:
+        """Unknown (None) from a fallback listing: it may predate PRs this account opened since, so
+        it serves discovery for review and repair but never authoring admission."""
+        return None if self.inventory_fallback else super().own_open
 
     def authored(self, pr: PRInfo) -> bool:
         """PRs this account opened itself; authoring pressure counts only these."""
@@ -122,16 +135,18 @@ DISCOVERY_FAILURE_BACKOFF = 60
 DISCOVERY_STALE_LIMIT = 600
 
 
-def discovery_inventory(source, *, numbers=None):
+def discovery_inventory(source, *, numbers=None, fallback=None):
     """Share advisory discovery, leaving explicit targets and fresh reads direct.
 
-    A shared list can lag writes for DISCOVERY_TTL seconds after its completed fetch, and up to
-    DISCOVERY_STALE_LIMIT seconds while refreshes fail: a failed refresh answers with the last good
-    listing of that age, and for DISCOVERY_FAILURE_BACKOFF seconds the host's other workers answer
-    with it too instead of listing again. It never supplies a claim, review verdict or permission
-    to publish; dispatch still validates the selected PR through its source. Selected-state
-    corrections invalidate the qualified discovery generation. A source with `inventory`
-    refreshes the last stored listing, whatever its age, instead of listing again.
+    A shared list can lag writes for DISCOVERY_TTL seconds after its completed fetch. When a
+    refresh fails, no worker on the host lists again for DISCOVERY_FAILURE_BACKOFF seconds, and
+    until then the last good listing answers if it is at most DISCOVERY_STALE_LIMIT seconds old
+    and no write has invalidated it since; `fallback`, a dict, then receives its `age`. Such a
+    listing serves discovery only: the account's open-PR count from it is unknown. It never
+    supplies a claim, review verdict or permission to publish; dispatch still validates the
+    selected PR through its source. Selected-state corrections invalidate the qualified discovery
+    generation. A source with `inventory` refreshes the last stored listing, whatever its age or
+    generation, instead of listing again.
     """
     if getattr(source, "shared_inventory", False) is not True or numbers:
         return source.open_prs()
@@ -143,39 +158,30 @@ def discovery_inventory(source, *, numbers=None):
 
     def fetch():
         if inventory is not None:
-            value = inventory(source, transport.stored_shared(key, identity=identity))
-        else:
-            rows = source.open_prs(fresh=True)
-            value = None if rows is None else {"rows": rows}
-        # Only the worker whose listing failed starts the host's backoff; a write that merely
-        # invalidated a listing in flight is no reason to stop refreshing.
-        transport.note_unavailable(key, identity=identity, unavailable=value is None)
-        return value
+            return inventory(source, transport.stored_shared(key, identity=identity))
+        rows = source.open_prs(fresh=True)
+        return None if rows is None else {"rows": rows}
 
-    def read():
-        return transport.shared_read(
-            key,
-            fetch,
-            identity=identity,
-            ttl=DISCOVERY_TTL,
-            lock_timeout=300,
-            generation_scope=discovery_scope(source),
-            coalesce_failures=True,
-            # A full listing outlasts many writes; once stored, a refresh brings it up to date.
-            keep_base=True,
-        )
-
-    if transport.cache_only():
-        value = read()
-    else:
-        backing_off = transport.recently_unavailable(key, identity=identity, within=DISCOVERY_FAILURE_BACKOFF)
-        value = None if backing_off else read()
-        if value is None:
-            value = transport.stored_shared(key, identity=identity, max_age=DISCOVERY_STALE_LIMIT)
-            if not (isinstance(value, dict) and isinstance(value.get("rows"), list)):
-                return None
-            transport.note_cache_hit()  # A reused observation is never fresh.
-    return None if value is None else value["rows"]
+    observed = {}
+    value = transport.shared_read(
+        key,
+        fetch,
+        identity=identity,
+        ttl=DISCOVERY_TTL,
+        lock_timeout=300,
+        generation_scope=discovery_scope(source),
+        coalesce_failures=True,
+        # A full listing outlasts many writes; once stored, a refresh brings it up to date.
+        keep_base=True,
+        failure_backoff=DISCOVERY_FAILURE_BACKOFF,
+        stale_for=DISCOVERY_STALE_LIMIT,
+        fallback=observed,
+    )
+    if not (isinstance(value, dict) and isinstance(value.get("rows"), list)):
+        return None
+    if fallback is not None and "age" in observed:
+        fallback["age"] = observed["age"]
+    return value["rows"]
 
 
 def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count_all_roadmaps, umbrella=None):
@@ -201,7 +207,8 @@ def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count
     actor = source.authenticated_actor()
     if actor is None and getattr(source, "anonymous_discovery", False) is not True:
         return unavailable("authenticated_actor", source.last_failure)
-    raw = discovery_inventory(source, numbers=numbers)
+    fallback = {}
+    raw = discovery_inventory(source, numbers=numbers, fallback=fallback)
     if raw is None:
         return unavailable("open_prs", source.last_failure)
     try:
@@ -211,6 +218,7 @@ def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count
     if not source.binding_current():
         return unavailable("binding", source.last_failure)
     result.source_actor, result.me_login = actor, actor.login if actor else ""
+    result._inventory_fallback_age = fallback.get("age")
     if count_all_roadmaps:
         result._automatic_open_count = roadmap_open_count(
             [p for p in prs if not p.is_draft and result.authored(p)], "auto", skip

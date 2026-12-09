@@ -815,21 +815,91 @@ class SharedDiscovery(unittest.TestCase):
 
     def test_fresh_and_targeted_reads_still_list_while_the_host_backs_off(self):
         from tauceti_worker import github_transport as transport
+        from tauceti_worker.source_survey import DISCOVERY_TTL
+
+        later = time.time() + DISCOVERY_TTL + 1
+        self.assertEqual(self.read(), [dict(number=1)])
+        self.source.open_prs.side_effect = [None, [dict(number=3)], [dict(number=4)], None]
+        with patch("tauceti_worker.github_transport.time.time", return_value=later):
+            fallback = {}
+            self.assertEqual(self.read(fallback=fallback), [dict(number=1)], "the last good listing answers")
+            self.assertAlmostEqual(fallback["age"], DISCOVERY_TTL + 1, delta=1, msg="and says how old it is")
+            self.assertEqual(self.source.open_prs.call_count, 2)
+            with transport.read_context(fresh=True):
+                self.assertEqual(self.read(), [dict(number=3)], "a fresh read lists, backoff or not")
+            self.assertEqual(self.read(numbers={3}), [dict(number=4)], "and so does an explicit target")
+            with transport.read_context(fresh=True):
+                fallback = {}
+                self.assertIsNone(self.read(fallback=fallback), "and is never answered by a stale listing")
+                self.assertEqual(fallback, {})
+            self.assertEqual(self.read(), [dict(number=1)])
+        self.assertEqual(self.source.open_prs.call_count, 5)
+
+    def test_a_write_since_the_last_good_listing_refuses_it_as_a_fallback(self):
+        from tauceti_worker import github_transport as transport
         from tauceti_worker.source_identity import discovery_scope
 
         self.assertEqual(self.read(), [dict(number=1)])
         transport.invalidate_shared(discovery_scope(self.source))  # a write; the next read refreshes
-        self.source.open_prs.side_effect = [None, [dict(number=3)], [dict(number=4)], [dict(number=5)]]
-        self.assertEqual(self.read(), [dict(number=1)], "the failed refresh answers with the last good listing")
+        self.source.open_prs.side_effect = [None]
+        fallback = {}
+        self.assertIsNone(self.read(fallback=fallback), "pre-write rows never answer after a failed refresh")
+        self.assertEqual(fallback, {})
+        self.assertIsNone(self.read(), "nor while the host backs off")
         self.assertEqual(self.source.open_prs.call_count, 2)
-        with transport.read_context(fresh=True):
-            self.assertEqual(self.read(), [dict(number=3)], "a fresh read lists, backoff or not")
-        self.assertEqual(self.read(numbers={3}), [dict(number=4)], "and so does an explicit target")
-        with transport.read_context(fresh=True):
-            self.source.open_prs.side_effect = [None]
-            self.assertIsNone(self.read(), "and is never answered by a stale listing")
+
+    def test_a_listing_a_write_invalidated_in_flight_is_never_a_fallback(self):
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker.source_identity import discovery_scope
+        from tauceti_worker.source_survey import DISCOVERY_TTL
+
+        results = iter([{"rows": [dict(number=1)], "since": 1.0, "sweep": 1}, None])
+
+        def inventory(previous):
+            value = next(results)
+            if value is not None:
+                transport.invalidate_shared(discovery_scope(self.source))  # a write during the listing
+            return value
+
+        self.source = type("Source", (SimpleNamespace,), {"inventory": lambda _, previous: inventory(previous)})(
+            **vars(self.source)
+        )
+        self.assertEqual(self.read(), [dict(number=1)], "the caller still gets its own listing")
+        with patch("tauceti_worker.github_transport.time.time", return_value=time.time() + DISCOVERY_TTL + 1):
+            self.assertIsNone(self.read(), "but the stored base answers no one when the refresh fails")
+
+    def test_a_caller_arriving_after_a_failure_never_lists_again(self):
+        """A listing fails while one worker waits on the lock and another has not yet asked."""
+        import threading
+
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker.source_identity import discovery_scope
+
+        self.source.open_prs.side_effect = None
+        self.source.open_prs.return_value = [dict(number=1)]
         self.assertEqual(self.read(), [dict(number=1)])
-        self.assertEqual(self.source.open_prs.call_count, 5)
+        transport.invalidate_shared(discovery_scope(self.source))  # nothing current is stored
+        listing, release = threading.Event(), threading.Event()
+
+        def failing(**kwargs):
+            listing.set()
+            release.wait(10)
+            return None
+
+        self.source.open_prs.side_effect = failing
+        answers = {}
+        leader = threading.Thread(target=lambda: answers.setdefault("leader", self.read()))
+        leader.start()
+        self.assertTrue(listing.wait(10))  # the leader holds the inventory lock, listing
+        waiter = threading.Thread(target=lambda: answers.setdefault("waiter", self.read()))
+        waiter.start()
+        time.sleep(0.2)  # the waiter is blocked on the lock
+        release.set()
+        leader.join(10)
+        waiter.join(10)
+        answers["late"] = self.read()  # asks only after the failure was recorded
+        self.assertEqual(answers, dict(leader=None, waiter=None, late=None))
+        self.assertEqual(self.source.open_prs.call_count, 2, "only the leader listed")
 
     def concurrent(self, outcome="success"):
         context = multiprocessing.get_context("fork")

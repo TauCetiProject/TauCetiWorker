@@ -1663,6 +1663,59 @@ ci="one/project"
         self.assertEqual((authoring["count"], authoring["blocked"], authoring["complete"]), (10, True, False))
         self.assertTrue(observations[0][2].roadmap_backpressure)
 
+    def test_a_fallback_forgejo_listing_never_admits_authoring(self):
+        import time
+
+        from tauceti_worker.account_pressure import forgejo_open
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.source_survey import DISCOVERY_TTL
+        from tauceti_worker.work_units import NoEligibleWork, RoundOpts
+
+        self.source.shared_inventory = True
+        self.source.cache_namespace = "e" * 64
+        self.source.inventory_fields = tuple(self.row())
+        now, clock = time.time(), "tauceti_worker.github_transport.time.time"
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared-discovery")):
+            with patch(clock, return_value=now):
+                listed = self.native_survey([])  # the account had no open Forgejo PRs then
+            self.assertEqual(listed.own_open, 0)
+            with patch(clock, return_value=now + DISCOVERY_TTL + 1):
+                native = self.native_survey(None)  # the listing has expired and its refresh fails
+                with (
+                    patch("tauceti_worker.worker_sources.native_source", return_value=self.source),
+                    patch("tauceti_worker.worker_sources.source_config", return_value=self.cfg),
+                ):
+                    # A GitHub-only worker reading the account's Forgejo count gets unknown, not zero.
+                    self.assertIsNone(forgejo_open(self.cfg, []))
+        self.assertEqual(self.source.open_prs.call_count, 2)
+        # The last good listing still serves discovery, but its count is unknown.
+        self.assertFalse(native.github_failed)
+        self.assertEqual(native.open_prs, [])
+        self.assertTrue(native.inventory_fallback)
+        self.assertIsNone(native.own_open)
+        self.assertTrue(native.roadmap_backpressure)
+
+        native.max_open_prs = 10
+        worker = SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project"))
+        observations = [("forgejo", SimpleNamespace(gh=self.source, cfg=self.cfg), native)]
+        options = RoundOpts(only=["roadmap"], agent="auto", work_model="codex", sandbox_host=True, dry_run=True)
+        with (
+            patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": "forgejo"}),
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.account_pressure.github_open", return_value=9),
+            patch("tauceti_worker.runtime_status.report_runtime") as report,
+            patch("tauceti_worker.work_units.run_round", side_effect=AssertionError("authored")) as ordinary,
+            patch("tauceti_worker.multi_source.log") as logged,
+            self.assertRaises(NoEligibleWork),
+        ):
+            run_round(worker, options)  # 9 of 10 on GitHub; a stale zero on Forgejo must not admit one more
+        ordinary.assert_not_called()
+        self.assertIn("forgejo open-PR count unavailable", " ".join(str(c.args) for c in logged.call_args_list))
+        authoring = report.call_args.kwargs["authoring"]
+        self.assertEqual(authoring["sources"], {"github": 9})
+        self.assertEqual((authoring["blocked"], authoring["complete"]), (True, False))
+        self.assertTrue(native.roadmap_backpressure)
+
     def test_a_github_only_survey_counts_the_accounts_forgejo_prs(self):
         from tauceti_worker.account_pressure import count_account
 
