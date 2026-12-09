@@ -101,15 +101,21 @@ NOT_BUILT_DESCRIPTIONS = (
 # complete (an unreadable identity, scope or diff); a red bump validator or an oversized diff is a
 # verdict on the source.
 SCOPE_CHECK_DESCRIPTION = "build not run — see the scope check"
+# The generic "trusted scope/config checks did not complete" is not among them: the report step posts
+# it for any `INFRA` flag, including an empty diff or a file name the scope list cannot represent,
+# which every retry of the same tree would meet again.
 SCOPE_INCOMPLETE_DESCRIPTIONS = (
     "trusted scope guard did not complete",
-    "trusted scope/config checks did not complete",
     "could not measure the PR diff from local Git objects",
 )
 # The `build` description when the dot-notation lint could not run (its exit 2; a finding is exit 1
-# and reported as a failed source check). A queue batch builds on past it, so a log finding from that
-# build is still a source failure; without one, nothing judged the source.
+# and reported as a failed source check). A queue batch builds on past it, and the report step names
+# the lint ahead of a failed build or audit, so it is infrastructure only when the build job's
+# combined sandboxed outcome step concluded `success` and the log has no source finding.
 LINT_INCOMPLETE_DESCRIPTION = "dot-notation lint did not complete"
+CANDIDATE_OUTCOME_STEP = "Combine the sandboxed phase outcomes"
+# A `build` description that is a decided verdict on the source even though nothing was built.
+CONFIG_REJECTED_DESCRIPTION = "build not run — candidate Lake configuration failed trusted attestation"
 LOG_GRACE_SECONDS = 600  # publication grace for a completed run's bound verdicts and failed-build log
 # A source-candidate run's GitHub job and step phases are read at most this often while it runs, and
 # once more when it completes; observation itself stays on `polling_interval_seconds`. Only the head's
@@ -667,6 +673,16 @@ def publishing(phases: list[dict[str, Any]]) -> bool:
             return False
         started = started or phase.get("started_at") is not None
     return built and started
+
+
+def _sandboxed_build_succeeded(phases: Sequence[Any]) -> bool:
+    """The completed run's `sandboxed-build` job says its build, audits and lints all passed: the
+    combined outcome step concluded `success`. Unknown (no such phase recorded) is False."""
+    for phase in phases:
+        job, _, step = str(phase.name or "").partition(": ")
+        if job.split(" / ")[-1] == CANDIDATE_BUILD_JOB and step.startswith(CANDIDATE_OUTCOME_STEP):
+            return phase.status == "completed" and phase.detail == "success"
+    return False
 
 
 def _finalizer_finding(finding: dict[str, Any]) -> bool:
@@ -11407,22 +11423,40 @@ class Controller:
                 self._reasons.append(f"head {head['id']}: run {run.run_id} failed, waiting for its log")
                 self.store.update("ci_attempts", {"id": attempt["id"], "outcome": OUTCOME_PENDING}, **values)
                 return
+            scope = statuses["scope"]
+            see_scope = status.description.startswith(SCOPE_CHECK_DESCRIPTION)
+            if see_scope and not bound["scope"]:
+                # The report step posts `build` before `scope`: the verdict this one points at may not
+                # be published yet. Wait for it; a run that never publishes it delivered no verdict.
+                if now - values["run_completed_at"] < LOG_GRACE_SECONDS:
+                    self._reasons.append(f"head {head['id']}: run {run.run_id} failed, waiting for its scope status")
+                    self.store.update("ci_attempts", {"id": attempt["id"], "outcome": OUTCOME_PENDING}, **values)
+                    return
             # The finalizer's "did not complete" status says the build produced no verdict at all, and
             # the not-built descriptions say the build never ran for a reason outside the source.
-            scope = statuses["scope"]
             no_verdict = (
                 status.description.lower().startswith("infrastructure")
                 or status.description == INCOMPLETE_BUILD_DESCRIPTION
                 or status.description.startswith(NOT_BUILT_DESCRIPTIONS)
+                or (see_scope and not bound["scope"])
                 or (
-                    status.description.startswith(SCOPE_CHECK_DESCRIPTION)
+                    see_scope
                     and bound["scope"]
                     and scope.state != "success"
                     and scope.description.startswith(SCOPE_INCOMPLETE_DESCRIPTIONS)
                 )
-                or (status.description.startswith(LINT_INCOMPLETE_DESCRIPTION) and not source)
+                or (
+                    status.description.startswith(LINT_INCOMPLETE_DESCRIPTION)
+                    and not source
+                    and _sandboxed_build_succeeded(run.phases)
+                )
             )
-            if no_verdict or (infrastructure and not source):
+            # A bound scope rejection or a refused Lake configuration is a verdict on the source, even
+            # when the failed job's log could not be read.
+            decided = (
+                see_scope and bound["scope"] and scope.state != "success" and not no_verdict
+            ) or status.description.startswith(CONFIG_REJECTED_DESCRIPTION)
+            if no_verdict or (infrastructure and not source and not decided):
                 values.update(
                     outcome=OUTCOME_INFRASTRUCTURE, outcome_detail=f"infrastructure-failure: {status.description}"
                 )

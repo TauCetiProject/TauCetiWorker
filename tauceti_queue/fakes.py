@@ -247,8 +247,10 @@ class FakeGitHub:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.ci_policy: CIPolicy = always_pass
         # The statuses a `not-built` run's report step posts in place of the in-scope defaults,
-        # by context: `build` and, for "see the scope check", `scope`.
-        self.not_built_statuses: dict[str, tuple[str, str]] = {}
+        # by context: `build` and, for "see the scope check", `scope`; None posts no status for it.
+        self.not_built_statuses: dict[str, tuple[str, str] | None] = {}
+        # The job and step phases a `not-built` run reports when it completes.
+        self.not_built_phases: list[CandidatePhase] = []
         self.fail_next: dict[str, int] = {}
         self.lose_fast_forward_response = False
         # The review App's `merge eligibility` check runs by head SHA (REST-shaped records), and the
@@ -414,13 +416,15 @@ class FakeGitHub:
                     # The report step says the candidate was never built (`not_built_statuses`).
                     run.conclusion = "failure"
                     policy.update(self.not_built_statuses)
+                    run.phases.extend(self.not_built_phases)
                 elif run.verdict == "cancel":
                     run.conclusion = "cancelled"
                 elif run.verdict == "no-status":
                     run.conclusion = "failure"
                 if run.verdict in ("pass", "fail", "infrastructure", "scope-fail", "bump-guard-fail", "not-built"):
-                    for context, (state, description) in policy.items():
-                        post(context, state, description)
+                    for context, verdict in policy.items():
+                        if verdict is not None:
+                            post(context, *verdict)
                 completed.append(run)
             return completed
 
