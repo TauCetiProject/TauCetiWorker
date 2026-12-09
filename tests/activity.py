@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -697,9 +699,9 @@ class ActivityTests(unittest.TestCase):
                 dict(number=10 * p + i, state="open", title="t", closed_at=None, pull_request=dict(merged=False))
                 for i in range(2)
             ]
-            for p in (1, 2, 3)
+            for p in (1, 2, 3, 4)
         }
-        requests, failing = [], {2}
+        requests, failing = [], {3}
 
         def get(repo, path):
             requests.append(path)
@@ -722,16 +724,19 @@ class ActivityTests(unittest.TestCase):
         ):
             a.prepare(config, now=self.now + 1)
             listed = [p for p in requests if p.startswith("/issues")]
-            self.assertEqual(len(listed), 2)  # page 1, then page 2 fails
+            self.assertEqual(len(listed), 3)  # pages 1 and 2, then page 3 fails
             requests.clear()
             a.prepare(config, now=self.now + 2)
             listed = [p for p in requests if p.startswith("/issues")]
-            self.assertIn("page=2", listed[0])  # resumed, not restarted at page 1
+            # Resumed one page before the failed page, not restarted at page 1.
+            self.assertTrue(listed[0].endswith("page=2"), listed)
             self.assertFalse(any(p.endswith("page=1") for p in listed))
             requests.clear()
             a.prepare(config, now=self.now + 3 + activity_forgejo.INTERVAL)
             listed = [p for p in requests if p.startswith("/issues")]
-            self.assertIn("since=", listed[0])  # the backfill completed; incremental from its start
+            # The backfill completed; incremental passes start from when it began.
+            since = datetime.fromtimestamp(self.now + 1 - activity_forgejo.SLACK, UTC).isoformat()
+            self.assertIn(urllib.parse.urlencode({"since": since}), listed[0])
 
     def test_landed_forgejo_prs_record_lean_loc_and_review_passes_once(self):
         from tauceti_worker import activity_forgejo

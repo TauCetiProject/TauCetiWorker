@@ -63,14 +63,18 @@ def refresh(db, machine, now, errors, env):
     key = repo.key
     row = db.execute("SELECT value FROM meta WHERE key='forgejo_prs'").fetchone()
     state = json.loads(row[0]) if row else {}
+    if state.get("repo", key) != key:
+        state = {}  # a checkpoint of another repository says nothing about this one
+    state["repo"] = key
     # The backfill continues every pass until it completes; afterwards passes are spaced.
     if state.get("through") and now - state.get("attempted", 0) < INTERVAL:
         return
-    # A backfill pass resumes at the page where the previous one stopped (a failed or slow page, or
-    # the per-pass fetch deadline), so a host that cannot finish in one pass makes progress instead
-    # of rereading the whole PR index every pass. A new PR only pushes rows to later pages (reread,
-    # not skipped), and a row that moves because its PR changed is read by the first incremental
-    # pass, which starts from when the backfill began.
+    # A backfill pass resumes one page before the page where the previous one stopped (a failed or
+    # slow page, or the per-pass fetch deadline), so a host that cannot finish in one pass makes
+    # progress instead of rereading the whole PR index every pass. The listing is newest-created
+    # first: a new PR only pushes rows to later pages (reread, not skipped), and the page of overlap
+    # covers rows pulled earlier by up to a page of deleted PRs. A PR that changes during the
+    # backfill is read again by the first incremental pass, which starts from when it began.
     backfill = None if state.get("through") else state.setdefault("backfill", {"started": now, "page": 1})
     state["attempted"] = now
     db.execute("INSERT OR REPLACE INTO meta VALUES ('forgejo_prs',?)", (json.dumps(state),))
@@ -81,7 +85,7 @@ def refresh(db, machine, now, errors, env):
     stop = time.monotonic() + DEADLINE
     complete = True
     try:
-        for page in range(backfill["page"] if backfill else 1, 10_000):
+        for page in range(max(1, backfill["page"] - 1) if backfill else 1, 10_000):
             if backfill:
                 backfill["page"] = page
             rows = _get(repo, "/issues?" + urllib.parse.urlencode(dict(query, page=page)))
@@ -131,6 +135,8 @@ def refresh(db, machine, now, errors, env):
                 )
             if backfill and not complete:
                 break
+        else:
+            complete = False  # the page cap is not the end of the listing
     except (OSError, ValueError, KeyError, TypeError):
         errors.append("Forgejo PR observations unavailable; retaining last-known data")
         if backfill:  # keep the page reached, so the next pass resumes there
@@ -140,8 +146,11 @@ def refresh(db, machine, now, errors, env):
         db.execute("INSERT OR REPLACE INTO meta VALUES ('forgejo_prs',?)", (json.dumps(state),))
     if complete:
         # After a backfill, the incremental passes start from when it began, not when it ended.
-        state["through"] = state.pop("backfill")["started"] if backfill else now
+        started = state.pop("backfill")["started"] if backfill else now
+        state["through"] = started
         db.execute("INSERT OR REPLACE INTO meta VALUES ('forgejo_prs',?)", (json.dumps(state),))
+        if started != now:
+            return  # rows read in earlier passes are not current; the first incremental pass refreshes them
         # A complete listing since the last pass shows every other PR unchanged.
         db.execute(
             "UPDATE prs SET observed=?,checked=? WHERE repo=? AND landed IS NULL AND state IS NOT 'CLOSED'",
