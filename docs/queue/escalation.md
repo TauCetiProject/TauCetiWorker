@@ -147,8 +147,9 @@ emergency batch is one PR an admin forced to the front, so the controller now do
   alone.
 - **Crash loops keep the approval.** An event is the agent's judgement when it is a release as
   `agent_failed` whose error is not a worker exception (`<ExceptionClass>: <message>`, as batch
-  506's `KeyError: 'members'`, which the worker also reports as `agent_failed`), a timeout (also a
-  verification build that `exited 124`), or a delivery retry whose worktree is gone
+  506's `KeyError: 'members'`, which the worker also reports as `agent_failed`, or any
+  `<CamelCaseName>: ...` such as `SandboxUnavailable`), a timeout (also a verification build killed
+  at its limit, exit 124), or a delivery retry whose worktree is gone
   (`STALLED_HEAD_CRASH`, matched on the `released` journal entry), or a result rejected for its own
   content. A claim that submitted a rejected result and was then given back as a crash counts as a
   crash; one whose lease expired after the rejection is still the agent's judgement. Every other counted event is a crash or infrastructure event: another release reason
@@ -162,7 +163,10 @@ emergency batch is one PR an admin forced to the front, so the controller now do
   ejected while it is about to land (a pending promotion, or a passed attempt for its exact tip on a
   base that is still `main`; a pass whose promotion `main` refused no longer counts).
   A speculative repair that runs alongside the head's own staging run (a parallel check or a
-  predicted repair) is never counted: staging still decides.
+  predicted repair) is never counted: staging still decides; once staging's failure turns it into
+  the repair, only its claims after that verdict count. Evidence against an earlier `main` (a repair
+  of a head whose base `main` has left, a rebase conflict onto an earlier `main`) is not acted on:
+  the head is rebased first.
 - **What.** As `gerat emergency-`: the emergency batch ends (`emergency-ended`, cause `stalled`), its
   member goes back where it was, and its tasks, claims and runs are retired. Then as `gerat r-`,
   unless the stall held a crash (above): the PR's approval is withdrawn (input `cancelled`, reason `unapproved`, actor
@@ -174,7 +178,10 @@ emergency batch is one PR an admin forced to the front, so the controller now do
 - **Record.** The ejection is written to `state:stalled_head_eject` and journaled
   (`stalled-head-eject`) before any step, so a pass cut short is finished by the next one, before
   that pass places any waiting PR. The withdrawal applies only to the input the record names: a PR
-  approved again in between keeps its new approval. Then one
+  approved again in between keeps its new approval. A record whose batch landed, or was rebuilt at
+  another version, before it was finished is closed without acting (`stalled-head-eject-abandoned`),
+  and a withdrawal the controller refuses (a Forgejo PR while native admission is off) is reported,
+  not retried. Then one
   escalation `stalled-head-ejected` (a status alert for `escalation_alert_seconds` and a direct
   message to the operator, naming the batch, task, rule, release reasons and kept refs), one comment
   on the PR, and the counter `stalled_head_ejections`.

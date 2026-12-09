@@ -4200,6 +4200,10 @@ def _run_task(
                     detail = "The worker's verification of the chain failed:\n" + repair_audit.format_findings(
                         verification["diagnostics"]
                     )
+                    if (verification.get("build") or {}).get("rc") == 124:
+                        # Killed at its time limit: the queue's stalled-head rule reads this release as a
+                        # timeout, not the agent's judgement (`controller.STALLED_HEAD_CRASH`).
+                        detail = "The worker's verification build timed out (exit 124).\n" + detail
                     state.write("verification_failed", attempt=attempt, tip=tip, detail=detail)
                     hits = additive_findings(outcome.get("additive"), verification["diagnostics"])
                     if hits:
@@ -4348,7 +4352,9 @@ def _run_task(
                     what="result",
                 )
             except EndpointMissing as error:
-                return release_task(cfg, client, task, state, "agent_failed", str(error), outcome, lease)
+                return release_task(
+                    cfg, client, task, state, "agent_failed", f"EndpointMissing: {error}", outcome, lease
+                )
             except ClaimRefused as error:
                 return discard(f"result refused: {error}")
             except ServiceError as error:

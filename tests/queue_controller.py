@@ -5933,6 +5933,12 @@ class SprintMode(ControllerCase):
             self.controller.set_setting("sprint_label", " grh", "operator")
 
 
+def controller_error(code, detail):
+    from tauceti_queue.controller import ControllerError
+
+    return ControllerError(code, detail)
+
+
 class StalledEmergencyHead(ControllerCase):
     """An emergency head whose repair only gives its task back is ejected as `gerat emergency-` and
     `gerat r-` would eject it (docs/queue/escalation.md, "Ejecting a stalled emergency head"). Batch
@@ -6120,17 +6126,75 @@ class StalledEmergencyHead(ControllerCase):
         self.assertIsNone(self.controller._state("stalled_head_eject"))
         self.assertEqual(len(self.controller.store.journal_entries("emergency-ended")), 1)
 
-    def test_a_pass_on_a_base_main_has_left_does_not_hold_the_ejection(self):
+    def test_a_refused_promotion_does_not_hold_the_ejection(self):
         # A pass whose promotion `main` refused (`parent-changed`, then a rebase conflict at the same
-        # version) can never land, so it does not keep a stalled head in place.
+        # version) is never promoted again, so it does not keep a stalled head in place.
         for _ in range(6):
             self.release()
-        attempt = self.controller._current_attempt(self.controller._head())
+        head = self.controller._head()
+        attempt = self.controller._current_attempt(head)
         self.controller.store.update("ci_attempts", {"id": attempt["id"]}, outcome="pass")
-        self.assertTrue(self.controller._stalled_head_landing(self.controller._head()))
-        self.repo.advance_main({"Z.lean": "z\n"})
+        self.assertTrue(self.controller._stalled_head_landing(head))
+        with self.controller.store.transaction():
+            self.controller._enqueue("promote", f"promote:{head['id']}:{head['version']}:{head['tip']}", {})
+        self.assertTrue(self.controller._stalled_head_landing(head), "a pending promotion")
+        self.controller.store.update("outbox", {"kind": "promote"}, state="done")
+        self.assertFalse(self.controller._stalled_head_landing(head))
+        self.controller._canonical = "f" * 40
+        self.assertFalse(self.controller._stalled_head_landing(head), "verified on a base `main` has left")
+
+    def test_evidence_against_an_earlier_main_waits_for_the_rebase(self):
+        for _ in range(6):
+            self.release()
+        head = self.controller._head()
+        self.assertIsNotNone(self.controller._stalled_head(head, self.clock()))
+        self.controller._canonical = "f" * 40
+        self.assertIsNone(self.controller._stalled_head(head, self.clock()))
+
+    def test_speculative_claims_before_the_staging_verdict_do_not_count(self):
+        for _ in range(6):
+            task = self.release()
+        row = self.controller.store.row("tasks", {"id": task.task_id})
+        turned = [*json.loads(row["diagnostics"]), {"kind": "parallel_check", "was_proactive": True}]
+        self.controller.store.update("tasks", {"id": task.task_id}, diagnostics=json.dumps(turned))
+        attempt = self.controller._current_attempt(self.controller._head())
+        self.controller.store.update("ci_attempts", {"id": attempt["id"]}, run_completed_at=self.clock())
+        self.controller.tick()
+        self.assertEqual(self.ejections(), [], "every release came before the verdict")
+        self.clock.advance(1)
+        for _ in range(6):
+            self.release()
         self.controller.tick()
         self.assertEqual(len(self.ejections()), 1)
+
+    def test_an_ejection_overtaken_by_a_rebuild_is_abandoned(self):
+        for _ in range(6):
+            self.release()
+        with mock.patch.object(self.controller, "_end_emergency", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.controller.tick()
+        self.controller.store.update("batches", {"id": self.emergency["id"]}, version=self.emergency["version"] + 1)
+        with mock.patch.object(self.controller, "_reconcile_head"):
+            self.controller.tick()
+        self.assertIsNone(self.controller._state("stalled_head_eject"))
+        [abandoned] = self.controller.store.journal_entries("stalled-head-eject-abandoned")
+        self.assertEqual(abandoned["detail"]["reason"], "rebuilt")
+        self.assertEqual(self.controller.store.row("batches", {"id": self.emergency["id"]})["state"], "head")
+        self.assertNotEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+
+    def test_a_withdrawal_the_controller_refuses_is_reported_not_retried(self):
+        for _ in range(6):
+            self.release()
+        error = controller_error("forgejo-inert", "native queue admission is not enabled")
+        with mock.patch.object(self.controller, "_withdraw", side_effect=error):
+            self.controller.tick()
+        self.assertIsNone(self.controller._state("stalled_head_eject"))
+        [escalated] = [
+            e
+            for e in self.controller.store.journal_entries("escalated")
+            if e["detail"]["action"] == "stalled-head-ejected"
+        ]
+        self.assertIn("could not be withdrawn (forgejo-inert)", escalated["detail"]["detail"])
 
     def test_a_pass_on_the_current_main_holds_the_ejection(self):
         for _ in range(6):
@@ -6172,10 +6236,22 @@ class StalledEmergencyHead(ControllerCase):
     def test_a_verification_timeout_or_lost_worktree_keeps_the_approval(self):
         from tauceti_queue import controller as controller_module
 
-        for error in ("lake build --iofail exited 124:\n...", "delivery retry: the worktree is gone"):
+        for error in (
+            "lake build --iofail exited 124:\n...",
+            "The worker's verification build timed out (exit 124).\nThe worker's verification of the chain failed:",
+            "delivery retry: the worktree is gone",
+            "SandboxUnavailable: bwrap could not start",
+            "EndpointMissing: /tasks/7/submit",
+        ):
             with self.subTest(error=error):
                 self.assertTrue(controller_module.STALLED_HEAD_CRASH.search(error))
-        self.assertFalse(controller_module.STALLED_HEAD_CRASH.search("the repair would remove a theorem"))
+        for judgement in (
+            "the repair would remove a theorem",
+            "The worker's verification of the chain failed:\nTauCeti/A.lean:1:0: error: x",
+            "TauCetiProject/TauCeti#101: the conflict stays unresolved",
+        ):
+            with self.subTest(judgement=judgement):
+                self.assertFalse(controller_module.STALLED_HEAD_CRASH.search(judgement))
 
     def test_a_resumed_ejection_does_not_withdraw_a_newer_approval(self):
         for _ in range(6):
