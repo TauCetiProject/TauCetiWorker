@@ -315,22 +315,50 @@ class QueryPlans(unittest.TestCase):
 
 
 class UnusualMemberRows(unittest.TestCase):
-    def test_a_member_whose_input_id_is_no_integer_reports_no_input(self):
+    """Member rows whose input the feeds cannot or must not read report no input, as before."""
+
+    def setUp(self):
         from tauceti_queue import fakes
 
-        with tempfile.TemporaryDirectory() as tmp:
-            controller, github, _repo, _clock = fakes.make_controller(tmp)
-            self.addCleanup(controller.store.close)
-            head = github.create_pr(101, {"A.lean": "a\n"})
-            controller.approve(TAUCETI, 101, head, "reviewer")
-            controller.tick()
-            member = controller.store.row("members", {"number": 101})
-            controller.store.update("members", {"id": member["id"]}, input_id="not-a-number")
-            before = documents(FullReadSource, controller)
-            after = documents(feeds.ControllerFeedSource, controller)
-            self.assertEqual(after, before)
-            admissions = json.loads(after["candidates"])["admissions"]
-            self.assertEqual([a["snapshot"]["reviewer"] for a in admissions], [""])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.controller, github, _repo, _clock = fakes.make_controller(tmp.name)
+        self.addCleanup(self.controller.store.close)
+        head = github.create_pr(101, {"A.lean": "a\n"})
+        self.controller.approve(TAUCETI, 101, head, "reviewer")
+        self.controller.tick()
+        self.member = self.controller.store.row("members", {"number": 101})
+
+    def assert_reports_no_input(self):
+        before = documents(FullReadSource, self.controller)
+        after = documents(feeds.ControllerFeedSource, self.controller)
+        self.assertEqual(after, before)
+        admissions = json.loads(after["candidates"])["admissions"]
+        self.assertEqual([a["snapshot"]["reviewer"] for a in admissions], [""])
+
+    def test_an_input_id_that_is_no_rowid_names_no_input(self):
+        # SQLite keeps each of these as text or REAL in the INTEGER column.
+        for value in ("not-a-number", 1.5, 1e20, "99999999999999999999", float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                self.controller.store.update("members", {"id": self.member["id"]}, input_id=value)
+                self.assertNotIsInstance(
+                    self.controller.store.row("members", {"id": self.member["id"]})["input_id"], int
+                )
+                self.assert_reports_no_input()
+
+    def test_another_repositorys_input_is_never_read(self):
+        foreign = self.controller.store.insert(
+            "inputs",
+            repository="other/repo",
+            number=7,
+            source_identity="{not json",
+            head_sha="e" * 40,
+            reviewer="someone",
+            state="inserted",
+            approved_at=1.0,
+        )
+        self.controller.store.update("members", {"id": self.member["id"]}, input_id=foreign)
+        self.assert_reports_no_input()
 
 
 class Benchmark:

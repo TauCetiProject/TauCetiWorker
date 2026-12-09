@@ -632,14 +632,10 @@ INPUT_CHUNK = 500
 
 
 def _ids(values) -> list[int]:
-    """The distinct integer ids among `values`, sorted; a value that is no integer names no row."""
-    out = set()
-    for value in values:
-        try:
-            out.add(int(value))
-        except (TypeError, ValueError):
-            continue
-    return sorted(out)
+    """The distinct ids among `values` that SQLite can hold as a rowid, sorted. Anything else (text,
+    a fraction, a number past int64 or infinity, which SQLite keeps as text or REAL in an INTEGER
+    column) names no row, as it named none in the dictionary lookups this replaces."""
+    return sorted({value for value in values if type(value) is int and -(2**63) <= value < 2**63})
 
 
 def _micro(seconds) -> int:
@@ -696,14 +692,16 @@ class ControllerFeedSource:
     def _by_id(self, table: str, ids: list[int]) -> dict[int, dict]:
         """This repository's rows of `table` with `ids`, `INPUT_CHUNK` ids per statement.
 
-        The statement names only the ids, so SQLite looks each one up by its primary key; with the
-        repository in it too, an unanalyzed ledger plans a scan of the repository's `inputs_state`
-        index range (every input) for each chunk. The repository is checked here instead."""
+        `NOT INDEXED` makes SQLite look each id up by its primary key: left to plan the repository
+        and the ids together, an unanalyzed ledger scans the repository's `inputs_state` index range
+        (every input) for each chunk. The repository stays in the statement, so another repository's
+        row is never read, nor its `source_identity` decoded."""
         found = {}
         for start in range(0, len(ids), INPUT_CHUNK):
-            for row in self.store.rows(table, {"id": ids[start : start + INPUT_CHUNK]}):
-                if row["repository"] == self.controller.repository:
-                    found[row["id"]] = row
+            chunk = ids[start : start + INPUT_CHUNK]
+            marks = ", ".join("?" for _ in chunk)
+            sql = f"SELECT * FROM {table} NOT INDEXED WHERE repository = ? AND id IN ({marks})"
+            found.update((row["id"], row) for row in self.store.query(sql, (self.controller.repository, *chunk)))
         return found
 
     def _load_inputs(self, ids, inputs: dict[int, dict | None]) -> dict[int, dict | None]:
@@ -957,7 +955,7 @@ class ControllerFeedSource:
         else:
             rows = self.store.rows("ci_attempts", where, order="id DESC", limit=CANDIDATE_LIMIT)
         batches = self._batches(a["batch_id"] for a in rows)
-        promotions = self._promotions() if promoted else {}
+        promotions = self._promotions() if promoted and rows else {}
         out = []
         for attempt in rows:
             batch = batches.get(attempt["batch_id"])

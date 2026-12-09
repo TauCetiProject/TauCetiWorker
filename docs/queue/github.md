@@ -357,8 +357,8 @@ implements `FeedSource`, else `ControllerFeedSource`, which reads the controller
 admission is one member row with its input's approval evidence.
 
 `ControllerFeedSource` reads only the records it reports: the inputs and batches of the members in
-the documents, by primary key (`WHERE id IN (...)`, 500 ids per statement, the repository checked in
-Python so that SQLite never plans a scan of the `inputs_state` index instead), and, for
+the documents, by primary key (`NOT INDEXED WHERE repository = ? AND id IN (...)`, 500 ids per
+statement, so that SQLite never plans a scan of the `inputs_state` index instead), and, for
 `scope_approvals`, the inputs in the states it reports; never the ledger's whole input history.
 `tests/queue_feed_scale.py --benchmark` times the feeds over a 40,000-input ledger.
 
