@@ -222,6 +222,25 @@ url = "https://private.invalid"
         self.controller.store.update("tasks", {"id": task_id}, state="superseded")
         self.assertNotIn("claim_history", next(t for t in self.export()["tasks"] if t["id"] == str(task_id)))
 
+    def test_recent_releases_are_newest_released_first(self):
+        # Releases are ordered by release time, not by claim id, and a long worker-supplied reason is
+        # replaced inside SQLite before it reaches the projection.
+        self.github.admins.add("admin-worker")
+        self.controller.set_setting("claim_ttl_seconds", 3600, "test")
+        batch = self.controller._head()
+        task_id = self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        for reason in ("agent_failed", "x" * 100_000, "expired"):
+            claim = self.controller.claim_task("fixture", "admin-worker")
+            self.clock.advance(600)
+            self.controller.release_task(task_id, claim.claim_token, reason, "")
+            self.clock.advance(60)
+        first = min(r["id"] for r in self.controller.store.rows("claims", {"task_id": task_id}))
+        self.controller.store.update("claims", {"id": first}, released_at=self.clock() + 30)
+        self.clock.advance(60)
+        history = next(t for t in self.export()["tasks"] if t["id"] == str(task_id))["claim_history"]
+        self.assertEqual([r["reason"] for r in history["recent_releases"]], ["agent_failed", "expired", "other"])
+        self.assertEqual(history["releases_since_submission"], 3)
+
     def test_legacy_task_counters_are_unknown_not_zero(self):
         self.controller.store.execute("ALTER TABLE tasks DROP COLUMN claims")
         batch = self.controller._head()

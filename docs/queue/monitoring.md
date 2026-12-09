@@ -127,7 +127,7 @@ worktree build log while the checkpoint is `artifacts_ready`; the completed copy
 the task logs is not required. The final Lake job summary supplies the last numeric
 count, without treating a successful local build as a staging verdict.
 
-Open task attempts. Each open task record (at most 100 tasks) carries `claim_history`: the
+Open task attempts. Each open task record on a published batch (at most 100 tasks) carries `claim_history`: the
 task's claim and submission counts (`null` on a ledger without those columns), the time of its
 newest submission, `releases_since_submission` (releases since that submission, or since the task
 opened, other than `submitted` and `repair-checkpoint`) and its five newest releases, each with its
@@ -139,9 +139,12 @@ public pages `https://ci-data.taucetiproject.org/queue/pr/<number>` and
 `https://ci-data.taucetiproject.org/queue/head` (TauCetiCI `services/live-ci/src/queue-pr.ts`)
 show each open task on the head (and on the PR's batches) as working, looping (three or more
 releases since the last submission) or waiting for a worker, from these fields and the batch's
-latest staging attempt. Building it costs the sidecar two indexed reads per snapshot, the open
-tasks' released claims (by `claims_batch`) and their newest submission (by `submissions_task`);
-the controller's HTTP server is not involved and the pages read no more objects than before.
+latest staging attempt. Building it costs the sidecar three read-only queries per snapshot over
+the open tasks of published batches: their newest submission (by `submissions_task`), and, over
+their released claims (by `claims_batch`), the count since that submission and the five newest
+releases by release time. SQLite does the counting, ordering, limit and reason replacement, so a
+long release history or a long reason text never reaches the sidecar's memory. The controller's
+HTTP server is not involved and the pages read no more objects than before.
 
 Worker liveness is distinct from task progress. Busy workers may not rewrite
 worker.json until a long task finishes. On Linux the sidecar can instead verify

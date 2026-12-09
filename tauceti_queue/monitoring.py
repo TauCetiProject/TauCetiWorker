@@ -491,19 +491,46 @@ class TaskObservations:
 def claim_history(rows, tasks):
     """Each open task's claims, submissions and newest releases, for telling a working repair from a
     looping one. Two indexed reads per snapshot, both bounded to the open tasks' batches: the
-    claims (`claims_batch`) and the newest submission time (`submissions_task`). Claim tokens,
-    workers' release errors and submission reasons stay private."""
+    released claims (`claims_batch`) and the newest submission time (`submissions_task`). SQLite
+    counts the releases and keeps each task's newest RECENT_RELEASES, with a reason outside
+    RELEASE_REASONS already replaced by "other", so a long history or a long worker-supplied reason
+    never reaches Python. Claim tokens, workers' release errors and submission reasons stay private."""
     open_tasks = [t for t in tasks if t["state"] == "open"][:HISTORY_TASKS]
     if not open_tasks:
         return {}
     ids = [t["id"] for t in open_tasks]
     batches = sorted({t["batch_id"] for t in open_tasks})
     marks = ",".join("?" * len(ids))
-    released = rows(
-        "SELECT task_id,created_at,released_at,release_reason FROM claims WHERE batch_id IN ("
-        + ",".join("?" * len(batches))
-        + f") AND released_at IS NOT NULL AND task_id IN ({marks}) ORDER BY id DESC",
-        (*batches, *ids),
+    batch_marks = ",".join("?" * len(batches))
+    reasons = sorted(RELEASE_REASONS)
+    delivered = sorted(DELIVERED)
+    # Released claims of the open tasks, each with its task's lower bound: the newest submission,
+    # else the task's opening. A release after that bound that delivered nothing counts.
+    scope = (
+        "SELECT c.id,c.task_id,c.created_at,c.released_at,c.release_reason,"
+        "COALESCE(s.at,t.created_at) since FROM claims c JOIN tasks t ON t.id=c.task_id "
+        f"LEFT JOIN (SELECT task_id,MAX(created_at) at FROM submissions WHERE task_id IN ({marks}) "
+        "GROUP BY task_id) s ON s.task_id=c.task_id "
+        f"WHERE c.batch_id IN ({batch_marks}) AND c.released_at IS NOT NULL AND c.task_id IN ({marks})"
+    )
+    params = (*ids, *batches, *ids)
+    counted = rows(
+        "SELECT task_id,SUM(CASE WHEN released_at>since AND COALESCE(release_reason,'') NOT IN ("
+        + ",".join("?" * len(delivered))
+        + ")THEN 1 ELSE 0 END) since_count FROM ("
+        + scope
+        + ") GROUP BY task_id",
+        (*delivered, *params),
+    )
+    recent = rows(
+        "SELECT task_id,created_at,released_at,reason FROM (SELECT task_id,created_at,released_at,"
+        "CASE WHEN release_reason IN ("
+        + ",".join("?" * len(reasons))
+        + ") THEN release_reason ELSE 'other' END reason,"
+        "ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY released_at DESC,id DESC) n FROM ("
+        + scope
+        + ")) WHERE n<=? ORDER BY task_id,n",
+        (*reasons, *params, RECENT_RELEASES),
     )
     submitted = {
         r["task_id"]: r["at"]
@@ -511,28 +538,22 @@ def claim_history(rows, tasks):
             f"SELECT task_id,MAX(created_at) at FROM submissions WHERE task_id IN ({marks}) GROUP BY task_id", ids
         )
     }
+    since = {r["task_id"]: r["since_count"] for r in counted}
     by_task = {}
-    for row in released:
+    for row in recent:
         by_task.setdefault(row["task_id"], []).append(row)
     result = {}
     for task in open_tasks:
-        mine = by_task.get(task["id"], [])
-        last = submitted.get(task["id"])
         result[task["id"]] = {
             "claims": task["claims"],
             "submissions": task["submissions"],
-            "last_submission_at": iso(last),
-            # Releases since the newest submission that delivered nothing: a looping repair's count.
-            "releases_since_submission": sum(
-                1 for r in mine if r["release_reason"] not in DELIVERED and (last is None or r["released_at"] > last)
-            ),
+            "last_submission_at": iso(submitted.get(task["id"])),
+            # Releases since the newest submission (or the task's opening) that delivered nothing:
+            # a looping repair's count.
+            "releases_since_submission": int(since.get(task["id"]) or 0),
             "recent_releases": [
-                {
-                    "reason": r["release_reason"] if r["release_reason"] in RELEASE_REASONS else "other",
-                    "claimed_at": iso(r["created_at"]),
-                    "released_at": iso(r["released_at"]),
-                }
-                for r in mine[:RECENT_RELEASES]
+                {"reason": r["reason"], "claimed_at": iso(r["created_at"]), "released_at": iso(r["released_at"])}
+                for r in by_task.get(task["id"], [])
             ],
         }
     return result
@@ -666,7 +687,9 @@ def project(
             "SELECT batch_id,task_id,operation,worker,created_at,expires_at,token FROM claims "
             "WHERE released_at IS NULL ORDER BY id DESC LIMIT 1001"
         )
-        history = claim_history(rows, tasks)
+        # Only tasks on a published batch, so the cap is spent on tasks the snapshot carries.
+        published = {b["id"] for b in batches}
+        history = claim_history(rows, [t for t in tasks[:LIMIT] if t["batch_id"] in published])
         events = rows("SELECT id,at,kind,batch_id FROM journal ORDER BY id DESC LIMIT 3001")
         observed_repositories = {
             r["repository"]
