@@ -66,6 +66,12 @@ def refresh(db, machine, now, errors, env):
     # The backfill continues every pass until it completes; afterwards passes are spaced.
     if state.get("through") and now - state.get("attempted", 0) < INTERVAL:
         return
+    # A backfill pass resumes at the page where the previous one stopped (a failed or slow page, or
+    # the per-pass fetch deadline), so a host that cannot finish in one pass makes progress instead
+    # of rereading the whole PR index every pass. A new PR only pushes rows to later pages (reread,
+    # not skipped), and a row that moves because its PR changed is read by the first incremental
+    # pass, which starts from when the backfill began.
+    backfill = None if state.get("through") else state.setdefault("backfill", {"started": now, "page": 1})
     state["attempted"] = now
     db.execute("INSERT OR REPLACE INTO meta VALUES ('forgejo_prs',?)", (json.dumps(state),))
     db.execute("CREATE TABLE IF NOT EXISTS forgejo_prs(repo TEXT,number INTEGER,worker TEXT,PRIMARY KEY(repo,number))")
@@ -75,7 +81,9 @@ def refresh(db, machine, now, errors, env):
     stop = time.monotonic() + DEADLINE
     complete = True
     try:
-        for page in range(1, 10_000):
+        for page in range(backfill["page"] if backfill else 1, 10_000):
+            if backfill:
+                backfill["page"] = page
             rows = _get(repo, "/issues?" + urllib.parse.urlencode(dict(query, page=page)))
             if not rows:
                 break
@@ -85,6 +93,8 @@ def refresh(db, machine, now, errors, env):
                 if owner is None:
                     if time.monotonic() > stop:
                         complete = False
+                        if backfill:
+                            break  # the next pass resumes at this page
                         continue
                     pull = _get(repo, f"/pulls/{number}")
                     # A landed PR's deleted branch survives only in the head label.
@@ -119,11 +129,18 @@ def refresh(db, machine, now, errors, env):
                         number,
                     ),
                 )
+            if backfill and not complete:
+                break
     except (OSError, ValueError, KeyError, TypeError):
         errors.append("Forgejo PR observations unavailable; retaining last-known data")
+        if backfill:  # keep the page reached, so the next pass resumes there
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('forgejo_prs',?)", (json.dumps(state),))
         return
+    if backfill and not complete:
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('forgejo_prs',?)", (json.dumps(state),))
     if complete:
-        state["through"] = now
+        # After a backfill, the incremental passes start from when it began, not when it ended.
+        state["through"] = state.pop("backfill")["started"] if backfill else now
         db.execute("INSERT OR REPLACE INTO meta VALUES ('forgejo_prs',?)", (json.dumps(state),))
         # A complete listing since the last pass shows every other PR unchanged.
         db.execute(

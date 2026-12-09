@@ -686,6 +686,53 @@ class ActivityTests(unittest.TestCase):
                 self.assertEqual([p for p in requests if p.startswith("/pulls/")], [])
                 self.assertIn("since=", requests[0])
 
+    def test_an_interrupted_forgejo_backfill_resumes_at_its_page(self):
+        from tauceti_worker import activity_forgejo
+
+        machine = "11e2756f00000000"
+        config = Path(self.tmp.name) / "workers.toml"
+        config.write_text('version = 1\n[[workers]]\nid = "w"\nforgejo = true\nnew_pr_forge = "forgejo"\n')
+        pages = {
+            p: [
+                dict(number=10 * p + i, state="open", title="t", closed_at=None, pull_request=dict(merged=False))
+                for i in range(2)
+            ]
+            for p in (1, 2, 3)
+        }
+        requests, failing = [], {2}
+
+        def get(repo, path):
+            requests.append(path)
+            if path.startswith("/issues"):
+                page = int(path.rsplit("page=", 1)[1].split("&")[0])
+                if page in failing:
+                    failing.discard(page)
+                    raise OSError("slow page")
+                return pages.get(page, [])
+            number = int(path.rsplit("/", 1)[1])
+            return dict(
+                number=number, created_at="2026-12-01T00:00:00Z", head=dict(label=f"x-{number}", ref="r", sha="")
+            )
+
+        with (
+            patch.dict(os.environ, {"TAUCETI_FLEET_MACHINE_ID": machine}),
+            patch.object(activity_forgejo, "_get", side_effect=get),
+            patch.object(a, "observe", return_value=None),
+            patch.object(activity_forgejo, "measure"),
+        ):
+            a.prepare(config, now=self.now + 1)
+            listed = [p for p in requests if p.startswith("/issues")]
+            self.assertEqual(len(listed), 2)  # page 1, then page 2 fails
+            requests.clear()
+            a.prepare(config, now=self.now + 2)
+            listed = [p for p in requests if p.startswith("/issues")]
+            self.assertIn("page=2", listed[0])  # resumed, not restarted at page 1
+            self.assertFalse(any(p.endswith("page=1") for p in listed))
+            requests.clear()
+            a.prepare(config, now=self.now + 3 + activity_forgejo.INTERVAL)
+            listed = [p for p in requests if p.startswith("/issues")]
+            self.assertIn("since=", listed[0])  # the backfill completed; incremental from its start
+
     def test_landed_forgejo_prs_record_lean_loc_and_review_passes_once(self):
         from tauceti_worker import activity_forgejo
 
