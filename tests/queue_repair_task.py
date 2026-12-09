@@ -442,6 +442,11 @@ elif mode == "drop-member":
 elif mode == "sleep":
     time.sleep(float(os.environ.get("STUB_SLEEP", "30")))
     finish()
+elif mode == "killed":
+    # Some work, then the process is killed (an OOM kill, say): no provider error, no result.
+    import signal
+    print(json.dumps({"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "command": "ls", "exit_code": 0}} if agent == "codex" else {"type": "assistant", "session_id": session, "message": {"id": "m0", "model": "claude-opus-5-5", "usage": {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}), flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
 elif mode == "529":
     print("API Error: 529 Overloaded", flush=True)
     sys.exit(1)
@@ -1936,6 +1941,20 @@ class RebaseArtifacts(Fixture):
             )
         )
         self.assertEqual([c["source_pr"] for c in outcome["conflicts"]], [f"{PROJECT}#2"])
+
+    def test_a_killed_agent_is_released_as_a_crash_not_a_judgement(self):
+        """The queue's stalled-head rule reads an unresolved conflict as the agent's judgement unless the
+        release says the agent did not finish normally."""
+        from tauceti_queue import controller as controller_module
+
+        os.environ["STUB_AGENT_MODE"] = "killed"
+        cfg = self.config()
+        repair_task.claim_and_run(cfg, self.client(cfg))
+        [release] = self.service.releases
+        self.assertEqual(release["reason"], "agent_failed", release)
+        self.assertIn("the conflict stays unresolved", release["error"])
+        self.assertRegex(release["error"], r"^the repair agent did not finish normally \(exit (-9|137)\); ")
+        self.assertTrue(controller_module.STALLED_HEAD_CRASH.search(release["error"]))
 
     def test_the_agent_cannot_replay_or_move_history(self):
         """The agent commits its resolution, cherry-picks the next member and moves HEAD: the worker

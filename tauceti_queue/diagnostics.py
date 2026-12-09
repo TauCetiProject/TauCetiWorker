@@ -177,7 +177,8 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
         if line.startswith(MEMBER_POLICY_REJECTED):
             finding = member_policy_finding(line[len(MEMBER_POLICY_REJECTED) :])
             if finding is not None:
-                located.setdefault(("policy", finding["member_head"], finding["source_pr"]), finding)
+                key = ("policy", finding["member_head"], finding["source_pr"], finding.get("source_forge") or "")
+                located.setdefault(key, finding)
             continue
         if line.startswith(ENV_LOCATIONS):
             for finding in environment_findings(line[len(ENV_LOCATIONS) :]):

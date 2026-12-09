@@ -141,6 +141,22 @@ class Storage(unittest.TestCase):
         self.assertEqual(result["deferred"], ["shared-cache-inventory"])
         self.assertFalse(old.exists())
 
+    def test_an_expired_entry_reused_before_its_lock_is_taken_is_kept(self):
+        old = self.entry(age=4 * 86400)
+        real = cache.locked
+
+        def reused_first(pool, key, **kwargs):
+            # A round hydrated the entry (refreshing its stamp) after the collector sorted it as
+            # expired but before the collector's exclusive lock.
+            if key == old.name:
+                os.utime(old / "entry.json", None)
+            return real(pool, key, **kwargs)
+
+        with patch.object(cache, "locked", reused_first):
+            result = storage.collect([], deadline=time.monotonic() + 600)
+        self.assertTrue((old / "entry.json").is_file())
+        self.assertNotIn(str(old), result["removed"])
+
     def test_overlapping_roots_still_count_each_file_once(self):
         outer = self.root / "outer"
         inner = outer / "inner"

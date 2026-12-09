@@ -170,6 +170,7 @@ RUN_STDLIB=(
   local_axioms.py
   verification.py
   verification_audit.py
+  verification_lazy.py
   ledger_blocking.py
   loop_sigterm.py
   graceful_restart.py
@@ -207,8 +208,10 @@ RUN_STDLIB=(
   queue_commands.py
   queue_github_adapter.py
   queue_main_integration.py
+  queue_bump_auto.py
   queue_forgejo_pr_build.py
   queue_feeds.py
+  queue_feed_scale.py
   queue_landing_receipts.py
   queue_server.py
   queue_bump_push.py
