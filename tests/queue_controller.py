@@ -6241,6 +6241,9 @@ class StalledEmergencyHead(ControllerCase):
             "The worker's verification build timed out (exit 124).\nThe worker's verification of the chain failed:",
             "delivery retry: the worktree is gone",
             "SandboxUnavailable: bwrap could not start",
+            "agent exited 70\nlocal validation ...",
+            "The worker's verification build did not finish normally (exit -9).\n...",
+            "lake build --iofail exited 127:\n...",
             "EndpointMissing: /tasks/7/submit",
         ):
             with self.subTest(error=error):
@@ -6249,6 +6252,7 @@ class StalledEmergencyHead(ControllerCase):
             "the repair would remove a theorem",
             "The worker's verification of the chain failed:\nTauCeti/A.lean:1:0: error: x",
             "TauCetiProject/TauCeti#101: the conflict stays unresolved",
+            "agent exited 1\nlocal validation ...",
         ):
             with self.subTest(judgement=judgement):
                 self.assertFalse(controller_module.STALLED_HEAD_CRASH.search(judgement))
@@ -6299,6 +6303,44 @@ class StalledEmergencyHead(ControllerCase):
         self.controller.store.update("tasks", {"id": task.task_id}, diagnostics=json.dumps(speculative))
         self.controller.tick()
         self.assertEqual(self.ejections(), [], "staging still decides")
+
+    def test_a_resumed_ejection_rechecks_the_stall_before_ending_the_batch(self):
+        for _ in range(6):
+            self.release()
+        with mock.patch.object(self.controller, "_end_emergency", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.controller.tick()
+        # Before the next pass, `main` moved: the recorded evidence is against an earlier `main`.
+        self.controller._canonical = "f" * 40
+        with self.controller.store.transaction():
+            self.controller._finish_stalled_head_eject(self.controller._state("stalled_head_eject"), self.clock())
+        [abandoned] = self.controller.store.journal_entries("stalled-head-eject-abandoned")
+        self.assertEqual(abandoned["detail"]["reason"], "no-longer-stalled")
+        self.assertEqual(self.controller.store.row("batches", {"id": self.emergency["id"]})["state"], "head")
+        self.assertNotEqual(self.controller.input_for(PROJECT, 101)["state"], "cancelled")
+
+    def test_claims_before_the_conversion_of_a_speculative_task_do_not_count(self):
+        for _ in range(6):
+            task = self.release()
+        row = self.controller.store.row("tasks", {"id": task.task_id})
+        turned = [
+            *json.loads(row["diagnostics"]),
+            {"kind": "parallel_check", "was_proactive": True, "converted_at": self.clock()},
+        ]
+        self.controller.store.update("tasks", {"id": task.task_id}, diagnostics=json.dumps(turned))
+        self.controller.tick()
+        self.assertEqual(self.ejections(), [])
+
+    def test_the_withdrawn_pr_loses_its_membership_label(self):
+        self.controller.set_setting("publication_enabled", True, "t")
+        for _ in range(6):
+            self.release()
+        self.controller.tick()
+        row = self.controller.input_for(PROJECT, 101)
+        self.assertEqual(row["state"], "cancelled")
+        entry = self.controller.store.row("outbox", {"key": f"withdrawn-labels:{row['id']}"})
+        self.assertIsNotNone(entry)
+        self.assertEqual(json.loads(entry["payload"])["remove"], ["bors-staging"])
 
     def test_turned_off_nothing_is_ejected(self):
         self.controller.set_setting("stalled_head_eject_releases", 0, "t")

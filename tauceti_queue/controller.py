@@ -431,15 +431,17 @@ STALLED_HEAD_ACTOR = "controller:stalled-head"
 # A counted release is the agent's judgement only when it is `agent_failed` with an error that is not a
 # worker crash: the repair worker also gives a task back as `agent_failed` when an exception escapes
 # after the agent ran (`repair_task`: "<ExceptionClass>: <message>", as batch 506's `KeyError:
-# 'members'`, or any `<CamelCaseName>: ` such as `SandboxUnavailable: ...`), something timed out (a verification build killed at its limit exits 124, a killed
-# process 137) or a delivery retry found its worktree gone. Every other counted reason (`artifacts_unavailable`,
+# 'members'`, or any `<CamelCaseName>: ` such as `SandboxUnavailable: ...`), something timed out, or
+# a process ended abnormally (killed by a signal, exit 124 at a time limit, 126/127 not launched, 70
+# for an incomplete child cleanup, 137/143 killed) or a delivery retry found its worktree gone. Every other counted reason (`artifacts_unavailable`,
 # `agent_launch_failed`, `expired`, `error`, ...) is a crash or infrastructure release. A stall with any
 # such release never withdraws a PR.
 STALLED_HEAD_JUDGEMENT = "agent_failed"
 STALLED_HEAD_CRASH = re.compile(
     r"^\s*(?:Traceback\b|[A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt|Expired|Timeout)\b|[A-Z]\w*(?:\.\w+)*: )"
     r"|\btimed? ?out\b"
-    r"|\bexit(?:ed)?(?: with)?(?: code| status)? (?:124|137)\b|\bdelivery retry\b|\bworktree is gone\b",
+    r"|\bexit(?:ed)?(?: with)?(?: code| status)? (?:-\d+|70|124|126|127|137|143)\b|\bdid not finish normally\b"
+    r"|\bdelivery retry\b|\bworktree is gone\b",
     re.IGNORECASE,
 )
 # A result the queue rejects counts toward the stall as a release does, until a result is adopted (a
@@ -5030,7 +5032,7 @@ class Controller:
     def _update_prediction_verdict(self, head, task, attempt, now):
         if attempt["outcome"] == OUTCOME_SOURCE_FAILURE:
             knowledge = [
-                dict(d, proactive=False, was_proactive=True)
+                dict(d, proactive=False, was_proactive=True, converted_at=now)
                 for d in loads(task["diagnostics"], [])
                 if d.get("kind") in ("admission_predictions", PARALLEL_CHECK)
             ]
@@ -12352,12 +12354,16 @@ class Controller:
         progress = [s for s in submissions if s["accepted"] or s["reason"] == REPAIR_CHECKPOINT]
         last = progress[-1] if progress else None
         since = max(task["created_at"], last["created_at"]) if last is not None else task["created_at"]
-        if any(d.get("was_proactive") for d in loads(task["diagnostics"], [])):
+        converted = [d for d in loads(task["diagnostics"], []) if d.get("was_proactive")]
+        if converted:
             # A speculative task that staging's failure turned into the repair: its claims before that
-            # verdict were speculation, not the repair of a known failure.
+            # conversion were speculation, not the repair of a known failure. (A task converted before
+            # `converted_at` was recorded falls back to its run's completion.)
             attempt = self._current_attempt(head)
-            if attempt is not None and attempt["run_completed_at"]:
-                since = max(since, attempt["run_completed_at"])
+            cutoffs = [d["converted_at"] for d in converted if isinstance(d.get("converted_at"), (int, float))]
+            if not cutoffs and attempt is not None and attempt["run_completed_at"]:
+                cutoffs = [attempt["run_completed_at"]]
+            since = max([since, *cutoffs])
         after = (last["claim_id"] or 0) if last is not None else 0
         rejected: dict[int, list[dict[str, Any]]] = {}
         for submission in submissions:
@@ -12459,11 +12465,12 @@ class Controller:
         input_id = self._emergency_input(head)
         row = self.store.row("inputs", {"id": input_id}) if input_id is not None else None
         kept = [f"{self.batch_ref(head['id'], head['version'])} at {head['tip']}"]
-        kept += [
+        retained = [
             f"{submission['retained_ref']} at {submission['tip']}"
-            for submission in self.store.rows("submissions", {"task_id": task["id"]}, order="id DESC", limit=4)
+            for submission in self.store.rows("submissions", {"task_id": task["id"]}, order="id DESC")
             if submission["retained_ref"]
         ]
+        kept += list(dict.fromkeys(retained))[:4]
         record = {
             "batch_id": head["id"],
             "version": head["version"],
@@ -12551,6 +12558,8 @@ class Controller:
                 except ControllerError as error:
                     # A Forgejo PR while native admission is off: reported, never retried every pass.
                     withdrawal = {"withdrawn": False, "reason": error.code}
+                if withdrawal.get("withdrawn"):
+                    self._remove_membership_label(row)
             else:
                 withdrawal = {"withdrawn": False, "reason": "crash-loop"}
         head = batch or {"id": pending["batch_id"], "version": pending["version"]}
@@ -12615,21 +12624,45 @@ class Controller:
         """A recorded ejection whose batch landed, or was rebuilt at another version, before a pass cut
         short could finish it: nothing more is done, and the record is closed."""
         landed = batch is not None and batch["state"] == BATCH_LANDED
-        rebuilt = (
-            batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD) and batch["version"] != pending["version"]
+        live = batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD)
+        rebuilt = live and batch["version"] != pending["version"]
+        # An automatic ejection not yet begun (its batch still live) acts only on evidence that still
+        # holds: after a restart, `main` may have moved or the stall may have ended.
+        automatic = pending.get("actor", STALLED_HEAD_ACTOR) == STALLED_HEAD_ACTOR
+        stale = (
+            live
+            and not rebuilt
+            and automatic
+            and (
+                (found := self._stalled_head(batch, now)) is None
+                or found["task"]["id"] != pending["task_id"]
+                or self._stalled_head_landing(batch)
+            )
         )
-        if not landed and not rebuilt:
+        if not landed and not rebuilt and not stale:
             return False
         with self.store.transaction():
             self.store.journal(
                 now,
                 "stalled-head-eject-abandoned",
                 pending["batch_id"],
-                reason="landed" if landed else "rebuilt",
+                reason="landed" if landed else "rebuilt" if rebuilt else "no-longer-stalled",
                 version=pending["version"],
             )
             self._set_state("stalled_head_eject", None)
         return True
+
+    def _remove_membership_label(self, row: dict[str, Any]) -> None:
+        """The membership label of a PR the ejection withdrew from waiting, where `_withdraw` leaves it
+        (it removes it only for a member it takes out of a batch): a bump PR keeps no `bors-staging`."""
+        label = self.setting("membership_label")
+        if label and self.setting("publication_enabled"):
+            with self.store.transaction():
+                self._enqueue(
+                    "labels",
+                    f"withdrawn-labels:{row['id']}",
+                    {"number": row["number"], "add": [], "remove": [label], "input_id": row["id"]},
+                )
 
     def _stalled_head_pr(self, row: dict[str, Any] | None) -> str:
         return self._source_pr(row["number"]) if row is not None else "unknown"

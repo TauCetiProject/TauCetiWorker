@@ -4200,10 +4200,14 @@ def _run_task(
                     detail = "The worker's verification of the chain failed:\n" + repair_audit.format_findings(
                         verification["diagnostics"]
                     )
-                    if (verification.get("build") or {}).get("rc") == 124:
+                    rc = (verification.get("build") or {}).get("rc")
+                    if rc == 124:
                         # Killed at its time limit: the queue's stalled-head rule reads this release as a
                         # timeout, not the agent's judgement (`controller.STALLED_HEAD_CRASH`).
                         detail = "The worker's verification build timed out (exit 124).\n" + detail
+                    elif isinstance(rc, int) and rc not in (0, 1):
+                        # Killed, not launched, or its cleanup failed: no verdict on the chain either.
+                        detail = f"The worker's verification build did not finish normally (exit {rc}).\n" + detail
                     state.write("verification_failed", attempt=attempt, tip=tip, detail=detail)
                     hits = additive_findings(outcome.get("additive"), verification["diagnostics"])
                     if hits:
