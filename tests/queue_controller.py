@@ -38,7 +38,7 @@ from tauceti_queue.controller import (  # noqa: E402
     live_progress_at,
 )
 from tauceti_queue.fakes import Resolution, ScriptedAgent, make_controller, reopen_controller, run_git  # noqa: E402
-from tauceti_queue.ports import AGENT_INSTRUCTION, CandidatePhase  # noqa: E402
+from tauceti_queue.ports import AGENT_INSTRUCTION  # noqa: E402
 from tauceti_queue.store import loads  # noqa: E402
 
 PROJECT = "TauCetiProject/TauCeti"
@@ -575,33 +575,25 @@ class Verdicts(ControllerCase):
             }
         )
 
-    def test_incomplete_dot_notation_lint_without_findings_is_infrastructure(self):
-        # The build, audits and lints after it all passed: only the lint could not run.
-        self.github.not_built_phases = [self.outcome_step("success")]
-        self.assert_not_built_is_retried(
-            {"build": ("failure", "dot-notation lint did not complete; re-run pr-build; no repair outputs")}
-        )
-
-    @staticmethod
-    def outcome_step(conclusion):
-        return CandidatePhase(
-            "Staging / sandboxed-build: Combine the sandboxed phase outcomes", 1.0, 2.0, "completed", conclusion
-        )
-
-    def test_incomplete_dot_notation_lint_with_failed_audit_stays_source_failure(self):
-        # The report step names the lint ahead of a failed audit whose output the log parser does not
-        # recognise: with the build job's combined outcome red, the source was judged.
-        self.github.not_built_phases = [self.outcome_step("failure")]
+    def test_incomplete_dot_notation_lint_stays_source_failure(self):
+        # The report step names the interrupted lint ahead of a failed build, audit or shim check whose
+        # output the log parser may not recognise, so the description does not say nothing was judged.
         head, attempt = self.not_built(
             {"build": ("failure", "dot-notation lint did not complete; re-run pr-build; no repair outputs")}
         )
         self.assertEqual(attempt["outcome"], "source-failure")
 
-    def test_incomplete_dot_notation_lint_without_phases_stays_source_failure(self):
+    def test_bump_rejection_decides_when_the_scope_status_never_arrives(self):
         head, attempt = self.not_built(
-            {"build": ("failure", "dot-notation lint did not complete; re-run pr-build; no repair outputs")}
+            {
+                "build": ("failure", "build not run \u2014 see the scope check"),
+                "bump-guard": ("failure", "Lake pin change is not a validated forward bump \u2014 needs human review"),
+                "scope": None,
+            }
         )
-        self.assertEqual(attempt["outcome"], "source-failure")
+        self.clock.advance(LOG_GRACE_SECONDS + 1)
+        self.controller.tick()
+        self.assertEqual(self.attempt(head)["outcome"], "source-failure")
 
     def test_generic_incomplete_scope_checks_stay_source_failure(self):
         # The report step posts this for any INFRA flag, an empty diff or an unlistable file name too.

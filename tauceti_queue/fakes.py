@@ -249,8 +249,6 @@ class FakeGitHub:
         # The statuses a `not-built` run's report step posts in place of the in-scope defaults,
         # by context: `build` and, for "see the scope check", `scope`; None posts no status for it.
         self.not_built_statuses: dict[str, tuple[str, str] | None] = {}
-        # The job and step phases a `not-built` run reports when it completes.
-        self.not_built_phases: list[CandidatePhase] = []
         self.fail_next: dict[str, int] = {}
         self.lose_fast_forward_response = False
         # The review App's `merge eligibility` check runs by head SHA (REST-shaped records), and the
@@ -416,7 +414,6 @@ class FakeGitHub:
                     # The report step says the candidate was never built (`not_built_statuses`).
                     run.conclusion = "failure"
                     policy.update(self.not_built_statuses)
-                    run.phases.extend(self.not_built_phases)
                 elif run.verdict == "cancel":
                     run.conclusion = "cancelled"
                 elif run.verdict == "no-status":
