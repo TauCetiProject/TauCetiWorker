@@ -1459,6 +1459,14 @@ The lane is disabled until `uv run tauceti-queue settings set emergency_enabled 
 every request is refused `disabled`. `status.emergency` shows the request, what it waits for and any
 CI run still being cancelled.
 
+An emergency batch that cannot make progress (its repair claimed again and again without a
+submission, nothing landed for over an hour, no head CI run in progress) is pulled at once by any
+operator agent, without asking, once a live status read shows that batch is the head: `gerat emergency-`,
+then, once the batch has ended, `gerat r-` on its PR, checking that each took effect, keeping the repair
+work, then a report to Kim ([escalation.md](escalation.md), "Pulling a stalled head"). A stalled
+ordinary head is pulled at once the same way, with `gerat eject` on the blocking PR once the
+controller has that command and `gerat r-` until then.
+
 ## Monitoring
 
 Status (`/status`, schema `tauceti-queue.status/v1`) is the primary surface. The conditions from the
