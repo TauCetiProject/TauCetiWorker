@@ -433,6 +433,8 @@ STALLED_HEAD_UNCOUNTED = (*STALL_IGNORED_RELEASES, "superseded")
 STALLED_HEAD_MIN_RELEASES = 3
 # The actor the ejection's journal entries and withdrawal name.
 STALLED_HEAD_ACTOR = "controller:stalled-head"
+# The most findings a repair checkpoint carries (`repair_task`, `repair_checkpoint`).
+CHECKPOINT_FINDINGS = 20
 # The finding kinds that say what failed (`diagnostics`, the `conflict` of a rebase-conflict task);
 # the other diagnostics of a task are context for the agent (admission predictions, a pre-rebased
 # chain) and name no failure.
@@ -12515,11 +12517,15 @@ class Controller:
         # A checkpoint's chain may rewrite the members' commits, so a file it changes says nothing about
         # which of the head's commits changed it; only a finding that names its PR is attributed then.
         rewritten = bool(findings) and checkpoint is not None and checkpoint["tip"] != head["tip"]
+        # The worker sends at most `CHECKPOINT_FINDINGS` findings: a full list may hide others.
+        truncated = isinstance(findings, list) and len(findings) >= CHECKPOINT_FINDINGS
         if not isinstance(findings, list) or not findings:
             findings = loads(task["diagnostics"], [])
         failures = [f for f in findings if isinstance(f, dict) and f.get("kind") in STALLED_HEAD_FAILURES]
         if not failures:
             return None, f"{where} name no failure"
+        if truncated:
+            return None, f"{where} may hold more than its {CHECKPOINT_FINDINGS} findings"
         members = [m for m in self._members(head["id"]) if not m["withdrawn"]]
         paths: dict[str, frozenset[str]] | None = None
         named: dict[int, dict[str, Any]] = {}
@@ -12533,6 +12539,10 @@ class Controller:
                     return None, "the rebase conflict was against an earlier `main`"
                 hits = [m for m in members if m["source_pr"] == finding.get("source_pr")]
                 label = f"the rebase conflict at {finding.get('source_pr')}"
+                if hits and hits[0]["id"] != members[-1]["id"]:
+                    # The task records the first conflict; once that is resolved, a later member may be
+                    # the one still conflicting. Only the last member in the chain has no later one.
+                    return None, f"{label} in {where} is not the last member's"
             elif kind == "policy":
                 # The number alone is ambiguous across forges: only a GitHub rejection names a member, the
                 # GitHub member with that number and the same accepted head (a Forgejo one names none).

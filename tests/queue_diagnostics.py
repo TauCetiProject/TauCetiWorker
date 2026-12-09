@@ -277,6 +277,14 @@ class ParseLog(unittest.TestCase):
         self.assertIn("+3400 added lines", finding["message"])
         # Without the record (older TauCetiTools) nothing is invented.
         self.assertEqual(d.parse_log(lines[-1:]), [])
+        # The same number and head on both forges stay two findings, in either order.
+        github = dict(record, source_forge="", source=None)
+        both = [
+            "MEMBER-POLICY-REJECTED " + json.dumps(github, sort_keys=True),
+            "MEMBER-POLICY-REJECTED " + json.dumps(record, sort_keys=True),
+        ]
+        for order in (both, both[::-1]):
+            self.assertEqual(sorted(f["source_forge"] for f in d.parse_log(order)), ["", record["source_forge"]])
 
     def test_message_bound(self):
         finding = d.parse_log(["TauCeti/A/B.lean:1:1: error: " + "x" * 5000])[0]

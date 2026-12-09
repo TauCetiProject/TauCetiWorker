@@ -215,12 +215,14 @@ There are now two ways out, both through `Controller._finish_head_pull`:
   result) was the agent's judgement (above, "Crash loops keep the approval"): a stall with any
   worker crash, timeout or infrastructure event is treated as one no member explains, so a worker bug never withdraws a PR.
   When every finding that says what failed names the same single member, that member is pulled exactly as `gerat eject` would pull it (actor `controller:stalled-head`): a
-  rebase conflict names its PR (only when the conflict is against the current `main`), a review-size
+  rebase conflict names its PR (only when the conflict is against the current `main` and that PR is
+  the last member in the chain, since a later member may be the one still conflicting), a review-size
   policy rejection of a GitHub PR names the GitHub member with that number and that accepted head
   (one of a Forgejo PR names no member), and any other finding
   names the member whose commit is the only one in the batch changing the finding's module file
   (only when the findings are the CI findings or a checkpoint at the head's own tip: a checkpoint
-  whose chain rewrote the members' commits names no member by file). One
+  whose chain rewrote the members' commits names no member by file). A checkpoint holding the
+  worker's maximum of 20 findings may hide others, so it names no member. One
   escalation `stalled-head-member-pulled` and one comment on the PR follow. When the findings name no
   member or several (an infrastructure finding, an unlocated one, a module no member changes or
   several change, findings that point at different members, or a crash in the stall), no member is

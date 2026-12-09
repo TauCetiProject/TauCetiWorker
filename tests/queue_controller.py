@@ -6631,14 +6631,14 @@ class StalledOrdinaryHead(ControllerCase):
         head = self.head_of_two()
         task = self.controller._open_task(head)
         a = next(m for m in self.controller._members(head["id"]) if m["number"] == 101)
-        b = next(m for m in self.controller._members(head["id"]) if m["number"] == 102)
 
         def named(*findings):
             self.controller.store.update("tasks", {"id": task["id"]}, diagnostics=json.dumps(list(findings)))
             member, _ = self.controller._stalled_member(head, self.controller._open_task(head))
             return member and member["number"]
 
-        self.assertEqual(named({"kind": "conflict", "source_pr": b["source_pr"], "paths": ["x"]}), 102)
+        last = self.controller._members(head["id"])[-1]
+        self.assertEqual(named({"kind": "conflict", "source_pr": last["source_pr"], "paths": ["x"]}), last["number"])
         policy = {"kind": "policy", "source_pr": 101, "module": "", "member_head": a["accepted_head"]}
         self.assertEqual(named(policy), 101)
         # The same number on another forge (another accepted head), or no head at all, names no member.
@@ -6676,6 +6676,34 @@ class StalledOrdinaryHead(ControllerCase):
         member, why = self.controller._stalled_member(head, self.controller._open_task(head))
         self.assertIsNone(member)
         self.assertIn("earlier `main`", why)
+
+    def test_a_rebase_conflict_names_only_the_last_member(self):
+        head = self.head_of_two()
+        task = self.controller._open_task(head)
+        a, b = self.controller._members(head["id"])
+        self.controller.store.update(
+            "tasks", {"id": task["id"]}, kind="rebase_conflict", onto=self.controller._canonical
+        )
+
+        def named(member):
+            finding = {"kind": "conflict", "source_pr": member["source_pr"], "paths": ["x"]}
+            self.controller.store.update("tasks", {"id": task["id"]}, diagnostics=json.dumps([finding]))
+            found, why = self.controller._stalled_member(head, self.controller._open_task(head))
+            return found and found["number"], why
+
+        self.assertEqual(named(b)[0], b["number"])
+        found, why = named(a)
+        self.assertIsNone(found, "a later member may be the one still conflicting")
+        self.assertIn("not the last member", why)
+
+    def test_a_full_checkpoint_names_no_member(self):
+        head = self.head_of_two(module="TauCeti.Elsewhere")
+        task = self.controller.claim_task("repair-1", "admin-worker", worker_revision="a" * 40)
+        notes = {"repair_checkpoint": [{"kind": "lint", "module": "TauCeti.B", "message": str(i)} for i in range(20)]}
+        self.controller.submit_task(task.task_id, task.claim_token, task.tip, json.dumps(notes), checkpoint=True)
+        member, why = self.controller._stalled_member(head, self.controller._open_task(head))
+        self.assertIsNone(member)
+        self.assertIn("more than its 20 findings", why)
 
     def test_requeues_add_to_the_memory_and_forget_finished_inputs(self):
         self.approve(101, {"TauCeti/A.lean": "a\n"})
