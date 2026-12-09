@@ -591,6 +591,11 @@ class Survey:
         """This survey's own forge's share of n_mine_open."""
         return self._own_open
 
+    @property
+    def open_count_complete(self) -> bool:
+        """Whether n_mine_open counts every project forge; an unknown count blocks authoring."""
+        return None not in self._account_others.values()
+
     def count_account(self, others: dict[str, int | None]) -> None:
         """Judge authoring against the account's open PRs on every forge: `others` maps each other
         project forge to its count there, or None when that count is unavailable."""

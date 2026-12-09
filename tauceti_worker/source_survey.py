@@ -43,8 +43,14 @@ class SourceSurvey(Survey):
     def rescope_roadmap(self) -> None:
         super().rescope_roadmap()
         if self.inventory_fallback:
+            # Its own count is unknown: show only the other forges' known counts.
+            self.n_mine_open = sum(count for count in self._account_others.values() if count is not None)
             self.roadmap_backpressure = True
         self.next_auto_stage = None
+
+    @property
+    def open_count_complete(self) -> bool:
+        return not self.inventory_fallback and super().open_count_complete
 
     @property
     def inventory_fallback(self) -> bool:

@@ -92,7 +92,10 @@ def _roadmap_note(sv: Survey, esc=lambda s: s) -> tuple[str, str]:
     if (umbrella := getattr(sv, "umbrella", None)) is not None:
         only += f" (umbrella of {len(umbrella.scope)} areas)"
     if sv.roadmap_backpressure:
-        return "⛔", f"backpressure: {sv.n_mine_open}/{sv.max_open_prs} open in scope  (only: {only}){skip_note}"
+        count = (
+            f"{sv.n_mine_open}" if getattr(sv, "open_count_complete", True) else f"{sv.n_mine_open}+? (count unknown)"
+        )
+        return "⛔", f"backpressure: {count}/{sv.max_open_prs} open in scope  (only: {only}){skip_note}"
     return "∞", f"only: {only}{skip_note}"
 
 

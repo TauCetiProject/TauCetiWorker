@@ -1374,6 +1374,16 @@ def cmd_usage(args) -> int:
     return 0 if all(v.get("ok") for v in snap.values()) else 1
 
 
+def survey_json(sv) -> dict:
+    """A survey for `status --json`, saying whether its open-PR count is complete and how old a
+    fallback listing behind it is."""
+    return {
+        **dataclasses.asdict(sv),
+        "open_count_complete": getattr(sv, "open_count_complete", True),
+        "inventory_fallback_age": getattr(sv, "_inventory_fallback_age", None),
+    }
+
+
 def cmd_status(args) -> int:
     cfg = Config.resolve(getattr(args, "worker_id", None))
     gh = GitHub()
@@ -1402,12 +1412,12 @@ def cmd_status(args) -> int:
 
     if getattr(args, "json", False):
         out = {
-            "survey": dataclasses.asdict(sv),
+            "survey": survey_json(sv),
             "quota": {k: dataclasses.asdict(v) for k, v in quota_snap.items()},
             "pace_curves": effective_pace_specs(),
         }
         if sources is not None:
-            out["sources"] = {name: dataclasses.asdict(value) for name, _, value in sources}
+            out["sources"] = {name: survey_json(value) for name, _, value in sources}
         print(json.dumps(out, indent=2, default=str))
         return int(all(value.github_failed for _, _, value in sources)) if sources else int(sv.github_failed)
 
