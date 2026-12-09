@@ -71,21 +71,29 @@ in progress. Signs that it cannot make progress:
 The `repair-stalled` and `head-no-progress` alerts are prompts to look, not the decision: they can
 fire during a repair that is still working. It is not a stall while a CI dispatch is queued or not
 yet resolved, a passed run is waiting for its verdicts to be bound, the next infrastructure retry is
-still scheduled after a failure that need not repeat, or the repair is making progress (new
-submissions, adopted results or checkpoints).
+still scheduled after a failure that need not repeat, or the repair is making progress (an adopted
+result, or a checkpoint whose tip or findings changed). Rising `submissions` alone is not progress:
+rejected results count there too, and repeated checkpoints with the same tip and findings are the
+loop "Stalled repair" below describes.
 
 **What.** Any operator agent pulls the blocking PR at once, without asking first; this includes
 posting the command comments without a draft. Read `tauceti-queue status --json` again immediately
-before acting, and take the PR from the head itself (`head.members`), not from another field.
+before each command, and use only a live answer (a document with `snapshot: true` is a stale copy
+served while a tick holds the lock; read again). Take the PR from the head itself (`head.members`),
+not from another field, and check that the head's batch id, version and open task are the ones you
+examined, with no CI attempt queued, running or passed since.
 
 1. Keep the repair work. Record `head.retained_ref` and the SHA it names, and the open task's
    recorded submission refs (`refs/tauceti-queue/batches/<batch>/submissions/<sha>`, present only for
-   results the controller received). A worker's `refs/tauceti-queue/task/<id>/attempt-<n>` exists only
+   results the controller received). A worker pushes its claim's `submission_ref` before it reports
+   the result, so a crash can leave the newest result there with no submission record: check the
+   worker's log for the ref and the SHA it pushed. A worker's `refs/tauceti-queue/task/<id>/attempt-<n>` exists only
    in that worker's clone and may never have been written; if it holds a result worth keeping,
    publish it to a ref in the content repository first. Check that a ref exists remotely before
    naming it. A retained tip is a whole batch chain and may hold other PRs' changes or a rejected
-   result: to update the PR's branch, take only that PR's repair and check it against the PR's
-   current head; otherwise name the ref in a comment on the PR, so its author does not start again.
+   result. Publish what is worth keeping to a separate ref and name it in a comment on the PR, so its
+   author does not start again. Do not push to the PR's branch before step 3: a new revision can be
+   approved afresh and the `r-` would then withdraw that approval instead.
 2. If the head is an emergency batch (`head.emergency` is true and `head.id` is
    `status.emergency.batch.batch_id`; an emergency batch waiting behind an ordinary head is not the
    one stalled), comment `gerat emergency-` on its PR (or run
@@ -93,11 +101,16 @@ before acting, and take the PR from the head itself (`head.members`), not from a
    a GitHub PR and the qualified source repository for a Forgejo one). It needs a repository admin. It
    ends the emergency batch: its member goes back where it was before (which may be a slot in a sealed
    ordinary batch), and its tasks, claims and runs are retired; the approval stays. Confirm the batch
-   ended (the reply says `cancelled` and the journal has `emergency-ended`) before the next step. A
-   refusal `promotion-pending` means the batch is about to land: leave it.
-3. Comment `gerat r-` (or `bors r-`) on the blocking PR. It withdraws the approval of a waiting PR
-   and takes a member out of an open, unsealed batch. Confirm the withdrawal (the reply, and a
-   `withdrawn` journal entry). If it is refused (the PR went back into a sealed batch, or the batch is
+   ended before the next step: the comment reply says the emergency request was withdrawn (the CLI
+   returns `cancelled: true`), and the journal has `emergency-ended` with `cause=cancelled` for that
+   batch. A refusal `promotion-pending` means the batch is about to land: leave it, unless promotion
+   keeps failing (`promotion-failed` or `promotion-refused` in the journal), which goes to Kim without
+   an `r-`.
+3. Check that the PR's input still carries the approval of the stalled revision (the same head SHA)
+   and is waiting or in an open, unsealed batch; a fresh approval or a sealed batch goes to Kim
+   instead. Then comment `gerat r-` (or `bors r-`) on the blocking PR. It withdraws the approval of a
+   waiting PR and takes a member out of an open, unsealed batch. Confirm the withdrawal from the
+   `withdrawn` journal entry and the input's state (the comment reply can be turned off). If it is refused (the PR went back into a sealed batch, or the batch is
    claimed or cannot be replayed without it), report that and the PR's current batch to Kim. A new
    `gerat r+` brings the PR back once the problem is fixed.
 4. Report to Kim: the PR, the batch and task, how long nothing landed, what was kept and where, and
