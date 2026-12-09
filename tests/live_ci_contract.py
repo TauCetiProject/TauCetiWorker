@@ -51,7 +51,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "live-ci"
 MODEL = FIXTURES / "operations-model.ts"
 VALIDATE = FIXTURES / "validate.mjs"
 PROJECT = "TauCetiProject/TauCeti"
-MODEL_REVISION = "f418a9fb"  # TauCetiCI commit the vendored model was copied from
+MODEL_REVISION = "f1c68912"  # TauCetiCI commit the vendored model was copied from
 SOURCE = {"id": "00000000-0000-4000-8000-000000000001", "epoch": 1_764_000_000_000}
 
 

@@ -278,9 +278,17 @@ function mixedTaskBinding(value: any) {
   if (typeof value.epoch !== "string" || !hex32.test(value.epoch))
     throw new Error("Invalid task binding epoch");
 }
+/** The publisher's UTC timestamp (`monitoring.iso`): seconds, optional fraction, `Z`. */
+const publisherStamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/;
+function strictStamp(value: any, nullable = false) {
+  if (nullable && value === null) return;
+  if (typeof value !== "string" || !publisherStamp.test(value) || !Number.isFinite(Date.parse(value)))
+    throw new Error("Invalid timestamp");
+}
 /**
  * An open task's claims, submissions and newest releases (`tauceti_queue.monitoring.claim_history`):
  * counts, times and release reason codes only, never a claim token or a worker's error text.
+ * Its timestamps must be in the publisher's own format, so no free text passes as a date.
  */
 function claimHistory(value: any) {
   object(
@@ -290,14 +298,14 @@ function claimHistory(value: any) {
   for (const key of ["claims", "submissions"])
     if (value[key] !== null) integer(value[key]);
   integer(value.releases_since_submission);
-  stamp(value.last_submission_at);
+  strictStamp(value.last_submission_at, true);
   list(value.recent_releases, 10);
   for (const release of value.recent_releases) {
     object(release, "reason claimed_at released_at");
     if (typeof release.reason !== "string" || !/^[a-z_-]{1,40}$/.test(release.reason))
       throw new Error("Invalid release reason");
-    stamp(release.claimed_at);
-    stamp(release.released_at);
+    strictStamp(release.claimed_at);
+    strictStamp(release.released_at);
   }
 }
 export function record(
@@ -405,7 +413,16 @@ export function record(
         }
       }
     } else if (key === "task_binding") taskBinding(item);
-    else if (key === "claim_history") claimHistory(item);
+    else if (key === "claim_history") {
+      // Optional display data: a malformed history is dropped rather than rejecting the frame, so
+      // one bad task never holds back the rest of the queue snapshot. Nothing of it is kept.
+      try {
+        claimHistory(item);
+      } catch {
+        delete value.claim_history;
+        console.warn("operations dropped an invalid task claim_history");
+      }
+    }
     else if (key === "identity_coverage") {
       // The publisher reports a binding it could not parse instead of guessing at one.
       if (item !== "invalid" || value.task_binding !== null)

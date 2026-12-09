@@ -490,70 +490,63 @@ class TaskObservations:
 
 def claim_history(rows, tasks):
     """Each open task's claims, submissions and newest releases, for telling a working repair from a
-    looping one. Two indexed reads per snapshot, both bounded to the open tasks' batches: the
-    released claims (`claims_batch`) and the newest submission time (`submissions_task`). SQLite
-    counts the releases and keeps each task's newest RECENT_RELEASES, with a reason outside
-    RELEASE_REASONS already replaced by "other", so a long history or a long worker-supplied reason
-    never reaches Python. Claim tokens, workers' release errors and submission reasons stay private."""
+    looping one. Indexed read-only queries per snapshot over the open tasks: one for their newest
+    submission (`submissions_task`), then per task, on `claims_batch` (batch, release time), the count
+    of releases since that submission (or the task's opening) and the ids of the newest
+    RECENT_RELEASES, whose rows alone are then read. No query sorts or returns a whole release
+    history or an arbitrary release reason: a reason outside RELEASE_REASONS becomes "other" inside
+    SQLite. Claim tokens, workers' release errors and submission reasons stay private."""
     open_tasks = [t for t in tasks if t["state"] == "open"][:HISTORY_TASKS]
     if not open_tasks:
         return {}
     ids = [t["id"] for t in open_tasks]
-    batches = sorted({t["batch_id"] for t in open_tasks})
     marks = ",".join("?" * len(ids))
-    batch_marks = ",".join("?" * len(batches))
-    reasons = sorted(RELEASE_REASONS)
-    delivered = sorted(DELIVERED)
-    # Released claims of the open tasks, each with its task's lower bound: the newest submission,
-    # else the task's opening. A release after that bound that delivered nothing counts.
-    scope = (
-        "SELECT c.id,c.task_id,c.created_at,c.released_at,c.release_reason,"
-        "COALESCE(s.at,t.created_at) since FROM claims c JOIN tasks t ON t.id=c.task_id "
-        f"LEFT JOIN (SELECT task_id,MAX(created_at) at FROM submissions WHERE task_id IN ({marks}) "
-        "GROUP BY task_id) s ON s.task_id=c.task_id "
-        f"WHERE c.batch_id IN ({batch_marks}) AND c.released_at IS NOT NULL AND c.task_id IN ({marks})"
-    )
-    params = (*ids, *batches, *ids)
-    counted = rows(
-        "SELECT task_id,SUM(CASE WHEN released_at>since AND COALESCE(release_reason,'') NOT IN ("
-        + ",".join("?" * len(delivered))
-        + ")THEN 1 ELSE 0 END) since_count FROM ("
-        + scope
-        + ") GROUP BY task_id",
-        (*delivered, *params),
-    )
-    recent = rows(
-        "SELECT task_id,created_at,released_at,reason FROM (SELECT task_id,created_at,released_at,"
-        "CASE WHEN release_reason IN ("
-        + ",".join("?" * len(reasons))
-        + ") THEN release_reason ELSE 'other' END reason,"
-        "ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY released_at DESC,id DESC) n FROM ("
-        + scope
-        + ")) WHERE n<=? ORDER BY task_id,n",
-        (*reasons, *params, RECENT_RELEASES),
-    )
     submitted = {
         r["task_id"]: r["at"]
         for r in rows(
             f"SELECT task_id,MAX(created_at) at FROM submissions WHERE task_id IN ({marks}) GROUP BY task_id", ids
         )
     }
-    since = {r["task_id"]: r["since_count"] for r in counted}
-    by_task = {}
-    for row in recent:
-        by_task.setdefault(row["task_id"], []).append(row)
+    reasons = sorted(RELEASE_REASONS)
+    delivered = sorted(DELIVERED)
     result = {}
     for task in open_tasks:
+        last = submitted.get(task["id"])
+        since = last if last is not None else task["created_at"]
+        [counted] = rows(
+            "SELECT COUNT(*) n FROM claims WHERE batch_id=? AND released_at>? AND task_id=? "
+            f"AND COALESCE(release_reason,'') NOT IN ({','.join('?' * len(delivered))})",
+            (task["batch_id"], since, task["id"], *delivered),
+        )
+        newest = [
+            r["id"]
+            for r in rows(
+                "SELECT id FROM claims WHERE batch_id=? AND released_at IS NOT NULL AND task_id=? "
+                "ORDER BY released_at DESC,id DESC LIMIT ?",
+                (task["batch_id"], task["id"], RECENT_RELEASES),
+            )
+        ]
+        recent = (
+            rows(
+                "SELECT created_at,released_at,CASE WHEN release_reason IN ("
+                + ",".join("?" * len(reasons))
+                + f") THEN release_reason ELSE 'other' END reason FROM claims WHERE id IN ({','.join('?' * len(newest))}) "
+                "ORDER BY released_at DESC,id DESC",
+                (*reasons, *newest),
+            )
+            if newest
+            else []
+        )
         result[task["id"]] = {
             "claims": task["claims"],
             "submissions": task["submissions"],
-            "last_submission_at": iso(submitted.get(task["id"])),
+            "last_submission_at": iso(last),
             # Releases since the newest submission (or the task's opening) that delivered nothing:
             # a looping repair's count.
-            "releases_since_submission": int(since.get(task["id"]) or 0),
+            "releases_since_submission": int(counted["n"] or 0),
             "recent_releases": [
                 {"reason": r["reason"], "claimed_at": iso(r["created_at"]), "released_at": iso(r["released_at"])}
-                for r in by_task.get(task["id"], [])
+                for r in recent
             ],
         }
     return result
