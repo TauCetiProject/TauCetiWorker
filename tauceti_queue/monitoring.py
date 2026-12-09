@@ -45,6 +45,41 @@ MAX_CONDITIONS = 100
 # The live projection's encoded size target, inside the receiver's 15 MB snapshot budget.
 PROJECTION_BUDGET = 12_000_000
 DETAIL = ("members", "attempts", "tasks", "events")
+# An open task's claim history (docs/queue/monitoring.md, "Open task attempts"): its newest releases
+# shown, the open tasks summarized, and the release reasons published by name. A release reason is
+# the worker's or controller's code; any other text (the release API takes a string) is "other".
+RECENT_RELEASES = 5
+HISTORY_TASKS = 100
+RELEASE_REASONS = frozenset(
+    {
+        # The repair worker's (tauceti_queue/repair_task.py, RELEASE_REASONS) and its default.
+        "artifacts_unavailable",
+        "inference_unavailable",
+        "agent_launch_failed",
+        "agent_failed",
+        "push_failed",
+        "submission_unavailable",
+        "worker-stopped",
+        "prepared_clean",
+        "released",
+        # The controller's own (tauceti_queue/controller.py).
+        "submitted",
+        "superseded",
+        "expired",
+        "restart",
+        "policy-changed",
+        "repair-checkpoint",
+        "source-failure-refresh",
+        "batch-moved",
+        "conflict",
+        "rebased",
+        "clean",
+        "error",
+        "landed",
+    }
+)
+# A release that delivered work rather than giving up on it.
+DELIVERED = frozenset({"submitted", "repair-checkpoint"})
 
 
 def iso(value):
@@ -453,6 +488,70 @@ class TaskObservations:
         return result
 
 
+def claim_history(rows, tasks):
+    """Each open task's claims, submissions and newest releases, for telling a working repair from a
+    looping one. Indexed read-only queries per snapshot over the open tasks: one for their newest
+    submission (`submissions_task`), then per task, on `claims_batch` (batch, release time), the count
+    of releases since that submission (or the task's opening) and the ids of the newest
+    RECENT_RELEASES, whose rows alone are then read. No query sorts or returns a whole release
+    history or an arbitrary release reason: a reason outside RELEASE_REASONS becomes "other" inside
+    SQLite. Claim tokens, workers' release errors and submission reasons stay private."""
+    open_tasks = [t for t in tasks if t["state"] == "open"][:HISTORY_TASKS]
+    if not open_tasks:
+        return {}
+    ids = [t["id"] for t in open_tasks]
+    marks = ",".join("?" * len(ids))
+    submitted = {
+        r["task_id"]: r["at"]
+        for r in rows(
+            f"SELECT task_id,MAX(created_at) at FROM submissions WHERE task_id IN ({marks}) GROUP BY task_id", ids
+        )
+    }
+    reasons = sorted(RELEASE_REASONS)
+    delivered = sorted(DELIVERED)
+    result = {}
+    for task in open_tasks:
+        last = submitted.get(task["id"])
+        since = last if last is not None else task["created_at"]
+        [counted] = rows(
+            "SELECT COUNT(*) n FROM claims WHERE batch_id=? AND released_at>? AND task_id=? "
+            f"AND COALESCE(release_reason,'') NOT IN ({','.join('?' * len(delivered))})",
+            (task["batch_id"], since, task["id"], *delivered),
+        )
+        newest = [
+            r["id"]
+            for r in rows(
+                "SELECT id FROM claims WHERE batch_id=? AND released_at IS NOT NULL AND task_id=? "
+                "ORDER BY released_at DESC,id DESC LIMIT ?",
+                (task["batch_id"], task["id"], RECENT_RELEASES),
+            )
+        ]
+        recent = (
+            rows(
+                "SELECT created_at,released_at,CASE WHEN release_reason IN ("
+                + ",".join("?" * len(reasons))
+                + f") THEN release_reason ELSE 'other' END reason FROM claims WHERE id IN ({','.join('?' * len(newest))}) "
+                "ORDER BY released_at DESC,id DESC",
+                (*reasons, *newest),
+            )
+            if newest
+            else []
+        )
+        result[task["id"]] = {
+            "claims": task["claims"],
+            "submissions": task["submissions"],
+            "last_submission_at": iso(last),
+            # Releases since the newest submission (or the task's opening) that delivered nothing:
+            # a looping repair's count.
+            "releases_since_submission": int(counted["n"] or 0),
+            "recent_releases": [
+                {"reason": r["reason"], "claimed_at": iso(r["created_at"]), "released_at": iso(r["released_at"])}
+                for r in recent
+            ],
+        }
+    return result
+
+
 def project(
     database,
     *,
@@ -571,15 +670,19 @@ def project(
         )
         task_columns = {r["name"] for r in rows("PRAGMA table_info(tasks)")}
         task_binding_column = "task_binding" if "task_binding" in task_columns else "'{}' AS task_binding"
+        counters = ",".join(c if c in task_columns else f"NULL AS {c}" for c in ("claims", "submissions"))
         tasks = rows(
             "SELECT id,kind,batch_id,batch_version,state,created_at,resolved_at,resolution,"
-            "ci_attempt_id," + task_binding_column + " FROM tasks ORDER BY id DESC LIMIT ?",
+            "ci_attempt_id," + counters + "," + task_binding_column + " FROM tasks ORDER BY id DESC LIMIT ?",
             (LIMIT + 1,),
         )
         claims = rows(
             "SELECT batch_id,task_id,operation,worker,created_at,expires_at,token FROM claims "
             "WHERE released_at IS NULL ORDER BY id DESC LIMIT 1001"
         )
+        # Only tasks on a published batch, so the cap is spent on tasks the snapshot carries.
+        published = {b["id"] for b in batches}
+        history = claim_history(rows, [t for t in tasks[:LIMIT] if t["batch_id"] in published])
         events = rows("SELECT id,at,kind,batch_id FROM journal ORDER BY id DESC LIMIT 3001")
         observed_repositories = {
             r["repository"]
@@ -896,6 +999,7 @@ def project(
                 "resolved_at": iso(r["resolved_at"]),
                 "progress": task_progress.get(r["id"], {"coverage": "unavailable", "observed_at": None}),
                 **task_binding_fields(r),
+                **({"claim_history": history[r["id"]]} if r["id"] in history else {}),
             }
             for r in tasks
             if r["batch_id"] in batch_map
