@@ -725,6 +725,11 @@ class ActivityTests(unittest.TestCase):
             a.prepare(config, now=self.now + 1)
             listed = [p for p in requests if p.startswith("/issues")]
             self.assertEqual(len(listed), 3)  # pages 1 and 2, then page 3 fails
+            # A failure on the overlap page (2) does not move the checkpoint back from page 3.
+            requests.clear()
+            failing.add(2)
+            a.prepare(config, now=self.now + 2)
+            self.assertEqual([p for p in requests if p.startswith("/issues")][-1][-6:], "page=2")
             requests.clear()
             a.prepare(config, now=self.now + 2)
             listed = [p for p in requests if p.startswith("/issues")]

@@ -85,9 +85,10 @@ def refresh(db, machine, now, errors, env):
     stop = time.monotonic() + DEADLINE
     complete = True
     try:
-        for page in range(max(1, backfill["page"] - 1) if backfill else 1, 10_000):
+        reached = backfill["page"] if backfill else 1
+        for page in range(max(1, reached - 1), 10_000):
             if backfill:
-                backfill["page"] = page
+                backfill["page"] = max(page, reached)  # a failed overlap page never moves the checkpoint back
             rows = _get(repo, "/issues?" + urllib.parse.urlencode(dict(query, page=page)))
             if not rows:
                 break
