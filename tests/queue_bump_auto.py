@@ -14,6 +14,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
@@ -41,6 +42,10 @@ class BumpAutoCase(unittest.TestCase):
         self.addCleanup(self.controller.store.close)
         self.controller.set_setting("emergency_enabled", True, "t")
         self.to_hour(14, minutes=5)
+        # The fake controller runs without policy admission; `Admission` below runs the real one.
+        patcher = mock.patch.object(bump_auto, "policy_admission", return_value=True)
+        self.admission_running = patcher.start()
+        self.addCleanup(patcher.stop)
 
     def to_hour(self, hour, minutes=0):
         """Advance the clock to the next `hour`:`minutes` UTC."""
@@ -234,7 +239,7 @@ class Starting(BumpAutoCase):
         self.assertFalse(self.controller.setting("bump_auto_blocked"))
         self.assertEqual(self.comments("started"), [])
 
-    def test_a_start_cut_short_is_finished_by_the_next_pass(self):
+    def test_a_start_cut_short_before_its_request_is_undone_and_started_afresh(self):
         self.bump()
         self.enable()
         with mock.patch.object(self.controller, "request_emergency", side_effect=RuntimeError("crash")):
@@ -243,9 +248,88 @@ class Starting(BumpAutoCase):
         self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "waiting")
         self.assertFalse(self.bump_status()["active"]["requested"])
         self.controller.tick()
+        # Undone, not finished on the old reads: the next check reads the PR again.
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "cancelled")
+        self.assertIsNone(self.bump_status()["active"])
+        self.assertFalse(self.controller.setting("bump_auto_blocked"))
+        self.assertEqual(self.comments("started"), [])
+        self.clock.advance(bump_auto.CHECK_SECONDS + 1)
+        self.controller.tick()
         self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "inserted")
+        self.assertEqual(len(self.comments("started")), 1)
+
+    def test_a_start_cut_short_after_its_request_is_finished(self):
+        # The request committed, and the process died before the record said so: the next pass must
+        # recognise its own request rather than take it for another emergency.
+        self.bump()
+        self.enable()
+        real = self.controller.request_emergency
+
+        def request_then_crash(*args, **kwargs):
+            real(*args, **kwargs)
+            raise RuntimeError("crash")
+
+        with mock.patch.object(self.controller, "request_emergency", side_effect=request_then_crash):
+            with self.assertRaises(RuntimeError):
+                self.controller.tick()
+        self.assertFalse(self.bump_status()["active"]["requested"])
+        self.controller.tick()
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "inserted")
+        self.assertTrue(self.bump_status()["active"]["requested"])
         self.assertEqual(len(self.controller.store.rows("inputs", {"number": BUMP})), 1, "approved once")
         self.assertEqual(len(self.comments("started")), 1)
+        self.assertFalse(self.controller.setting("bump_auto_blocked"))
+
+    def test_a_hold_label_added_after_the_search_stops_the_start(self):
+        self.bump()
+        self.enable()
+        real = self.github.fetch_pr
+
+        def held(repo, number):
+            pull = real(repo, number)
+            return type(pull)(**{**vars(pull), "labels": (*pull.labels, "on-hold")})
+
+        with mock.patch.object(self.github, "fetch_pr", side_effect=held):
+            self.controller.tick()
+        self.assertIsNone(self.controller.input_for(PROJECT, BUMP))
+        self.assertIn("carries on-hold", self.bump_status()["waiting"]["reason"])
+
+    def test_a_bump_whose_pins_main_already_has_is_not_landed(self):
+        # The PR's own diff (from its merge base) still moves the pins, but main has since moved them too.
+        self.bump()
+        self.repo.advance_main({"lake-manifest.json": '{"mathlib": "new"}\n'}, "bump Mathlib by hand")
+        self.enable()
+        self.controller.tick()
+        self.assertIsNone(self.controller.input_for(PROJECT, BUMP))
+        self.assertIn("already matches", self.bump_status()["waiting"]["reason"])
+
+    def test_nothing_starts_without_policy_admission(self):
+        self.admission_running.return_value = False
+        self.bump()
+        self.enable()
+        self.controller.tick()
+        self.assertIsNone(self.controller.input_for(PROJECT, BUMP))
+        self.assertIn("policy admission", self.bump_status()["waiting"]["reason"])
+
+    def test_a_manual_approval_made_during_the_start_is_left_alone(self):
+        head = self.bump()
+        self.enable()
+        real = self.controller.approve
+
+        def manual_first(repo, number, sha, *args, **kwargs):
+            real(repo, number, sha, "kim-em", 1, {"kind": "command", "actor_login": "kim-em", "head_sha": sha})
+            return real(repo, number, sha, *args, **kwargs)
+
+        with mock.patch.object(self.controller, "approve", side_effect=manual_first):
+            self.controller.tick()
+        row = self.controller.input_for(PROJECT, BUMP)
+        self.assertIn(row["state"], ("waiting", "reserved", "inserted"))
+        self.assertEqual(row["head_sha"], head)
+        self.assertEqual(self.evidence()["kind"], "command", "the manual approval stands")
+        self.assertNotIn("emergency", self.evidence(), "and is not sent to the emergency lane")
+        self.assertIsNone(self.bump_status()["active"])
+        self.assertIsNone(self.controller._emergency_batch())
+        self.assertFalse(self.controller.setting("bump_auto_blocked"))
 
 
 class Ending(BumpAutoCase):
@@ -398,6 +482,29 @@ class Ending(BumpAutoCase):
         self.assertIsNone(self.bump_status()["active"])
         self.assertEqual(self.comments("started"), [])
 
+    def test_a_withdrawal_finished_after_a_restart_leaves_a_newer_manual_approval_alone(self):
+        self.fail_ci()
+        self.start()
+        record = self.controller._state(bump_auto.ACTIVE)
+        # The withdrawal was recorded and the process died; meanwhile an admin ended the attempt and
+        # approved the same head again by hand.
+        self.controller._set_state(
+            bump_auto.ACTIVE,
+            {**record, "withdrawing": {"at": self.clock(), "cause": "time-cap", "batch_id": None, "kept": []}},
+        )
+        self.controller.cancel_emergency(PROJECT, BUMP, "kim-em", surface="test")
+        self.controller._withdraw(PROJECT, BUMP, "unapproved", "kim-em", remove_member=True)
+        head = record["head"]
+        self.controller.approve(PROJECT, BUMP, head, "kim-em", 1, {"kind": "command", "actor_login": "kim-em"})
+        manual = self.controller.input_for(PROJECT, BUMP)
+        self.assertIn(manual["state"], ("waiting", "reserved", "inserted"))
+        self.controller.tick()
+        after = self.controller.input_for(PROJECT, BUMP)
+        self.assertEqual(after["id"], manual["id"])
+        self.assertIn(after["state"], ("waiting", "reserved", "inserted"), "the manual approval stands")
+        self.assertIsNone(self.bump_status()["active"])
+        self.assertEqual(self.bump_status()["last"]["outcome"], "withdrawn")
+
     def test_turning_it_off_keeps_the_time_cap(self):
         self.fail_ci()
         self.start()
@@ -467,6 +574,47 @@ class Admission(BumpAutoCase):
                 self.controller._set_state(bump_auto.LAST, None)
                 self.controller.set_setting("bump_auto_blocked", False, "t")
                 self.github.prs[number]["state"] = "closed"
+
+    def green_scoreboard(self, number, head):
+        ts = datetime.fromtimestamp(self.clock(), UTC).isoformat()
+        meta = {
+            "head_sha": head,
+            "merge_base_sha": self.github.pr_merge_base(PROJECT, number, head),
+            "round": 1,
+            "ts": ts,
+            "mode": "commit",
+            "states": {"correctness": "green"},
+        }
+        self.github.review_comments[number] = [
+            {
+                "id": 10,
+                "created_at": ts,
+                "updated_at": ts,
+                "body": "<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 " + json.dumps(meta) + "-->",
+            }
+        ]
+
+    def test_a_failed_waiver_withdraws_the_approval_even_with_a_green_scoreboard(self):
+        # A green scoreboard makes the PR review-safe, and failed PR CI leaves `merge` false: without
+        # its own withdrawal the automatic approval would stay waiting, current, and be staged.
+        head = self.started()
+        self.green_scoreboard(BUMP, head)
+        self.github.bump_verdicts = {head: False}
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "cancelled")
+        self.controller.tick()
+        self.assertIsNone(self.controller._emergency_batch())
+        self.assertIsNone(self.bump_status()["active"])
+
+    def test_a_toolchain_bump_is_not_staged_once_toolchain_bumps_are_turned_off(self):
+        self.controller.set_setting("bump_auto_toolchain", True, "t")
+        head = self.started(files={"lake-manifest.json": "{}\n", "lean-toolchain": "v-next\n"})
+        self.intake.run_once()
+        self.assertTrue(self.intake.is_current(BUMP, head))
+        self.controller.set_setting("bump_auto_toolchain", False, "t")
+        self.controller.tick()
+        self.assertIsNone(self.controller._emergency_batch(), "the cached evaluation does not stage it")
+        self.assertEqual(self.controller.input_for(PROJECT, BUMP)["state"], "waiting")
 
 
 if __name__ == "__main__":

@@ -1162,10 +1162,12 @@ checks still apply before anything lands.
 
 The controller's own automatic Mathlib bump ("Automatic Mathlib bumps") stands in for that admin
 label and `r+` on the bump App's PR. Intake keeps an approval of kind `bump_auto` only while the
-automatic bump's live record names that input and head, the PR is the bump App's, its changed paths
+automatic bump's live record names that input and head, the PR is the bump App's and carries no hold
+label, its changed paths
 include `lake-manifest.json` and nothing outside the mathematics prefix but the Lake pins
 (`lean-toolchain` only while `bump_auto_toolchain` is on), no diff guard failed, and the live
-`check-bump.sh` verdict passes. The decision records it as `bump_auto_approval`. Staging's checks
+`check-bump.sh` verdict passes; when any of these fails, the approval is withdrawn whatever the
+scoreboard says. The decision records it as `bump_auto_approval`. Staging's checks
 still apply, including the review-size file cap (a pin bump is exempt only from the line caps).
 
 The existing approval-poll thread runs intake. Relevant authenticated webhooks persist dirty PRs
@@ -1493,8 +1495,8 @@ r+` and `gerat emergency`. With `bump_auto_emergency` on, the controller does th
 
 It starts an attempt only when all of these hold:
 
-- `bump_auto_emergency` and `emergency_enabled` are on, `bump_auto_blocked` is off, publication is on
-  and `bump_auto_max_seconds` is above 0;
+- `bump_auto_emergency` and `emergency_enabled` are on, `bump_auto_blocked` is off, publication is on,
+  policy admission runs (not the legacy approval poller) and `bump_auto_max_seconds` is above 0;
 - the current UTC hour is in [`bump_auto_window_start_hour`, `bump_auto_window_end_hour`), by default
   14:00 to 18:00 UTC (01:00 to 05:00 AEDT);
 - the previous automatic attempt ended at least `bump_auto_min_gap_seconds` (40 hours) ago, whatever
@@ -1508,7 +1510,11 @@ It starts an attempt only when all of these hold:
   `no_repair_labels` label, and is not already in the queue;
 - its own changes (merge base to head, read in the controller's clone) include `lake-manifest.json`
   and nothing outside `TauCeti/` but the Lake pins, and include `lean-toolchain` only when
-  `bump_auto_toolchain` is on.
+  `bump_auto_toolchain` is on; and its `lake-manifest.json` differs from `main`'s, so a PR whose pins
+  `main` already has never lands its library changes alone.
+
+A final read of the PR just before the approval checks again that it is open, not a draft, targets
+`main`, is the bump App's, carries no hold label and has the same head.
 
 The search for the PR (one GraphQL query, `author:app/tauceti-review-bot`) runs at most every five
 minutes while the other conditions hold. An attempt then:
@@ -1517,15 +1523,20 @@ minutes while the other conditions hold. An attempt then:
 2. approves the exact head with evidence of kind `bump_auto` (actor `controller:bump-auto`).
    Admission keeps that approval without a scoreboard or PR CI only while the record names this
    input and head, the PR is the bump App's, its paths are as above and the live Mathlib-bump check
-   passes ("Primary admission"); otherwise the approval is withdrawn `review-unsafe`;
+   passes ("Primary admission"); otherwise the approval is withdrawn `review-unsafe`, even when a
+   green scoreboard alone would keep a PR approved. The emergency lane also stages it only while the
+   record vouches for it (a toolchain bump not once `bump_auto_toolchain` is off);
 3. requests the emergency lane (surface `bump-auto`), so the PR becomes the next head in a batch of
    its own, with its own staging run and the queue's repair, as for an admin's `gerat emergency`;
 4. posts a `:robot:` comment on the PR saying what it did and why, journals `bump-auto-started`,
    and sends the operator a direct message.
 
-A refusal at step 2 or 3 abandons the attempt (journal `bump-auto-abandoned`) with no gap and no
-block. A start cut short by a restart is finished by the next pass only while every condition above
-still holds; otherwise its approval is withdrawn and the attempt abandoned. Once requested, the attempt ends in one of these ways:
+A refusal at step 2 or 3, or an approval of the PR made meanwhile by someone else, abandons the
+attempt (journal `bump-auto-abandoned`) with no gap and no block; a manual approval is never taken
+over or withdrawn. A start cut short by a restart is finished by the next pass only if its emergency
+request was already made; otherwise its approval is withdrawn, the attempt abandoned, and the next
+check (five minutes later) starts afresh from a new read of the PR. Every withdrawal acts only while
+the PR's input is still the attempt's own. Once requested, the attempt ends in one of these ways:
 
 - **It lands.** `status.bump_auto.last` records it; the next may start after the gap.
 - **The time cap.** If it has not landed `bump_auto_max_seconds` (4 hours) after it started, the

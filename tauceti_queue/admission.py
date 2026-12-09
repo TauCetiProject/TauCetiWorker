@@ -939,6 +939,18 @@ class AdmissionPoller:
                     self.clock(),
                 )
                 disposition = "closed" if pull.state != "open" else "draft"
+            elif (
+                not bump_auto_review
+                and current
+                and current["state"] in ("waiting", "reserved", "inserted")
+                and current["head_sha"] == pull.head_sha
+                and bump_auto.automatic(current)
+            ):
+                # The automatic bump's approval stands only on its own checks (`_bump_auto_approval`):
+                # once they fail, a green scoreboard does not keep it. `bump_auto` sees the end.
+                withdrawn = self.controller._withdraw(self.repo, pull.number, "review-unsafe", "tauceti-queue policy")
+                summary["revoked"] += int(withdrawn["withdrawn"])
+                disposition = "bump-auto-refused"
             elif not result["review_safe"]:
                 withdrawn = self.controller._withdraw(self.repo, pull.number, "review-unsafe", "tauceti-queue policy")
                 summary["revoked"] += int(withdrawn["withdrawn"])
@@ -1115,6 +1127,8 @@ class AdmissionPoller:
             return False
         pull = snapshot.pull
         if pull.state != "open" or pull.draft or pull.base_ref != self.controller.canonical_branch:
+            return False
+        if {label.lower() for label in pull.labels} & bump_auto.hold_labels(self.controller):
             return False
         approval = loads(current["evidence"], {})
         if (

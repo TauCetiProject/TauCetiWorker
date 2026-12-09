@@ -105,6 +105,8 @@ def blocker(ctl, now: float) -> str | None:
         return "the emergency lane is off (`emergency_enabled`)"
     if not ctl.setting("publication_enabled"):
         return "publication is off"
+    if not policy_admission(ctl):
+        return "policy admission is not running"
     if int(ctl.setting("bump_auto_max_seconds")) <= 0:
         return "no time cap is set (`bump_auto_max_seconds` is 0)"
     start, end = int(ctl.setting("bump_auto_window_start_hour")), int(ctl.setting("bump_auto_window_end_hour"))
@@ -117,6 +119,12 @@ def blocker(ctl, now: float) -> str | None:
     if ctl._emergency_batch() is not None or ctl._flagged_inputs():
         return "another emergency is active"
     return stalled(ctl)
+
+
+def policy_admission(ctl) -> bool:
+    """Only policy admission checks the automatic approval (`AdmissionPoller._bump_auto_approval`); the
+    legacy approval poller would keep it unchecked."""
+    return ctl.admission is not None
 
 
 def hold_labels(ctl) -> set[str]:
@@ -156,6 +164,30 @@ def path_problem(paths, *, toolchain: bool, library: str = LIBRARY) -> str | Non
     return None
 
 
+def changed(ctl, live) -> str | None:
+    """Why the final read of the bump PR (`fetch_pr`) no longer qualifies it; None when it still does.
+    The search result may be minutes old: a hold label, a draft or a retarget since then stops the start."""
+    if live.state != "open":
+        return f"#{live.number} closed while it was checked"
+    if live.draft:
+        return f"#{live.number} is a draft"
+    if live.base_ref != ctl.canonical_branch:
+        return f"#{live.number} does not target {ctl.canonical_branch}"
+    if live.author_login not in BUMP_AUTHORS:
+        return f"#{live.number} is not authored by the bump App"
+    held = {label.lower() for label in live.labels} & hold_labels(ctl)
+    if held:
+        return f"#{live.number} carries {', '.join(sorted(held))}"
+    return None
+
+
+def pins_moved(clone: str, canonical: str, head: str) -> bool:
+    """Whether the head's `lake-manifest.json` differs from the canonical branch's: a PR whose pins
+    `main` already has would land only its library changes."""
+    out = chain.git(clone, "diff", "--name-only", "-z", canonical, head, "--", MANIFEST)
+    return any(out.split("\0"))
+
+
 def changed_paths(clone: str, base: str, head: str) -> list[str]:
     """The PR's own changes: from the merge base of `base` and `head` to `head`."""
     out = chain.git(clone, "diff", "--name-only", "-z", "--no-renames", f"{base}...{head}")
@@ -177,7 +209,32 @@ def vouches(ctl, row: dict[str, Any], head: str) -> bool:
         and record.get("number") == row["number"]
         and record.get("head") == head == row["head_sha"]
         and record.get("input_id") in (None, row["id"])
+        and (not record.get("toolchain") or bool(ctl.setting("bump_auto_toolchain")))
     )
+
+
+def ours(ctl, record: dict[str, Any]) -> dict[str, Any] | None:
+    """The PR's current live input when it is this attempt's automatic approval, else None. Every
+    withdrawal acts by PR number, so it runs only while the PR's input is still the attempt's own: a
+    newer manual approval is never withdrawn or cancelled."""
+    row = ctl._input_for(record["number"])
+    if (
+        row is None
+        or row["state"] not in LIVE
+        or not automatic(row)
+        or row["head_sha"] != record["head"]
+        or record.get("input_id") not in (None, row["id"])
+    ):
+        return None
+    return row
+
+
+def requested(ctl, row: dict[str, Any]) -> bool:
+    """Whether the input already holds an emergency request or the emergency batch."""
+    if ctl._emergency_requested(row):
+        return True
+    batch = ctl._emergency_batch()
+    return batch is not None and ctl._emergency_input(batch) == row["id"]
 
 
 # --- the pass ------------------------------------------------------------------------------------
@@ -242,6 +299,15 @@ def _try_start(ctl, now: float) -> None:
         return
     toolchain = bool(ctl.setting("bump_auto_toolchain"))
     reason = path_problem(paths, toolchain=toolchain)
+    if reason is None:
+        try:
+            with ctl._lock.unlocked():
+                moved = pins_moved(ctl.clone, canonical, pull.head_sha)
+        except chain.ChainError as error:
+            _skip(ctl, f"#{pull.number}'s pins could not be compared with {ctl.canonical_branch}: {error}"[:300], now)
+            return
+        if not moved:
+            reason = f"its {MANIFEST} already matches {ctl.canonical_branch}, so it bumps nothing"
     if reason is not None:
         _skip(ctl, f"#{pull.number}: {reason}", now)
         return
@@ -253,6 +319,10 @@ def _try_start(ctl, now: float) -> None:
         return
     if live.head_sha != pull.head_sha:
         _skip(ctl, f"#{pull.number} moved on while it was checked", now)
+        return
+    reason = changed(ctl, live)
+    if reason is not None:
+        _skip(ctl, reason, now)
         return
     # The reads above ran unlocked: decide again on what the queue looks like now.
     now = ctl.clock()
@@ -301,53 +371,55 @@ def _why(ctl, pull, paths, now: float) -> list[str]:
 
 
 def _advance_start(ctl, record: dict[str, Any], now: float, *, pull=None, resumed: bool = False) -> None:
-    """Approve the recorded head and request the emergency lane, each only once (also after a crash
-    between the steps). A refusal of either ends the attempt before it started, with no block."""
+    """Approve the recorded head and request the emergency lane. A refusal of either ends the attempt
+    before it started, with no block. A start cut short by a restart is finished only when its request
+    was already made; otherwise its approval is withdrawn and the next check starts afresh, on a new
+    read of the PR."""
     repo, number, head = ctl.repository, record["number"], record["head"]
-    row = ctl._input_for(number)
     if resumed:
-        # A start cut short is finished only while it may still start; otherwise it is undone.
-        reason = blocker(ctl, now)
-        if reason is not None:
-            if row is not None and row["state"] in LIVE and _evidence(row).get("kind") == EVIDENCE_KIND:
-                ctl._withdraw(repo, number, "unapproved", ACTOR, remove_member=True)
-            _abandon(ctl, record, f"a start cut short was not finished: {reason}", now)
-            return
-    if record.get("input_id") is None:
-        if row is not None and row["state"] in LIVE and row["head_sha"] == head:
-            evidence = _evidence(row)
-            if evidence.get("kind") != EVIDENCE_KIND:
-                _abandon(ctl, record, f"#{number} was approved by someone else meanwhile", now)
-                return
+        row = ours(ctl, record)
+        if row is not None and requested(ctl, row):
+            record["input_id"] = row["id"]
         else:
-            evidence = {
-                "kind": EVIDENCE_KIND,
-                "actor_login": ACTOR,
-                "actor_id": 0,
-                "admin": False,
-                "created_at": datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "head_sha": head,
-                "command": "automatic Mathlib bump (`bump_auto_emergency`)",
-            }
-            result = ctl.approve(repo, number, head, REVIEWER, 0, evidence, pull=pull)
-            if not result.get("accepted"):
-                _abandon(ctl, record, f"the approval of #{number} was refused ({result.get('reason')})", now)
-                return
-            row = result["input"]
+            if row is not None:
+                ctl._withdraw(repo, number, "unapproved", ACTOR, remove_member=True)
+            _abandon(ctl, record, "a start cut short by a restart was undone", now)
+            return
+    else:
+        row = ctl._input_for(number)
+        if row is not None and row["state"] in LIVE:
+            _abandon(ctl, record, f"#{number} was approved by someone else meanwhile", now)
+            return
+        evidence = {
+            "kind": EVIDENCE_KIND,
+            "actor_login": ACTOR,
+            "actor_id": 0,
+            "admin": False,
+            "created_at": datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "head_sha": head,
+            "command": "automatic Mathlib bump (`bump_auto_emergency`)",
+        }
+        result = ctl.approve(repo, number, head, REVIEWER, 0, evidence, pull=pull)
+        row = result.get("input")
+        if not result.get("accepted") or row is None or not automatic(row) or row["head_sha"] != head:
+            # Refused, or an approval made meanwhile by someone else (`already-approved`): not ours.
+            _abandon(ctl, record, f"the approval of #{number} was refused ({result.get('reason')})", now)
+            return
         record["input_id"] = row["id"]
         ctl._set_state(ACTIVE, record)
-    request = ctl.request_emergency(
-        repo,
-        number,
-        ACTOR,
-        surface="bump-auto",
-        reason="automatic Mathlib bump (`bump_auto_emergency`)",
-        live_head=head,
-    )
-    if not request.get("accepted") and request.get("reason") != "already-requested":
-        ctl._withdraw(repo, number, "unapproved", ACTOR, remove_member=True)
-        _abandon(ctl, record, f"the emergency lane refused #{number} ({request.get('reason')})", now)
-        return
+        request = ctl.request_emergency(
+            repo,
+            number,
+            ACTOR,
+            surface="bump-auto",
+            reason="automatic Mathlib bump (`bump_auto_emergency`)",
+            live_head=head,
+        )
+        if not request.get("accepted") and request.get("reason") != "already-requested":
+            if ours(ctl, record) is not None:
+                ctl._withdraw(repo, number, "unapproved", ACTOR, remove_member=True)
+            _abandon(ctl, record, f"the emergency lane refused #{number} ({request.get('reason')})", now)
+            return
     record["requested"] = True
     with ctl.store.transaction():
         ctl._set_state(ACTIVE, record)
@@ -497,14 +569,20 @@ def _kept_refs(ctl, batch: dict[str, Any]) -> list[str]:
 def _finish_withdrawal(ctl, record: dict[str, Any], now: float) -> None:
     """The recorded withdrawal's steps, `gerat emergency-` then `gerat r-`, each a no-op once done."""
     repo, number = ctl.repository, record["number"]
-    cancelled = ctl.cancel_emergency(repo, number, ACTOR, surface="bump-auto")
+    cancelled: dict[str, Any] = {}
+    withdrawal: dict[str, Any] = {"reason": "not-ours"}
+    if ours(ctl, record) is not None:
+        # Only while the PR's input is still this attempt's: once it ended, or the PR has a newer,
+        # manual approval, there is nothing of the attempt's to cancel or withdraw.
+        cancelled = ctl.cancel_emergency(repo, number, ACTOR, surface="bump-auto")
     if cancelled.get("reason") == "promotion-pending" and record["withdrawing"].get("cause") == "time-cap":
         # It began landing after the decision: let it, and follow it as before.
         record.pop("withdrawing", None)
         ctl._set_state(ACTIVE, record)
         ctl._reasons.append(f"automatic bump #{number} began landing at its time cap; it is left to land")
         return
-    withdrawal = ctl._withdraw(repo, number, "unapproved", ACTOR, remove_member=True)
+    if ours(ctl, record) is not None:
+        withdrawal = ctl._withdraw(repo, number, "unapproved", ACTOR, remove_member=True)
     row = ctl.store.row("inputs", {"id": record["input_id"]}) if record.get("input_id") else None
     if row is not None and row["state"] == "landed":
         _end(ctl, record, "landed", "it landed at its time cap", now, block=False)
@@ -549,42 +627,50 @@ def _end(
             # In the same transaction as the end, so no crash loses the block.
             ctl.store.set_setting("bump_auto_blocked", True, ACTOR, now)
             ctl.store.journal(now, "setting", key="bump_auto_blocked", value=True, actor=ACTOR)
+        _announce_end(ctl, record, outcome, detail, now, block=block, kept=kept, batch_id=batch_id)
+
+
+def _announce_end(
+    ctl, record: dict[str, Any], outcome: str, detail: str, now: float, *, block: bool, kept, batch_id
+) -> None:
+    """The end's comment and escalation, queued in `_end`'s transaction so a restart loses neither."""
+    number = record["number"]
+    withdrawing = record.get("withdrawing") or {}
     paused = (
         "Automatic bumps are paused until an admin runs `tauceti-queue settings set bump_auto_blocked false`."
         if block
         else f"The next automatic bump may start from {_when(now + int(ctl.setting('bump_auto_min_gap_seconds')))}."
     )
-    with ctl.store.transaction():
-        if outcome == "withdrawn":
-            body = [
-                f":robot: The merge queue withdrew this automatic Mathlib bump: {detail} (by {_when(record['cap_at'])}). "
-                + (
-                    f"It ended emergency batch {batch_id} as `gerat emergency-` would"
-                    if batch_id
-                    else "It withdrew the emergency request as `gerat emergency-` would"
-                )
-                + ", and withdrew the approval as `gerat r-` would.",
-            ]
-            if kept:
-                body += ["", "The repair work so far is kept in these refs:", "", *(f"- `{line}`" for line in kept)]
-            body += ["", paused]
-        elif outcome == "landed":
-            body = None  # the queue's own landing comment says so
-        else:
-            body = [f":robot: This automatic Mathlib bump ended without landing: {detail}.", "", paused]
-        if body is not None:
-            _comment(ctl, number, f"{outcome}:{record['input_id']}", "\n".join(body))
-        ctl._record_escalation(
-            f"bump-auto-{outcome}",
-            {"id": batch_id, "version": withdrawing.get("version", 0)},
-            now,
-            cause=f"automatic Mathlib bump of {ctl._source_pr(number)} at {record['head'][:12]}, started {_when(record['started_at'])}: {detail}",
-            detail=paused if outcome != "landed" else "nothing; it landed",
-            lines=kept or [],
-            key=f"bump-auto-{outcome}:{record['input_id']}",
-            counted=block,
-            extra={"number": number, "kept": kept or []},
-        )
+    if outcome == "withdrawn":
+        body = [
+            f":robot: The merge queue withdrew this automatic Mathlib bump: {detail} (by {_when(record['cap_at'])}). "
+            + (
+                f"It ended emergency batch {batch_id} as `gerat emergency-` would"
+                if batch_id
+                else "It withdrew the emergency request as `gerat emergency-` would"
+            )
+            + ", and withdrew the approval as `gerat r-` would.",
+        ]
+        if kept:
+            body += ["", "The repair work so far is kept in these refs:", "", *(f"- `{line}`" for line in kept)]
+        body += ["", paused]
+    elif outcome == "landed":
+        body = None  # the queue's own landing comment says so
+    else:
+        body = [f":robot: This automatic Mathlib bump ended without landing: {detail}.", "", paused]
+    if body is not None:
+        _comment(ctl, number, f"{outcome}:{record['input_id']}", "\n".join(body))
+    ctl._record_escalation(
+        f"bump-auto-{outcome}",
+        {"id": batch_id, "version": withdrawing.get("version", 0)},
+        now,
+        cause=f"automatic Mathlib bump of {ctl._source_pr(number)} at {record['head'][:12]}, started {_when(record['started_at'])}: {detail}",
+        detail=paused if outcome != "landed" else "nothing; it landed",
+        lines=kept or [],
+        key=f"bump-auto-{outcome}:{record['input_id']}",
+        counted=block,
+        extra={"number": number, "kept": kept or []},
+    )
 
 
 def _comment(ctl, number: int, key: str, body: str) -> None:

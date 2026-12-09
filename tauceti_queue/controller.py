@@ -5996,6 +5996,8 @@ class Controller:
         current = self._input_for(number)
         if (
             current is None
+            # An automatic bump's approval ends with its attempt (`bump_auto`); never restored.
+            or bump_auto.automatic(current)
             or current["state"] != INPUT_CANCELLED
             or current["reason"] != MISSING_SOURCE_RECHECK
             or current["head_sha"] != head
@@ -6259,6 +6261,13 @@ class Controller:
                 self._reasons.append(
                     f"emergency request #{row['number']} backs off after {retry['failures']} failed attempts "
                     f"({retry['reason']}); next at {repair_stall.clock(retry['next_at'])}"
+                )
+                continue
+            if bump_auto.automatic(row) and not bump_auto.vouches(self, row, row["head_sha"]):
+                # The automatic bump's own record no longer stands behind the approval (a withdrawal
+                # under way, or `bump_auto_toolchain` turned off for a toolchain bump): never staged.
+                self._reasons.append(
+                    f"emergency request #{row['number']} is an automatic bump it no longer vouches for"
                 )
                 continue
             if row["state"] == INPUT_WAITING:
