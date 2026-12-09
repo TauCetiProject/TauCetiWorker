@@ -136,7 +136,9 @@ the execution error through the existing CI freeze-error path.
 Validate an enabled configuration against a disposable queue before applying it
 to the live service. A configuration check alone is insufficient for rollout.
 The source account needs repository access sufficient to read the
-repository permissions of commit-status creators. In admission mode its authenticated native ID must match
+repository permissions of commit-status creators. It also lists the Forgejo
+`reviewers` team for review admission, so its token needs `read:organization`;
+a listing that fails leaves Forgejo PRs pending. In admission mode its authenticated native ID must match
 `publisher_id` before source publication or retention. Protect the native CI
 retention namespace for that actor. The protected-main writer must use a
 separate actor and token. The GitHub execution App role is repository-ID-scoped

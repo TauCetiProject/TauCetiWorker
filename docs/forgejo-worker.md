@@ -36,9 +36,16 @@ flags as above.
 ## Forgejo access
 
 Authenticated native work needs a private token with `read:user`,
-`write:repository`, and `write:issue` scopes. The `issue` scope covers PR
-discussion reads and comments. The server enforces repository permissions and
-protected-branch rules for each write.
+`read:organization`, `write:repository`, and `write:issue` scopes. The `issue`
+scope covers PR discussion reads and comments. `read:organization` lets the
+worker list the Forgejo `reviewers` team, which decides whether it reviews
+(Scoreboard signers, below). Without it Forgejo refuses the listing even to a
+member of the team, so the worker leaves Review out and `--only review` refuses
+to start, while its other work goes on, and joining the team later changes
+nothing. Forgejo cannot add a scope to an existing token: if yours was
+created without `read:organization`, create a new token with all four scopes,
+put it in the token file, and delete the old one. The server enforces repository
+permissions and protected-branch rules for each write.
 
 ```sh
 export TAUCETI_FORGEJO_ORIGIN=https://git.taucetiproject.org
@@ -182,7 +189,8 @@ it cannot match to a GitHub team member, and no App signs on Forgejo, so an acco
 Forgejo itself can never sign: reviews there must be posted from accounts that sign in with GitHub.
 
 A worker decides whether to review on Forgejo from the same team: it lists it with its Forgejo
-credential and looks for its Forgejo login. `--no-github --forgejo --only review` therefore needs
+credential, which needs the `read:organization` scope for that (Forgejo access, above), and looks
+for its Forgejo login. `--no-github --forgejo --only review` therefore needs
 no GitHub account, and a GitHub account on the host that is on the GitHub team does not stand in
 for a Forgejo account that is not on the Forgejo one.
 
@@ -245,8 +253,9 @@ covers runtime resolution and archive reuse. TauCetiReview's shared CLI and
 publication suites exercise both source adapters with the same deterministic
 reviewer, unchanged/changed-head retries, and publication recovery scenarios.
 `tests/integration_forgejo_worker.py` starts stock Forgejo over HTTPS and tests
-the actual token scopes, PR creation, Git claims, source preparation, publication,
-retry recovery, repair selection, replies, and stale-head refusal.
+the actual token scopes, including the `reviewers` team listing, PR creation, Git
+claims, source preparation, publication, retry recovery, repair selection,
+replies, and stale-head refusal.
 
 ```sh
 python tests/worker_sources.py

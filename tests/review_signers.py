@@ -238,6 +238,7 @@ class NativeSigners(unittest.TestCase):
         self.assertIsNone(github.signer_logins(self.source))  # every board stays readable
         self.assertIn("alice-native is not a member", self.logged[0])
         self.assertIn("alice-native may not list", self.logged[1])
+        self.assertIn("lacks the read:organization scope", self.logged[1])  # the other cause, named
 
     def test_an_outage_is_no_answer_and_is_asked_again_after_a_minute(self):
         self.refusal = 503

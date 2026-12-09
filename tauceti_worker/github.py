@@ -449,9 +449,9 @@ def _native_signers(source, spec) -> frozenset[str]:
     """The lowercased signer logins on a Forgejo source: the listed logins, or the members of its
     own team of that name. A login means something only on the forge that issued it, and no App
     signs there. The forge refuses the listing (403 or 404) to an account outside the team's
-    organization, and to a token that may not read organizations; either way the account cannot
-    be shown to sign. That answer and a listing are kept for fifteen minutes, any other failure
-    for one."""
+    organization, and to a token without the `read:organization` scope; either way the account
+    cannot be shown to sign. That answer and a listing are kept for fifteen minutes, any other
+    failure for one."""
     from urllib.parse import quote, urlencode
 
     from tauceti_tools.forge import ForgeError
@@ -497,7 +497,7 @@ def _native_membership(source, spec) -> bool | None:
             return None
         log(
             f"review: skipped on {where}; {actor.login} may not list {spec} there (HTTP {error.status}), so "
-            "is not a member, or its token cannot read organizations"
+            "is not a member, or its token lacks the read:organization scope"
         )
         return False
     if not member:

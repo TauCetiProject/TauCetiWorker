@@ -213,7 +213,9 @@ of its cascade, and `--only review` refuses to start, so no subscription or API
 budget is spent on reviews that would not count. The check is cached for fifteen
 minutes, so an invitation takes effect on its own. Each forge is asked about the
 account the worker publishes as there: the Forgejo account against Forgejo's team
-of that name, whatever GitHub account the host has, and the other way round.
+of that name, whatever GitHub account the host has, and the other way round. On
+Forgejo the worker lists that team with its own token, which therefore needs the
+`read:organization` scope ([Forgejo access](docs/forgejo-worker.md#forgejo-access)).
 
 `TAUCETI_SCOREBOARD_SIGNERS` overrides the team for a worker: `@org/team`, a
 comma-separated login list, or `*` to let every account review. Unset or empty,
