@@ -633,6 +633,38 @@ class SharedAttemptsTests(unittest.TestCase):
         for partial in (False, True):
             self.assertEqual(classify(partial=partial), ([(7, True)], 0), partial)
 
+    def test_a_spent_rebase_budget_closes_a_pr_only_on_completed_attempts(self):
+        first, surveyor = self.counters("first"), self.counters("surveyor")
+        rebase = "rebase-pr-7"
+        limit = {rebase: survey_mod.MAX_REBASE_ATTEMPTS}
+        for _ in range(survey_mod.MAX_REBASE_ATTEMPTS - 1):
+            saved = first.checkpoint((rebase,))
+            self.assertTrue(first.charge(limit))
+            first.settle(saved)
+        # A peer has reserved the last attempt and not finished it: it may yet be refunded.
+        last = first.checkpoint((rebase,))
+        self.assertTrue(first.charge(limit))
+
+        def classify():
+            pr = replace(healthy(), mergeable="CONFLICTING", build_success=False)
+            sv = survey_mod.Survey(worker_id="test", me_login="me", open_prs=[pr])
+            survey_mod.classify_survey(None, None, None, surveyor, sv, enabled={"rebase"}, pending=set())
+            return sv, [(c.pr, c.final_resolution) for c in sv.rebaseable.actionable], len(sv.rebaseable.suppressed)
+
+        sv, offered, suppressed = classify()
+        self.assertEqual((offered, suppressed), ([], 1))
+        candidate = replace(sv.rebaseable.suppressed[0], final_resolution=True)
+        claims = SimpleNamespace(begin_branch_work=Mock(return_value=False))
+        closer = SimpleNamespace(counters=surveyor, claims=claims)
+        self.assertIsNone(work_units._close_spent_pr(closer, sv, candidate, stage="rebase"))
+        claims.begin_branch_work.assert_not_called()
+        # Once the last attempt completes, the owned conflicting head is offered for closure.
+        first.settle(last)
+        sv, offered, suppressed = classify()
+        self.assertEqual((offered, suppressed), ([(7, True)], 0))
+        self.assertIsNone(work_units._close_spent_pr(closer, sv, sv.rebaseable.actionable[0], stage="rebase"))
+        claims.begin_branch_work.assert_called_once()
+
     def test_another_github_repository_has_its_own_budgets(self):
         self.shared.mkdir()
         self.shared.chmod(0o2770)

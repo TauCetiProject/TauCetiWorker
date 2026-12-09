@@ -297,6 +297,21 @@ def capability(directory=None):
         )
 
 
+def pool_capability(env=None):
+    """``capability`` in the pool, where a round runs it first.
+
+    The default temporary directory can sit on another filesystem and give the wrong answer either
+    way: in a container it is the container's own overlay, which cannot hold an overlay's upper."""
+    if platform.system() != "Linux" or not shutil.which("bwrap"):
+        return capability()
+    pool = root(env)
+    try:
+        pool.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError as error:
+        return False, f"rootless OverlayFS unavailable: cannot create the shared Mathlib pool: {error}"
+    return capability(pool)
+
+
 def git(path, *args):
     p = subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True, timeout=30)
     if p.returncode:
@@ -417,6 +432,11 @@ def _purpose(cwd):
     return {}
 
 
+def bump_round(cwd):
+    """Whether the current round in ``cwd`` works on an automatic bump (set_round_purpose)."""
+    return bool(_purpose(cwd).get("bump"))
+
+
 @contextlib.contextmanager
 def rebase_target(cwd, env):
     """For a round whose job is to rebase onto main, prepare Mathlib for main, not the branch.
@@ -425,7 +445,10 @@ def rebase_target(cwd, env):
     is chosen and the dependency checkouts are synchronized, the workspace carries origin/main's
     dependency files; ``restore()`` puts the branch's own files back before the agent starts.
     After the agent's rebase the pins agree with the shared build. Until then the agent's
-    ``lake`` refuses to run (scripts/lake-guard.py), so it cannot compile the old Mathlib."""
+    ``lake`` refuses to run (scripts/lake-guard.py), so it cannot compile the old Mathlib.
+
+    A rebase of an automatic bump is the exception: merging main keeps the bump's own pin, which
+    is the newer Mathlib, so the round prepares the branch's Mathlib as any other bump round does."""
     restored = [True]
 
     def restore():
@@ -440,7 +463,7 @@ def rebase_target(cwd, env):
 
     saved = {}
     purpose = _purpose(cwd)
-    if purpose.get("rebase") or purpose.get("repair"):
+    if (purpose.get("rebase") and not purpose.get("bump")) or purpose.get("repair"):
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 ["git", "-C", str(cwd), "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"],

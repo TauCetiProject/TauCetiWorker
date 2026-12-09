@@ -1,0 +1,28 @@
+# cloudflared tunnel configuration for queue.taucetiproject.org: ~/.cloudflared/config.yml on the
+# service host (docs/queue/operations.md, "Public endpoint"). Replace be28d750-6092-4526-8aed-76a0d0bf7c66 with the UUID
+# that `cloudflared tunnel create tauceti-queue` prints; the credentials file it writes stays
+# under ~/.cloudflared/ with mode 0600.
+tunnel: be28d750-6092-4526-8aed-76a0d0bf7c66
+credentials-file: <path of the tunnel credentials JSON, see C11>
+ingress:
+  - hostname: queue.taucetiproject.org
+    service: http://127.0.0.1:8780
+    originRequest:
+      connectTimeout: 10s
+      noTLSVerify: false
+  - hostname: bors.taucetiproject.org
+    service: http://127.0.0.1:8780
+    originRequest:
+      connectTimeout: 10s
+      noTLSVerify: false
+  - hostname: gerat.taucetiproject.org
+    service: http://127.0.0.1:8780
+    originRequest:
+      connectTimeout: 10s
+      noTLSVerify: false
+  - hostname: queue-rehearsal.taucetiproject.org
+    service: http://127.0.0.1:8781
+    originRequest:
+      connectTimeout: 10s
+      noTLSVerify: false
+  - service: http_status:404

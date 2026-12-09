@@ -1,0 +1,57 @@
+{
+  "TauCeti": {
+    "BORS_CANDIDATE_ASSEMBLER": "local",
+    "CI_RESOURCE_EXPERIMENT": "1",
+    "FLEET_CI_ENABLED": "true",
+    "FLEET_INVENTORY_APP_ID": "5843973",
+    "FLEET_PRIORITY_LABEL": "grh",
+    "FLEET_RUNNER_GROUP_ID": "3",
+    "HOSTED_RUNNER_BUDGET": "12",
+    "LAKE_CACHE_ARTIFACT_ENDPOINT": "https://ec2169bdf033f56b009956d4b64ba8ef.r2.cloudflarestorage.com/tauceti-cache/artifacts",
+    "LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC": "https://cache.taucetiproject.org/artifacts",
+    "LAKE_CACHE_REVISION_ENDPOINT": "https://ec2169bdf033f56b009956d4b64ba8ef.r2.cloudflarestorage.com/tauceti-cache/revisions",
+    "LAKE_CACHE_REVISION_ENDPOINT_PUBLIC": "https://cache.taucetiproject.org/revisions",
+    "LAKE_CACHE_TRUSTED_ARTIFACT_ENDPOINT": "https://ec2169bdf033f56b009956d4b64ba8ef.r2.cloudflarestorage.com/tauceti-trusted-cache/artifacts",
+    "LAKE_CACHE_TRUSTED_ARTIFACT_ENDPOINT_PUBLIC": "https://trusted-cache.taucetiproject.org/artifacts",
+    "LAKE_CACHE_TRUSTED_REVISION_ENDPOINT": "https://ec2169bdf033f56b009956d4b64ba8ef.r2.cloudflarestorage.com/tauceti-trusted-cache/revisions",
+    "LAKE_CACHE_TRUSTED_REVISION_ENDPOINT_PUBLIC": "https://trusted-cache.taucetiproject.org/revisions",
+    "MERGE_BACKEND": "bors",
+    "MERGE_EXPERIMENT": "{\"schema\":\"tauceti-merge.experiment/v2\",\"mode\":\"bors_only\",\"id\":\"20261008-bors-fair-admission-24h\",\"duration_hours\":24,\"created_at\":\"2026-10-08T03:08:51.412Z\",\"enabled\":false,\"baseline\":{\"main_sha\":\"085725a313ec0f5424c93e03069d711af352dd8f\",\"merge_backend\":\"queue\",\"backend_updated_at\":\"2026-10-07T02:02:34Z\",\"github_queue\":[{\"merge_method\":\"SQUASH\",\"max_entries_to_build\":5,\"min_entries_to_merge\":1,\"max_entries_to_merge\":2,\"min_entries_to_merge_wait_minutes\":0,\"grouping_strategy\":\"ALLGREEN\",\"check_response_timeout_minutes\":360}],\"bors\":{\"max_batch_size\":128,\"timeout_sec\":36000,\"prerun_timeout_sec\":10800},\"github_entries\":192,\"review_policy_commit\":\"17b59b39a44a15aaa7ee3913653b82b1112e5f92\",\"controller_commit\":\"4d19df2c88af3519042cec67f1ace221f978aae3\",\"previous_experiment_id\":\"20261006-bors-then-queue-24h\"}}",
+    "NAMESPACE_BUILD_CAP": "8",
+    "NAMESPACE_ENABLED": "false",
+    "NO_STACK_APPLY": "true",
+    "PR_STATUS_SHARED_EVIDENCE": "true",
+    "STAGING_RUNS_ON": "[\"self-hosted\",\"linux\",\"x64\",\"tauceti-fleet-staging\",\"fleet-74773fc7f54d4877add11d80113fe340\"]",
+    "TAUCETI_MAIN_INTEGRATION_ENABLED": "true",
+    "TAUCETI_MIXED_QUEUE_CI_ENABLED": "true"
+  },
+  "TauCetiCI": {
+    "FLEET_INFRA_CI": "true"
+  },
+  "TauCetiFleet": {
+    "FLEET_INFRA_CI": "true"
+  },
+  "TauCetiRoadmap": {
+    "CLAIM_BOT_APP_ID": "4112717",
+    "LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC": "https://cache.taucetiproject.org/artifacts",
+    "LAKE_CACHE_REVISION_ENDPOINT_PUBLIC": "https://cache.taucetiproject.org/revisions",
+    "SYNC_BOT_APP_ID": "4158112"
+  },
+  "TauCetiTools": {
+    "FLEET_INFRA_CI": "true"
+  },
+  "TauCetiWebsite": {
+    "REVIEW_DATA_REPO": "TauCetiProject/TauCetiReviewSite",
+    "REVIEW_DATA_URL": "https://taucetiproject.github.io/TauCetiReviewSite/data/"
+  },
+  "TauCetiWorker": {
+    "FLEET_INFRA_CI": "true"
+  },
+  "forgejo-stage1-rehearsal-20261109": {
+    "FORGEJO_SOURCE_CI_ENABLED": "false",
+    "LAKE_CACHE_ARTIFACT_ENDPOINT": "https://exemption-milan-potential-boundary.trycloudflare.com/artifacts",
+    "LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC": "https://exemption-milan-potential-boundary.trycloudflare.com/artifacts",
+    "LAKE_CACHE_REVISION_ENDPOINT": "https://exemption-milan-potential-boundary.trycloudflare.com/revisions",
+    "LAKE_CACHE_REVISION_ENDPOINT_PUBLIC": "https://exemption-milan-potential-boundary.trycloudflare.com/revisions"
+  }
+}

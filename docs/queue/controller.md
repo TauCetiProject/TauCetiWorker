@@ -169,7 +169,11 @@ I/O, below):
    evidence (the worker replays the chain itself and resolves each conflict in turn,
    docs/queue/repair-task.md, "Rebase conflicts: one commit at a time");
    a head with an open task waits for a worker; otherwise CI (below) and, on a pass, promotion
-   through the outbox.
+   through the outbox. Before sending the CI request of a head whose tip passed its own
+   verification (`_verified_awaiting_dispatch`, which a head sealed from its prepared pre-rebase
+   meets once based on the canonical commit), step 6's pre-rebase and step 7's pre-rebased
+   preparation run here, and the outbox is drained so the new task's refs are on GitHub: the send
+   takes minutes, and the next batch's preparation should not wait for it (decision 330).
 6. Pre-rebase (below): supersede stale `pre_rebase` tasks; once the head's chain is submitted and
    waits for its verdict, replay the oldest open batch onto the head's tip, creating a `pre_rebase`
    task for a conflict only once the batch is prepared (below).
@@ -311,7 +315,8 @@ pre_rebase task T`), and each open batch's status carries `background` (below).
 Pre-rebase (item 9 of "Pipeline acceleration behind the head" in the plan): once the head's chain is
 submitted and validated and waits for its CI verdict (`_pre_rebase_blocked` is None: the head is based
 on the canonical commit, has no open task and no claim, and its current version has a dispatched
-attempt that is pending, passed, or failed on infrastructure), the oldest open batch is replayed onto
+attempt that is pending, passed, or failed on infrastructure, or its tip passed its own verification
+and only the send of its CI request is outstanding, decision 330), the oldest open batch is replayed onto
 the head's tip with `chain.replay`, never earlier, since the head's unsettled conflicts and build
 would leak into the replay; `pre_rebase_enabled` turns it off. The batch stays open on its own base
 and keeps its own chain (insertion appends there); the result is recorded beside it
@@ -478,7 +483,8 @@ in `artifact_pool.seeds` ran with the read-only seed packages (`packages: "seed"
 candidate-writable packages loads configurations and Mathlib's cache executable that candidate code
 may have written, which could fetch anything into the pool; and every repair-cache revision seeded
 into it both lands with the tip or already has (the tip, one of its ancestors, one of the batch's
-own `batch_tips`, or the tip a `landed` batch landed as) and has clean provenance itself. Another
+own `batch_tips`, a prepared tip of its own pre-rebased chain whose `onto` lands with the tip
+(`_prepared_tips`), or the tip a `landed` batch landed as) and has clean provenance itself. Another
 batch's unlanded tip (a head's earlier tip, a landed batch's superseded one) can hold outputs of
 members that never land. Provenance is the `output_provenance` table (`_record_provenance`): when a
 submission or clean release of a tip carries an `artifact_pool` that passes the same rule, the tip's
@@ -597,7 +603,7 @@ CI: the attempt for the head's current version is dispatched with `dispatch_cand
 named the head or `polling_interval_seconds` elapsed, recording runner, host, phases and progress
 times. The verdict is the `build`, `bump-guard` and `scope` commit statuses on the tip whose `run_id`
 is the run that completed for this attempt, all three `success` (a red `scope` or `bump-guard` beside
-a green `build` is a source failure carrying the status description); anything else (no run within `dispatch_timeout_seconds`, a lost run, a cancelled, timed out or skipped run, a completed run without a bound status, a
+a green `build` is a source failure carrying the status description); anything else (no run within the dispatch timeout, `dispatch_timeout_seconds` or longer while GitHub creates runs late, a lost run, a cancelled, timed out or skipped run, a completed run without a bound status, a
 status from another run, a failure whose description starts with `infrastructure` or whose findings
 are all of kind `infrastructure`) is an infrastructure outcome: the candidate is unchanged and is
 re-dispatched after `infrastructure_retry_backoff_seconds * 2^min(n,3)`, indefinitely until
@@ -633,6 +639,22 @@ hold outputs of members that never landed (decision 202).
 Every task's `warm_revs` (`Controller._warm_revs`) names the same tips after the batch tips it lists
 and before the base.
 
+A prepared pre-rebased chain becomes a `batch_tips` entry only when the head it was prepared on lands
+as that tip and `main` stays there. When `main` moves first (a control-file lane batch or a direct
+commit lands), the seal replays the prepared chain onto the new `main`, and the prepared tip, whose
+outputs a worker published and whose tree differs only in what `main` added, would otherwise be
+listed nowhere: staging then rebuilt the batch's whole dependency closure (batch 1525, 5 December).
+So between the batch's previous tips and the landed heads' tips, the dispatch also lists, newest first
+and at most `REPAIR_OUTPUTS_PREVIOUS_TIPS`, the tips preparations of the batch's pre-rebased chain
+published, adopted submissions (`pre-rebase-prepared` journal entries) and clean releases (`prepared`
+with `pre_rebased`), by `Controller._prepared_tips`, whose outputs
+have this batch's clean provenance (`output_provenance`) and whose `onto` lands with the head's tip:
+an ancestor of it, or the tip a `landed` batch landed as. Such a tip holds only the batch's own
+members on landed code, like its own `batch_tips`, so `_pool_problem` accepts it as a seed by the
+same rule, after the cheaper landed-batch check and with at most one `git merge-base` per distinct
+`onto`. Every task kind but `pre_rebase` names them in `warm_revs` after the batch's previous
+tips, by the same rule against the task's tip.
+
 Staging never builds on a `main` revision whose Lake cache is not published. Before any dispatch
 (after a live run is re-adopted, which needs none) the controller asks the public revision endpoint
 (`base_cache_endpoint`) for the map `pr-build.yml`'s cache lookup reads: the URL is TauCetiTools'
@@ -666,7 +688,9 @@ whose run is live is never issued, because pr-build.yml's concurrency group woul
 before any re-dispatch of a tip dispatched before, the controller asks `find_candidate_run` for the
 newest run for it since its first attempt, and when that run is still `queued` or `in_progress` it
 re-adopts it whatever the attempt was classified as: the newest attempt row becomes pending again,
-bound to the run, and `run-readopted` is journaled. `retry_ci` refuses with reason `live-run` while
+bound to the run, and `run-readopted` is journaled. With source-candidate CI every attempt of the tip
+is looked at, and the run furthest along is re-adopted (in progress before queued, then the earliest
+started or created; `live_rank`), not the newest. `retry_ci` refuses with reason `live-run` while
 such a run exists; cancel the run on GitHub first to force a fresh dispatch.
 
 A run for a candidate the queue no longer uses is cancelled by the controller, not left to the
@@ -691,6 +715,105 @@ under an older policy schema stays cancellable, and a run with no stored ownersh
 cancelled. A cancelled run is never treated as
 lost or as an infrastructure failure: its attempt is no longer observed, the re-adoption of live
 runs skips it, and observation of a newer attempt never binds to it.
+
+### Late runs (decision 304)
+
+During a GitHub incident GitHub can accept a dispatch and create its run much later: on 3 Dec 2026
+it created runs 28 to 31 minutes after their dispatches, so the controller closed five attempts in
+a row after 10 minutes each, and their late runs were five builds of the same tip on one staging
+runner. One of them passed and was thrown away, because only the head's current attempt could land.
+
+Detecting it. A dispatch is late when its run appeared `dispatch_timeout_seconds` or more after it
+was sent, or it closed with no run (`unowned-run:` or `no-run:`). `_slow_dispatch_streak` counts
+the queue's own most recent dispatches in a row that were late, over attempts sent in the last four
+hours; the first prompt run ends the streak. No status page is read.
+
+Waiting longer. The dispatch timeout is `dispatch_timeout_seconds` doubled for each late dispatch in
+the streak, at most `dispatch_timeout_max_seconds` (default 2700, so 600, 1200, 2400, 2700 seconds;
+`_dispatch_timeout`). It applies to closing an attempt with no run, and to settling a cancel intent
+by age. While the timeout is extended, a source-candidate attempt that closed with no run is
+re-dispatched no sooner than the extended timeout after it closed (on top of the usual
+infrastructure backoff or the automatic backoff, whichever applies), since the search below adopts a late run meanwhile, and the head's reasons
+say `GitHub is creating runs late`.
+
+Keeping one build. Every `late_run_scan_seconds` (default 300; 0 turns this off) while the head has
+closed attempts at its current version, tip and base (closed because no run appeared in time, or
+superseded), sent in the last four hours, not cancelled and with no open cancel intent,
+`_reconcile_late_runs` lists their owned runs (`SourceCandidateCI.late_runs`) after the current
+attempt has been observed. Of those runs and the current attempt's, the one furthest along is kept:
+
+1. a late verified pass that may count (below);
+2. a run in progress, earliest started first;
+3. a queued run, earliest created first;
+4. a dispatch whose run has not appeared yet.
+
+The current attempt wins ties. Only a run of an attempt that closed because its dispatch produced
+no run in time, or (live runs only, as for a re-adoption) of a superseded attempt, can be kept in
+place of the current attempt's. A better late run is adopted (`_adopt_late_run`, journaled
+`late-run-adopted`): its attempt becomes pending again, bound to that run, with compare-and-set on
+its row and on the current attempt's, which becomes `superseded` with a `readopted-over:` detail so
+that it is never the current attempt again; newer closed attempts are set aside as for a re-adoption.
+Every other queued or in-progress run of those attempts (including a second run of the kept
+attempt's own request), and the replaced current attempt's run, is then cancelled
+(`_cancel_late_runs`, journaled `ci-cancelled` with `late: true`). Before each request the run gets
+a durable `late_cancel:<run>` record, which `_settle_late_cancels` retries every tick with the
+outbox's backoff, whatever happens to the head meanwhile, until GitHub accepts the cancel or reports
+the run completed (given up once the run is 24 hours old). A run with an open record is never
+adopted or re-adopted. The attempt itself is not marked cancelled, so every later search, which
+lists the attempts' runs again, still finds a further run GitHub creates for the same dispatch.
+Nothing is cancelled or adopted while publication is disabled. The current attempt
+keeps its place while it is a verified pass or source failure: no late run is adopted over it, and
+live late runs of the same tip are cancelled. With no current attempt to keep (the newest attempt
+closed), live late runs are left to the re-adoption before the next dispatch.
+
+What is touched. Only runs recorded in `ci_request_runs` for one of these attempts, which discovery
+records only with the verified request receipt or result artifact of that attempt's frozen request
+(`RequestLedger.record_owned_run`); a run whose title merely matches is never adopted or cancelled.
+Cancellation goes through `SourceCandidateCI.cancel_run`, authorised by that stored row. A run
+created 24 hours ago or more, or of unknown age, is never cancelled here, so the GitHub zombie runs
+(github-zombie-runs.md) are never touched; they belong to no attempt in any case. The legacy
+(non-source) CI path has no late-run search.
+
+### When a late pass may land the head
+
+A late run's pass may land the head although its attempt was closed. This changes what can trigger
+a landing, so the rule is narrow, and the late run gains nothing a current attempt's run would not
+need. `_late_pass_counts` admits a late completed run only when all of these hold:
+
+- **Ours.** The run is the ledger's selected owner of the attempt's frozen request, with the same
+  stored ownership proof a current attempt's run has, and its result is the verified result
+  artifact for that request and run attempt, read through `SourceCandidateCI.observe` exactly as
+  for a current attempt. A run with no proof, or a proof for another request, is never returned by
+  the search (`late_runs`), and `record_owned_run` refuses a proof whose request digest differs.
+- **A verified pass.** The verified classification is `passed`. A missing result, any other
+  classification, or a run that is not the attempt's owner never counts.
+- **Closed only because the run was late.** The attempt's outcome is `infrastructure` because its
+  dispatch produced no run in time (`unowned-run:` or `no-run:`, `_no_run_closure`), it was never
+  cancelled and has no cancel intent, and its `request_id` is the one scanned. Such an attempt
+  stays eligible after a re-adoption of another attempt set it aside (`readopted-over:`), since that
+  changes nothing about its request or why it closed. An attempt whose outcome is `superseded` (an
+  operator's `retry_ci`, a newer dispatch, or replaced here by a run further along) is never
+  adopted for its pass.
+- **Unchanged since dispatch.** The attempt row and its frozen request (which the result artifact
+  is bound to, and which `RequestLedger.load` cross-checks against the row) both name the head's
+  current batch, version, tip and base, and the frozen accepted members equal the head's current
+  accepted members (`SourceCandidateCI.late_pass_matches`). A pass for an older version, another
+  tip, or other members is refused, even when the tip is identical.
+- **Not stale relative to main.** The head's base is the canonical commit as last read. Promotion
+  then fast-forwards `main` from exactly that base (`expected_parent`), so `main` moving in between
+  refuses the push and the head is rebased instead.
+- **Nothing newer outranks it.** The current attempt is not a verified pass or source failure: a
+  verified source failure of the same tip sends the head to repair and is never overridden by a
+  late pass.
+
+Adoption grants nothing by itself. It only makes the closed attempt the head's current attempt
+again; from there the ordinary path runs unchanged: `_observe_source_attempt` reads the verified
+result and records the pass, `_promote` queues the promotion for that attempt, and
+`_perform_promotion` re-checks the attempt's batch, version, tip, base, outcome and cancellation,
+re-observes the verified result (`verify_promotion`), compares the frozen membership again,
+re-verifies source approval, and fast-forwards with the expected parent. So a late pass lands only
+when every check a current attempt's pass must pass holds at landing time, and the extra conditions
+above hold when it is adopted.
 
 Promotion: an outbox entry `promote:<batch>:<version>:<tip>` that fast-forwards the canonical
 branch from the recorded expected parent to the tip (no merge commit). Before pushing, and on every
@@ -916,10 +1039,14 @@ and reported in status:
 | `sealed_successor_min_members` | 100 | seal oldest unsealed batches at this size until two active batches are sealed in total, including the head; 0 disables new successor sealing |
 | `repair_concurrency` | 1 | maximum live task claims in total; background tasks hold at most one fewer, so 1 allows no background claims |
 | `background_start_limit` | 2 | a non-head task may start only while the total live claim count is below this limit; with repair concurrency 3, only a head task can increase the total from two to three |
+| `critical_lean_jobs` | 32 | Lean jobs of the next head's pre-rebased preparation's builds within the repair workers' host-wide budget ([repair-task.md](repair-task.md), "Host-wide Lean job budget"); at most the per-build cap (16) turns the budget off. Sent in every claim's `extra.lean_budget` and renewal, so it reaches running tasks |
+| `repair_lean_job_budget` | 48 | the host's Lean jobs the critical preparation and the other repair workers' builds share; 0 turns the budget off |
 | `stall_interval_seconds` | 900 | build silence after which status raises a stall |
 | `publication_enabled` | false | shadow mode when false: no dispatch, promotion, comment, label, close or ref push; status says what would happen |
 | `claim_ttl_seconds` | 900 | claim lifetime between renewals |
 | `dispatch_timeout_seconds` | 600 | no run found after a dispatch: infrastructure |
+| `dispatch_timeout_max_seconds` | 2700 | the dispatch timeout doubles per late dispatch in a row up to this ("Late runs") |
+| `late_run_scan_seconds` | 300 | how often the head's closed attempts are searched for late runs; 0 turns adoption and cancelling of late runs off ("Late runs") |
 | `lost_run_seconds` | 14400 | an in-progress run whose jobs and `updated_at` have not moved for this long is lost (CI section above) |
 | `infrastructure_retry_backoff_seconds` | 60 | base of the re-dispatch backoff |
 | `inference_failure_threshold` | 3 | consecutive provider failures that start a hold |
@@ -954,7 +1081,8 @@ and reported in status:
 | `base_cache_alert_seconds` | 7200 | a wait for a published base this long raises a status alert and one direct message; 0 never |
 | `emergency_enabled` | false | accept emergency requests (`bors emergency`, `POST /admin/emergency`); off refuses them `disabled`, and a request already accepted keeps running |
 | `emergency_evict` | false | the emergency batch takes the head from a running ordinary head unless it is about to land or publishing its final oleans (`_evict`); off, it waits for the running head to land |
-| `control_lane_enabled` | false | with mixed sources admitted under GitHub primary, stage GitHub PRs whose own diff leaves the native path policy in the control-file lane batch, sealed next after the emergency batch and never repaired ([mixed-sources.md](mixed-sources.md), "The control-file lane"); off stages a live lane batch as an ordinary one |
+| `control_lane_enabled` | false | with mixed sources admitted under GitHub primary, stage GitHub PRs whose own diff leaves the native path policy in the control-file lane batch, sealed next after the emergency batch and never repaired ([mixed-sources.md](mixed-sources.md), "The control-file lane"); off stages a live lane batch as an ordinary one, and a control-file PR joins ordinary batches with a repository admin's grant of its head (decision 344, "Admin scope grants in ordinary batches") |
+| `control_lane_yields_to_prepared` | true | when the head lands, the lane batch lets the next ordinary batch go first once if that batch's preparation on `main` is finished or claimed, and goes right after it (`_lane_yields_to`, decision 330 B; [mixed-sources.md](mixed-sources.md), "The control-file lane"); off, the lane batch always goes first |
 | `sprint_label` | empty | sprint mode: only waiting inputs whose PR carries this label (case-insensitive, `inputs.labels`) enter batches; setting it dissolves every open batch but the emergency batch and a head it evicted, returning members to waiting with their approvals (`_dissolve_open_batches`); the head is untouched ([operations.md](operations.md), "Sprint mode") |
 | `no_repair_labels` | `["dont-repair-in-queue"]` | labels (case-insensitive) by which an author opts a PR out of agent edits; such a member is only ever emptied and withdrawn as `problem-anticipated` |
 | `main_integration_enabled` | false | the main-integration backfill (below): build queued members of unsealed batches on the current canonical commit while PR CI is idle |

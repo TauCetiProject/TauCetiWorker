@@ -102,6 +102,7 @@ RUN_STDLIB=(
   local_lint.py
   lean_pressure.py
   repair_pressure.py
+  repair_lean_budget.py
   repair_agent_tools.py
   repair_parallel_fold.py
   round_storage.py
@@ -169,6 +170,7 @@ RUN_STDLIB=(
   local_axioms.py
   verification.py
   verification_audit.py
+  verification_lazy.py
   ledger_blocking.py
   loop_sigterm.py
   graceful_restart.py
@@ -188,6 +190,7 @@ RUN_STDLIB=(
   prices.py
   progress_tool_failure_log.py
   progress_generation_retry.py
+  progress_area_claims.py
   progress_host_lock.py
   progress_publication.py
   process_cleanup.py
@@ -196,6 +199,7 @@ RUN_STDLIB=(
   quota_auto_refresh.py
   quota_usage_credentials.py
   quota_cache_fp.py
+  quota_codex_auto_refresh.py
   quota_loop_refresh.py
   quota_wakeups.py
   quota_shared_usage.py
@@ -203,8 +207,10 @@ RUN_STDLIB=(
   queue_commands.py
   queue_github_adapter.py
   queue_main_integration.py
+  queue_bump_auto.py
   queue_forgejo_pr_build.py
   queue_feeds.py
+  queue_feed_scale.py
   queue_landing_receipts.py
   queue_server.py
   queue_bump_push.py
@@ -264,6 +270,7 @@ RUN_STDLIB=(
   review_sync_failure.py
   quota_claude_bootstrap.py
   quota_claude_windows.py
+  quota_claude_stream.py
   quota_launch_stage.py
   quota_codex_windows.py
   quota_reason.py
@@ -310,9 +317,11 @@ RUN_STDLIB=(
   extra_roadmap_prompt.py
   spread_candidates.py
   ssl_cert_file.py
+  production_config_check.py
   staging_journal_report.py
   status_labels.py
   target_list.py
+  roadmap_reports.py
   target_landings.py
   target_maintenance.py
   tend_bot_permissions.py
@@ -326,6 +335,7 @@ RUN_STDLIB=(
   round_worktrees.py
   direct_run_isolation.py
   background_relink.py
+  lake_prune.py
   checkout_without_pull_ref.py
 )
 # special-cased python tests (handled explicitly in run_one)
@@ -344,7 +354,7 @@ NATIVE_FS=(queue_repair_cache.py cache_storage.py shared_mathlib.py retention.py
 # Modules that read README.md, docs/*.md or workers.toml.example and assert on their contents. A
 # change that touches only documentation can break these and nothing else, so CI runs just this
 # group for it. The guard below keeps the list honest.
-DOCS_CONTRACT=(pr_targeting.py review_throttles.py forge_contracts.py target_list.py roadmap_umbrella.py)
+DOCS_CONTRACT=(production_config_check.py pr_targeting.py review_throttles.py forge_contracts.py target_list.py roadmap_umbrella.py)
 # Modules whose code under test scans every process of the user (/proc, pgrep) and fails closed
 # or holds back when another process is busy or uninspectable. Concurrent modules (their sandboxed
 # children, a detached `git gc`) can disturb that scan, so with -j above 1 these run one at a

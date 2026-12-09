@@ -31,6 +31,16 @@ def running(pid):
     return bool(result.stdout.strip()) and not result.stdout.strip().startswith("Z")
 
 
+def write_pid(path):
+    """Child-side statements that publish the child's PID at `path` by rename.
+
+    Tests poll for the file and then read it, so it must never exist empty: a reader
+    could see it between open and write, and a TERM handled there would leave it so.
+    """
+    partial = f"{path}.partial"
+    return f"import os; open({partial!r},'w').write(str(os.getpid())); os.replace({partial!r},{str(path)!r}); "
+
+
 class Cleanup(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -67,11 +77,12 @@ class Cleanup(unittest.TestCase):
         code = (
             "import os,signal,sys,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
             + ("exec('if os.fork(): os._exit(0)'); " if double_fork else "")
-            + "open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(3600)"
+            + write_pid(self.pidfile)
+            + "time.sleep(3600)"
         )
         parent = (
             "import subprocess,sys,time; from pathlib import Path; "
-            f"child=subprocess.Popen([sys.executable,'-c',{code!r},{str(self.pidfile)!r}]"
+            f"child=subprocess.Popen([sys.executable,'-c',{code!r}]"
             + ("" if inherit_output else ",stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL")
             + (",start_new_session=True" if detached else "")
             + "); "
@@ -138,18 +149,20 @@ class Cleanup(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "kernel child subreaping is Linux-specific")
     def test_detached_orphans_are_reaped_while_the_tool_is_still_running(self):
-        orphan = "import os,sys; open(sys.argv[1], 'w').write(str(os.getpid()))"
+        orphan = write_pid(self.pidfile)
         intermediary = (
-            f"import subprocess,sys; subprocess.Popen([sys.executable,'-c',{orphan!r},{str(self.pidfile)!r}], "
-            "start_new_session=True)"
+            f"import subprocess,sys; subprocess.Popen([sys.executable,'-c',{orphan!r}], start_new_session=True)"
         )
         parent = f"import subprocess,sys,time; subprocess.run([sys.executable,'-c',{intermediary!r}]); time.sleep(60)"
         with processes.owned_process([sys.executable, "-c", parent], env=self.env) as process:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 10
             while not self.pidfile.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(self.pidfile.exists())
-            path = Path(f"/proc/{self.pidfile.read_text()}")
+            path = Path(f"/proc/{int(self.pidfile.read_text())}")
+            # Its own deadline: a slow start must not eat the reaping time. The tool sleeps 60 s,
+            # so reaping within this one still happens before session exit.
+            deadline = time.monotonic() + 10
             while path.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertFalse(path.exists(), "orphan zombie retained until session exit")
@@ -198,7 +211,8 @@ class Cleanup(unittest.TestCase):
         code = (
             "import signal,sys,time; from pathlib import Path; "
             f"signal.signal(signal.SIGTERM,lambda *_: (time.sleep(.15),Path({str(flushed)!r}).write_text('done'),sys.exit(0))); "
-            f"Path({str(self.pidfile)!r}).write_text(str(__import__('os').getpid())); time.sleep(3600)"
+            + write_pid(self.pidfile)
+            + "time.sleep(3600)"
         )
         with processes.owned_process([sys.executable, "-c", code], env=self.env) as process:
             deadline = time.monotonic() + 5

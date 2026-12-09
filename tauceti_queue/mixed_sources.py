@@ -848,6 +848,26 @@ class MixedSources:
         paths = chain.git(self.clone, "diff", "--name-only", "-z", "--no-renames", base, tip, "--").split("\0")
         return all(not path or path.startswith(policy.prefix) or path in policy.allow_files for path in paths)
 
+    def outside_policy(self, path):
+        """Whether `path` is outside the native path policy (always False without a path policy)."""
+        policy = self.native.admission_policy
+        if not hasattr(policy, "prefix"):
+            return False
+        return bool(path) and not path.startswith(policy.prefix) and path not in policy.allow_files
+
+    def restricted_paths(self, base, tip):
+        """The paths `base..tip` changes outside the native path policy, sorted."""
+        paths = chain.git(self.clone, "diff", "--name-only", "-z", "--no-renames", base, tip, "--").split("\0")
+        return sorted({path for path in paths if self.outside_policy(path)})
+
+    def scope_violations(self, base, tip, grants):
+        """`scope_grants.violations` of `base..tip` under the native path policy."""
+        from . import scope_grants
+
+        if not hasattr(self.native.admission_policy, "prefix"):
+            return []
+        return scope_grants.violations(self.clone, base, tip, outside=self.outside_policy, grants=grants)
+
     def check_native(self, number=None):
         if self.mode != "admit":
             raise ControllerError("forgejo-inert", "native admission/publication is not enabled")
