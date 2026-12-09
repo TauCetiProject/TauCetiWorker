@@ -127,6 +127,26 @@ worktree build log while the checkpoint is `artifacts_ready`; the completed copy
 the task logs is not required. The final Lake job summary supplies the last numeric
 count, without treating a successful local build as a staging verdict.
 
+Open task attempts. Each open task record on a published batch (at most 100 tasks) carries `claim_history`: the
+task's claim and submission counts (`null` on a ledger without those columns), the time of its
+newest submission, `releases_since_submission` (releases since that submission, or since the task
+opened, other than `submitted` and `repair-checkpoint`) and its five newest releases, each with its
+reason, claim time and release time. A reason is published only when it is one of the worker's or
+controller's codes (`RELEASE_REASONS` in `monitoring.py`); any other text a worker sent is `other`,
+and the worker's release error, submission reasons and claim tokens are never read into the
+projection. The current claim is the existing `claims` metadata (worker alias and times). The
+public pages `https://ci-data.taucetiproject.org/queue/pr/<number>` and
+`https://ci-data.taucetiproject.org/queue/head` (TauCetiCI `services/live-ci/src/queue-pr.ts`)
+show each open task on the head (and on the PR's batches) as working, looping (three or more
+releases since the last submission) or waiting for a worker, from these fields and the batch's
+latest staging attempt. Building it costs the sidecar indexed read-only queries per snapshot over
+the open tasks of published batches: one for their newest submission (by `submissions_task`), then
+for each task, on `claims_batch` (batch and release time), the count of releases since that
+submission and the five newest releases, read newest first with a limit, so no query sorts or
+returns a whole release history; a reason outside the published codes is replaced by `other` inside
+SQLite, so a long reason text never reaches the sidecar's memory. The controller's
+HTTP server is not involved and the pages read no more objects than before.
+
 Worker liveness is distinct from task progress. Busy workers may not rewrite
 worker.json until a long task finishes. On Linux the sidecar can instead verify
 the recorded process using its owner, module, root and birth time (fencing reused
