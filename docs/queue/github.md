@@ -356,6 +356,12 @@ implements `FeedSource`, else `ControllerFeedSource`, which reads the controller
 `ok`, a removed one `canceled`; a candidate is one CI attempt (generation = batch version); an
 admission is one member row with its input's approval evidence.
 
+`ControllerFeedSource` reads only the records it reports: the inputs and batches of the members in
+the documents, by primary key (`NOT INDEXED WHERE repository = ? AND id IN (...)`, 500 ids per
+statement, so that SQLite never plans a scan of the `inputs_state` index instead), and, for
+`scope_approvals`, the inputs in the states it reports; never the ledger's whole input history.
+`tests/queue_feed_scale.py --benchmark` times the feeds over a 40,000-input ledger.
+
 ### The schema fixture
 
 `tests/fixtures/bors-feeds-schema.json` is derived by `python -m tauceti_queue.feeds derive
