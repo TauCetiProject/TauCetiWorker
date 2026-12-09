@@ -104,7 +104,8 @@ examined, with no CI attempt queued, running or passed since.
    ended before the next step: the comment reply says the emergency request was withdrawn (the CLI
    returns `cancelled: true`), and the journal has `emergency-ended` with `cause=cancelled` for that
    batch. A refusal `promotion-pending` means the batch is about to land: leave it, unless promotion
-   keeps failing (`promotion-failed` or `promotion-refused` in the journal), which goes to Kim without
+   keeps failing (a `promotion-refused` journal entry, or the pending `promote` outbox entry retrying
+   with an error and the `promotion_failures` counter rising), which goes to Kim without
    an `r-`.
 3. Check that the PR's input still carries the approval of the stalled revision (the same head SHA)
    and is waiting or in an open, unsealed batch; a fresh approval or a sealed batch goes to Kim
