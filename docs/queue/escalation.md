@@ -1,9 +1,11 @@
 # Loop termination: repair, infrastructure backoff, stalled repair and notifications
 
 A failing head is repaired by agents however often it fails. The queue never withdraws, bisects,
-evicts or holds a member of the head on its own: there is no eviction cap and no human in the
+evicts or holds a member of an ordinary head on its own: there is no eviction cap and no human in the
 repair loop. It does notice a repair that keeps producing the same result, slows its retries and
-alerts ("Stalled repair" below), but it never stops repairing.
+alerts ("Stalled repair" below), but it never stops repairing. The one exception is an emergency
+head whose repair keeps giving its task back without a submission: the controller ejects it
+("Ejecting a stalled emergency head" below).
 
 ## Repair
 
@@ -218,6 +220,72 @@ the stalled task, if there is one) and publishes a `head_no_progress`
 condition. Claims of the same task are not progress. When any of those change, it sends one
 `head-progress-resumed` message. After a controller restart the clock starts at the first pass.
 
+**Ejecting a stalled emergency head.** On 8 and 9 Dec 2026 the Mathlib bump
+https://github.com/TauCetiProject/TauCeti/pull/54880 was emergency batch 1585 at the head. Its CI
+attempt 597 failed before building (an identity feed timeout) and was taken for a source failure;
+its repair task 2165 found nothing to fix, was given back as `agent_failed` about 48 times in 18
+hours, and nothing landed for 26 hours until an operator ran `gerat emergency-` and `gerat r-`. An
+emergency batch is one PR an admin forced to the front, so the controller now does the same itself
+(`Controller._eject_stalled_head`):
+
+- **When.** The head is an emergency batch and its open `repair` or `rebase_conflict` task has been
+  given back, or had a result rejected, `stalled_head_eject_releases` (6) times since the claim of
+  its last adopted result or checkpoint (or since the task was created), or has gone
+  `stalled_head_eject_seconds` (3 hours) since then with at least 3 such events. Each claim counts
+  once. An adopted result or a checkpoint starts the count again, so a repair that makes progress is
+  never ejected; a repair that keeps submitting results the queue rejects (`invalid-chain`,
+  `no-repair-edited`, ...) is a loop like one that keeps giving the task back. Releases as
+  `worker-stopped`, `inference_unavailable`, `prepared_clean` or `superseded` do not count, so a
+  head that workers could not try (stopped workers, an inference outage) is not ejected by the clock
+  alone.
+- **Crash loops keep the approval.** An event is the agent's judgement when it is a release as
+  `agent_failed` whose error is not a worker exception (`<ExceptionClass>: <message>`, as batch
+  506's `KeyError: 'members'`, which the worker also reports as `agent_failed`, or any
+  `<CamelCaseName>: ...` such as `SandboxUnavailable`), a timeout (also a verification build killed
+  at its limit, exit 124), a process that did not finish normally (killed by a signal, not launched,
+  an incomplete child cleanup: exit -N, 70, 126, 127, 137, 143), or a delivery retry whose worktree
+  is gone
+  (`STALLED_HEAD_CRASH`, matched on the `released` journal entry), or a result rejected for its own
+  content. A claim that submitted a rejected result and was then given back as a crash counts as a
+  crash; one whose lease expired after the rejection is still the agent's judgement. Every other counted event is a crash or infrastructure event: another release reason
+  (`artifacts_unavailable`, `agent_launch_failed`, `expired`, ...) or a rejection that says nothing
+  about the result (`claim-expired`, `claim-superseded`, `version-mismatch`, `policy-changed`,
+  `scope-unavailable`, `not-authorized`, `tip-unavailable`). If any event of the stall is one, the
+  emergency batch still ends as below, but the PR's approval is not withdrawn: it waits again as an
+  ordinary PR, and the message quotes the crash errors.
+- **Waiting for the claim.** Once due, the task is no longer offered; a claim not yet released (live,
+  or past its lease and released as `expired` by the next pass) is waited for, and the head is not
+  ejected while it is about to land (a pending promotion, or a passed attempt for its exact tip on a
+  base that is still `main`; a pass whose promotion `main` refused no longer counts).
+  A speculative repair that runs alongside the head's own staging run (a parallel check or a
+  predicted repair) is never counted: staging still decides; once staging's failure turns it into
+  the repair, only its claims after that conversion count. Evidence against an earlier `main` (a repair
+  of a head whose base `main` has left, a rebase conflict onto an earlier `main`) is not acted on:
+  the head is rebased first.
+- **What.** As `gerat emergency-`: the emergency batch ends (`emergency-ended`, cause `stalled`), its
+  member goes back where it was, and its tasks, claims and runs are retired. Then as `gerat r-`,
+  unless the stall held a crash (above): the PR's approval is withdrawn (input `cancelled`, reason `unapproved`, actor
+  `controller:stalled-head`); a new `r+` brings it back. A PR that went back to an ordinary batch
+  that is sealed or claimed stays there, and the message says so.
+- **The repair work is kept.** The batch ref (`refs/tauceti-queue/batches/<id>/v<version>`) and the
+  task's latest retained submissions stay in the content repository; the queue never deletes them.
+  The message and the PR comment name them.
+- **Record.** The ejection is written to `state:stalled_head_eject` and journaled
+  (`stalled-head-eject`) before any step, so a pass cut short is finished by the next one, before
+  that pass places any waiting PR. The withdrawal applies only to the input the record names: a PR
+  approved again in between keeps its new approval. A record whose batch landed, or was rebuilt at
+  another version, or whose stall no longer holds when a later pass resumes it (`main` moved, the task
+  changed), before the batch was ended is closed without acting (`stalled-head-eject-abandoned`),
+  and a withdrawal the controller refuses (a Forgejo PR while native admission is off) is reported,
+  not retried. A withdrawn PR's membership label (`bors-staging`) is removed. Then one
+  escalation `stalled-head-ejected` (a status alert for `escalation_alert_seconds` and a direct
+  message to the operator, naming the batch, task, rule, release reasons and kept refs), one comment
+  on the PR, and the counter `stalled_head_ejections`.
+
+An ordinary head is never ejected: which member to take out is a judgment the queue no longer makes
+(Earlier state, above), so a stalled ordinary head is reported by the alerts above and pulled by an
+operator.
+
 **Where progress alerts go.** They use their own outbox kind, `progress-alert`, never the
 escalation direct messages. Their target is the Zulip configuration that
 `TAUCETI_QUEUE_PROGRESS_ALERT_ZULIP_CONFIG` in `~/.config/tauceti-queue/environment` names: the
@@ -284,3 +352,5 @@ that report (`tauceti_queue/stuck_heads.py`):
 | `repair_stall_retry_seconds` | `1800` | first wait before a stalled task is offered again |
 | `repair_stall_retry_max_seconds` | `14400` | the most that wait doubles to |
 | `head_progress_alert_seconds` | `10800` | how long the head may stay unchanged before its progress alert; 0: off |
+| `stalled_head_eject_releases` | `6` | releases or rejected results of an emergency head's open repair task, since its last adopted result or checkpoint, that eject the head; 0: off |
+| `stalled_head_eject_seconds` | `10800` | time without an adopted result or checkpoint, with at least 3 releases or rejected results, that ejects an emergency head; 0: off |

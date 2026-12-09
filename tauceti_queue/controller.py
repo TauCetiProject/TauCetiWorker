@@ -372,6 +372,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # A head whose version, tip, base, CI attempt and open task have all stayed the same this long has
     # made no progress: one alert, and one message when it moves again. 0: off.
     "head_progress_alert_seconds": 10800,
+    # A stalled emergency head is ejected (docs/queue/escalation.md, "Ejecting a stalled emergency
+    # head"): when its open repair or rebase-conflict task has been given back or had a result rejected
+    # this many times since its last adopted result or checkpoint (or its creation), or has gone this many
+    # seconds without one while given back or rejected at least `STALLED_HEAD_MIN_RELEASES` times, the
+    # controller ends the emergency batch and, unless a worker crash or infrastructure event was among
+    # them, withdraws the PR's approval, as `gerat emergency-` and `gerat r-` would. 0 turns each rule off.
+    "stalled_head_eject_releases": 6,
+    "stalled_head_eject_seconds": 10800,
     # Staging is dispatched only on a base whose exact Lake revision map (or that of an ancestor with
     # the same build inputs) is published at this public endpoint, the one `pr-build.yml` reads
     # (`LAKE_CACHE_REVISION_ENDPOINT_PUBLIC`). Empty disables the requirement. A base found
@@ -442,6 +450,44 @@ HEAD_NO_PROGRESS_TEXT = repair_stall.HEAD_ALERT_TEXT
 # Releases that say nothing about the task: the worker was stopped, or inference was unavailable (the
 # inference hold covers that). They neither count toward nor break a run of identical releases.
 STALL_IGNORED_RELEASES = ("worker-stopped", "inference_unavailable", "prepared_clean")
+# Releases a stalled emergency head's ejection does not count: those above, and a claim the controller
+# itself released (`superseded`).
+STALLED_HEAD_UNCOUNTED = (*STALL_IGNORED_RELEASES, "superseded")
+# "Claimed repeatedly": the fewest counted releases the time rule of the ejection needs, so a head no
+# worker has tried (all workers down, inference unavailable) is never ejected by the clock alone.
+STALLED_HEAD_MIN_RELEASES = 3
+# The actor the ejection's journal entries and withdrawal name.
+STALLED_HEAD_ACTOR = "controller:stalled-head"
+# A counted release is the agent's judgement only when it is `agent_failed` with an error that is not a
+# worker crash: the repair worker also gives a task back as `agent_failed` when an exception escapes
+# after the agent ran (`repair_task`: "<ExceptionClass>: <message>", as batch 506's `KeyError:
+# 'members'`, or any `<CamelCaseName>: ` such as `SandboxUnavailable: ...`), something timed out, or
+# a process ended abnormally (killed by a signal, exit 124 at a time limit, 126/127 not launched, 70
+# for an incomplete child cleanup, 129 to 192 for a shell's 128 + signal number, such as 134 SIGABRT,
+# 137 SIGKILL, 139 SIGSEGV and 143 SIGTERM) or a delivery retry found its worktree gone. Every other
+# counted reason (`artifacts_unavailable`, `agent_launch_failed`, `expired`, `error`, ...) is a crash or
+# infrastructure release. A stall with any such release never withdraws a PR.
+STALLED_HEAD_JUDGEMENT = "agent_failed"
+STALLED_HEAD_CRASH = re.compile(
+    r"^\s*(?:Traceback\b|[A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt|Expired|Timeout)\b|[A-Z]\w*(?:\.\w+)*: )"
+    r"|\btimed? ?out\b"
+    r"|\bexit(?:ed)?(?: with)?(?: code| status)? (?:-\d+|70|124|126|127|129|1[3-8]\d|19[0-2])\b|\bdid not finish normally\b"
+    r"|\bdelivery retry\b|\bworktree is gone\b",
+    re.IGNORECASE,
+)
+# A result the queue rejects counts toward the stall as a release does, until a result is adopted (a
+# checkpoint also starts the count again). Rejected for the result's own content (`invalid-chain`,
+# `no-repair-edited`, `explanation-required`, ...), it is the agent's judgement; rejected for these
+# reasons, which say nothing about the result, it is an infrastructure event.
+STALLED_HEAD_STALE_REJECTIONS = (
+    "claim-expired",
+    "claim-superseded",
+    "version-mismatch",
+    "policy-changed",
+    "scope-unavailable",
+    "not-authorized",
+    "tip-unavailable",
+)
 # How many escalations the controller keeps for the status page.
 ESCALATIONS_KEPT = 50
 # The most CI findings a withdrawal or rejection comment quotes.
@@ -2427,7 +2473,10 @@ class Controller:
                 return None
             concurrency = int(self.setting("repair_concurrency"))
             claimable = [
-                pair for pair in self._claimable_tasks() if not self._stall_holds(pair[0], now, worker_revision)
+                pair
+                for pair in self._claimable_tasks()
+                if not self._stall_holds(pair[0], now, worker_revision)
+                and not self._stalled_head_holds(pair[0], pair[1], now)
             ]
             if not mixed_capable:
                 claimable = [
@@ -4521,6 +4570,9 @@ class Controller:
             self._reasons.append(f"inference hold since {hold['since']:.0f}: {hold['last_error']}")
         offer()
         self._fetch_declaration_names(now)
+        # Before insertion, so the input of an ejection cut short is not placed in an ordinary batch
+        # before its withdrawal is finished.
+        self._resume_stalled_head_eject(now)
         self._insertion_passes(now)
         offer()
         # Before sealing, so a member it takes out never reaches the next head (decision 175 B).
@@ -4528,6 +4580,7 @@ class Controller:
         forgejo_pr_build.run(self, now)
         for step in (
             self._supersede_stale_pre_rebase,
+            self._eject_stalled_head,
             self._emergency,
             self._seal,
             self._reconcile_head,
@@ -5010,7 +5063,7 @@ class Controller:
     def _update_prediction_verdict(self, head, task, attempt, now):
         if attempt["outcome"] == OUTCOME_SOURCE_FAILURE:
             knowledge = [
-                dict(d, proactive=False, was_proactive=True)
+                dict(d, proactive=False, was_proactive=True, converted_at=now)
                 for d in loads(task["diagnostics"], [])
                 if d.get("kind") in ("admission_predictions", PARALLEL_CHECK)
             ]
@@ -12331,6 +12384,404 @@ class Controller:
         if state or head is not None:
             self._set_state("head_progress", None if head is None else {"fingerprint": fingerprint, "since": now})
 
+    # --- ejecting a stalled emergency head (docs/queue/escalation.md) -------------------------------
+
+    def _stalled_head(self, head: dict[str, Any] | None, now: float) -> dict[str, Any] | None:
+        """The evidence that emergency head `head` is stalled past the ejection thresholds, or None.
+
+        Only an emergency head is considered, and only its open `repair` or `rebase_conflict` task. Its
+        counted events are the claims of that task made after the claim of its last adopted result or
+        checkpoint (else since the task was created) that were given back, except as
+        `STALLED_HEAD_UNCOUNTED`, or that submitted a result the queue rejected; one per claim. It is
+        stalled when they number `stalled_head_eject_releases`, or when `stalled_head_eject_seconds`
+        have passed since that point with at least `STALLED_HEAD_MIN_RELEASES` of them. An adopted
+        result or a checkpoint starts again. `crashes` counts the events that were not the agent's
+        judgement (`STALLED_HEAD_CRASH`, `STALLED_HEAD_STALE_REJECTIONS`)."""
+        if head is None or head["state"] != BATCH_HEAD or head["urgent"] != URGENT_EMERGENCY:
+            return None
+        limit = int(self.setting("stalled_head_eject_releases"))
+        seconds = int(self.setting("stalled_head_eject_seconds"))
+        if not limit and not seconds:
+            return None
+        task = self._open_task(head)
+        if task is None or task["kind"] not in (TASK_REPAIR, TASK_REBASE_CONFLICT):
+            return None
+        if self._prediction_task(task):
+            # A speculative repair alongside the head's own staging run: staging still decides.
+            return None
+        # Evidence against an earlier `main` is replaced once the head is rebased (`_reconcile_head`).
+        target = task["onto"] if task["kind"] == TASK_REBASE_CONFLICT else head["base"]
+        if self._canonical and target != self._canonical:
+            return None
+        submissions = self.store.rows("submissions", {"task_id": task["id"]}, order="id")
+        progress = [s for s in submissions if s["accepted"] or s["reason"] == REPAIR_CHECKPOINT]
+        last = progress[-1] if progress else None
+        since = max(task["created_at"], last["created_at"]) if last is not None else task["created_at"]
+        converted = [d for d in loads(task["diagnostics"], []) if d.get("was_proactive")]
+        if converted:
+            # A speculative task that staging's failure turned into the repair: its claims before that
+            # conversion were speculation, not the repair of a known failure. (A task converted before
+            # `converted_at` was recorded falls back to its run's completion.)
+            attempt = self._current_attempt(head)
+            cutoffs = [d["converted_at"] for d in converted if isinstance(d.get("converted_at"), (int, float))]
+            if not cutoffs and attempt is not None and attempt["run_completed_at"]:
+                cutoffs = [attempt["run_completed_at"]]
+            since = max([since, *cutoffs])
+        after = (last["claim_id"] or 0) if last is not None else 0
+        rejected: dict[int, list[dict[str, Any]]] = {}
+        for submission in submissions:
+            if last is None or submission["id"] > last["id"]:
+                if not submission["accepted"] and submission["reason"] != REPAIR_CHECKPOINT:
+                    rejected.setdefault(submission["claim_id"] or 0, []).append(submission)
+        errors = {
+            entry["at"]: str(entry["detail"].get("error") or "")
+            for entry in self.store.journal_entries("released", head["id"])
+            if entry["detail"].get("task_id") == task["id"]
+        }
+        events = []
+        for claim in self.store.rows("claims", {"batch_id": head["id"], "task_id": task["id"]}, order="id"):
+            if claim["id"] <= after or claim["created_at"] < since:
+                continue
+            results = rejected.get(claim["id"], [])
+            released = claim["released_at"] is not None and claim["release_reason"] not in STALLED_HEAD_UNCOUNTED
+            if not results and not released:
+                continue
+            error = errors.get(claim["released_at"], "") if claim["released_at"] is not None else ""
+            # A claim that submitted is judged by its results, unless it was then given back explicitly as
+            # something other than the agent's judgement (a worker crash after a retried submission). A
+            # lease that expired after the worker gave up on a rejected result, or a claim still open,
+            # says nothing more.
+            if results:
+                after_results = claim["released_at"] is not None and claim["release_reason"] not in (
+                    "expired",
+                    "submitted",
+                    *STALLED_HEAD_UNCOUNTED,
+                )
+                crash = any(s["reason"] in STALLED_HEAD_STALE_REJECTIONS for s in results) or (
+                    after_results
+                    and (claim["release_reason"] != STALLED_HEAD_JUDGEMENT or bool(STALLED_HEAD_CRASH.search(error)))
+                )
+            else:
+                crash = claim["release_reason"] != STALLED_HEAD_JUDGEMENT or bool(STALLED_HEAD_CRASH.search(error))
+            label = f"rejected {results[-1]['reason']}" if results else claim["release_reason"] or "released"
+            events.append({"label": label, "crash": crash, "error": error})
+        count = len(events)
+        if limit and count >= limit:
+            rule = f"given back or rejected {count} times without an accepted result"
+        elif seconds and now - since >= seconds and count >= STALLED_HEAD_MIN_RELEASES:
+            rule = f"no accepted result for {repair_stall.duration(now - since)}, given back or rejected {count} times"
+        else:
+            return None
+        crashes = [event for event in events if event["crash"]]
+        return {
+            "task": task,
+            "since": since,
+            "releases": count,
+            "reasons": list(dict.fromkeys(event["label"] for event in events))[:5],
+            "rule": rule,
+            "crashes": len(crashes),
+            "crash_lines": [
+                f"{event['label']}: {' '.join(event['error'].split())[:160]}".rstrip(": ") for event in crashes[-3:]
+            ],
+        }
+
+    def _stalled_head_holds(self, task: dict[str, Any], batch: dict[str, Any], now: float) -> bool:
+        """A stalled emergency head's task is not offered again: the next pass ejects the head once no
+        claim of it remains (`_eject_stalled_head`)."""
+        if batch["urgent"] != URGENT_EMERGENCY or batch["state"] != BATCH_HEAD:
+            return False
+        found = self._stalled_head(batch, now)
+        return found is not None and found["task"]["id"] == task["id"]
+
+    def _eject_stalled_head(self, now: float) -> None:
+        """Take a stalled emergency head out of the queue, as an operator's `gerat emergency-` and
+        `gerat r-` on its PR would (docs/queue/escalation.md, "Ejecting a stalled emergency head").
+
+        The queue otherwise repairs a failing head however long that takes; an emergency batch is the
+        one admin-forced PR at the head, and a repair of it that only gives the task back holds every PR
+        behind it. Batch 1585 (TauCeti#54880) held the head for 26 hours on 8 and 9 Dec 2026 while its
+        repair task 2165 was given back about 48 times without a submission.
+
+        Waits while a claim of the head is live (the task is no longer offered meanwhile) and while the
+        head is about to land. The ejection is recorded first (`state:stalled_head_eject`), so a crash
+        part-way is finished by the next pass: the emergency batch ends (`_end_emergency`, cause
+        `stalled`), the PR's approval is withdrawn (`_withdraw`, as `r-`), and one escalation (status
+        alert and direct message) and one PR comment name the batch, the task and the refs that keep
+        its repair work."""
+        if self._resume_stalled_head_eject(now):
+            return
+        head = self._head()
+        found = self._stalled_head(head, now)
+        if found is None:
+            return
+        assert head is not None
+        task = found["task"]
+        if self._stalled_head_waits(head, found):
+            return
+        if self._stalled_head_landing(head):
+            return
+        input_id = self._emergency_input(head)
+        row = self.store.row("inputs", {"id": input_id}) if input_id is not None else None
+        kept = [f"{self.batch_ref(head['id'], head['version'])} at {head['tip']}"]
+        retained = [
+            f"{submission['retained_ref']} at {submission['tip']}"
+            for submission in self.store.rows("submissions", {"task_id": task["id"]}, order="id DESC")
+            if submission["retained_ref"]
+        ]
+        kept += list(dict.fromkeys(retained))[:4]
+        record = {
+            "batch_id": head["id"],
+            "version": head["version"],
+            "task_id": task["id"],
+            "kind": task["kind"],
+            "input_id": input_id,
+            "since": found["since"],
+            "releases": found["releases"],
+            "reasons": found["reasons"],
+            "rule": found["rule"],
+            "kept": kept,
+            # A stall with a worker crash or an infrastructure event ends the batch but withdraws nothing.
+            "withdraw": not found["crashes"],
+            "crash_lines": found["crash_lines"],
+            "crashes": found["crashes"],
+            "at": now,
+        }
+        with self.store.transaction():
+            self._set_state("stalled_head_eject", record)
+            self.store.journal(
+                now,
+                "stalled-head-eject",
+                head["id"],
+                number=row["number"] if row is not None else None,
+                task_kind=task["kind"],
+                **{k: v for k, v in record.items() if k not in ("batch_id", "at", "kind")},
+            )
+        self._finish_stalled_head_eject(record, now)
+
+    def _stalled_head_waits(self, head: dict[str, Any], found: dict[str, Any]) -> bool:
+        """Not yet: a push to `main` arrived since it was last read (the evidence may be about a base
+        that is no longer current), or a claim of the head is not yet released, live or past its lease
+        (an expired one is released, as `expired`, a counted crash, by the next pass's `_expire_claims`,
+        so the evidence is complete before acting)."""
+        if self._state("canonical_stale"):
+            self._reasons.append(f"emergency head {head['id']} is stalled ({found['rule']}); waiting to read main")
+            return True
+        if self.store.rows("claims", {"batch_id": head["id"], "released_at": None}):
+            self._reasons.append(
+                f"emergency head {head['id']} is stalled ({found['rule']}); ejected once its claims end"
+            )
+            return True
+        return False
+
+    def _resume_stalled_head_eject(self, now: float) -> bool:
+        """Finish an ejection a pass cut short; True when there was one."""
+        pending = self._state("stalled_head_eject")
+        if pending:
+            self._finish_stalled_head_eject(pending, now)
+        return bool(pending)
+
+    def _promotion_key(self, head: dict[str, Any], attempt: dict[str, Any], source_ci: bool) -> str:
+        """The outbox key `_promote` uses for promoting `head` on `attempt`'s pass."""
+        key = f"promote:{head['id']}:{head['version']}:{head['tip']}"
+        generation = self.store.get_setting("mixed:primary_generation", 0)
+        if generation or self.mixed is not None and self.mixed.mode == "admit":
+            key += f":primary:{generation}"
+        if source_ci:
+            generation = self.store.get_setting(f"source-ci:promotion-generation:{attempt['id']}", 0)
+            key += f":source:{attempt['id']}:{generation}"
+        return key
+
+    def _stalled_head_landing(self, head: dict[str, Any]) -> bool:
+        """The head is about to land: a promotion of its current revision is pending, or its current
+        attempt passed for exactly its tip on a base that is still the canonical branch and the
+        promotion `_promote` would send for that pass has not been refused. A pass whose promotion was
+        refused because `main` moved (`parent-changed`, then a rebase conflict at the same version) can
+        never land; a promotion left pending for an earlier version or tip lands nothing now."""
+        promoting = self.store.query(
+            "SELECT 1 FROM outbox WHERE kind='promote' AND state='pending' AND key LIKE ? LIMIT 1",
+            (f"promote:{head['id']}:{head['version']}:{head['tip']}%",),
+        )
+        if promoting:
+            return True
+        attempt = self._current_attempt(head)
+        if not (
+            attempt is not None
+            and attempt["outcome"] == OUTCOME_PASS
+            and (attempt["head_sha"], attempt["base_sha"]) == (head["tip"], head["base"])
+            and (not self._canonical or head["base"] == self._canonical)
+        ):
+            return False
+        source_ci = self._candidate_coordinator(attempt_id=attempt["id"]) is not None
+        settled = self.store.row("outbox", {"key": self._promotion_key(head, attempt, source_ci)})
+        # The promotion of this exact pass was sent and refused; it is never queued again.
+        return settled is None or settled["state"] == "pending"
+
+    def _finish_stalled_head_eject(self, pending: dict[str, Any], now: float) -> None:
+        """The recorded ejection's steps, each a no-op once done."""
+        batch = self.store.row("batches", {"id": pending["batch_id"]})
+        if self._stalled_head_eject_overtaken(pending, batch, now):
+            return
+        live = batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD) and batch["urgent"] == URGENT_EMERGENCY
+        if live and pending.get("actor", STALLED_HEAD_ACTOR) == STALLED_HEAD_ACTOR:
+            # Not begun (its batch still live): act on the evidence as it is now, as a fresh ejection
+            # would. A crash or infrastructure event found since keeps the approval.
+            assert batch is not None
+            found = self._stalled_head(batch, now)
+            assert found is not None  # `_stalled_head_eject_overtaken` closed the record otherwise
+            if self._stalled_head_waits(batch, found):
+                return
+            refreshed = {
+                **pending,
+                "since": found["since"],
+                "releases": found["releases"],
+                "reasons": found["reasons"],
+                "rule": found["rule"],
+                "withdraw": not found["crashes"],
+                "crash_lines": found["crash_lines"],
+                "crashes": found["crashes"],
+            }
+            if refreshed != pending:
+                pending = refreshed
+                self._set_state("stalled_head_eject", pending)
+        if live:
+            assert batch is not None
+            self._end_emergency(batch, "stalled", now, actor=STALLED_HEAD_ACTOR)
+        row = self.store.row("inputs", {"id": pending["input_id"]}) if pending.get("input_id") is not None else None
+        withdrawal: dict[str, Any] = {"withdrawn": False, "reason": "no-input"}
+        if row is not None:
+            number = row["number"]
+            try:
+                if isinstance(number, SourceNumber):
+                    if self.mixed is None or number.source.repository.key != self.mixed.profile.forgejo.repository.key:
+                        # The Forgejo source is no longer configured: nothing here may act on its PR.
+                        raise ControllerError("forgejo-inert", "the PR's Forgejo source is not configured")
+                    repo = self.mixed.profile.forgejo.repository.key
+                else:
+                    repo = self.repository
+                current = self._input_for(self._source_number(repo, number))
+                if current is None or current["id"] != row["id"]:
+                    # A newer approval since the ejection was recorded (after a pass cut short): it stands.
+                    withdrawal = {"withdrawn": False, "reason": "newer-approval"}
+                elif pending.get("withdraw", True):
+                    withdrawal = self._withdraw(repo, number, "unapproved", STALLED_HEAD_ACTOR, remove_member=True)
+                else:
+                    withdrawal = {"withdrawn": False, "reason": "crash-loop"}
+            except ControllerError as error:
+                # A Forgejo PR while native admission is off or its source is gone: reported, never
+                # retried every pass.
+                withdrawal = {"withdrawn": False, "reason": error.code}
+            if withdrawal.get("withdrawn") or (
+                withdrawal.get("reason") == "not-waiting"
+                and row["state"] == INPUT_CANCELLED
+                and row["reason"] == "unapproved"
+            ):
+                # Also when a pass cut short withdrew it before queueing the label removal (idempotent).
+                self._remove_membership_label(row)
+        head = batch or {"id": pending["batch_id"], "version": pending["version"]}
+        if withdrawal.get("withdrawn") or (
+            # Withdrawn by this ejection in a pass cut short before its record.
+            row is not None and row["state"] == INPUT_CANCELLED and row["reason"] == "unapproved"
+        ):
+            outcome = "its approval was withdrawn as `r-` would; a new `r+` brings it back"
+        elif withdrawal.get("reason") == "crash-loop":
+            outcome = (
+                f"its approval stands, because {pending['crashes']} of the {pending['releases']} events of the "
+                "stall were worker crashes or infrastructure, not the agent's judgement; it waits again as an "
+                "ordinary PR, and `gerat emergency` brings it back to the emergency lane"
+            )
+        elif withdrawal.get("reason") == "not-waiting":
+            outcome = "it was no longer approved"
+        elif withdrawal.get("reason") == "newer-approval":
+            outcome = "it was approved again since, and that approval stands"
+        else:
+            outcome = f"its approval could not be withdrawn ({withdrawal.get('why') or withdrawal.get('reason')})"
+        with self.store.transaction():
+            self._record_escalation(
+                "stalled-head-ejected",
+                head,
+                now,
+                cause=(
+                    f"emergency head batch {pending['batch_id']}: {pending['kind']} task {pending['task_id']} "
+                    f"{pending['rule']} (since {repair_stall.clock(pending['since'])}; releases: "
+                    f"{', '.join(pending['reasons']) or 'none'})"
+                ),
+                detail=(
+                    f"ended the emergency batch as `gerat emergency-` would; for PR {self._stalled_head_pr(row)}, "
+                    f"{outcome}; the repair work is kept in the refs below"
+                ),
+                lines=[*pending["kept"][:1], *pending.get("crash_lines", []), *pending["kept"][1:]],
+                key=f"stalled-head-ejected:{pending['batch_id']}:{pending['task_id']}",
+                extra={"task_id": pending["task_id"], "withdrawal": withdrawal.get("reason"), "kept": pending["kept"]},
+            )
+            self._count("stalled_head_ejections")
+            if row is not None and self.setting("publication_enabled"):
+                marker = f"<!-- {COMMENT_MARKER} stalled-head-ejected:{self._source_pr(row['number'])}:{pending['batch_id']} -->"
+                body = "\n".join(
+                    [
+                        f"The queue took this PR out of the emergency lane: its batch {pending['batch_id']} was "
+                        f"the head and its {pending['kind'].replace('_', ' ')} task {pending['task_id']} was "
+                        f"{pending['rule']}, which held every PR behind it.",
+                        "",
+                        f"For this PR, {outcome}. The repair work so far is kept in these refs:",
+                        "",
+                        *(f"- `{line}`" for line in pending["kept"]),
+                    ]
+                )
+                self._enqueue(
+                    "comment",
+                    f"stalled-head-ejected:{row['id']}:{pending['batch_id']}",
+                    {"number": row["number"], "body": body + "\n\n" + marker, "marker": marker},
+                )
+            self._set_state("stalled_head_eject", None)
+        self._reasons.append(f"ejected stalled emergency head {pending['batch_id']} ({pending['rule']})")
+
+    def _stalled_head_eject_overtaken(self, pending: dict[str, Any], batch: dict[str, Any] | None, now: float) -> bool:
+        """A recorded ejection whose batch landed, or was rebuilt at another version, before a pass cut
+        short could finish it: nothing more is done, and the record is closed."""
+        landed = batch is not None and batch["state"] == BATCH_LANDED
+        live = batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD)
+        rebuilt = live and batch["version"] != pending["version"]
+        # An automatic ejection not yet begun (its batch still live) acts only on evidence that still
+        # holds: after a restart, `main` may have moved or the stall may have ended.
+        automatic = pending.get("actor", STALLED_HEAD_ACTOR) == STALLED_HEAD_ACTOR
+        stale = (
+            live
+            and not rebuilt
+            and automatic
+            and (
+                (found := self._stalled_head(batch, now)) is None
+                or found["task"]["id"] != pending["task_id"]
+                or self._stalled_head_landing(batch)
+            )
+        )
+        if not landed and not rebuilt and not stale:
+            return False
+        with self.store.transaction():
+            self.store.journal(
+                now,
+                "stalled-head-eject-abandoned",
+                pending["batch_id"],
+                reason="landed" if landed else "rebuilt" if rebuilt else "no-longer-stalled",
+                version=pending["version"],
+            )
+            self._set_state("stalled_head_eject", None)
+        return True
+
+    def _remove_membership_label(self, row: dict[str, Any]) -> None:
+        """The membership label of a PR the ejection withdrew from waiting, where `_withdraw` leaves it
+        (it removes it only for a member it takes out of a batch): a bump PR keeps no `bors-staging`."""
+        label = self.setting("membership_label")
+        if label and self.setting("publication_enabled"):
+            with self.store.transaction():
+                self._enqueue(
+                    "labels",
+                    f"withdrawn-labels:{row['id']}",
+                    {"number": row["number"], "add": [], "remove": [label], "input_id": row["id"]},
+                )
+
+    def _stalled_head_pr(self, row: dict[str, Any] | None) -> str:
+        return self._source_pr(row["number"]) if row is not None else "unknown"
+
     def _head_stage(self, head: dict[str, Any]) -> str:
         task = self._open_task(head)
         if task is not None:
@@ -12437,18 +12888,14 @@ class Controller:
                 f"publication disabled: would fast-forward {self.canonical_branch} from {head['base'][:12]} to {head['tip'][:12]}"
             )
             return
-        key = f"promote:{head['id']}:{head['version']}:{head['tip']}"
+        key = self._promotion_key(head, attempt, candidate_ci is not None)
         primary_binding = {}
         generation = self.store.get_setting("mixed:primary_generation", 0)
         if generation or self.mixed is not None and self.mixed.mode == "admit":
-            key += f":primary:{generation}"
             primary_binding = {
                 "primary": self.store.get_setting("mixed:primary", "github"),
                 "primary_generation": generation,
             }
-        if candidate_ci is not None:
-            generation = self.store.get_setting(f"source-ci:promotion-generation:{attempt['id']}", 0)
-            key += f":source:{attempt['id']}:{generation}"
         if self.store.row("outbox", {"key": key}) is None:
             with self.store.transaction():
                 self.store.update("batches", {"id": head["id"]}, expected_parent=head["base"])

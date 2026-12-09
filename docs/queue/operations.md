@@ -1101,6 +1101,8 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `repair_stall_retry_seconds` | `1800` | integer, at least 0; below 60 counts as 60 |
 | `repair_stall_retry_max_seconds` | `14400` | integer, at least 0 |
 | `head_progress_alert_seconds` | `10800` | integer, at least 0; 0 disables the head-progress alert |
+| `stalled_head_eject_releases` | `6` | integer, at least 0; releases or rejected results of an emergency head's repair without an adopted result before the controller ejects it; 0 disables this rule ([escalation.md](escalation.md), "Ejecting a stalled emergency head") |
+| `stalled_head_eject_seconds` | `10800` | integer, at least 0; time without an adopted result (with at least 3 releases or rejected results) before the controller ejects an emergency head; 0 disables this rule |
 | `emergency_enabled` | `false` | `true` or `false`; accept `bors emergency` requests (below, after Rebuilding the head) |
 | `emergency_evict` | `false` | `true` or `false`; let the emergency batch take the head from a running head that is neither about to land nor publishing its final oleans |
 | `forgejo_placement_enabled` | `true` | `true` or `false`; `false` keeps waiting Forgejo inputs out of insertion while Forgejo is unavailable ([mixed-sources.md](mixed-sources.md), "Landing GitHub work while Forgejo is unavailable") |
