@@ -6644,6 +6644,7 @@ class StalledOrdinaryHead(ControllerCase):
         # The same number on another forge (another accepted head), or no head at all, names no member.
         self.assertIsNone(named(dict(policy, member_head="f" * 40)))
         self.assertIsNone(named({"kind": "policy", "source_pr": 101, "module": ""}))
+        self.assertIsNone(named(dict(policy, source_forge="forgejo:https://forge.invalid")), "a Forgejo rejection")
         self.assertEqual(named({"kind": "audit", "module": "TauCeti.B", "message": "dup"}), 102)
         self.assertIsNone(
             named({"kind": "compiler", "module": "TauCeti.A", "message": "x"}, {"kind": "lint", "module": "TauCeti.B"})
@@ -6761,6 +6762,11 @@ class EjectFromHead(ControllerCase):
         self.controller._recording_landing = self.head["id"]
         self.assertEqual(self.controller.eject_from_head(PROJECT, 101, "kim"), refused)
         self.controller._recording_landing = None
+        # A fetch of `main` that already holds the head's tip, not yet observed by a pass.
+        before = run_git(self.controller.clone, "rev-parse", self.controller._canonical_ref()).strip()
+        run_git(self.controller.clone, "update-ref", self.controller._canonical_ref(), self.head["tip"])
+        self.assertEqual(self.controller.eject_from_head(PROJECT, 101, "kim"), refused)
+        run_git(self.controller.clone, "update-ref", self.controller._canonical_ref(), before)
         self.assertEqual(self.controller.input_for(PROJECT, 101)["state"], "inserted")
         self.assertTrue(self.controller.eject_from_head(PROJECT, 101, "kim")["ejected"])
 

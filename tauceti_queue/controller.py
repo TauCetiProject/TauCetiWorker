@@ -12534,11 +12534,16 @@ class Controller:
                 hits = [m for m in members if m["source_pr"] == finding.get("source_pr")]
                 label = f"the rebase conflict at {finding.get('source_pr')}"
             elif kind == "policy":
-                # The number alone is ambiguous across forges: the member's accepted head must match too.
+                # The number alone is ambiguous across forges: only a GitHub rejection names a member, the
+                # GitHub member with that number and the same accepted head (a Forgejo one names none).
+                number = finding.get("source_pr")
+                github = not str(finding.get("source_forge") or "").startswith("forgejo")
                 hits = [
                     m
                     for m in members
-                    if str(m["number"]) == str(finding.get("source_pr"))
+                    if github
+                    and type(number) is int
+                    and m["source_pr"] == self._source_pr(number)
                     and finding.get("member_head")
                     and m["accepted_head"] == finding.get("member_head")
                 ]
@@ -12887,13 +12892,11 @@ class Controller:
         row = None
         withdrawal: dict[str, Any] = {}
         outcome = ""
-        # The withdrawal comes before the cancellation's GitHub I/O, which frees the controller lock:
-        # the pulled PR is never placed again in between.
+        # Everything below is recorded before the cancellation's GitHub I/O, which can free the controller
+        # lock: the pulled PR is never placed again, nor the record finished twice, in between.
         if pending["mode"] == "member":
             row = self.store.row("inputs", {"id": pending["input_id"]})
             withdrawal, outcome = self._withdraw_ejected(row, pending["actor"])
-        if dissolved:
-            self._settle_cancel_intents(now)
         pr = self._stalled_head_pr(row)
         with self.store.transaction():
             self.store.journal(
@@ -12959,6 +12962,8 @@ class Controller:
             else:
                 self._count("head_pulls")
             self._set_state("stalled_head_eject", None)
+        if dissolved:
+            self._settle_cancel_intents(now)
         self._reasons.append(f"pulled head {pending['batch_id']} ({pending['mode']}, {pending['rule']})")
         self._wake.set()
         return {
@@ -13000,7 +13005,7 @@ class Controller:
                 return refused("not-head")
             if head["urgent"] == URGENT_EMERGENCY:
                 return refused("emergency")
-            if self._stalled_head_landing(head) or self._recording_landing == head["id"]:
+            if self._stalled_head_landing(head) or self._recording_landing == head["id"] or self._tip_on_main(head):
                 return refused("landing")
             task = self._open_task(head)
             record = {
@@ -13074,6 +13079,14 @@ class Controller:
                     f"withdrawn-labels:{row['id']}",
                     {"number": row["number"], "add": [], "remove": [label], "input_id": row["id"]},
                 )
+
+    def _tip_on_main(self, head: dict[str, Any]) -> bool:
+        """The head's tip is already on the fetched `main`, a landing the next pass records: a pass may
+        have fetched it with the lock free and not yet observed it (`_observe_canonical`)."""
+        try:
+            return chain.is_ancestor(self.clone, head["tip"], self._canonical_ref())
+        except (chain.ChainError, subprocess.SubprocessError, OSError):
+            return True  # unknown: refuse rather than dissolve a head that may have landed
 
     def _stalled_head_pr(self, row: dict[str, Any] | None) -> str:
         return self._source_pr(row["number"]) if row is not None else "unknown"
