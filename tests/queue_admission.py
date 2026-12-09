@@ -366,7 +366,8 @@ class AdmissionTests(unittest.TestCase):
         self.intake.run_once()
         events = [
             {"action": action, "label": {"name": label}}
-            for label in ("hold", "dont-repair-in-queue", "needs-rebase")
+            # `on-hold` stops an automatic Mathlib bump (`bump_auto.HOLD_LABELS`).
+            for label in ("hold", "on-hold", "dont-repair-in-queue", "needs-rebase")
             for action in ("labeled", "unlabeled")
         ] + [
             {"action": "edited", "changes": {"body": {"from": "Old body"}}},
@@ -397,6 +398,7 @@ class AdmissionTests(unittest.TestCase):
         self.assertNotEqual(
             self.intake._version(source), self.intake._version(source | {"labels": ["custom-no-repair"]})
         )
+        self.assertNotEqual(self.intake._version(source), self.intake._version(source | {"labels": ["on-hold"]}))
 
     def test_inference_outage_preserves_primary_intake_and_resumes_the_same_queue(self):
         for _ in range(self.controller.setting("inference_failure_threshold")):

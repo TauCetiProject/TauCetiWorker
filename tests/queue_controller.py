@@ -7153,6 +7153,7 @@ class StatusShape(ControllerCase):
                 "sealed_successor",
                 "head",
                 "emergency",
+                "bump_auto",
                 "external_head",
                 "approvals",
                 "admission",
@@ -7174,6 +7175,18 @@ class StatusShape(ControllerCase):
         self.assertIsNone(status["external_head"])
         self.assertEqual(
             status["emergency"], {"enabled": False, "evict": False, "batch": None, "queued": [], "cancel_intents": []}
+        )
+        self.assertEqual(
+            status["bump_auto"],
+            {
+                "enabled": False,
+                "toolchain": False,
+                "blocked": False,
+                "window_utc": [14, 18],
+                "active": None,
+                "last": None,
+                "waiting": None,
+            },
         )
         self.assertEqual(status["approvals"], {"webhook": 0, "polled": 0, "revoked_by_poll": 0, "last_poll": None})
         self.assertEqual(status["waiting"]["count"], 0)

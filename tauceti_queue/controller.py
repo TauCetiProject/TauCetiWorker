@@ -37,6 +37,7 @@ from typing import Any
 
 from . import (
     admission_planning,
+    bump_auto,
     chain,
     declaration_names,
     diagnostics,
@@ -402,6 +403,21 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # (`_evict`) unless that head is about to land or publishing its final oleans. Off: it waits for
     # the running head to land.
     "emergency_evict": False,
+    # The automatic Mathlib bump (`bump_auto.py`, docs/queue/operations.md, "Automatic Mathlib bumps"):
+    # while on, the controller itself approves the open bump PR and requests the emergency lane for it,
+    # inside the daily UTC window [start, end), at least `bump_auto_min_gap_seconds` after the previous
+    # automatic attempt ended, and withdraws it as `gerat emergency-` and `gerat r-` would when it has
+    # not landed `bump_auto_max_seconds` after it started. `bump_auto_toolchain` also allows a bump that
+    # moves `lean-toolchain`; off, only Mathlib-only bumps. The controller sets `bump_auto_blocked` when
+    # an attempt is withdrawn or ends without landing (bar a conflict with main before it held the
+    # head); nothing starts again until an admin sets it back to false.
+    "bump_auto_emergency": False,
+    "bump_auto_toolchain": False,
+    "bump_auto_window_start_hour": 14,
+    "bump_auto_window_end_hour": 18,
+    "bump_auto_min_gap_seconds": 144000,
+    "bump_auto_max_seconds": 14400,
+    "bump_auto_blocked": False,
     # The control-file lane (`_control_lane_active`, docs/queue/mixed-sources.md): with mixed sources
     # admitted under GitHub primary, a GitHub PR whose own diff leaves the native path policy is staged
     # in its own batch, which becomes the head ahead of every ordinary open batch, and is never repaired.
@@ -4583,6 +4599,10 @@ class Controller:
         if hold:
             self._reasons.append(f"inference hold since {hold['since']:.0f}: {hold['last_error']}")
         offer()
+        # Before the insertion passes, so an automatic bump whose emergency request was withdrawn is
+        # withdrawn before anything could draw it, and a request it makes is served in this pass.
+        bump_auto.run(self, now)
+        offer()
         self._fetch_declaration_names(now)
         # Before insertion, so the input of an ejection cut short is not placed in an ordinary batch
         # before its withdrawal is finished.
@@ -5101,6 +5121,9 @@ class Controller:
             if (not isinstance(row["number"], SourceNumber) or self.mixed is not None and self.mixed.mode == "admit")
             # An emergency request is drawn only into its own batch (`_emergency`).
             and row["urgent"] != URGENT_EMERGENCY
+            # An automatic bump's approval is for the emergency lane only: once its request is gone it
+            # waits for `bump_auto` to withdraw it and never joins an ordinary batch.
+            and not bump_auto.automatic(row)
         ]
         rows.sort(key=lambda row: (-row["urgent"], -row["priority"], row["approved_at"], row["id"]))
         return rows
@@ -5973,6 +5996,8 @@ class Controller:
         current = self._input_for(number)
         if (
             current is None
+            # An automatic bump's approval ends with its attempt (`bump_auto`); never restored.
+            or bump_auto.automatic(current)
             or current["state"] != INPUT_CANCELLED
             or current["reason"] != MISSING_SOURCE_RECHECK
             or current["head_sha"] != head
@@ -6236,6 +6261,13 @@ class Controller:
                 self._reasons.append(
                     f"emergency request #{row['number']} backs off after {retry['failures']} failed attempts "
                     f"({retry['reason']}); next at {repair_stall.clock(retry['next_at'])}"
+                )
+                continue
+            if bump_auto.automatic(row) and not bump_auto.vouches(self, row, row["head_sha"]):
+                # The automatic bump's own record no longer stands behind the approval (a withdrawal
+                # under way, or `bump_auto_toolchain` turned off for a toolchain bump): never staged.
+                self._reasons.append(
+                    f"emergency request #{row['number']} is an automatic bump it no longer vouches for"
                 )
                 continue
             if row["state"] == INPUT_WAITING:
@@ -7269,6 +7301,11 @@ class Controller:
         blocked = self._external_head_blocks_sealing()
         if blocked:
             return blocked, False
+        if batch["urgent"] == URGENT_EMERGENCY and (input_id := self._emergency_input(batch)) is not None:
+            row = self.store.row("inputs", {"id": input_id})
+            if row is not None and bump_auto.automatic(row) and not bump_auto.vouches(self, row, row["head_sha"]):
+                # An automatic bump being withdrawn, or no longer what the attempt approved (`bump_auto`).
+                return f"emergency batch {batch['id']} is an automatic bump no longer vouched for", False
         if self._active_claims(batch["id"]):
             # Keep the batch open while its owner prepares or pre-rebases it. Adoption uses the
             # ordinary open-batch validation, and the next head keeps the completed work.
@@ -13300,7 +13337,9 @@ class Controller:
     def _notice_content(self, record: dict[str, Any], marker: str) -> str:
         lines = [
             f"**Tau Ceti merge queue: {record['action']} on head batch {record['batch_id']} "
-            f"(version {record['version']})**",
+            f"(version {record['version']})**"
+            if record["batch_id"] is not None
+            else f"**Tau Ceti merge queue: {record['action']}**",
             "",
             f"Why: {escalation.quote(record['cause'], 500)}",
             f"What the queue did: {escalation.quote(record['detail'], 1000)}",
@@ -14949,6 +14988,7 @@ class Controller:
                 )
             alerts.extend(self._progress_alerts(now))
             alerts.extend(self._emergency_alerts(now))
+            alerts.extend(bump_auto.alerts(self))
             loop_termination = {
                 "infrastructure_backoff": backoff or None,
                 "repair_stalls": list(self._repair_stalls().values()),
@@ -15013,6 +15053,7 @@ class Controller:
                 ),
                 "head": head_status,
                 "emergency": self._emergency_status(),
+                "bump_auto": bump_auto.status(self),
                 "external_head": self._external_head_status(),
                 "approvals": {
                     "webhook": counters.get("approvals_webhook", 0),
