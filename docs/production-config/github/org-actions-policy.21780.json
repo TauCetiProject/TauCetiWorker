@@ -1,0 +1,54 @@
+{
+  "name": "Allow pull_request_target for audited TauCeti workflows",
+  "target": "actions",
+  "enforcement": "active",
+  "conditions": {
+    "repository_name": {
+      "exclude": [],
+      "include": [
+        "TauCeti",
+        "TauCetiRoadmap",
+        "TauCetiRoadmapJobs"
+      ]
+    },
+    "workflow_path": {
+      "exclude": [],
+      "include": [
+        ".github/workflows/pr-build.yml",
+        ".github/workflows/pr-status.yml",
+        ".github/workflows/pr-profile.yml",
+        ".github/workflows/pr-ci-cleanup.yml",
+        ".github/workflows/stack-policy.yml",
+        ".github/workflows/full-lint-label.yml",
+        ".github/workflows/roadmap-label-reconcile.yml",
+        ".github/workflows/warm-dependencies.yml",
+        ".github/workflows/intentions.yml",
+        ".github/workflows/dependency-labels.yml",
+        ".github/workflows/grant-triage.yml",
+        ".github/workflows/auto-merge.yml",
+        ".github/workflows/progress-merge.yml",
+        ".github/workflows/promote-reviewers.yml",
+        ".github/workflows/board.yml"
+      ]
+    }
+  },
+  "rules": [
+    {
+      "type": "restrict_action_events",
+      "parameters": {
+        "allowed_events": [
+          "pull_request_target",
+          "push",
+          "merge_group",
+          "issue_comment",
+          "issues",
+          "schedule",
+          "workflow_dispatch",
+          "workflow_run",
+          "repository_dispatch",
+          "workflow_call"
+        ]
+      }
+    }
+  ]
+}

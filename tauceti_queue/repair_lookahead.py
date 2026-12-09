@@ -57,7 +57,7 @@ import threading
 from pathlib import Path
 
 from tauceti_queue import chain as chain_tool
-from tauceti_queue import repair, repair_audit, repair_parallel, repair_sandbox, repair_tools
+from tauceti_queue import repair, repair_audit, repair_lean_budget, repair_parallel, repair_sandbox, repair_tools
 from tauceti_queue.repair import git
 
 DEPENDENCY_FILES = ("lean-toolchain", "lake-manifest.json")
@@ -110,9 +110,16 @@ def plan(cfg, task, env: dict | None = None) -> tuple[int, int | None]:
     budget = repair_sandbox.lean_job_budget(env)
     if per_build is None or budget is None:
         return helpers, per_build
-    share = max(1, budget - per_build)
-    helpers = min(helpers, share)
-    return helpers, max(1, min(per_build, share // helpers))
+
+    def split(per_build: int, budget: int) -> tuple[int, int]:
+        share = max(1, budget - per_build)
+        count = min(helpers, share)
+        return count, max(1, min(per_build, share // count))
+
+    # Within the host-wide budget (``repair_lean_budget``): while another worker's critical prepare
+    # builds wider this task's serial build is narrowed and its budget shrinks in proportion, and the
+    # helpers' jobs are reserved with the serial grant in one allocation.
+    return repair_lean_budget.plan_lookahead(per_build, budget, split)
 
 
 def helper_count(cfg, task, env: dict | None = None) -> int:
@@ -258,12 +265,15 @@ class Lookahead:
         elif packages.is_dir() or packages.is_symlink():
             repair.link_shared_packages(path, packages.resolve())
         if self.cfg.worker_audits:
+            from tauceti_queue import repair_task
+
             repair_audit.write_settings(
                 path,
                 base=self.task.validation_base,
                 tools_root=self.cfg.root / repair_audit.TOOLS_DIR,
                 lake=tuple(self.cfg.lake),
                 policy_commit=self.task.extra.get("policy_commit"),
+                priority=repair_task.heavy_check_priority(self.task),
             )
         return path
 

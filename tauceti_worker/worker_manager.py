@@ -1788,9 +1788,15 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
         pacing += f" · {label} curves: " + ", ".join(f"{provider} {curves[provider]}" for provider in PACE_PROVIDERS)
     lines.extend(_status_field("pacing", [pacing], width))
 
-    # Worth stating rather than leaving implicit: this worker rotates the operator's Claude credential.
-    if spec.get("auto_refresh"):
-        lines.extend(_status_field("credential", ["renews its own Claude access token (--auto-refresh)"], width))
+    # Worth stating rather than leaving implicit: this worker rotates the operator's credentials.
+    renews = []
+    if spec.get("auto_refresh") and agent in ("auto", "claude"):
+        renews.append("renews its own Claude access token (--auto-refresh)")
+    env = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+    if env.get("TAUCETI_CODEX_AUTO_REFRESH") == "1" and agent in ("auto", "codex"):
+        renews.append("renews its own Codex access token (TAUCETI_CODEX_AUTO_REFRESH)")
+    if renews:
+        lines.extend(_status_field("credential", renews, width))
 
     if "roadmap" in phases:
         focus = spec.get("roadmap_only")

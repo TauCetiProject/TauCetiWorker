@@ -288,6 +288,13 @@ jobs:
             doctor_output="$(./tauceti doctor || true)"
             printf "%s\n" "$doctor_output"
             printf "%s\n" "$doctor_output" | grep -F "[ok     ] lake"
+            # bubblewrap is installed with overlay support, but the default Docker seccomp and
+            # AppArmor profiles block the user namespaces it needs, so rounds that need Mathlib
+            # stay unavailable in this deployment (docs/docker.md). No single quotes here: this
+            # script is itself one single-quoted argument.
+            bwrap --version
+            bwrap --help | grep -F -- --overlay >/dev/null
+            printf "%s\n" "$doctor_output" | grep -F "[MISSING] shared Mathlib"
             git init -q /tmp/git-smoke
             git -C /tmp/git-smoke commit --allow-empty -m smoke >/dev/null
             test "$(git -C /tmp/git-smoke log -1 --format=%ae)" = "tauceti-worker@users.noreply.github.com"

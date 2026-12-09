@@ -200,6 +200,7 @@ DETAIL_FIELDS = {
     "construction_stopped": ["state"],
     "dispatched": ["commit", "version", "tip", "dispatch_id"],
     "run-readopted": ["attempt_id"],
+    "late-run-adopted": ["attempt_id", "run_id"],
     "ci-pass": ["attempt_id", "run_id"],
     "ci-source-failure": ["attempt_id", "run_id"],
     "ci-infrastructure": ["attempt_id", "detail"],
@@ -450,9 +451,11 @@ def describe_queue(cand, info):
         and e["details"].get("attempt_id") == cand["id"]
         and e["observed_at"] >= start
     ]
-    # Re-adoption can undo an infrastructure classification while its run is live;
-    # only terminal facts after the last readoption belong to the current outcome.
-    readopted = max((e["observed_at"] for e in bound if e["kind"] == "run-readopted"), default=start)
+    # Re-adoption (or adoption of a late run, decision 304) can undo an infrastructure
+    # classification; only terminal facts after the last one belong to the current outcome.
+    readopted = max(
+        (e["observed_at"] for e in bound if e["kind"] in ("run-readopted", "late-run-adopted")), default=start
+    )
     terminal = [
         e
         for e in bound

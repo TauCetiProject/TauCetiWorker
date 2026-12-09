@@ -1,0 +1,260 @@
+[
+  {
+    "slug": "ai-authors",
+    "name": "ai-authors",
+    "privacy": "closed",
+    "parent": null,
+    "maintainers": [
+      "kim-em"
+    ],
+    "members": [
+      "kim-em"
+    ],
+    "repositories": {}
+  },
+  {
+    "slug": "humans",
+    "name": "humans",
+    "privacy": "closed",
+    "parent": null,
+    "maintainers": [
+      "CBirkbeck",
+      "kim-em",
+      "roed314"
+    ],
+    "members": [
+      "CBirkbeck",
+      "kim-em",
+      "roed314"
+    ],
+    "repositories": {
+      "TauCeti": "admin",
+      "TauCetiRoadmap": "admin",
+      "TauCetiReview": "admin",
+      "TauCetiWorker": "read",
+      "TauCetiProgress": "maintain",
+      "TauCetiRoadmapJobs": "read"
+    }
+  },
+  {
+    "slug": "infra",
+    "name": "infra",
+    "privacy": "secret",
+    "parent": null,
+    "maintainers": [
+      "kim-em"
+    ],
+    "members": [
+      "Garmelon",
+      "kim-em"
+    ],
+    "repositories": {}
+  },
+  {
+    "slug": "lean-fro",
+    "name": "lean-fro",
+    "privacy": "secret",
+    "parent": null,
+    "maintainers": [
+      "kim-em"
+    ],
+    "members": [
+      "Garmelon",
+      "kim-em"
+    ],
+    "repositories": {}
+  },
+  {
+    "slug": "reviewers",
+    "name": "reviewers",
+    "privacy": "closed",
+    "parent": null,
+    "maintainers": [
+      "CBirkbeck",
+      "kim-em",
+      "roed314"
+    ],
+    "members": [
+      "CBirkbeck",
+      "WHY-Op109",
+      "brettkoonce",
+      "chrisflav",
+      "dare-to-recurse",
+      "dga471",
+      "harahu",
+      "kim-em",
+      "ldct",
+      "mo271",
+      "raresbuhai",
+      "righi",
+      "roed-math",
+      "roed314",
+      "sflicht",
+      "tauceti-ai-for-science",
+      "utensil"
+    ],
+    "repositories": {}
+  },
+  {
+    "slug": "roadmap-reviewers",
+    "name": "roadmap-reviewers",
+    "privacy": "closed",
+    "parent": null,
+    "maintainers": [
+      "CBirkbeck",
+      "kim-em",
+      "roed314"
+    ],
+    "members": [
+      "0stellensatz",
+      "AxelDlv00",
+      "CBirkbeck",
+      "Jonahex-2",
+      "Mar5bar",
+      "Paul-Lez",
+      "RonanTerpereau",
+      "WilliamCoram",
+      "YaelDillies",
+      "bjbraams",
+      "brettkoonce",
+      "cameronfreer",
+      "fzaiser",
+      "haruhisa-enomoto",
+      "hirosasa06857",
+      "hwilliams2718",
+      "isabeldahlgren",
+      "kim-em",
+      "korbonits",
+      "lecopivo",
+      "mario-ullrich",
+      "mrdouglasny",
+      "riccardobrasca",
+      "robin-carlier",
+      "roed-math",
+      "roed314",
+      "rwst",
+      "t4v1",
+      "tauceti-ai-for-science",
+      "tdupu",
+      "utensil",
+      "weiscadence",
+      "yuma-mizuno"
+    ],
+    "repositories": {
+      "TauCetiRoadmap": "write"
+    }
+  },
+  {
+    "slug": "roadmap-triage",
+    "name": "roadmap-triage",
+    "privacy": "closed",
+    "parent": null,
+    "maintainers": [
+      "CBirkbeck",
+      "kim-em"
+    ],
+    "members": [
+      "0stellensatz",
+      "0xSimex",
+      "AxelDlv00",
+      "CBirkbeck",
+      "Erotemic",
+      "JakobScholbach",
+      "JaneShi99",
+      "JeremyKahn",
+      "Jonahex-2",
+      "KevorkianPhilippe",
+      "Mar5bar",
+      "Paul-Lez",
+      "Robertboy18",
+      "RonanTerpereau",
+      "WHY-Op109",
+      "WilliamCoram",
+      "YaelDillies",
+      "abderrahim-lectures",
+      "acmepjz",
+      "ajirving",
+      "bernalde",
+      "bjbraams",
+      "brettkoonce",
+      "bwangpj",
+      "bwebste",
+      "cameronfreer",
+      "chris-dare-dev",
+      "coqelz",
+      "dicipler-pixel",
+      "djalilchafai",
+      "ehrlich-b",
+      "elorist",
+      "emberian",
+      "emilyriehl",
+      "fzaiser",
+      "gersh",
+      "haruhisa-enomoto",
+      "hirosasa06857",
+      "homeowmorphism",
+      "idontgetoutmuch",
+      "isabeldahlgren",
+      "jamesborger",
+      "jayyswan",
+      "julianAI-bot",
+      "kim-em",
+      "korbonits",
+      "ldct",
+      "lecopivo",
+      "loefflerd",
+      "ma-bo-do-fu",
+      "mario-ullrich",
+      "mccorvie",
+      "metakunt",
+      "mkaratarakis",
+      "mrdouglasny",
+      "nomeata",
+      "ocramz",
+      "paulwedrich",
+      "pimotte-agent",
+      "queelius",
+      "raresbuhai",
+      "riccardobrasca",
+      "roed-math",
+      "rwst",
+      "seewoo5",
+      "sflicht",
+      "sthubbar",
+      "t4v1",
+      "tauceti-ai-for-science",
+      "tdupu",
+      "utensil",
+      "vincentqb",
+      "weiscadence",
+      "yuma-mizuno"
+    ],
+    "repositories": {
+      "TauCetiRoadmap": "triage"
+    }
+  },
+  {
+    "slug": "triage",
+    "name": "triage",
+    "privacy": "closed",
+    "parent": null,
+    "maintainers": [
+      "CBirkbeck",
+      "kim-em",
+      "roed314"
+    ],
+    "members": [
+      "CBirkbeck",
+      "chrisflav",
+      "harahu",
+      "kim-em",
+      "mo271",
+      "roed-math",
+      "roed314",
+      "tauceti-ai-for-science"
+    ],
+    "repositories": {
+      "TauCeti": "triage"
+    }
+  }
+]
