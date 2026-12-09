@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tauceti_tools.ci_candidate import RepositoryIdentity
-from tauceti_tools.forge import AmbiguousWrite, Forge, ForgeError, Incomplete, RepositoryRef
+from tauceti_tools.forge import AmbiguousWrite, Forge, ForgeError, Forgejo, Incomplete, RepositoryRef
 
 from tauceti_queue.forgejo_git import ForgejoGitSource
 
@@ -257,6 +257,45 @@ class SourceGit(unittest.TestCase):
         prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
         self.source._remote_refs("team/Math", [prefix + "/candidate", prefix + "/member-1"])
         self.api.request.assert_called_once_with("GET", "repos/team/Math/git/refs/" + prefix.removeprefix("refs/"))
+
+    def test_only_a_request_namespace_listing_gets_the_git_transport_timeout(self):
+        api = Forgejo(self.repository.forge, token="fixture-api-token")
+        self.assertEqual(api.timeout, 30)
+        source = ForgejoGitSource(self.identity, api, self.clone, token="fixture-source-token")
+        opened = []
+
+        def open_(request, timeout):
+            path = request.full_url.removeprefix(api.forge.api_url + "/")
+            opened.append((path, timeout))
+            body = b'{"id": 41, "full_name": "team/Math"}' if path == "repos/team/Math" else b"[]"
+            response = Mock(status=200, reason="OK", headers={})
+            response.read.return_value = body
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            return response
+
+        prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
+        listing = "repos/team/Math/git/refs/" + prefix.removeprefix("refs/")
+        with patch.object(api, "_opener", Mock(open=Mock(side_effect=open_))):
+            source._remote_refs("team/Math", [prefix + "/candidate", prefix + "/member-1"])
+            source.ref_sha("team/Math", prefix + "/candidate")
+            source.ref_sha("team/Math", "heads/main")
+        self.assertEqual([timeout for path, timeout in opened if path == listing], [120, 120])
+        self.assertIn(("repos/team/Math/git/refs/heads/main", 30), opened)
+        self.assertEqual({timeout for path, timeout in opened if path != listing}, {30})
+        self.assertEqual(api.timeout, 30)
+
+    def test_retention_of_refs_already_at_their_commits_reads_them_once(self):
+        prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
+        updates = [(prefix + "/candidate", "c" * 40), (prefix + "/member-1", "d" * 40)]
+        commit = subprocess.CompletedProcess([], 0, b"commit\n", b"")
+        with (
+            patch.object(self.source, "_git", return_value=commit) as git,
+            patch.object(self.source, "_remote_refs", return_value=dict(updates)) as refs,
+        ):
+            self.source.update_refs("team/Math", updates)
+        refs.assert_called_once()
+        self.assertFalse(any(call.args[0] == "push" for call in git.call_args_list))
 
     def test_single_object_ref_response_is_exact_and_validated(self):
         self.api.request.return_value = {"ref": "refs/heads/main", "object": {"sha": "a" * 40}}
