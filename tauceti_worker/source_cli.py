@@ -74,11 +74,9 @@ def verified_actor(source, token):
 
     credential = hashlib.sha256((source.repository.forge.url + "\0" + token).encode()).hexdigest()
     row = stable_read(["forgejo_actor", source.repository.forge.url], fetch, ttl=ACTOR_TTL, identity=credential)
-    if row is None:
-        return None
-    if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].isdecimal():
+    if isinstance(row, dict) and isinstance(row.get("id"), str) and re.fullmatch(r"[1-9][0-9]*", row["id"]):
         return row["id"]
-    row = fetch()  # A malformed shared entry never decides; read live instead.
+    row = fetch()  # A failed read is retried once, and a malformed shared entry never decides.
     return None if row is None else row["id"]
 
 
