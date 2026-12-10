@@ -470,7 +470,7 @@ class Probe(Base):
 
 
 class RoundSelection(Base):
-    def round(self, candidates, source=SOURCE, perform=None):
+    def round(self, candidates, source=SOURCE, perform=None, deferred=False, on_activate=None, affinity=False):
         from tauceti_worker.survey import Candidate, Survey
         from tauceti_worker.work_units import RoundOpts, run_round
 
@@ -478,6 +478,11 @@ class RoundSelection(Base):
         prepared._round_scope = (True, False)
         for stage, pr in candidates:
             prepared.kind(stage).actionable = [Candidate(pr, HEAD)]
+        if affinity:
+            # A re-review inside its previous reviewer's first-refusal window.
+            prepared.reviewable.actionable[0].preferred_reviewer = "elsewhere"
+            prepared.reviewable.actionable[0].ready_at = int(time.time())
+            prepared.source_actor = types.SimpleNamespace(qualified_id=f"{FORGE}/users/3")
         cfg = types.SimpleNamespace(wid="w1", sbcache=self.root / "sb", store_dir=self.root / "review", state=self.root)
         w = types.SimpleNamespace(
             cfg=cfg,
@@ -486,6 +491,18 @@ class RoundSelection(Base):
             rs=None,
             counters=Counters(),
         )
+        self.activations = []
+        if deferred:
+            # multi_source.deferred_activation: the source is current only once a candidate needs it.
+            def ensure():
+                if self.activations:
+                    return False
+                self.activations.append(1)
+                if on_activate:
+                    on_activate()
+                return True
+
+            w.source_activation = types.SimpleNamespace(source=source, ensure=ensure)
         opts = RoundOpts(
             only=["rebase", "review"], agent="claude", work_model="claude", sandbox_host=True, dry_run=False
         )
@@ -496,8 +513,11 @@ class RoundSelection(Base):
             calls.append((stage, candidate.pr))
             return 0
 
+        current = patch(
+            "tauceti_worker.worker_sources.current", side_effect=lambda: source if self.activations else None
+        )
         with (
-            self.native(source),
+            current if deferred else self.native(source),
             patch.object(wu, "dispatch", side_effect=perform or performed),
             patch.object(wu, "_branch_claimed_elsewhere", return_value=False),
             patch.object(wu, "_review_claimed_elsewhere", side_effect=lambda *_: claim_reads.append(1) and False),
@@ -535,6 +555,27 @@ class RoundSelection(Base):
         self.assertEqual((result, calls), (0, [("review", 10)]))
         result, calls = self.round([("rebase", 20)])
         self.assertEqual((result, calls), (0, [("rebase", 20)]))
+
+    def test_a_paused_forge_is_never_activated(self):
+        # Activating a native source reads its binding and live profile from the forge. The host's
+        # workers start their rounds together, so a round its pause turns down must not activate.
+        backoff.failed(FORGE, time.time())
+        for affinity in (False, True):
+            result, calls = self.round([("review", 10), ("rebase", 20)], deferred=True, affinity=affinity)
+            self.assertIsInstance(result, ClaimCollision)
+            self.assertEqual((calls, self.claim_reads, self.activations), ([], [], []))
+        backoff._path(FORGE).unlink()
+        result, calls = self.round([("review", 10), ("rebase", 20)], deferred=True)
+        self.assertEqual((result, calls), (0, [("review", 10)]))
+        self.assertEqual(len(self.claim_reads), 1, "the claim read runs on the activated source")
+        self.assertTrue(self.activations, "a candidate that might be taken activates the source first")
+
+    def test_a_pause_that_begins_while_the_source_activates_still_holds(self):
+        result, calls = self.round(
+            [("review", 10), ("rebase", 20)], deferred=True, on_activate=lambda: backoff.failed(FORGE, time.time())
+        )
+        self.assertIsInstance(result, ClaimCollision)
+        self.assertEqual((calls, self.claim_reads, self.activations), ([], [], [1]))
 
     def test_busy_lease_slots_skip_forge_reviews_and_branch_work_but_not_githubs(self):
         tickets = [backoff.admit(FORGE)[0] for _ in range(backoff.SLOTS)]
