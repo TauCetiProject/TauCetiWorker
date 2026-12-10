@@ -137,9 +137,19 @@ def list_command(command, source):
         # The inventory keeps PR-number order (a corrected row is reinserted by number), which is
         # gh's newest-first order: only imported PRs can be created out of number order, and the
         # native listing of every open PR showed none (21 Nov: no inversion among 1,272).
-        rows = discovery_inventory(source)
+        fallback = {}
+        rows = discovery_inventory(source, fallback=fallback)
         if rows is None:
             raise ForgeError("Forgejo open inventory unavailable")
+        if "age" in fallback:
+            # A last good listing may miss PRs opened since: an agent checking whether a target is
+            # claimed must defer, not read it as current.
+            print(
+                f"gh: the Forgejo open-PR listing is unavailable (only a {int(fallback['age'])} s old copy); "
+                "it may miss PRs opened since, so try again later",
+                file=sys.stderr,
+            )
+            raise ForgeError("Forgejo open inventory is a fallback copy")
     elif state in ("open", "closed", "merged", "all") and set(fields) <= INDEX_FIELDS:
         from urllib.parse import urlencode
 

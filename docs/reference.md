@@ -462,6 +462,8 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_PACE_CLAUDE`, `TAUCETI_PACE_CODEX`, `TAUCETI_PACE_AGY` | _(unset)_ | Pacing curve for `--pace-claude` / `--pace-codex` / `--pace-agy`; unset or empty = that provider follows `TAUCETI_PACE`. |
 | `TAUCETI_STREAM` | — | `1` is the same as `--stream`. |
 | `TAUCETI_VERIFY_IMMUTABLE_INSTALLATIONS` | unset | JSON mapping of absolute resolved installation paths to publisher provenance tokens. Only validated read-only installations use compact cached identities; writable inputs retain full validation. See [verification](verification.md). |
+| `TAUCETI_VERIFY_LAZY_BUILD` | unset | `1` is the same as `tauceti verify --lazy-build`: fetch only the cache map and build the changed modules and their importers. See [verification](verification.md#lazy-build). |
+| `TAUCETI_VERIFY_LAZY_IDLE_S` | `1800` | Seconds of silent build log after which a lazy build is stopped as incomplete (`stalled`); `0` never. |
 | `TAUCETI_VERIFY_HELPER` | `0` | V0 dispatch remains the default. Set `1` only for an opt-in natural canary; helper CLI and receipts are available independently. Dispatch changes preserve running helpers and recovery jobs. |
 | `TAUCETI_VERIFY_CACHE_DIR` | actual host identity under `/tmp` | Shared immutable-installation identity cache; no verification admission limit. Bubble mounts it automatically. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude config/credential source (account switching; Bubble uses a private transient handoff on macOS). |
@@ -470,6 +472,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_MATHLIB_POOL` | `$XDG_CACHE_HOME/mathlib`, else login user's `~/.cache/mathlib` | The pool those hardlinks go to and come from. |
 | `LAKE_CACHE_DIR` | `<worker state>/.cache/lake` | Lake's own build-output cache. Per-worker: unlike a toolchain install it is written throughout a build. |
 | `TAUCETI_LAKE_STORE_CAP_GIB` | unset (no cap) | Cap on the bytes a worker's default `LAKE_CACHE_DIR` holds alone; overrides `cap_gib` in `<workers state>/lake-store.json`. See [workers](workers.md), "Capping each worker's Lake store". |
+| `TAUCETI_LAKE_PRUNE` | `1` | `0` turns off the between-rounds prune of a worker's default Lake store. `TAUCETI_LAKE_PRUNE_PER_PASS` (`50000` names), `_BUDGET_S` (`120`), `_REVISIONS` (`4` newest revision maps kept), `_GRACE_H` (`2`), `_LOCAL_AGE_H` (`24`), `_ARTIFACT_HOURS` (`6`) and `_REST_MIN` (`30`) tune it. See [workers](workers.md), "Pruning each worker's Lake store". |
 | `TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN` | `8` | Unreconcilable review scratch directories (no publication receipt or review context, last record 7 days old) whose inputs one cleanup command removes; `0` keeps them. See [workers](workers.md). |
 | `LAKE_CACHE_MAX_REVS` | `100` | Maximum revision history searched for published TauCeti artifacts; `0` searches all history. Host coding rounds warm both their selected branch and current main, and wait rather than start when the revision found has different dependencies (see [workers](workers.md), "Waiting for a matching TauCeti cache"). |
 | `LAKE_ARTIFACT_CACHE` | `1` | Keep local build outputs in Lake's artifact store so later rounds can reuse them. |

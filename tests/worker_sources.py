@@ -328,6 +328,35 @@ class Sources(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(self.source.open_prs.call_count, 1, "agents share the host's listing")
 
+    def test_agent_open_listing_refuses_a_fallback_copy(self):
+        import time
+
+        from tauceti_worker.source_cli import main
+        from tauceti_worker.source_survey import DISCOVERY_TTL
+
+        self.source.shared_inventory = False
+        self.source.cache_namespace = "e" * 64
+        self.source.inventory_fields = tuple(self.row())
+        self.source.open_prs.return_value = []
+        listing = ["pr", "list", "--repo", "one/project", "--json", "number"]
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared")):
+            self.assertEqual(json.loads(self.run_cli(listing)[0]), [])
+            self.source.open_prs.return_value = None  # the listing expires and its refresh fails
+            with (
+                patch("tauceti_worker.github_transport.time.time", return_value=time.time() + DISCOVERY_TTL + 1),
+                patch("tauceti_worker.source_cli.load_source", return_value=self.source),
+                patch.dict(os.environ, TAUCETI_SOURCE_GH_CONF="/fixture/project.toml"),
+                patch("tauceti_tools.forge_cli.run", return_value=0) as run,
+                patch("sys.stdout", new_callable=io.StringIO) as output,
+                patch("sys.stderr", new_callable=io.StringIO) as errors,
+            ):
+                # A stale `[]` would read as "no PR claims this target": the agent must defer instead.
+                self.assertEqual(main(listing), 1)
+        run.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("old copy", errors.getvalue())
+        self.assertEqual(self.source.open_prs.call_count, 2)
+
     def test_agent_closed_listings_read_the_issue_index_without_pull_rendering(self):
         def issue(number, merged):
             return dict(
@@ -764,6 +793,20 @@ ci="one/project"
         )
         deduplicate(observations)
         self.assertEqual([len(row[2].reviewable.actionable) for row in observations], [0, 1])
+
+    def test_a_fallback_forgejo_listing_never_suppresses_a_github_copy(self):
+        copy = PRInfo.from_json(
+            {"number": 1, "headRefOid": "a" * 40, "body": "Origin-PR: https://git.example.org/one/project/pulls/2"}
+        )
+        original = PRInfo.from_json({"number": 2, "headRefOid": "b" * 40})
+        observations = self.observations([copy], [original])
+        deduplicate(observations)
+        self.assertEqual([len(row[2].reviewable.actionable) for row in observations], [0, 1])
+        # The original may have closed since a fallback listing: the GitHub copy stays scheduled.
+        observations = self.observations([copy], [original])
+        observations[1][2].inventory_fallback = True
+        deduplicate(observations)
+        self.assertEqual([len(row[2].reviewable.actionable) for row in observations], [1, 1])
 
     def test_native_review_entrypoint_delegates_to_the_common_runtime(self):
         from tauceti_worker.review_runtime import ReviewRuntime
@@ -1663,6 +1706,123 @@ ci="one/project"
         self.assertEqual((authoring["count"], authoring["blocked"], authoring["complete"]), (10, True, False))
         self.assertTrue(observations[0][2].roadmap_backpressure)
 
+    def test_a_fallback_forgejo_listing_never_admits_authoring(self):
+        import time
+
+        from tauceti_worker.account_pressure import forgejo_open
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.source_survey import DISCOVERY_TTL
+        from tauceti_worker.work_units import NoEligibleWork, RoundOpts
+
+        self.source.shared_inventory = True
+        self.source.cache_namespace = "e" * 64
+        self.source.inventory_fields = tuple(self.row())
+        now, clock = time.time(), "tauceti_worker.github_transport.time.time"
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared-discovery")):
+            with patch(clock, return_value=now):
+                listed = self.native_survey([])  # the account had no open Forgejo PRs then
+            self.assertEqual(listed.own_open, 0)
+            with patch(clock, return_value=now + DISCOVERY_TTL + 1):
+                native = self.native_survey(None)  # the listing has expired and its refresh fails
+                with (
+                    patch("tauceti_worker.worker_sources.native_source", return_value=self.source),
+                    patch("tauceti_worker.worker_sources.source_config", return_value=self.cfg),
+                ):
+                    # A GitHub-only worker reading the account's Forgejo count gets unknown, not zero.
+                    self.assertIsNone(forgejo_open(self.cfg, []))
+        self.assertEqual(self.source.open_prs.call_count, 2)
+        # The last good listing still serves discovery, but its count is unknown.
+        self.assertFalse(native.github_failed)
+        self.assertEqual(native.open_prs, [])
+        self.assertTrue(native.inventory_fallback)
+        self.assertIsNone(native.own_open)
+        self.assertTrue(native.roadmap_backpressure)
+
+        native.max_open_prs = 10
+        worker = SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project"))
+        observations = [("forgejo", SimpleNamespace(gh=self.source, cfg=self.cfg), native)]
+        options = RoundOpts(only=["roadmap"], agent="auto", work_model="codex", sandbox_host=True, dry_run=True)
+        with (
+            patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": "forgejo"}),
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.account_pressure.github_open", return_value=9),
+            patch("tauceti_worker.runtime_status.report_runtime") as report,
+            patch("tauceti_worker.work_units.run_round", side_effect=AssertionError("authored")) as ordinary,
+            patch("tauceti_worker.multi_source.log") as logged,
+            self.assertRaises(NoEligibleWork),
+        ):
+            run_round(worker, options)  # 9 of 10 on GitHub; a stale zero on Forgejo must not admit one more
+        ordinary.assert_not_called()
+        self.assertIn("forgejo open-PR count unavailable", " ".join(str(c.args) for c in logged.call_args_list))
+        authoring = report.call_args.kwargs["authoring"]
+        self.assertEqual(authoring["sources"], {"github": 9})
+        self.assertEqual((authoring["blocked"], authoring["complete"]), (True, False))
+        self.assertTrue(native.roadmap_backpressure)
+
+    def test_fallback_rows_serve_discovery_but_never_the_current_totals(self):
+        import time
+
+        from rich.console import Console
+
+        from tauceti_worker.cli import survey_json
+        from tauceti_worker.multi_source import display_survey
+        from tauceti_worker.source_survey import DISCOVERY_TTL
+        from tauceti_worker.tui import render_survey
+
+        self.source.shared_inventory = True
+        self.source.cache_namespace = "f" * 64
+        self.source.inventory_fields = tuple(self.row())
+        now, clock = time.time(), "tauceti_worker.github_transport.time.time"
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared-discovery")):
+            with patch(clock, return_value=now):
+                self.native_survey([self.row(1), self.row(2), self.row(3)])
+            with patch(clock, return_value=now + DISCOVERY_TTL + 1):
+                native = self.native_survey(None)
+        self.assertEqual([pr.number for pr in native.open_prs], [1, 2, 3], "discovery keeps the rows")
+        self.assertEqual((native.n_open_nondraft, native.open_totals_complete), (0, False))
+        self.assertEqual(sum(total for _, total, _ in native.status_labels), 0)
+
+        github = Survey(worker_id="test")
+        github.open_prs = [PRInfo.from_json({"number": n, "headRefOid": "a" * 40}) for n in (7, 8)]
+        github.n_open_nondraft = 2
+        observations = [
+            ("github", SimpleNamespace(gh=SimpleNamespace(repo="one/project")), github),
+            ("forgejo", SimpleNamespace(gh=self.source), native),
+        ]
+        with (
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.multi_source.ReviewState"),
+        ):
+            shown = display_survey(self.cfg, SimpleNamespace(repo="one/project"))
+        self.assertEqual((shown.n_open_nondraft, shown.open_totals_complete), (2, False))
+        console = Console(record=True, width=400)
+        render_survey(shown, console)
+        self.assertIn("incomplete: forgejo listing stale", console.export_text())
+        self.assertFalse(survey_json(shown)["open_totals_complete"])
+        self.assertFalse(survey_json(native)["open_totals_complete"])
+        self.assertTrue(survey_json(github)["open_totals_complete"])
+
+    def test_status_json_completeness_covers_every_selected_forge(self):
+        from tauceti_worker.cli import survey_json
+        from tauceti_worker.source_survey import SourceSurvey
+
+        github = Survey(worker_id="test")
+        native = SourceSurvey(worker_id="test", source_repository=self.repo)
+        native._inventory_fallback_age = 30.0
+        native.rescope_roadmap()
+        sources = [("github", None, github), ("forgejo", None, native)]
+        top = survey_json(github, sources)
+        self.assertEqual((top["open_count_complete"], top["open_totals_complete"]), (False, False))
+        # Each source entry stays its own forge's.
+        self.assertEqual(survey_json(github)["open_count_complete"], True)
+        self.assertEqual(survey_json(native)["open_count_complete"], False)
+        del native._inventory_fallback_age
+        self.assertTrue(survey_json(github, sources)["open_count_complete"])
+        native.github_failed = True  # a failed survey's count is unknown
+        self.assertFalse(survey_json(native)["open_count_complete"])
+        top = survey_json(github, sources)
+        self.assertEqual((top["open_count_complete"], top["open_totals_complete"]), (False, False))
+
     def test_a_github_only_survey_counts_the_accounts_forgejo_prs(self):
         from tauceti_worker.account_pressure import count_account
 
@@ -1714,6 +1874,52 @@ ci="one/project"
         self.assertEqual((shown.n_mine_open, shown.roadmap_backpressure), (589, True))  # Forgejo unknown
         shown.rescope_roadmap()
         self.assertTrue(shown.roadmap_backpressure)
+
+    def test_status_never_tallies_a_fallback_listing(self):
+        from tauceti_worker.cli import survey_json
+        from tauceti_worker.multi_source import display_survey
+        from tauceti_worker.source_survey import SourceSurvey
+        from tauceti_worker.tui import _roadmap_note
+
+        def roadmap(*numbers):
+            return [
+                PRInfo.from_json({"number": n, "headRefOid": "a" * 40, "headRefName": "roadmap/Algebra/x"})
+                for n in numbers
+            ]
+
+        # Neither counts every roadmap, so the pinned view tallies their rows.
+        github = Survey(worker_id="test", roadmap_only="any")
+        github._mine_open_prs, github.max_open_prs = roadmap(11, 12, 13, 14, 15), 10
+        github.rescope_roadmap()
+        native = SourceSurvey(worker_id="test", roadmap_only="any", source_repository=self.repo)
+        native._inventory_fallback_age = 200.0
+        native._mine_open_prs = roadmap(1, 2, 3)
+        native.max_open_prs = 10
+        native.rescope_roadmap()
+        self.assertEqual((native.n_mine_open, native.open_count_complete), (0, False))
+        self.assertIn("count unknown", _roadmap_note(native)[1])
+        observations = [
+            ("github", SimpleNamespace(gh=SimpleNamespace(repo="one/project")), github),
+            ("forgejo", SimpleNamespace(gh=self.source), native),
+        ]
+        with (
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.multi_source.ReviewState"),
+        ):
+            shown = display_survey(self.cfg, SimpleNamespace(repo="one/project"))
+        self.assertEqual(shown.source_states["forgejo"], "stale (open-PR count unknown)")
+        self.assertEqual((shown.n_mine_open, shown.roadmap_backpressure), (5, True))
+        self.assertFalse(shown.open_count_complete)
+        shown.rescope_roadmap()  # the roadmap view's dials recount: the stale rows stay out
+        self.assertEqual((shown.n_mine_open, shown.open_count_complete), (5, False))
+        self.assertIn("5+? (count unknown)", _roadmap_note(shown)[1])
+        for value, complete, age in (
+            (native, False, 200.0),
+            (github, False, None),
+            (Survey(worker_id="t"), True, None),
+        ):
+            out = survey_json(value)
+            self.assertEqual((out["open_count_complete"], out["inventory_fallback_age"]), (complete, age))
 
     def test_a_github_only_dashboard_shows_the_account_total(self):
         from tauceti_worker.tui import dashboard_survey

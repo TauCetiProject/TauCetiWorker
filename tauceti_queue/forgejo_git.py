@@ -10,6 +10,7 @@ not decide review authority or CI success.
 from __future__ import annotations
 
 import base64
+import copy
 import os
 import re
 import shutil
@@ -20,7 +21,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from tauceti_tools.ci_candidate import RepositoryIdentity
-from tauceti_tools.forge import AmbiguousWrite, ForgeError, Incomplete, RepositoryRef
+from tauceti_tools.forge import AmbiguousWrite, ForgeError, Forgejo, Incomplete, RepositoryRef
 
 from .ci_requests import FrozenRequest
 from .ports import FastForwardResult
@@ -188,6 +189,20 @@ class ForgejoGitSource:
             return native_retained_ref(ref)
         return ref
 
+    def _listing_client(self):
+        """The API client for a CI request namespace listing, with the Git transport timeout.
+
+        Forgejo answers `git/refs/heads/tauceti-ci/<binding>/<request>` slowly on a repository
+        with many branches: 20 to 46 s on 10 Dec 2026 (about 21,000 branches, Forgejo busy).
+        The client's 30 s default then failed every candidate retention check and stalled the
+        queue head. Only this listing gets the longer timeout; every other request, including
+        those made under the controller lock, keeps the client's own."""
+        client = self.client
+        if isinstance(client, Forgejo) and client.timeout < self.timeout:
+            client = copy.copy(client)
+            client.timeout = self.timeout
+        return client
+
     def ref_sha(self, repo, ref):
         ref = self._ref(ref if ref.startswith("refs/") else "refs/" + ref)
         return self._remote_refs(repo, [ref])[ref]
@@ -213,8 +228,9 @@ class ForgejoGitSource:
             self._bound(repo)
             found = dict.fromkeys(refs)
             for prefix, targets in groups.items():
+                client = self.client if prefix in targets else self._listing_client()
                 try:
-                    rows = self.client.request(
+                    rows = client.request(
                         "GET", f"repos/{self.repository.name}/git/refs/" + quote(prefix.removeprefix("refs/"), safe="/")
                     )
                 except ForgeError as error:
@@ -333,6 +349,8 @@ class ForgejoGitSource:
                     raise ForgeError("retained source ref already names another commit")
                 if current is None:
                     pending.append((ref, sha))
+        if not pending:
+            return  # every ref already names its expected commit; nothing to push or re-read
         try:
             for start in range(0, len(pending), RETAIN_PUSH_REFS):
                 group = pending[start : start + RETAIN_PUSH_REFS]

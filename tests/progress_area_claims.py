@@ -306,6 +306,45 @@ class PlanTests(unittest.TestCase):
                     self.assertRaisesRegex(RuntimeError, "writing", wu._do_progress_inner, self.worker, None, claim)
                 self.assertEqual(writing.called, not verdict)
 
+    def locked_round(self, on_facts=None):
+        """A round that holds the host lock, whose first facts ask for a replan: the stages it ran,
+        each with whether the lock was held then."""
+        lock, seen = wu._HostLock(wu._progress_host_lock()), []
+
+        def run_tool(stage, *args, **kwargs):
+            if stage == "facts" and on_facts:
+                on_facts()
+            seen.append((stage, lock.fd is not None))
+            return self.stale_facts_once(stage, *args, **kwargs)
+
+        script = Scripted()
+        with patch.object(wu.subprocess, "run", side_effect=script):
+            claim = wu._ProgressClaim(lock)
+            claim.acquire("progress")
+            result = wu._prepare_progress(self.worker, run_tool, self.roadmap, self.work, claim)
+        return result, seen, script, lock
+
+    def test_the_host_lock_is_held_for_each_plan_and_given_up_for_facts_and_the_writing(self):
+        result, seen, script, lock = self.locked_round()
+        self.assertIsNotNone(result)
+        self.assertEqual(seen, [("plan", True), ("facts", False), ("plan", True), ("facts", False)])
+        sibling = wu._progress_host_lock()  # another worker on this host can choose meanwhile
+        self.assertIsNotNone(sibling)
+        os.close(sibling)
+
+    def test_a_replan_ends_the_round_while_a_sibling_on_this_host_is_choosing(self):
+        sibling = []
+        result, seen, script, lock = self.locked_round(
+            on_facts=lambda: sibling or sibling.append(wu._progress_host_lock())
+        )
+        self.addCleanup(os.close, sibling[0])
+        self.assertIsNone(result)
+        self.assertEqual([stage for stage, _ in seen], ["plan", "facts"])
+        self.assertEqual(
+            script.calls.count(("acquire", "progress")), 1
+        )  # the refusal is local: `progress` is not asked for again
+        self.assert_due_soon()
+
     def test_a_retained_report_whose_roadmap_is_taken_is_not_charged_an_attempt(self):
         from tauceti_worker import progress_publication as publication
 

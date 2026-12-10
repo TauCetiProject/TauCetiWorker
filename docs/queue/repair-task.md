@@ -542,6 +542,61 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    Final verification's build and the drivers' builds are capped; cache fetches and the audit and lint
    drivers themselves are not, since `lint-env.sh` picks its shards' threads and the heavy-check lock
    bounds those checks.
+
+   **Host-wide Lean job budget** (decision 330, option A; decision 231, option C;
+   `tauceti_queue/repair_lean_budget.py`). The next head's pre-rebased preparation is the queue's long
+   pole, and its whole-library build is about two thirds of it, so that one build may run wider while
+   the other workers' builds run narrower and the host's total stays as it was. The controller's
+   runtime settings `critical_lean_jobs` (default 32) and `repair_lean_job_budget` (default 48, three
+   builds at 16) reach the worker in the claim's `extra.lean_budget` and in every renewal; a
+   controller that sends neither, `critical_lean_jobs` at most the per-build cap, or a budget of 0
+   leaves every build at the per-build cap.
+   - Each worker process holds a lease in `lean-jobs/` beside the task roots (as the heavy-check
+     lock; `TAUCETI_REPAIR_LEAN_BUDGET_DIR` overrides, `off` disables) from its start for as long as
+     it lives, idle or not (a worker that cannot publish its task's reservation gives its lease up,
+     so no boost runs beside it unseen): it holds the flock of `worker-<pid>.lock`, so the next reader clears a killed worker's
+     lease, and `worker-<pid>.json` says whether its task is the critical preparation
+     (`repair_task.pre_rebased`) and the task's reservation: the most Lean jobs granted to one of its
+     builds plus its lookahead helpers' jobs. The reservation only grows during a task, even when a
+     fallback narrows it (the compilers already running keep their memory until they finish), and
+     drops to 0 when the task ends. Workers read the leases, decide and publish under one host-wide
+     flock, `lean-jobs/allocation.lock`, so two workers never decide on the same stale picture.
+   - Each worker `lake build` at the per-build cap is granted its jobs as it starts. The critical
+     preparation gets `critical_lean_jobs` when both other workers hold leases (a worker on older
+     code, or one that could not register, never builds unseen beside a boost), none holds a boost,
+     and memory allows (at least 32 GiB available and every enclosing cgroup's `full` memory
+     pressure under 10% over a minute), less what the others' reservations take beyond the budget,
+     never below the cap. Any other task, while a critical lease holds more than the cap (or has
+     not built yet), gets half of what that leaves of the budget, no more than the budget has left,
+     at least 4 and at most the cap: 32 + 8 + 8 with the defaults, and its lookahead budget shrinks
+     in proportion and to what the others' reservations leave (with the defaults 4 helpers at 1 job
+     beside a boost alone). A worker that was already building at 16
+     keeps that build; a third worker starting beside a boost and a full build then gets 4, so the
+     host's worst case is 52 jobs, against 48 with three 16-job builds. Other commands (`lake env`,
+     the source lints), builds capped lower (a lookahead helper's share) and the agent's own builds
+     never boost; the agent and the parallel repair's group runners take the task's narrower share
+     when there is one. A boost whose slots or reservation cannot be written gets the cap, and a
+     lookahead plan whose reservation cannot be written gets one helper at one job. Boosting off, a
+     fallback or unreadable memory stop new boosts only: another task still narrows beside a boost
+     whose compilers may be running.
+   - A boosted build's Lake pool is wider, but each of its Lean processes is as today's: the compiler
+     wrapper (`scripts/tauceti-lean`) gives it the per-build cap as its thread count and holds one of
+     the lease's `slots-<pid>/slot-<n>` flocks while it runs, taking only `n` below the number in
+     `slots-<pid>/limit` (bound read-only into the sandbox). Lowering `limit` narrows the running build
+     as its current modules finish. A Lean started by a slot holder runs under its holder's slot
+     (`TAUCETI_LEAN_SLOT_HELD`), so nested compilers never wait for each other; a lock error that is
+     not contention runs Lean without a slot rather than wait.
+   - While the critical preparation runs, the worker samples memory every 10 s. When it is tight
+     (under 8 GiB available, or a cgroup's `full` pressure at 40% over 10 s; systemd-oomd kills a
+     repair unit at 80% for 30 s), `limit` drops to the cap at once and `lean-jobs/fallback.json`
+     keeps every worker's builds at the cap for 3 hours. Three samples in a row missing either
+     memory figure, `critical_lean_jobs` turned off, the others' reservations unreadable, or another
+     worker without a lease (one that gave it up builds unseen) narrow the
+     running build the same way, without holding the others back; a lower `critical_lean_jobs` or
+     `repair_lean_job_budget` narrows it to what they now allow. A `limit` write that fails is
+     retried at every sample. The compilers already running finish their current modules, so memory
+     recovers as they do, not at once.
+
 4. **Agent.** The prompt (`repair.compose_prompt`) opens with the task's instruction verbatim, then
    says what happened in plain words (for a rebase conflict: the queue is replaying this batch onto the
    current `main` commit with git, the replay stopped at PR N's commit with conflicts in these files,
@@ -617,7 +672,47 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    and the turn's prompt says so (`repair.fix_lean_limit_note`). `lake build` (unless an argument is
    exactly `env` or `lean`), `check-findings` and the worker's own checks are not limited, and a value the shim cannot read leaves the command unlimited.
    Task 1985's fix agent once spent 58 of its session's 60 minutes in one `lake env lean` of a scratch
-   profiler with `maxHeartbeats 0`. The prompt states the aim (every constituent PR's mathematics
+   profiler with `maxHeartbeats 0`. In every turn the task also sets `TAUCETI_AGENT_COMMAND_LIMIT_SECONDS`
+   to `RunnerConfig.command_limit` (ten minutes; `repair.COMMAND_LIMIT_SECONDS`, 0 turns it off): the
+   shell guard starts `agent-tools/command-watch` beside each command the agent runs (the outermost
+   `bash -c` of one tool call; a bash that command starts finds its owner, `__TAUCETI_WATCHED`, alive
+   and adds no watch). The command is the shell, everything below it and everything in its session
+   that started after it (Claude Code and Codex start each command's shell as a session leader, so an
+   orphaned grandchild or a background job stays in it). At the limit the watch freezes all of that
+   (the shell first, and only while it is still the watch's parent, so its pid cannot have been
+   reused; every signal goes through a pidfd checked against the process's start time),
+   SIGKILLs everything but the shell, appends a message to the shell's stderr telling the
+   agent not to rerun the command but to narrow it (with the import queries below), and kills the
+   shell last, so nothing writes after the message and the agent sees status 137. A command whose
+   shell exits within the limit but leaves a background job in its session has the job killed at the
+   same limit. Whatever the program, Python, a shell loop, `find`, `grep -r` or `lake env lean`, it is
+   limited. A command line that builds or waits for a build is not (`repair_agent_tools.unlimited`:
+   a simple command with a `lake` word followed by `build` and no `env` or `lean` between, whatever
+   Lake's options, quoting, redirections or line continuations, anything naming `.tauceti-repair/build*` or
+   `.tauceti-repair/check*`, which covers the scoped build, `check`, `check-findings` and waiting out
+   the worker's streamed build on `build.lock` or `build.log`, and the parallel groups'
+   `python3 <tools>/build`), anywhere in the line, a comment or heredoc included, so a compound command
+   that also builds runs unlimited. The worker's own builds and checks never source the guard. The
+   watch holds none of the command's output, waits on a pidfd (polling each second where the worker's
+   Python has none), and leaves the command unlimited on any error or a value it cannot read. What it
+   does not cover: a shell other than bash (Codex can be told to run one), a process that starts its
+   own session and whose parent exits (it has left both the tree and the session; only a cgroup would
+   hold it), and a harness whose stderr
+   is a socket, which `/proc/<pid>/fd/2` cannot reopen, so the message is lost though the command is
+   still stopped. Task 2046's first turn (batch 1551's prepare, 6 December) spent 24, 20 and 15 minutes in
+   three Python scripts under `.lake/scratch` that walked the whole library's import closures, the last
+   ended only by the session limit, while the queue's head waited with 255 PRs behind it. Over the two
+   weeks before it, 37,193 agent commands in the Claude repair transcripts on `tauchonki2` (2,870
+   sessions), split by that rule: the 29,009 that were not builds had a median under a second, a 99th
+   percentile of 9 s and a 99.9th of 105 s, and all 9 over ten minutes were runaways (the three above, a
+   whole-library import, `git log -S` in Mathlib's history and a hand-rolled recompile loop, each to the
+   two-hour shell limit, unbounded `lake env lean` scratch files of 58 and 60 minutes, and a 600 s
+   `sleep` on a build the agent had put in the background); the 8,184 builds and waits had a 99th
+   percentile of 28 minutes and 196 over ten minutes (waits on the worker's build of up to 94), which
+   is why they are left alone. The prompt names the limit and the cheap import
+   queries (`repair.command_limit_sentence`, `repair_agent_tools.IMPORT_QUERIES`): `lake query
+   +Module.Name:imports` and `+Module.Name:transImports` (a module's direct imports and its whole
+   closure, about 2 s through the shims) and `git grep -lw <name> -- 'TauCeti/*.lean'`. The prompt states the aim (every constituent PR's mathematics
    lands as its author intended, compiled and checked) before the hard rules (no `sorry`, no
    `native_decide`, no new axioms, no `set_option`, no silenced linters), and asks for a closing
    summary of what changed in which PR's commit and the exit status of the final build. The
