@@ -837,12 +837,18 @@ class ForgejoHaltTests(unittest.TestCase):
         from tauceti_worker.worker_sources import verify_forgejo_identity
 
         other = {"id": 4, "login": "other"}
-        # An unanswered check, then the credential answers as another user; and a token replaced after a
-        # passing check. Either way the round's activation halts before anything runs as user 4.
-        for first in (503, {"id": 3, "login": "worker"}):
+        token = Path(os.environ["TAUCETI_FORGEJO_TOKEN_FILE"])
+        # A token belongs to one user for its whole life, and the host shares the actor a token
+        # answers with, so each change of user below comes with a new token, as it would in use.
+        # An unanswered check of another user's token; and a token replaced after a passing check.
+        # Either way the round's activation halts before anything runs as user 4.
+        for index, first in enumerate((503, {"id": 3, "login": "worker"})):
+            token.write_text(f"forgejo-checked-token-{index}")
             self.serve(first, other)
             os.environ["TAUCETI_WORKER_FORGES"] = "forgejo"
             verify_forgejo_identity()
+            if first != 503:
+                token.write_text("forgejo-replacing-token")
             with self.assertRaises(Halted) as raised, self.activation():
                 self.fail("activated as another user")
             self.assertEqual(raised.exception.reason, "forgejo:identity-mismatch")
@@ -851,9 +857,11 @@ class ForgejoHaltTests(unittest.TestCase):
             self.halt.unlink()
 
         # A subprocess of a correctly bound round re-checks the actor its own credential resolves to.
+        token.write_text("forgejo-test-token")
         self.serve({"id": 3, "login": "worker"})
         with self.activation():
             self.assertEqual(load_source().repo, "one/project")
+            Path(os.environ["TAUCETI_FORGEJO_TOKEN_FILE"]).write_text("forgejo-other-token")
             self.serve(other)
             with self.assertRaisesRegex(ValueError, "differs from the selected worker"):
                 load_source()
