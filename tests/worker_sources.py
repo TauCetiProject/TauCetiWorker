@@ -142,6 +142,27 @@ class Sources(unittest.TestCase):
                     self.assertEqual(source.authenticated_actor(), self.actor)
                     self.assertEqual(self.actor_reads(api), before + 1)
 
+            # A stored entry that is malformed is repaired once under the lock, then shared.
+            path.write_text(json.dumps({**stored, "value": {"id": "3"}}))
+            before = self.actor_reads(api)
+            self.assertEqual(source.authenticated_actor(), self.actor)
+            self.assertEqual(source.authenticated_actor(), self.actor)
+            self.assertEqual(self.actor_reads(api), before + 1, "the repaired entry is shared")
+
+            # A token that changes while the request is in flight never publishes its answer
+            # under the original credential's key.
+            fresh, fresh_api = self.forgejo_source("token-e")
+
+            def swapped(method, path):
+                fresh_api._token = "token-b"
+                return {"id": 4, "login": "other"}
+
+            fresh_api.request.side_effect = swapped
+            self.assertIsNone(fresh.authenticated_actor())
+            later, later_api = self.forgejo_source("token-e", {"id": 5, "login": "owner"})
+            self.assertEqual(later.authenticated_actor().principal.native_id, "5")
+            self.assertEqual(self.actor_reads(later_api), 1, "nothing was stored for token-e")
+
             # A token swapped under a constructed source never answers with the old identity.
             api._token = "token-b"
             self.assertIsNone(source.authenticated_actor())
@@ -816,7 +837,8 @@ ci="one/project"
         review_work = Survey("worker")
         review_work.reviewable.actionable.append(Candidate(1, "a" * 40))
         self.source.token_file = self.root / "token"
-        self.source.api.request.return_value = {"id": 3, "email": "worker@example.org"}
+        # Renamed since the shared actor answer: commits carry the login of the live profile.
+        self.source.api.request.return_value = {"id": 3, "login": "renamed-worker", "email": "worker@example.org"}
         self.source.writable_repository.return_value = RepositoryRef(self.repo.forge, "native-user/TauCeti")
         self.source.pr_list.return_value = []
         authoring = SimpleNamespace(cfg=self.cfg, gh=self.source, rs=Mock(), counters=Mock(read=Mock(return_value=0)))
@@ -854,6 +876,7 @@ ci="one/project"
             os.environ.pop("TAUCETI_FORK", None)
             run_round(None, options)
         [(environment, prompt)] = launches
+        self.assertEqual(environment["GIT_AUTHOR_NAME"], "renamed-worker")
         self.assertEqual(environment["TAUCETI_PUSH_REMOTE"], "https://git.example.org/native-user/TauCeti")
         self.assertIn("--head native-user:roadmap/", prompt)
         self.source.writable_repository.assert_called_once_with()

@@ -241,6 +241,15 @@ def activate(source, cfg):
         profile = source.api.request("GET", "user")
         if profile.get("id") != int(actor.principal.native_id):
             raise SourceUnavailable("native commit author changed")
+        # Commits carry the current login; the shared actor answer may predate a rename.
+        from tauceti_tools.forge import Incomplete
+
+        from .source_identity import SourceActor
+
+        try:
+            actor = SourceActor.from_native(source.repository.forge, profile)
+        except (Incomplete, ValueError):
+            raise SourceUnavailable("the Forgejo worker identity is unavailable") from None
         email = profile.get("email") or ""
         if profile.get("hide_email") or "@" not in email or any(character.isspace() for character in email):
             email = actor.login + "@noreply." + urlsplit(source.repository.forge.url).hostname

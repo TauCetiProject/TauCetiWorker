@@ -888,6 +888,9 @@ class ForgejoReadSource:
         def read():
             self._bound()
             actor = SourceActor.from_native(self.repository.forge, self.api.request("GET", "user"))
+            # Checked again before the answer can be stored under this source's credential key:
+            # a client whose token changed mid-request must not publish the other account's ID.
+            self._bound()
             return {"id": int(actor.principal.native_id), "login": actor.login}
 
         def valid(row):
@@ -896,12 +899,18 @@ class ForgejoReadSource:
             except (Incomplete, ValueError, TypeError, AttributeError):
                 return False
 
+        key = ["forgejo_actor", self.repository.forge.key]
+
         def fetch():
             if live:
                 return read()
-            row = transport.stable_read(
-                ["forgejo_actor", self.repository.forge.key], read, ttl=ACTOR_TTL, identity=self._credential
-            )
+            row = transport.stable_read(key, read, ttl=ACTOR_TTL, identity=self._credential)
+            if valid(row):
+                return row
+            # A malformed stored entry never decides. Expire it and read again under the key's
+            # lock, so one caller repairs it and the others share that answer.
+            transport.invalidate_shared(["credential", *key])
+            row = transport.stable_read(key, read, ttl=ACTOR_TTL, identity=self._credential)
             return row if valid(row) else read()
 
         row = self._read("authenticated_actor", [], fetch, fresh=True, cacheable=False)
