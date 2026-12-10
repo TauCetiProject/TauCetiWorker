@@ -48,6 +48,7 @@ class Sources(unittest.TestCase):
             TAUCETI_FORGEJO_REPOSITORY_ID=str(self.identity.native_id),
             TAUCETI_FORGEJO_TOKEN_FILE=str(credential),
             TAUCETI_FORGEJO_USER_ID="3",
+            TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared"),
         )
         with (
             patch.dict(os.environ, environment),
@@ -77,6 +78,8 @@ class Sources(unittest.TestCase):
         actor = Mock(principal=Mock(native_id="3"))
         self.source.authenticated_actor = Mock(return_value=actor)
         with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared")):
+            os.environ.pop("GH_TOKEN", None)
+            os.environ.pop("GITHUB_TOKEN", None)
             verify_binding(self.source, "token-a", "3")
             verify_binding(self.source, "token-a", "3")
             self.assertEqual(self.source.validate_binding.call_count, 1, "a second agent call reuses the check")
@@ -89,6 +92,23 @@ class Sources(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_binding(self.source, "token-a", "4")
             self.assertEqual(self.source.validate_binding.call_count, 4, "a failed check is never shared")
+
+    def test_only_live_read_commands_share_the_binding_check(self):
+        from tauceti_worker.source_cli import main
+
+        with (
+            patch("tauceti_worker.source_cli.load_source", return_value=self.source) as load,
+            patch.dict(os.environ, TAUCETI_SOURCE_GH_CONF="/fixture/project.toml"),
+            patch("tauceti_tools.forge_cli.run", return_value=0),
+        ):
+            main(["pr", "view", "5", "--json", "title"])
+            self.assertEqual(load.call_args.kwargs, {"shared_check": True})
+            main(["pr", "comment", "5", "--body", "x"])
+            self.assertEqual(load.call_args.kwargs, {"shared_check": False}, "a write checks live")
+            main(["pr", "list", "--json", "number"])
+            self.assertEqual(load.call_args.kwargs, {"shared_check": False}, "a listing may be served from cache")
+            main(["api", "repos/one/project/pulls/5"])
+            self.assertEqual(load.call_args.kwargs, {"shared_check": False})
 
     def test_native_branch_leases_use_the_shared_lease_repository(self):
         from tauceti_tools import claims

@@ -34,7 +34,7 @@ def execute(args, source, *, cwd=None):
     )
 
 
-def load_source():
+def load_source(*, shared_check=False):
     from tauceti_tools.ci_candidate import RepositoryIdentity
     from tauceti_tools.forge import Forgejo
     from tauceti_tools.git_credentials import read_private_token
@@ -47,8 +47,28 @@ def load_source():
     path = Path(os.environ["TAUCETI_FORGEJO_TOKEN_FILE"])
     token = read_private_token(path)
     source = ForgejoWorkerSource(identity, Forgejo(identity.repository.forge, token=token), token_file=path)
-    verify_binding(source, token, os.environ.get("TAUCETI_FORGEJO_USER_ID"))
+    expected = os.environ.get("TAUCETI_FORGEJO_USER_ID")
+    if shared_check:
+        verify_binding(source, token, expected)
+    else:
+        check_binding(source, expected)
     return source
+
+
+# Commands answered live from Forgejo with the round's own token, and never from a shared cache,
+# so a revoked token or a lost repository fails there. Writes, listings (which the shared
+# inventory may answer), `gh api`, claims and review publication keep the live binding check.
+SHARED_CHECK_COMMANDS = frozenset(
+    {("pr", "view"), ("pr", "diff"), ("pr", "checks"), ("issue", "view"), ("repo", "view"), ("label", "list")}
+)
+
+
+def check_binding(source, expected):
+    source.validate_binding()
+    if expected is not None:
+        actor = source.authenticated_actor()
+        if actor is None or actor.principal.native_id != expected:
+            raise ValueError("Forgejo actor differs from the selected worker")
 
 
 BINDING_TTL = 600  # Seconds a verified credential, repository and actor binding is shared on the host.
@@ -60,16 +80,12 @@ def verify_binding(source, token, expected):
     Every agent `gh` call is a new process that used to repeat both reads (`GET /repos/...` and
     `GET /user`), which made them the fleet's heaviest Forgejo routes. Only a successful check is
     shared, keyed by the credential, the repository identity and the expected actor; a failure is
-    re-read by every caller. The server still enforces the token's permissions on every write, so
-    an archived repository or a revoked token is refused there even inside the TTL."""
+    re-read by every caller. Only SHARED_CHECK_COMMANDS use it: they read Forgejo live with the
+    same token, so a revoked token is refused there, and none of them can write."""
     from .github_transport import stable_read
 
     def fetch():
-        source.validate_binding()
-        if expected is not None:
-            actor = source.authenticated_actor()
-            if actor is None or actor.principal.native_id != expected:
-                raise ValueError("Forgejo actor differs from the selected worker")
+        check_binding(source, expected)
         return {"verified": True}
 
     credential = hashlib.sha256((source.repository.forge.url + "\0" + token).encode()).hexdigest()
@@ -273,10 +289,10 @@ def main(argv=None):
 
     args = list(sys.argv[1:] if argv is None else argv)
     try:
-        source = load_source()
         if args[:2] == ["pr", "checkout"]:
-            return checkout(args[2:], source)
+            return checkout(args[2:], load_source())
         command = parse_command(args)
+        source = load_source(shared_check=command.key in SHARED_CHECK_COMMANDS)
         if command.key == ("pr", "list"):
             result = list_command(command, source)
             if result is not None:
