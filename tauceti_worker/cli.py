@@ -983,6 +983,9 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--fix")
     doctor.add_argument("--apply", action="store_true")
     doctor.add_argument("--json", action="store_true")
+    doctor.add_argument(
+        "--host", action="store_true", help="Check only this host's prerequisites, even inside a project checkout"
+    )
 
     add_workers_parser(sub)
     add_budget_parser(sub)
@@ -1790,10 +1793,24 @@ def _have(tool: str) -> bool:
 def cmd_doctor(args) -> int:
     from tauceti_tools.project import checkout_root
 
+    if args.host:
+        project_flags = [f"--{f}" for f in ("online", "apply", "json") if getattr(args, f)]
+        project_flags += [f"--{f}" for f in ("workflow", "check", "fix") if getattr(args, f)]
+        project_flags += ["--field"] * bool(args.field) + ["--no-extras"] * (not args.extras)
+        if project_flags:
+            raise Die(f"tauceti doctor --host checks this host only; {', '.join(project_flags)} is for project setup")
+        return cmd_host_doctor(args)
     root = checkout_root()
-    if os.environ.get("TAUCETI_CONF") or any(
-        (root / file).is_file() for file in ("lean-toolchain", "lakefile.toml", "lakefile.lean")
-    ):
+    conf = os.environ.get("TAUCETI_CONF")
+    if conf or any((root / file).is_file() for file in ("lean-toolchain", "lakefile.toml", "lakefile.lean")):
+        # On stderr so --json output stays parseable. Contributors following the install guide often
+        # run doctor from their Tau Ceti clone and get the project report instead of the host table.
+        subject = os.environ.get("TAUCETI_CONF_SOURCE", conf) if conf else f"the Lean project at {root}"
+        print(
+            f"tauceti doctor: checking the setup of {subject}. "
+            "To check only this host's prerequisites, run `tauceti doctor --host`.",
+            file=sys.stderr,
+        )
         if problem := _virtualenv_data_problem():
             print(f"tauceti doctor: data root: {problem}", file=sys.stderr)
         from tauceti_tools.cli import main as project_doctor
