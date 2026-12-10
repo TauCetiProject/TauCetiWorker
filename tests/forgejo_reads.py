@@ -1035,7 +1035,7 @@ class IncrementalInventory(unittest.TestCase):
     def through_opener(self, before=None):
         """Answer the fixture through the real client's request; `opened` lists (endpoint, timeout).
 
-        `before(path)` runs as each request opens: it may advance a fake clock or raise."""
+        `before(path, timeout)` runs as each request opens: it may advance a fake clock or raise."""
         serve = self.client.request
         del self.client.request
         opened = []
@@ -1044,7 +1044,7 @@ class IncrementalInventory(unittest.TestCase):
             path = request.full_url.removeprefix(self.forge.api_url + "/")
             opened.append((path.split("?")[0].rsplit("/", 1)[1], timeout))
             if before:
-                before(path)
+                before(path, timeout)
             response = Mock(status=200, reason="OK", headers={})
             response.read.return_value = json.dumps(serve("GET", path)).encode()
             response.__enter__ = Mock(return_value=response)
@@ -1054,8 +1054,6 @@ class IncrementalInventory(unittest.TestCase):
         return opened, patch.object(self.client, "_opener", Mock(open=Mock(side_effect=open_)))
 
     def test_pull_listings_wait_for_a_slow_server_and_the_issue_index_keeps_the_client_timeout(self):
-        from tauceti_worker.forgejo_reads import LISTING_TIMEOUT
-
         self.assertEqual(self.client.timeout, 30)
         opened, opener = self.through_opener()
         with opener:
@@ -1063,8 +1061,7 @@ class IncrementalInventory(unittest.TestCase):
             self.source.inventory(full)
             self.assertEqual(
                 opened,
-                [("pulls", LISTING_TIMEOUT)] * 4
-                + [("issues", 30), ("pulls", LISTING_TIMEOUT), ("pulls", LISTING_TIMEOUT)],
+                [("pulls", 120)] * 4 + [("issues", 30), ("pulls", 120), ("pulls", 120)],
             )
             opened.clear()
             self.client.request("GET", "repos/one/project/pulls?state=open&limit=50&page=1")
@@ -1075,7 +1072,10 @@ class IncrementalInventory(unittest.TestCase):
         self.prs = {n: dict(self.prs[1], updated=self.now - 3600 - n) for n in range(1, 1301)}
         now = [0.0]
 
-        def minute(path):
+        def minute(path, timeout):
+            if timeout < 60:
+                now[0] += timeout
+                raise TimeoutError("timed out")  # each page takes a minute
             now[0] += 60
 
         opened, opener = self.through_opener(minute)
@@ -1093,7 +1093,7 @@ class IncrementalInventory(unittest.TestCase):
         full = self.source.inventory(None)
         now = [0.0]
 
-        def slow_rejection(path):
+        def slow_rejection(path, timeout):
             if "/issues?" in path:
                 now[0] += LISTING_BUDGET - 30
                 raise urllib.error.HTTPError(path, 422, "unprocessable", {}, None)
