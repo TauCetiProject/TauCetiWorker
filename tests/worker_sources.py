@@ -1938,7 +1938,7 @@ ci="one/project"
             github = Survey(worker_id="test")
             github._automatic_open_count, github.max_open_prs = 590, 1024
             github.rescope_roadmap()
-            with patch("tauceti_worker.account_pressure.forgejo_open", return_value=forgejo):
+            with patch("tauceti_worker.account_pressure.forgejo_counts", return_value=(forgejo, forgejo)):
                 counts = count_account(SimpleNamespace(cfg=self.cfg, gh=None), {"github": github})
                 self.assertEqual(counts, {"github": 590})  # no Forgejo credential: no Forgejo account
                 token = self.root / ".config/tauceti-forgejo/worker-token"
@@ -2041,7 +2041,7 @@ ci="one/project"
             patch("tauceti_worker.tui.ReviewState"),
             patch("tauceti_worker.umbrellas.display_umbrella", return_value=None),
             patch("tauceti_worker.account_pressure.project_forges", return_value=("github", "forgejo")),
-            patch("tauceti_worker.account_pressure.forgejo_open", return_value=916),
+            patch("tauceti_worker.account_pressure.forgejo_counts", return_value=(916, 916)),
         ):
             shown = dashboard_survey(self.cfg, SimpleNamespace(repo="one/project"))
         self.assertEqual((shown.n_mine_open, shown.roadmap_backpressure), (1505, True))
