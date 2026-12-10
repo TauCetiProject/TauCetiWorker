@@ -328,13 +328,16 @@ issue index reads keep 30), and one listing or refresh, retries and any full lis
 failed refresh included, ends after 40 minutes: enough for a full listing of 1,300 PRs at a
 minute a page. Only the refreshing worker waits that long. A survey waits at most 60 seconds
 for another worker's refresh; past that it uses the last good listing for discovery (not for
-authoring) or, without one, waits a round.
+authoring) or, without one, waits a round. After a refresh fails, or its process dies before
+finishing, no worker or agent on the host starts another for two and a half to five minutes,
+the length chosen at random by the failing refresh so hosts do not retry in step.
 
 A round's agent answers `gh pr list --json ...` from the same shared listing when it asks
-for open PRs and only fields the listing holds. Other states (or other fields) come from
-the issue index, which Forgejo serves without per-PR git work; there `merged` includes PRs
-the queue landed (closed under the `[Merged by Bors] - ` prefix), and `closed` excludes
-them. Filters such as `--author` or `--label`, other fields and table output still go
+for open PRs and only fields the listing holds, plus `url`, which follows from the number
+(answered only while the shared listing is current, so a bounded request never refreshes it).
+Other states (or other fields) come from the issue index, which Forgejo serves without per-PR
+git work; there `merged` includes PRs the queue landed (closed under the `[Merged by Bors] - `
+prefix), and `closed` excludes them. Filters such as `--author` or `--label`, other fields and table output still go
 through the native pull listing.
 
 Native `build` statuses are excluded from source survey CI classification. Native

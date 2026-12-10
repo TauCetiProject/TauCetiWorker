@@ -144,8 +144,14 @@ def discovery_key(source):
 # How long a host's workers share one open-PR listing. Each refresh pages the server's
 # update-ordered listing, which a loaded Forgejo answers in tens of seconds a page.
 DISCOVERY_TTL = 120
-# After a refresh fails, how long the host waits before another worker tries one.
-DISCOVERY_FAILURE_BACKOFF = 60
+# After a refresh fails, how long the host waits before another worker or agent tries one: at
+# least DISCOVERY_FAILURE_BACKOFF seconds, and up to DISCOVERY_FAILURE_JITTER times that again,
+# chosen at random by the failing refresh so hosts drift apart. A failing refresh costs the server
+# a minute or more a page (10 Dec 2026: Forgejo at load 33 cut most pages at nginx's 60 s), so a
+# one-minute backoff kept a listing running about three quarters of the time on every host.
+DISCOVERY_FAILURE_BACKOFF = 150
+DISCOVERY_FAILURE_JITTER = 1.0
+DISCOVERY_FAILURE_BACKOFF_MAX = DISCOVERY_FAILURE_BACKOFF * (1 + DISCOVERY_FAILURE_JITTER)
 # How old a last good listing may be and still answer while refreshes fail. Discovery and the
 # account's open-PR count tolerate a few minutes' staleness; an unknown count stops authoring.
 DISCOVERY_STALE_LIMIT = 600
@@ -159,14 +165,15 @@ def discovery_inventory(source, *, numbers=None, fallback=None):
     """Share advisory discovery, leaving explicit targets and fresh reads direct.
 
     A shared list can lag writes for DISCOVERY_TTL seconds after its completed fetch. When a
-    refresh fails, no worker on the host lists again for DISCOVERY_FAILURE_BACKOFF seconds, and
-    until then the last good listing answers if it is at most DISCOVERY_STALE_LIMIT seconds old
-    and no write has invalidated it since; `fallback`, a dict, then receives its `age`. Such a
-    listing serves discovery only: the account's open-PR count from it is unknown. It never
-    supplies a claim, review verdict or permission to publish; dispatch still validates the
-    selected PR through its source. Selected-state corrections invalidate the qualified discovery
-    generation. A source with `inventory` refreshes the last stored listing, whatever its age or
-    generation, instead of listing again.
+    refresh fails or its process dies, no worker on the host lists again for between
+    DISCOVERY_FAILURE_BACKOFF and DISCOVERY_FAILURE_BACKOFF_MAX seconds, and until then the last
+    good listing answers if it is at most DISCOVERY_STALE_LIMIT seconds old and no write has
+    invalidated it since; `fallback`, a dict, then receives its `age`. Such a listing serves
+    discovery only: the account's open-PR count from it is unknown. It never supplies a claim,
+    review verdict or permission to publish; dispatch still validates the selected PR through its
+    source. Selected-state corrections invalidate the qualified discovery generation. A source
+    with `inventory` refreshes the last stored listing, whatever its age or generation, instead of
+    listing again.
     """
     if getattr(source, "shared_inventory", False) is not True or numbers:
         return source.open_prs()
@@ -194,6 +201,7 @@ def discovery_inventory(source, *, numbers=None, fallback=None):
         # A full listing outlasts many writes; once stored, a refresh brings it up to date.
         keep_base=True,
         failure_backoff=DISCOVERY_FAILURE_BACKOFF,
+        failure_jitter=DISCOVERY_FAILURE_JITTER,
         stale_for=DISCOVERY_STALE_LIMIT,
         fallback=observed,
     )
