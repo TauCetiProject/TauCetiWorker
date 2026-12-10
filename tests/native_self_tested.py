@@ -119,10 +119,112 @@ class NativeSelfTested(unittest.TestCase):
         with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.fixture.clone / "shared-reads")):
             self.assertEqual(discovery_inventory(self.source), [dict(number=1)])
             self.assertEqual(discovery_inventory(self.source), [dict(number=1)])
-            result = self.source.refresh_pr_state(1, "a" * 40)
+            with patch("tauceti_worker.config.log") as log:
+                result = self.source.refresh_pr_state(1, "a" * 40)
+            log.assert_called_once_with(
+                "source PR #1: expiring the shared open-PR listing: the fresh row is unavailable"
+            )
             self.assertEqual(result["status"], "ok")
             self.source.pr_view.assert_called_with(1, ["headRefOid"], fresh=True)
             self.assertEqual(discovery_inventory(self.source), [dict(number=2)])
+
+    def test_a_correction_during_a_slow_refresh_keeps_the_last_good_listing(self):
+        """10 Dec 2026: a correction behind a refresh's lock expired the listing, emptying surveys."""
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker import source_survey
+        from tauceti_worker.source_identity import discovery_scope
+        from tauceti_worker.source_survey import DISCOVERY_TTL, discovery_inventory, discovery_key
+
+        self.source.shared_inventory = True
+        listing = [self.inventory_row(3), self.inventory_row(2), self.inventory_row(1)]
+        self.source.open_prs = Mock(side_effect=[listing, AssertionError("listing refetched")])
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.fixture.clone / "shared-reads")):
+            self.assertEqual(discovery_inventory(self.source), listing)
+            epoch = transport.shared_generation(discovery_scope(self.source))
+            lock = transport._shared_path(discovery_key(self.source), self.source.cache_namespace)
+            started = time.monotonic()
+            with (
+                transport.locked(lock.with_suffix(".lock")),  # another worker's refresh is paging
+                patch.object(source_survey, "DISCOVERY_LOCK_WAIT", 0.1),
+                patch("tauceti_worker.github_transport.time.time", return_value=time.time() + DISCOVERY_TTL + 1),
+            ):
+                self.source.pr_view = Mock(return_value=self.inventory_row(2, "b" * 40) | dict(state="OPEN"))
+                self.assertEqual(self.source.refresh_pr_state(2, "a" * 40)["status"], "ok")
+                self.source.pr_view = Mock(return_value=self.inventory_row(3) | dict(state="CLOSED"))
+                self.assertEqual(self.source.refresh_pr_state(3, "a" * 40)["status"], "ok")
+                self.assertLess(time.monotonic() - started, 2, "the corrections never wait for the refresh")
+                self.assertEqual(transport.shared_generation(discovery_scope(self.source)), epoch)
+                fallback = {}
+                self.assertEqual(
+                    discovery_inventory(self.source, fallback=fallback),
+                    [self.inventory_row(2, "b" * 40), self.inventory_row(1)],
+                    "the last good listing still answers, corrected",
+                )
+                self.assertIn("age", fallback)
+        self.assertEqual(self.source.open_prs.call_count, 1)
+
+    def test_a_refresh_in_flight_never_overrides_a_later_correction(self):
+        import threading
+
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker.source_identity import discovery_scope
+        from tauceti_worker.source_survey import DISCOVERY_TTL, discovery_inventory
+
+        self.source.shared_inventory = True
+        stale = [self.inventory_row(2), self.inventory_row(1)]
+        paging, release = threading.Event(), threading.Event()
+
+        def slow(**kwargs):
+            if self.source.open_prs.call_count > 1:
+                paging.set()
+                release.wait(10)
+            return list(stale)
+
+        self.source.open_prs = Mock(side_effect=slow)
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.fixture.clone / "shared-reads")):
+            self.assertEqual(discovery_inventory(self.source), stale)
+            epoch = transport.shared_generation(discovery_scope(self.source))
+            later = time.time() + DISCOVERY_TTL + 1
+            answers = {}
+            with patch("tauceti_worker.github_transport.time.time", return_value=later):
+                leader = threading.Thread(target=lambda: answers.setdefault("leader", discovery_inventory(self.source)))
+                leader.start()
+                self.assertTrue(paging.wait(10))
+                # The refresh has read PR 2's old row; the PR is then corrected to its new head.
+                self.source.pr_view = Mock(return_value=self.inventory_row(2, "b" * 40) | dict(state="OPEN"))
+                self.assertEqual(self.source.refresh_pr_state(2, "a" * 40)["status"], "ok")
+                release.set()
+                leader.join(10)
+                corrected = [self.inventory_row(2, "b" * 40), self.inventory_row(1)]
+                self.assertEqual(answers["leader"], corrected, "the refresh's own answer carries the correction")
+                self.assertEqual(discovery_inventory(self.source), corrected, "and so does the stored listing")
+            self.assertEqual(transport.shared_generation(discovery_scope(self.source)), epoch)
+            self.assertEqual(self.source.open_prs.call_count, 2)
+            # A listing fetched after the correction supersedes it.
+            stale[0] = self.inventory_row(2, "c" * 40)
+            with patch("tauceti_worker.github_transport.time.time", return_value=later + DISCOVERY_TTL + 1):
+                self.assertEqual(discovery_inventory(self.source), stale)
+            with patch("tauceti_worker.github_transport.time.time", return_value=later + 2 * DISCOVERY_TTL + 2):
+                self.assertEqual(discovery_inventory(self.source), stale)
+        self.assertEqual(self.source.open_prs.call_count, 4)
+
+    def test_a_correction_reaches_the_base_of_an_incremental_refresh(self):
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker.source_survey import DISCOVERY_TTL, correct_discovery, discovery_key
+
+        key, identity = discovery_key(self.source), self.source.cache_namespace
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.fixture.clone / "shared-reads")):
+            options = dict(identity=identity, ttl=DISCOVERY_TTL, keep_base=True, corrections=correct_discovery)
+            rows = [dict(number=2), dict(number=1)]
+            self.assertEqual(transport.shared_read(key, lambda: {"rows": rows}, **options), {"rows": rows})
+            self.assertTrue(transport.correct_shared(key, "2", None, identity=identity))
+            self.assertEqual(
+                transport.stored_shared(key, identity=identity, corrections=correct_discovery),
+                {"rows": [dict(number=1)]},
+            )
+            self.assertEqual(
+                transport.stored_shared(key, identity=identity), {"rows": rows}, "the stored value is kept"
+            )
 
     def test_shared_refill_bypasses_adapter_local_inventory(self):
         from tauceti_worker.github_transport import invalidate_shared
@@ -827,7 +929,9 @@ class SharedDiscovery(unittest.TestCase):
         self.assertEqual(at(DISCOVERY_TTL + 1 + DISCOVERY_FAILURE_BACKOFF), [[dict(number=1)]] * 5)
         self.assertEqual(self.source.open_prs.call_count, 3)
         # Past the staleness bound the listing is unavailable, never zero PRs, and still backs off.
-        self.assertEqual(at(DISCOVERY_STALE_LIMIT + 1), [None] * 5)
+        with patch("tauceti_worker.config.log") as log:
+            self.assertEqual(at(DISCOVERY_STALE_LIMIT + 1), [None] * 5)
+        self.assertIn(f"refused as a fallback: it is {DISCOVERY_STALE_LIMIT + 1}s old", log.call_args.args[0])
         self.assertEqual(self.source.open_prs.call_count, 4)
         # A successful refresh ends the backoff for everyone.
         self.source.open_prs.side_effect = [[dict(number=2)]]
@@ -864,7 +968,9 @@ class SharedDiscovery(unittest.TestCase):
         transport.invalidate_shared(discovery_scope(self.source))  # a write; the next read refreshes
         self.source.open_prs.side_effect = [None]
         fallback = {}
-        self.assertIsNone(self.read(fallback=fallback), "pre-write rows never answer after a failed refresh")
+        with patch("tauceti_worker.config.log") as log:
+            self.assertIsNone(self.read(fallback=fallback), "pre-write rows never answer after a failed refresh")
+        self.assertIn("refused as a fallback: its generation was invalidated", log.call_args.args[0])
         self.assertEqual(fallback, {})
         self.assertIsNone(self.read(), "nor while the host backs off")
         self.assertEqual(self.source.open_prs.call_count, 2)

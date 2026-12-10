@@ -155,6 +155,19 @@ DISCOVERY_STALE_LIMIT = 600
 DISCOVERY_LOCK_WAIT = 60
 
 
+def correct_discovery(value, number, row):
+    """A shared listing with one PR's row replaced by `row`, or removed when `row` is None."""
+    rows, number = value["rows"], int(number)
+    if not isinstance(rows, list):
+        raise ValueError("cached listing is not a list")
+    kept = [item for item in rows if not (isinstance(item, dict) and item.get("number") == number)]
+    if row is not None:
+        # Native listings are creation-descending, which PR numbers follow.
+        index = next((i for i, item in enumerate(kept) if item.get("number", 0) < number), len(kept))
+        kept.insert(index, row)
+    return {**value, "rows": kept}
+
+
 def discovery_inventory(source, *, numbers=None, fallback=None):
     """Share advisory discovery, leaving explicit targets and fresh reads direct.
 
@@ -164,8 +177,9 @@ def discovery_inventory(source, *, numbers=None, fallback=None):
     and no write has invalidated it since; `fallback`, a dict, then receives its `age`. Such a
     listing serves discovery only: the account's open-PR count from it is unknown. It never
     supplies a claim, review verdict or permission to publish; dispatch still validates the
-    selected PR through its source. Selected-state corrections invalidate the qualified discovery
-    generation. A source with `inventory` refreshes the last stored listing, whatever its age or
+    selected PR through its source. A selected-state correction (refresh_pr_state) replaces that
+    PR's row in every answer, current, fallback or refresh base, until a listing fetched after it
+    is stored. A source with `inventory` refreshes the last stored listing, whatever its age or
     generation, instead of listing again.
     """
     if getattr(source, "shared_inventory", False) is not True or numbers:
@@ -178,7 +192,7 @@ def discovery_inventory(source, *, numbers=None, fallback=None):
 
     def fetch():
         if inventory is not None:
-            return inventory(source, transport.stored_shared(key, identity=identity))
+            return inventory(source, transport.stored_shared(key, identity=identity, corrections=correct_discovery))
         rows = source.open_prs(fresh=True)
         return None if rows is None else {"rows": rows}
 
@@ -196,6 +210,7 @@ def discovery_inventory(source, *, numbers=None, fallback=None):
         failure_backoff=DISCOVERY_FAILURE_BACKOFF,
         stale_for=DISCOVERY_STALE_LIMIT,
         fallback=observed,
+        corrections=correct_discovery,
     )
     if not (isinstance(value, dict) and isinstance(value.get("rows"), list)):
         return None

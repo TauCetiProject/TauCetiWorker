@@ -367,34 +367,104 @@ def _shared_path(key, identity):
     return root() / "cache" / identity / (digest + ".json")
 
 
-def update_shared(key, mutate, *, identity, generation_scope, lock_timeout: float = 5) -> bool:
-    """Replace one current cached value in place, keeping its age and revision.
+def _log(message):
+    from .config import log
 
-    The lock excludes an in-flight leader, whose result could predate the correction. False means
-    nothing current was updated (no entry, another generation, a held lock or storage failure); the
-    caller then decides whether to invalidate instead.
+    log(message)
+
+
+def _corrections_path(key, identity):
+    return _shared_path([*key, "corrections"], identity)
+
+
+def _corrections(path):
+    """The corrections recorded for one shared value: {"seq", "items"}; none when unreadable."""
+    try:
+        record = json.loads(path.read_text())
+        if isinstance(record, dict) and type(record.get("seq")) is int and isinstance(record.get("items"), dict):
+            return record
+    except (OSError, ValueError):
+        pass
+    return {"seq": 0, "items": {}}
+
+
+def _corrected(value, key, identity, apply, seen):
+    """`value` with every correction recorded after its fetch began (sequence above `seen`) applied."""
+    if apply is None:
+        return value
+    entries = [
+        (entry["seq"], item, entry["value"])
+        for item, entry in _corrections(_corrections_path(key, identity))["items"].items()
+        if isinstance(entry, dict) and type(entry.get("seq")) is int and entry["seq"] > seen
+    ]
+    for _, item, correction in sorted(entries, key=lambda entry: entry[0]):
+        try:
+            value = apply(value, item, correction)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            pass  # A malformed value is the caller's to reject; a correction never repairs it.
+    return value
+
+
+def _seen(cached):
+    seen = cached.get("corrections_seen", 0) if isinstance(cached, dict) else 0
+    return seen if type(seen) is int else 0
+
+
+def correct_shared(key, item: str, correction, *, identity, lock_timeout: float = 5) -> bool:
+    """Record a correction of one item of a shared value, without touching the value or its age.
+
+    Every answer from the stored value (current or a fallback, and the base of an incremental
+    refresh) applies the corrections recorded after the fetch that stored it began, through the
+    reader's `corrections`; the next store bakes them in and drops those it supersedes. So a
+    correction is never lost to a refresh in flight, and no listing fetched before it overrides it.
+    A correction is a fresh read, so it applies whatever revision a reader pins. Only correctors
+    and the storing leader take this record's lock, each for one small write.
+    False means the correction could not be recorded; the caller then decides whether to
+    invalidate instead.
     """
-    path = _shared_path(key, identity)
+    path = _corrections_path(key, identity)
     try:
         with locked(path.with_suffix(".lock"), timeout=lock_timeout):
-            cached = json.loads(path.read_text())
-            if cached["generation"] != shared_generation(generation_scope):
-                return False
-            atomic(path, {**cached, "value": mutate(cached["value"])})
+            record = _corrections(path)
+            # Strictly increasing, and above any earlier sequence even if the record was lost.
+            seq = max(record["seq"] + 1, time.time_ns())
+            record["items"][str(item)] = {"seq": seq, "value": correction}
+            atomic(path, {"seq": seq, "items": record["items"]})
             return True
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
-def stored_shared(key, *, identity):
+def _prune_corrections(key, identity, seen):
+    """Drop corrections a stored value fetched after them supersedes."""
+    path = _corrections_path(key, identity)
+    if not path.exists():
+        return
+    try:
+        with locked(path.with_suffix(".lock"), timeout=1):
+            record = _corrections(path)
+            items = {
+                item: entry
+                for item, entry in record["items"].items()
+                if isinstance(entry, dict) and type(entry.get("seq")) is int and entry["seq"] > seen
+            }
+            if items != record["items"]:
+                atomic(path, {"seq": record["seq"], "items": items})
+    except OSError:
+        pass  # A later store prunes them; until then readers reapply them harmlessly.
+
+
+def stored_shared(key, *, identity, corrections=None):
     """The value last stored under `key`, whatever its age or generation, as the base of an
     incremental refresh, never as an answer. None when there is none or this context bypasses
-    the shared cache."""
+    the shared cache. With `corrections` (see shared_read), it carries the recorded corrections."""
     if not identity or _fresh.get() or os.environ.get("TAUCETI_GITHUB_CACHE_BYPASS") == "1":
         return None
     try:
         cached = json.loads(_shared_path(key, identity).read_text())
-        return cached["value"] if cached.get("revision", "") == _revision.get() else None
+        if cached.get("revision", "") != _revision.get():
+            return None
+        return _corrected(cached["value"], key, identity, corrections, _seen(cached))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -413,6 +483,7 @@ def shared_read(
     failure_backoff: float = 0,
     stale_for: float = 0,
     fallback: dict | None = None,
+    corrections=None,
 ):
     """Coalesce a complete logical read under a per-key lock. Never cache failures.
 
@@ -431,6 +502,10 @@ def shared_read(
     the backoff or an expired wait) is answered instead by the stored value if it is at most that
     many seconds old and still of the current generation and revision; `fallback` then receives
     its `age`. A read that bypasses the shared cache never backs off or reads a stale value.
+
+    With `corrections`, a function (value, item, correction) -> value, every value answered from
+    or stored in the cache carries the per-item corrections recorded by correct_shared since its
+    fetch began, so one item's correction never needs to invalidate the whole value.
     """
     identity = identity or scope()
     bypass = not identity or _fresh.get() or os.environ.get("TAUCETI_GITHUB_CACHE_BYPASS") == "1"
@@ -455,23 +530,29 @@ def shared_read(
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return False
 
+    def answer(cached):
+        return _corrected(cached["value"], key, identity, corrections, _seen(cached))
+
     def last_good(cached):
         """The stored value as a bounded-age answer when no current one is available, else None."""
-        if not stale_for:
+        if not stale_for or cached is None:
             return None
         try:
             age = time.time() - cached["time"]
-            if (
-                cached["generation"] == current_generation()
-                and cached.get("revision", "") == _revision.get()
-                and 0 <= age <= stale_for
-            ):
+            if cached["generation"] != current_generation():
+                refused = "its generation was invalidated"
+            elif cached.get("revision", "") != _revision.get():
+                refused = "it has another revision"
+            elif not 0 <= age <= stale_for:
+                refused = f"it is {age:.0f}s old (limit {stale_for:.0f}s)"
+            else:
                 if fallback is not None:
                     fallback["age"] = age
                 _cache_hit.set(True)
-                return cached["value"]
+                return answer(cached)
         except (KeyError, TypeError):
-            pass
+            refused = "it is malformed"
+        _log(f"shared read {key[0]}: last good value refused as a fallback: {refused}")
         return None
 
     def stored():
@@ -490,7 +571,7 @@ def shared_read(
                 and 0 <= time.time() - cached["time"] < ttl
             ):
                 _cache_hit.set(True)
-                return cached["value"]
+                return answer(cached)
         except (OSError, ValueError, KeyError, TypeError):
             pass
         raise CacheOnlyMiss("no current shared observation")
@@ -517,7 +598,7 @@ def shared_read(
                     and 0 <= time.time() - cached["time"] < ttl
                 ):
                     _cache_hit.set(True)
-                    return cached["value"]
+                    return answer(cached)
             except (KeyError, TypeError):
                 pass
             return last_good(cached)
@@ -538,7 +619,7 @@ def shared_read(
                     os.utime(path, follow_symlinks=False)
                 event({"kind": "cache_hit", "read": key[0]})
                 _cache_hit.set(True)
-                return cached["value"]
+                return answer(cached)
         except (OSError, ValueError, KeyError, TypeError):
             pass
         if backing_off():
@@ -574,18 +655,28 @@ def shared_read(
                     retry_unlocked = True
         if not retry_unlocked:
             try:
+                # Corrections recorded before the fetch begins reach it through its base (or
+                # predate every row it reads); later ones are applied to what it returns.
+                seen = _corrections(_corrections_path(key, identity))["seq"] if corrections else 0
                 value = fetch()
+                if value is not None:
+                    value = _corrected(value, key, identity, corrections, seen)
                 saved = False
                 generation_current = immutable or current_generation() == epoch
                 if value is not None and (generation_current or keep_base):
+                    record = {"time": time.time(), "generation": epoch, "revision": _revision.get(), "value": value}
+                    if corrections:
+                        record["corrections_seen"] = seen
                     try:
-                        atomic(
-                            path,
-                            {"time": time.time(), "generation": epoch, "revision": _revision.get(), "value": value},
-                        )
+                        atomic(path, record)
                         saved = generation_current
                     except OSError:
                         pass
+                    else:
+                        if corrections:
+                            # Keep those the replaced value still needs, for a reader that read it
+                            # just before this store; the next store drops them.
+                            _prune_corrections(key, identity, min(seen, _seen(cached)))
                 if failure_backoff and (value is None or saved):
                     with contextlib.suppress(OSError):
                         if value is None:

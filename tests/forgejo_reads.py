@@ -838,18 +838,29 @@ repository="one/Project"
                 transport.shared_read(["key"], fetch, **options)
             self.assertEqual(len(calls), 1)
 
-    def test_shared_row_update_keeps_age_and_refuses_another_generation(self):
+    def test_a_recorded_correction_applies_until_a_later_store_without_touching_the_value(self):
+        def append(rows, item, value):
+            return [row for row in rows if row != int(item)] + ([] if value is None else [value])
+
         with tempfile.TemporaryDirectory() as shared, patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared):
-            options = dict(identity="i" * 64, generation_scope=["scope"])
-            transport.shared_read(["key"], lambda: [1, 2], ttl=60, **options)
-            path = next(Path(shared).rglob("*.json"))
-            saved = json.loads(path.read_text())["time"]
-            self.assertTrue(transport.update_shared(["key"], lambda rows: rows + [3], **options))
-            self.assertEqual(json.loads(path.read_text())["time"], saved)
-            self.assertEqual(transport.shared_read(["key"], lambda: ["refetched"], ttl=60, **options), [1, 2, 3])
+            options = dict(identity="i" * 64, generation_scope=["scope"], ttl=60, corrections=append)
+            transport.shared_read(["key"], lambda: [1, 2], **options)
+            path = transport._shared_path(["key"], "i" * 64)
+            saved = json.loads(path.read_text())
+            self.assertTrue(transport.correct_shared(["key"], "3", 3, identity="i" * 64))
+            self.assertTrue(transport.correct_shared(["key"], "1", None, identity="i" * 64))
+            self.assertEqual(json.loads(path.read_text()), saved, "the stored value and its age are untouched")
+            self.assertEqual(transport.shared_read(["key"], lambda: ["refetched"], **options), [2, 3])
+            with transport.read_context(cache_only=True):
+                self.assertEqual(transport.shared_read(["key"], lambda: ["refetched"], **options), [2, 3])
+            # A store whose fetch began after the corrections supersedes them.
             transport.invalidate_shared(["scope"])
-            self.assertFalse(transport.update_shared(["key"], lambda rows: rows + [4], **options))
-            self.assertFalse(transport.update_shared(["other"], lambda rows: rows, **options))
+            self.assertEqual(transport.shared_read(["key"], lambda: [1, 4], **options), [1, 4])
+            self.assertEqual(transport.shared_read(["key"], lambda: ["refetched"], **options), [1, 4])
+            transport.invalidate_shared(["scope"])
+            self.assertEqual(transport.shared_read(["key"], lambda: [5], **options), [5])
+            corrections = json.loads(transport._corrections_path(["key"], "i" * 64).read_text())
+            self.assertEqual(corrections["items"], {}, "and the next store drops them")
 
 
 class IncrementalInventory(unittest.TestCase):

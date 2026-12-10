@@ -712,14 +712,20 @@ class ForgejoReadSource:
     def refresh_pr_state(self, number, expected, observed=""):
         """Correct a selected observation using only this bound source.
 
-        The fresh row replaces this PR's row in the shared listing (or removes a closed PR) instead
-        of expiring the whole listing, which every surveying worker would then have to refetch.
-        A row that cannot be placed falls back to expiring the listing.
+        The fresh row is recorded as a correction of this PR's row in the shared listing (or its
+        removal, for a closed PR), which every answer from the listing carries, instead of
+        expiring the whole listing, which every surveying worker would then have to refetch. A row
+        that cannot be recorded falls back to expiring the listing.
         """
         self.invalidate(number)
         data = self.pr_view(number, [*self.inventory_fields, "state"], fresh=True)
         if data is not None and self._correct_discovery(number, data):
             return dict(status="ok", outcome="refreshed", data=data)
+        if getattr(self, "shared_inventory", False) is True:
+            from .config import log
+
+            reason = "the fresh row is unavailable" if data is None else "the correction could not be recorded"
+            log(f"source PR #{number}: expiring the shared open-PR listing: {reason}")
         self.invalidate_discovery()
         if data is None:
             data = self.pr_view(number, ["headRefOid"], fresh=True)
@@ -733,22 +739,10 @@ class ForgejoReadSource:
         row = {key: data[key] for key in self.inventory_fields if key in data}
         if set(row) != set(self.inventory_fields) or data.get("state") not in {"OPEN", "CLOSED", "MERGED"}:
             return False
-        from .source_identity import discovery_scope
         from .source_survey import discovery_key
 
-        def mutate(value):
-            rows = value["rows"]
-            if not isinstance(rows, list):
-                raise ValueError("cached listing is not a list")
-            kept = [item for item in rows if not (isinstance(item, dict) and item.get("number") == number)]
-            if data["state"] == "OPEN":
-                # Native listings are creation-descending, which PR numbers follow.
-                index = next((i for i, item in enumerate(kept) if item.get("number", 0) < number), len(kept))
-                kept.insert(index, row)
-            return {**value, "rows": kept}
-
-        return transport.update_shared(
-            discovery_key(self), mutate, identity=self.cache_namespace, generation_scope=discovery_scope(self)
+        return transport.correct_shared(
+            discovery_key(self), str(number), row if data["state"] == "OPEN" else None, identity=self.cache_namespace
         )
 
     def _listing_reader(self, api):
