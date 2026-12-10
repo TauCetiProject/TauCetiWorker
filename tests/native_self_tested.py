@@ -712,9 +712,11 @@ class SharedDiscovery(unittest.TestCase):
         from tauceti_worker import github_transport as transport
         from tauceti_worker.source_survey import DISCOVERY_TTL, discovery_key
 
-        # Waiters give up long before a refresh may, rather than blocking their rounds behind it.
+        # Waiters give up after a minute, long before a refresh may, rather than block their rounds.
         self.assertLess(source_survey.DISCOVERY_LOCK_WAIT, forgejo_reads.LISTING_BUDGET)
-        self.assertEqual(self.read(), [dict(number=1)])
+        with patch.object(transport, "shared_read", wraps=transport.shared_read) as shared_read:
+            self.assertEqual(self.read(), [dict(number=1)])
+        self.assertEqual(shared_read.call_args.kwargs["lock_timeout"], 60)
         lock = transport._shared_path(discovery_key(self.source), self.source.cache_namespace).with_suffix(".lock")
         with (
             transport.locked(lock),  # another worker's refresh is running
