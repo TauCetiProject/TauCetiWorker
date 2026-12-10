@@ -1745,6 +1745,7 @@ ci="one/project"
 
         from tauceti_worker.multi_source import publish_native_reviews
 
+        (source_config(self.cfg, self.source).state / "review-work/1").mkdir(parents=True)
         with (
             patch("tauceti_worker.multi_source.native_source", return_value=self.source),
             patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
@@ -1755,6 +1756,22 @@ ci="one/project"
             self.source.anonymous_discovery = False
             self.assertTrue(publish_native_reviews(self.cfg))
             pending.assert_called_once()
+
+    def test_native_review_publication_skips_activation_without_review_output(self):
+        from tauceti_worker.multi_source import publish_native_reviews
+
+        self.source.anonymous_discovery = False
+        root = source_config(self.cfg, self.source).state / "review-work"
+        with (
+            patch("tauceti_worker.multi_source.native_source", return_value=self.source),
+            patch("tauceti_worker.multi_source.activate", side_effect=AssertionError("activated")),
+            patch("tauceti_worker.source_publication.pending", side_effect=AssertionError("recovered")),
+        ):
+            self.assertFalse(publish_native_reviews(self.cfg))  # no review-work directory
+            root.mkdir(parents=True)
+            (root / "stray").write_text("")
+            (root / "link").symlink_to(self.cfg.state)
+            self.assertFalse(publish_native_reviews(self.cfg))  # nothing recover() would visit
 
     def test_a_round_publishes_the_authoring_backpressure_it_enforces(self):
         from tauceti_worker.multi_source import run_round

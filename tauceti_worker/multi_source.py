@@ -510,6 +510,11 @@ def publish_native_reviews(cfg, prs=()):
     cfg = source_config(cfg, source)
     if source.anonymous_discovery:
         return False
+    # Activating reads the binding and the live profile from Forgejo. Most rounds have no
+    # review output waiting, and the fleet's rounds start together, so look locally first.
+    root = cfg.state / "review-work"
+    if not root.is_dir() or not any(not work.is_symlink() and work.is_dir() for work in root.iterdir()):
+        return False
     with activate(source, cfg):
         return pending(source, cfg, numbers=prs)
 
