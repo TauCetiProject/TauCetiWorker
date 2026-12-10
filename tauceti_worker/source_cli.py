@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -46,13 +47,39 @@ def load_source():
     path = Path(os.environ["TAUCETI_FORGEJO_TOKEN_FILE"])
     token = read_private_token(path)
     source = ForgejoWorkerSource(identity, Forgejo(identity.repository.forge, token=token), token_file=path)
+    # Live on every call: it proves the token still reads this exact repository (native ID,
+    # not archived), so a revoked token or a reused name fails before any read or write.
     source.validate_binding()
     expected = os.environ.get("TAUCETI_FORGEJO_USER_ID")
-    if expected is not None:
-        actor = source.authenticated_actor()
-        if actor is None or actor.principal.native_id != expected:
-            raise ValueError("Forgejo actor differs from the selected worker")
+    if expected is not None and verified_actor(source, token) != expected:
+        raise ValueError("Forgejo actor differs from the selected worker")
     return source
+
+
+ACTOR_TTL = 600  # Seconds a credential's Forgejo `/user` answer is shared on the host.
+
+
+def verified_actor(source, token):
+    """The credential's native actor ID, read from `GET /user` at most once per TTL per host.
+
+    Every agent `gh` call is a new process that used to repeat this read, one of the fleet's
+    heaviest Forgejo routes. A token's actor does not change, and the live binding check in
+    load_source still proves the token works, so only a successful answer is shared, keyed by
+    the forge and token; a failure (None) is re-read by every caller."""
+    from .github_transport import stable_read
+
+    def fetch():
+        actor = source.authenticated_actor()
+        return None if actor is None else {"id": str(actor.principal.native_id)}
+
+    credential = hashlib.sha256((source.repository.forge.url + "\0" + token).encode()).hexdigest()
+    row = stable_read(["forgejo_actor", source.repository.forge.url], fetch, ttl=ACTOR_TTL, identity=credential)
+    if row is None:
+        return None  # The read failed; failures are never stored, so the next caller reads again.
+    if isinstance(row, dict) and isinstance(row.get("id"), str) and re.fullmatch(r"[1-9][0-9]*", row["id"]):
+        return row["id"]
+    row = fetch()  # A malformed shared entry never decides; read live instead.
+    return None if row is None else row["id"]
 
 
 def checkout(args, source):
