@@ -165,8 +165,13 @@ def start(state: Path, running: subprocess.Popen | None = None) -> subprocess.Po
     if running is not None and running.poll() is None:
         return running
     state = worker_state(state)
-    if not enabled() or not (state / REQUESTS).is_file():
+    if not enabled():
         return None
+    if not (state / REQUESTS).is_file():
+        from . import lake_prune
+
+        if not (lake_prune.enabled(os.environ) and lake_prune.pending(state)):
+            return None
     from .paths import self_argv, self_env
 
     try:
@@ -349,8 +354,26 @@ def paused(state: Path):
         os.close(fd)
 
 
+def _prune(state: Path, rows: dict, *, stop) -> None:
+    """Prune the worker's private Lake store (`lake_prune`); it serves all of the worker's trees.
+
+    First, while the lock is fresh: it takes seconds, and it shrinks the store the relinks sweep."""
+    from . import lake_prune
+
+    env = dict(os.environ)
+    for row in rows.values():
+        if isinstance(row, dict) and isinstance(row.get("env"), dict):
+            env.update({k: str(v) for k, v in row["env"].items() if k in CARRIED})
+            break
+    try:
+        lake_prune.prune(state, env, stop=stop, requested=list(rows))
+    except Exception as error:  # noqa: BLE001 - maintenance; the next pass retries
+        log(f"lake store prune deferred ({type(error).__name__}: {error})")
+
+
 def main(state_dir: str) -> int:
-    """The child: relink each requested tree while holding the lock, until done or stopped."""
+    """The child: prune the worker's Lake store, then relink each requested tree, while holding
+    the lock, until done or stopped."""
     from . import canonical_store
 
     state = worker_state(state_dir)
@@ -369,6 +392,13 @@ def main(state_dir: str) -> int:
     path = state / REQUESTS
     rows = read_json(path)
     rows = rows if isinstance(rows, dict) else {}
+    from .lake_prune import relink_first
+
+    # The prune goes first (it shrinks what the relinks sweep), unless the next round stopped it
+    # last time: then the relinks get this window, so neither starves the other.
+    later = relink_first(state)
+    if not later:
+        _prune(state, rows, stop=lambda: bool(stopping))
     done = []
     for checkout, row in rows.items():
         if stopping:
@@ -389,6 +419,8 @@ def main(state_dir: str) -> int:
         report = canonical_store.between_rounds(Path(checkout), lake, env, stop=lambda: bool(stopping))
         if report is None or not (report.get("incomplete") or report.get("skipped")):
             done.append(checkout)
+    if later and not stopping:
+        _prune(state, rows, stop=lambda: bool(stopping))
     if done:
         rows = read_json(path)
         rows = rows if isinstance(rows, dict) else {}

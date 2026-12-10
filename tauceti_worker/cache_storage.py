@@ -595,6 +595,12 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         try:
             with expanded_cache.locked(pool, key, readonly=dry):
                 disposable_stage = entry.parent.name in ("downloads", "staging", "helpers")
+                # Hydration refreshes the reuse stamp under this key's shared lock, so it can land
+                # between the look above and this lock: decide expiry again on the stamp now held.
+                if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
+                    continue
+                if disposable_stage and now - stamp((clock, entry, key)) < 4 * 3600:
+                    continue
                 names = (
                     list(entry.rglob("*"))
                     if disposable_stage

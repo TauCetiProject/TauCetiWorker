@@ -102,6 +102,7 @@ RUN_STDLIB=(
   local_lint.py
   lean_pressure.py
   repair_pressure.py
+  repair_lean_budget.py
   repair_agent_tools.py
   repair_parallel_fold.py
   round_storage.py
@@ -170,6 +171,7 @@ RUN_STDLIB=(
   local_axioms.py
   verification.py
   verification_audit.py
+  verification_lazy.py
   ledger_blocking.py
   loop_sigterm.py
   graceful_restart.py
@@ -189,6 +191,7 @@ RUN_STDLIB=(
   prices.py
   progress_tool_failure_log.py
   progress_generation_retry.py
+  progress_area_claims.py
   progress_host_lock.py
   progress_publication.py
   process_cleanup.py
@@ -197,6 +200,7 @@ RUN_STDLIB=(
   quota_auto_refresh.py
   quota_usage_credentials.py
   quota_cache_fp.py
+  quota_codex_auto_refresh.py
   quota_loop_refresh.py
   quota_wakeups.py
   quota_shared_usage.py
@@ -204,8 +208,10 @@ RUN_STDLIB=(
   queue_commands.py
   queue_github_adapter.py
   queue_main_integration.py
+  queue_bump_auto.py
   queue_forgejo_pr_build.py
   queue_feeds.py
+  queue_feed_scale.py
   queue_landing_receipts.py
   queue_server.py
   queue_bump_push.py
@@ -329,6 +335,7 @@ RUN_STDLIB=(
   round_worktrees.py
   direct_run_isolation.py
   background_relink.py
+  lake_prune.py
   checkout_without_pull_ref.py
 )
 # special-cased python tests (handled explicitly in run_one)

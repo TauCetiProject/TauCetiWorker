@@ -125,7 +125,11 @@ covers the rest.
 When the list offers nothing (every open item waits on its needs or is in
 flight, or eight candidates in a row were passed over) the round ends with that
 reason, no model is started, and the loop backs off as after any round without
-progress. The same happens when pull requests cannot be read. Maintenance and
+progress. The same happens when pull requests cannot be read. Of these, only a
+list with no eligible item under its live statuses (open items all waiting on
+needs, in flight, or outside the round's areas, or none open) ends the round as
+`no-eligible-target` in the activity record; a failed read and a scan that passed
+over its candidates stay `no-progress`, since neither shows the list has run out. Maintenance and
 review are unaffected by the list.
 
 A roadmap round under a list costs, on each forge it reads, one listing of

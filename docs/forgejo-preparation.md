@@ -242,10 +242,16 @@ current state must force a source read.
 
 ## Qualified actor and repository ACL reads
 
-The direct source's `authenticated_actor()` reads the native authenticated user;
-`repository_access()` reads that actor and the selected repository's native user
-ACL. Both bypass cache lookup, storage and coalescing on every call. PR-content
-invalidation does not interrupt these independent identity reads. Denied, malformed, imported
+The direct source's `authenticated_actor()` reads the native authenticated user.
+A token belongs to one user for its life and Forgejo never reuses a user ID, so a
+successful answer is shared by every process on the host for `ACTOR_TTL` (600 s),
+keyed by a hash of the origin and token: another or rotated token reads for itself,
+failures are never stored and a malformed stored entry is read again live. Its
+display login can be up to that old; `authenticated_actor(live=True)` reads afresh
+for a caller that acts on the login, such as the fork lookup. `repository_access()`
+reads that actor and the selected repository's native user ACL, bypassing cache
+lookup, storage and coalescing on every call. PR-content invalidation does not
+interrupt these independent identity reads. Denied, malformed, imported
 or missing identities remain unavailable and never fall back to a GitHub account.
 Only the native ID and display login are retained from the user profile.
 Token-based actor reads require `read:user`; repository ACL reads also require
@@ -315,6 +321,14 @@ the creation-ordered listing, a different page each refresh. That page turn catc
 moves no update time, such as mergeability after `main` moves, within one pass over all
 pages (about 26 refreshes); at the end of a pass, PRs the issue index no longer lists as
 open are dropped. A refresh reads about four pages where a full listing reads 27.
+
+A busy Forgejo can take more than 30 seconds, the client's default, to render one 50-PR page
+of the pull listing, so the open-PR listing's pull requests may take 120 seconds each (its
+issue index reads keep 30), and one listing or refresh, retries and any full listing after a
+failed refresh included, ends after 40 minutes: enough for a full listing of 1,300 PRs at a
+minute a page. Only the refreshing worker waits that long. A survey waits at most 60 seconds
+for another worker's refresh; past that it uses the last good listing for discovery (not for
+authoring) or, without one, waits a round.
 
 A round's agent answers `gh pr list --json ...` from the same shared listing when it asks
 for open PRs and only fields the listing holds. Other states (or other fields) come from

@@ -42,7 +42,36 @@ class SourceSurvey(Survey):
 
     def rescope_roadmap(self) -> None:
         super().rescope_roadmap()
+        if self.inventory_fallback:
+            # Its own count is unknown: show only the other forges' known counts.
+            self.n_mine_open = sum(count for count in self._account_others.values() if count is not None)
+            self.roadmap_backpressure = True
         self.next_auto_stage = None
+
+    @property
+    def open_count_complete(self) -> bool:
+        return not self.inventory_fallback and super().open_count_complete
+
+    @property
+    def open_totals_complete(self) -> bool:
+        return not self.inventory_fallback and super().open_totals_complete
+
+    def omit_stale_totals(self) -> None:
+        """A fallback listing's rows serve discovery; the current open-PR totals leave them out."""
+        if self.inventory_fallback:
+            self.n_open_nondraft = self.n_reviewable = 0
+            self.status_labels, self.n_status_unlabeled = bucket_status_labels([], self.me_login, owns=self.authored)
+
+    @property
+    def inventory_fallback(self) -> bool:
+        """Whether this survey's listing is a last good copy standing in for a failed refresh."""
+        return getattr(self, "_inventory_fallback_age", None) is not None
+
+    @property
+    def own_open(self) -> int | None:
+        """Unknown (None) from a fallback listing: it may predate PRs this account opened since, so
+        it serves discovery for review and repair but never authoring admission."""
+        return None if self.inventory_fallback else super().own_open
 
     def authored(self, pr: PRInfo) -> bool:
         """PRs this account opened itself; authoring pressure counts only these."""
@@ -112,14 +141,32 @@ def discovery_key(source):
     return [*discovery_scope(source), list(source.inventory_fields), "inventory"]
 
 
-def discovery_inventory(source, *, numbers=None):
+# How long a host's workers share one open-PR listing. Each refresh pages the server's
+# update-ordered listing, which a loaded Forgejo answers in tens of seconds a page.
+DISCOVERY_TTL = 120
+# After a refresh fails, how long the host waits before another worker tries one.
+DISCOVERY_FAILURE_BACKOFF = 60
+# How old a last good listing may be and still answer while refreshes fail. Discovery and the
+# account's open-PR count tolerate a few minutes' staleness; an unknown count stops authoring.
+DISCOVERY_STALE_LIMIT = 600
+# How long a survey waits for another worker's refresh before taking the last good listing, or
+# waiting a round for one. A refresh may take minutes (forgejo_reads.LISTING_BUDGET); a typical
+# one, two or three slow pages, ends within this and still answers its waiters.
+DISCOVERY_LOCK_WAIT = 60
+
+
+def discovery_inventory(source, *, numbers=None, fallback=None):
     """Share advisory discovery, leaving explicit targets and fresh reads direct.
 
-    A shared list can lag writes for 60 seconds after its completed fetch. It
-    never supplies a claim, review verdict or permission to publish; dispatch
-    still validates the selected PR through its source. Selected-state corrections
-    invalidate the qualified discovery generation. A source with `inventory`
-    refreshes the last stored listing, whatever its age, instead of listing again.
+    A shared list can lag writes for DISCOVERY_TTL seconds after its completed fetch. When a
+    refresh fails, no worker on the host lists again for DISCOVERY_FAILURE_BACKOFF seconds, and
+    until then the last good listing answers if it is at most DISCOVERY_STALE_LIMIT seconds old
+    and no write has invalidated it since; `fallback`, a dict, then receives its `age`. Such a
+    listing serves discovery only: the account's open-PR count from it is unknown. It never
+    supplies a claim, review verdict or permission to publish; dispatch still validates the
+    selected PR through its source. Selected-state corrections invalidate the qualified discovery
+    generation. A source with `inventory` refreshes the last stored listing, whatever its age or
+    generation, instead of listing again.
     """
     if getattr(source, "shared_inventory", False) is not True or numbers:
         return source.open_prs()
@@ -135,18 +182,26 @@ def discovery_inventory(source, *, numbers=None):
         rows = source.open_prs(fresh=True)
         return None if rows is None else {"rows": rows}
 
+    observed = {}
     value = transport.shared_read(
         key,
         fetch,
         identity=identity,
-        ttl=60,
-        lock_timeout=300,
+        ttl=DISCOVERY_TTL,
+        lock_timeout=DISCOVERY_LOCK_WAIT,
         generation_scope=discovery_scope(source),
         coalesce_failures=True,
         # A full listing outlasts many writes; once stored, a refresh brings it up to date.
         keep_base=True,
+        failure_backoff=DISCOVERY_FAILURE_BACKOFF,
+        stale_for=DISCOVERY_STALE_LIMIT,
+        fallback=observed,
     )
-    return None if value is None else value["rows"]
+    if not (isinstance(value, dict) and isinstance(value.get("rows"), list)):
+        return None
+    if fallback is not None and "age" in observed:
+        fallback["age"] = observed["age"]
+    return value["rows"]
 
 
 def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count_all_roadmaps, umbrella=None):
@@ -172,7 +227,8 @@ def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count
     actor = source.authenticated_actor()
     if actor is None and getattr(source, "anonymous_discovery", False) is not True:
         return unavailable("authenticated_actor", source.last_failure)
-    raw = discovery_inventory(source, numbers=numbers)
+    fallback = {}
+    raw = discovery_inventory(source, numbers=numbers, fallback=fallback)
     if raw is None:
         return unavailable("open_prs", source.last_failure)
     try:
@@ -182,6 +238,7 @@ def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count
     if not source.binding_current():
         return unavailable("binding", source.last_failure)
     result.source_actor, result.me_login = actor, actor.login if actor else ""
+    result._inventory_fallback_age = fallback.get("age")
     if count_all_roadmaps:
         result._automatic_open_count = roadmap_open_count(
             [p for p in prs if not p.is_draft and result.authored(p)], "auto", skip
@@ -198,12 +255,13 @@ def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count
             and {label.lower() for label in p.labels} & {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}
         )
     ]
-    result.n_open_nondraft = len(nondraft)
     result._mine_open_prs = [p for p in nondraft if result.authored(p)]
     result.rescope_roadmap()
+    result.n_open_nondraft = len(nondraft)
     result.status_labels, result.n_status_unlabeled = bucket_status_labels(
         nondraft, result.me_login, owns=result.authored
     )
+    result.omit_stale_totals()
     # rescope_roadmap also chooses authoring for legacy surveys. This inventory
     # supplies no source write, claim or execution authority, including authoring.
     result.next_auto_stage = None
@@ -410,6 +468,7 @@ def worker_survey(
                 supports_external_repair=False,
                 pending=pending,
             )
+        result.omit_stale_totals()  # classification recounts the totals from every listed row
     for stage in ("rebase", "review", "fix", "fix-ci", "bump", "lint-repair"):
         kind = result.kind(stage)
         for candidate in kind.actionable + kind.suppressed:

@@ -207,6 +207,8 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_AUTHORING_CLAUDE_MODEL / _EFFORT exact Claude authoring profile
   TAUCETI_STREAM=1       same as --stream
   TAUCETI_AUTO_REFRESH=1 same as --auto-refresh (renew an expired Claude token; see --auto-refresh)
+  TAUCETI_CODEX_AUTO_REFRESH=1  renew an expired Codex token (only if nothing else uses auth.json; docs/quota.md)
+  TAUCETI_CODEX_REFRESH_PLANS  comma-separated Codex plans that may be renewed beyond the built-in list (see docs/quota.md)
   TAUCETI_CLAUDE_USAGE_CREDENTIALS  a second Claude login read for usage only (agents on a setup-token)
   TAUCETI_FULL_QUALITY=1 same as --full-quality
   TAUCETI_ACCOUNT        default for --account (require a specific Codex account)
@@ -493,7 +495,8 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "unavailable until a human runs `claude` again. ONLY safe when nothing else uses the same "
         "credential file: the refresh token is single-use, so an interactive `claude`, a second "
         "refresher, or a copy of the credential on another host can be logged out by the rotation. "
-        "Off by default; sets $TAUCETI_AUTO_REFRESH=1 (inherited by loop children)",
+        "Off by default; sets $TAUCETI_AUTO_REFRESH=1 (inherited by loop children). Codex has its own "
+        "opt-in, $TAUCETI_CODEX_AUTO_REFRESH=1",
     )
     p.add_argument(
         "--ignore-quota",
@@ -1102,6 +1105,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from .config import max_open_prs
     from .overlaps import batch_size
+    from .quota import codex_auto_refresh, codex_refresh_plans
 
     for field, variable in (
         ("overlap_batch_commits", "TAUCETI_OVERLAP_BATCH_COMMITS"),
@@ -1112,6 +1116,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         batch_size()
         max_open_prs()
+        codex_auto_refresh(os.environ.get("TAUCETI_CODEX_AUTO_REFRESH"))
+        codex_refresh_plans(os.environ.get("TAUCETI_CODEX_REFRESH_PLANS"))
     except ValueError as error:
         raise Die(str(error)) from None
 
@@ -1120,8 +1126,9 @@ def main(argv: list[str] | None = None) -> int:
         ("github_state_url", "TAUCETI_GITHUB_STATE_URL"),
         ("github_state_token_file", "TAUCETI_GITHUB_STATE_TOKEN_FILE"),
     ):
-        if hasattr(args, field):
-            value = getattr(args, field)
+        # `workers add` declares these with a None default (the worker definition's "unset"),
+        # unlike the SUPPRESSed process-wide flags: only an explicit value configures this process.
+        if (value := getattr(args, field, None)) is not None:
             os.environ[variable] = str(Path(value).expanduser().resolve()) if field.endswith("file") else value
     from .config import max_open_prs
 
@@ -1413,6 +1420,22 @@ def cmd_usage(args) -> int:
     return 0 if all(v.get("ok") for v in snap.values()) else 1
 
 
+def survey_json(sv, sources=None) -> dict:
+    """A survey for `status --json`, saying whether its account open-PR count and its open-PR
+    totals are complete, and how old a fallback listing behind it is. With `sources`, the
+    surveys of every selected forge, completeness covers all of them (the top-level survey);
+    without, it is this survey's own forge's (each `sources` entry)."""
+    surveys = [value for _, _, value in sources] if sources else [sv]
+    return {
+        **dataclasses.asdict(sv),
+        "open_count_complete": all(getattr(value, "open_count_complete", True) for value in surveys),
+        "open_totals_complete": all(
+            not value.github_failed and getattr(value, "open_totals_complete", True) for value in surveys
+        ),
+        "inventory_fallback_age": getattr(sv, "_inventory_fallback_age", None),
+    }
+
+
 def cmd_status(args) -> int:
     cfg = Config.resolve(getattr(args, "worker_id", None))
     gh = GitHub()
@@ -1441,12 +1464,12 @@ def cmd_status(args) -> int:
 
     if getattr(args, "json", False):
         out = {
-            "survey": dataclasses.asdict(sv),
+            "survey": survey_json(sv, sources),
             "quota": {k: dataclasses.asdict(v) for k, v in quota_snap.items()},
             "pace_curves": effective_pace_specs(),
         }
         if sources is not None:
-            out["sources"] = {name: dataclasses.asdict(value) for name, _, value in sources}
+            out["sources"] = {name: survey_json(value) for name, _, value in sources}
         print(json.dumps(out, indent=2, default=str))
         return int(all(value.github_failed for _, _, value in sources)) if sources else int(sv.github_failed)
 
@@ -1938,7 +1961,7 @@ def cmd_host_doctor(args) -> int:
     rows.append(("lake", _have("lake"), "host authoring (the default) builds with it"))
     from . import shared_mathlib
 
-    shared_ok, shared_note = shared_mathlib.capability()
+    shared_ok, shared_note = shared_mathlib.pool_capability()
     rows.append(
         (
             "shared Mathlib",

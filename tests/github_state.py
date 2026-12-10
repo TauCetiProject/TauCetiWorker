@@ -378,4 +378,18 @@ with (
         assert state.read("org/repo", "survey")[0]
         assert budgets == [state.READ_PAGE_SECONDS]
     assert state.PROBE_LEASE > state.READ_PAGE_SECONDS, "a recovery probe must outlive the page it covers"
+# `workers add` declares the state flags with a None default; an unset one leaves this process's
+# configuration alone instead of crashing, and an explicit one still applies.
+from tauceti_worker import cli
+
+with patch.object(cli, "cmd_workers", return_value=0), patch.dict(os.environ):
+    os.environ.pop("TAUCETI_GITHUB_STATE_TOKEN_FILE", None)
+    os.environ["TAUCETI_GITHUB_STATE_URL"] = "https://inherited.test"
+    assert cli.main(["workers", "add", "foo"]) == 0
+    assert os.environ["TAUCETI_GITHUB_STATE_URL"] == "https://inherited.test"
+    assert "TAUCETI_GITHUB_STATE_TOKEN_FILE" not in os.environ
+    argv = ["workers", "add", "foo", "--github-state-url", "", "--github-state-token-file", "/private/token"]
+    assert cli.main(argv) == 0
+    assert os.environ["TAUCETI_GITHUB_STATE_URL"] == ""
+    assert os.environ["TAUCETI_GITHUB_STATE_TOKEN_FILE"] == str(Path("/private/token").resolve())
 print("PASS: shared-state freshness, fallback, conditional reads and configurable cutoff")

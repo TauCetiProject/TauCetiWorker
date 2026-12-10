@@ -956,6 +956,131 @@ class Retention(unittest.TestCase):
             retention.collect_review_scratch(self.cfg, retention.fresh_report())
         self.assertTrue((self.cfg.state / "review-work/review-busy").exists())
 
+    def _legacy_review(self, name, *, age_days=22.0, context=None, receipt=None, owner=None):
+        """A review directory as engines before durable publication left it: a plan and no record."""
+        work = self.cfg.state / "review-work" / name
+        for input_name in retention.REVIEW_INPUTS:
+            (work / input_name / "Sub").mkdir(parents=True)
+            (work / input_name / "Sub/Input.lean").write_text("disposable input")
+        (work / "threads").mkdir()
+        (work / "threads/proof-quality.md").write_text("rendered finding")
+        atomic_json(work / "owner.json", owner or dict(finished=True))
+        atomic_json(work / "post_plan.json", dict(head_sha="a" * 40, review_changed=True, threads=[]))
+        if context is not None:
+            atomic_json(work / "review-context.json", context)
+        if receipt is not None:
+            atomic_json(work / "publication.json", receipt)
+        stamp = time.time() - age_days * 86400
+        for path in (work / "owner.json", work / "post_plan.json"):
+            os.utime(path, (stamp, stamp))
+        return work
+
+    def assert_trimmed(self, work, trimmed=True):
+        for input_name in retention.REVIEW_INPUTS:
+            self.assertEqual((work / input_name).exists(), not trimmed, f"{work.name}/{input_name}")
+        # The rendered output always stays.
+        self.assertTrue((work / "post_plan.json").is_file())
+        self.assertEqual((work / "threads/proof-quality.md").read_text(), "rendered finding")
+
+    def test_unreconcilable_review_inputs_are_trimmed_only_by_the_cleanup_command(self):
+        legacy = self._legacy_review("review-legacy")
+        recent = self._legacy_review("review-recent", age_days=2)
+        context = self._legacy_review("review-context", context=dict(pr=7, head="a" * 40, lifecycle=2))
+        prepared = self._legacy_review("review-prepared", receipt=dict(state="prepared"))
+        running = self._legacy_review("review-running", owner=dict(process=live_use.process_owner()))
+        crashed = self._legacy_review(
+            "review-crashed", owner=dict(process=live_use.process_owner() | dict(pid=99999999))
+        )
+        # A round's own collection never touches rendered output, however old.
+        report = retention.fresh_report()
+        retention.collect_review_scratch(self.cfg, report)
+        self.assert_trimmed(legacy, False)
+        self.assertIn(f"{legacy}: rendered review output awaits reconciliation", report["protected"])
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], report, trim=retention.ReviewTrim(8))
+        self.assert_trimmed(legacy)
+        self.assertEqual(report["abandoned_review_work"], 1)
+        # Recently touched, recoverable (a context or a receipt), running, or never finished: kept.
+        for kept in (recent, context, prepared, running, crashed):
+            self.assert_trimmed(kept, False)
+        # A trimmed directory is not trimmed again.
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], report, trim=retention.ReviewTrim(8))
+        self.assertNotIn("abandoned_review_work", report)
+        self.assertTrue(legacy.is_dir())
+
+    def test_an_interrupted_trim_is_finished(self):
+        legacy = self._legacy_review("review-legacy")
+        os.rename(legacy / "mathlib", legacy / "mathlib.retention-deleting")
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], retention.fresh_report(), trim=retention.ReviewTrim(8))
+        self.assertFalse((legacy / "mathlib.retention-deleting").exists())
+        self.assert_trimmed(legacy)
+
+    def test_a_failed_trim_is_not_counted(self):
+        legacy = self._legacy_review("review-legacy")
+        report = retention.fresh_report()
+        with (
+            patch.object(live_use, "process_references", return_value=[]),
+            patch.object(shared_mathlib, "remove_tree", side_effect=OSError("busy")),
+        ):
+            retention.collect_review_scratches([self.cfg], report, trim=retention.ReviewTrim(8))
+        self.assertTrue((legacy / "mathlib.retention-deleting").exists())
+        self.assertNotIn("abandoned_review_work", report)
+        self.assertTrue(report["errors"])
+
+    def test_unreconcilable_review_inputs_referenced_by_a_process_are_kept(self):
+        legacy = self._legacy_review("review-legacy")
+        inventory = [("4242", None, "4242", [str(legacy / "mathlib/Sub/Input.lean")])]
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=inventory):
+            retention.collect_review_scratches([self.cfg], report, trim=retention.ReviewTrim(8))
+        self.assert_trimmed(legacy, False)
+        self.assertNotIn("abandoned_review_work", report)
+
+    def test_unreconcilable_review_inputs_go_a_few_per_command_oldest_first(self):
+        works = [self._legacy_review(f"review-{age}", age_days=age) for age in (30, 10, 20)]
+        ordinary = self.cfg.state / "review-work/review-ordinary"
+        ordinary.mkdir()
+        atomic_json(ordinary / "owner.json", dict(finished=True))
+        report = retention.fresh_report()
+        trim = retention.ReviewTrim(2)
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], report, trim=trim)
+        self.assertFalse(ordinary.exists(), "ordinary scratch is not limited")
+        for work, trimmed in zip(works, (True, False, True), strict=True):
+            self.assert_trimmed(work, trimmed)
+        self.assertEqual(report["abandoned_review_work"], 2)
+        self.assertIn(f"{works[1]}: unreconcilable review inputs, deferred to a later run", report["protected"])
+        # The allowance is the command's: a second root swept by the same command gets nothing.
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], retention.fresh_report(), trim=trim)
+        self.assert_trimmed(works[1], False)
+        # The time slice and the run's deadline also end trimming.
+        for kwargs in (
+            dict(trim=retention.ReviewTrim(2, seconds=-1.0)),
+            dict(trim=retention.ReviewTrim(2), deadline=0),
+        ):
+            with patch.object(live_use, "process_references", return_value=[]):
+                retention.collect_review_scratches([self.cfg], retention.fresh_report(), **kwargs)
+            self.assert_trimmed(works[1], False)
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], retention.fresh_report(), trim=retention.ReviewTrim(2))
+        self.assert_trimmed(works[1])
+
+    def test_abandoned_review_limit(self):
+        self.assertEqual(retention.abandoned_review_limit({}), retention.ABANDONED_REVIEW_PER_RUN)
+        self.assertEqual(retention.abandoned_review_limit({"TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN": "0"}), 0)
+        self.assertEqual(retention.abandoned_review_limit({"TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN": "3"}), 3)
+        for bad in ("-1", "many"):
+            self.assertEqual(
+                retention.abandoned_review_limit({"TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN": bad}),
+                retention.ABANDONED_REVIEW_PER_RUN,
+            )
+        self.assertIn("TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN", retention.COLLECTOR_ENV)
+
     def test_review_scratch_inventory_postdates_selection_and_expires(self):
         with patch.object(live_use, "process_references", side_effect=[[], [], []]) as scan:
             references = retention.ProcessReferences(max_age=30)
