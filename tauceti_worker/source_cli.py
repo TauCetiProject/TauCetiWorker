@@ -140,7 +140,16 @@ def list_command(command, source):
     if (options.get("repo") or os.environ.get("GH_REPO")) not in (source.repo, source.repository.url, host_repo):
         return None
     fields, state, limit = options["json"].split(","), options.get("state", "open"), int(options.get("limit", "30"))
-    if state == "open" and set(fields) <= set(source.inventory_fields):
+    inventory = set(source.inventory_fields) if state == "open" else set()
+    # `url` follows from the number (as Tools derives it), so a current shared inventory answers it
+    # beside fields only the inventory holds, as agents often ask, instead of a native listing of
+    # its own. Such a request never refreshes the inventory: a bounded `--limit 30` would then page
+    # every open PR. Fields the issue index answers keep that cheaper read.
+    derived = (
+        state == "open" and "url" in fields and set(fields) <= {*inventory, "url"} and not set(fields) <= INDEX_FIELDS
+    )
+    if state == "open" and set(fields) <= inventory or derived:
+        from . import github_transport as transport
         from .source_survey import discovery_inventory
 
         source.shared_inventory = True
@@ -148,7 +157,11 @@ def list_command(command, source):
         # gh's newest-first order: only imported PRs can be created out of number order, and the
         # native listing of every open PR showed none (21 Nov: no inversion among 1,272).
         fallback = {}
-        rows = discovery_inventory(source, fallback=fallback)
+        try:
+            with transport.read_context(cache_only=derived):
+                rows = discovery_inventory(source, fallback=fallback)
+        except transport.CacheOnlyMiss:
+            return None  # Tools lists these fields natively, as before
         if rows is None:
             raise ForgeError("Forgejo open inventory unavailable")
         if "age" in fallback:
@@ -160,6 +173,8 @@ def list_command(command, source):
                 file=sys.stderr,
             )
             raise ForgeError("Forgejo open inventory is a fallback copy")
+        if "url" in fields:
+            rows = [{**row, "url": source.repository.pull_url(row["number"])} for row in rows]
     elif state in ("open", "closed", "merged", "all") and set(fields) <= INDEX_FIELDS:
         from urllib.parse import urlencode
 

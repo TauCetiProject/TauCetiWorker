@@ -471,6 +471,35 @@ class Sources(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(self.source.open_prs.call_count, 1, "agents share the host's listing")
 
+    def test_agent_open_listing_with_urls_is_the_shared_survey_inventory(self):
+        self.source.shared_inventory = False
+        self.source.cache_namespace = "e" * 64
+        self.source.inventory_fields = tuple(self.row())
+        self.source.open_prs.return_value = [self.row(3), self.row(2)]
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared")):
+            # The shape agents ask for most often after the plain one: `url` is not a listed field,
+            # and without it these went to a native listing of their own, uncached, with diff stats.
+            listing = ["pr", "list", "-R", "one/project", "--limit", "30", "--json", "number,headRefName,url"]
+            output, run = self.run_cli(listing)
+            self.assertEqual(output, "")
+            run.assert_called_once()
+            self.source.open_prs.assert_not_called()  # a bounded request never refreshes the inventory
+            self.run_cli(["pr", "list", "-R", "one/project", "--json", "number"])  # a survey or agent lists
+            self.assertEqual(self.source.open_prs.call_count, 1)
+            output, run = self.run_cli(listing)
+        self.assertEqual(
+            json.loads(output),
+            [dict(number=n, headRefName="proposal", url=self.repo.pull_url(n)) for n in (3, 2)],
+        )
+        run.assert_not_called()
+        self.assertEqual(self.source.open_prs.call_count, 1, "agents share the host's listing")
+        # Fields the issue index holds keep that cheaper read, url or not.
+        self.source.api.pages.return_value = iter([[dict(number=5, title="T", pull_request=dict(merged=False))]])
+        output, _ = self.run_cli(["pr", "list", "-R", "one/project", "--json", "url", "-L", "1"])
+        self.assertEqual(json.loads(output), [dict(url=self.repo.pull_url(5))])
+        self.source.api.pages.assert_called_once()
+        self.assertEqual(self.source.open_prs.call_count, 1)
+
     def test_agent_open_listing_refuses_a_fallback_copy(self):
         import time
 
