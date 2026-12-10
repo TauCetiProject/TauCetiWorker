@@ -1137,6 +1137,74 @@ ci="one/project"
         result = self.outage_round(github=down, forgejo=native, new_pr_forge="forgejo")
         self.assertEqual(result, (0, [("forgejo", ["review"])]))
 
+    def test_native_round_activates_its_source_only_on_demand_and_for_the_whole_round(self):
+        import contextlib
+
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts, _activate_source, _native_forge
+
+        native = Survey(worker_id="test")
+        native.kind("fix").actionable.append(Candidate(2, "b" * 40))
+        worker = SimpleNamespace(cfg=self.cfg, gh=self.source)
+        events = []
+
+        @contextlib.contextmanager
+        def activate(source, cfg):
+            events.append("enter")
+            yield
+            events.append("exit")
+
+        def execute(w, opts, prepared_survey):
+            events.append(_native_forge(w))
+            if not prepared_survey.kind("fix").actionable[0].pr % 2:
+                _activate_source(w)
+                _activate_source(w)
+            events.append("work")
+            return 0
+
+        options = RoundOpts(only=["fix"], agent="auto", work_model="auto", sandbox_host=True, dry_run=False)
+        with (
+            patch(
+                "tauceti_worker.multi_source.collect",
+                return_value=[
+                    ("github", SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project")), Survey("test")),
+                    ("forgejo", worker, native),
+                ],
+            ),
+            patch("tauceti_worker.multi_source.activate", side_effect=activate),
+            patch("tauceti_worker.work_units.run_round", side_effect=execute),
+        ):
+            self.assertEqual(run_round(None, options, use_fleet_focus=False), 0)
+            self.assertEqual(events, ["git.example.org", "enter", "work", "exit"])
+            self.assertIsNone(worker.source_activation, "the deferral ends with the round")
+            events.clear()
+            native.kind("fix").actionable[0] = Candidate(3, "c" * 40)
+            self.assertEqual(run_round(None, options, use_fleet_focus=False), 0)
+        self.assertEqual(events, ["git.example.org", "work"], "a round that needs no source never activates it")
+
+    def test_native_authoring_activation_outage_falls_back_like_a_failed_tier(self):
+        # The native PR tiers may all be declined on host records without activating the source,
+        # so authoring's activation can be the first to find the source down.
+        from tauceti_worker.config import ClaimCollision, SourceUnavailable
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import NoEligibleWork, RoundOpts
+
+        worker = SimpleNamespace(cfg=self.cfg, gh=self.source)
+        github = SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project"))
+        observations = [("github", github, Survey("test")), ("forgejo", worker, Survey("test"))]
+        options = RoundOpts(only=["roadmap"], agent="auto", work_model="auto", sandbox_host=True, dry_run=False)
+        with (
+            patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": "forgejo"}),
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.account_pressure.count_account", return_value={"github": 0, "forgejo": 0}),
+            patch("tauceti_worker.multi_source.activate", side_effect=SourceUnavailable("down")) as activate,
+            patch("tauceti_worker.work_units.run_round", return_value=0) as execute,
+        ):
+            with self.assertRaises((ClaimCollision, NoEligibleWork)):
+                run_round(None, options, use_fleet_focus=False)
+        activate.assert_called_once()
+        execute.assert_not_called()
+
     def test_partial_inventory_waits_instead_of_authoring(self):
         # Open Forgejo PRs' targets are unknown, so new GitHub authoring could duplicate them.
         from tauceti_worker.config import SharedStateUnavailable

@@ -237,17 +237,29 @@ def _apply_build_affinity(w, sv, opts) -> None:
             )
 
 
-def _native_forge() -> str | None:
-    """The host name of the native forge the round is working on, None on GitHub."""
+def _native_forge(w=None) -> str | None:
+    """The host name of the native forge the round is working on, None on GitHub. With `w`, also a
+    native source whose activation is still deferred (_activate_source)."""
     from .worker_sources import current
 
     source = current()
+    if source is None:
+        source = getattr(getattr(w, "source_activation", None), "source", None)
     if source is None:
         return None
     try:
         return urlsplit(source.repository.forge.url).hostname or None
     except (AttributeError, TypeError, ValueError):
         return None
+
+
+def _activate_source(w) -> bool:
+    """Activate the round's native source if multi_source deferred it, before the first step that
+    needs it: a request to the forge, the source's Git credentials or its actor. The host-local
+    checks that turn most candidates down come before, and cost the forge nothing. True when this
+    call activated it."""
+    pending = getattr(w, "source_activation", None)
+    return pending.ensure() if pending is not None else False
 
 
 def _claim_scope(w) -> str:
@@ -920,7 +932,12 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             for c in sv.reviewable.actionable
         )
         reviewer = ""
-        if affinity_present:
+        # A native source's publisher is its actor, which its prepared survey already read; asking
+        # review_publisher would activate a deferred source before the host-local checks below.
+        native_actor = getattr(sv, "source_actor", None) if getattr(w, "source_activation", None) else None
+        if affinity_present and native_actor is not None:
+            reviewer = native_actor.qualified_id
+        elif affinity_present:
             try:
                 reviewer = review_publisher()
             except Die as exc:
@@ -969,6 +986,22 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
     review_pause = None  # the last pause state logged this round, so it is logged once
     lease_backoff_logged = False  # likewise for a forge's review lease back-off
+
+    def lease_held(stage):
+        # A lease timeout on this forge pauses its leases host-wide, a peer may be probing the
+        # forge after a pause, and the host runs only a few lease attempts on it at once
+        # (forge_lease_backoff). Reviews and branch-writing work both lease on the forge: skip
+        # them before the claim read and fresh PR reads below, which are themselves requests to
+        # the forge. Counted as a collision, so the round goes on to other work or a short nap.
+        nonlocal lease_backoff_logged
+        if not (stage == "review" or stage in BRANCH_LEASE_STAGES) or opts.dry_run:
+            return False
+        held = (forge := _native_forge(w)) and forge_lease_backoff.blocked(forge)
+        if held and not lease_backoff_logged:
+            log(f"  {stage}: {held}; selecting other work")
+            lease_backoff_logged = True
+        return bool(held)
+
     for stage, c in cascade(
         sv,
         stages,
@@ -1011,19 +1044,9 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             claim_collision = True
             declined.append((stage, c.pr))
             continue
-        if (stage == "review" or stage in BRANCH_LEASE_STAGES) and not opts.dry_run and (forge := _native_forge()):
-            # A lease timeout on this forge pauses its leases host-wide, a peer may be probing the
-            # forge after a pause, and the host runs only a few lease attempts on it at once
-            # (forge_lease_backoff). Reviews and branch-writing work both lease on the forge: skip
-            # them before the claim read and fresh PR reads below, which are themselves requests to
-            # the forge. Counted as a collision, so the round goes on to other work or a short nap.
-            held = forge_lease_backoff.blocked(forge)
-            if held:
-                if not lease_backoff_logged:
-                    log(f"  {stage}: {held}; selecting other work")
-                    lease_backoff_logged = True
-                claim_collision = True
-                continue
+        if lease_held(stage):
+            claim_collision = True
+            continue
         if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
             # Settle a host-wide pause before the claim read below: that read is a GitHub Git
             # request, and a paused host would otherwise make one per review candidate per round.
@@ -1037,6 +1060,11 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
                 review_pause = why
                 claim_collision = True
                 continue
+        if _activate_source(w) and lease_held(stage):
+            # Activating took two requests to the forge, during which a peer may have paused or
+            # filled its leases.
+            claim_collision = True
+            continue
         if stage == "review" and not opts.dry_run and _review_claimed_elsewhere(w, c):
             log(f"Global PR work: review #{c.pr} claimed by a peer — skipping before fresh PR reads")
             claim_collision = True
@@ -1129,6 +1157,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         # An umbrella round authors in its drawn member; under a target list the list chooses.
         umbrella = getattr(sv, "umbrella", None)
         area = umbrella.area if umbrella is not None and umbrella.area else sv.roadmap_only
+        _activate_source(w)
         rc = dispatch("roadmap", w, sv, Candidate(0, "", area), opts)
         if rc is not None:
             return rc

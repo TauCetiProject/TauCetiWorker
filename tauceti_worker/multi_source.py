@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import random
 
@@ -185,6 +186,36 @@ def _focus_slot(w, opts) -> bool:
         and roadmap_targets() is None
         and roadmap_focus(wid, draw=False)  # round_scope makes the fractional slot's draw
     )
+
+
+class _DeferredActivation:
+    """`activate(worker.gh, worker.cfg)`, entered by the first `ensure()` and exited with the round."""
+
+    def __init__(self, worker):
+        self.worker, self.source = worker, worker.gh
+        self._stack = contextlib.ExitStack()
+        self._active = False
+
+    def ensure(self):
+        """True when this call activated the source."""
+        if self._active:
+            return False
+        self._stack.enter_context(activate(self.worker.gh, self.worker.cfg))
+        self._active = True
+        return True
+
+
+@contextlib.contextmanager
+def deferred_activation(worker):
+    """Run a native source's round with its activation deferred to work_units._activate_source."""
+    pending = _DeferredActivation(worker)
+    previous = getattr(worker, "source_activation", None)
+    worker.source_activation = pending
+    try:
+        with pending._stack:
+            yield pending
+    finally:
+        worker.source_activation = previous
 
 
 def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
@@ -374,7 +405,10 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
         try:
             if name == "github":
                 return ordinary_round(worker, selected, prepared_survey=result)
-            with activate(worker.gh, worker.cfg):
+            # Activated only once a candidate passes the round's own host-local checks: most native
+            # tiers end there (leases backing off, peers' claims), and activating reads the binding
+            # and the live profile from the forge for every worker of a host at once.
+            with deferred_activation(worker):
                 return ordinary_round(worker, selected, prepared_survey=result)
         except (ClaimCollision, GitHubUnavailable, SourceUnavailable, NoEligibleWork, ForgeError) as error:
             if isinstance(error, GitHubUnavailable):
@@ -419,7 +453,16 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
             selected = dataclasses.replace(opts, only=["roadmap"])
             if name == "github":
                 return ordinary_round(worker, selected, prepared_survey=result)
-            with activate(worker.gh, worker.cfg):
+            with contextlib.ExitStack() as stack:
+                try:
+                    stack.enter_context(activate(worker.gh, worker.cfg))
+                except (SourceUnavailable, ForgeError) as error:
+                    # The source's PR tiers may all have been declined on host records before
+                    # activating it, so this can be its first activation: an outage found here
+                    # leaves the fallbacks below as a failed tier would.
+                    log(f"{name}: selected work deferred ({type(error).__name__}); checking the other source")
+                    execution_failed.add(name)
+                    continue
                 return ordinary_round(worker, selected, prepared_survey=result)
     if (
         use_fleet_focus
