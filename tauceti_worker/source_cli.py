@@ -34,7 +34,7 @@ def execute(args, source, *, cwd=None):
     )
 
 
-def load_source(*, shared_check=False):
+def load_source():
     from tauceti_tools.ci_candidate import RepositoryIdentity
     from tauceti_tools.forge import Forgejo
     from tauceti_tools.git_credentials import read_private_token
@@ -47,50 +47,34 @@ def load_source(*, shared_check=False):
     path = Path(os.environ["TAUCETI_FORGEJO_TOKEN_FILE"])
     token = read_private_token(path)
     source = ForgejoWorkerSource(identity, Forgejo(identity.repository.forge, token=token), token_file=path)
+    # Live on every call: it proves the token still reads this exact repository (native ID,
+    # not archived), so a revoked token or a reused name fails before any read or write.
+    source.validate_binding()
     expected = os.environ.get("TAUCETI_FORGEJO_USER_ID")
-    if shared_check:
-        verify_binding(source, token, expected)
-    else:
-        check_binding(source, expected)
+    if expected is not None and verified_actor(source, token) != expected:
+        raise ValueError("Forgejo actor differs from the selected worker")
     return source
 
 
-# Commands answered live from Forgejo with the round's own token, and never from a shared cache,
-# so a revoked token or a lost repository fails there. Writes, listings (which the shared
-# inventory may answer), `gh api`, claims and review publication keep the live binding check.
-SHARED_CHECK_COMMANDS = frozenset(
-    {("pr", "view"), ("pr", "diff"), ("pr", "checks"), ("issue", "view"), ("repo", "view"), ("label", "list")}
-)
+ACTOR_TTL = 600  # Seconds a credential's Forgejo `/user` answer is shared on the host.
 
 
-def check_binding(source, expected):
-    source.validate_binding()
-    if expected is not None:
-        actor = source.authenticated_actor()
-        if actor is None or actor.principal.native_id != expected:
-            raise ValueError("Forgejo actor differs from the selected worker")
+def verified_actor(source, token):
+    """The credential's native actor ID, read from `GET /user` at most once per TTL per host.
 
-
-BINDING_TTL = 600  # Seconds a verified credential, repository and actor binding is shared on the host.
-
-
-def verify_binding(source, token, expected):
-    """Check the repository binding and the credential's actor, at most once per TTL per host.
-
-    Every agent `gh` call is a new process that used to repeat both reads (`GET /repos/...` and
-    `GET /user`), which made them the fleet's heaviest Forgejo routes. Only a successful check is
-    shared, keyed by the credential, the repository identity and the expected actor; a failure is
-    re-read by every caller. Only SHARED_CHECK_COMMANDS use it: they read Forgejo live with the
-    same token, so a revoked token is refused there, and none of them can write."""
+    Every agent `gh` call is a new process that used to repeat this read, one of the fleet's
+    heaviest Forgejo routes. A token's actor does not change, and the live binding check above
+    still proves the token works, so only a successful answer is shared, keyed by the forge and
+    token; a failure (None) is re-read by every caller."""
     from .github_transport import stable_read
 
     def fetch():
-        check_binding(source, expected)
-        return {"verified": True}
+        actor = source.authenticated_actor()
+        return None if actor is None else {"id": str(actor.principal.native_id)}
 
     credential = hashlib.sha256((source.repository.forge.url + "\0" + token).encode()).hexdigest()
-    key = ["forgejo_binding", source.identity.record(), expected]
-    stable_read(key, fetch, ttl=BINDING_TTL, identity=credential)
+    row = stable_read(["forgejo_actor", source.repository.forge.url], fetch, ttl=ACTOR_TTL, identity=credential)
+    return None if row is None else row["id"]
 
 
 def checkout(args, source):
@@ -289,10 +273,10 @@ def main(argv=None):
 
     args = list(sys.argv[1:] if argv is None else argv)
     try:
+        source = load_source()
         if args[:2] == ["pr", "checkout"]:
-            return checkout(args[2:], load_source())
+            return checkout(args[2:], source)
         command = parse_command(args)
-        source = load_source(shared_check=command.key in SHARED_CHECK_COMMANDS)
         if command.key == ("pr", "list"):
             result = list_command(command, source)
             if result is not None:

@@ -72,43 +72,24 @@ class Sources(unittest.TestCase):
             with self.assertRaises(OSError):
                 load_source()
 
-    def test_cli_binding_check_is_shared_on_the_host_and_never_caches_a_failure(self):
-        from tauceti_worker.source_cli import verify_binding
+    def test_cli_actor_is_shared_on_the_host_but_the_binding_is_always_live(self):
+        from tauceti_worker.source_cli import verified_actor
 
-        actor = Mock(principal=Mock(native_id="3"))
-        self.source.authenticated_actor = Mock(return_value=actor)
-        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared")):
+        self.source.authenticated_actor = Mock(return_value=Mock(principal=Mock(native_id=3)))
+        with patch.dict(
+            os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared"), TAUCETI_GITHUB_CACHE_BYPASS="0"
+        ):
             os.environ.pop("GH_TOKEN", None)
             os.environ.pop("GITHUB_TOKEN", None)
-            verify_binding(self.source, "token-a", "3")
-            verify_binding(self.source, "token-a", "3")
-            self.assertEqual(self.source.validate_binding.call_count, 1, "a second agent call reuses the check")
-            self.assertEqual(self.source.authenticated_actor.call_count, 1)
-            verify_binding(self.source, "token-b", "3")
-            self.assertEqual(self.source.validate_binding.call_count, 2, "another credential checks for itself")
-            with self.assertRaises(ValueError):
-                verify_binding(self.source, "token-a", "4")
-            self.assertEqual(self.source.validate_binding.call_count, 3, "another expected actor checks for itself")
-            with self.assertRaises(ValueError):
-                verify_binding(self.source, "token-a", "4")
-            self.assertEqual(self.source.validate_binding.call_count, 4, "a failed check is never shared")
-
-    def test_only_live_read_commands_share_the_binding_check(self):
-        from tauceti_worker.source_cli import main
-
-        with (
-            patch("tauceti_worker.source_cli.load_source", return_value=self.source) as load,
-            patch.dict(os.environ, TAUCETI_SOURCE_GH_CONF="/fixture/project.toml"),
-            patch("tauceti_tools.forge_cli.run", return_value=0),
-        ):
-            main(["pr", "view", "5", "--json", "title"])
-            self.assertEqual(load.call_args.kwargs, {"shared_check": True})
-            main(["pr", "comment", "5", "--body", "x"])
-            self.assertEqual(load.call_args.kwargs, {"shared_check": False}, "a write checks live")
-            main(["pr", "list", "--json", "number"])
-            self.assertEqual(load.call_args.kwargs, {"shared_check": False}, "a listing may be served from cache")
-            main(["api", "repos/one/project/pulls/5"])
-            self.assertEqual(load.call_args.kwargs, {"shared_check": False})
+            self.assertEqual(verified_actor(self.source, "token-a"), "3")
+            self.assertEqual(verified_actor(self.source, "token-a"), "3")
+            self.assertEqual(self.source.authenticated_actor.call_count, 1, "a second agent call reuses the answer")
+            verified_actor(self.source, "token-b")
+            self.assertEqual(self.source.authenticated_actor.call_count, 2, "another credential reads for itself")
+            self.source.authenticated_actor.return_value = None
+            self.assertIsNone(verified_actor(self.source, "token-c"))
+            self.assertIsNone(verified_actor(self.source, "token-c"))
+            self.assertEqual(self.source.authenticated_actor.call_count, 4, "a failed read is never shared")
 
     def test_native_branch_leases_use_the_shared_lease_repository(self):
         from tauceti_tools import claims
