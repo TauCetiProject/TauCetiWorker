@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -46,13 +47,34 @@ def load_source():
     path = Path(os.environ["TAUCETI_FORGEJO_TOKEN_FILE"])
     token = read_private_token(path)
     source = ForgejoWorkerSource(identity, Forgejo(identity.repository.forge, token=token), token_file=path)
-    source.validate_binding()
-    expected = os.environ.get("TAUCETI_FORGEJO_USER_ID")
-    if expected is not None:
-        actor = source.authenticated_actor()
-        if actor is None or actor.principal.native_id != expected:
-            raise ValueError("Forgejo actor differs from the selected worker")
+    verify_binding(source, token, os.environ.get("TAUCETI_FORGEJO_USER_ID"))
     return source
+
+
+BINDING_TTL = 600  # Seconds a verified credential, repository and actor binding is shared on the host.
+
+
+def verify_binding(source, token, expected):
+    """Check the repository binding and the credential's actor, at most once per TTL per host.
+
+    Every agent `gh` call is a new process that used to repeat both reads (`GET /repos/...` and
+    `GET /user`), which made them the fleet's heaviest Forgejo routes. Only a successful check is
+    shared, keyed by the credential, the repository identity and the expected actor; a failure is
+    re-read by every caller. The server still enforces the token's permissions on every write, so
+    an archived repository or a revoked token is refused there even inside the TTL."""
+    from .github_transport import stable_read
+
+    def fetch():
+        source.validate_binding()
+        if expected is not None:
+            actor = source.authenticated_actor()
+            if actor is None or actor.principal.native_id != expected:
+                raise ValueError("Forgejo actor differs from the selected worker")
+        return {"verified": True}
+
+    credential = hashlib.sha256((source.repository.forge.url + "\0" + token).encode()).hexdigest()
+    key = ["forgejo_binding", source.identity.record(), expected]
+    stable_read(key, fetch, ttl=BINDING_TTL, identity=credential)
 
 
 def checkout(args, source):
