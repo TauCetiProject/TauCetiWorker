@@ -63,9 +63,9 @@ def verified_actor(source, token):
     """The credential's native actor ID, read from `GET /user` at most once per TTL per host.
 
     Every agent `gh` call is a new process that used to repeat this read, one of the fleet's
-    heaviest Forgejo routes. A token's actor does not change, and the live binding check above
-    still proves the token works, so only a successful answer is shared, keyed by the forge and
-    token; a failure (None) is re-read by every caller."""
+    heaviest Forgejo routes. A token's actor does not change, and the live binding check in
+    load_source still proves the token works, so only a successful answer is shared, keyed by
+    the forge and token; a failure (None) is re-read by every caller."""
     from .github_transport import stable_read
 
     def fetch():
@@ -74,6 +74,11 @@ def verified_actor(source, token):
 
     credential = hashlib.sha256((source.repository.forge.url + "\0" + token).encode()).hexdigest()
     row = stable_read(["forgejo_actor", source.repository.forge.url], fetch, ttl=ACTOR_TTL, identity=credential)
+    if row is None:
+        return None
+    if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].isdecimal():
+        return row["id"]
+    row = fetch()  # A malformed shared entry never decides; read live instead.
     return None if row is None else row["id"]
 
 

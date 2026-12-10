@@ -91,6 +91,41 @@ class Sources(unittest.TestCase):
             self.assertIsNone(verified_actor(self.source, "token-c"))
             self.assertEqual(self.source.authenticated_actor.call_count, 4, "a failed read is never shared")
 
+    def test_cli_load_checks_the_binding_live_even_with_the_actor_cached(self):
+        from tauceti_tools.forge import ForgeError
+
+        from tauceti_worker.source_cli import load_source
+
+        credential = self.root / "worker-token"
+        credential.write_text("private-test-token\n")
+        credential.chmod(0o600)
+        self.source.authenticated_actor = Mock(return_value=Mock(principal=Mock(native_id="3")))
+        environment = dict(
+            TAUCETI_SOURCE_BINDING=json.dumps(self.identity.record()),
+            TAUCETI_FORGEJO_ORIGIN=self.repo.forge.url,
+            TAUCETI_FORGEJO_TOKEN_FILE=str(credential),
+            TAUCETI_FORGEJO_USER_ID="3",
+            TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared"),
+            TAUCETI_GITHUB_CACHE_BYPASS="0",
+            GH_TOKEN="unrelated-github-token",
+        )
+        with (
+            patch.dict(os.environ, environment),
+            patch("tauceti_worker.forgejo_worker.ForgejoWorkerSource", return_value=self.source),
+            patch("tauceti_tools.forge.Forgejo"),
+        ):
+            load_source()
+            load_source()
+            self.assertEqual(self.source.validate_binding.call_count, 2, "the binding is checked on every call")
+            self.assertEqual(self.source.authenticated_actor.call_count, 1, "the actor is shared")
+            self.source.validate_binding.side_effect = ForgeError("401")
+            with self.assertRaises(ForgeError):
+                load_source()
+            self.source.validate_binding.side_effect = None
+            os.environ["TAUCETI_FORGEJO_USER_ID"] = "4"
+            with self.assertRaises(ValueError):
+                load_source()
+
     def test_native_branch_leases_use_the_shared_lease_repository(self):
         from tauceti_tools import claims
 
