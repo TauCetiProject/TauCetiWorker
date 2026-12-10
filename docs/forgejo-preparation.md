@@ -242,10 +242,16 @@ current state must force a source read.
 
 ## Qualified actor and repository ACL reads
 
-The direct source's `authenticated_actor()` reads the native authenticated user;
-`repository_access()` reads that actor and the selected repository's native user
-ACL. Both bypass cache lookup, storage and coalescing on every call. PR-content
-invalidation does not interrupt these independent identity reads. Denied, malformed, imported
+The direct source's `authenticated_actor()` reads the native authenticated user.
+A token belongs to one user for its life and Forgejo never reuses a user ID, so a
+successful answer is shared by every process on the host for `ACTOR_TTL` (600 s),
+keyed by a hash of the origin and token: another or rotated token reads for itself,
+failures are never stored and a malformed stored entry is read again live. Its
+display login can be up to that old; `authenticated_actor(live=True)` reads afresh
+for a caller that acts on the login, such as the fork lookup. `repository_access()`
+reads that actor and the selected repository's native user ACL, bypassing cache
+lookup, storage and coalescing on every call. PR-content invalidation does not
+interrupt these independent identity reads. Denied, malformed, imported
 or missing identities remain unavailable and never fall back to a GitHub account.
 Only the native ID and display login are retained from the user profile.
 Token-based actor reads require `read:user`; repository ACL reads also require
