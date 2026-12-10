@@ -316,6 +316,14 @@ moves no update time, such as mergeability after `main` moves, within one pass o
 pages (about 26 refreshes); at the end of a pass, PRs the issue index no longer lists as
 open are dropped. A refresh reads about four pages where a full listing reads 27.
 
+A busy Forgejo can take more than 30 seconds, the client's default, to render one 50-PR page
+of the pull listing, so the open-PR listing's pull requests may take 120 seconds each (its
+issue index reads keep 30), and one listing or refresh, retries and any full listing after a
+failed refresh included, ends after 40 minutes: enough for a full listing of 1,300 PRs at a
+minute a page. Only the refreshing worker waits that long. A survey waits at most 60 seconds
+for another worker's refresh; past that it uses the last good listing for discovery (not for
+authoring) or, without one, waits a round.
+
 A round's agent answers `gh pr list --json ...` from the same shared listing when it asks
 for open PRs and only fields the listing holds. Other states (or other fields) come from
 the issue index, which Forgejo serves without per-PR git work; there `merged` includes PRs

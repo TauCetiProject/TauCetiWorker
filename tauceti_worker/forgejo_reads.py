@@ -299,6 +299,15 @@ class _ProjectionAPI:
 
 
 LISTING_PAGE_ATTEMPTS = 3
+# How long one request of the open-PR listing may take. A loaded Forgejo answers a 50-PR page in
+# 12 to 30 s and often more (10 Dec 2026: the update-ordered page, without diff stats, ended at the
+# client's 30 s default in 343 of 416 requests, with the host's load average at 20 to 35), so the
+# client default failed almost every listing, three attempts at a time.
+LISTING_TIMEOUT = 120
+# How long one open-PR listing, with its retries, may take in all: a full listing of 1,300 open
+# PRs (27 requests) at 60 s a page, with room for retries. Only the worker refreshing holds the
+# host's listing lock that long; the others wait DISCOVERY_LOCK_WAIT and then go on without it.
+LISTING_BUDGET = 2400
 # Updates committed while a listing pages, and the issue index's lag behind the database.
 RECENT_MARGIN_SECONDS = 120
 
@@ -343,12 +352,29 @@ def _resume(rows, since, started):
     return resume if since is None else max(since, resume)
 
 
-def _page_retrying(api, *, attempts=LISTING_PAGE_ATTEMPTS, sleep=time.sleep):
+def _now():
+    return time.monotonic()
+
+
+def listing_deadline():
+    """When an open-PR listing started now must end (see LISTING_BUDGET)."""
+    return _now() + LISTING_BUDGET
+
+
+def _page_retrying(api, *, attempts=LISTING_PAGE_ATTEMPTS, sleep=time.sleep, timeout=None, deadline=None):
     """A view of a native client whose GET requests retry transient failures, page by page.
 
     A listing spans many pages; one 5xx or dropped connection should cost that page another
     request, not the whole listing (and every survey waiting on it). Malformed responses, client
     errors and every non-GET request keep their single attempt. Other clients are returned as is.
+
+    With `timeout`, each pull listing request (`repos/{owner}/{repo}/pulls`) may take that many
+    seconds when the client's own timeout is shorter; other requests keep the client's. With
+    `deadline`, a `_now()` time, every request's timeout is cut to the time left; no request,
+    retry or backoff starts that would end after it; and a response that ends after it fails.
+    The socket timeout bounds each wait for data, not a whole response, so a server that keeps
+    sending can carry one request past the deadline; that request then fails as out of time.
+    Running out of time is a status 0 error: an unavailable server. The client keeps its timeout.
     """
     import copy
 
@@ -357,19 +383,42 @@ def _page_retrying(api, *, attempts=LISTING_PAGE_ATTEMPTS, sleep=time.sleep):
     if not isinstance(api, Forgejo):
         return api
     view = copy.copy(api)
-    request = api.request
+
+    def out_of_time():
+        return ForgeError("Forgejo listing ran out of time")
+
+    def client(method, path):
+        limit = api.timeout
+        if timeout and method.upper() == "GET" and _PULL_LISTING.fullmatch(urlsplit(path).path):
+            limit = max(limit, timeout)
+        if deadline is not None:
+            limit = min(limit, deadline - _now())
+            if limit <= 0:
+                raise out_of_time()
+        if limit == api.timeout:
+            return api
+        bounded = copy.copy(api)
+        bounded.timeout = limit
+        return bounded
 
     def retrying(method, path, *args, **kwargs):
         for attempt in range(attempts):
+            bounded = client(method, path)
             try:
-                return request(method, path, *args, **kwargs)
+                value = bounded.request(method, path, *args, **kwargs)
             except Incomplete:
                 raise
             except ForgeError as error:
                 transient = error.status in (0, 408, 429) or error.status >= 500
                 if method.upper() != "GET" or not transient or attempt == attempts - 1:
                     raise
+                if deadline is not None and _now() + 2**attempt >= deadline:
+                    raise out_of_time() from None
                 sleep(2**attempt)
+                continue
+            if deadline is not None and _now() > deadline:
+                raise out_of_time()
+            return value
 
     view.request = retrying
     return view
@@ -713,17 +762,22 @@ class ForgejoReadSource:
         """The reader for a pull listing projecting `fields`: without diff stats unless they are read."""
         return self.reader if needs_stat(fields) else self._listing_reader(without_listing_stat(self.api))
 
-    def open_prs(self, *, fresh=False):
+    def open_prs(self, *, fresh=False, deadline=None):
         """Complete bounded open inventory, excluding unverified CI observations.
 
         Exhaust native pagination. No per-PR history, status or diff hydration is
         needed. Concurrent changes can still move rows between pages; this is a
-        short-lived discovery observation, not a source snapshot or merge proof.
+        short-lived discovery observation, not a source snapshot or merge proof. The listing
+        ends by `deadline` (see listing_deadline), by default LISTING_BUDGET from now.
         """
         fields = list(self.inventory_fields)
 
         def fetch():
-            api = without_listing_stat(_page_retrying(self.api))
+            api = without_listing_stat(
+                _page_retrying(
+                    self.api, timeout=LISTING_TIMEOUT, deadline=listing_deadline() if deadline is None else deadline
+                )
+            )
             return self._listing_reader(api).pulls(self.repository, fields, state="open")
 
         return self._read("open_prs", [], fetch, fresh=fresh)
@@ -738,12 +792,13 @@ class ForgejoReadSource:
         the creation-ordered listing, a different page each time, so a change that moves no update
         time (mergeability after the base branch moves) is seen once the pages come round. When
         they do, open PRs missing from the issue index are dropped too. A refresh that fails for
-        any reason but an unavailable server lists in full instead. None when unavailable.
+        any reason but an unavailable server lists in full instead, by the same deadline: the
+        whole call ends LISTING_BUDGET after it starts. None when unavailable.
         """
-        started = time.time()
+        started, deadline = time.time(), listing_deadline()
 
         def full():
-            rows = self.open_prs(fresh=True)
+            rows = self.open_prs(fresh=True, deadline=deadline)
             return None if rows is None else {"rows": rows, "since": _resume(rows, None, started), "sweep": 1}
 
         try:
@@ -766,7 +821,7 @@ class ForgejoReadSource:
 
             from tauceti_tools.forge import Incomplete
 
-            api = _page_retrying(self.api)
+            api = _page_retrying(self.api, timeout=LISTING_TIMEOUT, deadline=deadline)
             reader = self._listing_reader(without_listing_stat(api))
 
             def issue_numbers(state, **query):
