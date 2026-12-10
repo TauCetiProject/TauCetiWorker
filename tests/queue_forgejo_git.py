@@ -445,81 +445,111 @@ class SourceGit(unittest.TestCase):
             self.source.update_refs("team/Math", updates)
         self.assertEqual(present, dict(updates[:10]))
 
-    def _retention(self, updates, push, listings=None):
-        """Run `update_refs` with `push(index, specs)` standing in for each push and `listings`
-        (callables or `None` for the real state) answering the remote reads in order."""
-        present, pushes, reads = {}, [], []
-        self.pushes = pushes
+    PREFIX = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
+
+    def _updates(self, count):
+        return [(f"{self.PREFIX}/member-{i}", f"{i:040x}") for i in range(1, count + 1)]
+
+    def _retention(self, updates, outcomes, listings=(), *, continue_past_unknown=True, present=None):
+        """Run `update_refs` with push `outcomes` in order: "ok" (applied, acknowledged), "cut"
+        (applied, then the proxy's 504), "lost" (not applied, no status), "timeout" (the Git
+        transport timeout) or "reject" (a hook's definitive refusal). `listings` answer the remote
+        reads in order: `None` reads the real state, "fail" raises a 504, a dict overrides refs.
+        Records the push group sizes and the number of reads in `self.pushes` and `self.reads`."""
+        present = {} if present is None else present
+        self.pushes, self.reads = [], 0
         real = self.source._git
 
         def git(*args, **kwargs):
             if args[0] == "check-ref-format":
                 return real(*args, **kwargs)
-            if args[0] == "push":
-                specs = [spec.split(":", 1) for spec in args if ":refs/" in spec and not spec.startswith("--")]
-                pushes.append(len(specs))
-                push(len(pushes) - 1, specs, present)
-            return subprocess.CompletedProcess([], 0, b"commit\n" if args[0] == "cat-file" else b"", b"")
+            if args[0] != "push":
+                return subprocess.CompletedProcess([], 0, b"commit\n" if args[0] == "cat-file" else b"", b"")
+            specs = [spec.split(":", 1) for spec in args if ":refs/" in spec and not spec.startswith("--")]
+            outcome = outcomes[len(self.pushes)]
+            self.pushes.append(len(specs))
+            if outcome == "timeout":
+                raise AmbiguousWrite("source Git transport failed; reconcile before retrying publication")
+            if outcome in ("ok", "cut"):
+                present.update({ref: sha for sha, ref in specs})
+            if outcome == "ok":
+                lines = [f"*\t{sha}:{ref}\t[new branch]" for sha, ref in specs]
+                return subprocess.CompletedProcess([], 0, "\n".join(lines).encode(), b"")
+            if outcome == "reject":
+                lines = [f"!\t{sha}:{ref}\t[remote rejected] (pre-receive hook declined)" for sha, ref in specs]
+                return subprocess.CompletedProcess([], 1, "\n".join(lines).encode(), b"")
+            return subprocess.CompletedProcess([], 128, b"", b"error: RPC failed; HTTP 504")
 
         def refs(repo, wanted):
-            reads.append(len(reads))
-            answer = (listings or [])[len(reads) - 1] if listings and len(reads) <= len(listings) else None
-            if answer is not None:
-                return answer(wanted, present)
-            return {ref: present.get(ref) for ref in wanted}
+            answer = listings[self.reads] if self.reads < len(listings) else None
+            self.reads += 1
+            if answer == "fail":
+                raise ForgeError("Forgejo request failed: HTTP 504", status=504)
+            return {ref: (answer or {}).get(ref, present.get(ref)) for ref in wanted}
 
         with (
             patch.object(self.source, "_git", side_effect=git),
             patch.object(self.source, "_remote_refs", side_effect=refs),
         ):
-            self.source.update_refs("team/Math", updates)
-        return present, pushes, reads
-
-    @staticmethod
-    def _apply(specs, present):
-        for sha, ref in specs:
-            present[ref] = sha
+            self.source.update_refs("team/Math", updates, continue_past_unknown=continue_past_unknown)
+        return present
 
     def test_a_proxy_cut_retention_push_does_not_stop_the_later_groups(self):
-        # The front proxy answers 504 at 60 s while Forgejo still applies the push.
-        prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
-        updates = [(prefix + "/candidate", "c" * 40)] + [(f"{prefix}/member-{i}", f"{i:040x}") for i in range(1, 24)]
+        updates = self._updates(24)
+        self.assertEqual(self._retention(updates, ["cut", "ok", "ok"]), dict(updates))
+        self.assertEqual((self.pushes, self.reads), ([10, 10, 4], 2))
 
-        def push(index, specs, present):
-            self._apply(specs, present)
-            if index == 0:
-                raise AmbiguousWrite("source Git publication was refused or its outcome is uncertain")
+    def test_unknown_outcomes_that_are_not_consecutive_do_not_stop_the_pushes(self):
+        updates = self._updates(35)
+        self.assertEqual(self._retention(updates, ["cut", "ok", "cut", "ok"]), dict(updates))
+        self.assertEqual((self.pushes, self.reads), ([10, 10, 10, 5], 2))
 
-        present, pushes, _ = self._retention(updates, push)
-        self.assertEqual(pushes, [10, 10, 4])
-        self.assertEqual(present, dict(updates))
-
-    def test_consecutive_failed_retention_pushes_leave_the_rest_for_a_retry(self):
-        prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
-        updates = [(f"{prefix}/member-{i}", f"{i:040x}") for i in range(1, 36)]
-
-        def push(index, specs, present):
-            raise AmbiguousWrite("source Git publication was refused or its outcome is uncertain")
-
+    def test_consecutive_unknown_retention_pushes_leave_the_rest_for_a_retry(self):
         with self.assertRaisesRegex(AmbiguousWrite, "refused or its outcome is uncertain"):
-            self._retention(updates, push)
-        self.assertEqual(self.pushes, [10, 10])
+            self._retention(self._updates(35), ["lost", "timeout", "ok", "ok"])
+        self.assertEqual((self.pushes, self.reads), ([10, 10], 2))
+
+    def test_a_definitive_refusal_stops_the_later_pushes_and_is_reconciled(self):
+        updates = self._updates(23)
+        with self.assertRaisesRegex(AmbiguousWrite, "refused or its outcome is uncertain"):
+            self._retention(updates, ["reject", "ok", "ok"])
+        self.assertEqual((self.pushes, self.reads), ([10], 2))
+        # Refused because another controller already created the identical refs: reconciled.
+        self._retention(updates, ["reject"], [None, dict(updates)])
+        self.assertEqual((self.pushes, self.reads), ([10], 2))
+
+    def test_shared_outbox_retention_stops_at_the_first_unknown_outcome(self):
+        with self.assertRaisesRegex(AmbiguousWrite, "refused or its outcome is uncertain"):
+            self._retention(self._updates(24), ["cut", "ok", "ok"], continue_past_unknown=False)
+        self.assertEqual((self.pushes, self.reads), ([10], 2))
+        with self.assertRaisesRegex(AmbiguousWrite, "could not be reconciled"):
+            self._retention(self._updates(2), ["ok"], [None, "fail"], continue_past_unknown=False)
+        self.assertEqual((self.pushes, self.reads), ([2], 2))
+
+    def test_the_continuation_stops_when_its_time_budget_is_spent(self):
+        ticks = iter(range(0, 10_000, 100))
+        with (
+            patch("tauceti_queue.forgejo_git.time.monotonic", side_effect=lambda: next(ticks)),
+            self.assertRaisesRegex(AmbiguousWrite, "refused or its outcome is uncertain"),
+        ):
+            # The first cut starts the clock at 0; the checks before groups 2, 3 and 4 read 100,
+            # 200 and 300, and 300 is past the 240 s budget.
+            self._retention(self._updates(45), ["cut", "ok", "ok", "ok", "ok"])
+        self.assertEqual((self.pushes, self.reads), ([10, 10, 10], 2))
 
     def test_a_failed_read_after_complete_retention_pushes_is_read_again(self):
-        prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
-        updates = [(prefix + "/candidate", "c" * 40), (prefix + "/member-1", "d" * 40)]
-
-        def cut(wanted, present):
-            raise ForgeError("Forgejo request failed: HTTP 504", status=504)
-
-        present, pushes, reads = self._retention(
-            updates, lambda index, specs, present: self._apply(specs, present), [None, cut]
-        )
-        self.assertEqual((pushes, len(reads)), ([2], 3))
-        self.assertEqual(present, dict(updates))
-
+        updates = self._updates(2)
+        self.assertEqual(self._retention(updates, ["ok"], [None, "fail"]), dict(updates))
+        self.assertEqual((self.pushes, self.reads), ([2], 3))
         with self.assertRaisesRegex(AmbiguousWrite, "could not be reconciled"):
-            self._retention(updates, lambda index, specs, present: self._apply(specs, present), [None, cut, cut])
+            self._retention(updates, ["ok"], [None, "fail", "fail"])
+        self.assertEqual((self.pushes, self.reads), ([2], 3))
+
+    def test_a_complete_read_with_a_wrong_commit_is_not_read_again(self):
+        updates = self._updates(2)
+        with self.assertRaisesRegex(AmbiguousWrite, "could not be reconciled"):
+            self._retention(updates, ["ok"], [None, {updates[1][0]: "f" * 40}])
+        self.assertEqual((self.pushes, self.reads), ([2], 2))
 
     def test_retention_cannot_modify_canonical_or_arbitrary_refs(self):
         for ref in ("heads/main", "refs/heads/main", "refs/tags/release", "refs/tauceti-queue/../escape"):
