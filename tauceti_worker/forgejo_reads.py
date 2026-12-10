@@ -298,6 +298,8 @@ class _ProjectionAPI:
         return rows
 
 
+# Seconds a credential's Forgejo `GET /user` answer is shared on the host (authenticated_actor).
+ACTOR_TTL = 600
 LISTING_PAGE_ATTEMPTS = 3
 # How long one request of the open-PR listing may take. A loaded Forgejo answers a 50-PR page in
 # 12 to 30 s and often more (10 Dec 2026: the update-ordered page, without diff stats, ended at the
@@ -868,14 +870,48 @@ class ForgejoReadSource:
             return full()
         return value
 
-    def authenticated_actor(self):
-        """Fresh native actor identity; never infer it from a login or GitHub."""
+    def authenticated_actor(self, *, live=False):
+        """The credential's native actor identity, read from `GET /user`; never inferred from a
+        login or GitHub.
+
+        A token belongs to one Forgejo user for its whole life, and Forgejo never reuses a user
+        ID, so the answer is a function of the credential: a successful one is shared on the host
+        for ACTOR_TTL seconds, keyed by a hash of the origin and token (another or a rotated token
+        reads for itself). Failures are never stored, and a malformed shared entry is read again
+        live. A revoked token's cached answer authorizes nothing: every read and write it makes is
+        still checked by the server. `live` reads afresh, for a caller that acts on the login
+        itself, which a rename can change within the TTL."""
+        from tauceti_tools.forge import Incomplete
+
         from .source_identity import SourceActor
 
-        def fetch():
+        def read():
             self._bound()
             actor = SourceActor.from_native(self.repository.forge, self.api.request("GET", "user"))
+            # Checked again before the answer can be stored under this source's credential key:
+            # a client whose token changed mid-request must not publish the other account's ID.
+            self._bound()
             return {"id": int(actor.principal.native_id), "login": actor.login}
+
+        def valid(row):
+            try:
+                return isinstance(row, dict) and SourceActor.from_native(self.repository.forge, row) is not None
+            except (Incomplete, ValueError, TypeError, AttributeError):
+                return False
+
+        key = ["forgejo_actor", self.repository.forge.key]
+
+        def fetch():
+            if live:
+                return read()
+            row = transport.stable_read(key, read, ttl=ACTOR_TTL, identity=self._credential)
+            if valid(row):
+                return row
+            # A malformed stored entry never decides. Expire it and read again under the key's
+            # lock, so one caller repairs it and the others share that answer.
+            transport.invalidate_shared(["credential", *key])
+            row = transport.stable_read(key, read, ttl=ACTOR_TTL, identity=self._credential)
+            return row if valid(row) else read()
 
         row = self._read("authenticated_actor", [], fetch, fresh=True, cacheable=False)
         return None if row is None else SourceActor.from_native(self.repository.forge, row)
