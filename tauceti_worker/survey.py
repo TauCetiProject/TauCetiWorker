@@ -524,6 +524,9 @@ class Survey:
         # The account's open roadmap PRs on the project's other forges (account_pressure), added to
         # this survey's own count; None for a forge whose count is unknown, which blocks authoring.
         self._account_others: dict[str, int | None] = {}
+        # Upper bounds that admit authoring in place of some of those unknown counts: a forge whose
+        # listing is a recent fallback copy (account_pressure.AccountCounts.bounds).
+        self._account_bounds: dict[str, int] = {}
         self._own_open = 0
 
     @property
@@ -583,12 +586,20 @@ class Survey:
         others = self._account_others.values()
         self.n_mine_open = self._own_open + sum(count for count in others if count is not None)
         # An unknown count on another forge fails closed: the account may already be at its limit.
-        self.roadmap_backpressure = self.n_mine_open >= self.max_open_prs or None in others
+        # A bound stands in for a count unknown only because its listing is a recent fallback copy.
+        bounds = {**self._account_others, **self._account_bounds}.values()
+        self.roadmap_backpressure = None in bounds or self.own_open_bound + sum(bounds) >= self.max_open_prs
         self.next_auto_stage = _next_auto_stage(self)
 
     @property
     def own_open(self) -> int:
         """This survey's own forge's share of n_mine_open."""
+        return self._own_open
+
+    @property
+    def own_open_bound(self) -> int | None:
+        """At most how many of the account's open roadmap PRs this forge holds, for authoring
+        admission: own_open here, more where that count is stale (SourceSurvey)."""
         return self._own_open
 
     @property
@@ -603,10 +614,13 @@ class Survey:
         current listing; `_stale_totals` names the forges whose fallback listing they leave out."""
         return not getattr(self, "_stale_totals", ())
 
-    def count_account(self, others: dict[str, int | None]) -> None:
+    def count_account(self, others: dict[str, int | None], bounds: dict[str, int] | None = None) -> None:
         """Judge authoring against the account's open PRs on every forge: `others` maps each other
-        project forge to its count there, or None when that count is unavailable."""
+        project forge to its count there, or None when that count is unavailable, and `bounds` maps
+        a forge whose count is unknown only because its listing is a fallback copy to an upper bound
+        that authoring may count instead."""
         self._account_others = dict(others)
+        self._account_bounds = dict(bounds or {})
         self.rescope_roadmap()
 
     def status_label_line(self) -> str:

@@ -396,14 +396,26 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
         for pr in result.open_prs
         if pr.work_targets
     ]
-    authored = sum(count for count in account.values() if count is not None)
+    # A forge whose count is unknown only because its listing is a recent fallback copy counts
+    # an upper bound instead (AccountCounts.bounds): far below the limit, that still admits one.
+    admitted = account.admission() if hasattr(account, "admission") else account
+    authored = sum(count for count in admitted.values() if count is not None)
     # An account count unknown on any project forge never reads as room to author.
-    counts_known = None not in account.values()
-    if not counts_known and want(opts.only, "roadmap") and not opts.prs:
-        log(
-            "Roadmap authoring waits: "
-            + ", ".join(f"{name} open-PR count unavailable" for name, n in sorted(account.items()) if n is None)
-        )
+    counts_known = None not in admitted.values()
+    if want(opts.only, "roadmap") and not opts.prs:
+        if not counts_known:
+            log(
+                "Roadmap authoring waits: "
+                + ", ".join(f"{name} open-PR count unavailable" for name, n in sorted(admitted.items()) if n is None)
+            )
+        elif stale := ", ".join(sorted(getattr(account, "bounds", ()))):
+            if any(authored >= result.max_open_prs for name, _, result in executable if name == destination):
+                log(
+                    f"Roadmap authoring waits: {stale} open-PR count unavailable "
+                    f"(a fallback listing's, with its margin, may reach the limit: {authored})"
+                )
+            else:
+                log(f"Roadmap authoring counts at most {authored} open PRs ({stale} from a fallback listing)")
     for name, worker, result in executable:
         if (
             name == destination
@@ -491,11 +503,15 @@ def display_survey(cfg, gh):
     # and keep the other forges' counts, so an unknown one stays blocked. A Fleet-focused survey
     # counts every roadmap, which its focused rows do not hold: keep those totals as they are.
     # A surveyed forge whose own count is unknown (a fallback listing) stays unknown, as another
-    # forge's would.
+    # forge's would, and authoring counts its bound.
     counted = {name for name in healthy if account.get(name) is not None}
     if any(getattr(value, "_automatic_open_count", None) is not None for value in healthy.values()):
         result._automatic_open_count = sum(account[name] for name in counted)
-    result.count_account({name: count for name, count in account.items() if name not in counted})
+    bounds = getattr(account, "bounds", {})
+    result.count_account(
+        {name: count for name, count in account.items() if name not in counted},
+        {name: bound for name, bound in bounds.items() if name not in counted},
+    )
     result.next_auto_stage = next((stage for stage in AUTO_STAGES if result.kind(stage).actionable), None)
     if result.next_auto_stage is None and not result.roadmap_backpressure and not result.errors:
         result.next_auto_stage = "roadmap"

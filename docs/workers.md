@@ -40,7 +40,9 @@ Each round also records, in the worker's runtime status, the authoring
 backpressure it enforces: `authoring` holds the account's open non-draft PRs on
 every forge it counts (`sources`, per forge, and their sum `count`), the forges
 it counted (`forges`) and whether every one of those counts was known
-(`complete`), the `limit`, whether roadmap authoring is `blocked`, the roadmap
+(`complete`), the forges whose count is unknown only because their listing is
+a fallback copy, for which authoring counts an upper bound instead (`stale`),
+the `limit`, whether roadmap authoring is `blocked`, the roadmap
 `scope` the count covers and its `skip` list, and `observed_at`. A forge the
 round surveys counts from that survey; a project forge it does not survey is
 read cheaply (see [roadmap backpressure](reference.md#roadmap-backpressure)), so

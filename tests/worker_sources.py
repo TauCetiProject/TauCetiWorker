@@ -357,6 +357,50 @@ class Sources(unittest.TestCase):
         self.assertIn("old copy", errors.getvalue())
         self.assertEqual(self.source.open_prs.call_count, 2)
 
+    def test_agent_open_listing_catches_a_fallback_copy_up_from_the_issue_index(self):
+        import time
+
+        from tauceti_worker.source_cli import CATCH_UP_LIMIT, main
+        from tauceti_worker.source_survey import DISCOVERY_TTL
+
+        self.source.shared_inventory = False
+        self.source.cache_namespace = "e" * 64
+        self.source.inventory_fields = tuple(self.row())
+        self.source.open_prs.return_value = [self.row(3), self.row(2)]
+        index = {"open": [5, 2], "closed": [3]}  # since the copy: #5 opened, #3 closed, #2 updated
+        paths = []
+
+        def pages(path):
+            paths.append(path)
+            state = "closed" if "state=closed" in path else "open"
+            yield [{"number": n, "pull_request": {"merged": False}} for n in index[state]]
+
+        self.source.api.pages.side_effect = pages
+        self.source.pr_view.side_effect = lambda number, fields, fresh: {**self.row(number), "state": "OPEN"}
+        listing = ["pr", "list", "--repo", "one/project", "--json", "number,headRefName"]
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared")):
+            self.run_cli(listing)
+            self.source.open_prs.return_value = None  # the listing expires and its refresh fails
+            with patch("tauceti_worker.github_transport.time.time", return_value=time.time() + DISCOVERY_TTL + 1):
+                output, run = self.run_cli(listing)
+                # A PR opened since the copy is listed, one closed since is not: the agent can
+                # check its target against a current listing instead of deferring the round.
+                self.assertEqual([row["number"] for row in json.loads(output)], [5, 2])
+                self.source.pr_view.assert_called_once()
+                self.assertEqual(self.source.pr_view.call_args.args[0], 5)
+                self.assertTrue(all("since=" in path and "/issues?" in path for path in paths))
+                index["open"] = list(range(10, 11 + CATCH_UP_LIMIT))  # too many to read one by one
+                with (
+                    patch("tauceti_worker.source_cli.load_source", return_value=self.source),
+                    patch.dict(os.environ, TAUCETI_SOURCE_GH_CONF="/fixture/project.toml"),
+                    patch("sys.stdout", new_callable=io.StringIO) as rejected,
+                    patch("sys.stderr", new_callable=io.StringIO),
+                ):
+                    self.assertEqual(main(listing), 1)
+                self.assertEqual(rejected.getvalue(), "")
+        run.assert_not_called()
+        self.assertEqual(self.source.open_prs.call_count, 2)
+
     def test_agent_closed_listings_read_the_issue_index_without_pull_rendering(self):
         def issue(number, merged):
             return dict(
@@ -1758,6 +1802,70 @@ ci="one/project"
         self.assertEqual(authoring["sources"], {"github": 9})
         self.assertEqual((authoring["blocked"], authoring["complete"]), (True, False))
         self.assertTrue(native.roadmap_backpressure)
+
+    def test_a_fallback_forgejo_listing_admits_authoring_far_below_the_limit(self):
+        import time
+
+        from tauceti_worker.account_pressure import forgejo_counts
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.source_survey import DISCOVERY_TTL, FALLBACK_OPEN_MARGIN
+        from tauceti_worker.work_units import NoEligibleWork, RoundOpts
+
+        self.source.shared_inventory = True
+        self.source.cache_namespace = "e" * 64
+        self.source.inventory_fields = tuple(self.row())
+        now, clock = time.time(), "tauceti_worker.github_transport.time.time"
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared-discovery")):
+            with patch(clock, return_value=now):
+                roadmap = [{**self.row(n), "labels": [{"name": "roadmap/Algebra"}]} for n in (1, 2)]
+                self.native_survey(roadmap)  # the account had two open roadmap PRs then
+            with patch(clock, return_value=now + DISCOVERY_TTL + 1):
+                native = self.native_survey(None)  # the listing has expired and its refresh fails
+                with (
+                    patch("tauceti_worker.worker_sources.native_source", return_value=self.source),
+                    patch("tauceti_worker.worker_sources.source_config", return_value=self.cfg),
+                ):
+                    # A GitHub-only worker reading the account's Forgejo count gets the same bound.
+                    self.assertEqual(forgejo_counts(self.cfg, []), (None, 2 + FALLBACK_OPEN_MARGIN))
+        self.assertTrue(native.inventory_fallback)
+        self.assertIsNone(native.own_open)
+        self.assertEqual(native.own_open_bound, 2 + FALLBACK_OPEN_MARGIN)
+
+        worker = SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project"))
+        observations = [("forgejo", SimpleNamespace(gh=self.source, cfg=self.cfg), native)]
+        options = RoundOpts(only=["roadmap"], agent="auto", work_model="codex", sandbox_host=True, dry_run=True)
+
+        def round_with(limit):
+            native.max_open_prs = limit
+            with (
+                patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": "forgejo"}),
+                patch("tauceti_worker.multi_source.collect", return_value=observations),
+                patch("tauceti_worker.account_pressure.github_open", return_value=9),
+                patch("tauceti_worker.runtime_status.report_runtime") as report,
+                patch("tauceti_worker.work_units.run_round", return_value=0) as ordinary,
+                patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+            ):
+                try:
+                    run_round(worker, options)
+                except NoEligibleWork:
+                    pass
+            return ordinary, report.call_args.kwargs["authoring"]
+
+        # 2 stale Forgejo PRs plus the margin, and 9 on GitHub, are far below 1,024: author.
+        ordinary, authoring = round_with(1024)
+        ordinary.assert_called_once()
+        self.assertEqual(ordinary.call_args.args[1].only, ["roadmap"])
+        self.assertFalse(native.roadmap_backpressure)
+        # Status still reports the Forgejo count as unknown, and names the stale forge.
+        self.assertEqual(authoring["sources"], {"github": 9})
+        self.assertEqual((authoring["complete"], authoring["blocked"], authoring["stale"]), (False, False, ["forgejo"]))
+        self.assertEqual(native.n_mine_open, 9)
+
+        # Near the limit, the margin may cover PRs opened since: authoring still waits.
+        ordinary, authoring = round_with(2 + FALLBACK_OPEN_MARGIN + 9)
+        ordinary.assert_not_called()
+        self.assertTrue(native.roadmap_backpressure)
+        self.assertEqual((authoring["complete"], authoring["blocked"]), (False, True))
 
     def test_fallback_rows_serve_discovery_but_never_the_current_totals(self):
         import time

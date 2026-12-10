@@ -56,6 +56,16 @@ own scope. When the other forge's count is unavailable, authoring waits: an
 unknown count never reads as zero. A worker without a Forgejo credential has no
 Forgejo account to count and counts GitHub alone.
 
+When the host's Forgejo listing could not be refreshed, a survey uses the last
+good copy, up to 10 minutes old, and status reports the Forgejo count as
+unknown. Authoring then counts that copy's PRs plus a margin of 256 (PRs the
+account could have opened since) and proceeds while the total stays below the
+limit; near the limit it waits. With no copy at all it waits. The agent's
+Forgejo `gh pr list` brings such a copy up to date from the issue index (PRs
+closed since leave, PRs opened since are read one by one), so the round checks
+its target against a current listing; when it cannot, the listing fails and the
+agent defers.
+
 ## The claim namespace
 
 Mathlib overlap phases require the canonical shared namespace and never use its

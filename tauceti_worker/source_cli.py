@@ -107,6 +107,59 @@ INDEX_FIELDS = frozenset(
 )
 
 
+# At most how many PRs opened since a fallback listing caught_up reads one by one.
+CATCH_UP_LIMIT = 20
+
+
+def caught_up(source, rows, fallback):
+    """A fallback open listing brought up to date without a pull listing, or None.
+
+    The issue index, which renders no git work, names the PRs updated since the copy's refresh
+    would resume (or since it could have started, LISTING_BUDGET before it was stored): those
+    closed since leave, and each open one the copy lacks, a PR opened since, is read on its own.
+    More than CATCH_UP_LIMIT of those, or any failed read, leaves the copy unusable (None).
+    """
+    import time
+    from datetime import UTC, datetime
+    from urllib.parse import urlencode
+
+    from tauceti_tools.forge import Incomplete
+
+    from .forgejo_reads import LISTING_BUDGET, RECENT_MARGIN_SECONDS
+
+    since = fallback.get("since")
+    if not isinstance(since, (int, float)) or isinstance(since, bool):
+        since = time.time() - fallback["age"] - LISTING_BUDGET
+    stamp = datetime.fromtimestamp(since - RECENT_MARGIN_SECONDS, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def numbers(state):
+        found = set()
+        path = f"repos/{source.repo}/issues?" + urlencode({"type": "pulls", "state": state, "since": stamp})
+        for batch in source.api.pages(path):
+            for issue in batch:
+                if not isinstance(issue, dict) or type(issue.get("number")) is not int or not issue.get("pull_request"):
+                    raise Incomplete("issue index did not identify a PR")
+                found.add(issue["number"])
+        return found
+
+    try:
+        closed, opened = numbers("closed"), numbers("open")
+        current = {row["number"]: row for row in rows if row.get("number") not in closed}
+        missing = sorted(opened - set(current), reverse=True)
+        if len(missing) > CATCH_UP_LIMIT:
+            return None
+        fields = [*source.inventory_fields, "state"]
+        for number in missing:
+            row = source.pr_view(number, fields, fresh=True)
+            if not isinstance(row, dict) or row.get("number") != number:
+                return None
+            if row.get("state") == "OPEN":
+                current[number] = {key: row[key] for key in source.inventory_fields if key in row}
+    except (ForgeError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    return sorted(current.values(), key=lambda row: row["number"], reverse=True)
+
+
 def list_command(command, source):
     """`gh pr list --json` without a native pull listing, when its fields allow.
 
@@ -143,13 +196,15 @@ def list_command(command, source):
             raise ForgeError("Forgejo open inventory unavailable")
         if "age" in fallback:
             # A last good listing may miss PRs opened since: an agent checking whether a target is
-            # claimed must defer, not read it as current.
-            print(
-                f"gh: the Forgejo open-PR listing is unavailable (only a {int(fallback['age'])} s old copy); "
-                "it may miss PRs opened since, so try again later",
-                file=sys.stderr,
-            )
-            raise ForgeError("Forgejo open inventory is a fallback copy")
+            # claimed must not read it as current. Bring it up to date cheaply, or defer.
+            rows = caught_up(source, rows, fallback)
+            if rows is None:
+                print(
+                    f"gh: the Forgejo open-PR listing is unavailable (only a {int(fallback['age'])} s old copy); "
+                    "it may miss PRs opened since, so try again later",
+                    file=sys.stderr,
+                )
+                raise ForgeError("Forgejo open inventory is a fallback copy")
     elif state in ("open", "closed", "merged", "all") and set(fields) <= INDEX_FIELDS:
         from urllib.parse import urlencode
 

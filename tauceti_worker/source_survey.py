@@ -41,11 +41,10 @@ class SourceSurvey(Survey):
     source_actor: SourceActor | None = None
 
     def rescope_roadmap(self) -> None:
-        super().rescope_roadmap()
+        super().rescope_roadmap()  # judges authoring by own_open_bound
         if self.inventory_fallback:
             # Its own count is unknown: show only the other forges' known counts.
             self.n_mine_open = sum(count for count in self._account_others.values() if count is not None)
-            self.roadmap_backpressure = True
         self.next_auto_stage = None
 
     @property
@@ -70,8 +69,16 @@ class SourceSurvey(Survey):
     @property
     def own_open(self) -> int | None:
         """Unknown (None) from a fallback listing: it may predate PRs this account opened since, so
-        it serves discovery for review and repair but never authoring admission."""
+        it serves discovery for review and repair, and status reports the count as unknown."""
         return None if self.inventory_fallback else super().own_open
+
+    @property
+    def own_open_bound(self) -> int | None:
+        """A fallback listing's count plus FALLBACK_OPEN_MARGIN, which covers every PR the account
+        could have opened since; authoring proceeds while that stays below the limit."""
+        if self.inventory_fallback:
+            return super().own_open + FALLBACK_OPEN_MARGIN
+        return self.own_open
 
     def authored(self, pr: PRInfo) -> bool:
         """PRs this account opened itself; authoring pressure counts only these."""
@@ -149,6 +156,12 @@ DISCOVERY_FAILURE_BACKOFF = 60
 # How old a last good listing may be and still answer while refreshes fail. Discovery and the
 # account's open-PR count tolerate a few minutes' staleness; an unknown count stops authoring.
 DISCOVERY_STALE_LIMIT = 600
+# How many PRs the account may have opened since a fallback listing read its rows, which a
+# fallback count adds before it may admit authoring. The rows are at most DISCOVERY_STALE_LIMIT
+# old, plus the refresh that read them (incremental ones take seconds, a full listing at most
+# forgejo_reads.LISTING_BUDGET), and an authoring round takes tens of minutes: this covers 128
+# worker loops opening two PRs each in that window (Dec 2026: about 60 loops on the largest host).
+FALLBACK_OPEN_MARGIN = 256
 # How long a survey waits for another worker's refresh before taking the last good listing, or
 # waiting a round for one. A refresh may take minutes (forgejo_reads.LISTING_BUDGET); a typical
 # one, two or three slow pages, ends within this and still answers its waiters.
@@ -161,7 +174,8 @@ def discovery_inventory(source, *, numbers=None, fallback=None):
     A shared list can lag writes for DISCOVERY_TTL seconds after its completed fetch. When a
     refresh fails, no worker on the host lists again for DISCOVERY_FAILURE_BACKOFF seconds, and
     until then the last good listing answers if it is at most DISCOVERY_STALE_LIMIT seconds old
-    and no write has invalidated it since; `fallback`, a dict, then receives its `age`. Such a
+    and no write has invalidated it since; `fallback`, a dict, then receives its `age` (and the
+    `since` its refresh would resume from, when it records one). Such a
     listing serves discovery only: the account's open-PR count from it is unknown. It never
     supplies a claim, review verdict or permission to publish; dispatch still validates the
     selected PR through its source. Selected-state corrections invalidate the qualified discovery
@@ -201,6 +215,8 @@ def discovery_inventory(source, *, numbers=None, fallback=None):
         return None
     if fallback is not None and "age" in observed:
         fallback["age"] = observed["age"]
+        if "since" in value:  # where its refresh would resume (forgejo_reads inventory)
+            fallback["since"] = value["since"]
     return value["rows"]
 
 
