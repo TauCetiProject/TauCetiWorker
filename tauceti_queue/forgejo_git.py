@@ -32,6 +32,14 @@ SHA = re.compile(r"[0-9a-f]{40}")
 # 2 to 4 s per ref when slow, so one push of a 100-member candidate's refs outlived the front
 # proxy (HTTP 504) and was never applied. Each group is atomic; a retry pushes only what is absent.
 RETAIN_PUSH_REFS = 10
+# Consecutive failed retention pushes after which the rest wait for the next dispatch retry. The front
+# proxy cuts a request at 60 s, and on 10 Dec 2026 (Forgejo load about 34 on 8 cores) a ten-ref push took
+# 18 to over 60 s; the cut pushes were applied anyway. Stopping at the first cut pushed one or two groups per
+# dispatch attempt, so a 76-ref candidate took five failed dispatches and 51 minutes. A refusal repeats.
+RETAIN_PUSH_FAILURES = 2
+# Reads of the complete target set after the pushes. The namespace listing took 25 to over 60 s on the
+# same day; one cut listing must not discard a retention whose pushes all succeeded.
+RETAIN_OBSERVATIONS = 2
 
 
 class ForgejoGitSource:
@@ -326,7 +334,8 @@ class ForgejoGitSource:
 
     def update_refs(self, repo, updates):
         """Create immutable retained refs in atomic groups of `RETAIN_PUSH_REFS`; an existing
-        different tip is refused. A failed group leaves earlier groups in place, and a retry
+        different tip is refused. A failed group leaves earlier groups in place and the later
+        groups are still pushed, until `RETAIN_PUSH_FAILURES` consecutive groups fail; a retry
         pushes only the refs still absent."""
         updates = tuple(updates)
         if not updates or len(updates) > 4096:
@@ -351,12 +360,14 @@ class ForgejoGitSource:
                     pending.append((ref, sha))
         if not pending:
             return  # every ref already names its expected commit; nothing to push or re-read
-        try:
-            for start in range(0, len(pending), RETAIN_PUSH_REFS):
-                group = pending[start : start + RETAIN_PUSH_REFS]
-                # The source lock is held per push, not across the groups, so admission fetches and
-                # other source reads are not held up for the whole retention. The refs are unique to
-                # their request and leased as absent; the final observation settles the full set.
+        failure, failures = None, 0
+        for start in range(0, len(pending), RETAIN_PUSH_REFS):
+            group = pending[start : start + RETAIN_PUSH_REFS]
+            # The source lock is held per push, not across the groups, so admission fetches and
+            # other source reads are not held up for the whole retention. The refs are unique to
+            # their request and leased as absent, so pushing past a group whose outcome is unknown
+            # is what a retry would do; the final observation settles the full set either way.
+            try:
                 with self._lock:
                     self._git(
                         "push",
@@ -367,20 +378,22 @@ class ForgejoGitSource:
                         *(f"{sha}:{ref}" for ref, sha in group),
                         write=True,
                     )
-        except AmbiguousWrite:
-            # A lost acknowledgement or another controller creating identical
-            # refs is settled only by observing the exact complete target set.
+                failures = 0
+            except AmbiguousWrite as error:
+                failure, failures = error, failures + 1
+                if failures >= RETAIN_PUSH_FAILURES:
+                    break
+        # A lost acknowledgement or another controller creating identical refs is settled
+        # only by observing the exact complete target set.
+        for _ in range(RETAIN_OBSERVATIONS):
             try:
                 if self._remote_refs(repo, [ref for ref, _ in normalized]) == dict(normalized):
                     return
+                break  # a complete listing that differs is an answer, not a failed read
             except (ForgeError, ValueError):
                 pass
-            raise
-        try:
-            if self._remote_refs(repo, [ref for ref, _ in normalized]) == dict(normalized):
-                return
-        except (ForgeError, ValueError):
-            pass
+        if failure is not None:
+            raise failure
         raise AmbiguousWrite("retained source refs could not be reconciled to their expected commits")
 
     def retain_candidate(self, frozen):
