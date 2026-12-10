@@ -707,6 +707,25 @@ class SharedDiscovery(unittest.TestCase):
             self.assertEqual(transport.shared_read(key, fetch, identity=identity, lock_timeout=0.1), [dict(number=1)])
         self.assertEqual(fetch.call_count, 1)
 
+    def test_a_wait_behind_a_slow_refresh_takes_the_last_good_listing(self):
+        from tauceti_worker import forgejo_reads, source_survey
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker.source_survey import DISCOVERY_TTL, discovery_key
+
+        # Waiters give up long before a refresh may, rather than blocking their rounds behind it.
+        self.assertLess(source_survey.DISCOVERY_LOCK_WAIT, forgejo_reads.LISTING_BUDGET)
+        self.assertEqual(self.read(), [dict(number=1)])
+        lock = transport._shared_path(discovery_key(self.source), self.source.cache_namespace).with_suffix(".lock")
+        with (
+            transport.locked(lock),  # another worker's refresh is running
+            patch.object(source_survey, "DISCOVERY_LOCK_WAIT", 0.1),
+            patch("tauceti_worker.github_transport.time.time", return_value=time.time() + DISCOVERY_TTL + 1),
+        ):
+            fallback = {}
+            self.assertEqual(self.read(fallback=fallback), [dict(number=1)])
+            self.assertIn("age", fallback)
+        self.assertEqual(self.source.open_prs.call_count, 1, "and starts no listing of its own")
+
     def test_a_listing_invalidated_while_it_was_fetched_is_a_base_but_never_an_answer(self):
         from tauceti_worker import github_transport as transport
         from tauceti_worker.source_identity import discovery_scope

@@ -1032,6 +1032,33 @@ class IncrementalInventory(unittest.TestCase):
         self.assertEqual(len(self.source.inventory(full)["rows"]), 120)
         self.assertEqual(sum("/pulls?" in path and "sort" not in path for path in self.calls), 4)
 
+    def test_listing_requests_wait_for_a_slow_server_but_the_client_keeps_its_timeout(self):
+        from tauceti_worker.forgejo_reads import LISTING_TIMEOUT
+
+        serve = self.client.request
+        del self.client.request  # the real client, answering from the fixture
+        self.assertEqual(self.client.timeout, 30)
+        opened = []
+
+        def open_(request, timeout):
+            path = request.full_url.removeprefix(self.forge.api_url + "/")
+            opened.append(timeout)
+            response = Mock(status=200, reason="OK", headers={})
+            response.read.return_value = json.dumps(serve("GET", path)).encode()
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            return response
+
+        with patch.object(self.client, "_opener", Mock(open=Mock(side_effect=open_))):
+            full = self.source.inventory(None)
+            self.source.inventory(full)
+            self.assertEqual(len(opened), 7, "the full listing's four pages and the refresh's three reads")
+            self.assertEqual(set(opened), {LISTING_TIMEOUT})
+            opened.clear()
+            self.client.request("GET", "repos/one/project/pulls?state=open&limit=50&page=1")
+        self.assertEqual(opened, [30], "the client's own listing keeps its timeout")
+        self.assertEqual(self.client.timeout, 30)
+
 
 class ListingWithoutStat(unittest.TestCase):
     def test_only_pull_listings_gain_stat_false(self):
@@ -1116,6 +1143,28 @@ class ListingPageRetries(unittest.TestCase):
             _page_retrying(self.client, sleep=lambda _: None).request("POST", "repos/one/project/issues")
         double = Mock()
         self.assertIs(_page_retrying(double), double, "other clients pass through unchanged")
+
+    def test_a_budget_cuts_each_request_and_ends_the_listing(self):
+        from tauceti_worker.forgejo_reads import _page_retrying
+
+        now, timeouts = [0.0], []
+
+        def open_(request, timeout):
+            timeouts.append(timeout)
+            now[0] += 90
+            raise TimeoutError("timed out")
+
+        view = _page_retrying(self.client, sleep=lambda _: None, timeout=120, budget=200, clock=lambda: now[0])
+        with patch.object(self.client, "_opener", Mock(open=Mock(side_effect=open_))):
+            with self.assertRaises(ForgeError) as raised:
+                list(view.pages("repos/one/project/pulls?state=open"))
+            self.assertEqual(raised.exception.status, 0)
+            self.assertEqual(timeouts, [120, 110, 20], "each attempt gets at most the time left")
+            with self.assertRaises(ForgeError) as raised:
+                view.request("GET", "repos/one/project/pulls?state=open&page=2")
+            self.assertEqual(raised.exception.status, 0, "unavailable, so no full listing follows")
+        self.assertEqual(len(timeouts), 3, "nothing starts once the budget is spent")
+        self.assertEqual(self.client.timeout, 30)
 
 
 if __name__ == "__main__":

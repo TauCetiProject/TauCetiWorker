@@ -299,6 +299,14 @@ class _ProjectionAPI:
 
 
 LISTING_PAGE_ATTEMPTS = 3
+# How long one request of the open-PR listing may take. A loaded Forgejo answers a 50-PR page in
+# 12 to 30 s and often more (10 Dec 2026: the update-ordered page, without diff stats, ended at the
+# client's 30 s default in 343 of 416 requests, with the host's load average at 20 to 35), so the
+# client default failed almost every listing, three attempts at a time.
+LISTING_TIMEOUT = 120
+# How long one listing, with its retries, may take in all: enough for a full listing of about
+# 400 open PRs (nine requests) at a busy server's pace. No request or retry starts after it.
+LISTING_BUDGET = 480
 # Updates committed while a listing pages, and the issue index's lag behind the database.
 RECENT_MARGIN_SECONDS = 120
 
@@ -343,12 +351,19 @@ def _resume(rows, since, started):
     return resume if since is None else max(since, resume)
 
 
-def _page_retrying(api, *, attempts=LISTING_PAGE_ATTEMPTS, sleep=time.sleep):
+def _page_retrying(
+    api, *, attempts=LISTING_PAGE_ATTEMPTS, sleep=time.sleep, timeout=None, budget=None, clock=time.monotonic
+):
     """A view of a native client whose GET requests retry transient failures, page by page.
 
     A listing spans many pages; one 5xx or dropped connection should cost that page another
     request, not the whole listing (and every survey waiting on it). Malformed responses, client
     errors and every non-GET request keep their single attempt. Other clients are returned as is.
+
+    With `timeout`, each request may take that many seconds when the client's own timeout is
+    shorter. With `budget`, the view's requests end that many seconds after it was made: each
+    request's timeout is cut to the time left, and none starts once it has run out. The client
+    itself keeps its timeout.
     """
     import copy
 
@@ -357,12 +372,24 @@ def _page_retrying(api, *, attempts=LISTING_PAGE_ATTEMPTS, sleep=time.sleep):
     if not isinstance(api, Forgejo):
         return api
     view = copy.copy(api)
-    request = api.request
+    longest = max(api.timeout, timeout or 0)
+    deadline = None if budget is None else clock() + budget
+
+    def client():
+        limit = longest if deadline is None else min(longest, deadline - clock())
+        if limit <= 0:
+            raise ForgeError("Forgejo listing ran out of time")  # unavailable, like a timeout
+        if limit == api.timeout:
+            return api
+        bounded = copy.copy(api)
+        bounded.timeout = limit
+        return bounded
 
     def retrying(method, path, *args, **kwargs):
         for attempt in range(attempts):
+            bounded = client()
             try:
-                return request(method, path, *args, **kwargs)
+                return bounded.request(method, path, *args, **kwargs)
             except Incomplete:
                 raise
             except ForgeError as error:
@@ -723,7 +750,7 @@ class ForgejoReadSource:
         fields = list(self.inventory_fields)
 
         def fetch():
-            api = without_listing_stat(_page_retrying(self.api))
+            api = without_listing_stat(_page_retrying(self.api, timeout=LISTING_TIMEOUT, budget=LISTING_BUDGET))
             return self._listing_reader(api).pulls(self.repository, fields, state="open")
 
         return self._read("open_prs", [], fetch, fresh=fresh)
@@ -766,7 +793,7 @@ class ForgejoReadSource:
 
             from tauceti_tools.forge import Incomplete
 
-            api = _page_retrying(self.api)
+            api = _page_retrying(self.api, timeout=LISTING_TIMEOUT, budget=LISTING_BUDGET)
             reader = self._listing_reader(without_listing_stat(api))
 
             def issue_numbers(state, **query):

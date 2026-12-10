@@ -149,6 +149,10 @@ DISCOVERY_FAILURE_BACKOFF = 60
 # How old a last good listing may be and still answer while refreshes fail. Discovery and the
 # account's open-PR count tolerate a few minutes' staleness; an unknown count stops authoring.
 DISCOVERY_STALE_LIMIT = 600
+# How long a survey waits for another worker's refresh before taking the last good listing, or
+# waiting a round for one. A refresh may take minutes (forgejo_reads.LISTING_BUDGET); a typical
+# one, two or three slow pages, ends within this and still answers its waiters.
+DISCOVERY_LOCK_WAIT = 60
 
 
 def discovery_inventory(source, *, numbers=None, fallback=None):
@@ -184,7 +188,7 @@ def discovery_inventory(source, *, numbers=None, fallback=None):
         fetch,
         identity=identity,
         ttl=DISCOVERY_TTL,
-        lock_timeout=300,
+        lock_timeout=DISCOVERY_LOCK_WAIT,
         generation_scope=discovery_scope(source),
         coalesce_failures=True,
         # A full listing outlasts many writes; once stored, a refresh brings it up to date.
