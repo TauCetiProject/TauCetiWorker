@@ -254,6 +254,24 @@ class LiveView(unittest.TestCase):
                 self.assertEqual(status(t.live_targets(listed, gone, memory=memory))["old"], "open")
             self.assertEqual(status(t.live_targets(listed, gone, memory=memory))["old"], "open")
 
+    def test_an_expired_landing_is_revalidated_after_its_dependents_leave_the_list(self):
+        text = "<!-- tauceti-targets:v1 -->\n## Algebra\n- [ ] `old` — prerequisite\n{}"
+        recent = [(500 + i, marker("Algebra", f"unrelated{i}")) for i in range(200)]
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = Path(tmp) / t.PREREQUISITES_FILE
+            found = github(merged=recent, older=[(7, marker("Algebra", "old"))])
+            with_next = t.parse_targets(text.format("- [ ] `next` — result (needs: old)\n"))
+            self.assertEqual(status(t.live_targets(with_next, found, memory=memory))["old"], "done")
+            alone = t.parse_targets(text.format(""))
+            gone = github(merged=recent)
+            self.assertEqual(status(t.live_targets(alone, gone, memory=memory))["old"], "done")
+            later = __import__("time").time() + t.REVALIDATE_S + 1
+            with patch.object(t.time, "time", return_value=later):
+                live = t.live_targets(alone, gone, memory=memory)
+            self.assertEqual(status(live)["old"], "open")
+            self.assertEqual([it.slug for it in t.candidates(live, "auto", ())], ["old"])
+            self.assertEqual(status(t.live_targets(alone, gone, memory=memory))["old"], "open")
+
     def test_an_unreadable_prerequisite_record_searches_as_without_one(self):
         listed = t.parse_targets(
             "<!-- tauceti-targets:v1 -->\n## Algebra\n- [ ] `old` — prerequisite\n- [ ] `next` — result (needs: old)\n"

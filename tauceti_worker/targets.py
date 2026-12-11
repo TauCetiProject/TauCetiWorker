@@ -453,12 +453,15 @@ def live_targets(targets: Targets, gh, others: Iterable = (), memory: Path | Non
     recalled = {(it.area, it.slug) for it in live.items() if it.status != "done" and seen.remembered(it)}
     live = overlay_live(targets, inflight, done | recalled)
     needed = {slug for item in live.items() if item.status == "open" for slug in item.needs}
+    # An expired recalled landing is searched again whether or not anything still needs it: until
+    # then it keeps the item done, so it could otherwise stay done forever once its dependents go.
     pending = [
         item
         for item in live.items()
-        if item.slug in needed
-        and (item.area, item.slug) not in done
-        and (item.status != "done" or ((item.area, item.slug) in recalled and seen.stale(item)))
+        if (item.area, item.slug) not in done
+        and (
+            (item.slug in needed and item.status != "done") or ((item.area, item.slug) in recalled and seen.stale(item))
+        )
     ]
     random.shuffle(pending)
     pending.sort(key=seen.last_searched)
