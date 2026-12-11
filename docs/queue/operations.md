@@ -855,21 +855,26 @@ waits while `claims` has a row for the running worker with `released_at` unset. 
 counts until the controller releases it (on its next tick), because a renewal waiting for the
 controller's lock keeps it. The worker's name (for example `repair-2@tauchonki2`) is the `TAUCETI_QUEUE_WORKER` of the
 unit's running process, read from its environment, so an environment file edited since the worker
-started does not misname it; a unit with no running process has nothing to wait for. It prints the
-claims it is waiting for, checks every 60 seconds, and waits for as long as it takes unless
-`--idle-timeout SECONDS` is given, after which it exits 3 without restarting. Anything it cannot read
-counts as busy. It waits before choosing the revision, so a long wait installs origin/main as it is
-when the wait ends. Right before the restart, without holding the releases lock, it holds new
-claims: it takes an exclusive flock on `<task root>/claim-hold.lock` (a second installer for the
-same unit waits for it) and writes a token to `claim-hold.json`. The worker probes that lock in its
-serve loop immediately before every claim; while it is taken the worker claims nothing and
-`worker.json` reports state `held` with the token in `hold`. The installer restarts only once the
-running process's `worker.json` echoes its token and the queue shows no claim, so a claim made just
-before the hold landed is waited for rather than cut off, and none can start after. A unit with no
-running process needs no confirmation: a process systemd starts meanwhile runs the installed
-release and finds the hold. The hold is lifted right after the restart and ends with the
-installer's process however it exits (including `--idle-timeout`), so a killed installer leaves
-none behind. One case stays outside it: a claim request that timed out on the worker's side but
+started does not misname it; a unit with no running process has nothing to wait for. Before
+installing anything it holds new claims on the running worker's task root: it takes an exclusive
+flock on `<task root>/claim-hold.lock` (a second installer for the same unit waits for it) and
+writes a token to `claim-hold.json`. The worker probes that lock in its serve loop immediately
+before every claim; while it is taken the worker claims nothing and `worker.json` reports state
+`held` with the token in `hold`. So a worker busy with a task finishes it and takes no other, and
+the next task goes to another worker; without the hold a worker running back-to-back prepares could
+claim the next one between two checks and never be seen idle. The installer waits until the running
+process's `worker.json` echoes its token and the queue shows no claim, so a claim made just before
+the hold landed is waited for rather than cut off. It prints what it is waiting for (at most once a
+minute while nothing changes) and waits for as long as it takes unless `--idle-timeout SECONDS` is
+given, after which it exits 3 without restarting. Anything it cannot read counts as busy. It waits
+before choosing the revision, so a long wait installs origin/main as it is when the wait ends. The
+hold lasts through the handoff (the release's copy inherits the lock and adopts the token) and the
+build and host checks; right before the restart, without holding the releases lock, it checks the
+confirmation and the queue again, placing the hold there if the first pass had no running process
+to hold (a process systemd starts meanwhile runs the installed release and finds the hold, so a
+unit with no running process needs no confirmation) or moving it if the environment file names
+another task root. The hold is lifted right after the restart and ends with the installer's process
+however it exits (including `--idle-timeout`), so a killed installer leaves none behind. One case stays outside it: a claim request that timed out on the worker's side but
 that the controller commits later is a claim no process is running, so the restart cuts off no
 work; the new process releases it (`release_stale_claims`) or it expires. A worker whose
 `worker.json` has no `claim_hold` field predates holds: the installer warns and falls back to the
