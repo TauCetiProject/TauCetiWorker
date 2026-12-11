@@ -70,8 +70,16 @@ def _bootstrap_worker_project():
     os.environ.setdefault("TAUCETI_FORGEJO_REPO", reference.name)
 
 
+from .cli_flags import host_doctor_invocation as _host_doctor_invocation
+
+# `tauceti doctor --host` checks only this host, so a broken tauceti.toml or $TAUCETI_CONF must not
+# stop it here. It is recognised before the bootstrap (cli_flags.py), which it skips; cli.main()
+# refuses to run anything else without the bootstrap.
+HOST_DOCTOR = _host_doctor_invocation()
+
 try:
-    _bootstrap_worker_project()
+    if not HOST_DOCTOR:
+        _bootstrap_worker_project()
 except (ValueError, OSError) as _configuration_error:
     import sys
 

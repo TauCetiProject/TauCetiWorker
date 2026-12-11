@@ -54,6 +54,7 @@ from .agents import (
 from .budget import BudgetError
 from .budget_cli import add_budget_parser, cmd_budget
 from .claude_api import api_mode, configure_api
+from .cli_flags import add_doctor_flags, add_github_account_flag, add_source_flags
 from .config import (
     EXTRA_ROADMAP_PROMPT_MAX_CHARS,
     AdmissionUnavailable,
@@ -211,62 +212,6 @@ environment (each flag overrides its matching variable; full reference linked be
 full reference:
   https://github.com/TauCetiProject/TauCetiWorker/blob/main/docs/reference.md
 """
-
-
-def add_github_account_flag(p: argparse.ArgumentParser) -> None:
-    p.add_argument(
-        "--github-state-url",
-        default=argparse.SUPPRESS,
-        help="shared GitHub state service URL (Tau Ceti public mirror by default; empty disables)",
-    )
-    p.add_argument(
-        "--github-state-token-file",
-        default=argparse.SUPPRESS,
-        help="private service client token file (not needed for the public Tau Ceti mirror)",
-    )
-    p.add_argument(
-        "--github-account",
-        default=argparse.SUPPRESS,
-        metavar="LOGIN",
-        help="use this GitHub login without changing gh's active account; defaults to "
-        "$TAUCETI_GITHUB_ACCOUNT, otherwise current gh authentication. Independent of --account (Codex)",
-    )
-
-
-def add_source_flags(parser):
-    parser.add_argument(
-        "--github",
-        action=argparse.BooleanOptionalAction,
-        default=argparse.SUPPRESS,
-        help="discover GitHub PRs (default: enabled)",
-    )
-    parser.add_argument(
-        "--forgejo",
-        action=argparse.BooleanOptionalAction,
-        default=argparse.SUPPRESS,
-        help="discover Forgejo PRs (default: disabled; opt in for supervised trials)",
-    )
-    parser.add_argument(
-        "--forges", choices=("both", "github", "forgejo"), default=argparse.SUPPRESS, help=argparse.SUPPRESS
-    )
-    parser.add_argument(
-        "--new-pr-forge",
-        choices=("github", "forgejo"),
-        default=argparse.SUPPRESS,
-        help="destination for new PRs (default: github)",
-    )
-    parser.add_argument(
-        "--prefer-forge",
-        choices=("github", "forgejo"),
-        default=argparse.SUPPRESS,
-        help="within each landing tier, offer this forge's PR work first (default: no preference)",
-    )
-    parser.add_argument(
-        "--review-first",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="offer re-reviews and first reviews before any other PR work (default: landing order)",
-    )
 
 
 def add_work_flags(p: argparse.ArgumentParser) -> None:
@@ -968,24 +913,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="target repository LOC for an integrated projection (repeatable; defaults: 1e6, 1e7, 1e8)",
     )
 
-    doctor = sub.add_parser("doctor", help="check the environment (tools, bubble, quota creds)")
-    add_github_account_flag(doctor)
-    extras = doctor.add_mutually_exclusive_group()
-    extras.add_argument(
-        "--no-extras", dest="extras", action="store_false", help="Report only core project setup checks"
-    )
-    extras.add_argument("--extras", dest="extras", action="store_true", help=argparse.SUPPRESS)
-    doctor.set_defaults(extras=True)
-    doctor.add_argument("--online", action="store_true")
-    doctor.add_argument("--workflow")
-    doctor.add_argument("--field", action="append", default=[])
-    doctor.add_argument("--check", metavar="CHECK_ID", help="Report only this check, with its full repair instructions")
-    doctor.add_argument("--fix")
-    doctor.add_argument("--apply", action="store_true")
-    doctor.add_argument("--json", action="store_true")
-    doctor.add_argument(
-        "--host", action="store_true", help="Check only this host's prerequisites, even inside a project checkout"
-    )
+    # cli_flags.py defines the doctor flags: the package reads them for `doctor --host` before it
+    # loads the project configuration.
+    add_doctor_flags(sub.add_parser("doctor", help="check the environment (tools, bubble, quota creds)"))
 
     add_workers_parser(sub)
     add_budget_parser(sub)
@@ -1054,6 +984,12 @@ def main(argv: list[str] | None = None) -> int:
     selected_conf, remaining = conf_argument(list(sys.argv[1:] if argv is None else argv))
     args = parser.parse_args(remaining)
     cmd = args.cmd
+    from . import HOST_DOCTOR
+
+    if HOST_DOCTOR and not (cmd == "doctor" and args.host):
+        # The package skipped the project bootstrap for `doctor --host` (cli_flags.py); nothing else
+        # may run without it.
+        raise Die("the project configuration was not loaded for this command; this is a bug in cli_flags.py")
     if cmd == "_relink-between-rounds":
         from .background_relink import main as relink_between_rounds
 
