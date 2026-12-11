@@ -7935,6 +7935,48 @@ class WorkerAudits(Fixture):
         self.assertTrue(early["duplicates"]["log"].endswith("/early-duplicates.log"))
         self.assertIn("/audit-driver --duplicates-only", Path(early["duplicates"]["log"]).read_text())
 
+    def test_a_prepare_hands_an_early_nolint_ratchet_failure_to_the_same_session(self):
+        """Task 2282 (10 Dec 2026): the early lint's `@[nolint]` ratchet failed in 16 s, naming a declaration
+        but no module. That is a finding for the agent's own session, not an unavailable lint."""
+        self.service.tasks[1]["kind"] = "prepare"
+        self.findings(
+            "lint-findings",
+            "lint-env: @[nolint <linter>] application(s) under TauCeti/ not accounted for in "
+            "/v/scripts/lint-nolints-allowlist.txt (as '<linter> <declaration>'):\n"
+            "  unusedArguments TauCeti.SchurLe\n"
+            "Silencing an environment linter bypasses the baseline. If a @[nolint <linter>] is\n"
+            "::error::lint-env: unaccounted '@[nolint]' application(s); see the list above\n"
+            "LINT-ENV: FAIL \u2014 unaccounted '@[nolint]' application(s); see the list above",
+        )
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        early, again = outcome["early_lint"]
+        self.assertEqual((early["status"], early["findings"]), ("failed", 1), early)
+        self.assertEqual((early["lint"]["status"], early["lint"]["findings"]), ("failed", 1))
+        self.assertEqual(again["status"], "passed")
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        calls = self.agent_calls()
+        self.assertEqual([c["resume"] for c in calls], [None, "sess-1"])
+        self.assertIn("`@[nolint unusedArguments]` on `TauCeti.SchurLe` is not in the pinned", calls[1]["prompt"])
+        self.assertEqual(len((self.stub_dir / "audit-runs.log").read_text().splitlines()), 1)
+
+    def test_nolint_findings_without_a_listed_application_keep_the_fail_line(self):
+        fail = "LINT-ENV: FAIL \u2014 unaccounted '@[nolint]' application(s); see the list above"
+        self.assertEqual(repair_audit.nolint_findings("LINT-ENV: FAIL \u2014 driver failure: x\n"), [])
+        self.assertEqual(
+            repair_audit.nolint_findings(f"  unusedArguments TauCeti.X\n{fail}\n"),
+            [{"kind": "lint", "module": "", "message": fail}],
+        )
+        listed = repair_audit.nolint_findings(
+            f"{repair_audit.NOLINT_RATCHET_HEADER}/a.txt:\n  unusedArguments TauCeti.\u00aba b\u00bb\n"
+            f"  simpNF TauCeti.Z\nSilencing\n  unusedArguments TauCeti.after\n{fail}\n"
+        )
+        self.assertEqual(len(listed), 2)
+        self.assertIn("`TauCeti.\u00aba b\u00bb`", listed[0]["message"])
+        self.assertIn("`@[nolint simpNF]` on `TauCeti.Z`", listed[1]["message"])
+
     def test_the_early_duplicate_check_runs_without_changed_modules(self):
         worktree = self.root / "wt"
         repair.create_worktree(self.content.clone, self.content.base, worktree)
@@ -8740,6 +8782,7 @@ class StreamAudits(WorkerAudits):
     test_an_early_lint_that_cannot_run_leaves_the_verification_as_before = None
     test_two_early_handoffs_then_the_verification_runs_as_before = None
     test_a_prepare_hands_an_early_duplicate_declaration_to_the_same_session = None
+    test_a_prepare_hands_an_early_nolint_ratchet_failure_to_the_same_session = None
 
 
 class SessionStartLints(Fixture):
