@@ -10,7 +10,6 @@ not decide review authority or CI success.
 from __future__ import annotations
 
 import base64
-import copy
 import os
 import re
 import shutil
@@ -19,10 +18,9 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
 
 from tauceti_tools.ci_candidate import RepositoryIdentity
-from tauceti_tools.forge import AmbiguousWrite, ForgeError, Forgejo, Incomplete, RepositoryRef
+from tauceti_tools.forge import AmbiguousWrite, ForgeError, Incomplete, RepositoryRef
 
 from .ci_requests import FrozenRequest
 from .ports import FastForwardResult
@@ -42,7 +40,7 @@ RETAIN_PUSH_REFS = 10
 RETAIN_PUSH_FAILURES = 2
 RETAIN_CONTINUE_SECONDS = 240
 # Candidate retention reads the complete target set up to this many times after the pushes, within the
-# same budget. The namespace listing took 25 to over 60 s that day; one cut listing must not discard a
+# same budget. The ref listing took 25 to over 60 s that day; one cut listing must not discard a
 # retention whose pushes all succeeded.
 RETAIN_OBSERVATIONS = 2
 
@@ -202,71 +200,42 @@ class ForgejoGitSource:
             return native_retained_ref(ref)
         return ref
 
-    def _listing_client(self):
-        """The API client for a CI request namespace listing, with the Git transport timeout.
-
-        Forgejo answers `git/refs/heads/tauceti-ci/<binding>/<request>` slowly on a repository
-        with many branches: 20 to 46 s on 10 Dec 2026 (about 21,000 branches, Forgejo busy).
-        The client's 30 s default then failed every candidate retention check and stalled the
-        queue head. Only this listing gets the longer timeout; every other request, including
-        those made under the controller lock, keeps the client's own."""
-        client = self.client
-        if isinstance(client, Forgejo) and client.timeout < self.timeout:
-            client = copy.copy(client)
-            client.timeout = self.timeout
-        return client
-
     def ref_sha(self, repo, ref):
         ref = self._ref(ref if ref.startswith("refs/") else "refs/" + ref)
         return self._remote_refs(repo, [ref])[ref]
 
     def _remote_refs(self, repo, refs):
+        """Observe the remote tips of exact refs with one `git ls-remote`, `None` for an absent ref.
+
+        On 11 Dec 2026 the Forgejo refs API took 22 to 59 s (typically about 35 s) to list
+        TauCeti's refs, and `git ls-remote` 15 to 31 s whatever the number of refs (40.7k refs, about
+        13,200 of them `tauceti-ci/` branches). Both scale with the repository, not the request, so
+        one read serves every ref. `--heads` asks the server for `refs/heads/` only when every
+        target is a branch (CI and retained refs always are); the patterns are matched by Git on the
+        client against the tail of each name, so only exact names are kept. The read runs with the
+        Git transport timeout and the source bearer, and outside the source lock: it touches only
+        the remote, and a fetch made under the controller lock must not wait behind it."""
         refs = tuple(self._ref(ref if ref.startswith("refs/") else "refs/" + ref) for ref in refs)
         remote = {self._remote_ref(ref): ref for ref in refs}
         if not refs or len(refs) > 4096 or len(remote) != len(refs):
             raise ValueError("source ref lookup needs bounded distinct refs")
-        groups = {}
-        for ref in remote:
-            # Only a single immutable CI request has a bounded shared namespace.
-            # Queue outbox batches can span years of input/batch refs; read those
-            # by their exact names instead of listing a growing queue prefix.
-            prefix = ref
-            if re.fullmatch(
-                r"refs/heads/tauceti-ci/[0-9a-f]{32}/[0-9a-f]{32}/(?:candidate|members|member-(?:[1-9][0-9]*|[0-9a-f]{64}))",
-                ref,
-            ):
-                prefix = ref.rsplit("/", 1)[0]
-            groups.setdefault(prefix, []).append(ref)
-        with self._lock:
-            self._bound(repo)
-            found = dict.fromkeys(refs)
-            for prefix, targets in groups.items():
-                client = self.client if prefix in targets else self._listing_client()
-                try:
-                    rows = client.request(
-                        "GET", f"repos/{self.repository.name}/git/refs/" + quote(prefix.removeprefix("refs/"), safe="/")
-                    )
-                except ForgeError as error:
-                    if error.status != 404:
-                        raise
-                    rows = []
-                if isinstance(rows, dict):
-                    if rows.get("ref") not in targets:
-                        raise Incomplete("source ref response identifies a different ref")
-                    rows = [rows]
-                if not isinstance(rows, list):
-                    raise Incomplete("source ref listing is unavailable")
-                for row in rows:
-                    if not isinstance(row, dict) or not isinstance(row.get("ref"), str):
-                        raise Incomplete("source ref listing is malformed")
-                    if row["ref"] not in targets:
-                        continue
-                    logical = remote[row["ref"]]
-                    if found[logical] is not None or not isinstance(row.get("object"), dict):
-                        raise Incomplete("source ref listing is ambiguous")
-                    found[logical] = self._sha(row["object"].get("sha"))
-            self._bound(repo)
-            return found
+        heads = ["--heads"] if all(ref.startswith("refs/heads/") for ref in remote) else []
+        self._bound(repo)
+        listing = self._git("ls-remote", *heads, self.repository.clone_url, *remote).stdout
+        found = dict.fromkeys(refs)
+        for line in listing.splitlines():
+            try:
+                sha, ref = line.decode("utf-8").split("\t")
+            except (UnicodeError, ValueError):
+                raise Incomplete("source ref listing is malformed") from None
+            if ref not in remote:
+                continue
+            logical = remote[ref]
+            if found[logical] is not None:
+                raise Incomplete("source ref listing is ambiguous")
+            found[logical] = self._sha(sha)
+        self._bound(repo)
+        return found
 
     def fetch_refs(self, repo, refspecs):
         refspecs = tuple(refspecs)
@@ -388,15 +357,16 @@ class ForgejoGitSource:
             normalized.append((self._remote_ref(ref), sha))
         if len({ref for ref, _ in normalized}) != len(normalized):
             raise ValueError("duplicate retained ref")
-        with self._lock:
-            pending = []
-            observed = self._remote_refs(repo, [ref for ref, _ in normalized])
-            for ref, sha in normalized:
-                current = observed[ref]
-                if current not in (None, sha):
-                    raise ForgeError("retained source ref already names another commit")
-                if current is None:
-                    pending.append((ref, sha))
+        # Observed outside the source lock (see `_remote_refs`); each push below takes it, and the
+        # absent-ref leases refuse a ref created between this read and its push.
+        pending = []
+        observed = self._remote_refs(repo, [ref for ref, _ in normalized])
+        for ref, sha in normalized:
+            current = observed[ref]
+            if current not in (None, sha):
+                raise ForgeError("retained source ref already names another commit")
+            if current is None:
+                pending.append((ref, sha))
         if not pending:
             return  # every ref already names its expected commit; nothing to push or re-read
         failed, failures, since = False, 0, None

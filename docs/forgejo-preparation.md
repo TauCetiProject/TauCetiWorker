@@ -779,9 +779,14 @@ names and CI's `refs/heads/tauceti-ci/` names. The former map to remote branches
 `refs/heads/tauceti-ci/queue/`; fetch maps back into the original local names.
 This lets Forgejo's ordinary branch rules protect every remote retained ref.
 A frozen request's source identity, candidate tree, base ancestry and commit
-objects are checked before retention. CI refs for one immutable request share a
-bounded API lookup. Other queue refs use exact-name lookups, so a batch spanning
-many inputs never scans the growing retained namespace.
+objects are checked before retention. Remote ref tips are read with one
+`git ls-remote` of the exact names (with `--heads` when they are all branches), using
+the source bearer and the Git transport timeout (120 s by default). Forgejo's refs API
+took 22 to 59 s to list TauCeti's refs on 11 Dec 2026 and `ls-remote` 15 to 31 s, both
+whatever the number of refs asked for, so one read serves a whole batch. The read
+touches only the remote and runs outside the source lock, so a fetch made under the
+controller lock does not wait behind it; identity checks bracket it, and absent-ref
+push leases cover a ref created between the read and a push.
 Configure a `tauceti-ci/**` branch-protection rule that permits the dedicated controller to create refs and refuses contributor writes;
 GitHub builds receive a source read credential. The real-server fixture exercises
 this rule, including a contributor's attempted replacement of a retained ref.

@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -194,19 +195,61 @@ class SourceGit(unittest.TestCase):
             self.assertNotIn("SECRET", str(error.exception))
             self.assertNotIn("fixture-source-token", str(error.exception))
 
-    def test_targeted_ref_lookup_ignores_extra_prefix_matches_and_rejects_duplicates(self):
-        exact = {"ref": "refs/heads/main", "object": {"sha": "a" * 40}}
-        self.api.request.return_value = [{"ref": "refs/heads/x/refs/heads/main", "object": {"sha": "b" * 40}}, exact]
-        self.assertEqual(self.source.ref_sha("team/Math", "heads/main"), "a" * 40)
-        self.api.request.assert_called_once_with("GET", "repos/team/Math/git/refs/heads/main")
-        self.api.request.return_value = [exact, exact]
-        with self.assertRaises(Incomplete):
-            self.source.ref_sha("team/Math", "heads/main")
+    def listing(self, *lines):
+        """Patch `_git` so `ls-remote` answers `lines`; record its arguments in `self.listings`."""
+        real, self.listings = self.source._git, []
+
+        def git(*args, **kwargs):
+            if args[0] != "ls-remote":
+                return real(*args, **kwargs)
+            self.listings.append(args[1:])
+            return subprocess.CompletedProcess([], 0, b"".join(line + b"\n" for line in lines), b"")
+
+        return patch.object(self.source, "_git", side_effect=git)
+
+    def test_targeted_ref_lookup_ignores_extra_tail_matches_and_rejects_duplicates(self):
+        exact = b"a" * 40 + b"\trefs/heads/main"
+        with self.listing(b"b" * 40 + b"\trefs/heads/x/refs/heads/main", exact):
+            self.assertEqual(self.source.ref_sha("team/Math", "heads/main"), "a" * 40)
+        self.assertEqual(self.listings, [("--heads", self.repository.clone_url, "refs/heads/main")])
+        self.api.request.assert_not_called()
+        for lines in ((exact, exact), (b"a" * 40 + b" refs/heads/main",), (b"\xff\trefs/heads/main",)):
+            with self.subTest(lines=lines), self.listing(*lines), self.assertRaises(Incomplete):
+                self.source.ref_sha("team/Math", "heads/main")
+        for sha in (b"0" * 40, b"A" * 40, b"a" * 39):
+            with self.subTest(sha=sha), self.listing(sha + b"\trefs/heads/main"), self.assertRaises(ValueError):
+                self.source.ref_sha("team/Math", "heads/main")
+
+    def listing_process(self, returncode, stdout, stderr=b""):
+        """Patch `Popen` so only `git ls-remote` gets a fake process; return the patch and the process."""
+        real, process = subprocess.Popen, Mock(args=[], returncode=returncode, pid=12345)
+        process.communicate.return_value = (stdout, stderr)
+
+        def popen(args, **kwargs):
+            return process if "ls-remote" in args else real(args, **kwargs)
+
+        return patch("tauceti_queue.forgejo_git.subprocess.Popen", side_effect=popen), process
+
+    def test_absent_refs_are_none_and_a_failed_listing_is_not_an_empty_success(self):
+        with self.listing():
+            self.assertEqual(self.source._remote_refs("team/Math", ["refs/heads/main"]), {"refs/heads/main": None})
+        popen, _ = self.listing_process(128, b"", b"fatal: SECRET fixture-source-token")
+        with popen:
+            with self.assertRaises(ForgeError) as error:
+                self.source.ref_sha("team/Math", "heads/main")
+        self.assertNotIsInstance(error.exception, AmbiguousWrite)
+        self.assertNotIn("fixture-source-token", str(error.exception))
+
+    def test_non_branch_refs_are_listed_without_the_branch_prefix(self):
+        with self.listing(b"a" * 40 + b"\trefs/pull/1/head", b"b" * 40 + b"\trefs/pull/1/head^{}"):
+            refs = self.source._remote_refs("team/Math", ["refs/pull/1/head", "refs/heads/main"])
+        self.assertEqual(refs, {"refs/pull/1/head": "a" * 40, "refs/heads/main": None})
+        self.assertEqual(self.listings, [(self.repository.clone_url, "refs/pull/1/head", "refs/heads/main")])
 
     def test_custom_local_queue_refs_resolve_to_protected_remote_branches(self):
-        self.api.request.return_value = [{"ref": "refs/heads/tauceti-ci/queue/input/1", "object": {"sha": "a" * 40}}]
-        self.assertEqual(self.source.ref_sha("team/Math", "refs/tauceti-queue/input/1"), "a" * 40)
-        self.api.request.assert_called_once_with("GET", "repos/team/Math/git/refs/heads/tauceti-ci/queue/input/1")
+        with self.listing(b"a" * 40 + b"\trefs/heads/tauceti-ci/queue/input/1"):
+            self.assertEqual(self.source.ref_sha("team/Math", "refs/tauceti-queue/input/1"), "a" * 40)
+        self.assertEqual(self.listings, [("--heads", self.repository.clone_url, "refs/heads/tauceti-ci/queue/input/1")])
         self.api.repository.return_value = {"id": 41, "full_name": "TEAM/math"}
         self.source._bound("team/Math")
 
@@ -244,46 +287,101 @@ class SourceGit(unittest.TestCase):
                 1,
             )
 
-    def test_mixed_queue_batches_never_list_the_whole_retention_namespace(self):
-        self.source._remote_refs("team/Math", ["refs/tauceti-queue/input/1", "refs/tauceti-queue/input/2"])
+    def test_one_listing_reads_every_ref_by_its_exact_name(self):
+        prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
+        with self.listing(
+            b"c" * 40 + b"\trefs/heads/tauceti-ci/queue/input/2", f"{'d' * 40}\t{prefix}/candidate".encode()
+        ):
+            refs = self.source._remote_refs(
+                "team/Math", ["refs/tauceti-queue/input/1", "refs/tauceti-queue/input/2", prefix + "/candidate"]
+            )
         self.assertEqual(
-            [call.args[1] for call in self.api.request.call_args_list],
+            refs,
+            {
+                "refs/tauceti-queue/input/1": None,
+                "refs/tauceti-queue/input/2": "c" * 40,
+                prefix + "/candidate": "d" * 40,
+            },
+        )
+        self.assertEqual(
+            self.listings,
             [
-                "repos/team/Math/git/refs/heads/tauceti-ci/queue/input/1",
-                "repos/team/Math/git/refs/heads/tauceti-ci/queue/input/2",
+                (
+                    "--heads",
+                    self.repository.clone_url,
+                    "refs/heads/tauceti-ci/queue/input/1",
+                    "refs/heads/tauceti-ci/queue/input/2",
+                    prefix + "/candidate",
+                )
             ],
         )
-        self.api.request.reset_mock()
-        prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
-        self.source._remote_refs("team/Math", [prefix + "/candidate", prefix + "/member-1"])
-        self.api.request.assert_called_once_with("GET", "repos/team/Math/git/refs/" + prefix.removeprefix("refs/"))
+        self.assertEqual(self.api.repository.call_count, 2, "identity checks bracket the listing")
 
-    def test_only_a_request_namespace_listing_gets_the_git_transport_timeout(self):
+    def test_the_listing_uses_the_git_transport_timeout_and_scoped_source_credentials(self):
         api = Forgejo(self.repository.forge, token="fixture-api-token")
-        self.assertEqual(api.timeout, 30)
         source = ForgejoGitSource(self.identity, api, self.clone, token="fixture-source-token")
-        opened = []
-
-        def open_(request, timeout):
-            path = request.full_url.removeprefix(api.forge.api_url + "/")
-            opened.append((path, timeout))
-            body = b'{"id": 41, "full_name": "team/Math"}' if path == "repos/team/Math" else b"[]"
-            response = Mock(status=200, reason="OK", headers={})
-            response.read.return_value = body
-            response.__enter__ = Mock(return_value=response)
-            response.__exit__ = Mock(return_value=False)
-            return response
-
-        prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
-        listing = "repos/team/Math/git/refs/" + prefix.removeprefix("refs/")
-        with patch.object(api, "_opener", Mock(open=Mock(side_effect=open_))):
-            source._remote_refs("team/Math", [prefix + "/candidate", prefix + "/member-1"])
-            source.ref_sha("team/Math", prefix + "/candidate")
-            source.ref_sha("team/Math", "heads/main")
-        self.assertEqual([timeout for path, timeout in opened if path == listing], [120, 120])
-        self.assertIn(("repos/team/Math/git/refs/heads/main", 30), opened)
-        self.assertEqual({timeout for path, timeout in opened if path != listing}, {30})
+        popen, process = self.listing_process(0, b"a" * 40 + b"\trefs/heads/main\n")
+        with patch.object(source, "_bound"), patch.object(api, "request") as request, popen as run:
+            self.assertEqual(source.ref_sha("team/Math", "heads/main"), "a" * 40)
+        request.assert_not_called()
         self.assertEqual(api.timeout, 30)
+        process.communicate.assert_called_once_with(timeout=120)
+        args, env = run.call_args.args[0], run.call_args.kwargs["env"]  # the last process is the listing
+        self.assertEqual(args[-4:], ["ls-remote", "--heads", self.repository.clone_url, "refs/heads/main"])
+        self.assertNotIn("fixture-source-token", " ".join(args))
+        self.assertEqual(env["GIT_CONFIG_KEY_1"], "http.https://source.example/team/Math.git.extraHeader")
+        self.assertIn(base64.b64encode(b"x-access-token:fixture-source-token").decode(), env["GIT_CONFIG_VALUE_1"])
+
+    def test_a_slow_listing_does_not_hold_up_a_concurrent_fetch(self):
+        prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
+        listing, release, fetched = threading.Event(), threading.Event(), threading.Event()
+        real, pushed = self.source._git, []
+
+        def git(*args, **kwargs):
+            if args[0] == "ls-remote":
+                listing.set()
+                release.wait(10)
+                return subprocess.CompletedProcess([], 0, b"".join(pushed), b"")
+            if args[0] == "fetch":
+                fetched.set()
+                return subprocess.CompletedProcess([], 0, b"", b"")
+            if args[0] == "cat-file":
+                return subprocess.CompletedProcess([], 0, b"commit\n", b"")
+            if args[0] == "push":
+                specs = [a.split(":", 1) for a in args if ":refs/" in a and not a.startswith("--")]
+                pushed.extend(f"{sha}\t{ref}\n".encode() for sha, ref in specs)
+                return subprocess.CompletedProcess([], 0, b"", b"")
+            return real(*args, **kwargs)
+
+        updates = [(prefix + "/candidate", "c" * 40)]
+        for name, observe in (
+            ("ref_sha", lambda: self.source.ref_sha("team/Math", "heads/main")),
+            ("update_refs", lambda: self.source.update_refs("team/Math", updates)),
+        ):
+            for event in (listing, release, fetched):
+                event.clear()
+            with self.subTest(observation=name), patch.object(self.source, "_git", side_effect=git):
+                errors = []
+
+                def run(errors=errors, observe=observe):
+                    try:
+                        observe()
+                    except BaseException as error:
+                        errors.append(error)
+
+                observer = threading.Thread(target=run)
+                observer.start()
+                try:
+                    self.assertTrue(listing.wait(10), "the listing started")
+                    fetcher = threading.Thread(target=lambda: self.source.fetch_refs("team/Math", ["a" * 40]))
+                    fetcher.start()
+                    self.assertTrue(fetched.wait(10), "the fetch reached its transport while the listing was blocked")
+                    fetcher.join(10)
+                finally:
+                    release.set()
+                    observer.join(10)
+                self.assertFalse(observer.is_alive())
+                self.assertEqual(errors, [])
 
     def test_retention_of_refs_already_at_their_commits_reads_them_once(self):
         prefix = "refs/heads/tauceti-ci/" + "a" * 32 + "/" + "b" * 32
@@ -296,13 +394,6 @@ class SourceGit(unittest.TestCase):
             self.source.update_refs("team/Math", updates)
         refs.assert_called_once()
         self.assertFalse(any(call.args[0] == "push" for call in git.call_args_list))
-
-    def test_single_object_ref_response_is_exact_and_validated(self):
-        self.api.request.return_value = {"ref": "refs/heads/main", "object": {"sha": "a" * 40}}
-        self.assertEqual(self.source.ref_sha("team/Math", "heads/main"), "a" * 40)
-        self.api.request.return_value = {"ref": "refs/heads/other", "object": {"sha": "a" * 40}}
-        with self.assertRaises(Incomplete):
-            self.source.ref_sha("team/Math", "heads/main")
 
     def test_an_already_visible_tip_is_reconciled_without_another_push(self):
         self.assertTrue(self.promotion(None, b"", 1, initial="b" * 40).ok)
