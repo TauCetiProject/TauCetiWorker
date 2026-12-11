@@ -581,6 +581,23 @@ class SharedAttemptsTests(unittest.TestCase):
         second.observe_rebase_progress(newer, handoff=False)
         self.assertEqual(second._rebase_checkpoint(7)["build_status_at"], 200)
 
+    def test_a_shared_checkpoint_keeps_the_latest_build_time_of_its_head(self):
+        first, second = self.counters("first"), self.counters("second")
+        checkpoint = replace(healthy(), head_oid="b" * 40, build_status_at=90)
+        second.observe_rebase_progress(checkpoint, handoff=False)
+        current = second.rebase_budget_key(7)
+        for _ in range(survey_mod.MAX_REBASE_ATTEMPTS):
+            second.incr(current)
+        # A rerun turns the same head green again later; an earlier time does not bring it back.
+        for at in (200, 150):
+            second.observe_rebase_progress(replace(checkpoint, build_status_at=at), handoff=False)
+            self.assertEqual(second._rebase_checkpoint(7)["build_status_at"], 200)
+            self.assertEqual(second.rebase_budget_key(7), current)
+        # A survey of a temporary head, read at 100 and published late, cannot reopen the budget.
+        first.observe_rebase_progress(replace(healthy(), head_oid="a" * 40, build_status_at=100), handoff=False)
+        self.assertEqual(first.rebase_budget_key(7), current)
+        self.assertEqual(first.read(current), survey_mod.MAX_REBASE_ATTEMPTS)
+
     def test_a_private_checkpoint_renews_on_every_new_healthy_head(self):
         private = self.counters("private", shared=False)
         private.observe_rebase_progress(replace(healthy(), head_oid="a" * 40, build_status_at=200), handoff=False)

@@ -382,9 +382,10 @@ class Counters:
             with self._locked() if shared else contextlib.nullcontext():
                 stored = self._rebase_checkpoint(patch.number)
                 if stored is not None and stored["head"] == patch.head_oid:
-                    # The budget key names only the head, so recording its build time, once known, keeps
-                    # its budget and lets the time reject a delayed survey's older head.
-                    if not shared or at is None or stored["build_status_at"] is not None:
+                    # The budget key names only the head, so recording its latest build time (a rerun
+                    # can post a later one for the same head) keeps its budget and lets the time reject
+                    # a delayed survey's older head.
+                    if not shared or not self._rebase_checkpoint_is_newer(at, stored):
                         return
                 elif stored is not None and shared and not self._rebase_checkpoint_is_newer(at, stored):
                     # Workers survey at different times, so a shared checkpoint moves only forward. A
