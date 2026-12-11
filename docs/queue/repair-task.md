@@ -587,9 +587,14 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      (`TAUCETI_LEAN_SLOT_HELD`), so nested compilers never wait for each other; a lock error that is
      not contention runs Lean without a slot rather than wait.
    - While the critical preparation runs, the worker samples memory every 10 s. When it is tight
-     (under 8 GiB available, or a cgroup's `full` pressure at 40% over 10 s; systemd-oomd kills a
-     repair unit at 80% for 30 s), `limit` drops to the cap at once and `lean-jobs/fallback.json`
-     keeps every worker's builds at the cap for 3 hours. Three samples in a row missing either
+     (under 8 GiB available, a cgroup's `full` pressure over 10 s at 50%, or at 40% in three samples
+     in a row; systemd-oomd kills a repair unit when the repair slice is above 80% for 30 s), `limit`
+     drops to the cap at once and `lean-jobs/fallback.json` keeps later critical preparations at the
+     cap until 30 minutes after the last sample at 40% or tight that the fallen-back preparation's
+     watch took (a later preparation starts a boost only at under 10% pressure over a minute and
+     32 GiB available). A single sample at 40% is not
+     enough: on tauchonki2 such one-off readings ended 12 of 39 boosts (6 to 10 Dec), while each
+     oomd kill followed minutes of climbing pressure. Three samples in a row missing either
      memory figure, `critical_lean_jobs` turned off, the others' reservations unreadable, or another
      worker without a lease (one that gave it up builds unseen) narrow the
      running build the same way, without holding the others back; a lower `critical_lean_jobs` or
