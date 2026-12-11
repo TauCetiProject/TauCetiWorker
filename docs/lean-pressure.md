@@ -10,8 +10,18 @@ Before starting a compiler, the helper samples aggregate CPU use for a random
 the threshold below, sleeping for a fresh random **1–5 seconds** before checking
 again. CPU use is busy `/proc/stat` ticks, excluding idle and I/O wait, normalized
 across all CPUs. Memory use is `MemTotal - MemAvailable`, also bounded by finite
-cgroup-v2 ancestor `memory.max` and `memory.high` limits; clean file cache is reclaimable, while shared memory,
+cgroup-v2 ancestor `memory.max` limits; clean file cache is reclaimable, while shared memory,
 dirty pages, and writeback pages remain charged.
+
+`memory.high` is a throttling threshold, not capacity, so it does not shrink that
+figure. The helper also waits while the nearest finite ancestor `memory.high` or
+`memory.max` is less than `LIMIT_HEADROOM_BYTES` (2 GiB, about two typical Lean
+jobs) above the cgroup's charged memory less its clean file cache. A controller
+can lower `memory.high` live far below what the host has free (TauCetiFleet holds
+the repair slice to what its VMs leave), and a compiler started into a slice at
+its `memory.high` only adds throttling pressure, which systemd-oomd answers by
+killing the whole unit. A limit far above use, `max`, missing cgroup files and
+cgroup v1 never delay a compiler.
 
 The memory threshold is
 `max(60, floor(100 - 200 * WORST_FILE_RSS_BYTES / total_bytes) - 1)` percent.
