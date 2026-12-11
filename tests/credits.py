@@ -930,6 +930,11 @@ class Findings(RoundFixture, unittest.TestCase):
         def to_the_fork():
             git("remote", "set-url", "origin", str(fork), cwd=self.checkout)
 
+        def to_the_fork_with_the_canonical_url_added():
+            canonical = git("config", "--get", "remote.origin.url", cwd=self.checkout).strip()
+            git("remote", "set-url", "origin", str(fork), cwd=self.checkout)
+            git("remote", "set-url", "--add", "origin", canonical, cwd=self.checkout)
+
         def tracking_from_the_fork_while_canonical_is_unreachable():
             git("fetch", "--quiet", str(fork), "+refs/heads/main:refs/remotes/origin/main", cwd=self.checkout)
             content.rename(self.tmp / "content.away")
@@ -937,6 +942,7 @@ class Findings(RoundFixture, unittest.TestCase):
 
         for repoint, why in (
             (to_the_fork, "it is not on the content base"),
+            (to_the_fork_with_the_canonical_url_added, "it is not on the content base"),
             (tracking_from_the_fork_while_canonical_is_unreachable, "does not know the content base"),
         ):
             with self.subTest(repoint.__name__), patch.object(self.work, "run_agent_host", side_effect=agent(repoint)):
