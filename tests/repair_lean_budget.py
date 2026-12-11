@@ -127,6 +127,65 @@ class Grant(unittest.TestCase):
         self.assertFalse(budget.pressured({**ROOMY, "pressure10": None}))
         self.assertIn("pressure", budget.tight({**ROOMY, "pressure10": 65.0}))
 
+    def test_a_cgroup_limit_close_to_use_stops_a_boost_and_falls_back(self):
+        # The repair slice's memory.high, lowered live by the fleet controller, while the host has room.
+        self.assertTrue(budget.boost_allowed({**ROOMY, "headroom": None}), "no finite limit")
+        self.assertTrue(budget.boost_allowed({**ROOMY, "headroom": 40 * GIB}))
+        self.assertFalse(budget.boost_allowed({**ROOMY, "headroom": 20 * GIB}))
+        self.assertIsNone(budget.tight({**ROOMY, "headroom": 20 * GIB}))
+        self.assertIn("cgroup memory limit", budget.tight({**ROOMY, "headroom": 2 * GIB}))
+
+    def test_the_memory_sample_reads_the_nearest_cgroup_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc, cg = Path(directory) / "proc", Path(directory) / "cgroup"
+            (proc / "self").mkdir(parents=True)
+            (proc / "meminfo").write_text("MemTotal: 134217728 kB\nMemAvailable: 100663296 kB\n")
+            (proc / "self/cgroup").write_text("0::/tauceti.slice/repair.slice/worker.service\n")
+            for name, high, current, file in (
+                ("tauceti.slice", "max", 90, 10),
+                ("tauceti.slice/repair.slice", 6, 5, 2),
+                ("tauceti.slice/repair.slice/worker.service", "max", 2, 0),
+            ):
+                group = cg / name
+                group.mkdir(parents=True)
+                (group / "memory.high").write_text(f"{high if high == 'max' else high * GIB}\n")
+                (group / "memory.max").write_text("max\n")
+                (group / "memory.current").write_text(f"{current * GIB}\n")
+                (group / "memory.stat").write_text(f"file {file * GIB}\nshmem 0\nfile_dirty {GIB // 2}\n")
+            (cg / "tauceti.slice/repair.slice/worker.service/memory.pressure").write_text(
+                "some avg10=1.00 avg60=1.00 avg300=1.00 total=1\nfull avg10=2.00 avg60=1.50 avg300=1.00 total=1\n"
+            )
+
+            def sample():
+                return budget.memory_sample(proc=proc, cgroup_root=cg)
+
+            # 6 GiB high, 5 GiB charged, 1.5 GiB of it clean cache: 2.5 GiB left.
+            self.assertEqual(
+                sample(), {"available": 96 * GIB, "pressure10": 2.0, "pressure60": 1.5, "headroom": int(2.5 * GIB)}
+            )
+            self.assertIn("cgroup memory limit", budget.tight(sample()))
+            # A hard memory.max lower than memory.high is the nearer limit.
+            (cg / "tauceti.slice/repair.slice/memory.max").write_text(f"{5 * GIB}\n")
+            self.assertEqual(sample()["headroom"], int(1.5 * GIB))
+            # Use far below the limit: the limit does not constrain.
+            (cg / "tauceti.slice/repair.slice/memory.max").write_text("max\n")
+            (cg / "tauceti.slice/repair.slice/memory.high").write_text(f"{80 * GIB}\n")
+            self.assertEqual(sample()["headroom"], int(76.5 * GIB))
+            self.assertTrue(budget.boost_allowed(sample()))
+            # Unreadable memory.stat: charged memory counts in full. Missing memory.current: no figure.
+            (cg / "tauceti.slice/repair.slice/memory.stat").unlink()
+            self.assertEqual(sample()["headroom"], 75 * GIB)
+            (cg / "tauceti.slice/repair.slice/memory.current").unlink()
+            self.assertIsNone(sample()["headroom"])
+            # Every limit `max`, or no limit files at all: no headroom figure, and that is no constraint.
+            (cg / "tauceti.slice/repair.slice/memory.high").write_text("max\n")
+            self.assertIsNone(sample()["headroom"])
+            # cgroup v1: no unified hierarchy line.
+            (proc / "self/cgroup").write_text("4:memory:/legacy\n")
+            self.assertEqual(
+                sample(), {"available": 96 * GIB, "pressure10": None, "pressure60": None, "headroom": None}
+            )
+
     def test_the_memory_sample_reads_this_host(self):
         sample = budget.memory_sample()
         if Path("/proc/meminfo").exists():

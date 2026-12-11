@@ -24,6 +24,11 @@ from pathlib import Path
 WORST_FILE_RSS_BYTES = 9_431_461_888
 MEMORY_FLOOR_PERCENT = 60
 CPU_LIMIT_PERCENT = 90
+# A new Lean waits while the nearest cgroup memory.high or memory.max is closer than this. About two
+# typical Lean jobs (0.75 to 1 GB each on tauchonki2, docs/queue/repair-task.md); the host check above
+# keeps the worst file's margin. Only a slice near its limit waits: a memory.high far above use never
+# delays a compiler.
+LIMIT_HEADROOM_BYTES = 2 * 1024**3
 MARKER = ".tauceti-lean.json"
 # A boosted TauCeti repair build (TauCetiWorker's tauceti_queue/repair_lean_budget.py): Lake's pool is
 # wider than today's per-build cap, and the worker can narrow it while it runs. Each Lean holds one of
@@ -84,6 +89,30 @@ def pause(seconds, reason):
             _TRACE.event("prepare")
 
 
+def _cgroup():
+    """This process's cgroup-v2 directory and the cgroup root, or None (cgroup v1 or no hierarchy)."""
+    relative = next(
+        (line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::")), None
+    )
+    if relative is None:
+        return None
+    root = Path("/sys/fs/cgroup")
+    return root / relative.lstrip("/"), root
+
+
+def _reclaimable(stats):
+    # Active clean file pages are reclaimable too. Counting them as
+    # permanently used could stall every waiter on a warm artifact cache
+    # until a new allocation triggers reclaim, which none would start.
+    return max(
+        0,
+        int(stats["file"])
+        - int(stats.get("shmem", 0))
+        - int(stats.get("file_dirty", 0))
+        - int(stats.get("file_writeback", 0)),
+    )
+
+
 def memory():
     """Available host RAM, bounded by enclosing cgroups' reclaimable headroom."""
     fields = {
@@ -91,37 +120,69 @@ def memory():
         for k, v in (line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
     }
     total, available = fields["MemTotal"], fields["MemAvailable"]
-    relative = next(
-        (line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::")), None
-    )
-    if relative is None:
+    found = _cgroup()
+    if found is None:
         return total, available
-    root = Path("/sys/fs/cgroup")
-    group = root / relative.lstrip("/")
+    group, root = found
     while group.is_relative_to(root):
         # memory.high triggers reclaim/throttling; it is not a capacity cap.
         # Treating a dynamic soft threshold as total RAM can make every wrapper
         # wait while spare host memory sits unused. Keep all hard ancestor caps.
+        # `limit_headroom` checks the distance to memory.high separately.
         maximum = group / "memory.max"
         if maximum.exists() and (value := maximum.read_text().strip()) != "max":
             limit = int(value)
             stats = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
-            # Active clean file pages are reclaimable too. Counting them as
-            # permanently used could stall every waiter on a warm artifact cache
-            # until a new allocation triggers reclaim, which none would start.
-            reclaimable = max(
-                0,
-                int(stats["file"])
-                - int(stats.get("shmem", 0))
-                - int(stats.get("file_dirty", 0))
-                - int(stats.get("file_writeback", 0)),
-            )
-            used = int((group / "memory.current").read_text()) - reclaimable
+            used = int((group / "memory.current").read_text()) - _reclaimable(stats)
             total, available = min(total, limit), min(available, max(0, limit - used))
         group = group.parent
     if total <= 0:
         raise ValueError("memory capacity is unavailable")
     return total, min(total, available)
+
+
+def limit_headroom():
+    """Bytes left before the nearest ancestor cgroup's memory.high or memory.max, counting clean file
+    cache as free; None without a finite limit (cgroup v1, no hierarchy, `max`, unreadable files).
+
+    A controller can lower memory.high live far below what the host has free (TauCetiFleet holds the
+    repair slice to what its VMs leave). Lean started into a slice at its memory.high is throttled,
+    and its pressure is what systemd-oomd kills the whole unit for, however much host RAM is free."""
+    try:
+        found = _cgroup()
+    except OSError:
+        return None
+    if found is None:
+        return None
+    group, root = found
+    headroom = None
+    while group.is_relative_to(root):
+        limits = []
+        for name in ("memory.high", "memory.max"):
+            try:
+                value = (group / name).read_text().strip()
+            except OSError:
+                continue
+            if value != "max":
+                try:
+                    limits.append(int(value))
+                except ValueError:
+                    continue
+        if limits:
+            try:
+                current = int((group / "memory.current").read_text())
+            except (OSError, ValueError):
+                current = None
+            if current is not None:
+                try:
+                    stats = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
+                    reclaimable = _reclaimable(stats)
+                except (OSError, ValueError, KeyError):
+                    reclaimable = 0
+                left = max(0, min(limits) - max(0, current - reclaimable))
+                headroom = left if headroom is None else min(headroom, left)
+        group = group.parent
+    return headroom
 
 
 def memory_limit(total):
@@ -190,21 +251,26 @@ def wait_for_capacity():
         total, available = memory()
         used = 100 * (1 - available / total)
         limit = memory_limit(total)
-        if cpu <= CPU_LIMIT_PERCENT and used <= limit:
+        headroom = limit_headroom()
+        near = headroom is not None and headroom < LIMIT_HEADROOM_BYTES
+        if cpu <= CPU_LIMIT_PERCENT and used <= limit and not near:
             if waiting and debug:
                 print("tauceti-lean: capacity available; starting Lean", file=sys.stderr, flush=True)
             return
         if not waiting and debug:
             print(
                 f"tauceti-lean: waiting (CPU {cpu:.1f}% / {CPU_LIMIT_PERCENT}%, "
-                f"memory {used:.1f}% / {limit}%); retrying with random 1–5s sleeps",
+                f"memory {used:.1f}% / {limit}%, cgroup headroom "
+                f"{'unlimited' if headroom is None else f'{headroom / 1024**3:.1f} GiB'}); "
+                "retrying with random 1–5s sleeps",
                 file=sys.stderr,
                 flush=True,
             )
         waiting = True
+        ram = used > limit or near
         pause(
             random.uniform(1, 5),
-            "cpu+ram" if cpu > CPU_LIMIT_PERCENT and used > limit else "cpu" if cpu > CPU_LIMIT_PERCENT else "ram",
+            "cpu+ram" if cpu > CPU_LIMIT_PERCENT and ram else "cpu" if cpu > CPU_LIMIT_PERCENT else "ram",
         )
 
 
