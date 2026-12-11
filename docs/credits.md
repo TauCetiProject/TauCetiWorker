@@ -81,8 +81,8 @@ After an agent that exits normally, the worker checks the finding:
 
 - `revision` must be the content base or one of its ancestors, as the worker's
   checkout has the base after fetching it once more from the selected content
-  repository (its `origin` is set back to that repository first, as before a
-  round, whatever the agent changed); a revision that is not, or a checkout that
+  repository by its URL, never through a remote the agent could have changed
+  (its `origin` is also set back to that repository, as before a round); a revision that is not, or a checkout that
   cannot fetch the base, refuses the finding. A Bubble
   round's content clone is the round's own and is gone when it ends, so its
   finding is checked in a clone the host makes and fetches itself

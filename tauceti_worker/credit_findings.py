@@ -152,8 +152,10 @@ def _git(checkout: Path, *args, timeout=120) -> subprocess.CompletedProcess:
 def published_base(checkout: Path) -> str:
     """The content base's commit as the selected content repository has it now, fetched into
     `checkout` after making its `origin` that repository again; "" when it cannot be fetched. The
-    agent may have repointed `origin` or rewritten its tracking refs, so neither is trusted."""
-    from .agents import repair_origin
+    agent may have repointed `origin` or rewritten its tracking refs, so neither is trusted, and the
+    fetch names the repository's URL rather than `origin`: a remote with several URLs fetches from
+    its first, while `repair_origin` reads its last."""
+    from .agents import checkout_url, repair_origin
     from .targets import content_base
 
     base = content_base()
@@ -161,7 +163,8 @@ def published_base(checkout: Path) -> str:
     try:
         if not (Path(checkout) / ".git").exists() or not repair_origin(Path(checkout)):
             return ""
-        if _git(checkout, "fetch", "-q", "origin", f"+refs/heads/{base}:{tracking}", timeout=600).returncode:
+        fetched = _git(checkout, "fetch", "-q", "--", checkout_url(), f"+refs/heads/{base}:{tracking}", timeout=600)
+        if fetched.returncode:
             return ""
         found = _git(checkout, "rev-parse", "-q", "--verify", tracking + "^{commit}", timeout=30)
     except (OSError, subprocess.SubprocessError):
