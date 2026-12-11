@@ -238,7 +238,7 @@ try:
     legacy = root / "workers.conf"
     legacy.write_text(
         "./tauceti work --loop --worker-id worker2 --agent codex --only rebase,review --ignore-quota --auto-refresh\n"
-        "./tauceti work --loop --worker-id worker3 --full-quality\n"
+        "./tauceti work --loop --worker-id worker3 --full-quality --all-roadmaps\n"
     )
     imported = wm.parse_legacy_config(legacy)
     assert imported[0].id == "worker2"
@@ -247,6 +247,7 @@ try:
     assert imported[0].auto_refresh is True
     assert imported[0].full_quality is False
     assert imported[1].full_quality is True
+    assert imported[0].all_roadmaps is False and imported[1].all_roadmaps is True
 
     # The full semantic model must remain parseable by the real work CLI.
     maximal = wm.WorkerSpec(
@@ -258,6 +259,7 @@ try:
         auto_refresh=True,
         roadmap_only="RepresentationTheory",
         roadmap_skip=("Algebra",),
+        all_roadmaps=True,
         roadmap_extra_identities=("Maintainer",),
         respect_claims=False,
         extra_roadmap_prompt="Work on the material relevant to Higher Topos Theory",
@@ -298,6 +300,14 @@ try:
     )
     assert "--full-quality" not in wm.WorkerSpec(id="plain").work_argv()
     assert build_parser().parse_args(["work"]).full_quality is None
+    # --all-roadmaps: rounds that choose their own area choose among every roadmap, not only the core ones.
+    assert parsed.all_roadmaps is True
+    assert wm.WorkerSpec.from_dict({"id": "all", "all_roadmaps": True}, 0).as_dict()["all_roadmaps"] is True
+    assert "all_roadmaps" not in wm.WorkerSpec(id="plain").as_dict()
+    assert "--all-roadmaps" not in wm.WorkerSpec(id="plain").work_argv()
+    assert wm._defer_read_policy_reload(
+        wm.WorkerSpec(id="attest", all_roadmaps=True), {"applied_spec": before, "state": "running"}
+    )
     assert build_parser().parse_args(["work", "--no-full-quality"]).full_quality is False
     # A worker that has NOT opted in must not emit the flag: the default is to leave the operator's
     # single-use refresh token alone.

@@ -182,8 +182,9 @@ multiple workers (share a host and coordinate through GitHub; a distinct id name
 environment (each flag overrides its matching variable; full reference linked below):
   TAUCETI_AGENT          default for --agent
   TAUCETI_WORKER_ID      pins the worker id (else `work` auto-assigns worker1, worker2, ...)
-  TAUCETI_ROADMAP_ONLY   single roadmap area or umbrella (unset = a fresh random area each round; "" = all areas)
+  TAUCETI_ROADMAP_ONLY   single roadmap area or umbrella (unset = a fresh random area each round; "" = the agent chooses)
   TAUCETI_ROADMAP_SKIP   comma-separated roadmap areas to exclude from selection
+  TAUCETI_ALL_ROADMAPS=1 same as --all-roadmaps
   TAUCETI_EXTRA_ROADMAP_PROMPT   extra guidance for roadmap rounds; default for --extra-roadmap-prompt
   TAUCETI_ROADMAP_TARGETS        operator target list for roadmap rounds; default for --roadmap-targets
   TAUCETI_PR             comma-separated PR numbers; default for --pr
@@ -397,8 +398,9 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "(docs/umbrellas.md): each round then authors in one member area drawn by weight and "
         "maintains PRs in all of them; an area of the same name wins. A name that is neither "
         "stops the worker at startup. "
-        "Empty string = all areas; omit entirely (and leave $TAUCETI_ROADMAP_ONLY "
-        "unset) to pick a fresh random area each round. Overrides "
+        "Empty string = the agent chooses the area; omit entirely (and leave $TAUCETI_ROADMAP_ONLY "
+        "unset) to pick a fresh random area each round. Both keep to the core roadmaps "
+        "unless --all-roadmaps. Overrides "
         "$TAUCETI_ROADMAP_ONLY for this run",
     )
     p.add_argument(
@@ -420,6 +422,15 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "--roadmap-skip OneParameterSemigroups. Excludes them from the auto-random pick and the "
         "all-areas case; --roadmap-only takes precedence if it names a skipped area. Overrides "
         "$TAUCETI_ROADMAP_SKIP for this run",
+    )
+    p.add_argument(
+        "--all-roadmaps",
+        dest="all_roadmaps",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="for roadmap rounds that choose their own area (no --roadmap-only, or an empty one), choose "
+        "among every roadmap rather than only those whose metadata.toml sets core = true. An area, "
+        "umbrella, target list or fleet focus is used as given either way. Sets $TAUCETI_ALL_ROADMAPS",
     )
     p.add_argument(
         "--roadmap-targets",
@@ -1520,6 +1531,8 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     # roadmap_skip()).
     if getattr(args, "roadmap_skip", None) is not None:
         os.environ["TAUCETI_ROADMAP_SKIP"] = args.roadmap_skip
+    if getattr(args, "all_roadmaps", None) is not None:
+        os.environ["TAUCETI_ALL_ROADMAPS"] = "1" if args.all_roadmaps else "0"
     # Refuse a --roadmap-only (or $TAUCETI_ROADMAP_ONLY) that names no roadmap area or umbrella before
     # anything starts: a misspelling let authoring run past --max-open-prs (issue 1164). The driver
     # checks; its rounds check again in round_scope, since the dashboard can change the value live.
