@@ -8,6 +8,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -2513,6 +2514,141 @@ class MixedExecution(MixedFixture, unittest.TestCase):
         with patch("tauceti_queue.mixed_landing.synchronize", side_effect=remote_wait):
             self.controller._drain_entry(entry, self.clock())
         self.assertEqual(self.controller.store.row("outbox", {"id": entry["id"]})["state"], "done")
+
+
+class MixedSynchronizeErrors(unittest.TestCase):
+    """Main synchronization keeps a transport failure's step and cause, and its divergence refusal."""
+
+    TOKEN = "fixture-writer-token"
+
+    def setUp(self):
+        from tauceti_queue import mixed_landing
+
+        self.landing = mixed_landing
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.identity = cc.RepositoryIdentity(RepositoryRef(Forge("forgejo", "https://forge.example"), "team/Math"), 41)
+        with patch.object(mixed_landing, "credential", return_value=self.TOKEN):
+            self.writer = mixed_landing.MainWriter(self.identity, self.tmp.name, "/unused/token", 6)
+        self.old, self.new = "a" * 40, "b" * 40
+        self.registry = Mock(
+            primary="github",
+            branch="main",
+            clone=self.tmp.name,
+            native=Mock(_token="fixture-reader-token"),
+            native_main=self.writer,
+        )
+        self.registry.profile.forgejo = self.identity
+
+    def synchronize(self, *, ancestor=True, tips=None):
+        tips = tips or [{"github": self.new, "forgejo": self.old}, {"github": self.new, "forgejo": self.new}]
+        with (
+            patch.object(self.landing, "tips", side_effect=tips),
+            patch.object(self.landing.chain, "is_ancestor", return_value=ancestor),
+        ):
+            return self.landing.synchronize(self.registry)
+
+    def test_main_writer_reads_use_the_git_transport_timeout(self):
+        self.assertEqual(self.writer.client.timeout, self.landing.WRITER_TIMEOUT)
+        self.assertEqual(self.writer.timeout, self.landing.WRITER_TIMEOUT)
+        self.assertGreaterEqual(self.landing.WRITER_TIMEOUT, 120)
+
+    def test_a_timed_out_writer_request_names_its_step_and_cause(self):
+        with (
+            patch.object(self.writer.client._opener, "open", side_effect=TimeoutError("timed out")),
+            self.assertRaises(ForgeError) as raised,
+        ):
+            self.synchronize()
+        self.assertEqual(
+            str(raised.exception),
+            "Forgejo GET transport failed (TimeoutError: timed out) while checking the Forgejo main writer",
+        )
+
+    def test_a_transport_cause_never_carries_urls_or_tokens(self):
+        import urllib.error
+
+        leak = f"https://x-access-token:{self.TOKEN}@forge.example/team/Math.git refused {self.TOKEN}"
+        with (
+            patch.object(self.writer.client._opener, "open", side_effect=urllib.error.URLError(leak)),
+            self.assertRaises(ForgeError) as raised,
+        ):
+            self.synchronize()
+        message = str(raised.exception)
+        self.assertIn("(URLError: <url> refused <redacted>)", message)
+        self.assertNotIn(self.TOKEN, message)
+        self.assertNotIn("forge.example", message)
+        self.assertEqual(
+            self.landing.transport_cause(ForgeError("x"), ("fixture-reader-token",)), "", "no cause, no detail"
+        )
+        refused = ConnectionRefusedError(111, "Connection refused", "/secret/path")
+        self.assertEqual(
+            self.landing.transport_cause(self._raised_from_none(refused)),
+            "ConnectionRefusedError: [Errno 111] Connection refused",
+        )
+        command = ["git", "ls-remote", f"https://x:{self.TOKEN}@forge.example/team/Math.git"]
+        self.assertEqual(
+            self.landing.transport_cause(self._raised_from_none(subprocess.TimeoutExpired(command, 120))),
+            "TimeoutExpired: timed out after 120 s",
+        )
+
+    @staticmethod
+    def _raised_from_none(cause):
+        try:
+            try:
+                raise cause
+            except Exception:
+                raise ForgeError("Forgejo GET transport failed") from None
+        except ForgeError as error:
+            return error
+
+    def test_an_unobserved_promotion_keeps_its_type_and_the_read_cause(self):
+        from tauceti_tools.forge import AmbiguousWrite
+
+        def fast_forward(*args):
+            try:
+                raise self._raised_from_none(TimeoutError("timed out"))
+            except ForgeError:
+                raise AmbiguousWrite("source promotion outcome could not be observed") from None
+
+        with (
+            patch.object(self.writer, "check_actor"),
+            patch.object(self.writer, "fast_forward", side_effect=fast_forward),
+            self.assertRaises(AmbiguousWrite) as raised,
+        ):
+            self.synchronize()
+        self.assertEqual(
+            str(raised.exception),
+            "source promotion outcome could not be observed (TimeoutError: timed out)"
+            " while fast-forwarding Forgejo main",
+        )
+
+    def test_a_tip_read_failure_keeps_its_status_and_names_the_step(self):
+        error = ForgeError("Forgejo GET returned HTTP 502", status=502)
+        with self.assertRaises(ForgeError) as raised:
+            self.synchronize(tips=[error])
+        self.assertIs(raised.exception, error)
+        self.assertEqual(error.status, 502)
+        self.assertEqual(str(error), "Forgejo GET returned HTTP 502 while reading main tips")
+
+    def test_a_diverged_follower_is_refused_without_a_write(self):
+        with (
+            patch.object(self.writer, "check_actor") as check_actor,
+            patch.object(self.writer, "fast_forward") as fast_forward,
+            self.assertRaises(ValueError) as raised,
+        ):
+            self.synchronize(ancestor=False)
+        self.assertEqual(str(raised.exception), "Forgejo follower diverged or is ahead; preserve both histories")
+        check_actor.assert_not_called()
+        fast_forward.assert_not_called()
+
+    def test_a_confirmed_fast_forward_records_the_synchronized_main(self):
+        with (
+            patch.object(self.writer, "check_actor"),
+            patch.object(self.writer, "fast_forward", return_value=Mock(ok=True)) as fast_forward,
+        ):
+            result = self.synchronize()
+        fast_forward.assert_called_once_with("team/Math", "main", self.old, self.new)
+        self.assertEqual(result["main"], self.new)
 
 
 if __name__ == "__main__":
