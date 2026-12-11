@@ -352,7 +352,8 @@ class WorkerSpec:
     anthropic_api_key_file: str | None = None
     roadmap_only: str | None = None
     roadmap_skip: tuple[str, ...] = ()
-    all_roadmaps: bool = False
+    # None leaves TAUCETI_ALL_ROADMAPS as the runner inherits it; False and True override it.
+    all_roadmaps: bool | None = None
     roadmap_targets: str | None = None
     roadmap_extra_identities: tuple[str, ...] = ()
     respect_claims: bool = True
@@ -433,7 +434,9 @@ class WorkerSpec:
             ),
             roadmap_only=_string(raw.get("roadmap_only"), f"workers[{index}].roadmap_only", optional=True),
             roadmap_skip=_strings(raw.get("roadmap_skip", []), f"workers[{index}].roadmap_skip"),
-            all_roadmaps=_boolean(raw.get("all_roadmaps", False), f"workers[{index}].all_roadmaps"),
+            all_roadmaps=None
+            if raw.get("all_roadmaps") is None
+            else _boolean(raw["all_roadmaps"], f"workers[{index}].all_roadmaps"),
             roadmap_targets=_roadmap_targets(raw.get("roadmap_targets"), f"workers[{index}].roadmap_targets"),
             roadmap_extra_identities=_strings(
                 raw.get("roadmap_extra_identities", []), f"workers[{index}].roadmap_extra_identities"
@@ -532,8 +535,8 @@ class WorkerSpec:
             value["roadmap_only"] = self.roadmap_only
         if self.roadmap_skip:
             value["roadmap_skip"] = list(self.roadmap_skip)
-        if self.all_roadmaps:
-            value["all_roadmaps"] = True
+        if self.all_roadmaps is not None:
+            value["all_roadmaps"] = self.all_roadmaps
         if self.roadmap_extra_identities:
             value["roadmap_extra_identities"] = list(self.roadmap_extra_identities)
         if self.self_tested:
@@ -609,8 +612,8 @@ class WorkerSpec:
             argv += ["--roadmap-only", self.roadmap_only]
         if self.roadmap_skip:
             argv += ["--roadmap-skip", ",".join(self.roadmap_skip)]
-        if self.all_roadmaps:
-            argv.append("--all-roadmaps")
+        if self.all_roadmaps is not None:
+            argv.append("--all-roadmaps" if self.all_roadmaps else "--no-all-roadmaps")
         if self.roadmap_extra_identities:
             argv += ["--roadmap-extra-identities", ",".join(self.roadmap_extra_identities)]
         if not self.respect_claims:
@@ -2480,6 +2483,9 @@ def parse_legacy_config(path: Path) -> list[WorkerSpec]:
             if token == "--ignore-claims":
                 values["respect_claims"] = False
                 continue
+            if token == "--no-all-roadmaps":
+                values["all_roadmaps"] = False
+                continue
             if token.startswith("--") and "=" in token:
                 token, value = token.split("=", 1)
             else:
@@ -2601,7 +2607,11 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument("--roadmap-only", help="pin roadmap rounds to one area or umbrella")
     add.add_argument("--roadmap-skip", default="", help="comma-separated roadmap areas to exclude")
     add.add_argument(
-        "--all-roadmaps", action="store_true", help="draw roadmap areas from every roadmap, not only the core ones"
+        "--all-roadmaps",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="draw roadmap areas from every roadmap, not only the core ones (--no-all-roadmaps: only the core "
+        "ones, whatever $TAUCETI_ALL_ROADMAPS the runner inherits; neither: as it inherits)",
     )
     add.add_argument("--roadmap-targets", metavar="FILE", help="operator target list that roadmap rounds author from")
     add.add_argument("--extra-roadmap-prompt", help="extra guidance for roadmap rounds, appended to the agent's prompt")

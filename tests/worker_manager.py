@@ -247,7 +247,7 @@ try:
     assert imported[0].auto_refresh is True
     assert imported[0].full_quality is False
     assert imported[1].full_quality is True
-    assert imported[0].all_roadmaps is False and imported[1].all_roadmaps is True
+    assert imported[0].all_roadmaps is None and imported[1].all_roadmaps is True
 
     # The full semantic model must remain parseable by the real work CLI.
     maximal = wm.WorkerSpec(
@@ -305,6 +305,9 @@ try:
     assert wm.WorkerSpec.from_dict({"id": "all", "all_roadmaps": True}, 0).as_dict()["all_roadmaps"] is True
     assert "all_roadmaps" not in wm.WorkerSpec(id="plain").as_dict()
     assert "--all-roadmaps" not in wm.WorkerSpec(id="plain").work_argv()
+    assert wm.WorkerSpec(id="core", all_roadmaps=False).as_dict()["all_roadmaps"] is False
+    assert "--no-all-roadmaps" in wm.WorkerSpec(id="core", all_roadmaps=False).work_argv()
+    assert not {"--all-roadmaps", "--no-all-roadmaps"} & set(wm.WorkerSpec(id="plain").work_argv())
     assert wm._defer_read_policy_reload(
         wm.WorkerSpec(id="attest", all_roadmaps=True), {"applied_spec": before, "state": "running"}
     )

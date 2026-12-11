@@ -152,6 +152,26 @@ class CoreRoadmaps(unittest.TestCase):
         self.assertTrue(parser.parse_args(["work", "--all-roadmaps"]).all_roadmaps)
         self.assertFalse(parser.parse_args(["work", "--no-all-roadmaps"]).all_roadmaps)
         self.assertTrue(parser.parse_args(["_round", "--all-roadmaps"]).all_roadmaps)
+        # `workers add` writes the setting only when one of the two flags is given.
+        self.assertIsNone(parser.parse_args(["workers", "add"]).all_roadmaps)
+        self.assertFalse(parser.parse_args(["workers", "add", "--no-all-roadmaps"]).all_roadmaps)
+
+    def test_a_managed_worker_keeps_its_explicit_choice_over_the_inherited_one(self):
+        from tauceti_worker import worker_manager as wm
+
+        draws, prints = {}, set()
+        for name, raw in (("omitted", {}), ("false", {"all_roadmaps": False}), ("true", {"all_roadmaps": True})):
+            spec = wm.WorkerSpec.from_dict({"id": "w", **raw}, 0)
+            self.assertEqual(wm.WorkerSpec.from_dict(spec.as_dict(), 0), spec, name)
+            prints.add(spec.fingerprint())
+            # The runner inherits the manager's environment.
+            os.environ["TAUCETI_ALL_ROADMAPS"] = "1"
+            cli.apply_all_roadmaps(cli.build_parser().parse_args(spec.work_argv()[3:]))
+            draws[name] = self.draw(["Algebra"])[0]
+        self.assertEqual(len(prints), 3)
+        self.assertEqual(
+            draws, {"omitted": "Algebra,MusicTheory,PDE", "false": "Algebra", "true": "Algebra,MusicTheory,PDE"}
+        )
 
 
 if __name__ == "__main__":

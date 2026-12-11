@@ -1466,6 +1466,13 @@ def check_roadmap_scope(gh=None) -> None:
         warn_red(warning)
 
 
+def apply_all_roadmaps(args) -> None:
+    """--all-roadmaps / --no-all-roadmaps override $TAUCETI_ALL_ROADMAPS for this run and its loop
+    children (read live via all_roadmaps()); neither leaves the inherited value."""
+    if getattr(args, "all_roadmaps", None) is not None:
+        os.environ["TAUCETI_ALL_ROADMAPS"] = "1" if args.all_roadmaps else "0"
+
+
 def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[int, ...] = ()) -> int:
     if "security-audit" in only:
         from .security_audit import require_admin
@@ -1531,8 +1538,7 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     # roadmap_skip()).
     if getattr(args, "roadmap_skip", None) is not None:
         os.environ["TAUCETI_ROADMAP_SKIP"] = args.roadmap_skip
-    if getattr(args, "all_roadmaps", None) is not None:
-        os.environ["TAUCETI_ALL_ROADMAPS"] = "1" if args.all_roadmaps else "0"
+    apply_all_roadmaps(args)
     # Refuse a --roadmap-only (or $TAUCETI_ROADMAP_ONLY) that names no roadmap area or umbrella before
     # anything starts: a misspelling let authoring run past --max-open-prs (issue 1164). The driver
     # checks; its rounds check again in round_scope, since the dashboard can change the value live.
