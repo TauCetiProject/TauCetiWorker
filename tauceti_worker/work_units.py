@@ -146,6 +146,7 @@ from .survey import (
     survey,
 )
 from .targets import (
+    PREREQUISITES_FILE,
     GitHubMarkerReads,
     TargetItem,
     Targets,
@@ -4211,6 +4212,11 @@ class _SharedGitHubReads:
     def __init__(self, gh):
         self.gh = gh
 
+    @property
+    def repo(self):
+        """The GitHub repository read, which names this source in the prerequisite record."""
+        return getattr(self.gh, "repo", None)
+
     def open_prs(self):
         from .worker_sources import shared_github_environment
 
@@ -4264,7 +4270,9 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
     if all(getattr(source, "direct_source", False) for source in seen) and github_history_enabled():
         sources.append(GitHubMarkerReads())
     try:
-        live = live_targets(listed, sources[0], sources[1:])
+        state = getattr(getattr(w, "cfg", None), "state", None)
+        memory = Path(state) / PREREQUISITES_FILE if state is not None else None
+        live = live_targets(listed, sources[0], sources[1:], memory)
         # A multi-source round's inventory also names the other forge's open pull requests.
         live = overlay_live(live, inventory_keys(getattr(w, "cross_source_targets", None) or ()), set())
         offered = candidates(live, only, skip, within)
