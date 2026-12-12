@@ -88,7 +88,7 @@ Never downgrade to a lookalike: a weakened statement, a degenerate special case,
 2. If no such piece exists, release your claim and stop without a PR. Do not substitute unrelated or peripheral work merely to produce an artifact.
 
 If the obstacle is that the roadmap statement or `Suggested.lean` pin is itself wrong, prove the corrected statement instead of a weaker one (and the counterexample where feasible), and say so in the PR body under a `### Roadmap report` heading with one line `<!--tauceti-roadmap-report:v1 {"roadmap":"<folder>","file":"README.md","roadmap_sha":"__ROADMAP_SHA__","anchor":"<quote>","kind":"false-statement","effect":"worked-around"}-->`. Then run `"__BIN__/roadmap-report-check" --roadmaps __ROADMAP_DIR__ <body-file>`: it says what each field must be.__REPORT_ISSUE__
-
+__PARKING__
 ## Submit
 You author from **your own fork** of TauCetiProject/TauCeti (`__FORK__/TauCeti`): the branch is pushed there, and the PR is opened from your fork to `TauCetiProject/TauCeti:main`. You do not need write access to the canonical repo. (The wrappers are already configured to push to your fork — just run them.)
 - Create a branch `roadmap/<short-slug>-__WORKERID__` off `main` (the `-__WORKERID__` suffix keeps concurrent workers on one account from colliding). Commit (message `feat: <subject>`; end the body with `Co-Authored-By: __AGENT__ <noreply@github.com>`).
