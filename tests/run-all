@@ -173,6 +173,8 @@ RUN_STDLIB=(
   verification_lazy.py
   ledger_blocking.py
   loop_sigterm.py
+  macos_token_route.py
+  macos_file_keychain.py
   graceful_restart.py
   mirror_creds.py
   mirror_creds_macos.py
