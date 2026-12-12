@@ -175,7 +175,7 @@ def deduplicate(observations):
 def _focus_slot(w, opts) -> bool:
     """Whether this round may be a fleet roadmap focus round (work_units.round_scope's conditions).
     The fractional slot counts whatever its draw: one extra survey costs less than a missed review."""
-    from .config import roadmap_targets
+    from .config import goal, roadmap_targets
     from .fleet_capacity import roadmap_focus
 
     wid = getattr(getattr(w, "cfg", None), "wid", None)
@@ -184,6 +184,7 @@ def _focus_slot(w, opts) -> bool:
         and not getattr(opts, "prs", ())
         and roadmap_only() in (None, "auto")
         and roadmap_targets() is None
+        and goal() is None
         and roadmap_focus(wid, draw=False)  # round_scope makes the fractional slot's draw
     )
 
