@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tauceti_queue.admission import AdmissionPolicy, AdmissionPoller
 from tauceti_queue.fakes import make_controller
 from tauceti_queue.ports import Status
+from tauceti_queue.signers import Signers
 
 REPO = "TauCetiProject/TauCeti"
 
@@ -24,7 +25,9 @@ class InsertionCheckTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.controller, self.github, self.repo, self.clock = make_controller(self.tmp.name)
         self.addCleanup(lambda: self.controller.store.close())
-        self.config = AdmissionPolicy(rubrics=["correctness", "reuse"], prefix="TauCeti/", allow_files=[])
+        self.config = AdmissionPolicy(
+            rubrics=["correctness", "reuse"], prefix="TauCeti/", allow_files=[], signers=Signers.unchecked()
+        )
         self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
 
     def board(self, number=1, state="green"):
@@ -86,6 +89,138 @@ class InsertionCheckTests(unittest.TestCase):
         self.assertFalse(self.intake.is_current(1, self.github.prs[1]["head_sha"]))
         self.intake.run_once()
         self.assertEqual(self.controller.inputs()[0]["state"], "cancelled")
+
+    def test_an_expired_signer_listing_holds_a_waiting_approval_until_the_team_is_listed_again(self):
+        for check in (False, True):
+            with self.subTest(insertion_check=check):
+                self.controller.set_setting("admission_insertion_check", check, "test")
+                number, listing = 2 + check, [["reviewer"]]
+
+                def fetch(listing=listing):
+                    if isinstance(listing[0], Exception):
+                        raise listing[0]
+                    return listing[0]
+
+                self.config = AdmissionPolicy(
+                    rubrics=["correctness", "reuse"],
+                    prefix="TauCeti/",
+                    allow_files=[],
+                    signers=Signers(fetch, label="test", clock=self.clock),
+                )
+                self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
+                head = self.github.create_pr(number, {f"TauCeti/P{number}.lean": f"-- {number}\n"})
+                self.board(number)
+                self.github.review_comments[number][0]["user"] = {"login": "reviewer"}
+                for context in ("build", "scope"):
+                    self.github.statuses[(head, context)] = Status("success", "", "", self.clock(), None)
+                self.assertEqual(self.intake.run_once()["approved"], 1)
+                revision = self.config.revision
+                self.clock.advance(4000)  # past the listing's age limit, with the team unlistable
+                listing[0] = RuntimeError("404")
+                summary = self.intake.run_once()
+                self.assertEqual((summary["evaluated"], summary["revoked"]), (0, 0))
+                self.assertEqual(self.config.revision, revision)  # the approval is kept, not re-evaluated
+                self.assertFalse(self.intake.is_current(number, head))
+                self.controller.tick()
+                row = next(r for r in self.controller.inputs() if r["number"] == number)
+                self.assertEqual(row["state"], "waiting")
+                self.assertEqual(self.controller.store.count("members"), check)  # only the earlier subtest's
+                if check:
+                    self.assertIn("signers", self.intake.insertion_check(number, head))
+                self.clock.advance(120)
+                listing[0] = ["Reviewer"]
+                self.assertEqual(self.intake.run_once()["evaluated"], 0)
+                self.assertTrue(self.intake.is_current(number, head))
+                self.controller.tick()
+                row = next(r for r in self.controller.inputs() if r["number"] == number)
+                self.assertEqual(row["state"], "inserted")
+
+    def listed_approval(self, number=2):
+        """An approval whose board `reviewer` posted, under a listing the returned cell holds."""
+        listing = [["reviewer"]]
+
+        def fetch():
+            if isinstance(listing[0], Exception):
+                raise listing[0]
+            return listing[0]
+
+        self.config = AdmissionPolicy(
+            rubrics=["correctness", "reuse"],
+            prefix="TauCeti/",
+            allow_files=[],
+            signers=Signers(fetch, label="test", clock=self.clock),
+        )
+        self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
+        head = self.github.create_pr(number, {f"TauCeti/P{number}.lean": f"-- {number}\n"})
+        self.board(number)
+        self.github.review_comments[number][0]["user"] = {"login": "reviewer"}
+        for context in ("build", "scope"):
+            self.github.statuses[(head, context)] = Status("success", "", "", self.clock(), None)
+        self.assertEqual(self.intake.run_once()["approved"], 1)
+        return head, listing
+
+    def state(self, number=2):
+        return next(r for r in self.controller.inputs() if r["number"] == number)["state"]
+
+    def test_a_listing_that_returns_without_the_signer_never_admits_their_approval(self):
+        head, listing = self.listed_approval()
+        self.clock.advance(4000)
+        listing[0] = RuntimeError("404")
+        self.intake.run_once()
+        self.clock.advance(120)
+        listing[0] = ["new-reviewer"]
+        # The controller may tick between the refresh and the next evaluation.
+        self.config.signers.current()
+        self.assertFalse(self.intake.is_current(2, head))
+        self.controller.tick()
+        self.assertEqual((self.state(), self.controller.store.count("members")), ("waiting", 0))
+        summary = self.intake.run_once()  # discovery is not due: the listing change alone re-evaluates
+        self.assertEqual((summary["evaluated"], summary["revoked"]), (1, 1))
+        self.controller.tick()
+        self.assertEqual((self.state(), self.controller.store.count("members")), ("cancelled", 0))
+
+    def test_an_approval_waits_out_a_new_listing_that_still_names_its_signer(self):
+        head, listing = self.listed_approval()
+        self.clock.advance(700)  # past the refresh interval
+        listing[0] = ["reviewer", "new-reviewer"]
+        self.config.signers.current()
+        self.assertFalse(self.intake.is_current(2, head))
+        self.controller.tick()
+        self.assertEqual(self.state(), "waiting")
+        summary = self.intake.run_once()
+        self.assertEqual((summary["evaluated"], summary["revoked"]), (1, 0))
+        self.assertTrue(self.intake.is_current(2, head))
+        self.controller.tick()
+        self.assertEqual(self.state(), "inserted")
+
+    def test_a_new_listing_reads_no_closed_pr_again(self):
+        head, listing = self.listed_approval()
+        self.github.create_pr(3, {"TauCeti/P3.lean": "-- 3\n"})
+        self.github.prs[3]["state"] = "closed"
+        self.intake.invalidate(3)
+        self.intake.run_once()
+        self.assertEqual(self.intake.state.get(3)["disposition"], "closed")
+        self.clock.advance(700)
+        listing[0] = ["reviewer", "new-reviewer"]
+        before = len(self.github.calls)
+        self.assertEqual(self.intake.run_once()["evaluated"], 1)
+        read = [args[0] for name, args in self.github.calls[before:] if name == "admission_snapshot"]
+        self.assertEqual(read, [2])
+        self.assertTrue(self.intake.is_current(2, head))
+        # Nor does a restart under the same listing, which finds the closed row's old listing saved.
+        before = len(self.github.calls)
+        self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
+        self.assertEqual(self.intake.run_once()["evaluated"], 0)
+        self.assertNotIn("admission_snapshot", [name for name, _ in self.github.calls[before:]])
+        # A restart under another policy still reads it.
+        self.config = AdmissionPolicy(
+            rubrics=["correctness"], prefix="TauCeti/", allow_files=[], signers=self.config.signers
+        )
+        before = len(self.github.calls)
+        self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
+        self.intake.run_once()
+        read = [args[0] for name, args in self.github.calls[before:] if name == "admission_snapshot"]
+        self.assertEqual(sorted(read), [2, 3])
 
     def test_an_unreadable_source_holds_the_insertion(self):
         self.controller.set_setting("admission_insertion_check", True, "test")

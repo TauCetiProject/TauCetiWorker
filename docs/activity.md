@@ -132,7 +132,9 @@ Cost preparation runs in the existing background collector;
 
 The raw authored-LOC figures remain visible. `Attributed landed Lean LOC` also credits
 review and fix work on other contributors' landed PRs, and reduces our credit when other
-contributors review ours. There is no fixed author/reviewer split. For each landed PR:
+contributors review ours. Only members of `@TauCetiProject/reviewers` review (README, "Who
+reviews"), so review credit goes to their fleets; fix credit is open to every contributor. For each
+landed PR:
 
 ```text
 outside review cost = outside review passes × our measured cost per review pass

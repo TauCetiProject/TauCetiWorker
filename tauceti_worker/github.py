@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import http.client
 import json
 import os
@@ -24,6 +25,8 @@ from .constants import (
     _GH_PRIMARY_RE,
     _GH_SECONDARY_RE,
     _GH_TRANSIENT_RE,
+    BACKOFF_BASE,
+    BACKOFF_MAX,
     CLAIMS,
     CONTEST_CLAIM_EMOJI,
     FALLBACK_PACING,
@@ -367,6 +370,338 @@ def can_push(repo: str) -> bool | None:
         return True if out == "true" else False if out == "false" else None
 
     return transport.shared_read(["permissions", repo], fetch, ttl=300)
+
+
+SIGNERS_DEFAULT = "@TauCetiProject/reviewers"
+
+
+# In a signer set `since:<epoch seconds>` counts every board last edited before that instant, as in
+# the review policy's and the queue's sets. No login has a colon.
+SIGNED_SINCE = "since:"
+_SINCE_RE = re.compile(r"(.*\S)\s+since\s+(\S+)")
+
+
+def _instant(text) -> float | None:
+    """Epoch seconds of an ISO-8601 timestamp that names its offset; None for anything else."""
+    from datetime import datetime
+
+    try:
+        at = datetime.fromisoformat(text.strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return at.timestamp() if at.tzinfo is not None else None
+
+
+def _signer_setting() -> tuple[str | None, int | None]:
+    """`(signers, start)`: the setting without its `since` clause (None when every account signs),
+    and the clause's instant in epoch seconds (None without one). A clause whose instant cannot be
+    read is no clause: the signers then count alone, as the stricter reading."""
+    spec = os.environ.get("TAUCETI_SCOREBOARD_SIGNERS", "").strip()
+    if not spec:
+        from tauceti_tools.project import active
+
+        project = active()
+        content = project.repository_ref("content").name if project is not None else TAUCETI
+        spec = SIGNERS_DEFAULT if content.lower() == "taucetiproject/tauceti" else "*"
+    clause = _SINCE_RE.fullmatch(spec)
+    start = _instant(clause[2]) if clause else None
+    spec = clause[1] if clause else spec
+    return (None if spec == "*" else spec), (None if start is None else int(start))
+
+
+def signer_spec() -> str | None:
+    """Whose scoreboards the merge queue counts: `@org/team`, a comma-separated login list, or None
+    when every account's do.
+
+    `TAUCETI_SCOREBOARD_SIGNERS` means here what it means to TauCetiReview's gate: `*` restricts
+    nobody, and unset or empty Tau Ceti uses `@TauCetiProject/reviewers` while any other configured
+    project restricts nobody. A team or a login list may end in ` since <instant>`; until that
+    instant every account's boards count, so this is None. The queue service reads its own
+    `admission_signers` setting instead, so a host that overrides one must keep the other equal."""
+    spec, start = _signer_setting()
+    return None if start is not None and time.time() < start else spec
+
+
+def board_signed(comment, signers) -> bool:
+    """Does the signer set (signer_logins) count this comment's board? A signer's does, and under
+    a `since` entry so does any board whose `updated_at` is before that instant."""
+    if ((comment.get("user") or {}).get("login") or comment.get("author") or "").lower() in signers:
+        return True
+    starts = [
+        int(s[len(SIGNED_SINCE) :]) for s in signers if s.startswith(SIGNED_SINCE) and s[len(SIGNED_SINCE) :].isdigit()
+    ]
+    edited = _instant(comment.get("updated_at")) if starts else None
+    return edited is not None and edited < max(starts)
+
+
+_MEMBERSHIP_RETRY_AT: dict = {}
+_NATIVE_SIGNERS: dict = {}
+
+
+def _native(source):
+    """The Forgejo source a review would be published on, or None for GitHub. Without `source` it
+    is the one the round is bound to (worker_sources.activate)."""
+    if source is None:
+        from .worker_sources import current
+
+        source = current()
+    return source if getattr(source, "direct_source", False) is True else None
+
+
+class TeamUnseen(Exception):
+    """The organization's team list, which Forgejo gives every member of the organization
+    (routers/api/v1/api.go, `orgs/{org}/teams`), has no team of that name: it was renamed or
+    removed, or the setting names another. `until` is when to ask again."""
+
+    def __init__(self, message, until):
+        super().__init__(message)
+        self.until = until
+
+
+class _Unseen:
+    """scoreboard_membership's answer when the Forgejo team was not found (TeamUnseen): no review,
+    as for a non-member, but reported as what it is. False in a test, unequal to True and None."""
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return "UNSEEN"
+
+
+UNSEEN = _Unseen()
+
+
+def _unanswered_path(source, spec):
+    from .budget import budget_dir
+
+    name = hashlib.sha256(f"{source.cache_namespace}\0{spec}".encode()).hexdigest()[:32]
+    return budget_dir() / "review-team-unanswered" / f"{name}.json"
+
+
+def _unanswered_record(source, spec):
+    """The host's record of the last listings of the team that this credential could not make:
+    `{"count", "until", "problem", "status", "unseen"}` (`unseen` when the team was not found, else
+    `status` is the HTTP refusal), or None. An unreadable or implausible record is none."""
+    try:
+        record = json.loads(_unanswered_path(source, spec).read_text())
+        count, until, unseen = record["count"], float(record["until"]), record["unseen"] is True
+        problem, status = str(record["problem"]), int(record["status"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if not isinstance(count, int) or count < 1 or until > time.time() + BACKOFF_MAX + 60:
+        return None
+    return {"count": count, "until": until, "problem": problem, "status": status, "unseen": unseen}
+
+
+def _unanswered_backoff(count):
+    """Seconds until the team is listed again after `count` listings in a row that this account
+    could not make: the worker loop's escalating no-progress backoff (loop.py), so a minute, then
+    doubling to its cap."""
+    return min(BACKOFF_BASE * (1 << min(count, 5)), BACKOFF_MAX)
+
+
+def _native_signers(source, spec) -> frozenset[str]:
+    """The lowercased signer logins on a Forgejo source: the listed logins, or the members of its
+    own team of that name. A login means something only on the forge that issued it, and no App
+    signs there.
+
+    The team is found in the organization's paginated team list, which Forgejo gives every member of
+    the organization; its search shows an account that is not a site administrator only the teams
+    that account is on (routers/api/v1/org/team.go `SearchTeam`). Forgejo lists a team's members only
+    to the organization's owners, the team's own members and site administrators
+    (routers/api/v1/permissions/req_team_membership.go). A refusal (403 or 404: an account outside
+    the organization, a token without `read:organization`, or an organization member outside the
+    team) or a team missing from the list means this account cannot be shown to sign. The host then
+    lists again only after `_unanswered_backoff`, which grows while the answer stays the same; a
+    listing forgets it. A listing is kept for fifteen minutes, any other failure for one."""
+    from urllib.parse import quote
+
+    from tauceti_tools.forge import ForgeError
+
+    from .runtime_status import atomic_json
+
+    if not spec.startswith("@"):
+        return frozenset(s.strip().lower() for s in spec.split(",") if s.strip())
+    org, _, team = spec[1:].partition("/")
+    key = (source.cache_namespace, spec)
+    until, logins, problem, status, unseen = _NATIVE_SIGNERS.get(key, (0, None, "", 0, False))
+    if time.time() >= until:
+        record = _unanswered_record(source, spec)
+        if record is not None and time.time() < record["until"]:
+            until, logins, problem = record["until"], None, record["problem"]
+            status, unseen = record["status"], record["unseen"]
+        else:
+            try:
+                try:
+                    teams = source.api.collection(f"orgs/{quote(org)}/teams")
+                except ForgeError as error:
+                    if error.status not in (403, 404):
+                        raise
+                    raise ForgeError(
+                        f"Forgejo refused this account the teams of {org}: it is not in the organization, or "
+                        "its token lacks the read:organization scope",
+                        status=error.status,
+                    ) from error
+                ids = [row.get("id") for row in teams if isinstance(row, dict) and row.get("name") == team]
+                if not ids:
+                    raise TeamUnseen(f"{org} lists no team {team}", 0)
+                if len(ids) != 1:
+                    raise ForgeError(f"no single Forgejo team {org}/{team}")
+                try:
+                    rows = source.api.collection(f"teams/{ids[0]}/members")
+                except ForgeError as error:
+                    if error.status not in (403, 404):
+                        raise
+                    raise ForgeError(
+                        f"Forgejo lists the members of {org}/{team} only to them and the organization's owners",
+                        status=error.status,
+                    ) from error
+                logins = frozenset(row["login"].lower() for row in rows)
+                if record is not None:
+                    _unanswered_path(source, spec).unlink(missing_ok=True)
+                if not logins:
+                    raise ForgeError(f"the listing of {org}/{team} names nobody")
+                until, problem, status, unseen = time.time() + 900, "", 0, False
+            except (TeamUnseen, ForgeError, KeyError, TypeError, AttributeError) as error:
+                logins, problem = None, str(error) or type(error).__name__
+                status, unseen = getattr(error, "status", 0), isinstance(error, TeamUnseen)
+                if unseen or status in (403, 404):
+                    count = (record or {}).get("count", 0) + 1
+                    until = time.time() + _unanswered_backoff(count)
+                    with contextlib.suppress(OSError):
+                        atomic_json(
+                            _unanswered_path(source, spec),
+                            {"count": count, "until": until, "problem": problem, "status": status, "unseen": unseen},
+                            durable=False,
+                        )
+                else:
+                    until = time.time() + 60
+        _NATIVE_SIGNERS[key] = (until, logins, problem, status, unseen)
+    if logins is None:
+        raise TeamUnseen(problem, until) if unseen else ForgeError(problem, status=status)
+    return logins
+
+
+def _native_membership(source, spec):
+    from tauceti_tools.forge import ForgeError
+
+    where = source.repository.forge.url
+    actor = source.authenticated_actor()
+    if actor is None:
+        log(f"review: skipped on {where}; its worker identity is unavailable")
+        return None
+
+    def again():
+        wait = _NATIVE_SIGNERS.get((source.cache_namespace, spec), (0,))[0] - time.time()
+        return f"listed again in about {max(1, round(wait / 60))} min"
+
+    try:
+        member = actor.login.lower() in _native_signers(source, spec)
+    except TeamUnseen as error:
+        log(
+            f"review: not reviewing on {where} this round; {actor.login} cannot see {spec} there: "
+            f"{one_line(str(error))} (the team may have another name); {again()}"
+        )
+        return UNSEEN
+    except ForgeError as error:
+        if error.status not in (403, 404):
+            log(f"review: skipped on {where} for now; cannot list {spec} there ({one_line(str(error))})")
+            return None
+        log(
+            f"review: skipped on {where}; {actor.login} may not list {spec} there (HTTP {error.status}): "
+            f"{one_line(str(error))}; {again()}"
+        )
+        return False
+    if not member:
+        log(
+            f"review: skipped on {where}; {actor.login} is not a member of {spec} there, whose reviews "
+            "are the only ones that count"
+        )
+    return member
+
+
+def scoreboard_membership(source=None):
+    """Does the account this worker publishes as sign scoreboards on `source` (a Forgejo source, or
+    GitHub; by default the forge the round is bound to)? Each forge is asked about its own account
+    and its own team. None when the forge did not say: only an answer (a member, or a refusal) is
+    kept for fifteen minutes, and a failed read is asked again after a minute. UNSEEN (false) when
+    the Forgejo organization lists no such team: no review, listed again with backoff."""
+    spec = signer_spec()
+    if spec is None:
+        return True
+    native = _native(source)
+    if native is not None:
+        return _native_membership(native, spec)
+    try:
+        login = _github_me()
+    except Die as error:
+        log(f"review: skipped; no GitHub account to check against {spec} ({one_line(str(error))})")
+        return None
+    if not spec.startswith("@"):
+        return login.lower() in {s.strip().lower() for s in spec.split(",")}
+    org, _, team = spec[1:].partition("/")
+
+    def fetch():
+        r = gh_run(["gh", "api", f"orgs/{org}/teams/{team}/memberships/{login}", "--jq", ".state"])
+        if r.returncode and "HTTP 404" not in (r.stderr or ""):
+            raise RuntimeError(one_line(r.stderr or "") or "the membership read failed")
+        member = r.returncode == 0 and (r.stdout or "").strip() == "active"
+        if not member:
+            log(f"review: skipped; {login} is not a member of {spec}, whose reviews are the only ones that count")
+        return member
+
+    key = (spec, login)
+    if time.time() < _MEMBERSHIP_RETRY_AT.get(key, 0):
+        return None
+    try:
+        return transport.shared_read(["scoreboard-signers", spec, login], fetch, ttl=900)
+    except Exception as error:  # noqa: BLE001 - a rate limit or an outage is not an answer
+        _MEMBERSHIP_RETRY_AT[key] = time.time() + 60
+        log(f"review: skipped for now; cannot read {login}'s membership of {spec} ({one_line(str(error))})")
+        return None
+
+
+def signs_scoreboards(source=None) -> bool:
+    """Only signers' reviews count toward merging, so every other worker leaves the Review phase
+    out on that forge. An unreadable membership also reads as no: the cost is a review skipped
+    until the forge answers, never one the queue ignores."""
+    return scoreboard_membership(source) is True
+
+
+# The review Apps sign wherever a team does: an App cannot join a team.
+APP_SIGNERS = frozenset({"tauceti-review-bot[bot]", "tauceti-review-poster[bot]"})
+
+
+def signer_logins(source=None) -> frozenset[str] | None:
+    """The lowercased logins whose scoreboards count on `source` (as for scoreboard_membership), or
+    None when everyone's do or this account cannot list the team (only its members can see it)."""
+    spec = signer_spec()
+    if spec is None:
+        return None
+    start = _signer_setting()[1]
+    since = frozenset() if start is None else frozenset({f"{SIGNED_SINCE}{start}"})
+    native = _native(source)
+    if native is not None:
+        try:
+            return _native_signers(native, spec) | since
+        except Exception:  # noqa: BLE001 - as below: an unlistable team leaves every board readable
+            return None
+    if not spec.startswith("@"):
+        return frozenset(s.strip().lower() for s in spec.split(",") if s.strip()) | APP_SIGNERS | since
+    org, _, team = spec[1:].partition("/")
+
+    def fetch():
+        r = gh_run(["gh", "api", "--paginate", f"orgs/{org}/teams/{team}/members?per_page=100", "--jq", ".[].login"])
+        logins = sorted({line.strip().lower() for line in (r.stdout or "").splitlines() if line.strip()})
+        if r.returncode != 0 or not logins:
+            raise RuntimeError(f"cannot list {spec}")
+        return logins
+
+    try:
+        return frozenset(transport.shared_read(["scoreboard-signer-list", spec], fetch, ttl=900)) | APP_SIGNERS | since
+    except Exception:  # noqa: BLE001 - an unlistable team leaves every board readable, as before
+        return None
 
 
 # GitHub rejects any push that creates or changes a file under .github/workflows/ unless the

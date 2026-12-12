@@ -27,16 +27,32 @@ from tauceti_queue.fakes import FakeGitHub, make_controller
 from tauceti_queue.mixed_identity import SourceNumber, from_source_pr
 from tauceti_queue.mixed_profile import MixedProfile
 from tauceti_queue.mixed_sources import MixedSources, NativePoller
+from tauceti_queue.signers import Signers
 from tauceti_queue.store import dumps, loads
 
 
 class Decision:
     revision = "fixture-policy"
+    signers = Signers.unchecked()
 
     def evaluate(self, snapshot):
         ok = snapshot.pull.state == "open" and not snapshot.pull.draft and "hold" not in snapshot.pull.labels
         result = {"merge": ok, "review_safe": ok, "reason": "fixture policy", "recovery_heads": []}
         return result, dumps({"kind": "fixed approval"}), {"kind": "admission_policy"}, {}, {}
+
+
+class Listed(Decision):
+    """Approves while `reviewer` signs, and names the listing that decided, as the real policy does."""
+
+    def __init__(self, signers):
+        self.signers = signers
+
+    def evaluate(self, snapshot):
+        logins = self.signers.current()
+        ok = "reviewer" in logins
+        result = {"merge": ok, "review_safe": ok, "reason": "fixture policy", "recovery_heads": []}
+        evidence = {"kind": "admission_policy", "signers": self.signers.named(logins)}
+        return result, dumps({"kind": "fixed approval"}), evidence, {}, {}
 
 
 class NativeFake(FakeGitHub):
@@ -441,6 +457,33 @@ class Mixed(MixedFixture, unittest.TestCase):
         self.assertFalse(poller.is_current(1, head))
         poller.withdraw(99, None)
         self.assertEqual(poller.state.get(99)["cancelled_head_sha"], "*")
+
+    def test_a_native_approval_stands_only_under_the_listing_that_decided_it(self):
+        listing = [["reviewer"]]
+        signers = Signers(lambda: listing[0], label="test", clock=self.clock)
+        self.native.admission_policy = Listed(signers)
+        registry = self.registry()
+        head = self.native.create_pr(1, {"Native.lean": "native\n"})
+        poller = NativePoller(registry, self.controller)
+        self.assertEqual(poller.run_once()["approved"], 1)
+        self.assertTrue(poller.is_current(1, head))
+        self.clock.advance(700)  # past the refresh interval; the full listing is not due
+        listing[0] = ["new-reviewer"]
+        signers.current()
+        self.assertFalse(poller.is_current(1, head))
+        self.assertEqual(poller.run_once()["listed"], 0)
+        self.assertEqual(self.controller.input_for(self.native_id.repository.key, 1)["state"], "cancelled")
+
+        # A team that cannot be listed holds every PR: the observation says so, with the cause.
+        def unlisted():
+            raise RuntimeError("the queue's Forgejo account cannot see team TauCetiProject/reviewers")
+
+        signers._fetch = unlisted
+        self.clock.advance(3601)
+        observed = poller.run_once()["signers"]
+        self.assertEqual((observed["label"], observed["listed"]), ("test", False))
+        self.assertIn("cannot see team", observed["error"])
+        self.assertEqual(self.controller.store.get_setting("state:forgejo_observation")["signers"], observed)
 
     def test_native_listing_runs_once_per_approval_poll_interval_and_evaluations_continue(self):
         registry = self.registry()

@@ -15,6 +15,15 @@ Credentials: a GitHub token that can list the claim repository's collaborators (
 `gh auth token --user LOGIN`), and a Forgejo token of a site administrator with the `read:admin` and
 `write:organization` scopes (admin user listing exposes the GitHub ID; team membership needs
 organization ownership or site administration).
+
+`--github-team ORG/SLUG` mirrors a GitHub team's members instead of the claim repository's
+collaborators. The queue host runs it to keep the Forgejo `reviewers` team, whose scoreboards
+count toward admission there (tauceti_queue.signers), equal to `@TauCetiProject/reviewers`. A team
+with no members empties the mirror; an empty collaborator list changes nothing.
+
+`--keep LOGIN` names an account the sync never removes and never adds: the queue's own Forgejo
+source account when it is a member of `reviewers` so as to list the team (Forgejo lists a team's
+members only to its members and the organization's owners); the queue never counts it as a signer.
 """
 
 from __future__ import annotations
@@ -59,6 +68,19 @@ def github_collaborator_ids(repository, token, get=request):
     return ids
 
 
+def github_team_member_ids(team, token, get=request):
+    """Numeric IDs of the GitHub team's members (all pages); `team` is `org/slug` or `@org/slug`."""
+    org, slug = team.removeprefix("@").split("/")
+    ids = set()
+    url = f"{GITHUB_API}/orgs/{quote(org)}/teams/{quote(slug)}/members?per_page=100"
+    while url:
+        rows, link = get("GET", url, token, "Bearer")
+        ids.update(row["id"] for row in rows)
+        match = re.search(r'<([^>]+)>;\s*rel="next"', link)
+        url = match.group(1) if match else None
+    return ids
+
+
 def forgejo_pages(base, path, token, get=request):
     rows, page = [], 1
     separator = "&" if "?" in path else "?"
@@ -70,9 +92,9 @@ def forgejo_pages(base, path, token, get=request):
         page += 1
 
 
-def plan(users, members, github_ids, source_id):
+def plan(users, members, github_ids, source_id, keep=()):
     """(add, remove, unlinked): Forgejo logins to add to and remove from the team, and accounts
-    that are not GitHub sign-ins, so cannot be matched."""
+    that are not GitHub sign-ins, so cannot be matched. Logins in `keep` are neither."""
     linked = {}
     unlinked = []
     for user in users:
@@ -81,21 +103,36 @@ def plan(users, members, github_ids, source_id):
             linked[user["login"]] = int(name)
         else:
             unlinked.append(user["login"])
+    kept = {login.lower() for login in keep}
     desired = {login for login, github_id in linked.items() if github_id in github_ids}
     current = {member["login"] for member in members}
-    return sorted(desired - current), sorted(current - desired), sorted(unlinked)
+    return (
+        sorted(login for login in desired - current if login.lower() not in kept),
+        sorted(login for login in current - desired if login.lower() not in kept),
+        sorted(unlinked),
+    )
 
 
 def sync(args, get=request):
-    github_ids = github_collaborator_ids(args.github_repository, args.github_token, get)
-    if not github_ids:
-        raise SystemExit(f"{args.github_repository} reported no collaborators; changing nothing")
+    if getattr(args, "github_team", None):
+        # A team GitHub lists as empty is mirrored as empty: a failed listing raises instead, and a
+        # mirror that kept its last members would let admission count them for as long as it stayed so.
+        github_ids = github_team_member_ids(args.github_team, args.github_token, get)
+    else:
+        github_ids = github_collaborator_ids(args.github_repository, args.github_token, get)
+        if not github_ids:
+            raise SystemExit(f"{args.github_repository} reported no members; changing nothing")
     base = args.forgejo_url.rstrip("/")
     teams = forgejo_pages(base, f"orgs/{quote(args.org)}/teams", args.forgejo_token, get)
     [team] = [team for team in teams if team["name"] == args.team]
     users = forgejo_pages(base, "admin/users", args.forgejo_token, get)
     members = forgejo_pages(base, f"teams/{team['id']}/members", args.forgejo_token, get)
-    add, remove, unlinked = plan(users, members, github_ids, args.github_source_id)
+    keep = getattr(args, "keep", None) or ()
+    add, remove, unlinked = plan(users, members, github_ids, args.github_source_id, keep)
+    current = {member["login"].lower() for member in members}
+    for login in keep:
+        if login.lower() not in current:
+            log(f"{login} is not a member of {args.team}; it is kept, not added, so add it by hand")
     if unlinked:
         log(f"skipped Forgejo accounts not signed in through GitHub: {', '.join(unlinked)}")
     for verb, method, logins in (("add", "PUT", add), ("remove", "DELETE", remove)):
@@ -110,13 +147,22 @@ def sync(args, get=request):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--github-repository", default="TauCetiProject/tauceti-claims")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--github-repository", default="TauCetiProject/tauceti-claims")
+    source.add_argument("--github-team", help="mirror this GitHub team (org/slug) instead")
     parser.add_argument("--github-user", required=True, help="gh account whose token lists collaborators")
     parser.add_argument("--forgejo-url", default="https://git.taucetiproject.org")
     parser.add_argument("--forgejo-token-file", type=Path, required=True)
     parser.add_argument("--org", default="TauCetiProject")
     parser.add_argument("--team", default="contributor-fleets")
     parser.add_argument("--github-source-id", type=int, default=1, help="Forgejo's GitHub OAuth source")
+    parser.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        metavar="LOGIN",
+        help="a Forgejo account never removed or added: the queue's own source account, if on the team",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     args.github_token = subprocess.run(
