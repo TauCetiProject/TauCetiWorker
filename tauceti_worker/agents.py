@@ -389,13 +389,15 @@ def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, 
     )
 
 
-def note_codex_round_rejection(cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile) -> None:
+def note_codex_round_rejection(
+    cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile, run: dict | None
+) -> None:
     """Cache a model miss that the authoring round itself hit, so the next round takes the fallback.
 
     The probe runs the host's `codex`; a Bubble round runs the sandbox image's, which can reject a
-    model the host CLI accepts. ``profile`` is the unresolved default, ``selected`` what the round ran.
+    model the host CLI accepts. ``profile`` is the unresolved default, ``selected`` what the round ran,
+    and ``run`` the round's ``take_last_agent_run()`` record.
     """
-    run = take_last_agent_run()
     if not run or run.get("provider") != "codex" or not run.get("rc") or run.get("saw_work"):
         return
     details = _codex_payload_details(run.get("terminal_failure"))
@@ -1556,7 +1558,8 @@ _LAST_AGENT_RUN: dict | None = None
 def take_last_agent_run() -> dict | None:
     """The renderer's record of the last agent subprocess (``provider``, ``rc``, ``saw_work``,
     ``terminal_failure``, ``rate_limit_status``, ``usage``, the last lines of its ``tail``, its
-    ``final_text``), or None.
+    ``final_text`` and, uncut, its ``last_message``, and the ``transcript`` file unless it was streamed),
+    or None.
     Reads AND CLEARS, like ``take_last_agent_infra_failure``."""
     global _LAST_AGENT_RUN
     record, _LAST_AGENT_RUN = _LAST_AGENT_RUN, None
@@ -1763,6 +1766,7 @@ def run_agent_proc(
             "usage": dict(renderer.usage),
             "tail": list(tail)[-6:],  # the guardian's fixed diagnostic when the executable cannot start
             "final_text": (renderer.final_text or "")[:4000] or None,  # the agent's own last word
+            "last_message": renderer.final_text,
         }
         if provider in {"codex", "claude", "agy"} and not renderer.active:
             write_rendered(destination, f"[warning] no structured {provider} events were recognized\n")
@@ -1798,6 +1802,8 @@ def run_agent_proc(
     log(f"{label}: output → {logf}  (run with --stream to watch live)")
     with open(logf, "a", encoding="utf-8", errors="replace") as f:
         rc = run_rendered(f)
+    if _LAST_AGENT_RUN is not None:
+        _LAST_AGENT_RUN["transcript"] = str(logf)
     if rc != 0:
         log(f"{label}: exited {rc}; last lines of {logf.name}:")
         for line in tail:
