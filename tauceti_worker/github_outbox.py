@@ -848,6 +848,23 @@ def reconcile(value, env):
     return None
 
 
+def suppressed(value, env):
+    """The switch that turns off this retained worker-owned publication, or None if it may go out."""
+    from .config import reactions_enabled
+    from .constants import CONTEST_CLAIM_EMOJI
+
+    args = value["argv"]
+    if (
+        not reactions_enabled(env)
+        and args[:3] == ["api", "-X", "POST"]
+        and len(args) > 3
+        and re.fullmatch(r"/?repos/[^/]+/[^/]+/pulls/comments/\d+/reactions", args[3])
+        and "content=" + CONTEST_CLAIM_EMOJI in args
+    ):
+        return "TAUCETI_REACTIONS"
+    return None
+
+
 def drain(env=None):
     env = dict(os.environ if env is None else env)
     remaining = []
@@ -883,6 +900,12 @@ def drain(env=None):
             if label_edit(value["argv"]):
                 # Older proxies retained label edits, which nothing can reconcile.
                 archive(path, value, "Label edits are not retained publications")
+                continue
+            switch = suppressed(value, env)
+            if switch:
+                # Dropped, not held: a later round re-posts the claim if wanted.
+                path.unlink()
+                tr.event({"kind": "publication_suppressed", "intent": path.stem, "switch": switch})
                 continue
             destination = target(value)
             if value.get("retry_at", 0) > time.time():

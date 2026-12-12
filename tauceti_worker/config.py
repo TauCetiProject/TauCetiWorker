@@ -154,6 +154,17 @@ def respect_claims() -> bool:
     return os.environ.get("TAUCETI_RESPECT_CLAIMS", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
+def _switch(name: str, env=None) -> bool:
+    return (os.environ if env is None else env).get(name, "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+def reactions_enabled(env=None) -> bool:
+    """Whether a contest claim is posted as a reaction on GitHub; off keeps it in a file under the
+    shared GitHub state directory. On by default; read live from TAUCETI_REACTIONS so --no-reactions
+    (which sets it to 0) is inherited by loop children."""
+    return _switch("TAUCETI_REACTIONS", env)
+
+
 def roadmap_report_label() -> str | None:
     """The label marking the library's open issue that collects roadmap reports from authoring rounds
     that open no PR (docs/roadmap-reports.md): TAUCETI_ROADMAP_REPORT_LABEL. Only a short plain name
