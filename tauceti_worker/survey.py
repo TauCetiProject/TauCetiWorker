@@ -440,6 +440,8 @@ class Candidate:
     progress: dict | None = field(
         default=None, repr=False, compare=False
     )  # current claimed-PR baseline; never persisted
+    # A roadmap round's finding that its item is already in the library (credit_findings.Finding).
+    credit_finding: object | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
