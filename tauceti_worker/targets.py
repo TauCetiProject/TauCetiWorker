@@ -26,7 +26,7 @@ import json
 import os
 import random
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -46,6 +46,8 @@ _ITEM_RE = re.compile(r"^\s*-\s*\[([ xX~])\]\s*(.*?)\s*$")
 _SLUG_RE = re.compile(r"`([^`]+)`")
 _VALID_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _META_RE = re.compile(r"\(([^()]*)\)\s*$")
+_FP_RULE_RE = re.compile(r"<!--\s*fingerprint-rule:\s*([0-9]+)\s*-->")
+_FP_RE = re.compile(r"[0-9a-f]{12,64}")
 _STATUS = {" ": "open", "~": "inflight", "x": "done", "X": "done"}
 _BOX = {"open": "[ ]", "inflight": "[~]", "done": "[x]"}
 
@@ -68,6 +70,9 @@ class TargetItem:
     text: str
     needs: tuple[str, ...] = ()  # slugs, looked up across every area
     meta: tuple[str, ...] = ()  # the other `key: value` clauses, verbatim
+    fp: str | None = None  # the section fingerprint of an `fp:` clause, under the file's `fp_rule`
+    fp_rule: int | None = None
+    held: bool = False  # a `held:` clause: the list's author keeps the item from being assigned
 
 
 @dataclass(frozen=True)
@@ -108,7 +113,15 @@ def _parse_item(line: str, area: str) -> TargetItem | None:
                     needs = tuple(s.strip().strip("`").strip() for s in value.split(",") if s.strip("` \t"))
                     if not needs:
                         return None
-    return TargetItem(area, slug.group(1).strip(), _STATUS[m.group(1)], text, needs, tuple(meta))
+    fp = next((v for k, v in _clauses(meta) if k == "fp" and _FP_RE.fullmatch(v)), None)
+    held = any(k == "held" for k, _ in _clauses(meta))
+    return TargetItem(area, slug.group(1).strip(), _STATUS[m.group(1)], text, needs, tuple(meta), fp, held=held)
+
+
+def _clauses(meta: Iterable[str]) -> Iterable[tuple[str, str]]:
+    for clause in meta:
+        key, _, value = clause.partition(":")
+        yield key.strip().lower(), value.strip()
 
 
 def parse_targets(text: str) -> Targets:
@@ -132,7 +145,7 @@ def parse_targets(text: str) -> Targets:
             if area is not None:
                 areas.setdefault(area, [])
         elif not started:
-            if not (MARKER_RE.search(line) or line.startswith("# ")):
+            if not (MARKER_RE.search(line) or _FP_RULE_RE.search(line) or line.startswith("# ")):
                 preamble.append(line.rstrip())
         elif area is not None and re.match(r"\s*-\s*\[", line):
             item = _parse_item(line, area)
@@ -140,6 +153,9 @@ def parse_targets(text: str) -> Targets:
                 bad.append(n)
             else:
                 areas[area].append(item)
+    rule = _FP_RULE_RE.search(text)
+    if rule:
+        areas = {a: [replace(it, fp_rule=int(rule.group(1))) for it in items] for a, items in areas.items()}
     targets = Targets("\n".join(preamble).strip(), areas)
     if bad:
         raise Die(f"target list: {len(bad)} malformed item line(s), first at line {bad[0]}")
@@ -178,11 +194,36 @@ def load_targets(path: Path) -> Targets:
         raise Die(f"roadmap targets: {path}: {getattr(e, 'strerror', None) or e}") from None
 
 
-def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
-    """The (focus, id) pairs of a pull request body's target markers, and the subset whose marker
-    says `"partial": true`: a part or a prerequisite of the item, which merging does not complete."""
-    keys: set[Key] = set()
-    partial: set[Key] = set()
+GOAL_DIR = "goals"
+_GOAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def check_goal_name(name: str) -> str:
+    """`name` when it can name a goal file (`goals/NAME-items.md`); Die otherwise."""
+    if not _GOAL_RE.fullmatch(name):
+        raise Die(f"goal {name!r}: a goal name is letters, digits, `_` and `-`, as in {GOAL_DIR}/NAME.toml")
+    return name
+
+
+def goal_items(roadmap: Path, name: str) -> Path:
+    """The items file of goal `name` in the roadmap checkout at `roadmap`."""
+    return Path(roadmap) / GOAL_DIR / f"{check_goal_name(name)}-items.md"
+
+
+def load_goal(roadmap: Path, name: str) -> Targets:
+    """Goal `name`'s items, read and validated like a target list. A file that is missing, unreadable
+    or not a target list is a Die naming it, never an empty goal."""
+    path = goal_items(roadmap, name)
+    try:
+        return parse_targets(path.read_text())
+    except (OSError, UnicodeDecodeError, Die) as e:
+        where = f"{GOAL_DIR}/{path.name}"
+        raise Die(f"goal {name}: {where} in the roadmap checkout: {getattr(e, 'strerror', None) or e}") from None
+
+
+def _markers(body: str) -> Iterator[tuple[Key, dict]]:
+    """Each target marker of a pull request body whose `focus` and `id` are nonempty strings, with
+    its (focus, id) key and its decoded fields."""
     for match in TARGET_MARKER_RE.finditer(body or ""):
         try:
             data = json.loads(match.group(1))
@@ -192,10 +233,39 @@ def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
             continue
         focus, ident = data.get("focus"), data.get("id")
         if isinstance(focus, str) and focus and isinstance(ident, str) and ident:
-            keys.add((focus, ident))
-            if data.get("partial") is True:
-                partial.add((focus, ident))
+            yield (focus, ident), data
+
+
+def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
+    """The (focus, id) pairs of a pull request body's target markers, and the subset whose marker
+    says `"partial": true`: a part or a prerequisite of the item, which merging does not complete."""
+    keys: set[Key] = set()
+    partial: set[Key] = set()
+    for key, data in _markers(body):
+        keys.add(key)
+        if data.get("partial") is True:
+            partial.add(key)
     return keys, partial
+
+
+def marker_bases(body: str) -> dict[Key, tuple[object, object]]:
+    """The (fp, fp_rule) each complete marker of a body records for its key; (None, None) for a marker
+    written without them."""
+    bases: dict = {}
+    for key, data in _markers(body):
+        if data.get("partial") is not True:
+            bases.setdefault(key, (data.get("fp"), data.get("fp_rule")))
+    return bases
+
+
+def basis_allows(item: TargetItem, basis: tuple[object, object]) -> bool:
+    """Whether a complete marker with this basis may complete `item`. An item its list holds is
+    completed only by a marker that records the item's own fingerprint under the same rule, the
+    rule an integer on both sides: a marker with another, or with none, may be a reused slug's
+    earlier landing, and a list without a rule line names no rule to match."""
+    fp, rule = basis
+    known = type(rule) is int and type(item.fp_rule) is int
+    return not item.held or (known and fp is not None and fp == item.fp and rule == item.fp_rule)
 
 
 def inventory_keys(rows: Iterable[dict]) -> set[Key]:
@@ -256,6 +326,7 @@ def landed(items: Iterable[TargetItem], merged: Iterable[dict]) -> dict[Key, int
     marker names the item and is not partial, and the item's `partial:` clause does not name it.
     A row with a `url` (a Forgejo pull request) is named by that URL, any other by `#N`."""
     items = list(items)
+    by_key = {(it.area, it.slug): it for it in items}
     excused = {(it.area, it.slug): partial_prs(it) for it in items}
     urls = {
         (it.area, it.slug): {
@@ -271,7 +342,10 @@ def landed(items: Iterable[TargetItem], merged: Iterable[dict]) -> dict[Key, int
         if d.get("baseRefName") != base:
             continue
         keys, partial = marker_keys(d.get("body"))
+        bases = marker_bases(d.get("body"))
         for key in keys - partial:
+            if key in by_key and not basis_allows(by_key[key], bases.get(key, (None, None))):
+                continue
             if d.get("url"):
                 named = ref_key(d["url"]) in urls.get(key, ())
             else:
@@ -555,17 +629,26 @@ def render_item(targets: Targets, item: TargetItem) -> str:
     return f"- {_BOX[item.status]} `{item.slug}` — {item.text} ({'; '.join(clauses)})"
 
 
-def target_markers(item: TargetItem) -> tuple[str, str]:
+def target_markers(item: TargetItem, roadmap_sha: str = "") -> tuple[str, str]:
     """The item's complete marker and its `"partial":true` marker. Joined by a newline as
-    TAUCETI_TARGET_MARKER, they make gh-safe-pr-create refuse a body that carries neither."""
-    ident = json.dumps({"focus": item.area, "id": item.slug}, separators=(",", ":"), ensure_ascii=False)[:-1]
+    TAUCETI_TARGET_MARKER, they make gh-safe-pr-create refuse a body that carries neither. When the
+    list gives the item a fingerprint, the markers also record it, its rule, and `roadmap_sha`, the
+    roadmap checkout's commit the author is given."""
+    fields: dict[str, object] = {"focus": item.area, "id": item.slug}
+    if item.fp is not None:
+        fields["fp"] = item.fp
+        if item.fp_rule is not None:
+            fields["fp_rule"] = item.fp_rule
+        if roadmap_sha:
+            fields["roadmap_sha"] = roadmap_sha
+    ident = json.dumps(fields, separators=(",", ":"), ensure_ascii=False)[:-1]
     return f"<!--tauceti-target:v1 {ident}}}-->", f'<!--tauceti-target:v1 {ident},"partial":true}}-->'
 
 
-def render_assignment(targets: Targets, item: TargetItem) -> str:
+def render_assignment(targets: Targets, item: TargetItem, roadmap_sha: str = "") -> str:
     """The bullet that opens the roadmap prompt's "Choose a target" section under a target list."""
     area, slug = item.area, item.slug
-    marker, partial = target_markers(item)
+    marker, partial = target_markers(item, roadmap_sha)
     block = [render_item(targets, it) for it in targets.areas.get(area, [])]
     if targets.preamble:
         block = [*targets.preamble.splitlines(), "", *block]
