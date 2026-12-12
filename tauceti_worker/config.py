@@ -154,6 +154,14 @@ def respect_claims() -> bool:
     return os.environ.get("TAUCETI_RESPECT_CLAIMS", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
+def own_branches() -> re.Pattern[str] | None:
+    """The head branches whose pull requests this worker maintains and counts as open work, as a
+    regular expression searched in the branch name. Read live from TAUCETI_OWN_BRANCHES so
+    --own-branches is inherited by loop children. None when unset or blank: every branch."""
+    raw = os.environ.get("TAUCETI_OWN_BRANCHES", "")
+    return re.compile(raw) if raw else None
+
+
 def roadmap_report_label() -> str | None:
     """The label marking the library's open issue that collects roadmap reports from authoring rounds
     that open no PR (docs/roadmap-reports.md): TAUCETI_ROADMAP_REPORT_LABEL. Only a short plain name

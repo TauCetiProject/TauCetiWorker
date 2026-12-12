@@ -765,6 +765,42 @@ class GlobalMaintenance(unittest.TestCase):
                     self.assertIsNone(work._close_review_capped_pr(self.w, sv, work.Candidate(10, HEAD)))
                 mutation.assert_not_called()
 
+    def test_a_branch_scope_keeps_reviews_but_limits_automatic_closure_to_matching_branches(self):
+        survey_mod = importlib.import_module("tauceti_worker.survey")
+        from tauceti_worker.constants import MAX_REVIEW_ERRORS
+
+        shared = tempfile.TemporaryDirectory()
+        self.addCleanup(shared.cleanup)
+        p = PRInfo.from_json(row(10, "Other")["pr"])  # head branch roadmap/work
+        for pattern, closes in (("-alpha$", False), ("/work$", True)):
+            with (
+                self.subTest(pattern=pattern),
+                patch.dict(os.environ, TAUCETI_OWN_BRANCHES=pattern, TAUCETI_GITHUB_SHARED_DIR=shared.name),
+            ):
+                sv = work.Survey(worker_id="test", me_login="science")
+                survey_mod._file_review_candidate(sv, self.w.counters, p, work.Candidate(10, HEAD))
+                self.assertEqual([x.pr for x in sv.reviewable.actionable], [10], "reviewed either way")
+                sv = work.Survey(worker_id="test", me_login="science")
+                capped = work.Candidate(10, HEAD, attempts=MAX_REVIEW_ERRORS, budget=MAX_REVIEW_ERRORS)
+                survey_mod._file_review_candidate(sv, self.w.counters, p, capped)
+                self.assertEqual([x.close_at_review_cap for x in sv.reviewable.actionable], [True] if closes else [])
+                self.assertEqual([x.pr for x in sv.reviewable.suppressed], [] if closes else [10])
+                for close in (work._close_review_capped_pr, work._close_spent_pr, work._close_capped_pr):
+                    with self.subTest(route=close.__name__):
+                        sv, c, live = self.spent_fixture()
+                        self.w.cfg.logdir = self.w.cfg.state
+                        self.counter_values["review-err-10"] = MAX_REVIEW_ERRORS
+                        self.counter_values.pop(survey_mod.review_cap_close_key(10), None)
+                        self.w.rs.ledger_clean_head = lambda pr: ""
+
+                        def closed(argv, live=live, **kwargs):
+                            live["state"] = "CLOSED"
+                            return SimpleNamespace(returncode=0)
+
+                        with patch.object(work, "gh_run", side_effect=closed) as mutation:
+                            self.assertEqual(close(self.w, sv, c), 0 if closes else None)
+                        self.assertEqual(mutation.called, closes)
+
     def test_review_throttles_never_hold_back_a_review_cap_close(self):
         sv = work.Survey(worker_id="test", me_login="science")
         sv.open_prs = [PRInfo.from_json(row(10, "Other")["pr"])]

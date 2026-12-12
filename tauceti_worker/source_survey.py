@@ -14,7 +14,15 @@ from tauceti_tools.forge import Incomplete, RepositoryRef
 from . import peer_claims
 from .constants import MERGEABILITY_CHECKS, REFRESH_FAILURE_LIMIT, REFRESH_LOCK_WAIT_S
 from .source_identity import SourceActor, maintains_author
-from .survey import PRInfo, Survey, bucket_status_labels, has_priority_label, priority_labels, roadmap_open_count
+from .survey import (
+    PRInfo,
+    Survey,
+    bucket_status_labels,
+    has_priority_label,
+    own_branch,
+    priority_labels,
+    roadmap_open_count,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -249,7 +257,7 @@ def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count
     result._inventory_fallback_age = fallback.get("age")
     if count_all_roadmaps:
         result._automatic_open_count = roadmap_open_count(
-            [p for p in prs if not p.is_draft and result.authored(p)], "auto", skip
+            [p for p in prs if not p.is_draft and result.authored(p) and own_branch(p)], "auto", skip
         )
     if deep:
         prs = [p for p in prs if (p.number in numbers if numbers else result.covers(p))]
@@ -263,7 +271,7 @@ def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count
             and {label.lower() for label in p.labels} & {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}
         )
     ]
-    result._mine_open_prs = [p for p in nondraft if result.authored(p)]
+    result._mine_open_prs = [p for p in nondraft if result.authored(p) and own_branch(p)]
     result.rescope_roadmap()
     result.n_open_nondraft = len(nondraft)
     result.status_labels, result.n_status_unlabeled = bucket_status_labels(
