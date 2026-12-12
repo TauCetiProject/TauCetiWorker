@@ -122,6 +122,15 @@ that cannot be registered does not stop the round. The claim is cooperative: it
 keeps workers that share a list off each other's items, and the live view
 covers the rest.
 
+A round tries at most eight candidates. One that passes over all eight with
+more remaining leaves the next for the following round to start at (in
+`target-scan.json` in the worker's state directory), and a round that started
+there leaves the candidate after the one it took: the scan carries on round the
+candidates, back to the head after the last, so when more items are eligible
+than one round tries, each gets its turn. A round that starts at the head and
+takes an item, or that tries every candidate, leaves nothing, and the next
+starts at the head.
+
 When the list offers nothing (every open item waits on its needs or is in
 flight, or eight candidates in a row were passed over) the round ends with that
 reason, no model is started, and the loop backs off as after any round without
@@ -131,6 +140,22 @@ needs, in flight, or outside the round's areas, or none open) ends the round as
 `no-eligible-target` in the activity record; a failed read and a scan that passed
 over its candidates stay `no-progress`, since neither shows the list has run out. Maintenance and
 review are unaffected by the list.
+
+### Open work when the list offers nothing
+
+With `--roadmap-targets-fallback`, `TAUCETI_ROADMAP_TARGETS_FALLBACK=1`, or
+`roadmap_targets_fallback = true` in `workers.toml`, a round the list offers
+nothing (the cases above: no eligible item, or every one tried is claimed or has
+landed) authors as a worker without a list would: an area of its own choosing
+(Fleet roadmap focus still does not apply),
+no assigned item and no author claim. Its pull request carries the ordinary
+agent-chosen marker, which counts toward an item only if it names that item's
+area and slug, as from any other worker. The round is admitted by the same rules
+as any authoring round, `max_open_prs` among them, and logs
+`→ ROADMAP open work (--roadmap-targets-fallback): <why>`. Every round asks the
+list first, so the next round the list offers an item is targeted again. A file
+that cannot be read or is not a target list, and pull requests that cannot be
+read, still author nothing. Off by default; without a list it does nothing.
 
 A roadmap round under a list costs, on each forge it reads, one listing of
 open pull requests, one search for recent landings, and one search per candidate
@@ -153,7 +178,7 @@ marker; in a Forgejo round its `gh pr create` goes through the source-bound
 
 While an authoring round runs, the worker's runtime status file carries
 `roadmap_target`, the item as `<Area>/<slug>`. The loop clears it between
-rounds.
+rounds. An open-work round leaves it empty and says why in `target`.
 
 ## Fleet inspection contract
 
@@ -164,7 +189,7 @@ reads. Invalid files exit nonzero with a diagnostic rather than a success object
 Fleet uses this interface from a compatible Worker runtime instead of duplicating
 the grammar. Its counts describe the file; the worker round additionally overlays
 forge evidence. `_fleet-protocol` and the running manager advertise
-`targets_inspect: 1` and `roadmap_targets: 1`.
+`targets_inspect: 1`, `roadmap_targets: 1` and `roadmap_targets_fallback: 1`.
 
 ## Maintenance priority
 

@@ -61,9 +61,11 @@ from .config import (
     Config,
     Die,
     GitHubUnavailable,
+    NoEligibleTarget,
     NoProgress,
     ReviewSourceUnavailable,
     SharedStateUnavailable,
+    TargetsPassedOver,
     environment,
     extra_roadmap_prompt,
     is_git_url,
@@ -75,6 +77,7 @@ from .config import (
     roadmap_report_label,
     roadmap_skip,
     roadmap_targets,
+    roadmap_targets_fallback,
     warn_red,
 )
 from .constants import (
@@ -122,7 +125,7 @@ from .review_diagnostics import (
 )
 from .review_state import ReviewState
 from .round import Claims, RoundContext
-from .runtime_status import report_failure, report_runtime, runtime_snapshot
+from .runtime_status import atomic_json, report_failure, report_runtime, runtime_snapshot
 from .survey import (
     TARGET_MARKER_RE,
     Candidate,
@@ -4202,6 +4205,32 @@ def random_roadmap_area(w, *, focus=None, fallback=True) -> str | None:
 
 
 MAX_TARGET_TRIES = 8  # per round; each one is a search and a push to the claim repository
+TARGET_SCAN = "target-scan.json"  # in the worker's state directory: where the next round's tries start
+
+
+def _scan_start(state: Path, path: Path) -> tuple[str, str] | None:
+    """The item, as (area, slug), that the previous round under the list at `path` left for this one
+    to try first; None when it left none."""
+    try:
+        record = json.loads((Path(state) / TARGET_SCAN).read_text())
+        if record["list"] == str(path):
+            return record["area"], record["slug"]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def _leave_scan(state: Path, path: Path, item: TargetItem | None) -> None:
+    """Leave `item` for the next round to try first, or, given None, nothing (it starts at the head).
+    Losing the record costs only that start, so a write that fails is logged and ignored."""
+    record = Path(state) / TARGET_SCAN
+    try:
+        if item is None:
+            record.unlink(missing_ok=True)
+        else:
+            atomic_json(record, {"list": str(path), "area": item.area, "slug": item.slug})
+    except OSError as error:
+        log(f"target list: cannot record where the next round starts ({error}); it starts at the head")
 
 
 class _SharedGitHubReads:
@@ -4253,8 +4282,16 @@ def _open_link(item, source) -> str | None:
 
 def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tuple[Targets, TargetItem]:
     """Choose and claim this round's item of the operator's target list (docs/target-lists.md).
-    Returns the list under its live statuses and the item; NoProgress when there is none to take.
-    `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates)."""
+    Returns the list under its live statuses and the item. NoEligibleTarget when the list has no item
+    this round may take; TargetsPassedOver when every candidate it tried is claimed or has landed;
+    plain NoProgress when pull requests cannot be read; Die when the file cannot be.
+    `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates).
+
+    A round tries at most MAX_TARGET_TRIES candidates, so one that runs out of tries with candidates
+    left leaves the next untried one (TARGET_SCAN) for the next round to start at, and a round that
+    started there leaves the one after its item: the scan goes on round the candidates until it is
+    back at the head, and the ones past the first eight get their turn. A round that starts at the
+    head and takes an item, or tries every candidate, leaves none."""
     from .config import SourceUnavailable
 
     listed = load_targets(path)
@@ -4268,7 +4305,12 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
         # A multi-source round's inventory also names the other forge's open pull requests.
         live = overlay_live(live, inventory_keys(getattr(w, "cross_source_targets", None) or ()), set())
         offered = candidates(live, only, skip, within)
-        for item in offered[:MAX_TARGET_TRIES]:
+        resume = _scan_start(w.cfg.state, path)
+        start = next((i for i, it in enumerate(offered) if (it.area, it.slug) == resume), 0)
+        order = offered[start:] + offered[:start]
+        if start:
+            log(f"target list: starting at {order[0].area}/{order[0].slug}, where the last round's tries left off")
+        for tried, item in enumerate(order[:MAX_TARGET_TRIES], 1):
             name = f"{item.area}/{item.slug}"
             merged = next((link for source in sources if (link := _landed_link(item, source)) is not None), None)
             if merged is not None:
@@ -4293,12 +4335,16 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
                 if retry_at is not None:
                     raise GitHubUnavailable(f"roadmap: claim namespace {repo} unavailable", retry_at=retry_at)
             log(f"→ ROADMAP target: {name} ({len(offered)} eligible in {path.name})")
+            _leave_scan(w.cfg.state, path, order[tried] if start and tried < len(order) else None)
             return live, item
     except (GitHubError, SourceUnavailable) as e:
         raise NoProgress(f"roadmap: cannot read pull requests for the target list ({e})") from None
-    raise NoProgress(
+    following = order[MAX_TARGET_TRIES] if len(order) > MAX_TARGET_TRIES else None
+    _leave_scan(w.cfg.state, path, following)
+    raise TargetsPassedOver(
         f"roadmap: none of the {min(len(offered), MAX_TARGET_TRIES)} eligible target(s) of {path.name} tried this "
-        f"round can be taken ({len(offered)} eligible; each is claimed by another worker or has landed)"
+        f"round can be taken ({len(offered)} eligible; each is claimed by another worker or has landed"
+        + (f"; the next round starts at {following.area}/{following.slug})" if following else ")")
     )
 
 
@@ -4398,12 +4444,23 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     # An umbrella round (docs/umbrellas.md) brings the member it drew as `c.reason`; a target list
     # chooses among the umbrella's areas instead. Either way the area is then treated as pinned.
     umbrella = getattr(sv, "umbrella", None)
+    taken = None
     if targets_path is not None:
         # An umbrella's list items count only in members that are roadmap areas now; the others wait.
         within = None
         if umbrella is not None:
             within = umbrella.current or frozenset(m.area for m in umbrella_members_now(w, umbrella))
-        live, item = assign_target(w, targets_path, only, skip, within)
+        try:
+            taken = assign_target(w, targets_path, only, skip, within)
+        except (NoEligibleTarget, TargetsPassedOver) as e:
+            if not roadmap_targets_fallback():
+                raise
+            why = str(e).removeprefix("roadmap: ")
+            log(f"→ ROADMAP open work (--roadmap-targets-fallback): {why}")
+            report_runtime(target=f"new PR (open work: {why})", roadmap_target=None)
+            os.environ.pop("TAUCETI_TARGET_MARKER", None)
+    if taken is not None:
+        live, item = taken
         only = item.area
         assignment = render_assignment(live, item)
         os.environ["TAUCETI_TARGET_MARKER"] = "\n".join(target_markers(item))
@@ -4494,7 +4551,7 @@ other contributors' claims, or the hard rules of the repo.
 {guidance}
 
 """
-    umbrella_text = umbrella_prompt(umbrella, only, assigned=targets_path is not None)
+    umbrella_text = umbrella_prompt(umbrella, only, assigned=taken is not None)
     if bubble:
         mounts = [f"{refs / 'roadmap'}:/opt/roadmap:ro", f"{refs / 'review'}:/opt/review:ro"]
         if bundle is not None:
@@ -4569,7 +4626,7 @@ other contributors' claims, or the hard rules of the repo.
         # claim wrapper, whose GitHub namespace must be resolved outside native activation.
         from .worker_sources import current
 
-        if targets_path is None and current() is None:
+        if taken is None and current() is None:
             try:
                 namespace = claims_repo()
             except (Die, GitHubError, ForgeError, NoProgress, OSError) as error:

@@ -107,6 +107,13 @@ def roadmap_targets() -> Path | None:
     return Path(raw) if raw else None
 
 
+def roadmap_targets_fallback() -> bool:
+    """Whether a roadmap round that the target list offers nothing authors as a worker without a
+    list would (see docs/target-lists.md), read live from TAUCETI_ROADMAP_TARGETS_FALLBACK so
+    --roadmap-targets-fallback is inherited by loop children. Off unless it is 1."""
+    return os.environ.get("TAUCETI_ROADMAP_TARGETS_FALLBACK", "0").strip() == "1"
+
+
 EXTRA_ROADMAP_PROMPT_MAX_CHARS = 4096
 
 
@@ -474,6 +481,12 @@ class NoEligibleTarget(NoProgress):
     """A target list, read under its live statuses, has no item this worker may take: every open
     item waits on needs or lies outside the round's areas, or none is open. Not raised for a failed
     pull-request read or for candidates passed over within the bounded scan."""
+
+
+class TargetsPassedOver(NoProgress):
+    """Every candidate a target-list round tried within its bounded scan is claimed by another worker
+    or has landed. Not NoEligibleTarget: the list may still hold items past the tries, and a landing
+    can unlock dependents the scan never saw. Its message names where the next round's scan starts."""
 
 
 class ReviewSourceUnavailable(NoProgress):
