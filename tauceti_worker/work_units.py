@@ -80,10 +80,14 @@ from .config import (
 from .constants import (
     AGENT_NAMES,
     AUTO_STAGES,
+    BUMP_HEAD_PREFIX,
     CLAIM_TTL_S,
     CONTEST_CLAIM_TTL,
     EX_CLAIM_COLLISION,
     EX_NOPROGRESS,
+    LINT_REPAIR_HEAD_PREFIX,
+    MAX_CI_ATTEMPTS,
+    MAX_CI_PR_ATTEMPTS,
     MAX_FIX_ATTEMPTS,
     MAX_FIX_ROUNDS_WITHOUT_APPROVAL,
     MAX_INFRA_REFUNDS,
@@ -1943,8 +1947,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     os.environ["TAUCETI_GITHUB_PHASE"] = stage
     if stage == "fix" and c.final_resolution and w.counters.read(f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS:
         return _close_spent_pr(w, sv, c, explicit=explicit)
-    if stage == "rebase" and getattr(c, "final_resolution", False):
-        return _close_spent_pr(w, sv, c, stage="rebase", explicit=explicit)
+    if stage in ("rebase", "fix-ci") and getattr(c, "final_resolution", False):
+        return _close_spent_pr(w, sv, c, stage=stage, explicit=explicit)
     if stage == "review" and c.close_at_review_cap:
         return _close_review_capped_pr(w, sv, c, explicit=explicit)
     profile = _effective_authoring_profile(opts) if stage != "review" else None
@@ -2992,6 +2996,11 @@ def _adopted_authors_note(sv) -> str:
 def _budget_spent(stage, w, c) -> bool:
     if stage == "fix":
         return w.counters.read(f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS
+    if stage == "fix-ci":
+        return (
+            w.counters.read(f"ci-{c.pr}-{c.head[:12]}") >= MAX_CI_ATTEMPTS
+            or w.counters.read(f"ci-pr-{c.pr}") >= MAX_CI_PR_ATTEMPTS
+        )
     key_for = getattr(w.counters, "rebase_budget_key", None)
     try:
         # A verified progress checkpoint since the survey starts a new budget under a new key.
@@ -3008,7 +3017,7 @@ def _claim_held(w, pr) -> bool:
 
 
 def _close_spent_pr(w, sv, c, *, stage="fix", explicit=False) -> int | None:
-    """Retire an owned, still-blocked head after its existing repair or rebase attempts; no model call."""
+    """Retire an owned, still-blocked head after its existing repair, rebase or CI attempts; no model call."""
     if not _budget_spent(stage, w, c):
         return None
     if stage == "rebase":
@@ -3018,6 +3027,13 @@ def _close_spent_pr(w, sv, c, *, stage="fix", explicit=False) -> int | None:
             f"Closing because {MAX_REBASE_ATTEMPTS} attempts could not bring this branch up to date "
             f"with `{base}` at head `{c.head}`. The branch is retained; a fresh attempt can start "
             f"from current `{base}`."
+        )
+    elif stage == "fix-ci":
+        base = os.environ.get("TAUCETI_BASE_BRANCH", "main")
+        detail = "closing owned PR after spent CI repair attempts"
+        comment = (
+            f"Closing because repeated attempts could not make CI pass at head `{c.head}`. "
+            f"The branch is retained; a fresh attempt can start from current `{base}`."
         )
     else:
         detail = "closing owned PR after spent repair attempts"
@@ -3149,7 +3165,8 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix", still_d
             elif not _still_actionable(stage, w, sv, replace(c, partial_history=False), explicit=explicit):
                 return None
             fields = ["state", "headRefOid", "author", "labels", "isDraft"]
-            live = w.gh.pr_view(c.pr, [*fields, "mergeable"] if stage == "rebase" else fields)
+            extra = {"rebase": ["mergeable"], "fix-ci": ["statusCheckRollup", "headRefName", "baseRefName"]}
+            live = w.gh.pr_view(c.pr, [*fields, *extra.get(stage, [])])
             if (
                 not live
                 or live.get("state") != "OPEN"
@@ -3167,6 +3184,15 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix", still_d
                     live["mergeable"] = resolver(w.gh, w.cfg.state, c.pr, c.head)
                 # A mergeable head with a requested integration repair is a handoff, never closed here.
                 if live.get("mergeable") != "CONFLICTING":
+                    return None
+            if stage == "fix-ci":
+                info = PRInfo.from_json({**live, "number": c.pr})
+                # Pending or re-running CI, an ERROR status or a self-tested head is not evidence.
+                if (
+                    not info.needs_ci_repair
+                    or not info.build_failure_only
+                    or info.head_ref.startswith((BUMP_HEAD_PREFIX, LINT_REPAIR_HEAD_PREFIX))
+                ):
                     return None
             if (still_due is not None and not still_due()) or not _claim_held(w, c.pr):
                 return None
