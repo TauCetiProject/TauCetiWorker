@@ -43,6 +43,24 @@ RETAIN_CONTINUE_SECONDS = 240
 # same budget. The ref listing took 25 to over 60 s that day; one cut listing must not discard a
 # retention whose pushes all succeeded.
 RETAIN_OBSERVATIONS = 2
+# The kind of failure behind a push whose outcome is unknown, read from Git's stderr. Only these
+# fixed labels reach the journal, never Git's own text, which can quote the repository URL.
+PUSH_CAUSES = (
+    (re.compile(rb"HTTP (\d{3})"), None),
+    (re.compile(rb"timed? ?out", re.I), "timeout"),
+    (re.compile(rb"early EOF|unexpected disconnect|the remote end hung up", re.I), "disconnect"),
+    (re.compile(rb"Could not resolve host|Connection refused|Failed to connect", re.I), "connect failed"),
+)
+
+
+def push_cause(result):
+    """A short fixed label for why a push did not report acceptance: "HTTP 504", "timeout",
+    "disconnect", "connect failed", or "git exit N"."""
+    stderr = result.stderr or b""
+    for pattern, label in PUSH_CAUSES:
+        if match := pattern.search(stderr):
+            return label or "HTTP " + match.group(1).decode("ascii")
+    return f"git exit {result.returncode}"
 
 
 class ForgejoGitSource:
@@ -307,9 +325,10 @@ class ForgejoGitSource:
         return self._sha(self._git("rev-parse", "--verify", ref + "^{commit}").stdout.decode("ascii").strip())
 
     def _push_group(self, group):
-        """Push one atomic group of absent-leased refs: "accepted", "rejected" when the porcelain
-        output reports a definitive refusal of the group, or "unknown" (a transport error, an HTTP
-        5xx such as the proxy's 504, a timeout or an early disconnect)."""
+        """Push one atomic group of absent-leased refs. Returns the outcome, "accepted", "rejected"
+        when the porcelain output reports a definitive refusal of the group, or "unknown" (a
+        transport error, an HTTP 5xx such as the proxy's 504, a timeout or an early disconnect),
+        and a short fixed label for a failure's cause (`push_cause`), None on acceptance."""
         try:
             with self._lock:
                 result = self._git(
@@ -323,9 +342,9 @@ class ForgejoGitSource:
                     check=False,
                 )
         except AmbiguousWrite:
-            return "unknown"
+            return "unknown", "transport failure or timeout"
         if result.returncode == 0:
-            return "accepted"
+            return "accepted", None
         refs = {ref.encode("utf-8") for ref, _ in group}
         for line in result.stdout.splitlines():
             fields = line.split(b"\t")
@@ -335,8 +354,8 @@ class ForgejoGitSource:
                 and fields[1].split(b":", 1)[-1] in refs
                 and fields[2].startswith((b"[rejected]", b"[remote rejected]"))
             ):
-                return "rejected"
-        return "unknown"
+                return "rejected", "rejected"
+        return "unknown", push_cause(result)
 
     def update_refs(self, repo, updates, *, continue_past_unknown=False):
         """Create immutable retained refs in atomic groups of `RETAIN_PUSH_REFS`; an existing
@@ -370,6 +389,7 @@ class ForgejoGitSource:
         if not pending:
             return  # every ref already names its expected commit; nothing to push or re-read
         failed, failures, since = False, 0, None
+        causes = []
 
         def within_budget():
             return since is None or time.monotonic() - since < RETAIN_CONTINUE_SECONDS
@@ -383,7 +403,9 @@ class ForgejoGitSource:
                 continue_past_unknown and failures < RETAIN_PUSH_FAILURES and within_budget()
             ):
                 break
-            outcome = self._push_group(pending[start : start + RETAIN_PUSH_REFS])
+            outcome, cause = self._push_group(pending[start : start + RETAIN_PUSH_REFS])
+            if cause:
+                causes.append(cause)
             if outcome == "accepted":
                 failures = 0
                 continue
@@ -403,7 +425,10 @@ class ForgejoGitSource:
             except (ForgeError, ValueError):
                 since = time.monotonic() if since is None else since
         if failed:
-            raise AmbiguousWrite("source Git publication was refused or its outcome is uncertain")
+            causes = ", ".join(dict.fromkeys(causes))
+            raise AmbiguousWrite(
+                "source Git publication was refused or its outcome is uncertain" + (f" ({causes})" if causes else "")
+            )
         raise AmbiguousWrite("retained source refs could not be reconciled to their expected commits")
 
     def retain_candidate(self, frozen):
