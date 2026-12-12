@@ -51,6 +51,8 @@ def settings(root):
         "TAUCETI_REPAIR_LEAN_BUDGET_DIR": str(activity / "lean-jobs"),
         # Progress rounds' host-wide lock and label cache.
         "TAUCETI_PROGRESS_HOST_DIR": str(activity / "progress-host"),
+        # Tests make no request to a forge: git may use local repositories only.
+        "GIT_ALLOW_PROTOCOL": "file",
     }
 
 

@@ -70,6 +70,20 @@ def max_open_prs() -> int:
     return positive_integer(os.environ.get("TAUCETI_MAX_OPEN_PRS", MAX_OPEN_PRS))
 
 
+AUDITS_PER_DAY = 30
+
+
+def audits_per_day() -> int:
+    """TAUCETI_AUDITS_PER_DAY: section audits one auditor account may record in a day
+    (docs/audit-queue.md); 0 turns audits off. Die on anything but a non-negative integer."""
+    raw = os.environ.get("TAUCETI_AUDITS_PER_DAY", "").strip()
+    if not raw:
+        return AUDITS_PER_DAY
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise Die(f"TAUCETI_AUDITS_PER_DAY must be a non-negative integer, not {raw!r}")
+    return int(raw)
+
+
 def is_git_url(value: str) -> bool:
     """Whether value has a URL shape accepted by `git clone` (including scp-style SSH URLs)."""
     try:
@@ -105,6 +119,29 @@ def roadmap_targets() -> Path | None:
     blank: roadmap rounds choose their own target. The file itself is read once per round."""
     raw = os.environ.get("TAUCETI_ROADMAP_TARGETS", "").strip()
     return Path(raw) if raw else None
+
+
+def goal() -> str | None:
+    """The goal roadmap rounds author from (`--goal NAME`, docs/target-lists.md), read live from
+    TAUCETI_GOAL so loop children inherit it. None when unset or blank."""
+    return os.environ.get("TAUCETI_GOAL", "").strip() or None
+
+
+def goal_only() -> bool:
+    """TAUCETI_GOAL_ONLY (`--goal-only`): a goal round with no eligible item authors nothing instead of
+    an ordinary round in one of the goal's areas."""
+    return os.environ.get("TAUCETI_GOAL_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def roadmap_lists_ref() -> str | None:
+    """The roadmap repository branch whose tree the shared roadmap snapshot is taken from instead of
+    the default branch: TAUCETI_ROADMAP_LISTS_REF (docs/target-lists.md). Only a plain branch name is
+    used; unset, blank or anything else means the default branch."""
+    raw = os.environ.get("TAUCETI_ROADMAP_LISTS_REF", "").strip()
+    plain = re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}", raw, re.ASCII)
+    if not plain or ".." in raw or "//" in raw or raw.endswith(("/", ".", ".lock")):
+        return None
+    return raw
 
 
 EXTRA_ROADMAP_PROMPT_MAX_CHARS = 4096

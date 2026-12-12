@@ -66,6 +66,7 @@ from .config import (
     acquire_slot,
     auto_assign_wid,
     extra_roadmap_prompt,
+    goal,
     is_git_url,
     legacy_project,
     log,
@@ -186,6 +187,8 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_ROADMAP_SKIP   comma-separated roadmap areas to exclude from selection
   TAUCETI_EXTRA_ROADMAP_PROMPT   extra guidance for roadmap rounds; default for --extra-roadmap-prompt
   TAUCETI_ROADMAP_TARGETS        operator target list for roadmap rounds; default for --roadmap-targets
+  TAUCETI_GOAL / TAUCETI_GOAL_ONLY   defaults for --goal and --goal-only
+  TAUCETI_ROADMAP_LISTS_REF      roadmap branch to read instead of the default branch (fresher generated lists)
   TAUCETI_PR             comma-separated PR numbers; default for --pr
   TAUCETI_QUOTA_CMD      default for --quota-cmd
   TAUCETI_PACE           pacing curve "t:b,..." (default = 60:40); see --pace
@@ -431,6 +434,25 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "item whose needs have landed, claims it, and hands it to the agent; with nothing eligible it "
         "authors nothing. --roadmap-only and --roadmap-skip narrow the areas it draws from. The file "
         "is re-read each round. Empty string = no list. Overrides $TAUCETI_ROADMAP_TARGETS for this run",
+    )
+    p.add_argument(
+        "--goal",
+        dest="goal",
+        default=None,
+        metavar="NAME",
+        help="for roadmap rounds, the target list goals/NAME-items.md of the roadmap repository, read each "
+        "round from the roadmap checkout that round uses, and taken like --roadmap-targets. When no item "
+        "is eligible the round authors as under --roadmap-only in one of the areas the goal's items "
+        "belong to (outside --roadmap-skip), unless --goal-only. A missing or unmarked file stops the "
+        "round. Exclusive with --roadmap-targets. Empty string = no goal. Overrides $TAUCETI_GOAL",
+    )
+    p.add_argument(
+        "--goal-only",
+        dest="goal_only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="with --goal, author only the goal's items: a round with none eligible authors nothing "
+        "(or $TAUCETI_GOAL_ONLY=1)",
     )
     p.add_argument(
         "--self-tested",
@@ -986,6 +1008,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_workers_parser(sub)
     add_budget_parser(sub)
+    from .credits_cli import add_parser as add_credits_parser
+
+    add_credits_parser(sub)
+    from .audits_cli import add_parser as add_audits_parser
+
+    add_audits_parser(sub)
     sub.add_parser("_fleet-protocol", help=argparse.SUPPRESS)
     target_info = sub.add_parser("_targets-inspect", help=argparse.SUPPRESS)
     target_info.add_argument("--file", type=Path, required=True)
@@ -1080,6 +1108,14 @@ def main(argv: list[str] | None = None) -> int:
         from .purge import cmd_purge
 
         return cmd_purge(args)
+    if cmd == "credits":
+        from .credits_cli import command as credits_command
+
+        return credits_command(args)
+    if cmd == "audits":
+        from .audits_cli import command as audits_command
+
+        return audits_command(args)
 
     from .config import max_open_prs
     from .overlaps import batch_size
@@ -1127,6 +1163,7 @@ def main(argv: list[str] | None = None) -> int:
                     "activity": 1,
                     "roadmap_focus": 1,
                     "roadmap_targets": 1,
+                    "goal": 1,
                     "targets_inspect": 1,
                     "self_tested": 1,
                     "source_selection": 1,
@@ -1535,6 +1572,16 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         from .targets import load_targets
 
         load_targets(roadmap_targets())
+    if getattr(args, "goal", None) is not None:
+        os.environ["TAUCETI_GOAL"] = args.goal.strip()
+    if getattr(args, "goal_only", None) is not None:
+        os.environ["TAUCETI_GOAL_ONLY"] = "1" if args.goal_only else "0"
+    if goal() is not None:
+        from .targets import check_goal_name
+
+        check_goal_name(goal())  # the file is read by each round, from that round's roadmap checkout
+        if roadmap_targets() is not None:
+            raise Die("--goal and --roadmap-targets are exclusive: a goal is a target list")
     # Persist the operator's choice into loop children and recovery rounds.
     if getattr(args, "self_tested", None) is not None:
         os.environ["TAUCETI_SELF_TESTED"] = "1" if args.self_tested else "0"
