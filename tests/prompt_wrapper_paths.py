@@ -80,6 +80,7 @@ CALL_SITES = {
     "roadmap.md": dict(
         ONLY="CFSGStatement",
         SKIP="none",
+        CORE="",
         CLAIMED="none",
         AGENT="Claude Code",
         FORK="alice",

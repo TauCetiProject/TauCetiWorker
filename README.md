@@ -448,9 +448,14 @@ tauceti work --loop --skip roadmap    # everything except authoring new PRs
 Roadmap rounds steer toward one area, a subdirectory of the
 [roadmap](https://github.com/TauCetiProject/TauCetiRoadmap):
 
-- `--roadmap-only <area>` pins it. An empty value means all areas. With nothing
-  set, each round picks a fresh random area, so an unpinned `--loop` roams the
-  whole roadmap over time.
+- `--roadmap-only <area>` pins it. An empty value leaves the area to the agent.
+  With nothing set, each round picks a fresh random area, so an unpinned `--loop`
+  roams the roadmap over time.
+- Both the random pick and the agent's choice keep to the core roadmaps, those
+  whose `metadata.toml` sets `core = true`; `--all-roadmaps` opens them to every
+  roadmap. A pinned area, an umbrella, a target list or a fleet focus is used as
+  given, core or not. A roadmap repository that marks no roadmap core leaves
+  every area eligible.
 - `--roadmap-only <umbrella>` names an [umbrella](docs/umbrellas.md) instead: a
   set of areas, everything one goal needs, defined by `umbrellas/<NAME>.toml` in
   the roadmap repository. Each round authors in one member area, drawn by weight

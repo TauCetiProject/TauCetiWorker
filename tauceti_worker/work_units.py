@@ -64,6 +64,8 @@ from .config import (
     NoProgress,
     ReviewSourceUnavailable,
     SharedStateUnavailable,
+    all_roadmaps,
+    core_areas,
     environment,
     extra_roadmap_prompt,
     is_git_url,
@@ -71,6 +73,7 @@ from .config import (
     one_line,
     respect_claims,
     roadmap_areas,
+    roadmap_core_areas,
     roadmap_only,
     roadmap_report_label,
     roadmap_skip,
@@ -4180,7 +4183,8 @@ def stage_rubrics(review_dir: Path, out_dir: Path) -> Path | None:
 
 
 def random_roadmap_area(w, *, focus=None, fallback=True) -> str | None:
-    """Choose an eligible area; a focus miss can preserve the ordinary global cascade."""
+    """Choose an eligible area; a focus miss can preserve the ordinary global cascade. A focus names
+    its own areas; the ordinary draw takes only core roadmaps unless --all-roadmaps, or none is marked."""
     from .fleet_capacity import roadmap_focus
 
     raw_areas = roadmap_areas(w.gh)
@@ -4190,14 +4194,26 @@ def random_roadmap_area(w, *, focus=None, fallback=True) -> str | None:
     if focus:
         focused = [a for a in areas if a in focus]
         if focused:
-            areas = focused
-            log(f"Fleet roadmap focus: choosing from {', '.join(areas)}")
-        else:
-            log("Fleet roadmap focus: no eligible focus areas; using ordinary selection")
-            if not fallback:
-                return None
+            log(f"Fleet roadmap focus: choosing from {', '.join(focused)}")
+            return random.choice(focused)
+        log("Fleet roadmap focus: no eligible focus areas; using ordinary selection")
+        if not fallback:
+            return None
     if raw_areas and not areas:
         raise NoProgress(f"roadmap: every area is in --roadmap-skip ({', '.join(skip)}) — nothing to author")
+    if areas and not all_roadmaps():
+        core = roadmap_core_areas()
+        if core is None:
+            # do_roadmap reads the core markers from its own checkout and tells the agent to keep to them.
+            log("roadmap: could not read which roadmaps are core; the agent chooses among them")
+            return "any"
+        if core:
+            areas = [a for a in areas if a in core]
+            if not areas:
+                raise NoProgress(
+                    f"roadmap: every core area is in --roadmap-skip ({', '.join(skip)}) — nothing to author; "
+                    "--all-roadmaps draws from the others too"
+                )
     return random.choice(areas) if areas else "any"
 
 
@@ -4389,6 +4405,15 @@ def repair_roadmap_text(roadmap: tuple[Path, str] | None, bubble: bool, label: s
     )
 
 
+def core_rule(only: str, root: Path) -> str:
+    """The roadmap prompt's words confining an agent that chooses its own roadmap to the core ones,
+    read from the round's roadmap checkout `root`; empty when the round is pinned, under
+    --all-roadmaps, or when the repository marks no roadmap core."""
+    if only not in ("any", "") or all_roadmaps() or not core_areas(root):
+        return ""
+    return " and whose `metadata.toml` sets `core = true` (a prerequisite you switch to under the next rule need not be core)"
+
+
 def do_roadmap(w, sv, c, opts, bubble) -> int:
     os.environ["TAUCETI_VERIFY_POLICY"] = "ordinary"
     only = c.reason or "any"
@@ -4430,6 +4455,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     os.environ["TAUCETI_REQUIRE_TARGET_MARKER"] = "1"
     roadmap_dir_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
     roadmap_sha = roadmap_head(refs / "roadmap")
+    core = core_rule(only, refs / "roadmap" / roadmap_dir_name)
     # Author from the contributor's OWN fork: push the new branch there and open the PR from it, so the
     # worker never needs write access to canonical (and canonical stays free of WIP branches). The agent
     # builds against canonical main (the bubble/checkout still targets TAUCETI) — only the push redirects.
@@ -4510,6 +4536,7 @@ other contributors' claims, or the hard rules of the repo.
                 HERE / "prompts" / "roadmap.md",
                 ONLY=only,
                 SKIP=skip_str,
+                CORE=core,
                 CLAIMED=claimed_str,
                 AGENT=opts.agent_name,
                 FORK=fork_owner,
@@ -4542,6 +4569,7 @@ other contributors' claims, or the hard rules of the repo.
         HERE / "prompts" / "roadmap.md",
         ONLY=only,
         SKIP=skip_str,
+        CORE=core,
         CLAIMED=claimed_str,
         AGENT=opts.agent_name,
         FORK=fork_owner,

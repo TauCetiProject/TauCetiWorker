@@ -314,6 +314,7 @@ RUN_STDLIB=(
   source_survey.py
   worker_sources.py
   extra_roadmap_prompt.py
+  core_roadmaps.py
   spread_candidates.py
   ssl_cert_file.py
   production_config_check.py

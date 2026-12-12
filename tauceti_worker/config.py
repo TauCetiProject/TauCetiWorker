@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -97,6 +98,12 @@ def roadmap_skip() -> list[str]:
     "all areas" (any) case; an explicit --roadmap-only area takes precedence over it (see do_roadmap)."""
     raw = os.environ.get("TAUCETI_ROADMAP_SKIP", "")
     return sorted({tok for tok in (t.strip() for t in raw.split(",")) if tok})
+
+
+def all_roadmaps() -> bool:
+    """Whether a roadmap round that chooses its own area chooses among every roadmap rather than only
+    the core ones (`--all-roadmaps`), read live from TAUCETI_ALL_ROADMAPS so loop children inherit it."""
+    return os.environ.get("TAUCETI_ALL_ROADMAPS", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def roadmap_targets() -> Path | None:
@@ -194,6 +201,34 @@ def roadmap_areas(gh) -> list[str]:
         pass
     out = gh.api_jq(f"repos/{ROADMAP}/contents/{ROADMAP_DIR}", '.[] | select(.type=="dir") | .name')
     return sorted(out.splitlines()) if out else []
+
+
+def core_areas(root: Path) -> frozenset[str]:
+    """The roadmaps in `root`, a roadmap repository's `TauCetiRoadmap/` directory, whose `metadata.toml`
+    sets `core = true`. A roadmap without the key is not core; an unreadable file counts as without it,
+    since the roadmap repository's CI checks every one."""
+    found = set()
+    for metadata in root.glob("*/metadata.toml"):
+        try:
+            if tomllib.loads(metadata.read_text(encoding="utf-8")).get("core") is True:
+                found.add(metadata.parent.name)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+    return frozenset(found)
+
+
+def roadmap_core_areas() -> frozenset[str] | None:
+    """core_areas of the roadmap repository's default branch, read from the shared snapshot that
+    roadmap_areas lists; None when the snapshot is unavailable."""
+    from .shared_repositories import borrowed_snapshot
+
+    try:
+        with borrowed_snapshot(ROADMAP, ttl=3600) as tree:
+            if tree:
+                return core_areas(tree / ROADMAP_DIR)
+    except (OSError, TimeoutError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def roadmap_subareas(gh, area: str) -> list[str]:
