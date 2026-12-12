@@ -29,6 +29,9 @@ INVENTORY_INTERVAL = 12 * 3600
 # the metadata of every walked name cached (tauchonki, December 2026: about 150M names per walk).
 # Free space nearing the target still takes a full inventory at once.
 CAP_INVENTORY_INTERVAL = 6 * 3600
+# A worker that just had private-store reclamation requested is skipped for this long, so one
+# host under pressure does not flush every worker in turn. 0 means no cooldown.
+RECLAIM_COOLDOWN = 12 * 3600
 INVENTORY_PRESSURE_CHECK = 30  # seconds between free-space checks during a walk that may use the whole run
 INVENTORY_RETRY = 3600  # after a full inventory that did not finish within its run's deadline
 
@@ -59,6 +62,12 @@ def cap_inventory_interval():
     """Seconds between full inventories the cap alone asks for once one has found it exceeded
     (``TAUCETI_CACHE_CAP_INVENTORY_HOURS``, default 6), never more than ``inventory_interval``."""
     return min(_hours("TAUCETI_CACHE_CAP_INVENTORY_HOURS", CAP_INVENTORY_INTERVAL), inventory_interval())
+
+
+def reclaim_cooldown():
+    """Seconds a worker is skipped after a private-store reclamation request
+    (``TAUCETI_CACHE_RECLAIM_COOLDOWN_HOURS``, default 12)."""
+    return _hours("TAUCETI_CACHE_RECLAIM_COOLDOWN_HOURS", RECLAIM_COOLDOWN)
 
 
 def headroom(total, fraction):
@@ -772,10 +781,11 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 busy_workers.add(cfg.wid)
                 note(report, "protected", str(cfg.state))
         candidates = []
+        cooldown = reclaim_cooldown()
         for cfg in configs:
             generation = read_json(cfg.state / "cache-generation.json")
             last = generation.get("last_pressure_at", 0)
-            if now - last < 12 * 3600:
+            if now - last < cooldown:
                 continue
             potential = sum(
                 size
