@@ -77,7 +77,12 @@ counts for nothing. A host's workers share each head's read for three minutes. W
 or the IDs, the worker reviews Forgejo PRs without CI and runs no Forgejo `fix-ci`, as before.
 
 The canonical instance defaults to those values. Other instances require
-explicit bindings. Token files must be private. A missing canonical credential
+explicit bindings. Set `TAUCETI_FORGEJO_USER_ID` to the native user ID the
+token must belong to (compared as a number, so `0017` is user 17), and each
+round first checks it: a different user is an
+[identity halt](workers.md#identity-halt) that stops the worker until a person
+clears it, and an HTTP 401 or 403 from `GET /user` makes the worker wait and
+recheck until the token is fixed. Token files must be private. A missing canonical credential
 allows public Forgejo discovery. Authenticated native work becomes available
 when a suitable credential is configured.
 

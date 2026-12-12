@@ -14,15 +14,17 @@ import time
 from .agents import resolve_authoring_profile
 from .budget import ACCOUNTING_ERRORS, Budget, BudgetError, admission_pause
 from .claude_api import api_mode
-from .config import Config, NoProgress, log, one_line
+from .config import Config, Halted, NoProgress, log, one_line
 from .constants import (
     BACKOFF_BASE,
     BACKOFF_MAX,
     DRAIN_SIGNAL,
     EX_ADMISSION_WAIT,
+    EX_AUTH_WAIT,
     EX_CLAIM_COLLISION,
     EX_DOCUMENTATION_WAIT,
     EX_GITHUB_WAIT,
+    EX_HALTED,
     EX_NOPROGRESS,
     GH_MIN_BUDGET,
     INTERROUND,
@@ -32,6 +34,7 @@ from .constants import (
 from .fleet_capacity import admission_reason as fleet_admission_reason
 from .github import github_budget
 from .github_state import enabled as github_state_enabled
+from .identity import await_credentials, halt_file, write_halt
 from .quota import Provider, Quota, _hours, _unavail_reason, claude_usage_credentials, quota_line
 from .quota_wait import QuotaWait
 from .round import run_round_subprocess
@@ -248,7 +251,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                 continue
 
             # 2) Run ONE round as a child in its own process group, under the hard timeout.
-            from .worker_sources import selection_arguments
+            from .worker_sources import forgejo_identity, selection_arguments
 
             tail = ["--worker-id", cfg.wid, *selection_arguments()]
             if overlap_batch := os.environ.get("TAUCETI_OVERLAP_BATCH_COMMITS"):
@@ -312,11 +315,51 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
             drain["in_round"] = True
             try:
                 rc = run_round_subprocess(tail)
+            except Halted as halt:
+                # The round reported its verdict directly, so a record it could not write (a full
+                # state filesystem) does not turn the halt into a retry. Try the record once more.
+                record = halt_file()
+                if record is not None and not record.exists():
+                    write_halt(record, halt)
+                log(f"round halted on a forge identity ({halt.reason}) — stopping the loop")
+                return EX_HALTED
             finally:
                 drain["in_round"] = False
+            if rc == EX_HALTED:
+                record = halt_file()
+                if record is not None and record.exists():
+                    # Another round would ask the forge the same question.
+                    log("round halted on a forge identity — stopping the loop")
+                    return EX_HALTED
+                # A round's agent or review engine can exit with this status too; only a round's own
+                # halt, reported above or recorded, stops the loop.
+                log(f"round exited {rc} without a halt record; treating it as a failed round")
+                rc = 1
             if drain["requested"]:
                 log(f"round finished (rc={rc}); restart requested, exiting at the round boundary")
                 raise _LoopDrained
+            if rc == EX_AUTH_WAIT and (github_account or forgejo_identity()):
+                # An agent's own status 85 costs one wait and one fresh identity check, nothing more.
+                from .config import AuthenticationWait
+
+                streak = 0
+                paused = runtime_snapshot()
+                fallback = "github:invalid-credentials" if github_account else "forgejo:invalid-credentials"
+                reason = str(paused.get("auth_reason") or fallback)
+                forge, _, verdict = reason.partition(":")
+                # The round's pinned credential was rejected; look it up afresh in this process, so
+                # the next round inherits a credential the forge accepts.
+                login = await_credentials(
+                    github_account,
+                    AuthenticationWait(
+                        verdict,
+                        str(paused.get("detail") or f"the round's {forge} credential was rejected"),
+                        forge=forge,
+                    ),
+                )
+                if github_account:
+                    args.github_account = login
+                continue
             # Off the next round's critical path: that round stops it before touching a checkout.
             if getattr(cfg, "state", None) is not None:
                 relinking = background_relink.start(cfg.state, relinking)
