@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT_VARIABLE = "TAUCETI_TEST_STATE_ROOT"
 # Production locations a worker's shell may export. CI never sets them, so the tests run without
 # them; an inherited value would point fixtures at the host's real shared or legacy state.
-UNSET = ("TAUCETI_GITHUB_SHARED_DIR", "TAUCETI_LEGACY_DATA_ROOT")
+UNSET = ("TAUCETI_GITHUB_SHARED_DIR", "TAUCETI_LEGACY_DATA_ROOT", "TAUCETI_SHARED_ATTEMPTS_DIR")
 
 
 def settings(root):
