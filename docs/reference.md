@@ -39,12 +39,17 @@ list is in `tauceti work -h`. For persistent workers, see
 ## Roadmap backpressure
 
 The open-PR backpressure limit follows the roadmap scope you select. A pinned
-area counts only your open PRs identified for that area; an umbrella counts
-those of its member areas outside `--roadmap-skip` together; an all-areas or
-automatic run counts roadmap PRs in every non-skipped area. Drafts, non-roadmap
-PRs, and PRs for roadmaps outside the selected scope do not consume its authoring
-limit. An open roadmap PR whose area is temporarily unknown counts conservatively
-in every scope until its area label resolves.
+area counts your open PRs whose primary roadmap or standalone
+`Consumer roadmap:` declaration matches that area. An umbrella applies the same
+rule across its non-skipped members, counting each PR once. An all-areas or
+automatic run counts roadmap PRs in every non-skipped area by primary roadmap.
+Drafts and non-roadmap PRs do not consume the authoring limit. An open roadmap
+PR whose area is temporarily unknown counts conservatively in every scope
+until its area label resolves.
+
+An otherwise eligible prerequisite PR can also be selected for `fix` and
+`rebase` in the consumer's focused scope. The PR keeps its primary roadmap
+label and progress attribution, and review uses the primary roadmap.
 
 The limit is the account's across every forge the project uses, whichever forges
 the worker itself surveys. A Forgejo-only worker adds the account's open
