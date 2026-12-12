@@ -198,7 +198,11 @@ class ForgejoWorkerSource(ForgejoReadSource):
         return MergedPRs(result["rows"], complete=result["complete"])
 
     def target_queue_landed(self, number, branch):
-        from .target_landings import queue_landed
+        return self.target_queue_landing(number, branch) is not None
+
+    def target_queue_landing(self, number, branch):
+        """The queue landing `target_landings.queue_landing` proves, or None."""
+        from .target_landings import queue_landing
 
         def fetch():
             failures = []
@@ -239,7 +243,7 @@ class ForgejoWorkerSource(ForgejoReadSource):
                 return rows
 
             subject = f"{self.repository.forge.key}/{self.repository.name}@{self.identity.native_id}#{number}"
-            verified = queue_landed(
+            landing = queue_landing(
                 self.repository.name,
                 number,
                 branch,
@@ -251,14 +255,14 @@ class ForgejoWorkerSource(ForgejoReadSource):
             )
             if failures:
                 raise failures[0]
-            return verified
+            return {"landing": landing}
 
-        result = self._read("target_queue_landed", [number, branch], fetch)
+        result = self._read("target_queue_landing", [number, branch], fetch)
         if result is None:
             from .config import SourceUnavailable
 
             raise SourceUnavailable("native target landing evidence is unavailable")
-        return result
+        return result["landing"]
 
     def issue_list(self, repository, **options):
         from .github import GitHub

@@ -64,8 +64,10 @@ from .config import (
     NoProgress,
     ProgressPreparationUnavailable,
     acquire_slot,
+    audits_per_day,
     auto_assign_wid,
     extra_roadmap_prompt,
+    goal,
     is_git_url,
     legacy_project,
     log,
@@ -82,6 +84,7 @@ from .constants import (
     AGENTS,
     ALLOWED_TASKS,
     CLAIMS,
+    CONFIGURED_TASKS,
     EX_ADMISSION_WAIT,
     EX_CLAIM_COLLISION,
     EX_DOCUMENTATION_WAIT,
@@ -147,6 +150,7 @@ the cascade (priority order; a round does the first that applies):
   bump      adapt a red bump-mathlib PR (the worker never authors one)
   lint-repair  fix what TauCeti's daily full lint found on main, on its red lint-repair PR
   progress  write a roadmap's STATUS.md / PROGRESS.md report (globally paced at 8h)
+  audit     assess one goal section and open the assessment PR (only with --audits)
   fix-ci    fix red CI on one of our PRs
   fix       address review feedback on one of our PRs
   review    review an open PR (runs the tauceti-review engine)
@@ -186,6 +190,10 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_ROADMAP_SKIP   comma-separated roadmap areas to exclude from selection
   TAUCETI_EXTRA_ROADMAP_PROMPT   extra guidance for roadmap rounds; default for --extra-roadmap-prompt
   TAUCETI_ROADMAP_TARGETS        operator target list for roadmap rounds; default for --roadmap-targets
+  TAUCETI_GOAL / TAUCETI_GOAL_ONLY   defaults for --goal and --goal-only
+  TAUCETI_AUDITS / TAUCETI_AUDITS_PER_DAY   defaults for --audits and --audits-per-day
+  TAUCETI_AUDIT_GOALS    comma-separated goals audit rounds queue sections from (default: every goal)
+  TAUCETI_ROADMAP_LISTS_REF      roadmap branch to read instead of the default branch (fresher generated lists)
   TAUCETI_PR             comma-separated PR numbers; default for --pr
   TAUCETI_QUOTA_CMD      default for --quota-cmd
   TAUCETI_PACE           pacing curve "t:b,..." (default = 60:40); see --pace
@@ -305,7 +313,7 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=[],
         metavar="TASKS",
         help="restrict the round to these work units, a comma list of: "
-        + ", ".join((*ALLOWED_TASKS, *EXPLICIT_TASKS))
+        + ", ".join((*ALLOWED_TASKS, *CONFIGURED_TASKS, *EXPLICIT_TASKS))
         + " (default: walk the whole cascade)",
     )
     p.add_argument(
@@ -433,6 +441,25 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "is re-read each round. Empty string = no list. Overrides $TAUCETI_ROADMAP_TARGETS for this run",
     )
     p.add_argument(
+        "--goal",
+        dest="goal",
+        default=None,
+        metavar="NAME",
+        help="for roadmap rounds, the target list goals/NAME-items.md of the roadmap repository, read each "
+        "round from the roadmap checkout that round uses, and taken like --roadmap-targets. When no item "
+        "is eligible the round authors as under --roadmap-only in one of the areas the goal's items "
+        "belong to (outside --roadmap-skip), unless --goal-only. A missing or unmarked file stops the "
+        "round. Exclusive with --roadmap-targets. Empty string = no goal. Overrides $TAUCETI_GOAL",
+    )
+    p.add_argument(
+        "--goal-only",
+        dest="goal_only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="with --goal, author only the goal's items: a round with none eligible authors nothing "
+        "(or $TAUCETI_GOAL_ONLY=1)",
+    )
+    p.add_argument(
         "--self-tested",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -443,6 +470,20 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="have agents run all five quality-pass checks; by default they run Q1, Q2 and Q5 and decline the others",
+    )
+    p.add_argument(
+        "--audits",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="run audit rounds: assess goal sections and open assessment PRs (docs/audit-queue.md#audit-rounds; "
+        "or $TAUCETI_AUDITS=1)",
+    )
+    p.add_argument(
+        "--audits-per-day",
+        type=int,
+        default=None,
+        metavar="N",
+        help="assessments this account records in a day; 0 turns audits off (env TAUCETI_AUDITS_PER_DAY; default 30)",
     )
     p.add_argument(
         "--extra-roadmap-prompt",
@@ -566,9 +607,9 @@ def parse_only(values: list[str], flag: str = "--only") -> list[str]:
         for tok in v.replace(" ", "").split(","):
             if not tok:
                 continue
-            if tok not in (*ALLOWED_TASKS, *EXPLICIT_TASKS):
+            if tok not in (*ALLOWED_TASKS, *CONFIGURED_TASKS, *EXPLICIT_TASKS):
                 raise SystemExit(
-                    f"unknown {flag} task '{tok}' (valid: {', '.join(ALLOWED_TASKS)})"
+                    f"unknown {flag} task '{tok}' (valid: {', '.join((*ALLOWED_TASKS, *CONFIGURED_TASKS))})"
                 )  # exit 1; argparse uses 2
             tasks.append(tok)
     return tasks
@@ -585,7 +626,7 @@ def resolve_tasks(only_vals: list[str], skip_vals: list[str]) -> list[str]:
     if not skip:
         return only
     allowed = set(only) if only else set(ALLOWED_TASKS)
-    tasks = [t for t in (*ALLOWED_TASKS, *EXPLICIT_TASKS) if t in allowed and t not in skip]
+    tasks = [t for t in (*ALLOWED_TASKS, *CONFIGURED_TASKS, *EXPLICIT_TASKS) if t in allowed and t not in skip]
     if not tasks:
         raise SystemExit("--only/--skip leave no work units enabled")
     return tasks
@@ -986,6 +1027,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_workers_parser(sub)
     add_budget_parser(sub)
+    from .credits_cli import add_parser as add_credits_parser
+
+    add_credits_parser(sub)
+    from .audits_cli import add_parser as add_audits_parser
+
+    add_audits_parser(sub)
     sub.add_parser("_fleet-protocol", help=argparse.SUPPRESS)
     target_info = sub.add_parser("_targets-inspect", help=argparse.SUPPRESS)
     target_info.add_argument("--file", type=Path, required=True)
@@ -1080,6 +1127,14 @@ def main(argv: list[str] | None = None) -> int:
         from .purge import cmd_purge
 
         return cmd_purge(args)
+    if cmd == "credits":
+        from .credits_cli import command as credits_command
+
+        return credits_command(args)
+    if cmd == "audits":
+        from .audits_cli import command as audits_command
+
+        return audits_command(args)
 
     from .config import max_open_prs
     from .overlaps import batch_size
@@ -1127,6 +1182,7 @@ def main(argv: list[str] | None = None) -> int:
                     "activity": 1,
                     "roadmap_focus": 1,
                     "roadmap_targets": 1,
+                    "goal": 1,
                     "targets_inspect": 1,
                     "self_tested": 1,
                     "source_selection": 1,
@@ -1535,11 +1591,26 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         from .targets import load_targets
 
         load_targets(roadmap_targets())
+    if getattr(args, "goal", None) is not None:
+        os.environ["TAUCETI_GOAL"] = args.goal.strip()
+    if getattr(args, "goal_only", None) is not None:
+        os.environ["TAUCETI_GOAL_ONLY"] = "1" if args.goal_only else "0"
+    if goal() is not None:
+        from .targets import check_goal_name
+
+        check_goal_name(goal())  # the file is read by each round, from that round's roadmap checkout
+        if roadmap_targets() is not None:
+            raise Die("--goal and --roadmap-targets are exclusive: a goal is a target list")
     # Persist the operator's choice into loop children and recovery rounds.
     if getattr(args, "self_tested", None) is not None:
         os.environ["TAUCETI_SELF_TESTED"] = "1" if args.self_tested else "0"
     if getattr(args, "full_quality", None) is not None:
         os.environ["TAUCETI_FULL_QUALITY"] = "1" if args.full_quality else "0"
+    if getattr(args, "audits", None) is not None:
+        os.environ["TAUCETI_AUDITS"] = "1" if args.audits else "0"
+    if getattr(args, "audits_per_day", None) is not None:
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = str(args.audits_per_day)
+    audits_per_day()
     # --extra-roadmap-prompt likewise: validated here, at the boundary, then read live by do_roadmap via
     # extra_roadmap_prompt() so loop children see it without a flag of their own.
     if getattr(args, "extra_roadmap_prompt", None) is not None:

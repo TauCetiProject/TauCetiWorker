@@ -440,6 +440,8 @@ class Candidate:
     progress: dict | None = field(
         default=None, repr=False, compare=False
     )  # current claimed-PR baseline; never persisted
+    # A roadmap round's finding that its item is already in the library (credit_findings.Finding).
+    credit_finding: object | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -474,6 +476,7 @@ class Survey:
     bump: WorkKind = field(default_factory=lambda: WorkKind("bump"))  # broken bump-mathlib PRs
     lint_repair: WorkKind = field(default_factory=lambda: WorkKind("lint-repair"))  # full-lint repair PRs
     progress: WorkKind = field(default_factory=lambda: WorkKind("progress"))  # a roadmap report is due
+    audit: WorkKind = field(default_factory=lambda: WorkKind("audit"))  # a section audit may run
     overlap_scan: WorkKind = field(default_factory=lambda: WorkKind("overlap-scan"))
     overlap_fix: WorkKind = field(default_factory=lambda: WorkKind("overlap-fix"))
     me_login: str = ""
@@ -559,6 +562,7 @@ class Survey:
             "bump": self.bump,
             "lint-repair": self.lint_repair,
             "progress": self.progress,
+            "audit": self.audit,
             "overlap-scan": self.overlap_scan,
             "overlap-fix": self.overlap_fix,
         }[name]
@@ -1590,6 +1594,11 @@ def classify_survey(
         due, reason = progress_due(cfg, counters)
         c = Candidate(0, "", reason or "progress report")
         (sv.progress.actionable if due else sv.progress.suppressed).append(c)
+    if deep and "audit" in enabled:
+        from .audit_round import audit_due
+
+        due, reason = audit_due(cfg, counters)
+        (sv.audit.actionable if due else sv.audit.suppressed).append(Candidate(0, "", reason))
 
     if deep and enabled & {"overlap-scan", "overlap-fix"}:
         from .overlaps import survey_overlaps
@@ -1662,6 +1671,7 @@ LANDING_TIERS = {
     "rebase": 1,
     "lint-repair": 2,
     "progress": 2,
+    "audit": 2,
     "fix-ci": 2,
     "fix": 2,
     "review": 3,

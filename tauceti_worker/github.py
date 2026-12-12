@@ -1030,7 +1030,11 @@ class GitHub:
         return transport.shared_read(["target_marker_prs", "candidates-v3", self.repo, limit, search], fetch, ttl=120)
 
     def target_queue_landed(self, number: int, branch: str) -> bool:
-        from .target_landings import queue_landed
+        return self.target_queue_landing(number, branch) is not None
+
+    def target_queue_landing(self, number: int, branch: str) -> dict | None:
+        """The queue landing `target_landings.queue_landing` proves, or None."""
+        from .target_landings import queue_landing
 
         def fetch():
             failures = []
@@ -1056,12 +1060,12 @@ class GitHub:
                     raise error
                 return rows
 
-            verified = queue_landed(self.repo, number, branch, read_json=read_json, read_comments=comments)
+            landing = queue_landing(self.repo, number, branch, read_json=read_json, read_comments=comments)
             if failures:
                 raise failures[0]
-            return verified
+            return {"landing": landing}
 
-        return transport.shared_read(["target_queue_landed", self.repo, number, branch], fetch, ttl=120)
+        return transport.shared_read(["target_queue_landing", self.repo, number, branch], fetch, ttl=120)["landing"]
 
     def issue_list(
         self,

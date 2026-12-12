@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 from tauceti_tools.forge import ForgeError
 
-from . import forge_lease_backoff, peer_claims, provider_pause
+from . import credit_findings, forge_lease_backoff, peer_claims, provider_pause
 from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
@@ -61,11 +61,14 @@ from .config import (
     Config,
     Die,
     GitHubUnavailable,
+    NoEligibleTarget,
     NoProgress,
     ReviewSourceUnavailable,
     SharedStateUnavailable,
     environment,
     extra_roadmap_prompt,
+    goal,
+    goal_only,
     is_git_url,
     log,
     one_line,
@@ -79,6 +82,8 @@ from .config import (
 )
 from .constants import (
     AGENT_NAMES,
+    AUDIT_ATTEMPT_KEY,
+    AUDIT_ERROR_KEY,
     AUTO_STAGES,
     CLAIM_TTL_S,
     CONTEST_CLAIM_TTL,
@@ -151,15 +156,19 @@ from .targets import (
     Targets,
     candidates,
     github_history_enabled,
+    goal_items,
     inventory_keys,
     landed_pr,
     live_targets,
+    load_goal,
     load_targets,
     open_pr,
+    overlay_credits,
     overlay_live,
     render_assignment,
     target_markers,
 )
+from .targets import credited as targets_credited
 from .umbrellas import UmbrellaRound, umbrella_prompt, umbrella_scope, unknown_roadmap
 from .worker_sources import pull_url as source_pull_url
 from .worker_sources import repository_url as source_repository_url
@@ -184,6 +193,11 @@ def want(only: list[str], task: str) -> bool:
             return False
     if task == "security-audit":
         return task in only
+    if task == "audit":
+        from .config import audits_enabled
+
+        # Named explicitly, the survey says why it is off rather than finding nothing to do.
+        return task in only if only else audits_enabled()
     return (not only) or (task in only)
 
 
@@ -687,8 +701,8 @@ def round_scope(w, opts, use_fleet_focus=True, *, display=False):
         # meant while backpressure counted the misspelling and found nothing (issue 1164).
         if w.umbrella is None and not display and (problem := unknown_roadmap(w.gh, scope)):
             raise Die(problem)
-        # A target list names its own areas, so its worker takes no fleet focus.
-        if use_fleet_focus and scope in (None, "auto") and roadmap_targets() is None:
+        # A target list or a goal names its own areas, so its worker takes no fleet focus.
+        if use_fleet_focus and scope in (None, "auto") and roadmap_targets() is None and goal() is None:
             from .fleet_capacity import roadmap_focus
 
             focus = roadmap_focus(w.cfg.wid)
@@ -720,7 +734,7 @@ def umbrella_round(w, opts, scope, *, display=False) -> UmbrellaRound | None:
     if not want(opts.only, "roadmap"):
         return umbrella
     umbrella = replace(umbrella, current=frozenset(m.area for m in umbrella_members_now(w, umbrella)))
-    if roadmap_targets() is not None:
+    if roadmap_targets() is not None or goal() is not None:
         return umbrella
     return replace(umbrella, area=random_umbrella_area(w, umbrella))
 
@@ -1151,7 +1165,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             )
         if global_pick:
             log("No available maintenance or reviews; proceeding to roadmap authoring")
-            if scope in (None, "auto") and not opts.dry_run and roadmap_targets() is None:
+            if scope in (None, "auto") and not opts.dry_run and roadmap_targets() is None and goal() is None:
                 sv.roadmap_only = random_roadmap_area(w, focus=[])
                 log(f"Authoring roadmap: {sv.roadmap_only} (selected after existing PR work)")
         # An umbrella round authors in its drawn member; under a target list the list chooses.
@@ -1178,10 +1192,11 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     # A focused progress worker otherwise throws away the survey's useful suppression reason here
     # and the manager can only display the generic fallback below. Keep unrestricted auto mode quiet:
     # progress is commonly not due there and roadmap/review contention can legitimately fall through.
-    if opts.only and "progress" in opts.only and sv.progress.suppressed:
-        reason = sv.progress.suppressed[0].reason
-        if reason:
-            raise NoProgress(f"progress: {reason}")
+    for stage in ("progress", "audit"):
+        if opts.only and stage in opts.only and sv.kind(stage).suppressed:
+            reason = sv.kind(stage).suppressed[0].reason
+            if reason:
+                raise NoProgress(f"{stage}: {reason}")
     for stage in ("overlap-fix", "overlap-scan"):
         if stage in opts.only and sv.kind(stage).suppressed:
             raise NoProgress(f"{stage}: {sv.kind(stage).suppressed[0].reason}")
@@ -1514,7 +1529,7 @@ def _selected_pr_matches(stage: str, c: Candidate, live, *, explicit=False) -> b
 def _still_actionable(stage: str, w: Worker, sv: Survey, c: Candidate, *, explicit=False) -> bool | None:
     from tauceti_tools.forge import GITHUB, RepositoryRef
 
-    if not c.pr and stage in ("roadmap",):
+    if not c.pr and stage in ("roadmap", "audit"):
         return True  # no pull request to re-read or to authorize on any source
     source_repository = getattr(c, "source_repository", None)
     if source_repository is not None:
@@ -1741,9 +1756,11 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
         "bump": (f"bump-{pr}-{head}", f"bump-pr-{pr}"),
         "lint-repair": (f"lint-repair-{pr}-{head}", f"lint-repair-pr-{pr}"),
         "progress": (PROGRESS_ERROR_KEY,),
+        "audit": (AUDIT_ERROR_KEY,),
     }.get(stage, ())
     before = {key: w.counters.read(key) for key in keys}
-    admission_keys = (*keys, "progress-attempt-ts") if stage == "progress" else keys
+    attempt = {"progress": "progress-attempt-ts", "audit": AUDIT_ATTEMPT_KEY}.get(stage)
+    admission_keys = (*keys, attempt) if attempt else keys
     admission_before = {key: w.counters.read(key) for key in admission_keys}
     foreign_receipt = (
         w.cfg.state / f"rebase-foreign-launch-{pr}.json"
@@ -2033,6 +2050,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         "bump": do_bump,
         "lint-repair": do_lint_repair,
         "progress": do_progress,
+        "audit": do_audit,
         "roadmap": do_roadmap,
         "overlap-scan": do_overlap_scan,
         "overlap-fix": do_overlap_fix,
@@ -2046,6 +2064,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         what = roadmap_round_target(sv, c)
     elif stage == "progress":
         what = c.reason or "roadmap progress report"
+    elif stage == "audit":
+        what = c.reason or "section audit"
     else:
         what = c.reason or (c.head[:12] if c.head else "")
     if stage == "review":
@@ -2112,6 +2132,16 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     # worker pushed the branch first and safe-push declined rather than clobber, or the agent chose not
     # to act. Surface it as no-progress (so the loop backs off) but say so plainly and point at the log.
     progress = _progressed(w, c, pre) if rc == 0 and stage in PROGRESS_GUARDED else None
+    finding = getattr(c, "credit_finding", None)
+    if rc == 0 and stage == "roadmap" and finding is not None and progress is not True:
+        # A round that found its section already in the library ends with that finding, recorded
+        # as a credit or, when it could not be, as the text of its outcome.
+        if not finding.recorded:
+            raise NoProgress(finding.text)
+        from .activity import observation
+
+        observation("credited" if finding.holds else "credit-queued")
+        return rc
     if (
         rc == 0
         and (progress is True or (progress is False and stage == "bump"))
@@ -2175,6 +2205,12 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
 
 
 # --- the work units (each runs on the host by default, or in bubble with --bubble) ---
+
+
+def do_audit(w, sv, c, opts, bubble):
+    from .audit_round import do_audit as run
+
+    return run(w, sv, c, opts, bubble)
 
 
 def do_overlap_scan(w, sv, c, opts, bubble):
@@ -4229,6 +4265,12 @@ class _SharedGitHubReads:
         with shared_github_environment():
             return self.gh.target_queue_landed(number, branch)
 
+    def target_queue_landing(self, number, branch):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.target_queue_landing(number, branch)
+
 
 def _target_reads(source):
     from .worker_sources import current
@@ -4251,13 +4293,71 @@ def _open_link(item, source) -> str | None:
     return _pull_link(source, open_pr(item, source))
 
 
-def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tuple[Targets, TargetItem]:
+def _reported_by_this_account(store, states: dict) -> set:
+    """The pairs whose credits hold nothing now although this worker's account wrote one that was not
+    withdrawn: it found the section complete under this fingerprint already, and its credit waits for
+    a second opinion. Empty, with a log line, when the account cannot be named."""
+    from . import credits
+
+    waiting = [pair for pair, state in states.items() if state.state == "expired"]
+    if not waiting:
+        return set()
+    try:
+        me = store.account()
+    except Exception as error:  # noqa: BLE001 - the memory saves rounds; it never stops one
+        log(f"target list: cannot name this worker's credit account ({error}); sections it reported may be offered")
+        return set()
+    return {
+        pair
+        for pair in waiting
+        if any(
+            c.state in ("expired", "unconfirmed") and credits.same_account(c.author, me) for c in states[pair].credits
+        )
+    }
+
+
+def with_credits(w, listed: Targets, source=None) -> Targets:
+    """`listed` with the credits for its items' sections applied (targets.overlay_credits). A list
+    whose items carry no fingerprint is returned as it is, without reading the credit store. A store
+    that cannot be read ends the round: it is never read as one without credits."""
+    from . import credits
+
+    pairs = {pair for item in listed.items() if (pair := credits.Pair.of(item)) is not None}
+    if not pairs:
+        return listed
+    try:
+        store = credits.store_for(w.cfg.state, source)
+        states = credits.states({pair: chain for pair, chain in store.read().items() if pair in pairs})
+    except (credits.StoreUnavailable, Die) as error:
+        raise NoProgress(f"roadmap: cannot read the credit store ({error})") from None
+    credited = overlay_credits(listed, states, _reported_by_this_account(store, states))
+    for state, slugs in sorted(targets_credited(credited).items()):
+        what = {
+            "live": "held by a credit awaiting confirmation",
+            "confirmed": "done by a confirmed credit",
+            "reported": "skipped: this worker's account already reported them complete",
+        }.get(state, "held until its credit chain is repaired")
+        log(f"target list: {len(slugs)} item(s) {what}: {', '.join(slugs[:10])}{' …' if len(slugs) > 10 else ''}")
+    for pair, state in sorted(states.items()):
+        if state.state == "malformed":
+            log(
+                f"target list: credit chain of {pair.key} (fp {pair.fp_rule}:{pair.fp}) cannot be read: {state.problem}"
+            )
+    return credited
+
+
+def assign_target(
+    w, path: Path, only: str, skip: list[str], within=None, listed: Targets | None = None
+) -> tuple[Targets, TargetItem]:
     """Choose and claim this round's item of the operator's target list (docs/target-lists.md).
     Returns the list under its live statuses and the item; NoProgress when there is none to take.
-    `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates)."""
+    `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates).
+    `listed` is the list already read from `path`."""
     from .config import SourceUnavailable
+    from .worker_sources import current
 
-    listed = load_targets(path)
+    listed = load_targets(path) if listed is None else listed
+    listed = with_credits(w, listed, current())
     claims = getattr(w, "claims", None)
     seen = (w.gh, *getattr(w, "target_sources", ()))
     sources = [_target_reads(source) for source in seen]
@@ -4302,8 +4402,45 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
     )
 
 
+def goal_fallback_area(w, name: str, listed: Targets, only: str, skip: list[str], within=None) -> str:
+    """The area of an ordinary roadmap round for goal `name` when none of its items is eligible: one of
+    the areas its items belong to, drawn as random_roadmap_area draws among roadmap areas now outside
+    `skip`. A pinned `only` is taken alone, even when skipped, and `within` (an umbrella's current
+    members) narrows the draw. NoProgress, naming the areas, when no area is left."""
+    areas = [a for a, items in listed.areas.items() if items]
+    if within is None and only not in ("auto", "any", ""):
+        if only in areas:
+            log(f"→ ROADMAP area: {only} (goal {name}: no eligible item; ordinary round in the pinned area)")
+            return only
+        raise NoProgress(f"roadmap: goal {name} has no eligible item, and {only} is not one of its areas")
+    now = set(roadmap_areas(w.gh))
+    drawn = [a for a in areas if a in now and a not in skip and (within is None or a in within)]
+    if not drawn:
+        why = "; ".join(
+            part
+            for part in (
+                f"in --roadmap-skip: {', '.join(a for a in areas if a in skip)}" if set(areas) & set(skip) else "",
+                f"not roadmap areas now: {', '.join(a for a in areas if a not in now)}" if set(areas) - now else "",
+                f"outside {only}: {', '.join(a for a in areas if a not in within)}" if within is not None else "",
+            )
+            if part
+        )
+        raise NoProgress(f"roadmap: goal {name} has no eligible item and none of its areas can be drawn ({why})")
+    area = random.choice(drawn)
+    log(f"→ ROADMAP area: {area} (goal {name}: no eligible item; ordinary round, one of {len(drawn)} areas)")
+    return area
+
+
 def roadmap_head(path: Path) -> str:
-    """The commit of the roadmap checkout at `path`, or "" when it cannot be read."""
+    """The roadmap commit the checkout at `path` was built from, or "" when it cannot be read: the
+    default-branch commit named in the root file `.lists-source` of a lists-branch checkout
+    (config.roadmap_lists_ref), else the checkout's own commit."""
+    try:
+        source = (Path(path) / ".lists-source").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        source = ""
+    if re.fullmatch(r"[0-9a-f]{40}", source):
+        return source
     head = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True)
     sha = head.stdout.strip() if head.returncode == 0 else ""
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
@@ -4395,19 +4532,47 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     skip = roadmap_skip()
     assignment = ""
     targets_path = roadmap_targets()
+    refs = w.cfg.state / "refs"
+    goal_name = goal()
+    listed = item = None
+    if goal_name is not None:
+        if targets_path is not None:
+            raise Die("--goal and --roadmap-targets are exclusive: a goal is a target list")
+        # The goal's items are read from the checkout the agent is given, and it is not fetched again
+        # this round, so the item the round assigns is the one that checkout's README describes.
+        if not fetch_ref(ROADMAP, refs / "roadmap"):
+            raise Die(f"fetch {ROADMAP} failed")
+        from .shared_repositories import lists_unavailable
+
+        unavailable = lists_unavailable(refs / "roadmap")
+        if unavailable is not None and goal_only():
+            raise NoProgress(f"roadmap: goal {goal_name}: {unavailable}; no item is assigned")
+        listed = load_goal(refs / "roadmap", goal_name)
+        targets_path = None if unavailable is not None else goal_items(refs / "roadmap", goal_name)
     # An umbrella round (docs/umbrellas.md) brings the member it drew as `c.reason`; a target list
     # chooses among the umbrella's areas instead. Either way the area is then treated as pinned.
     umbrella = getattr(sv, "umbrella", None)
-    if targets_path is not None:
+    if goal_name is not None and targets_path is None:
+        log(f"roadmap: goal {goal_name}: {unavailable}; no item is assigned")
+        within = None
+        if umbrella is not None:
+            within = umbrella.current or frozenset(m.area for m in umbrella_members_now(w, umbrella))
+        only = goal_fallback_area(w, goal_name, listed, only, skip, within)
+    elif targets_path is not None:
         # An umbrella's list items count only in members that are roadmap areas now; the others wait.
         within = None
         if umbrella is not None:
             within = umbrella.current or frozenset(m.area for m in umbrella_members_now(w, umbrella))
-        live, item = assign_target(w, targets_path, only, skip, within)
-        only = item.area
-        assignment = render_assignment(live, item)
-        os.environ["TAUCETI_TARGET_MARKER"] = "\n".join(target_markers(item))
-        report_runtime(target=f"new PR (target: {only}/{item.slug})", roadmap_target=f"{only}/{item.slug}")
+        try:
+            live, item = assign_target(w, targets_path, only, skip, within, listed)
+        except NoEligibleTarget as nothing:
+            if listed is None or goal_only():
+                raise
+            log(str(nothing))
+            only = goal_fallback_area(w, goal_name, listed, only, skip, within)
+        if item is not None:
+            only = item.area
+            report_runtime(target=f"new PR (target: {only}/{item.slug})", roadmap_target=f"{only}/{item.slug}")
     elif umbrella is not None:
         only = umbrella.area or random_umbrella_area(w, umbrella)
     elif only == "auto":  # no area pinned: pick a fresh random area this round (per-round, in-child)
@@ -4421,8 +4586,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     # Administrative holds are binding, including for the holder's own workers, and fail closed.
     # Ordinary cross-contributor claims remain cooperative, fail-open, and optional.
     claimed_str = avoid_list(w.gh, None if only in ("any", "") else only, respect_claims())
-    refs = w.cfg.state / "refs"
-    if not fetch_ref(ROADMAP, refs / "roadmap"):
+    if goal_name is None and not fetch_ref(ROADMAP, refs / "roadmap"):
         raise Die(f"fetch {ROADMAP} failed")
     if not fetch_ref(REVIEW, refs / "review"):
         raise Die(f"fetch {REVIEW} failed")
@@ -4430,6 +4594,14 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     os.environ["TAUCETI_REQUIRE_TARGET_MARKER"] = "1"
     roadmap_dir_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
     roadmap_sha = roadmap_head(refs / "roadmap")
+    findings = refs / "credit-finding"
+    shutil.rmtree(findings, ignore_errors=True)
+    if item is not None:
+        findings.mkdir(parents=True, exist_ok=True)
+        finding = "/opt/credit-finding/" if bubble else str(findings) + "/"
+        # The marker records the checkout this round's agent reads, so it is rendered only now.
+        assignment = render_assignment(live, item, roadmap_sha, finding + credit_findings.FILE)
+        os.environ["TAUCETI_TARGET_MARKER"] = "\n".join(target_markers(item, roadmap_sha))
     # Author from the contributor's OWN fork: push the new branch there and open the PR from it, so the
     # worker never needs write access to canonical (and canonical stays free of WIP branches). The agent
     # builds against canonical main (the bubble/checkout still targets TAUCETI) — only the push redirects.
@@ -4494,7 +4666,7 @@ other contributors' claims, or the hard rules of the repo.
 {guidance}
 
 """
-    umbrella_text = umbrella_prompt(umbrella, only, assigned=targets_path is not None)
+    umbrella_text = umbrella_prompt(umbrella, only, assigned=item is not None)
     if bubble:
         mounts = [f"{refs / 'roadmap'}:/opt/roadmap:ro", f"{refs / 'review'}:/opt/review:ro"]
         if bundle is not None:
@@ -4503,6 +4675,8 @@ other contributors' claims, or the hard rules of the repo.
             mounts.append(f"{source_dir}:/opt/source:ro")
         if inventory_file is not None:
             mounts.append(f"{inventory_file}:/opt/source-targets.json:ro")
+        if item is not None:
+            mounts.append(f"{findings}:/opt/credit-finding:rw")
         rc = run_in_bubble(
             w,
             TAUCETI,
@@ -4535,7 +4709,13 @@ other contributors' claims, or the hard rules of the repo.
             mounts=mounts,
             allow_push=fork,  # bubble grants git fetch/push to the fork (kim-em/bubble#320)
         )
-        return _agent_never_ran("roadmap", rc)
+        rc = _agent_never_ran("roadmap", rc)
+        if rc == 0 and item is not None:
+            evidence = credit_findings.evidence_checkout(refs / "content-evidence")
+            c.credit_finding = credit_findings.settle(
+                w, item, findings / credit_findings.FILE, roadmap_sha, checkout=evidence
+            )
+        return rc
     if not prepare_checkout(w.cfg, work="roadmap", roadmap=only or None):
         raise Die("checkout failed")
     prompt = fill_prompt(
@@ -4565,11 +4745,12 @@ other contributors' claims, or the hard rules of the repo.
     push_scope = current_round_id() or os.urandom(16).hex()
     try:
         claim_env = {}
-        # List assignments already hold a host-side claim; native agents use their source
-        # claim wrapper, whose GitHub namespace must be resolved outside native activation.
+        # List assignments already hold a host-side claim (a goal round that fell back to an ordinary
+        # round holds none); native agents use their source claim wrapper, whose GitHub namespace
+        # must be resolved outside native activation.
         from .worker_sources import current
 
-        if targets_path is None and current() is None:
+        if item is None and current() is None:
             try:
                 namespace = claims_repo()
             except (Die, GitHubError, ForgeError, NoProgress, OSError) as error:
@@ -4582,7 +4763,10 @@ other contributors' claims, or the hard rules of the repo.
             rc = run_agent_host(
                 w.cfg.checkout, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg
             )
-        return _agent_never_ran("roadmap", rc)
+        rc = _agent_never_ran("roadmap", rc)
+        if rc == 0 and item is not None:
+            c.credit_finding = credit_findings.settle(w, item, findings / credit_findings.FILE, roadmap_sha)
+        return rc
     finally:
         from .self_tested_label import scoped_publications
 
