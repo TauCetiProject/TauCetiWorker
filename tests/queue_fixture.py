@@ -1241,6 +1241,9 @@ class RepairReleaseStall(QueueFixture):
     def setUp(self):
         super().setUp()
         self.notifier = self.controller.notifier = RecordingNotifier()
+        # These tests follow one task through many releases; pulling a stalled ordinary head is tested
+        # in tests/queue_controller.py (StalledOrdinaryHead).
+        self.controller.set_setting("stalled_head_eject_ordinary", False, "t")
         self.github.ci_policy = lambda head, _base, _members: (
             ("fail", [DRIVER_FAILURE]) if self.repo.file_at(head, "Bad.lean") is not None else ("pass", [])
         )
@@ -4719,7 +4722,9 @@ class EmergencyLane(QueueFixture):
         head, successor = self.running_head_with_successor()
         self.emergency(103)
         owner = self.controller.store.row("batches", {"id": successor["id"]})
-        mixed = types.SimpleNamespace(mode="admit", primary="github", supports_candidate=lambda base, tip: False)
+        mixed = types.SimpleNamespace(
+            mode="admit", primary="github", scope_violations=lambda base, tip, grants: ["outside the policy"]
+        )
 
         def singleton():
             nonlocal row

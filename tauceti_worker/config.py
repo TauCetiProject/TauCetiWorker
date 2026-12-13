@@ -557,6 +557,12 @@ class SourceUnavailable(NoProgress):
     """A source dependency failed before a paid unit could start."""
 
 
+class BranchLeaseUnavailable(SourceUnavailable):
+    """A Forgejo branch lease timed out or could not be placed. It pauses the host's branch leases
+    on that forge (forge_lease_backoff) but says nothing about the source as a whole: the round goes
+    on to the forge's other work, such as reviews, rather than giving the source up."""
+
+
 class GitHubUnavailable(NoProgress):
     """GitHub infrastructure pause; completed work and PR attempt budgets survive."""
 

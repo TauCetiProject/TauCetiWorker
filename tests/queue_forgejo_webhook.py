@@ -21,6 +21,7 @@ from queue_ci_requests import policy
 from tauceti_queue.admission import AdmissionPolicy, AdmissionPoller
 from tauceti_queue.fakes import make_controller
 from tauceti_queue.forgejo_webhook import ForgejoWebhookReceiver
+from tauceti_queue.signers import Signers
 
 
 class Webhooks(unittest.TestCase):
@@ -34,7 +35,7 @@ class Webhooks(unittest.TestCase):
             self.controller,
             adapter,
             "team/Math",
-            AdmissionPolicy(rubrics=("proof",), prefix="Math/", allow_files=()),
+            AdmissionPolicy(rubrics=("proof",), prefix="Math/", allow_files=(), signers=Signers.unchecked()),
             clock=clock,
         )
         self.source = policy().source

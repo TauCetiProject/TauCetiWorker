@@ -46,13 +46,23 @@ def load_source():
     path = Path(os.environ["TAUCETI_FORGEJO_TOKEN_FILE"])
     token = read_private_token(path)
     source = ForgejoWorkerSource(identity, Forgejo(identity.repository.forge, token=token), token_file=path)
+    # Live on every call: it proves the token still reads this exact repository (native ID,
+    # not archived), so a revoked token or a reused name fails before any read or write.
     source.validate_binding()
     expected = os.environ.get("TAUCETI_FORGEJO_USER_ID")
-    if expected is not None:
-        actor = source.authenticated_actor()
-        if actor is None or actor.principal.native_id != expected:
-            raise ValueError("Forgejo actor differs from the selected worker")
+    if expected is not None and verified_actor(source) != expected:
+        raise ValueError("Forgejo actor differs from the selected worker")
     return source
+
+
+def verified_actor(source):
+    """The credential's native actor ID, from the host-shared `GET /user` answer.
+
+    Every agent `gh` call is a new process; ForgejoReadSource.authenticated_actor shares a
+    successful answer per credential, and the live binding check in load_source still proves the
+    token works on every call."""
+    actor = source.authenticated_actor()
+    return None if actor is None else str(actor.principal.native_id)
 
 
 def checkout(args, source):
@@ -130,16 +140,41 @@ def list_command(command, source):
     if (options.get("repo") or os.environ.get("GH_REPO")) not in (source.repo, source.repository.url, host_repo):
         return None
     fields, state, limit = options["json"].split(","), options.get("state", "open"), int(options.get("limit", "30"))
-    if state == "open" and set(fields) <= set(source.inventory_fields):
+    inventory = set(source.inventory_fields) if state == "open" else set()
+    # `url` follows from the number (as Tools derives it), so a current shared inventory answers it
+    # beside fields only the inventory holds, as agents often ask, instead of a native listing of
+    # its own. Such a request never refreshes the inventory: a bounded `--limit 30` would then page
+    # every open PR. Fields the issue index answers keep that cheaper read.
+    derived = (
+        state == "open" and "url" in fields and set(fields) <= {*inventory, "url"} and not set(fields) <= INDEX_FIELDS
+    )
+    if state == "open" and set(fields) <= inventory or derived:
+        from . import github_transport as transport
         from .source_survey import discovery_inventory
 
         source.shared_inventory = True
         # The inventory keeps PR-number order (a corrected row is reinserted by number), which is
         # gh's newest-first order: only imported PRs can be created out of number order, and the
         # native listing of every open PR showed none (21 Nov: no inversion among 1,272).
-        rows = discovery_inventory(source)
+        fallback = {}
+        try:
+            with transport.read_context(cache_only=derived):
+                rows = discovery_inventory(source, fallback=fallback)
+        except transport.CacheOnlyMiss:
+            return None  # Tools lists these fields natively, as before
         if rows is None:
             raise ForgeError("Forgejo open inventory unavailable")
+        if "age" in fallback:
+            # A last good listing may miss PRs opened since: an agent checking whether a target is
+            # claimed must defer, not read it as current.
+            print(
+                f"gh: the Forgejo open-PR listing is unavailable (only a {int(fallback['age'])} s old copy); "
+                "it may miss PRs opened since, so try again later",
+                file=sys.stderr,
+            )
+            raise ForgeError("Forgejo open inventory is a fallback copy")
+        if "url" in fields:
+            rows = [{**row, "url": source.repository.pull_url(row["number"])} for row in rows]
     elif state in ("open", "closed", "merged", "all") and set(fields) <= INDEX_FIELDS:
         from urllib.parse import urlencode
 

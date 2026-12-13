@@ -52,12 +52,21 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"TAUCETI_SHAR
         garbage.mkdir()
         (garbage / "unleased").write_text("disposable")
         os.utime(garbage, (expired, expired))
+        # A review worker refreshes the roadmap every five minutes, so superseded snapshots are
+        # collected within hours, not days; one just superseded is left for now.
+        superseded, recent = old.parent / ("1" * 40), old.parent / ("2" * 40)
+        for tree, age in ((superseded, 2 * 3600), (recent, 600)):
+            tree.mkdir()
+            (tree / "unleased").write_text("disposable")
+            os.utime(tree, (time.time() - age,) * 2)
         (source / "data").write_text("new")
         git("-C", source, "add", "data")
         git("-C", source, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "new")
         new = shared.snapshot("org/roadmap", ttl=0)
         assert new != old and (new / "data").read_text() == "new" and (old / "data").read_text() == "old"
         assert not garbage.exists(), "retaining earlier leases must not disable collection of unleased trees"
+        assert not superseded.exists(), "an unleased snapshot must not be kept for a day"
+        assert recent.exists(), "a snapshot superseded minutes ago is not collected yet"
         assert (legacy / "old-consumer").read_text() == "legacy input", "old consumers keep their separate namespace"
         destination = Path(tmp) / "worker/refs/roadmap"
         assert shared.attach("org/roadmap", destination, ttl=3600)
