@@ -440,11 +440,11 @@ _NATIVE_SIGNERS: dict = {}
 
 def _native(source):
     """The Forgejo source a review would be published on, or None for GitHub. Without `source` it
-    is the one the round is bound to (worker_sources.activate)."""
+    is the one the round is bound to (worker_sources.bound), activated or not yet."""
     if source is None:
-        from .worker_sources import current
+        from .worker_sources import bound
 
-        source = current()
+        source = bound()
     return source if getattr(source, "direct_source", False) is True else None
 
 

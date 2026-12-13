@@ -12,7 +12,7 @@ from .config import Die, NoProgress, log, roadmap_only
 from .constants import AUTO_STAGES
 from .review_state import ReviewState
 from .survey import Counters, Survey, priority_note, survey
-from .worker_sources import activate, native_source, source_config
+from .worker_sources import activate, deferring, native_source, source_config
 
 
 def collect(w, opts, *, use_fleet_focus=True, display=False):
@@ -228,7 +228,9 @@ def deferred_activation(worker):
     previous = getattr(worker, "source_activation", None)
     worker.source_activation = pending
     try:
-        with pending._stack:
+        # Review membership and the signers are per forge (github._native), so the round is this
+        # source's before it is activated.
+        with deferring(worker.gh), pending._stack:
             yield pending
     finally:
         worker.source_activation = previous

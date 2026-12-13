@@ -1182,6 +1182,37 @@ ci="one/project"
             self.assertEqual(run_round(None, options, use_fleet_focus=False), 0)
         self.assertEqual(events, ["git.example.org", "work"], "a round that needs no source never activates it")
 
+    def test_a_deferred_native_round_asks_about_review_on_its_own_forge(self):
+        from tauceti_worker import github
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts, want
+
+        self.source.direct_source = True
+        native = Survey(worker_id="test")
+        native.reviewable.actionable.append(Candidate(2, "b" * 40))
+        worker = SimpleNamespace(cfg=self.cfg, gh=self.source)
+        asked = []
+
+        def execute(w, opts, prepared_survey):
+            asked.append(want(opts.only, "review"))
+            return 0
+
+        options = RoundOpts(only=["review"], agent="auto", work_model="auto", sandbox_host=True, dry_run=False)
+        with (
+            patch(
+                "tauceti_worker.multi_source.collect",
+                return_value=[
+                    ("github", SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project")), Survey("test")),
+                    ("forgejo", worker, native),
+                ],
+            ),
+            patch.object(github, "scoreboard_membership", lambda source=None: github._native(source) is self.source),
+            patch("tauceti_worker.multi_source.activate", side_effect=AssertionError("activated")),
+            patch("tauceti_worker.work_units.run_round", side_effect=execute),
+        ):
+            self.assertEqual(run_round(None, options, use_fleet_focus=False), 0)
+        self.assertEqual(asked, [True], "the not yet activated Forgejo round asks about its own forge, not GitHub")
+
     def test_native_authoring_activation_outage_falls_back_like_a_failed_tier(self):
         # The native PR tiers may all be declined on host records without activating the source,
         # so authoring's activation can be the first to find the source down.

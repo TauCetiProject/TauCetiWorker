@@ -26,10 +26,28 @@ from .config import Die, SourceUnavailable
 from .constants import TAUCETI
 
 _selected = contextvars.ContextVar("worker_source", default=None)
+_deferred = contextvars.ContextVar("deferred_worker_source", default=None)
 
 
 def current():
     return _selected.get()
+
+
+def bound():
+    """The source the round is bound to: the active one, else a native source whose activation
+    multi_source has deferred (deferred_activation), which is the round's all the same."""
+    source = current()
+    return _deferred.get() if source is None else source
+
+
+@contextlib.contextmanager
+def deferring(source):
+    """Name `source` as the round's while its activation is deferred."""
+    marker = _deferred.set(source)
+    try:
+        yield
+    finally:
+        _deferred.reset(marker)
 
 
 def repository_url(name=TAUCETI):
