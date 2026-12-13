@@ -322,12 +322,18 @@ class Ticket:
     _settled: bool = False
     _recorded: bool = False  # the outcome's pause update was tried (once)
     _freed: bool = False  # the slot (and any probe) is freed
+    _outcome: str | None = None  # the outcome the first settlement was given
     _guard: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False)
 
     @property
     def settled(self) -> bool:
         """Whether the slot (and any probe) is freed; the outcome was recorded, or dropped, before."""
         return self._settled
+
+    @property
+    def outcome(self) -> str | None:
+        """The outcome the ticket was first settled with (its pause update tried), else None."""
+        return self._outcome
 
     def settle(self, outcome: str, *, now: float | None = None) -> float:
         """`outcome` is "leased", "failed" (the lease was unavailable) or "none" (no lease outcome:
@@ -346,6 +352,8 @@ class Ticket:
             pause = 0.0
             # Only the first call records the outcome: a retry would date it later than it was seen.
             record_outcome, self._recorded = not self._recorded, True
+            if record_outcome:
+                self._outcome = outcome
             try:
                 with _locked(self.forge, self.kind) as path:
                     now = time.time() if now is None else now  # sampled under the lock

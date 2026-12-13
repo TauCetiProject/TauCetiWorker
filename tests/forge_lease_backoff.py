@@ -316,6 +316,18 @@ class ReviewOutcomes(Base):
         self.assertEqual(backoff.remaining(FORGE), 0, "the newer lease's success stands")
         self.assertEqual(json.loads(backoff._path(FORGE).read_text())["interval"], 0)
 
+    def test_an_engine_exit_records_a_failure_its_ticket_never_saw(self):
+        # The watcher could not read the lease line (a transient read error, say) and settled the
+        # ticket without an outcome: the exit, which does read it, records the failure.
+        w = self.worker()
+        with (
+            self.native(),
+            patch.object(backoff, "lease_outcome", return_value=None),
+            self.assertRaises(ReviewSourceUnavailable),
+        ):
+            self.review(w, wu.REVIEW_PREPARATION_WAIT_EXIT, CLAIM_LINE)
+        self.assertGreater(backoff.remaining(FORGE), 170)
+
     def test_a_review_waits_while_every_slot_is_busy(self):
         w = self.worker()
         tickets = [backoff.admit(FORGE)[0] for _ in range(backoff.SLOTS)]

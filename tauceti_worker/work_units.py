@@ -2352,12 +2352,12 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             # discovery on the next ordinary attempt, including a changed head.
             forge = _native_forge()
             if forge and forge_lease_backoff.claim_unavailable(logf):
-                # A ticket was settled from this same log line as the engine ran, once; recording the
-                # failure again now could date it after a newer lease ended the pause.
-                if ticket is None:
-                    pause = forge_lease_backoff.failed(forge, github_started)
-                else:
+                # A ticket that settled from this same log line recorded the failure once already;
+                # recording it again now could date it after a newer lease ended the pause.
+                if ticket is not None and ticket.outcome == "failed":
                     pause = forge_lease_backoff.remaining(forge)
+                else:
+                    pause = forge_lease_backoff.failed(forge, github_started)
                 if pause:
                     log(
                         f"  review #{pr}: {forge} review lease unavailable; host holds its {forge} reviews for {pause:.0f}s"
