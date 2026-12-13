@@ -231,6 +231,8 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
     if use_fleet_focus and isinstance(getattr(opts, "unavailable_sources", None), list):
         # One outage cutoff across every source and landing tier; the unfocused fallback keeps it.
         opts.unavailable_sources.clear()
+    if use_fleet_focus and isinstance(getattr(opts, "failed_branch_leases", None), set):
+        opts.failed_branch_leases.clear()
     if use_fleet_focus and priority_labels() and want(opts.only, "review") and _focus_slot(w, opts):
         # A focus slot's survey covers its area only, so a priority-labelled PR elsewhere would wait
         # for the other slots. Offer the leading tier across every area first, then the focus.
