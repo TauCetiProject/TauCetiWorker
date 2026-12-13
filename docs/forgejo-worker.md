@@ -36,9 +36,16 @@ flags as above.
 ## Forgejo access
 
 Authenticated native work needs a private token with `read:user`,
-`write:repository`, and `write:issue` scopes. The `issue` scope covers PR
-discussion reads and comments. The server enforces repository permissions and
-protected-branch rules for each write.
+`read:organization`, `write:repository`, and `write:issue` scopes. The `issue`
+scope covers PR discussion reads and comments. `read:organization` lets the
+worker list the Forgejo `reviewers` team, which decides whether it reviews
+(Scoreboard signers, below). Without it Forgejo refuses the listing even to a
+member of the team, so the worker leaves Review out and `--only review` refuses
+to start, while its other work goes on, and joining the team later changes
+nothing. Forgejo cannot add a scope to an existing token: if yours was
+created without `read:organization`, create a new token with all four scopes,
+put it in the token file, and delete the old one. The server enforces repository
+permissions and protected-branch rules for each write.
 
 ```sh
 export TAUCETI_FORGEJO_ORIGIN=https://git.taucetiproject.org
@@ -166,6 +173,47 @@ tauceti-ai-for-science`; the dispatch uses the queue App's credentials with a to
 `journalctl --user -u tauceti-queue-forgejo-claims-access` and
 `journalctl --user -u tauceti-queue-claims-access`.
 
+### Scoreboard signers
+
+Forgejo admission counts a scoreboard only from a member of the Forgejo `reviewers` team
+(`forgejo_admission_signers`). A Forgejo login is not a GitHub login, so the queue lists that team
+on Forgejo rather than reusing `@TauCetiProject/reviewers`. Nobody edits it by hand either:
+`tauceti-queue-forgejo-reviewers-sync.timer` runs `forgejo_team_sync --github-team
+TauCetiProject/reviewers --team reviewers` every ten minutes, matching accounts by the GitHub user
+ID their GitHub sign-in recorded, exactly as the claim-access sync does. A reviewer who has never
+signed in to Forgejo with GitHub is skipped and listed in its log. A GitHub team with no members
+empties the Forgejo team as well, and Forgejo admission then waits for a reviewer to be listed
+once its last listing has aged out. Create the team once, with no
+repository permissions; membership alone is what admission reads. The sync removes every member
+it cannot match to a GitHub team member, and no App signs on Forgejo, so an account created on
+Forgejo itself can never sign: reviews there must be posted from accounts that sign in with GitHub.
+
+The queue lists the team with its Forgejo source account, which needs no site-administrator
+rights. It finds the team in the organization's team list, which Forgejo gives every member of the
+organization (its team search would show an account that is not a site administrator only the
+teams that account is on, owners included), and Forgejo lists a team's members only to the
+organization's owners and the team's own members: a member of the organization outside the team
+is refused (403). The supported role is an owner of the organization outside `reviewers`. A plain
+member of `reviewers` also works: the queue drops its own account from every listing, so it never
+signs, and the sync then has to keep it (`--keep <its login>`, which the unit reads from
+`TAUCETI_QUEUE_REVIEWERS_SYNC_ARGS` in `~/.config/tauceti-queue/environment`). A source account with
+neither role cannot list the team: every Forgejo PR stays pending, and the queue logs the cause
+once, naming the role it lacks, and shows it under `signers` in `/status`
+([mixed sources](queue/mixed-sources.md)).
+
+A worker decides whether to review on Forgejo from the same team: it lists it with its Forgejo
+credential, which needs the `read:organization` scope for that (Forgejo access, above), and looks
+for its Forgejo login, finding the team in the organization's team list as the queue does. An
+account in the organization but not on the team is refused the team's members (403), and one
+outside the organization, or a token without `read:organization`, is refused the list. Either way
+the worker does not review, logs the refusal, and lists the team again only after a minute, then
+after doubling waits of up to fifteen minutes, which the host's workers using that token share; a
+listing ends the wait. If the organization lists no team of that name, the worker likewise does not
+review and backs off, and `--only review` stops with "not reviewing: cannot see the reviewers team".
+A failed listing (an outage, not an answer) is asked again after a minute, as before. `--no-github --forgejo --only review` therefore needs
+no GitHub account, and a GitHub account on the host that is on the GitHub team does not stand in
+for a Forgejo account that is not on the Forgejo one.
+
 ## Scheduling and recovery
 
 Each source has separate PR identity, counters, checkout, review store, and
@@ -225,8 +273,9 @@ covers runtime resolution and archive reuse. TauCetiReview's shared CLI and
 publication suites exercise both source adapters with the same deterministic
 reviewer, unchanged/changed-head retries, and publication recovery scenarios.
 `tests/integration_forgejo_worker.py` starts stock Forgejo over HTTPS and tests
-the actual token scopes, PR creation, Git claims, source preparation, publication,
-retry recovery, repair selection, replies, and stale-head refusal.
+the actual token scopes, including the `reviewers` team listing, PR creation, Git
+claims, source preparation, publication, retry recovery, repair selection,
+replies, and stale-head refusal.
 
 ```sh
 python tests/worker_sources.py
