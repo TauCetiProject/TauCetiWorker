@@ -215,7 +215,8 @@ class ReviewOutcomes(Base):
 
         def engine(_argv, logf, *_args, **_kwargs):
             self.engine_runs += 1
-            Path(logf).write_text("PR #42 head: aaaaaaaaaaaa\n" + output)
+            with open(logf, "a") as log_file:  # run_to_logfile appends, as reviews in one second share it
+                log_file.write("PR #42 head: aaaaaaaaaaaa\n" + output)
             if during:
                 during()
             return rc
@@ -281,6 +282,39 @@ class ReviewOutcomes(Base):
         with self.native(), self.assertRaises(ReviewSourceUnavailable):
             self.review(w, wu.REVIEW_PREPARATION_WAIT_EXIT, CLAIM_LINE, during=during)
         self.assertEqual(seen, [(0, True)], "the pause starts when the engine reports it, not at its exit")
+
+    def test_an_engine_exit_never_replays_a_lease_failure_its_ticket_settled(self):
+        # The probe's pause write fails, so its failure is dropped; a newer probe then takes its
+        # lease and ends the pause before the engine exits. The exit must not start a fresh pause.
+        w = self.worker()
+        backoff.failed(FORGE, time.time() - 1)
+        end_pause()
+        real = backoff.atomic_json
+        broken = [True]
+
+        def flaky(path, value, **kwargs):
+            if path == backoff._path(FORGE) and value.get("interval") and broken[0]:
+                broken[0] = False
+                raise OSError("read-only")
+            return real(path, value, **kwargs)
+
+        def during():
+            deadline = time.time() + 5
+            while backoff._holders(FORGE, time.time()) and time.time() < deadline:
+                time.sleep(0.05)
+            probe = backoff.admit(FORGE)[0]
+            self.assertTrue(probe and probe.probe, "the dropped failure left the pause to probe")
+            probe.settle("leased")
+
+        with (
+            self.native(),
+            patch.object(backoff, "atomic_json", side_effect=flaky),
+            self.assertRaises(ReviewSourceUnavailable),
+        ):
+            self.review(w, wu.REVIEW_PREPARATION_WAIT_EXIT, CLAIM_LINE, during=during)
+        self.assertFalse(broken[0], "the probe's pause write failed")
+        self.assertEqual(backoff.remaining(FORGE), 0, "the newer lease's success stands")
+        self.assertEqual(json.loads(backoff._path(FORGE).read_text())["interval"], 0)
 
     def test_a_review_waits_while_every_slot_is_busy(self):
         w = self.worker()
@@ -985,6 +1019,29 @@ class Kinds(Base):
         self.legacy_admit(until + 2, review_pending=True)
         self.assertEqual(len(backoff._holders(FORGE, until + 3)), backoff.SLOTS + 1)
         self.assertIn("probing", backoff.blocked(FORGE, now=until + 3), "new workers see the old probe")
+
+    def test_a_dropped_outcome_never_touches_a_newer_pause(self):
+        real = backoff.atomic_json
+        broken = [True]
+
+        def flaky(path, value, **kwargs):
+            if path == backoff._path(FORGE, backoff.BRANCH) and broken[0]:
+                raise OSError("read-only")
+            return real(path, value, **kwargs)
+
+        now = 10_000.0
+        backoff.failed(FORGE, now - 600, backoff.BRANCH, now=now - 500)  # an older, cleared pause
+        backoff.succeeded(FORGE, now - 400, backoff.BRANCH, now=now - 400)
+        ticket = backoff.admit(FORGE, backoff.BRANCH, now=now)[0]
+        with patch.object(backoff, "atomic_json", side_effect=flaky):
+            ticket.settle("failed", now=now + 1)
+        broken[0] = False
+        self.assertTrue(ticket.settled, "the slot is free, so nothing is left to retry")
+        # A peer's capped pause, dated after the dropped outcome, survives a later settle call.
+        capped = {"since": now + 100, "until": now + 100 + backoff.CAP_S, "interval": backoff.CAP_S}
+        backoff._path(FORGE, backoff.BRANCH).write_text(json.dumps(capped))
+        ticket.settle("failed", now=now + 120)
+        self.assertEqual(json.loads(backoff._path(FORGE, backoff.BRANCH).read_text()), capped)
 
     def test_a_retry_frees_the_slot_but_never_replays_the_outcome(self):
         real = backoff.atomic_json

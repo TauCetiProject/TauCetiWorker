@@ -2225,6 +2225,7 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
 
     app_env = None
     github_started = time.time()
+    ticket = None  # the engine's lease slot on a native forge (forge_lease_backoff)
     pr, head = c.pr, c.head
     reviewers = opts.work_model
     strict_file_flags = claude_review_file_flags(reviewers)
@@ -2351,7 +2352,12 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             # discovery on the next ordinary attempt, including a changed head.
             forge = _native_forge()
             if forge and forge_lease_backoff.claim_unavailable(logf):
-                pause = forge_lease_backoff.failed(forge, github_started)
+                # A ticket was settled from this same log line as the engine ran, once; recording the
+                # failure again now could date it after a newer lease ended the pause.
+                if ticket is None:
+                    pause = forge_lease_backoff.failed(forge, github_started)
+                else:
+                    pause = forge_lease_backoff.remaining(forge)
                 if pause:
                     log(
                         f"  review #{pr}: {forge} review lease unavailable; host holds its {forge} reviews for {pause:.0f}s"

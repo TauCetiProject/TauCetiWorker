@@ -183,9 +183,9 @@ def failed(forge: str, launched: float, kind: str = REVIEW, *, now: float | None
     """Record that a `kind` lease attempt launched at `launched` could not take its lease on `forge`.
     Returns the seconds the host now pauses that kind's leases on the forge (0 when the record could
     not be written)."""
-    now = time.time() if now is None else now
     try:
         with _locked(forge, kind) as path:
+            now = time.time() if now is None else now  # sampled under the lock
             return _fail(path, _read(path, now), launched, now)
     except OSError:
         return 0.0
@@ -197,9 +197,9 @@ def succeeded(forge: str, launched: float, kind: str = REVIEW, *, now: float | N
     The record stays, with the pause ending now, so a timeout from a review launched before then
     still changes nothing. A review that was already running when the pause began proves nothing
     about now. Only `kind`'s pause is affected."""
-    now = time.time() if now is None else now
     try:
         with _locked(forge, kind) as path:
+            now = time.time() if now is None else now  # sampled under the lock
             _succeed(path, _read(path, now), launched, now)
     except OSError:
         pass
@@ -340,7 +340,6 @@ class Ticket:
         by another probe). Freeing the slot is tried even then, so a finished attempt never keeps
         it, and a later call (the watcher's exit, the round's cleanup) retries it after a transient
         error. The ticket counts as settled once the slot is freed."""
-        now = time.time() if now is None else now
         with self._guard:
             if self._settled:
                 return 0.0
@@ -349,6 +348,7 @@ class Ticket:
             record_outcome, self._recorded = not self._recorded, True
             try:
                 with _locked(self.forge, self.kind) as path:
+                    now = time.time() if now is None else now  # sampled under the lock
                     if record_outcome:
                         try:
                             record = _read(path, now)
@@ -377,9 +377,9 @@ def admit(forge: str, kind: str = REVIEW, *, now: float | None = None) -> tuple[
     admitted, with ticket.probe set when this attempt probes the forge after its kind's pause;
     (None, why) when refused; and (None, "") when the records cannot be used, which never stops
     work."""
-    now = time.time() if now is None else now
     try:
         with _locked(forge, kind) as path:
+            now = time.time() if now is None else now  # sampled under the lock
             record = _read(path, now)
             holders, review_probe = _slots(forge, now)
             why = _refusal(forge, kind, record, holders, _probe(kind, holders, review_probe), now)
