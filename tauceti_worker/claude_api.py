@@ -433,11 +433,12 @@ class ClaudeAPIContext:
 
     def __exit__(self, *_):
         try:
+            self.finish()
+        finally:
+            # After finish has joined the bridge thread, so no request in flight can mark a hold again.
             if self.held_since is not None:
                 self.held_since = None
                 report_runtime(launch_held_since=None)
-            self.finish()
-        finally:
             self.restore()
             self.cleanup_key()
 
