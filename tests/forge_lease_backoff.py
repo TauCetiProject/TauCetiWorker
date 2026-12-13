@@ -483,6 +483,7 @@ class RoundSelection(Base):
         affinity=False,
         review_first=True,
         closing=False,
+        failed_branch_leases=None,
     ):
         from tauceti_worker.survey import Candidate, Survey
         from tauceti_worker.work_units import RoundOpts, run_round
@@ -522,6 +523,8 @@ class RoundSelection(Base):
         opts = RoundOpts(
             only=["rebase", "review"], agent="claude", work_model="claude", sandbox_host=True, dry_run=False
         )
+        if failed_branch_leases is not None:
+            opts.failed_branch_leases = failed_branch_leases  # shared, as multi_source's tier copies share it
         calls = []
         claim_reads = self.claim_reads = []
 
@@ -632,6 +635,40 @@ class RoundSelection(Base):
         calls = []
         result, _ = self.round([("rebase", 20)], perform=perform)
         self.assertIsInstance(result, ClaimCollision)
+
+    def test_a_branch_lease_failure_holds_branch_work_in_the_rounds_later_tiers(self):
+        from tauceti_worker.config import BranchLeaseUnavailable
+
+        def perform(stage, _w, _sv, candidate, _opts):
+            calls.append((stage, candidate.pr))
+            if stage == "rebase":
+                # No pause is recorded: the host's record could not be written, say.
+                raise BranchLeaseUnavailable("Forgejo branch claim unavailable before starting repair")
+            return 0
+
+        failed, calls = set(), []
+        result, _ = self.round([("rebase", 20)], perform=perform, failed_branch_leases=failed)
+        self.assertIsInstance(result, ClaimCollision)
+        self.assertEqual((calls, failed), ([("rebase", 20)], {FORGE}))
+        self.assertEqual(backoff.remaining(FORGE, backoff.BRANCH), 0, "no pause was recorded")
+        calls = []
+        result, _ = self.round(
+            [("rebase", 21), ("review", 10)], perform=perform, review_first=False, failed_branch_leases=failed
+        )
+        self.assertEqual((result, calls), (0, [("review", 10)]), "a later tier skips branch work, not reviews")
+
+    def test_a_review_cap_closure_heeds_the_prs_branch_hint(self):
+        from tauceti_worker import peer_claims
+
+        shared = patch.dict(os.environ, {"TAUCETI_GITHUB_SHARED_DIR": str(self.root / "shared")})
+        shared.start()
+        self.addCleanup(shared.stop)
+        peer_claims.note("org/repo", "branch", 10, HEAD)  # a branch lease on #10 timed out on this host
+        result, calls = self.round([("review", 10)], closing=True)
+        self.assertIsInstance(result, ClaimCollision)
+        self.assertEqual(calls, [], "the closure would take the same branch lease")
+        result, calls = self.round([("review", 10)])
+        self.assertEqual((result, calls), (0, [("review", 10)]), "an ordinary review takes a review lease")
 
     def test_a_review_cap_closure_follows_the_branch_pause_not_the_review_pause(self):
         backoff.failed(FORGE, time.time(), backoff.REVIEW)
@@ -935,6 +972,42 @@ class Kinds(Base):
                 for ticket in tickets[1:]:
                     ticket.settle("none", now=until + 6)
                 now = until + 10
+
+    def test_an_old_workers_review_probe_can_take_a_fifth_slot_during_a_live_update(self):
+        # Documented in docs/workers.md: an old worker admits a probe before counting the slots, so
+        # while old and new workers run side by side, an old review probe can join four branch leases.
+        now = 10_000.0
+        backoff.failed(FORGE, now - 30, backoff.REVIEW, now=now)
+        until = json.loads(backoff._path(FORGE).read_text())["until"]
+        tickets = [backoff.admit(FORGE, backoff.BRANCH, now=until + 1)[0] for _ in range(backoff.SLOTS)]
+        self.assertTrue(all(tickets))
+        self.assertIsNone(backoff.admit(FORGE, backoff.REVIEW, now=until + 2)[0], "a new worker waits")
+        self.legacy_admit(until + 2, review_pending=True)
+        self.assertEqual(len(backoff._holders(FORGE, until + 3)), backoff.SLOTS + 1)
+        self.assertIn("probing", backoff.blocked(FORGE, now=until + 3), "new workers see the old probe")
+
+    def test_a_retried_outcome_keeps_its_time_and_expires(self):
+        real = backoff.atomic_json
+        broken = [True]
+
+        def flaky(path, value, **kwargs):
+            if path == backoff._path(FORGE, backoff.BRANCH) and broken[0]:
+                raise OSError("read-only")
+            return real(path, value, **kwargs)
+
+        now = 10_000.0
+        early, late = (backoff.admit(FORGE, backoff.BRANCH, now=now)[0] for _ in range(2))
+        with patch.object(backoff, "atomic_json", side_effect=flaky):
+            early.settle("failed", now=now + 1)
+            late.settle("failed", now=now + 2)
+        broken[0] = False
+        early.settle("none", now=now + 60)  # the round's cleanup retries the first outcome
+        record = json.loads(backoff._path(FORGE, backoff.BRANCH).read_text())
+        self.assertEqual(record["since"], now + 1, "dated when the timeout was seen, not when retried")
+        backoff._path(FORGE, backoff.BRANCH).unlink()
+        late.settle("none", now=now + 2 + backoff.STALE_OUTCOME_S)
+        self.assertTrue(late.settled)
+        self.assertFalse(backoff._path(FORGE, backoff.BRANCH).exists(), "a stale timeout starts no pause")
 
     def legacy_admit(self, now, review_pending=False):
         """The slots write of admit() before the kinds split (371ea84aa): it keeps the live holders

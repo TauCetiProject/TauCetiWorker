@@ -421,6 +421,9 @@ class RoundOpts:
     # Review sources found unavailable this round, shared by the per-tier copies multi_source makes
     # (dataclasses.replace keeps this list), so the outage cutoff spans the whole round.
     unavailable_sources: list = dataclass_field(default_factory=list)
+    # Forges whose branch lease timed out or could not be placed this round, shared the same way, so
+    # later tiers skip their branch work (and go on to reviews) even when no pause could be recorded.
+    failed_branch_leases: set = dataclass_field(default_factory=set)
 
     @property
     def agent_name(self) -> str:
@@ -982,12 +985,16 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         # The outer round. multi_source clears it once for all of its tiers, and the unfocused
         # fallback keeps the focused attempt's count.
         unavailable_sources.clear()
+    failed_branch_leases = getattr(opts, "failed_branch_leases", None)
+    if failed_branch_leases is None:
+        failed_branch_leases = set()  # likewise
+    elif prepared_survey is None and use_fleet_focus:
+        failed_branch_leases.clear()
     from .state_repair import retry_key
 
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
     review_pause = None  # the last pause state logged this round, so it is logged once
     lease_backoff_logged = set()  # likewise for a forge's lease back-off, once per kind
-    branch_lease_failed = False  # a branch lease of this round timed out or could not be placed
 
     def lease_held(stage, c):
         # A review lease timeout on this forge pauses its reviews host-wide, a branch lease timeout
@@ -1004,10 +1011,11 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             return False
         if opts.dry_run:
             return False
-        if kind == forge_lease_backoff.BRANCH and branch_lease_failed:
+        forge = _native_forge(w)
+        if forge and kind == forge_lease_backoff.BRANCH and forge in failed_branch_leases:
             # Also when the host's record could not be written: one failed branch lease a round.
             return True
-        held = (forge := _native_forge(w)) and forge_lease_backoff.blocked(forge, kind)
+        held = forge and forge_lease_backoff.blocked(forge, kind)
         if held and kind not in lease_backoff_logged:
             log(f"  {stage}: {held}; selecting other work")
             lease_backoff_logged.add(kind)
@@ -1020,6 +1028,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         tier=getattr(opts, "landing_tier", None),
         review_first=os.environ.get("TAUCETI_REVIEW_FIRST") == "1",
     ):
+        # The lease a peer hint names: closing a PR at the review-error cap takes its branch lease.
+        hint_stage = "branch" if stage == "review" and getattr(c, "close_at_review_cap", False) else stage
         if not opts.dry_run and c.pr and w.counters.read(retry_key(c.pr, c.head)) > time.time():
             w.selection_changed = True
             continue
@@ -1050,7 +1060,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             # Each worker keeps its own review ledger, so without this every worker rediscovers it.
             # A known contest reply does not change the head and is always offered.
             continue
-        if not opts.dry_run and c.pr and peer_claims.hinted(_claim_scope(w), stage, c.pr, c.head):
+        if not opts.dry_run and c.pr and peer_claims.hinted(_claim_scope(w), hint_stage, c.pr, c.head):
             log(f"Global PR work: {stage} #{c.pr} recently found claimed by a peer — skipping before fresh PR reads")
             claim_collision = True
             declined.append((stage, c.pr))
@@ -1136,7 +1146,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         except BranchLeaseUnavailable as error:
             # The branch lease pause (and the PR's peer hint) is recorded; it says nothing about the
             # forge's reviews or about the source as a whole, so selection goes on to other work.
-            branch_lease_failed = True
+            if forge := _native_forge(w):
+                failed_branch_leases.add(forge)
             log(f"{error}; selecting other work")
             claim_collision = True
             declined.append((stage, c.pr))
@@ -1144,7 +1155,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         collided = getattr(getattr(w, "claims", None), "collisions", 0) > collisions_before
         if rc is None and not opts.dry_run and (collided or w.review_claimed_by_peer):
             # Spare every other worker on the host the fresh reads that found this collision.
-            peer_claims.note(_claim_scope(w), stage, c.pr, c.head)
+            peer_claims.note(_claim_scope(w), hint_stage, c.pr, c.head)
         deferred = getattr(getattr(w, "claims", None), "lease_deferrals", 0) > deferrals_before
         claim_collision |= collided or deferred or getattr(w, "review_lease_deferred", False)
         if rc is not None:

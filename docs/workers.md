@@ -904,8 +904,10 @@ reviews and branch leases (fix, rebase and other branch writes) got separate
 pauses, an old worker's branch lease timeout or success still writes the review
 pause, so it can pause or end the new workers' reviews, and old workers' branch
 work still waits out review pauses and ignores branch pauses. This is intended
-and lasts only until the old rounds exit; the lease slots, the slot limit and
-each kind's probe stay shared and intact throughout.
+and lasts only until the old rounds exit. The lease slots and each kind's probe
+stay shared and intact throughout, and the slot limit holds with one exception:
+an old worker admits a review probe before counting the slots, so its probe
+can be one attempt over the limit when the slots are full.
 
 ## The manager, and running past logout
 

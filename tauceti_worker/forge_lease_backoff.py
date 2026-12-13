@@ -59,8 +59,9 @@ While a host runs workers from before and after the split side by side (a live u
 old workers' rounds end), the kinds stay partly coupled, as intended and only for that while: an old
 worker's branch lease timeout or success writes the review record, so it can pause or end the new
 workers' review pause, and old workers' branch work still honours review pauses and ignores branch
-pauses. Every worker still shares the slots and the slot limit, and neither version erases the
-other's probe.
+pauses. Every worker still shares the slots and the slot limit, except that an old worker admits a
+review probe before counting the slots, so its probe can be one attempt over the limit; neither
+version erases the other's probe.
 
 The record lives in the host's API accounting directory (budget_dir), which every worker of the host
 shares. Its failures never stop work: an unreadable or unwritable record reads as "not paused".
@@ -95,6 +96,8 @@ SLOTS_ENV = "TAUCETI_FORGE_LEASE_SLOTS"
 # The longest a slot or the probe stays taken without its holder settling it: engine start, the PR
 # metadata read, a lease of up to 90 s and its repository checks, with room to spare.
 HOLD_S = 300
+# A lease outcome whose write failed is retried for at most the shortest pause it could start.
+STALE_OUTCOME_S = BASE_S * (1 - JITTER)
 
 # The engine's stderr line for a lease it could not take (TauCetiReview runner/cli.py `coordinate`).
 CLAIM_UNAVAILABLE = "review source claim unavailable"
@@ -321,6 +324,8 @@ class Ticket:
     _settled: bool = False
     _recorded: bool = False  # the outcome's pause update is written
     _freed: bool = False  # the slot (and any probe) is freed
+    _outcome: str | None = None  # the first outcome given, which every retry records
+    _observed: float = 0.0  # when that outcome was seen
     _guard: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False)
 
     @property
@@ -336,21 +341,28 @@ class Ticket:
         The two writes are tracked apart: a pause update that fails still frees the slot, so a
         finished attempt never keeps it, and a later call (the watcher's exit, the round's cleanup)
         retries whichever write failed. The ticket counts as settled once both succeeded; the
-        outcome's own write is idempotent."""
+        outcome's own write is idempotent. A retry records the first outcome as of when it was seen,
+        and drops it once it is older than the shortest pause (STALE_OUTCOME_S): by then a pause it
+        would have started is over, and later leases know more about the forge than it does."""
         now = time.time() if now is None else now
         with self._guard:
             if self._settled:
                 return 0.0
+            if self._outcome is None:
+                self._outcome, self._observed = outcome, now
+            outcome, seen = self._outcome, self._observed
             pause = 0.0
             try:
                 with _locked(self.forge, self.kind) as path:
+                    if not self._recorded and now - seen >= STALE_OUTCOME_S:
+                        self._recorded = True  # too old to record; see above
                     if not self._recorded:
                         try:
-                            record = _read(path, now)
+                            record = _read(path, seen)
                             if outcome == "leased":
-                                _succeed(path, record, self.launched, now)
+                                _succeed(path, record, self.launched, seen)
                             elif outcome == "failed":
-                                pause = _fail(path, record, self.launched, now)
+                                pause = max(_fail(path, record, self.launched, seen) - (now - seen), 0.0)
                             self._recorded = True
                         except OSError:
                             pass
