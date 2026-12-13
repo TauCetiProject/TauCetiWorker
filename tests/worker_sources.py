@@ -232,7 +232,7 @@ class Sources(unittest.TestCase):
         shared = RepositoryIdentity(RepositoryRef(self.repo.forge, "TauCetiProject/tauceti-claims"), 11)
         self.assertEqual(claim.call_args.args[0], shared, "as the review engine's leases")
         self.assertEqual(claim.call_args.kwargs["source"], tauceti, "the key stays qualified by the PR's repository")
-        self.assertEqual(claim.call_args.kwargs["legacy"], tauceti, "old clients' leases in TauCeti are still read")
+        self.assertNotIn("legacy", claim.call_args.kwargs, "no lease is read in TauCeti")
         self.assertEqual(claim.call_args.kwargs["cache_base"], self.cfg.state / "claims")
         claims._lease_repository_ids.clear()
         self.source.api.repository.side_effect = OSError("unreachable")
