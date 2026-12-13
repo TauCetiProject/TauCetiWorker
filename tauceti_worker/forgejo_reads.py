@@ -261,12 +261,12 @@ class _ProjectionAPI:
         from tauceti_tools.forge import Incomplete, RepositoryRef
 
         if page is None and sort is None:
-            rows = self.api.pulls(repository, **filters)
+            rows = self.api.pulls(repository, page_size=LISTING_PAGE_SIZE, **filters)
         else:
             # One native page of open PRs, for incremental discovery.
             if type(page) is not int or page < 1 or filters != {"state": "open"}:
                 raise ValueError("a single listing page reads one positive page of open PRs")
-            query = {"state": "open", **({"sort": sort} if sort else {}), "limit": 50, "page": page}
+            query = {"state": "open", **({"sort": sort} if sort else {}), "limit": LISTING_PAGE_SIZE, "page": page}
             rows = self.api.request("GET", f"repos/{repository.name}/pulls?{urlencode(query)}")
             if not isinstance(rows, list):
                 raise Incomplete("source listing page is not an array")
@@ -301,13 +301,18 @@ class _ProjectionAPI:
 # Seconds a credential's Forgejo `GET /user` answer is shared on the host (authenticated_actor).
 ACTOR_TTL = 600
 LISTING_PAGE_ATTEMPTS = 3
+# PRs asked of each pull listing request. Forgejo renders every listed PR with git work (head, base
+# and mergeability), about 1.0 to 1.3 s a PR at 1,091 open PRs (14 Dec 2026), so a 50-PR page took
+# about 60 s and met nginx's 60 s cut. A 20-PR page takes about 25 s, and a failed one costs 20 PRs.
+LISTING_PAGE_SIZE = 20
 # How long one request of the open-PR listing may take. A loaded Forgejo answers a 50-PR page in
 # 12 to 30 s and often more (10 Dec 2026: the update-ordered page, without diff stats, ended at the
 # client's 30 s default in 343 of 416 requests, with the host's load average at 20 to 35), so the
 # client default failed almost every listing, three attempts at a time.
 LISTING_TIMEOUT = 120
 # How long one open-PR listing, with its retries, may take in all: a full listing of 1,300 open
-# PRs (27 requests) at 60 s a page, with room for retries. Only the worker refreshing holds the
+# PRs (65 requests of LISTING_PAGE_SIZE) at about 1.2 s a PR is about 26 minutes, with room for
+# retries. Only the worker refreshing holds the
 # host's listing lock that long; the others wait DISCOVERY_LOCK_WAIT and then go on without it.
 LISTING_BUDGET = 2400
 # Updates committed while a listing pages, and the issue index's lag behind the database.
