@@ -860,21 +860,22 @@ class ForgejoReadSource:
                 page += 1
             # Each refresh sweeps SWEEP_PAGES pages, so a sweep comes round about as often as it did
             # with 50-PR pages; an empty page ends the sweep's round.
-            swept = []
+            swept, ended = [], False
             for page in range((sweep - 1) * SWEEP_PAGES + 1, sweep * SWEEP_PAGES + 1):
                 batch = reader.pulls(self.repository, fields, state="open", page=page)
                 swept += batch
                 if not batch:
+                    ended = True
                     break
             for row in changed + swept:
                 current[row["number"]] = row
-            if not swept:
+            if ended:
                 listed = issue_numbers("open")
                 current = {n: row for n, row in current.items() if n in listed or _updated(row) >= since}
             return {
                 "rows": sorted(current.values(), key=lambda row: row["number"], reverse=True),
                 "since": _resume(changed, since, started),
-                "sweep": sweep + 1 if swept else 1,
+                "sweep": 1 if ended else sweep + 1,
             }
 
         value = self._read("open_inventory", [], fetch, fresh=True, cacheable=False)

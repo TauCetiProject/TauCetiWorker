@@ -383,11 +383,18 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         self._bound(repo)
         result = []
         seen = set()
-        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE, LISTING_TIMEOUT, _page_retrying, without_listing_stat
+        from tauceti_worker.forgejo_reads import (
+            LISTING_PAGE_SIZE,
+            LISTING_TIMEOUT,
+            _page_retrying,
+            listing_deadline,
+            without_listing_stat,
+        )
 
         # `_pull` reads no diff stat, so the listing need not compute one. Each page may wait for a
-        # loaded server and retries a transient failure, rather than discard the whole scan.
-        client = without_listing_stat(_page_retrying(self.client, timeout=LISTING_TIMEOUT))
+        # loaded server and retries a transient failure, rather than discard the whole scan, and the
+        # whole scan ends by forgejo_reads.LISTING_BUDGET.
+        client = without_listing_stat(_page_retrying(self.client, timeout=LISTING_TIMEOUT, deadline=listing_deadline()))
         listing = client.pulls(self.repository, state="open", page_size=LISTING_PAGE_SIZE)
         for row in listing:
             if not isinstance(row, dict):
@@ -428,9 +435,9 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         default pages are forgejo_reads.LISTING_PAGE_SIZE PRs (Forgejo renders each listed PR with
         git work) and up to 200 PRs are read.
         """
-        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE, LISTING_TIMEOUT, _page_retrying
+        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE, LISTING_TIMEOUT, _page_retrying, listing_deadline
 
-        client = _page_retrying(self.client, timeout=LISTING_TIMEOUT)
+        client = _page_retrying(self.client, timeout=LISTING_TIMEOUT, deadline=listing_deadline())
         page_size = LISTING_PAGE_SIZE if page_size is None else page_size
         max_pages = -(-200 // page_size) if max_pages is None else max_pages
         self._bound(repo)

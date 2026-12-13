@@ -139,7 +139,7 @@ class ForgejoWorkerSource(ForgejoReadSource):
         import urllib.parse
 
         from .config import SourceUnavailable
-        from .forgejo_reads import LISTING_PAGE_SIZE, LISTING_TIMEOUT, _page_retrying
+        from .forgejo_reads import LISTING_PAGE_SIZE, LISTING_TIMEOUT, _page_retrying, listing_deadline
         from .github import BORS_MERGED_PREFIX
         from .targets import MARKER_TAG, MergedPRs, body_matches, content_base, search_id, search_phrases
 
@@ -173,10 +173,12 @@ class ForgejoWorkerSource(ForgejoReadSource):
             complete = True
             # Stop at the client's page bound, where `pages` would raise, rather than fail the read.
             # A closed pull listing renders each PR with git work, so it reads short pages, each of
-            # which may wait for a loaded server and retries a transient failure.
+            # which may wait for a loaded server and retries a transient failure; the whole scan ends
+            # by forgejo_reads.LISTING_BUDGET.
             api, short = self.api, {}
             if keyword is None:
-                api, short = _page_retrying(self.api, timeout=LISTING_TIMEOUT), {"page_size": LISTING_PAGE_SIZE}
+                api = _page_retrying(self.api, timeout=LISTING_TIMEOUT, deadline=listing_deadline())
+                short = {"page_size": LISTING_PAGE_SIZE}
             for n, batch in enumerate(api.pages(path, **short), 1):
                 # The base is checked before counting, so landings on other branches never fill `limit`.
                 rows += [r for r in batch if merged(r) and body_matches(r.get("body") or "", phrases) and on_base(r)]

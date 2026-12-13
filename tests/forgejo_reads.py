@@ -1012,6 +1012,20 @@ class IncrementalInventory(unittest.TestCase):
         # The issue index does no git work, so it keeps 50-row pages: four and the empty one ending them.
         self.assertEqual(sum("state=open&limit=50" in path and "/issues" in path for path in self.calls), 5)
 
+    def test_an_empty_page_inside_a_sweep_ends_its_round(self):
+        for n in range(131, 181):
+            del self.prs[n]  # 130 open PRs: the third sweep reads page 7's ten rows, then an empty page 8
+        inventory = self.source.inventory(None)
+        self.prs[40]["open"] = False  # closed without a newer update, so the closed feed misses it
+        for sweep in (1, 2):
+            inventory = self.source.inventory(inventory)
+            self.assertEqual(inventory["sweep"], sweep + 1)
+        self.calls.clear()
+        inventory = self.source.inventory(inventory)
+        self.assertEqual(inventory["sweep"], 1)
+        self.assertNotIn(40, self.numbers(inventory))
+        self.assertEqual(sum("/pulls?" in path and "sort" not in path for path in self.calls), 2)
+
     def test_an_unusable_base_lists_in_full_and_a_failed_refresh_is_unavailable(self):
         for previous in (
             None,
