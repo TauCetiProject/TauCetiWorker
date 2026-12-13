@@ -131,7 +131,7 @@ rest) when no review is claimable. A few review-first workers keep approvals flo
 the queue while the rest of the pool works through long conflict rebases.
 
 Set `TAUCETI_PRIORITY_LABELS` in a worker's environment to a comma-separated list of labels
-(case-insensitive, for example `grh`) to have every worker review PRs carrying one of them before
+(case-insensitive, for example `grh`) to have every reviewer's worker review PRs carrying one of them before
 any other PR work, on either forge. On a fleet host, `tauceti-fleet workers HOST --env
 TAUCETI_PRIORITY_LABELS=grh` sets it for every worker and `--unset-env TAUCETI_PRIORITY_LABELS`
 switches it off; empty means off. Label names may contain spaces. Those reviews share the

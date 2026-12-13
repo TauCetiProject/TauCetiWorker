@@ -51,6 +51,8 @@ def settings(root):
         "TAUCETI_REPAIR_LEAN_BUDGET_DIR": str(activity / "lean-jobs"),
         # Progress rounds' host-wide lock and label cache.
         "TAUCETI_PROGRESS_HOST_DIR": str(activity / "progress-host"),
+        # Every fixture account reviews; tests/review_signers.py sets a team itself.
+        "TAUCETI_SCOREBOARD_SIGNERS": "*",
     }
 
 

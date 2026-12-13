@@ -1,9 +1,10 @@
 """Direct Forgejo source operations for the queue.
 
 Primary admission uses the installed shared review policy exactly as on GitHub:
-the newest completed scoreboard for the current head and merge base counts,
-whoever posted it. GitHub execution and App check-run approvals are separate
-capabilities and never inferred here.
+the newest completed scoreboard for the current head and merge base counts, if
+a member of the Forgejo signers team posted it (tauceti_queue.signers). GitHub
+execution and App check-run approvals are separate capabilities and never
+inferred here.
 """
 
 from __future__ import annotations
@@ -71,7 +72,7 @@ class NativeAdmissionPolicy(AdmissionPolicy):
         kwargs.setdefault("repository", publishers.source.repository.key)
         super().__init__(**kwargs)
         self.publishers = publishers
-        self.revision = digest({"review_policy": self.revision, "publishers": publishers.record()})
+        self._revision = digest({"review_policy": self._revision, "publishers": publishers.record()})
 
     def evaluate(self, snapshot):
         result, authorization, evidence, comment, meta = super().evaluate(snapshot)
