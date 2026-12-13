@@ -897,6 +897,16 @@ A runner still executing the previous release does not understand the
 graceful request; the manager then waits until that worker reports that it is
 sleeping between rounds, and stops it then.
 
+Workers of the old and new release share the host's records while a rolling
+deploy runs, so a change to a shared record format can take full effect only
+once every old round has ended. The Forgejo lease back-off is one: since
+reviews and branch leases (fix, rebase and other branch writes) got separate
+pauses, an old worker's branch lease timeout or success still writes the review
+pause, so it can pause or end the new workers' reviews, and old workers' branch
+work still waits out review pauses and ignores branch pauses. This is intended
+and lasts only until the old rounds exit; the lease slots, the slot limit and
+each kind's probe stay shared and intact throughout.
+
 ## The manager, and running past logout
 
 `workers apply` and related actions start a detached manager owned by the current

@@ -791,7 +791,7 @@ never take a slot.
 
 Forgejo fix, rebase and other branch-writing rounds share the same slots,
 because their branch leases cross the same repository, but have their own
-pause and probe (`forge-lease-backoff/<forge host>.branch.json`), so a review
+pause and probe (`forge-lease-backoff/branch/<forge host>.json`), so a review
 lease timeout never holds them and a branch lease timeout never holds reviews.
 A worker skips them while their pause holds or every slot is busy, before any
 request to the forge, and otherwise holds a slot only while its branch lease is

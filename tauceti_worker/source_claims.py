@@ -8,7 +8,7 @@ import time
 from tauceti_tools.claims import forgejo_lease
 
 from . import forge_lease_backoff, peer_claims
-from .config import SourceUnavailable, log
+from .config import BranchLeaseUnavailable, SourceUnavailable, log
 from .constants import CLAIM_TTL_S
 from .round import Claims
 
@@ -103,7 +103,7 @@ class SourceClaims(Claims):
             why = getattr(self.lease, "last_error", None)
             if why:
                 log(f"branch #{pr}: {why}")
-            raise SourceUnavailable("Forgejo branch claim unavailable before starting repair")
+            raise BranchLeaseUnavailable("Forgejo branch claim unavailable before starting repair")
         self.held = (f"branch/{pr}", self.source.repository.key)
         self.start_heartbeat(f"branch/{pr}", self.source.repo)
         self.ctx.add_cleanup(self.release)

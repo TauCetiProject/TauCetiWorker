@@ -57,6 +57,7 @@ from .agents import (
     wrapper_bin,
 )
 from .config import (
+    BranchLeaseUnavailable,
     ClaimCollision,
     Config,
     Die,
@@ -986,21 +987,26 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
     review_pause = None  # the last pause state logged this round, so it is logged once
     lease_backoff_logged = set()  # likewise for a forge's lease back-off, once per kind
+    branch_lease_failed = False  # a branch lease of this round timed out or could not be placed
 
-    def lease_held(stage):
+    def lease_held(stage, c):
         # A review lease timeout on this forge pauses its reviews host-wide, a branch lease timeout
         # pauses its branch-writing work, a peer may be probing the forge after either pause, and
         # the host runs only a few lease attempts on it at once (forge_lease_backoff). Skip held
         # work before the claim read and fresh PR reads below, which are themselves requests to
         # the forge. Counted as a collision, so the round goes on to other work or a short nap.
-        if stage == "review":
+        if stage == "review" and not c.close_at_review_cap:
             kind = forge_lease_backoff.REVIEW
-        elif stage in BRANCH_LEASE_STAGES:
+        elif stage in BRANCH_LEASE_STAGES or stage == "review":
+            # Closing a PR at the review-error cap takes a branch lease, not a review lease.
             kind = forge_lease_backoff.BRANCH
         else:
             return False
         if opts.dry_run:
             return False
+        if kind == forge_lease_backoff.BRANCH and branch_lease_failed:
+            # Also when the host's record could not be written: one failed branch lease a round.
+            return True
         held = (forge := _native_forge(w)) and forge_lease_backoff.blocked(forge, kind)
         if held and kind not in lease_backoff_logged:
             log(f"  {stage}: {held}; selecting other work")
@@ -1049,7 +1055,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             claim_collision = True
             declined.append((stage, c.pr))
             continue
-        if lease_held(stage):
+        if lease_held(stage, c):
             claim_collision = True
             continue
         if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
@@ -1065,7 +1071,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
                 review_pause = why
                 claim_collision = True
                 continue
-        if _activate_source(w) and lease_held(stage):
+        if _activate_source(w) and lease_held(stage, c):
             # Activating took two requests to the forge, during which a peer may have paused or
             # filled its leases.
             claim_collision = True
@@ -1125,6 +1131,14 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
                 raise
             log(f"{error}; selecting other work")
             w.selection_changed = True
+            declined.append((stage, c.pr))
+            continue
+        except BranchLeaseUnavailable as error:
+            # The branch lease pause (and the PR's peer hint) is recorded; it says nothing about the
+            # forge's reviews or about the source as a whole, so selection goes on to other work.
+            branch_lease_failed = True
+            log(f"{error}; selecting other work")
+            claim_collision = True
             declined.append((stage, c.pr))
             continue
         collided = getattr(getattr(w, "claims", None), "collisions", 0) > collisions_before
@@ -3091,23 +3105,37 @@ def _close_review_capped_pr(w, sv, c, *, explicit=False) -> int | None:
 
     The survey offers only the fleet's own PRs this way; anyone else's at the cap just get no more
     review rounds from this host. A close that is declined (a `keep` label, a moved head, a peer's
-    claim) is not retried for REVIEW_CAP_CLOSE_RETRY_S, so a kept PR costs one live read per window."""
-    w.counters.write(review_cap_close_key(c.pr), int(time.time() + REVIEW_CAP_CLOSE_RETRY_S))
+    claim) is not retried for REVIEW_CAP_CLOSE_RETRY_S, so a kept PR costs one live read per window.
+    A close turned away by the host's branch lease back-off (forge_lease_backoff), or whose branch
+    lease timed out, never reached the PR: it keeps the earlier retry time, so it is tried again
+    once branch leases run."""
+    key = review_cap_close_key(c.pr)
+    earlier = w.counters.read(key)
+    deferrals = getattr(w.claims, "lease_deferrals", 0)
+    # Stamped first, so a round that dies during the close still waits out the window.
+    w.counters.write(key, int(time.time() + REVIEW_CAP_CLOSE_RETRY_S))
     comment = REVIEW_CAP_COMMENT.format(errors=MAX_REVIEW_ERRORS)
     retained = read_review_failure(w.cfg.state, c.pr) or recover_review_failures(
         w.cfg.state, w.cfg.logdir, worker=w.cfg.wid, pr=c.pr, head=c.head
     )
     if diagnostic := public_review_failure(retained):
         comment += f"\n\nLatest review failures on this host:\n\n{diagnostic}"
-    rc = _close_owned_pr(
-        w,
-        sv,
-        c,
-        explicit=explicit,
-        stage="review",
-        detail=f"closing owned PR after {MAX_REVIEW_ERRORS} review errors",
-        comment=comment,
-    )
+    try:
+        rc = _close_owned_pr(
+            w,
+            sv,
+            c,
+            explicit=explicit,
+            stage="review",
+            detail=f"closing owned PR after {MAX_REVIEW_ERRORS} review errors",
+            comment=comment,
+        )
+    except BranchLeaseUnavailable:
+        w.counters.write(key, earlier)
+        raise
+    if getattr(w.claims, "lease_deferrals", 0) > deferrals:
+        w.counters.write(key, earlier)
+        return rc
     if rc != 0:
         log(f"  review #{c.pr}: {MAX_REVIEW_ERRORS} review errors; not closed, no more review rounds")
     return rc

@@ -49,8 +49,18 @@ fix round. Now a review lease timeout pauses only reviews, and a branch lease th
 unavailable pauses only branch leases; a lease of either kind taken by an attempt launched after
 its kind's pause began ends that pause. A branch lease timeout does not pause reviews either: a
 slow forge soon times out a review lease too, which pauses reviews by itself, and the shared slots
-already bound the host's concurrent lease attempts of both kinds. The review record keeps its old
-file name and format, so a record written before this split still holds reviews.
+already bound the host's concurrent lease attempts of both kinds; a probe of either kind needs a
+free slot like any other attempt. The review record keeps its old file name and format, and the
+review probe its `probe` key in the slots file, so a record written before this split still holds
+reviews. Branch records live in a `branch/` subdirectory, and a branch probe is marked on its slot
+holder entry (`"probe": "branch"`), which writers from before the split carry over untouched.
+
+While a host runs workers from before and after the split side by side (a live update, until the
+old workers' rounds end), the kinds stay partly coupled, as intended and only for that while: an old
+worker's branch lease timeout or success writes the review record, so it can pause or end the new
+workers' review pause, and old workers' branch work still honours review pauses and ignores branch
+pauses. Every worker still shares the slots and the slot limit, and neither version erases the
+other's probe.
 
 The record lives in the host's API accounting directory (budget_dir), which every worker of the host
 shares. Its failures never stop work: an unreadable or unwritable record reads as "not paused".
@@ -99,16 +109,15 @@ _TAIL_BYTES = 64 * 1024
 # The kinds of lease attempt, each with its own pause record and probe.
 REVIEW = "review"
 BRANCH = "branch"
-# The slots file's key for each kind's probe. Reviews keep the key used before the kinds split.
-_PROBE_KEYS = {REVIEW: "probe", BRANCH: "branch_probe"}
 
 
 def _path(forge: str, kind: str = REVIEW) -> Path:
     """The pause record of `kind`'s leases on `forge`: `<forge>.json` for reviews (its name before
-    the kinds split), `<forge>.branch.json` for branch leases."""
+    the kinds split, beside the forge's lock and slots files), `branch/<forge>.json` for branch
+    leases, so no forge's name can make it collide with another forge's files."""
     name = re.sub(r"[^A-Za-z0-9.-]", "_", forge) or "forge"
-    suffix = ".json" if kind == REVIEW else f".{kind}.json"
-    return budget_dir() / "forge-lease-backoff" / f"{name}{suffix}"
+    directory = budget_dir() / "forge-lease-backoff"
+    return (directory if kind == REVIEW else directory / kind) / f"{name}.json"
 
 
 @contextlib.contextmanager
@@ -236,25 +245,33 @@ def _slots_path(forge: str) -> Path:
     return _path(forge).with_suffix(".slots.json")
 
 
-def _slots(forge: str, now: float) -> tuple[list[dict], dict[str, dict]]:
-    """The live slot holders and each kind's live probe, by kind. All live in one file, so admission
-    writes once."""
+def _slots(forge: str, now: float) -> tuple[list[dict], dict | None]:
+    """The live slot holders and the live review probe (the file's `probe`, as before the kinds
+    split). All live in one file, so admission writes once. A branch probe is the holder entry
+    marked as one (`_probe`)."""
     try:
         value = json.loads(_slots_path(forge).read_text())
     except (OSError, ValueError):
-        return [], {}
+        return [], None
     if not isinstance(value, dict):
-        return [], {}
+        return [], None
     holders = value.get("holders")
     holders = [entry for entry in holders if _live(entry, now)] if isinstance(holders, list) else []
-    probes = {kind: value.get(key) for kind, key in _PROBE_KEYS.items()}
-    return holders, {kind: probe for kind, probe in probes.items() if _live(probe, now)}
+    probe = value.get("probe")
+    return holders, probe if _live(probe, now) else None
 
 
-def _write_slots(forge: str, holders: list[dict], probes: dict[str, dict]) -> None:
+def _probe(kind: str, holders: list[dict], review_probe: dict | None) -> dict | None:
+    """`kind`'s live probe: the review probe, or the live holder marked as the branch probe."""
+    if kind == REVIEW:
+        return review_probe
+    return next((entry for entry in holders if entry.get("probe") == kind), None)
+
+
+def _write_slots(forge: str, holders: list[dict], review_probe: dict | None) -> None:
     value: dict = {"holders": holders}
-    for kind, probe in probes.items():
-        value[_PROBE_KEYS[kind]] = probe
+    if review_probe:
+        value["probe"] = review_probe
     atomic_json(_slots_path(forge), value, durable=False)
 
 
@@ -270,10 +287,9 @@ def _pending(record: dict | None, now: float) -> bool:
 def _refusal(forge: str, kind: str, record: dict | None, holders: list[dict], probe: dict | None, now: float) -> str:
     if record and record["until"] > now:
         return f"{forge} {kind} leases backing off host-wide, {record['until'] - now:.0f}s left"
-    if _pending(record, now):
-        if probe:
-            return f"{forge} {kind} leases backing off host-wide; a peer is probing the forge"
-        return ""
+    if _pending(record, now) and probe:
+        return f"{forge} {kind} leases backing off host-wide; a peer is probing the forge"
+    # Every attempt, a probe included, needs a free slot: the other kind may hold them all.
     limit = slot_limit()
     if len(holders) >= limit:
         return f"{forge} leases: {len(holders)} attempts in flight on this host (limit {limit})"
@@ -286,8 +302,9 @@ def blocked(forge: str, kind: str = REVIEW, *, now: float | None = None) -> str:
     forge."""
     now = time.time() if now is None else now
     try:
-        holders, probes = _slots(forge, now)
-        return _refusal(forge, kind, _read(_path(forge, kind), now), holders, probes.get(kind), now)
+        holders, review_probe = _slots(forge, now)
+        record = _read(_path(forge, kind), now)
+        return _refusal(forge, kind, record, holders, _probe(kind, holders, review_probe), now)
     except OSError:
         return ""
 
@@ -302,6 +319,8 @@ class Ticket:
     probe: bool
     kind: str = REVIEW
     _settled: bool = False
+    _recorded: bool = False  # the outcome's pause update is written
+    _freed: bool = False  # the slot (and any probe) is freed
     _guard: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False)
 
     @property
@@ -314,8 +333,10 @@ class Ticket:
         a peer held it, the engine stopped first, or the outcome is unknown). Records the outcome,
         then frees the slot and, for a probe, hands the probe on. Returns the pause a failure set.
 
-        The ticket counts as settled only once both writes succeeded, so a later call (the watcher's
-        exit) retries after a transient error; the outcome's own write is idempotent."""
+        The two writes are tracked apart: a pause update that fails still frees the slot, so a
+        finished attempt never keeps it, and a later call (the watcher's exit, the round's cleanup)
+        retries whichever write failed. The ticket counts as settled once both succeeded; the
+        outcome's own write is idempotent."""
         now = time.time() if now is None else now
         with self._guard:
             if self._settled:
@@ -323,20 +344,27 @@ class Ticket:
             pause = 0.0
             try:
                 with _locked(self.forge, self.kind) as path:
-                    record = _read(path, now)
-                    if outcome == "leased":
-                        _succeed(path, record, self.launched, now)
-                    elif outcome == "failed":
-                        pause = _fail(path, record, self.launched, now)
-                    holders, probes = _slots(self.forge, now)
-                    _write_slots(
-                        self.forge,
-                        [entry for entry in holders if entry["token"] != self.token],
-                        {kind: probe for kind, probe in probes.items() if probe["token"] != self.token},
-                    )
+                    if not self._recorded:
+                        try:
+                            record = _read(path, now)
+                            if outcome == "leased":
+                                _succeed(path, record, self.launched, now)
+                            elif outcome == "failed":
+                                pause = _fail(path, record, self.launched, now)
+                            self._recorded = True
+                        except OSError:
+                            pass
+                    if not self._freed:
+                        holders, review_probe = _slots(self.forge, now)
+                        _write_slots(
+                            self.forge,
+                            [entry for entry in holders if entry["token"] != self.token],
+                            review_probe if review_probe and review_probe["token"] != self.token else None,
+                        )
+                        self._freed = True
             except OSError:
                 return pause
-            self._settled = True
+            self._settled = self._recorded and self._freed
             return pause
 
 
@@ -349,15 +377,18 @@ def admit(forge: str, kind: str = REVIEW, *, now: float | None = None) -> tuple[
     try:
         with _locked(forge, kind) as path:
             record = _read(path, now)
-            holders, probes = _slots(forge, now)
-            why = _refusal(forge, kind, record, holders, probes.get(kind), now)
+            holders, review_probe = _slots(forge, now)
+            why = _refusal(forge, kind, record, holders, _probe(kind, holders, review_probe), now)
             if why:
                 return None, why
             entry = {"token": uuid.uuid4().hex, "pid": os.getpid(), "at": now}
             probing = _pending(record, now)
-            if probing:
-                probes[kind] = entry
-            _write_slots(forge, [*holders, entry], probes)
+            if probing and kind == REVIEW:
+                review_probe = entry
+            elif probing:
+                # Marked on the holder entry, which writers from before the split keep as it is.
+                entry["probe"] = kind
+            _write_slots(forge, [*holders, entry], review_probe)
             return Ticket(forge, entry["token"], now, probing, kind), ""
     except OSError:
         return None, ""
