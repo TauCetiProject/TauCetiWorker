@@ -399,7 +399,7 @@ class ForgejoWrapper(unittest.TestCase):
                 {"number": 6, "labels": label, "pull_request": None},
             ]
         ]
-        with patch.object(api, "pages", lambda path: iter(pages)):
+        with patch.object(api, "pages", lambda path, **_options: iter(pages)):
             rows = api.issues(RepositoryRef(forge, "TauCetiProject/TauCeti"), limit=1, labels=["roadmap-reports"])
         self.assertEqual([row["number"] for row in rows], [7])
 
