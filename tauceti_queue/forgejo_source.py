@@ -383,10 +383,12 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         self._bound(repo)
         result = []
         seen = set()
-        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE, without_listing_stat
+        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE, LISTING_TIMEOUT, _page_retrying, without_listing_stat
 
-        # `_pull` reads no diff stat, so the listing need not compute one.
-        listing = without_listing_stat(self.client).pulls(self.repository, state="open", page_size=LISTING_PAGE_SIZE)
+        # `_pull` reads no diff stat, so the listing need not compute one. Each page may wait for a
+        # loaded server and retries a transient failure, rather than discard the whole scan.
+        client = without_listing_stat(_page_retrying(self.client, timeout=LISTING_TIMEOUT))
+        listing = client.pulls(self.repository, state="open", page_size=LISTING_PAGE_SIZE)
         for row in listing:
             if not isinstance(row, dict):
                 raise Incomplete("native pull listing is malformed")
@@ -426,14 +428,15 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         default pages are forgejo_reads.LISTING_PAGE_SIZE PRs (Forgejo renders each listed PR with
         git work) and up to 200 PRs are read.
         """
-        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE
+        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE, LISTING_TIMEOUT, _page_retrying
 
+        client = _page_retrying(self.client, timeout=LISTING_TIMEOUT)
         page_size = LISTING_PAGE_SIZE if page_size is None else page_size
         max_pages = -(-200 // page_size) if max_pages is None else max_pages
         self._bound(repo)
         items, newest = [], 0.0
         for page in range(1, max_pages + 1):
-            rows = self.client.request(
+            rows = client.request(
                 "GET",
                 f"repos/{self.repository.name}/pulls?state=open&sort=recentupdate&stat=false"
                 f"&limit={page_size}&page={page}",
