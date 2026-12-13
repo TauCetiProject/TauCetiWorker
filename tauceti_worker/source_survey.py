@@ -152,9 +152,12 @@ DISCOVERY_TTL = 120
 DISCOVERY_FAILURE_BACKOFF = 150
 DISCOVERY_FAILURE_JITTER = 1.0
 DISCOVERY_FAILURE_BACKOFF_MAX = DISCOVERY_FAILURE_BACKOFF * (1 + DISCOVERY_FAILURE_JITTER)
-# How old a last good listing may be and still answer while refreshes fail. Discovery and the
-# account's open-PR count tolerate a few minutes' staleness; an unknown count stops authoring.
-DISCOVERY_STALE_LIMIT = 600
+# How old a last good listing may be and still answer while refreshes fail. Longer than one full
+# listing without a stored base (about 20 minutes at 1,091 open PRs on 14 Dec 2026, though
+# forgejo_reads.LISTING_BUDGET allows more), so a failing refresh keeps serving discovery while
+# a full one runs. Safe: such a listing serves
+# discovery only, and the account's open-PR count from it is unknown, which stops authoring.
+DISCOVERY_STALE_LIMIT = 1800
 # How long a survey waits for another worker's refresh before taking the last good listing, or
 # waiting a round for one. A refresh may take minutes (forgejo_reads.LISTING_BUDGET); a typical
 # one, two or three slow pages, ends within this and still answers its waiters.

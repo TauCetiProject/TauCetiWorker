@@ -546,7 +546,7 @@ class Forgejo(unittest.TestCase):
         self.source = ForgejoWorkerSource(RepositoryIdentity(self.repo, 7), self.api, token_file=None)
         self.closed = []  # the closed-pull listing's pages; `found` is the keyword search's
         self.found = []
-        self.api.pages.side_effect = lambda path: iter(self.closed if "/pulls?" in path else self.found)
+        self.api.pages.side_effect = lambda path, **_options: iter(self.closed if "/pulls?" in path else self.found)
         self.api.pull.side_effect = lambda _repository, number: {"number": number, "base": {"ref": "main"}}
         self.source.open_prs = Mock(return_value=[])
 
@@ -569,6 +569,7 @@ class Forgejo(unittest.TestCase):
         recent = self.source.merged_prs(f"{t.MERGED_SEARCH} sort:updated-desc", limit=1)
         self.assertEqual([(d["number"], d["url"]) for d in recent], [(4, self.repo.pull_url(4))])
         self.assertEqual(self.api.pages.call_args.args[0], "repos/one/project/pulls?state=closed&stat=false")
+        self.assertEqual(self.api.pages.call_args.kwargs, {"page_size": 20}, "closed pull listings read short pages")
         self.api.max_pages = 1
         self.assertEqual(self.source.merged_prs(f"{t.MERGED_SEARCH} sort:created", limit=200), [])
         self.api.max_pages = 100
