@@ -136,6 +136,25 @@ p = Path('.lake'); p.mkdir(exist_ok=True)
 with (p/'calls').open('a') as f: f.write(' '.join(args)+' AXIOMS='+os.environ.get('AXIOMS_ONLY_MODULES','')+'\\n')
 mode = os.environ.get('FIXTURE_MODE', '')
 if mode == 'fail': sys.exit(23)
+if args[:2] == ['cache', 'get']:
+    attempts = sum(1 for line in (p/'calls').read_text().splitlines() if line.startswith('cache get'))
+    kind = os.environ.get('FIXTURE_CACHE', '')
+    if kind and attempts <= int(os.environ.get('FIXTURE_CACHE_FAILS', '99')):
+        print(dict(
+            miss='error: TauCetiProject/TauCeti: no outputs found in 1 revisions from HEAD',
+            service='error: service `tauceti-public` not found in system configuration; configured services:',
+            challenge='error: 403 <title>Just a moment...</title> status code: 403',
+            transfer="error: external command 'curl' exited with code 7",
+        )[kind])
+        sys.exit(1)
+    print('info: TauCeti: downloading build outputs for revision ' + 'a' * 40)
+    sys.exit(0)
+if os.environ.get('FIXTURE_ARTIFACTS') and args[:3] == ['env', 'lean', '--run'] and Path(args[3]).name == 'ModuleSystem.lean':
+    listed = Path(args[5]).read_text().split() if args[4:5] == ['--modules'] else None
+    library = ['TauCeti'] + ['TauCeti.' + str(q.relative_to('TauCeti').with_suffix('')).replace('/', '.') for q in Path('TauCeti').rglob('*.lean')]
+    missing = [n for n in (library if listed is None else listed) if not (p/'build/lib/lean'/(n.replace('.', '/') + '.olean')).exists()]
+    for n in missing: print('module-system: no `.olean` for ' + n, file=sys.stderr)
+    sys.exit(1 if missing else 0)
 if args == ['build', 'local-lint']:
     target = p/'build/bin/local-lint'
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -177,6 +196,14 @@ if mode == 'barrier':
         time.sleep(0.02)
 if os.environ.get('AUDIT_PHASES_FILE'):
     Path(os.environ['AUDIT_PHASES_FILE']).write_text('audit-import\\t1\\naudit-duplicates\\t2\\naudit-axioms\\t3\\n')
+if os.environ.get('FIXTURE_ARTIFACTS') and args[0] == 'build':
+    built = [a[1:] for a in args if a.startswith('+')] or ['TauCeti'] + ['TauCeti.' + str(q.relative_to('TauCeti').with_suffix('')).replace('/', '.') for q in Path('TauCeti').rglob('*.lean')]
+    for n in built:
+        olean = p/'build/lib/lean'/(n.replace('.', '/') + '.olean')
+        olean.parent.mkdir(parents=True, exist_ok=True)
+        olean.write_text('olean')
+for n, module in enumerate([a[1:] for a in args if a.startswith('+')] + os.environ.get('FIXTURE_BUILT_EXTRA', '').split(), 1):
+    print('\\u2714 [%d/9] Built %s (1ms)' % (n, module))
 print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True)
 """,
         )

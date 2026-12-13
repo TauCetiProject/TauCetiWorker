@@ -18,10 +18,12 @@ from datetime import datetime
 
 from runner import admission_policy as policy
 
+from . import bump_auto
 from .admission_state import AdmissionState
 from .controller import COMMENT_MARKER
 from .eligibility import KEEP
 from .github_adapter import RequestDeferred
+from .signers import comment_author, evaluated_listing, signed_comments
 from .store import dumps, loads
 
 log = logging.getLogger(__name__)
@@ -97,6 +99,7 @@ def source_version(source: dict, revision: str, no_repair_labels=()) -> str:
                 {s.lower() for s in source.get("labels", ())}
                 & (
                     KEEP
+                    | bump_auto.HOLD_LABELS
                     | {s.lower() for s in no_repair_labels}
                     | {"needs-rebase", "self-tested", "full-lint", "lint-repair", "large-refactor"}
                 )
@@ -177,8 +180,15 @@ def withdrawal_comment_body(repo, number, head, reason, comment, meta, rubrics):
     return "\n".join(lines)
 
 
+# A pinned policy older than signers reads every board; the queue then filters them itself.
+POLICY_TAKES_SIGNERS = "signers" in inspect.signature(policy.decide_from_comments).parameters
+
+
 class AdmissionPolicy:
-    def __init__(self, *, rubrics, prefix: str, allow_files, repository: str = ""):
+    def __init__(self, *, rubrics, prefix: str, allow_files, signers, repository: str = ""):
+        """`signers` (tauceti_queue.signers) names whose scoreboards count; boards by anyone else
+        are dropped before the shared policy reads them."""
+        self.signers = signers
         self.rubrics = tuple(rubrics)
         self.repository = repository
         self.prefix = prefix
@@ -195,7 +205,7 @@ class AdmissionPolicy:
                 self.source_revision = commit
         except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
             pass  # unpackaged source still records its exact source digest
-        self.revision = digest(
+        self._revision = digest(
             {
                 "code": source,
                 "rubrics": self.rubrics,
@@ -205,6 +215,13 @@ class AdmissionPolicy:
                 "large_refactor_approval": LARGE_REFACTOR_APPROVAL_VERSION,
             }
         )
+
+    @property
+    def revision(self):
+        return self.revision_under(self.signers.digest())
+
+    def revision_under(self, listing):
+        return digest({"policy": self._revision, "signers": listing})
 
     def rubrics_for(self, number):
         """The rubrics PR `number` must have green: the configured ones, then any the pinned review
@@ -224,8 +241,15 @@ class AdmissionPolicy:
 
     def evaluate(self, snapshot):
         rubrics = self.rubrics_for(snapshot.pull.number)
+        signers = self.signers.current()
+        # The listing may be refreshed before this evaluation ends: name the one that decided it.
+        listing = self.signers.named(signers)
+        comments = signed_comments(snapshot.comments, signers)
+        if signers is None:  # unchecked: every board counts, by the policy's wildcard once it has one
+            anyone = getattr(policy, "ANYONE", None)
+            signers = frozenset({anyone} if anyone else filter(None, map(comment_author, comments)))
         result = policy.decide_from_comments(
-            snapshot.comments,
+            comments,
             snapshot.pull.head_sha,
             set(rubrics),
             snapshot.paths,
@@ -241,6 +265,7 @@ class AdmissionPolicy:
             scope=snapshot.statuses.get("scope", ""),
             merge_base_sha=snapshot.merge_base_sha,
             self_tested=snapshot.self_tested,
+            **({"signers": signers} if POLICY_TAKES_SIGNERS else {}),
         )
         if snapshot.diff_guard:
             # The PR-level diff guards PR CI would have run. A violating head is never admitted;
@@ -255,7 +280,9 @@ class AdmissionPolicy:
         result["recovery_heads"] = sorted(recovery_heads(snapshot.comments))
         if result["review_safe"] and snapshot.pull.head_sha in result["recovery_heads"]:
             result.update(merge=False, reason="waiting on a trusted recovery request for this head")
-        board = policy.latest_current_scoreboard(snapshot.comments, snapshot.pull.head_sha)
+        board = policy.latest_current_scoreboard(
+            comments, snapshot.pull.head_sha, *((signers,) if POLICY_TAKES_SIGNERS else ())
+        )
         comment, meta = board if board else ({}, {})
         states = meta.get("states")
         if not isinstance(states, dict) or not states:
@@ -278,7 +305,8 @@ class AdmissionPolicy:
         evidence = {
             "kind": "admission_policy",
             "policy_revision": self.source_revision,
-            "policy_digest": self.revision,
+            "policy_digest": self.revision_under(listing),
+            "signers": listing,
             "head_sha": snapshot.pull.head_sha,
             "merge_base_sha": snapshot.merge_base_sha,
             "comment_id": comment.get("id"),
@@ -338,34 +366,54 @@ class AdmissionPoller:
         saved = controller.store.get_setting("state:admission_discovery", {})
         self._discovery_at = float(saved.get("retry_at", 0))
         controller.admission = self
-        from .mixed_identity import SourceNumber
-
-        waiting = [
-            row
-            for row in controller.store.rows("inputs", {"repository": repo, "state": ["waiting", "reserved"]})
-            if not isinstance(row["number"], SourceNumber)
-        ]
-        waiting_numbers = {row["number"] for row in waiting}
+        waiting = self._waiting()
         # Unlike a policy change, a self-tested rule change re-reads only these refusals, not every PR.
         retest_key = f"state:self_tested_policy:{repo}"
         retest = controller.store.get_setting(retest_key) != SELF_TESTED_POLICY_VERSION
-        for work in controller.store.rows("admission_work", {"repository": repo}):
-            decision = loads(work["decision"], {})
-            previous_policy = decision.get("evidence", {}).get("policy_digest")
-            refused_evidence = retest and str(decision.get("reason", "")).startswith(SELF_TESTED_REFUSALS)
-            if work["generation"] == work["evaluated_generation"] and (
-                previous_policy != self.policy.revision or refused_evidence
-            ):
-                self.state.dirty(work["number"], head=work["head_sha"], urgent=work["number"] in waiting_numbers)
+        self._listing = self.policy.signers.digest()
+        self._reevaluate_other_policies(waiting, retest=retest)
         if retest:
             controller.store.set_setting(retest_key, SELF_TESTED_POLICY_VERSION)
         for row in waiting:
             if self.state.get(row["number"]) is None:
                 self.state.dirty(row["number"], head=row["head_sha"], urgent=True)
 
+    def _waiting(self):
+        from .mixed_identity import SourceNumber
+
+        return [
+            row
+            for row in self.controller.store.rows("inputs", {"repository": self.repo, "state": ["waiting", "reserved"]})
+            if not isinstance(row["number"], SourceNumber)
+        ]
+
+    def _reevaluate_other_policies(self, waiting, *, retest=False):
+        """Evaluates again every PR last evaluated under another policy or signer listing, the
+        waiting approvals first. A closed PR is read again for another policy only: a new listing
+        decides nothing about it, each would cost a read, and discovery evaluates one that reopens."""
+        revision, waiting_numbers = self.policy.revision, {row["number"] for row in waiting}
+        for work in self.controller.store.rows("admission_work", {"repository": self.repo}):
+            decision = loads(work["decision"], {})
+            previous_policy = decision.get("evidence", {}).get("policy_digest")
+            refused_evidence = retest and str(decision.get("reason", "")).startswith(SELF_TESTED_REFUSALS)
+            # For a closed row, the policy as it reads under the listing that decided the row, so that
+            # only the rest of the policy is compared. A row from before listings were recorded differs.
+            closed = work["disposition"] == "closed"
+            expected = self.policy.revision_under(evaluated_listing(work)) if closed else revision
+            if work["generation"] == work["evaluated_generation"] and (previous_policy != expected or refused_evidence):
+                self.state.dirty(work["number"], head=work["head_sha"], urgent=work["number"] in waiting_numbers)
+
     def is_current(self, number, head):
+        """Did admission evaluate this head, under the signer listing that stands now? An approval
+        made under another listing, or under one past its age limit, is kept but joins no batch
+        until the PR is evaluated again or the team is listed again."""
         work = self.state.get(number)
-        return bool(work and work["head_sha"] == head and work["generation"] == work["evaluated_generation"])
+        return bool(
+            work
+            and work["head_sha"] == head
+            and work["generation"] == work["evaluated_generation"]
+            and self.policy.signers.stands(evaluated_listing(work))
+        )
 
     def insertion_check(self, number, head):
         """None when the PR's admission inputs still match those admission evaluated for `head`, else
@@ -386,6 +434,8 @@ class AdmissionPoller:
         work = self.state.get(number)
         if not work or work["head_sha"] != head or work["generation"] != work["evaluated_generation"]:
             return "not evaluated at this head"
+        if not self.policy.signers.listed():
+            return f"scoreboard signers {self.policy.signers.label} not listed within the age limit"
         held = self._insertion_held.get(number)
         if held and held[:2] == (head, work["evaluated_version"]) and self.clock() < held[2]:
             # The last read disagreed with this very evaluation: wait before reading again, so a
@@ -485,6 +535,7 @@ class AdmissionPoller:
                 label = label_payload.get("name") if isinstance(label_payload, dict) else None
                 relevant_labels = (
                     KEEP
+                    | bump_auto.HOLD_LABELS
                     | self.controller._no_repair_labels()
                     | {"needs-rebase", "self-tested", "full-lint", "lint-repair", "large-refactor"}
                 )
@@ -606,6 +657,11 @@ class AdmissionPoller:
             configure_polling(
                 clock=self.clock, refresh_seconds=self.controller.setting("approval_poll_interval_seconds")
             )
+        listing = self.policy.signers.digest()  # refreshes a due listing, whether or not a PR is read this pass
+        if listing != self._listing:
+            # `is_current` holds what the old listing approved; this has it evaluated again now.
+            self._reevaluate_other_policies(self._waiting())
+            self._listing = listing
         summary = {
             "at": self.clock(),
             "reason": reason,
@@ -622,6 +678,7 @@ class AdmissionPoller:
             if not self._process_one(summary, prefer_urgent=self._prefer_urgent):
                 break
             self._prefer_urgent = not self._prefer_urgent
+        summary["signers"] = self.policy.signers.status()
         self.last_summary = summary | self.state.summary()
         self.controller.record_approval_poll(self.last_summary)
         return self.last_summary
@@ -837,6 +894,25 @@ class AdmissionPoller:
                     "evaluated_at": self.clock(),
                 },
             }
+        bump_auto_review = (
+            not human_review and not large_refactor_review and self._bump_auto_approval(snapshot, current_input)
+        )
+        if bump_auto_review:
+            # The controller's own automatic Mathlib bump (`bump_auto.py`), switched on by an admin: it
+            # stands in for the admin's `large-refactor` label and `r+` on the bump App's PR. Staging
+            # still builds, audits and checks the bump of the batch before anything lands.
+            result = {**result, "review_safe": True, "reason": "automatic Mathlib bump"}
+            evidence = {
+                **evidence,
+                "command": result["reason"],
+                "bump_auto_approval": {
+                    "actor_login": bump_auto.ACTOR,
+                    "head_sha": snapshot.pull.head_sha,
+                    "toolchain": bump_auto.TOOLCHAIN in snapshot.paths,
+                    "bump_guard": True,
+                    "evaluated_at": self.clock(),
+                },
+            }
         if human_review:
             # Human-owned infrastructure does not receive an automatic scoreboard.
             # Preserve the operator's recorded intent; staging must still establish
@@ -869,7 +945,9 @@ class AdmissionPoller:
             disposition = "waiting"
             pull = snapshot.pull
             current = self.controller._input_for(work["number"])
-            if (human_review or large_refactor_review) and approval_binding(current) != approval_binding(current_input):
+            if (human_review or large_refactor_review or bump_auto_review) and approval_binding(
+                current
+            ) != approval_binding(current_input):
                 self.state.dirty(work["number"], urgent=True)
                 return
             self._sync_large_refactor(current, pull.head_sha, snapshot.large_refactor)
@@ -917,6 +995,22 @@ class AdmissionPoller:
                     self.clock(),
                 )
                 disposition = "closed" if pull.state != "open" else "draft"
+            elif (
+                not bump_auto_review
+                and current
+                and current["state"] in ("waiting", "reserved", "inserted")
+                and current["head_sha"] == pull.head_sha
+                and bump_auto.automatic(current)
+            ):
+                # The automatic bump's approval stands only on its own checks (`_bump_auto_approval`):
+                # once they fail, a green scoreboard does not keep it. The attempt's own durable
+                # withdrawal ends its emergency batch too; without an attempt, withdraw it here.
+                if not bump_auto.refuse(self.controller, current, self.clock()):
+                    withdrawn = self.controller._withdraw(
+                        self.repo, pull.number, "review-unsafe", "tauceti-queue policy", remove_member=True
+                    )
+                    summary["revoked"] += int(withdrawn["withdrawn"])
+                disposition = "bump-auto-refused"
             elif not result["review_safe"]:
                 withdrawn = self.controller._withdraw(self.repo, pull.number, "review-unsafe", "tauceti-queue policy")
                 summary["revoked"] += int(withdrawn["withdrawn"])
@@ -1078,6 +1172,39 @@ class AdmissionPoller:
         if self._admin_approval(snapshot, current) is None:
             return False
         return not (set(snapshot.paths) & LAKE_PINS) or bool(self.adapter.bump_guard(self.repo, snapshot.pull.head_sha))
+
+    def _bump_auto_approval(self, snapshot, current):
+        """Keep the controller's automatic Mathlib-bump approval without machine review or PR CI.
+
+        It needs all of: an approval recorded with evidence kind `bump_auto` for this exact head, which
+        the automatic bump's live record still names (`bump_auto.vouches`); the PR open, ready and on the
+        canonical branch, authored by the bump App; its own changes a bump (`lake-manifest.json`, library
+        files, and `lean-toolchain` only while `bump_auto_toolchain` allows it, `bump_auto.path_problem`);
+        no failed diff guard; and a passing live Mathlib-bump check. An unreadable bump check leaves the
+        evaluation pending, as for a large refactor.
+        """
+        if not current or current["state"] not in ("waiting", "reserved", "inserted"):
+            return False
+        pull = snapshot.pull
+        if pull.state != "open" or pull.draft or pull.base_ref != self.controller.canonical_branch:
+            return False
+        if {label.lower() for label in pull.labels} & bump_auto.hold_labels(self.controller):
+            return False
+        approval = loads(current["evidence"], {})
+        if (
+            approval.get("kind") != bump_auto.EVIDENCE_KIND
+            or approval.get("head_sha") != pull.head_sha
+            or current["head_sha"] != pull.head_sha
+            or pull.author_login not in bump_auto.BUMP_AUTHORS
+            or not bump_auto.vouches(self.controller, current, pull.head_sha)
+        ):
+            return False
+        if snapshot.diff_guard or not snapshot.paths:
+            return False
+        toolchain = bool(self.controller.setting("bump_auto_toolchain"))
+        if bump_auto.path_problem(snapshot.paths, toolchain=toolchain, library=self.policy.prefix) is not None:
+            return False
+        return bool(self.adapter.bump_guard(self.repo, pull.head_sha))
 
     def _human_owned_approval(self, snapshot, current, scoreboard):
         """Keep an exact, live admin approval only where machine review is absent.

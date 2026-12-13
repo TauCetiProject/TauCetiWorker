@@ -996,6 +996,30 @@ class SourceController(unittest.TestCase):
         self.assertIn(finding, json.loads(task["diagnostics"]))
         self.assertEqual(self.store.row("ci_attempts", {"id": attempt["id"]})["outcome"], "source-failure")
 
+    def test_verified_source_failure_findings_are_read_again_for_a_new_parser(self):
+        import json
+
+        attempt = self.start()
+        frozen = self.ledger.load(attempt["id"])
+        self.execution.add(frozen, classification="source_failure")
+        digest, original = self.execution.runs["101"]
+        unlocated = {"kind": "status", "module": "", "message": "verified source CI: source_failure"}
+        self.execution.runs["101"] = (digest, replace(original, run=replace(original.run, diagnostics=(unlocated,))))
+        self.clock.advance(60)
+        self.controller.tick()
+        task = self.store.rows("tasks", {"kind": "repair"})[-1]
+        self.assertNotIn("TauCeti", task["diagnostics"])
+        located = {"kind": "lint", "module": "TauCeti.A", "path": "TauCeti/A.lean", "message": "forbidden"}
+        # Production `status` carries no log findings; only `observe` reads the log for a verified failure.
+        self.execution.status = lambda frozen, run_id: replace(self.execution.runs[run_id][1].run, diagnostics=())
+        self.execution.runs["101"] = (digest, replace(original, run=replace(original.run, diagnostics=(located,))))
+        self.controller._set_state("diagnostics_refreshed", {})  # an older parser's record
+        self.controller.tick()
+        task = self.store.row("tasks", {"id": task["id"]})
+        self.assertEqual(task["state"], "open")
+        self.assertIn(located, json.loads(task["diagnostics"]))
+        self.assertEqual(json.loads(self.store.row("ci_attempts", {"id": attempt["id"]})["diagnostics"]), [located])
+
     def test_result_outage_within_completion_grace_preserves_source_failure(self):
         attempt = self.start()
         frozen = self.ledger.load(attempt["id"])

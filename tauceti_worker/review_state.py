@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -20,10 +21,39 @@ if TYPE_CHECKING:  # annotation only; survey is a higher layer
     from .survey import Counters
 
 from .config import Config
-from .constants import COMMENTS_MEMO_S, SBCACHE_BACKSTOP_S, SBCACHE_TTL, SOURCE_FACTS_TTL
+from .constants import (
+    COMMENTS_MEMO_S,
+    SBCACHE_BACKSTOP_S,
+    SBCACHE_TTL,
+    SIGNED_BOARD_READS_PER_PASS,
+    SIGNED_BOARD_RECHECK_S,
+    SOURCE_FACTS_TTL,
+)
 from .github import GitHub
-from .github_transport import CacheOnlyMiss, cache_hit, invalidate, read_context
-from .survey_facts import newest_contest, scoreboard
+from .github_transport import CacheOnlyMiss, cache_hit, invalidate, read_context, shared_read
+from .github_transport import scope as cache_identity
+from .survey_facts import compact_meta, newest_contest, scoreboard
+
+
+def signed_boards(comments, source=None):
+    """`comments` without the scoreboards the signers do not count (github.board_signed), when this
+    account can list the signers of the forge the comments are from (`source`, as for
+    github.signer_logins). A reviewer's worker thereby selects a head whose only board is an
+    outsider's, as the merge queue would have it; a contributor's worker cannot list the team and reads all. Selecting the head publishes a
+    review only with a `tauceti-review` that applies the same filter to its prior board; an older
+    pin reports such a head unchanged."""
+    from .github import signer_logins
+
+    return _signed(comments, signer_logins(source))
+
+
+def _signed(comments, signers):
+    if signers is None:
+        return comments
+    from .github import board_signed
+
+    return [c for c in comments if "<!--tauceti-scoreboard-->" not in (c.get("body") or "") or board_signed(c, signers)]
+
 
 # ============================================================================
 # ReviewState — the PR scoreboard comment is the multi-agent source of truth; a
@@ -52,6 +82,10 @@ class Meta:
 
 class _Deferred(Exception):
     """A cache-only pass may not read this PR remotely."""
+
+
+class _Unread(Exception):
+    """The PR's comments could not be read."""
 
 
 class CacheOnly:
@@ -143,6 +177,8 @@ class ReviewState:
         self._comments: dict[int, tuple[float, list[dict] | None, bool]] = {}
         self._observed: dict[int, str] = {}
         self._survey_facts: dict[int, dict] = {}
+        self._signer_memo: tuple = (float("-inf"), None)
+        self._signed_reads = 0
         self._budget: CacheOnly | None = None
         # PRs whose newest thread read failed; refresh_index counts these, not the absence of an
         # indexed thread (a read the shared read cache answered is not re-indexed, by design).
@@ -194,6 +230,7 @@ class ReviewState:
 
     def seed_survey(self, rows=()):
         """Facts last only for this pass. Force reads and post-write busts bypass them."""
+        self._signed_reads = 0
         if self._direct_source:
             # Existing survey facts are GitHub-service records with no qualified
             # source/credential provenance. They cannot entitle this reader.
@@ -365,10 +402,74 @@ class ReviewState:
     def _uses_state_service(self):
         return not self._direct_source and github_state_enabled()
 
+    def _signers(self):
+        """Whose boards this reader counts on its forge, or None when it counts every account's."""
+        from .github import signer_logins
+
+        at, signers = self._signer_memo
+        if time.time() - at >= 60:  # one answer per pass, not one shared-cache read per PR
+            signers = signer_logins(self.gh)
+            self._signer_memo = (time.time(), signers)
+        return signers
+
+    @staticmethod
+    def _signed_by(signers):
+        return None if signers is None else hashlib.sha256("\n".join(sorted(signers)).encode()).hexdigest()[:16]
+
     def _meta(self, data, provenance):
         if self._direct_source and not self.gh.binding_current():
             return Meta({}, "fetch_failed")
         return Meta(data, provenance)
+
+    def _signed_from_facts(self, pr: int, facts: dict, signers) -> Meta:
+        """The newest counted scoreboard of a PR whose survey facts report a board.
+
+        The facts reduce every account's boards. Where they name the board's author and that
+        account signs, the board is the answer. Otherwise the PR's comments say whether the newest
+        counted board reads the same as that one, differently, or does not exist, and the host
+        keeps the answer so that each is read once. Every answer holds only while the facts report
+        this board, the signers are these and the PR has not changed: a signer's new board may read
+        exactly like the outsider's the facts already showed. Each is asked again after
+        SIGNED_BOARD_RECHECK_S regardless, since deleting a board moves no clock, and the signed
+        copy of a board may be deleted while an outsider's identical one stays.
+        """
+        meta = facts["meta"]
+        author = facts.get("meta_author")
+        if isinstance(author, str) and author.lower() in signers:
+            return self._meta(meta, "fresh")
+        board = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()[:16]
+        clock = self._observed.get(pr, "")
+        key = ["signed-board", getattr(self.gh, "repo", ""), pr, board, self._signed_by(signers), clock]
+        # Spread the rechecks: the answers of a host's first passes were all kept within minutes.
+        recheck = SIGNED_BOARD_RECHECK_S * (1 + pr % 97 / 97) if clock else SBCACHE_TTL
+
+        def settle():
+            comments, _ = self._issue_comments(pr)
+            if comments is None:
+                raise _Unread
+            found = scoreboard(_signed(comments, signers))
+            if found is not None and compact_meta(found) == meta:
+                return {"same": True}
+            return {"meta": found}
+
+        try:
+            with read_context(cache_only=True):
+                answer = shared_read(key, settle, ttl=recheck, immutable=True)
+        except CacheOnlyMiss:
+            if self._budget is not None:
+                self._budget.deferred.add(pr)
+                raise _Deferred from None
+            # A worker with no cache identity keeps nothing, so a cap would never let it catch up.
+            if cache_identity() is not None:
+                if self._signed_reads >= SIGNED_BOARD_READS_PER_PASS:
+                    raise _Deferred from None
+                self._signed_reads += 1
+            answer = shared_read(key, settle, ttl=recheck, immutable=True)
+        if answer.get("same"):
+            return self._meta(meta, "fresh")
+        if answer["meta"] is None:
+            return self._meta({}, "missing")
+        return self._meta(answer["meta"], "assumed")
 
     def gh_meta(self, pr: int, *, force: bool = False) -> Meta:
         budget = self._budget
@@ -394,11 +495,12 @@ class ReviewState:
         a reviewer who is a PRIVATE org member reads as MEMBER to themselves but as CONTRIBUTOR/NONE to an
         outside contributor, so an association filter silently discarded legitimate scoreboards for every
         unprivileged contributor (Bryan's PR #470: a real kim-em scoreboard, four blocking rubrics, that
-        his worker treated as "no scoreboard at this head" — so `fix` never ran). This mirrors the live
-        merge gate's deliberate no-access-bar policy: the newest marked scoreboard supplies the review
-        verdict, while trusted CI still supplies the build, scope, and bump-guard boundaries. A forged
-        all-green scoreboard can therefore satisfy the review part of that policy; reviewer trust is
-        social rather than enforced by author association. A FETCH FAILURE with a prior cache value →
+        his worker treated as "no scoreboard at this head" — so `fix` never ran). Unlike the merge
+        queue, which counts only boards by `@TauCetiProject/reviewers` members and the review Apps
+        (tauceti_queue/signers.py), a contributor's worker reads every marked board: its account cannot
+        list that team. A reviewer's worker drops non-members' boards first (`_signed`), on either
+        forge and whether or not the survey supplied facts, so an outsider's green board does not
+        mark a head reviewed here. A FETCH FAILURE with a prior cache value →
         serve the stale value (stale-but-real beats a phantom '{}'); a SUCCESSFUL fetch that finds no scoreboard
         returns '{}' even with a cache, so a scoreboard that was deleted/edited away (or a forged one a
         worker briefly cached) can't be served as fresh past the TTL.
@@ -408,12 +510,24 @@ class ReviewState:
             return self._meta({}, "fetch_failed")
         if force:
             self._survey_facts.pop(pr, None)
+        signers = self._signers()
         facts = self._survey_facts.get(pr)
         if facts and facts.get("issue_complete"):
             meta = facts.get("meta")
-            return self._meta(meta if meta is not None else {}, "fresh" if meta is not None else "missing")
+            if meta is None:
+                return self._meta({}, "missing")
+            if signers is None:
+                return self._meta(meta, "fresh")
+            try:
+                return self._signed_from_facts(pr, facts, signers)
+            except _Deferred:
+                return self._meta({}, "deferred")
+            except _Unread:
+                return self._meta({}, "fetch_failed")
         cache = self._cache_path(pr)
         sc = None if force else self._sidecar(self._key_path(pr), pr)
+        if sc is not None and sc.get("signers") != self._signed_by(signers):
+            sc = None  # read under another signer set
         if sc is not None:
             # The PR has not changed since this was read, so re-reading it would return the same answer.
             # `assumed`, not `fresh` — and a recorded ABSENCE stays an absence: a cached `missing` must
@@ -437,6 +551,8 @@ class ReviewState:
         except _Deferred:
             return self._meta({}, "deferred")
         fetch_failed = comments is None
+        if comments is not None:
+            comments = _signed(comments, signers)
         # Source timestamps are normalized to fixed-width UTC by the adapter.
         # Stable timestamp sorting in the reducer then breaks ties by native ID.
         if self._direct_source and comments is not None:
@@ -457,7 +573,7 @@ class ReviewState:
                     self._write_sidecar(
                         self._key_path(pr),
                         pr,
-                        {"status": "missing"},
+                        {"status": "missing", "signers": self._signed_by(signers)},
                         observed_at=started if self._direct_source else None,
                     )
                 cache.unlink(missing_ok=True)
@@ -467,7 +583,7 @@ class ReviewState:
         self._write_sidecar(
             self._key_path(pr),
             pr,
-            {"status": "present", "meta": data},
+            {"status": "present", "meta": data, "signers": self._signed_by(signers)},
             observed_at=started if self._direct_source else None,
         )
         try:  # the legacy copy: the stale-on-failure fallback reads it, nothing entitled does
