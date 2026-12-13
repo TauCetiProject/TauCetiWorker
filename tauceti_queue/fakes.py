@@ -30,6 +30,7 @@ from .controller import Controller
 from .ports import (
     AdmissionSnapshot,
     Adoption,
+    BotPullRequest,
     CandidatePhase,
     CandidateRun,
     FastForwardResult,
@@ -175,7 +176,8 @@ class FakeRun:
     batch_id: str
     members: list[int]
     created_at: float
-    verdict: str  # pass, fail, infrastructure, scope-fail, bump-guard-fail, build-only, cancel, lost, no-status
+    # pass, fail, infrastructure, scope-fail, bump-guard-fail, build-only, not-built, cancel, lost, no-status
+    verdict: str
     diagnostics: list[dict[str, Any]] = field(default_factory=list)
     status: str = "queued"
     conclusion: str | None = None
@@ -245,6 +247,9 @@ class FakeGitHub:
         self.dispatches: list[dict[str, Any]] = []
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.ci_policy: CIPolicy = always_pass
+        # The statuses a `not-built` run's report step posts in place of the in-scope defaults,
+        # by context: `build` and, for "see the scope check", `scope`; None posts no status for it.
+        self.not_built_statuses: dict[str, tuple[str, str] | None] = {}
         self.fail_next: dict[str, int] = {}
         self.lose_fast_forward_response = False
         # The review App's `merge eligibility` check runs by head SHA (REST-shaped records), and the
@@ -278,6 +283,7 @@ class FakeGitHub:
         author: str = "alice",
         start: str | None = None,
         labels: Sequence[str] = (),
+        head_ref: str | None = None,
     ) -> str:
         with self.lock:
             head = self.repo.commit_branch(
@@ -296,6 +302,9 @@ class FakeGitHub:
                 "author_login": author,
                 "state": "open",
                 "draft": False,
+                "head_ref": head_ref or f"pr-{number}",
+                # GitHub's mergeability against the base, as `bot_pull_requests` reports it.
+                "mergeable": "MERGEABLE",
             }
             self.labels.setdefault(number, set(labels))
             return head
@@ -402,13 +411,22 @@ class FakeGitHub:
                     # The `sandboxed-build` runner died before its report step: the finalizer posts this.
                     run.conclusion = "failure"
                     post("build", "failure", "sandboxed merge-group build did not complete")
+                elif run.verdict == "identity-cut-off":
+                    # "Resolve PR head" could not read the train identity: the report step posts this.
+                    run.conclusion = "failure"
+                    post("build", "failure", "build not run \u2014 tested H/B/T identity missing or invalid")
+                elif run.verdict == "not-built":
+                    # The report step says the candidate was never built (`not_built_statuses`).
+                    run.conclusion = "failure"
+                    policy.update(self.not_built_statuses)
                 elif run.verdict == "cancel":
                     run.conclusion = "cancelled"
                 elif run.verdict == "no-status":
                     run.conclusion = "failure"
-                if run.verdict in ("pass", "fail", "infrastructure", "scope-fail", "bump-guard-fail"):
-                    for context, (state, description) in policy.items():
-                        post(context, state, description)
+                if run.verdict in ("pass", "fail", "infrastructure", "scope-fail", "bump-guard-fail", "not-built"):
+                    for context, verdict in policy.items():
+                        if verdict is not None:
+                            post(context, *verdict)
                 completed.append(run)
             return completed
 
@@ -793,6 +811,29 @@ class FakeGitHub:
         if verdict is None:
             raise GitHubUnavailable("fake bump-guard inputs unavailable")
         return verdict
+
+    def bot_pull_requests(self, repo: str, app_slug: str) -> list[BotPullRequest]:
+        """The open PRs whose author is `<app_slug>[bot]`, newest first."""
+        with self.lock:
+            self._call("bot_pull_requests", app_slug)
+            login = f"{app_slug}[bot]"
+            return [
+                BotPullRequest(
+                    number=number,
+                    head_sha=pr["head_sha"],
+                    head_ref=pr.get("head_ref", f"pr-{number}"),
+                    head_repo=pr.get("head_repo", self.repository),
+                    base_ref=pr["base_ref"],
+                    author_login=pr["author_login"],
+                    author_bot=pr["author_login"].endswith("[bot]") and not pr.get("impostor"),
+                    draft=pr["draft"],
+                    labels=tuple(sorted(self.labels.get(number, set()))),
+                    mergeable=pr.get("mergeable", "MERGEABLE"),
+                    title=pr["title"],
+                )
+                for number, pr in sorted(self.prs.items(), reverse=True)
+                if pr["state"] == "open" and pr["author_login"] == login
+            ]
 
     def list_open_pull_requests(
         self, repo: str, *, review_app_id: int, admission=False, on_page=None

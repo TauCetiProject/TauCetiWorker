@@ -46,9 +46,128 @@ def publish(source, path):
 from tauceti_worker.survey import Counters, survey
 from tauceti_worker.worker_sources import activate, source_config
 
+# The scopes the Forgejo access instructions ask of a worker's token (docs/forgejo-worker.md).
+WORKER_TOKEN_SCOPES = ["read:user", "read:organization", "write:repository", "write:issue"]
+
 
 @unittest.skipUnless(os.environ.get("FORGEJO_BINARY"), "set FORGEJO_BINARY for disposable native worker")
 class NativeWorker(unittest.TestCase):
+    def test_the_documented_token_lists_the_reviewers_team(self):
+        """Review on Forgejo is decided by listing the `reviewers` team with the worker's own token.
+
+        The documented scopes let a member see itself listed. A token made with the scopes asked for
+        before, without `read:organization`, is refused the listing even for a member, and the log
+        names that scope. An account outside the organization is refused the listing."""
+        from tauceti_tools.forge import Forgejo
+
+        from tauceti_worker import github
+
+        with source_fixture() as (root, api, repository, row, tokens):
+            api.request("POST", "orgs", {"username": "TauCetiProject"})
+            team = api.request(
+                "POST",
+                "orgs/TauCetiProject/teams",
+                {"name": "reviewers", "permission": "read", "units_map": {"repo.code": "read"}},
+            )
+            api.request("PUT", f"teams/{team['id']}/members/reviewer")
+            grants = []
+
+            def worker_source(user, scopes):
+                grants.append(user)
+                grant = api.request(
+                    "POST", f"admin/users/{user}/tokens", {"name": f"worker-{len(grants)}", "scopes": scopes}
+                )
+                path = root / f"worker-token-{len(grants)}"
+                path.write_text(grant["sha1"] + "\n")
+                path.chmod(0o600)
+                client = Forgejo(api.forge, token=grant["sha1"], timeout=5)
+                return ForgejoWorkerSource(RepositoryIdentity(repository, row["id"]), client, token_file=path)
+
+            logged = []
+            with (
+                patch.dict(os.environ, {"TAUCETI_SCOREBOARD_SIGNERS": "@TauCetiProject/reviewers"}),
+                patch.dict(github._NATIVE_SIGNERS, clear=True),
+                patch.object(github, "log", logged.append),
+            ):
+                member = worker_source("reviewer", WORKER_TOKEN_SCOPES)
+                self.assertIs(github.scoreboard_membership(member), True)
+                self.assertIn("reviewer", github.signer_logins(member))
+                self.assertEqual(logged, [])
+
+                earlier = worker_source("reviewer", [s for s in WORKER_TOKEN_SCOPES if s != "read:organization"])
+                self.assertIs(github.scoreboard_membership(earlier), False)
+                self.assertIn("reviewer may not list @TauCetiProject/reviewers there (HTTP 403)", logged[-1])
+                self.assertIn("lacks the read:organization scope", logged[-1])
+
+                outsider = worker_source("contributor", WORKER_TOKEN_SCOPES)
+                self.assertIs(github.scoreboard_membership(outsider), False)
+                self.assertIn("contributor may not list @TauCetiProject/reviewers there (HTTP 403)", logged[-1])
+
+    def test_a_non_site_admin_owner_outside_the_team_lists_the_reviewers(self):
+        """The queue's Forgejo source account may own the organization without being a site
+        administrator or on `reviewers`. Forgejo's team search shows such an owner only its own teams,
+        so the team is found in the organization's list, whose members an owner may list. A member
+        of the organization outside the team is refused the members, and the queue names the role it
+        lacks. An account on the team may list it too, and the queue never counts its own account."""
+        from tauceti_tools.forge import Forgejo
+
+        from tauceti_queue.github_adapter import RequestDeferred
+        from tauceti_queue.signers import forgejo_signers
+        from tauceti_worker import github
+
+        with source_fixture() as (root, api, repository, row, tokens):
+            api.request("POST", "orgs", {"username": "TauCetiProject"})
+            units = {"permission": "read", "units_map": {"repo.code": "read"}}
+            reviewers = api.request("POST", "orgs/TauCetiProject/teams", {"name": "reviewers", **units})
+            others = api.request("POST", "orgs/TauCetiProject/teams", {"name": "contributors", **units})
+            [owners] = [team for team in api.collection("orgs/TauCetiProject/teams") if team["name"] == "Owners"]
+            api.request("PUT", f"teams/{reviewers['id']}/members/reviewer")
+            api.request("PUT", f"teams/{others['id']}/members/worker")
+            api.request("PUT", f"teams/{owners['id']}/members/queue")  # `queue` was created without --admin
+            grants = []
+
+            def grant(user):
+                grants.append(user)
+                made = api.request(
+                    "POST",
+                    f"admin/users/{user}/tokens",
+                    {"name": f"signers-{len(grants)}", "scopes": WORKER_TOKEN_SCOPES},
+                )
+                path = root / f"signers-token-{len(grants)}"
+                path.write_text(made["sha1"] + "\n")
+                path.chmod(0o600)
+                return Forgejo(api.forge, token=made["sha1"], timeout=5), path
+
+            owner, owner_token = grant("queue")
+            found = owner.request("GET", "orgs/TauCetiProject/teams/search?q=reviewers")
+            self.assertEqual([team["name"] for team in found["data"]], [])  # the search shows an owner only its teams
+            self.assertEqual(forgejo_signers("@TauCetiProject/reviewers", owner).current(), {"reviewer"})
+
+            member, member_token = grant("worker")
+            with self.assertRaisesRegex(RequestDeferred, "HTTP 403.*owner of the organization or a member of the team"):
+                forgejo_signers("@TauCetiProject/reviewers", member).current()
+
+            on_team, _ = grant("reviewer")
+            api.request("PUT", f"teams/{reviewers['id']}/members/contributor")
+            self.assertEqual(forgejo_signers("@TauCetiProject/reviewers", on_team).current(), {"contributor"})
+
+            # A worker decides the same way: the owner lists the team and is not on it; the member
+            # outside the team is refused and backs off.
+            logged = []
+            with (
+                patch.dict(os.environ, {"TAUCETI_SCOREBOARD_SIGNERS": "@TauCetiProject/reviewers"}),
+                patch.dict(github._NATIVE_SIGNERS, clear=True),
+                patch.object(github, "log", logged.append),
+            ):
+                identity = RepositoryIdentity(repository, row["id"])
+                owner_source = ForgejoWorkerSource(identity, owner, token_file=owner_token)
+                self.assertIs(github.scoreboard_membership(owner_source), False)
+                self.assertIn("queue is not a member of @TauCetiProject/reviewers", logged[-1])
+                member_source = ForgejoWorkerSource(identity, member, token_file=member_token)
+                self.assertIs(github.scoreboard_membership(member_source), False)
+                self.assertIn("worker may not list @TauCetiProject/reviewers there (HTTP 403)", logged[-1])
+                self.assertIn("listed again in about", logged[-1])
+
     def test_rebase_uses_git_proof_and_rechecks_a_changed_base(self):
         from tauceti_tools.forge import Forgejo, Incomplete
 
@@ -249,7 +368,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1,'output_toke
                 "admin/users/operator/tokens",
                 {
                     "name": "native-worker",
-                    "scopes": ["read:user", "write:repository", "write:issue"],
+                    "scopes": WORKER_TOKEN_SCOPES,
                 },
             )
             api = Forgejo(api.forge, token=grant["sha1"], timeout=5)
