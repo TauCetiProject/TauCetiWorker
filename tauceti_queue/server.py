@@ -55,6 +55,7 @@ import json
 import logging
 import pathlib
 import re
+import sys
 import threading
 import time
 import traceback
@@ -297,6 +298,32 @@ class NativeBearerAuth:
         return self.authority.authenticate(token)
 
 
+# How long one `/statistics` snapshot answers every request (`StatisticsCache`).
+STATISTICS_CACHE_SECONDS = 30.0
+
+
+class StatisticsCache:
+    """One `/statistics` snapshot for every request within `ttl` seconds of its computation.
+
+    The snapshot reads every landed batch and CI attempt; a burst of requests computes it once, the
+    rest waiting on the lock for that answer. A failed computation is not kept."""
+
+    def __init__(self, *, ttl: float = STATISTICS_CACHE_SECONDS, clock: Callable[[], float] = time.monotonic):
+        self.ttl = ttl
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._answer: tuple[float, object] | None = None
+
+    def get(self, compute: Callable[[], object]):
+        with self._lock:
+            now = self.clock()
+            if self._answer is not None and 0 <= now - self._answer[0] < self.ttl:
+                return self._answer[1]
+            value = compute()
+            self._answer = (now, value)
+            return value
+
+
 def _accepts_wait(callable_: Callable[..., object]) -> bool:
     """Whether a status provider takes the `wait` keyword (`Controller.status`, `Service.status_document`)."""
     try:
@@ -394,6 +421,15 @@ class QueueHTTPServer(ThreadingHTTPServer):
                 **({"source_url": config.bump_push_source_url} if config.bump_push_source_url else {}),
             )
         self._revalidator_stop = threading.Event()
+        self.statistics_cache = StatisticsCache()
+
+    def handle_error(self, request, client_address) -> None:
+        """A client that hangs up before its reply is written is one log line, not a traceback."""
+        error = sys.exc_info()[1]
+        if isinstance(error, BrokenPipeError | ConnectionResetError):
+            log.info("client %s disconnected before its reply was written (%s)", client_address, type(error).__name__)
+            return
+        super().handle_error(request, client_address)
 
     def identity_caches(self) -> list[StaleCache]:
         """The caches of GitHub's answers about callers: bearer identities, the server's admin
@@ -851,7 +887,14 @@ class Handler(BaseHTTPRequestHandler):
         repository = getattr(controller, "repository", None)
         if repository not in self.server.config.repositories.values():
             raise ValueError("repository statistics are not public")
-        return snapshot(controller.store.path, repository, controller.canonical_branch, now=self.server.config.clock())
+
+        def compute() -> dict:
+            return snapshot(
+                controller.store.path, repository, controller.canonical_branch, now=self.server.config.clock()
+            )
+
+        cache = getattr(self.server, "statistics_cache", None)
+        return compute() if cache is None else cache.get(compute)
 
     def _landings(self, query: dict) -> dict:
         from .statistics import landings
@@ -1032,7 +1075,11 @@ class Handler(BaseHTTPRequestHandler):
         controller = self.server.controller
         if action == "renew":
             self._call(
-                lambda: _renewal(tid, controller.renew_task(tid, token, **self._source_task_kwargs(refresh=True)))
+                lambda: _renewal(
+                    tid,
+                    controller.renew_task(tid, token, **self._source_task_kwargs(refresh=True)),
+                    getattr(controller, "lean_budget", None),
+                )
             )
         elif action == "release":
             self._call(
@@ -1313,8 +1360,16 @@ class Handler(BaseHTTPRequestHandler):
         self._call(revoke)
 
 
-def _renewal(task_id, result) -> dict:  # noqa: E302
-    return dict(result) if isinstance(result, dict) else {"task_id": task_id, "expires_at": result}
+def _renewal(task_id, result, lean_budget=None) -> dict:  # noqa: E302
+    """The renewal response; with the controller's current Lean job budget settings when it has them
+    (`Controller.lean_budget`), which the worker applies to the running task (`repair_lean_budget`)."""
+    response = dict(result) if isinstance(result, dict) else {"task_id": task_id, "expires_at": result}
+    if lean_budget is not None:
+        try:
+            response.setdefault("lean_budget", lean_budget())
+        except Exception:  # a renewal never fails for this
+            log.exception("lean budget settings unavailable for the renewal of task %s", task_id)
+    return response
 
 
 def server_config(config, *, adapter=None, app=None, controller=None) -> ServerConfig:

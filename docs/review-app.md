@@ -26,9 +26,10 @@ reviews through an installation token of the App, and the rest as the account.
   the review context's publisher before a receipt exists.
 - On a PR the App takes over, the App posts its own current-head scoreboard and threads. Readers
   order scoreboards by update time, so the newest wins; the account's older comments stay but no
-  longer decide anything. The labels, readiness, survey and merge queue read scoreboards whoever
-  wrote them. Housekeeping's destructive checks accept the App's bot by login
-  (TauCetiTools `pr_status/core.py`).
+  longer decide anything. The merge queue counts a scoreboard only from a member of
+  `@TauCetiProject/reviewers` or from one of the review Apps, which it trusts by login because an
+  App cannot join a team (`tauceti_queue/signers.py`). Housekeeping's destructive checks accept the
+  App's bot by login too (TauCetiTools `pr_status/core.py`).
 - If the App's credentials or token are unavailable, a routed review is deferred (NoProgress) and
   not charged to the PR. Unset the variable to send every review through the account again.
 
@@ -38,7 +39,9 @@ An organization owner registers and installs the App once; a posting host does t
 `scripts/tauceti_review_app.py` (`manifest`, `convert`, `installation`, `verify`, `copy`). The App
 asks for pull requests and issues write, and contents, checks, statuses and metadata read, with no
 webhook. Its key lives in `~/.config/tauceti-review-poster/` (directory 0700, files 0600) on each
-posting host. Enable it per host, live, with
+posting host. Because the queue counts every board the App posts, the key belongs only on hosts
+whose workers run as reviewers: copying it to anyone else's host lets their reviews count.
+Enable it per host, live, with
 
     tauceti-fleet workers HOST --env TAUCETI_REVIEW_APP_DIR=/home/USER/.config/tauceti-review-poster
 

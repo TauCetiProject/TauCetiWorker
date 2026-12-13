@@ -386,6 +386,17 @@ refusal from agy (Google's `RESOURCE_EXHAUSTED`, or "quota exceeded") is not
 charged to the PR and starts the same bounded model-refusal retry as Claude's
 and Codex's.
 
+The probe runs in the worker's state directory, so `agy` never indexes the
+caller's working directory. An isolated worker home that still has no
+`antigravity-oauth-token` after seeding (from the source home's token file,
+or from the OS keyring, including the `go-keyring-base64:` and
+`go-keyring-encoded:` values `agy` writes to the macOS Keychain) reports
+`agy authentication required` without running the probe, because `agy` print
+mode would otherwise open a browser sign-in and block until its timeout. The
+same applies to an empty or unreadable token file. Nothing is recorded for this
+verdict, so the next probe retries seeding: a keyring that was briefly
+unavailable recovers without a new sign-in.
+
 ## Why "strictly under"
 
 A provider is available while `used%` is strictly under the budget for the

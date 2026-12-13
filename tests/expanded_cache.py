@@ -622,6 +622,104 @@ class Cache(unittest.TestCase):
                 with cache.preparation(self.root, env) as warm:
                     shutil.copytree(download / "outputs", Path(warm["LAKE_CACHE_DIR"]) / "outputs")
 
+    def test_helper_deadline_is_retried_with_a_longer_one_only_during_expansion(self):
+        deadlines = []
+
+        def run(command, *, timeout, **options):
+            deadlines.append(timeout)
+            if len(deadlines) < 3:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return "ok"
+
+        # Outside expansion (the canonical store's relinking budgets its own time) nothing is retried.
+        with self.assertRaises(subprocess.TimeoutExpired):
+            cache.run_tool(run, ["helper"], timeout=10)
+        self.assertEqual(deadlines, [10])
+        deadlines.clear()
+        cleared = []
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        self.assertEqual(cache.run_tool(run, ["helper"], timeout=10, reset=lambda: cleared.append(1)), "ok")
+        self.assertEqual(deadlines, [10, 20, 40])
+        self.assertEqual(len(cleared), 2)
+
+    def test_helper_that_keeps_expiring_still_fails_the_preparation(self):
+        deadlines = []
+
+        def run(command, *, timeout, **options):
+            deadlines.append(timeout)
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            cache.run_tool(run, ["helper"], timeout=5)
+        self.assertEqual(deadlines, [5, 10, 20])
+
+    def test_non_timeout_helper_failure_is_not_retried(self):
+        calls = []
+
+        def run(command, *, timeout, **options):
+            calls.append(timeout)
+            raise subprocess.CalledProcessError(1, command)
+
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        with self.assertRaises(subprocess.CalledProcessError):
+            cache.run_tool(run, ["helper"], timeout=5)
+        self.assertEqual(calls, [5])
+
+    def test_expired_leantar_is_retried_into_empty_output_directories(self):
+        download = self.root / "download"
+        archive = "a" * 16 + ".ltar"
+        atomic_json(download / "outputs/TauCeti" / ("b" * 16 + ".json"), dict(data=archive))
+        (download / "artifacts").mkdir(parents=True)
+        (download / "artifacts" / archive).write_bytes(b"x")
+        prefix = self.root / "toolchain"
+        seen = []
+
+        def leantar(command, *, timeout, input, **options):
+            bases = [Path(base) for job in json.loads(input) for base in job["base"]]
+            seen.append((timeout, [sorted(p.name for p in base.iterdir()) for base in bases]))
+            if len(seen) == 1:
+                for base in bases:
+                    (base / "partial.olean").write_bytes(b"half")
+                raise subprocess.TimeoutExpired(command, timeout)
+
+        class Stop(Exception):
+            pass
+
+        def hashes(program, paths, directory):
+            if not seen:
+                return {str(download / "artifacts" / archive): archive[:-5]}
+            raise Stop
+
+        with (
+            patch.object(cache, "native", return_value="/bin/helper"),
+            patch.object(cache, "lean_prefix", return_value=prefix),
+            patch.object(cache, "hashes", hashes),
+            patch.object(subprocess, "run", leantar),
+            self.assertRaises(Stop),
+        ):
+            cache.expand(download, self.root / "private", self.root, {}, self.pool, dict(hits=0, expanded=0))
+        self.assertEqual(seen, [(60, [[], []]), (120, [[], []])])
+        self.assertFalse(cache.RETRY_TOOLS.get())
+
+    def test_hash_helper_survives_one_expired_deadline_during_expansion(self):
+        calls = []
+
+        def check_output(command, **options):
+            calls.append(options["timeout"])
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+            return json.dumps(["/x", 255]) + "\n"
+
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        with patch.object(subprocess, "check_output", check_output):
+            self.assertEqual(cache.hashes("/bin/helper", [Path("/x")], self.root), {"/x": "00000000000000ff"})
+        self.assertEqual(calls, [45, 90])
+
     def test_outputs_only_another_toolchains_revisions_list_are_not_expanded(self):
         # The main warm-up fetches main's outputs under main's toolchain; a checkout still on the
         # old one must not unpack them with its own leantar, which may not read their format.

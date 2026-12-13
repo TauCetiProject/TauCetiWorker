@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One progress round per host, and `plan` reads closed-PR histories through a host label cache."""
+"""One worker per host choosing a progress report, and `plan` reads closed-PR histories through a host label cache."""
 
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 

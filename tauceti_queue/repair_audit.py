@@ -62,8 +62,12 @@ CHANGED_LINT_MODULE_LIMIT = 1500
 # on the changed modules right after its green build, before the audit, and hands what it finds to the
 # agent's session. On tauchonki2 that lint took 24 to 40 s and peaked at 10 to 14 GB (3 to 4 Dec 2026),
 # so it takes the heavy-check lock, but waits for it only briefly and is stopped well before a timeout
-# could matter: past either limit the verification carries on as without it.
-EARLY_LINT_TIMEOUT_SECONDS = 300
+# could matter: past either limit the verification carries on as without it. With the whole library
+# imported and the neighbours it takes 39 to 83 s on tauchonki2, but on a busy host its docstring scan alone
+# took 164 s (task 2265, 10 Dec 2026): 300 s stopped that lint before it reported the two `simpNF` findings
+# the checks' changed-only lint then found, and the failed verification cost 29 minutes of checks.
+EARLY_LINT_TIMEOUT_SECONDS = 600
+EARLY_DUPLICATES_TIMEOUT_SECONDS = 300  # the duplicate check beside it: 27 to 51 s there
 EARLY_LINT_LOCK_WAIT_SECONDS = 120
 # The early lint imports the whole library, as the whole-library lint does, and still lints only its
 # scope (``lint-env.sh``'s ``LINT_IMPORT_ALL``, TauCetiTools #457; `lint_env_imports_all`). Some verdicts
@@ -97,6 +101,13 @@ ATTRIBUTE_OPENER = re.compile(r"@\[|\battribute[ \t]*\[")
 SIMP_WORD = re.compile(r"\bsimps?\b")
 PROJECT_MODULE = re.compile(r"TauCeti(?:\.[A-Za-z_][A-Za-z0-9_']*)+")
 DRIVER_FAILURE = "LINT-ENV: FAIL \u2014 driver failure"  # lint-env.sh's fail() line for its own drivers
+# lint-env.sh's `@[nolint]` ratchet (its step 1b): the failure lists each unaccounted application as an
+# indented `<linter> <declaration>` line under its header and names no module, so `findings_of` reads only
+# the fail line (`nolint_findings`).
+NOLINT_RATCHET_FAILURE = "LINT-ENV: FAIL \u2014 unaccounted '@[nolint]' application(s)"
+NOLINT_RATCHET_HEADER = "lint-env: @[nolint <linter>] application(s) under TauCeti/ not accounted for in "
+# The declaration may be a quoted name with spaces (`TauCeti.«a b»`): the rest of the line.
+NOLINT_RATCHET_PAIR = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_]*) (\S.*)$")
 # Driver processes for the whole-library lint (lint-env.sh's LINT_SHARDS; scoped lints ignore it).
 # Each imports the whole library and lints every second declaration. On chungus2 two shards took
 # the linters phase from 514 s to 234 s, and four to 177 s. Up to three repair workers share
@@ -1203,6 +1214,39 @@ def driver_failure(run: dict, findings: list[dict]) -> bool:
     return any(DRIVER_FAILURE in line for line in run["output"].splitlines())
 
 
+def nolint_findings(output: str) -> list[dict]:
+    """The `@[nolint]` ratchet's findings in an environment-lint run's output: one per unaccounted
+    application it lists (``module`` empty, since the script names none), or its fail line alone when it
+    lists none; empty when the ratchet did not fail."""
+    lines = [line.rstrip("\r") for line in output.splitlines()]
+    if not any(line.startswith(NOLINT_RATCHET_FAILURE) for line in lines):
+        return []
+    found: list[dict] = []
+    listing = False
+    for line in lines:
+        if line.startswith(NOLINT_RATCHET_HEADER):
+            listing = True
+            continue
+        pair = NOLINT_RATCHET_PAIR.match(line) if listing else None
+        if pair is None:
+            listing = False
+            continue
+        message = (
+            f"`@[nolint {pair.group(1)}]` on `{pair.group(2)}` is not in the pinned lint-nolints-allowlist.txt, "
+            "which changes only by a human-reviewed PR: remove the attribute and fix what it silenced "
+            "(`check-findings` cannot check this and exits 2 for it: return once the attribute is gone, and the "
+            "worker's lint checks it)"
+        )
+        found.append({"kind": "lint", "module": "", "message": message})
+    return found or [
+        {
+            "kind": "lint",
+            "module": "",
+            "message": next(line for line in lines if line.startswith(NOLINT_RATCHET_FAILURE)),
+        }
+    ]
+
+
 def check(
     worktree: Path,
     env: dict,
@@ -1569,7 +1613,9 @@ def early_lint(
 
     It is advisory and fails open: a check that cannot give located findings (no changed modules, too
     many, a busy heavy-check lock, a timeout, a driver failure, an error) is ``unavailable`` with a
-    ``reason``, and the caller runs `check` as before, whose own lints and audit stay authoritative.
+    ``reason``, and the caller runs `check` as before, whose own lints and audit stay authoritative. The
+    lint's `@[nolint]` ratchet failure is the exception: it names declarations but no module
+    (`nolint_findings`), and counts as findings.
     ``status`` is ``failed`` when either check has findings naming a module (``diagnostics``), else
     ``passed`` when both passed, else ``unavailable``. ``priority`` is `heavy_lock`'s."""
     started = time.monotonic()
@@ -1636,6 +1682,7 @@ def early_lint(
         if lint_env is not None:
             lint_env["LINT_DRIVER_EXE"] = drivers / "lint-env-driver"
             jobs["lint"] = (["bash", scripts / "lint-env.sh"], lint_env, logdir / "early-lint-env.log")
+        timeouts = {"lint": EARLY_LINT_TIMEOUT_SECONDS, "duplicates": EARLY_DUPLICATES_TIMEOUT_SECONDS}
         with heavy_lock(env, record, logdir, cancel, max_wait=EARLY_LINT_LOCK_WAIT_SECONDS, priority=priority):
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
                 futures = {
@@ -1646,7 +1693,7 @@ def early_lint(
                         env,
                         extra,
                         log,
-                        EARLY_LINT_TIMEOUT_SECONDS,
+                        timeouts[name],
                         read_only_build=True,
                         ro_binds=(verifier, drivers),
                         cap_jobs=False,
@@ -1661,9 +1708,14 @@ def early_lint(
             mine = [f for f in found if f.get("module")]
             part = {k: v for k, v in run.items() if k != "output"} | {"status": "passed", "findings": len(mine)}
             if run["rc"] == 124:
-                part.update(status="unavailable", reason=f"did not finish within {EARLY_LINT_TIMEOUT_SECONDS}s")
+                part.update(status="unavailable", reason=f"did not finish within {timeouts[name]}s")
             elif name == "lint" and driver_failure(run, found):
                 part.update(status="unavailable", reason="the changed-only lint driver failed")
+            elif name == "lint" and not mine and (ratchet := nolint_findings(run.get("output") or "")):
+                # A changed declaration's unaccounted `@[nolint]` names no module, but the agent can still fix
+                # it (task 2282, 10 Dec 2026, was otherwise sent to the full checks with it).
+                part.update(status="failed", findings=len(ratchet))
+                located += ratchet
             elif run["rc"] != 0 and not mine:
                 part.update(status="unavailable", reason=f"{label} exited {run['rc']} naming no module")
             elif mine:
