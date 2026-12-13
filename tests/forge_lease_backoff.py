@@ -986,28 +986,39 @@ class Kinds(Base):
         self.assertEqual(len(backoff._holders(FORGE, until + 3)), backoff.SLOTS + 1)
         self.assertIn("probing", backoff.blocked(FORGE, now=until + 3), "new workers see the old probe")
 
-    def test_a_retried_outcome_keeps_its_time_and_expires(self):
+    def test_a_retry_frees_the_slot_but_never_replays_the_outcome(self):
         real = backoff.atomic_json
-        broken = [True]
+        failures = {"slots": 1}
 
         def flaky(path, value, **kwargs):
-            if path == backoff._path(FORGE, backoff.BRANCH) and broken[0]:
-                raise OSError("read-only")
+            if path == backoff._slots_path(FORGE) and not value["holders"] and failures["slots"]:
+                failures["slots"] -= 1
+                raise OSError("disk full")
             return real(path, value, **kwargs)
 
         now = 10_000.0
-        early, late = (backoff.admit(FORGE, backoff.BRANCH, now=now)[0] for _ in range(2))
+        # A newer pause, capped and dated well after the retried outcome, must survive the retry.
+        ticket = backoff.admit(FORGE, backoff.BRANCH, now=now)[0]
         with patch.object(backoff, "atomic_json", side_effect=flaky):
-            early.settle("failed", now=now + 1)
-            late.settle("failed", now=now + 2)
-        broken[0] = False
-        early.settle("none", now=now + 60)  # the round's cleanup retries the first outcome
+            ticket.settle("leased", now=now + 1)
+        self.assertFalse(ticket.settled, "the slot write failed")
+        backoff.failed(FORGE, now + 500, backoff.BRANCH, now=now + 500)
         record = json.loads(backoff._path(FORGE, backoff.BRANCH).read_text())
-        self.assertEqual(record["since"], now + 1, "dated when the timeout was seen, not when retried")
+        ticket.settle("leased", now=now + 600)
+        self.assertTrue(ticket.settled)
+        self.assertEqual(backoff._holders(FORGE, now + 601), [])
+        self.assertEqual(json.loads(backoff._path(FORGE, backoff.BRANCH).read_text()), record, "untouched")
+        # Likewise when even the lock could not be taken: the outcome is dropped, not dated later.
         backoff._path(FORGE, backoff.BRANCH).unlink()
-        late.settle("none", now=now + 2 + backoff.STALE_OUTCOME_S)
-        self.assertTrue(late.settled)
-        self.assertFalse(backoff._path(FORGE, backoff.BRANCH).exists(), "a stale timeout starts no pause")
+        ticket = backoff.admit(FORGE, backoff.BRANCH, now=now + 700)[0]
+        real_locked = backoff._locked
+        with patch.object(backoff, "_locked", side_effect=OSError("no lock")):
+            ticket.settle("failed", now=now + 701)
+        self.assertFalse(ticket.settled)
+        with patch.object(backoff, "_locked", side_effect=real_locked):
+            ticket.settle("failed", now=now + 900)
+        self.assertTrue(ticket.settled)
+        self.assertFalse(backoff._path(FORGE, backoff.BRANCH).exists(), "no late pause from a retry")
 
     def legacy_admit(self, now, review_pending=False):
         """The slots write of admit() before the kinds split (371ea84aa): it keeps the live holders
@@ -1062,14 +1073,10 @@ class Kinds(Base):
         with patch.object(backoff, "atomic_json", side_effect=flaky):
             for ticket in tickets:
                 ticket.settle("failed")
-                self.assertFalse(ticket.settled, "the outcome is still to be written")
+                self.assertTrue(ticket.settled, "settled once the slot is free")
         self.assertEqual(backoff._holders(FORGE, time.time()), [], "every finished attempt freed its slot")
         self.assertTrue(backoff.admit(FORGE, backoff.REVIEW)[0], "reviews find a free slot")
-        self.assertEqual(backoff.remaining(FORGE, backoff.BRANCH), 0)
-        broken[0] = False
-        tickets[0].settle("failed")
-        self.assertTrue(tickets[0].settled)
-        self.assertGreater(backoff.remaining(FORGE, backoff.BRANCH), 170, "the retry records the outcome")
+        self.assertEqual(backoff.remaining(FORGE, backoff.BRANCH), 0, "the unwritable pause reads as none")
 
     def test_branch_records_cannot_collide_with_another_forges(self):
         self.assertEqual(backoff._path(FORGE, backoff.BRANCH).parent.name, "branch")

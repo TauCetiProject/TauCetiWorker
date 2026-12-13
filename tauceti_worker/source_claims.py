@@ -85,7 +85,7 @@ class SourceClaims(Claims):
                 # An exception (a lease that could not even be built or run) says nothing about the
                 # forge: it frees the slot and hands any probe on without pausing.
                 outcome = "leased" if result == 0 else "none" if result in (1, None) else "failed"
-                # A settlement whose write failed keeps the slot until HOLD_S or process exit, and
+                # A slot release whose write failed keeps the slot until HOLD_S or process exit, and
                 # this process goes on to run the agent: retry now, and again when the round ends.
                 ticket.settle(outcome)
                 if not ticket.settled:

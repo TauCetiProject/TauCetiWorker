@@ -96,8 +96,6 @@ SLOTS_ENV = "TAUCETI_FORGE_LEASE_SLOTS"
 # The longest a slot or the probe stays taken without its holder settling it: engine start, the PR
 # metadata read, a lease of up to 90 s and its repository checks, with room to spare.
 HOLD_S = 300
-# A lease outcome whose write failed is retried for at most the shortest pause it could start.
-STALE_OUTCOME_S = BASE_S * (1 - JITTER)
 
 # The engine's stderr line for a lease it could not take (TauCetiReview runner/cli.py `coordinate`).
 CLAIM_UNAVAILABLE = "review source claim unavailable"
@@ -322,15 +320,13 @@ class Ticket:
     probe: bool
     kind: str = REVIEW
     _settled: bool = False
-    _recorded: bool = False  # the outcome's pause update is written
+    _recorded: bool = False  # the outcome's pause update was tried (once)
     _freed: bool = False  # the slot (and any probe) is freed
-    _outcome: str | None = None  # the first outcome given, which every retry records
-    _observed: float = 0.0  # when that outcome was seen
     _guard: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False)
 
     @property
     def settled(self) -> bool:
-        """Whether the outcome is recorded and the slot (and any probe) freed."""
+        """Whether the slot (and any probe) is freed; the outcome was recorded, or dropped, before."""
         return self._settled
 
     def settle(self, outcome: str, *, now: float | None = None) -> float:
@@ -338,32 +334,28 @@ class Ticket:
         a peer held it, the engine stopped first, or the outcome is unknown). Records the outcome,
         then frees the slot and, for a probe, hands the probe on. Returns the pause a failure set.
 
-        The two writes are tracked apart: a pause update that fails still frees the slot, so a
-        finished attempt never keeps it, and a later call (the watcher's exit, the round's cleanup)
-        retries whichever write failed. The ticket counts as settled once both succeeded; the
-        outcome's own write is idempotent. A retry records the first outcome as of when it was seen,
-        and drops it once it is older than the shortest pause (STALE_OUTCOME_S): by then a pause it
-        would have started is over, and later leases know more about the forge than it does."""
+        The two writes are apart: the outcome's pause update is tried once, under the lock, and one
+        that cannot be written is dropped, as an unwritable record reads as "not paused" (the next
+        lease outcome writes the record afresh, and a probe whose success was lost is simply followed
+        by another probe). Freeing the slot is tried even then, so a finished attempt never keeps
+        it, and a later call (the watcher's exit, the round's cleanup) retries it after a transient
+        error. The ticket counts as settled once the slot is freed."""
         now = time.time() if now is None else now
         with self._guard:
             if self._settled:
                 return 0.0
-            if self._outcome is None:
-                self._outcome, self._observed = outcome, now
-            outcome, seen = self._outcome, self._observed
             pause = 0.0
+            # Only the first call records the outcome: a retry would date it later than it was seen.
+            record_outcome, self._recorded = not self._recorded, True
             try:
                 with _locked(self.forge, self.kind) as path:
-                    if not self._recorded and now - seen >= STALE_OUTCOME_S:
-                        self._recorded = True  # too old to record; see above
-                    if not self._recorded:
+                    if record_outcome:
                         try:
-                            record = _read(path, seen)
+                            record = _read(path, now)
                             if outcome == "leased":
-                                _succeed(path, record, self.launched, seen)
+                                _succeed(path, record, self.launched, now)
                             elif outcome == "failed":
-                                pause = max(_fail(path, record, self.launched, seen) - (now - seen), 0.0)
-                            self._recorded = True
+                                pause = _fail(path, record, self.launched, now)
                         except OSError:
                             pass
                     if not self._freed:
@@ -376,7 +368,7 @@ class Ticket:
                         self._freed = True
             except OSError:
                 return pause
-            self._settled = self._recorded and self._freed
+            self._settled = self._freed
             return pause
 
 
