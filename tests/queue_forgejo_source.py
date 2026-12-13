@@ -503,6 +503,12 @@ class NativeSource(unittest.TestCase):
         # A bounded read that never reaches `since` says so, so the caller lists in full.
         items, _, complete = self.source.list_recent_pull_requests("team/Math", since=0, page_size=2, max_pages=1)
         self.assertFalse(complete)
+        # By default each page asks for 20 PRs, up to 200 in all: Forgejo renders each with git work.
+        pages = {n: [row(100 - n, "2026-11-19T04:10:00Z")] for n in range(1, 20)}
+        paths.clear()
+        items, _, complete = self.source.list_recent_pull_requests("team/Math", since=0)
+        self.assertEqual((len(items), complete), (10, False))
+        self.assertTrue(all("&limit=20&" in path for path in paths), paths)
 
     def test_comment_feed_reads_edits_by_update_time_and_names_their_prs(self):
         pages = {
@@ -567,6 +573,7 @@ class NativeSource(unittest.TestCase):
         with patch.object(self.source, "admission_snapshot", side_effect=AssertionError("deep discovery")):
             found = self.source.list_open_pull_requests("team/Math", admission=True)
         self.assertEqual([p.number for p in found], [1, 2, 3])
+        self.assertEqual(self.api.pulls.call_args.kwargs, {"state": "open", "page_size": 20})
         self.assertIn("incomplete", found[1].admission)
         self.assertEqual(
             found[0].admission["discovery_version"], self.source._discovery_version(self.source._pull(row))
