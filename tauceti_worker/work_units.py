@@ -985,21 +985,26 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
 
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
     review_pause = None  # the last pause state logged this round, so it is logged once
-    lease_backoff_logged = False  # likewise for a forge's review lease back-off
+    lease_backoff_logged = set()  # likewise for a forge's lease back-off, once per kind
 
     def lease_held(stage):
-        # A lease timeout on this forge pauses its leases host-wide, a peer may be probing the
-        # forge after a pause, and the host runs only a few lease attempts on it at once
-        # (forge_lease_backoff). Reviews and branch-writing work both lease on the forge: skip
-        # them before the claim read and fresh PR reads below, which are themselves requests to
+        # A review lease timeout on this forge pauses its reviews host-wide, a branch lease timeout
+        # pauses its branch-writing work, a peer may be probing the forge after either pause, and
+        # the host runs only a few lease attempts on it at once (forge_lease_backoff). Skip held
+        # work before the claim read and fresh PR reads below, which are themselves requests to
         # the forge. Counted as a collision, so the round goes on to other work or a short nap.
-        nonlocal lease_backoff_logged
-        if not (stage == "review" or stage in BRANCH_LEASE_STAGES) or opts.dry_run:
+        if stage == "review":
+            kind = forge_lease_backoff.REVIEW
+        elif stage in BRANCH_LEASE_STAGES:
+            kind = forge_lease_backoff.BRANCH
+        else:
             return False
-        held = (forge := _native_forge(w)) and forge_lease_backoff.blocked(forge)
-        if held and not lease_backoff_logged:
+        if opts.dry_run:
+            return False
+        held = (forge := _native_forge(w)) and forge_lease_backoff.blocked(forge, kind)
+        if held and kind not in lease_backoff_logged:
             log(f"  {stage}: {held}; selecting other work")
-            lease_backoff_logged = True
+            lease_backoff_logged.add(kind)
         return bool(held)
 
     for stage, c in cascade(

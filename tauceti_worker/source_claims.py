@@ -66,15 +66,15 @@ class SourceClaims(Claims):
         if current["head"]["repo"]["full_name"].casefold() != repository.name.casefold():
             return False
         forge = _forge_host(self.source)
-        ticket, why = forge_lease_backoff.admit(forge) if forge else (None, "")
+        ticket, why = forge_lease_backoff.admit(forge, forge_lease_backoff.BRANCH) if forge else (None, "")
         if why:
-            # The host's lease slots on this forge are busy, a peer is probing it, or its pause began
-            # since selection: no lease attempt now, and the round selects other work.
+            # The host's lease slots on this forge are busy, a peer is probing it, or its branch lease
+            # pause began since selection: no lease attempt now, and the round selects other work.
             log(f"branch #{pr}: {why}; selecting other work")
             self.lease_deferrals += 1
             return False
         if ticket and ticket.probe:
-            log(f"branch #{pr}: probing {forge} leases after a host-wide pause")
+            log(f"branch #{pr}: probing {forge} branch leases after a host-wide pause")
         result = None
         try:
             self.lease = lease(self.source, self.cfg, f"branch/{pr}")
