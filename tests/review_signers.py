@@ -49,7 +49,9 @@ class ReviewSigners(unittest.TestCase):
         with mock.patch.dict(os.environ):
             os.environ.pop("TAUCETI_SCOREBOARD_SIGNERS", None)
             with mock.patch("tauceti_tools.project.active", lambda: None):
-                self.assertEqual(github.signer_spec(), "@TauCetiProject/reviewers")
+                team, start = github._signer_setting()
+        self.assertEqual(team, "@TauCetiProject/reviewers")
+        self.assertEqual(start, 1797354000)  # 2026-12-15T17:00:00Z
 
     def test_the_wildcard_restricts_nobody(self):
         self.spec("*")
@@ -60,7 +62,7 @@ class ReviewSigners(unittest.TestCase):
     def test_an_empty_setting_is_the_project_default(self):
         self.spec("")
         with mock.patch("tauceti_tools.project.active", lambda: None):
-            self.assertEqual(github.signer_spec(), "@TauCetiProject/reviewers")
+            self.assertEqual(github._signer_setting()[0], "@TauCetiProject/reviewers")
 
     def test_a_failed_membership_read_is_no_answer_and_is_not_kept(self):
         self.spec("@TauCetiProject/reviewers")

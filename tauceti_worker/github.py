@@ -372,7 +372,8 @@ def can_push(repo: str) -> bool | None:
     return transport.shared_read(["permissions", repo], fetch, ttl=300)
 
 
-SIGNERS_DEFAULT = "@TauCetiProject/reviewers"
+# The same instant as the queue's `admission_signers` default and TauCetiReview's `signers.DEFAULT`.
+SIGNERS_DEFAULT = "@TauCetiProject/reviewers since 2026-12-15T17:00:00Z"
 
 
 # In a signer set `since:<epoch seconds>` counts every board last edited before that instant, as in

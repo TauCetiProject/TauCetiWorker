@@ -110,8 +110,9 @@ class Config:
     admission_lean_root: str = "TauCeti"
     admission_extra_files: str = ""
     # Whose scoreboards count (tauceti_queue.signers): a team on each forge, or a login list.
-    admission_signers: str = "@TauCetiProject/reviewers"
-    forgejo_admission_signers: str = "@TauCetiProject/reviewers"
+    # Tau Ceti's rule begins at this instant, the one in the workers' `SIGNERS_DEFAULT`.
+    admission_signers: str = "@TauCetiProject/reviewers since 2026-12-15T17:00:00Z"
+    forgejo_admission_signers: str = "@TauCetiProject/reviewers since 2026-12-15T17:00:00Z"
     # GitHub logins whose Mathlib bump repairs the server pushes with the App (`POST /bump-push`,
     # docs/queue/bump-push.md), comma separated. Empty turns the route off.
     bump_push_logins: str = ""
