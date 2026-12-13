@@ -72,7 +72,9 @@ class ForgejoWorkerSource(ForgejoReadSource):
         """Use an explicit writable fork, or authorized same-repository branches."""
         from tauceti_tools.forge_write import ForgejoWriter
 
-        actor = self.authenticated_actor()
+        # Live: the fork path is built from the login, which a rename changes and another user
+        # may then claim; the shared answer could be up to ACTOR_TTL old. Once per publication.
+        actor = self.authenticated_actor(live=True)
         if actor is None:
             raise Incomplete("Forgejo author identity unavailable")
         override = os.environ.get("TAUCETI_FORGEJO_FORK")

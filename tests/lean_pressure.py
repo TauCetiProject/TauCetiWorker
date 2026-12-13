@@ -30,6 +30,7 @@ class LeanPressure(unittest.TestCase):
             patch.dict(os.environ, XDG_CACHE_HOME=directory),
             patch.object(gate, "cpu_sample", return_value=(100, 20)),
             patch.object(gate, "memory", return_value=(100 * 1024**3, 90 * 1024**3)),
+            patch.object(gate, "limit_headroom", return_value=None),
             patch.object(gate.time, "sleep", side_effect=AssertionError("unconditional sleep")),
         ):
             gate.wait_for_capacity()
@@ -56,6 +57,7 @@ class LeanPressure(unittest.TestCase):
             patch.object(gate.time, "monotonic", side_effect=[100, 100.5, 103]),
             patch.object(gate, "cpu_sample", side_effect=[(100, 20), (200, 25), (700, 525)]),
             patch.object(gate, "memory", return_value=(100 * 1024**3, 90 * 1024**3)),
+            patch.object(gate, "limit_headroom", return_value=None),
             patch.object(gate.random, "uniform", return_value=2.5),
             patch.object(gate.time, "sleep") as sleep,
         ):
@@ -166,6 +168,7 @@ class LeanPressure(unittest.TestCase):
             patch.object(gate, "cpu_usage", side_effect=[95, 55, 50]),
             patch.object(gate, "memory", side_effect=[(100, 50), (100, 5), (100, 50)]),
             patch.object(gate, "memory_limit", return_value=80),
+            patch.object(gate, "limit_headroom", return_value=None),
             patch.object(gate.random, "uniform", side_effect=[2.1, 4.7]),
             patch.object(gate.time, "sleep") as sleep,
             patch.dict(os.environ, TAUCETI_LEAN_PRESSURE_DEBUG="1"),
@@ -175,6 +178,86 @@ class LeanPressure(unittest.TestCase):
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [2.1, 4.7])
         self.assertIn("waiting", stderr.getvalue())
         self.assertIn("starting Lean", stderr.getvalue())
+
+    def test_waits_while_the_slice_is_near_its_memory_high_despite_free_host_memory(self):
+        # The fleet controller held the repair slice's memory.high a few GiB above its use while the
+        # host had room: Lean must wait for the limit to rise or use to fall, not throttle the slice.
+        gib = 1024**3
+        with (
+            patch.object(gate, "cpu_usage", return_value=10),
+            patch.object(gate, "memory", return_value=(128 * gib, 100 * gib)),
+            patch.object(gate, "limit_headroom", side_effect=[gib, gib // 2, 3 * gib]),
+            patch.object(gate.random, "uniform", side_effect=[1.5, 3.5]),
+            patch.object(gate, "pause", wraps=gate.pause) as pause,
+            patch.object(gate.time, "sleep") as sleep,
+            patch.dict(os.environ, TAUCETI_LEAN_PRESSURE_DEBUG="1"),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            gate.wait_for_capacity()
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1.5, 3.5])
+        self.assertEqual([c.args[1] for c in pause.call_args_list], ["ram", "ram"])
+        self.assertIn("cgroup headroom 1.0 GiB", stderr.getvalue())
+        # A limit far above use, or none at all, never delays a compiler.
+        for headroom in (None, 60 * gib, gate.LIMIT_HEADROOM_BYTES):
+            with (
+                patch.object(gate, "cpu_usage", return_value=10),
+                patch.object(gate, "memory", return_value=(128 * gib, 100 * gib)),
+                patch.object(gate, "limit_headroom", return_value=headroom),
+                patch.object(gate.time, "sleep", side_effect=AssertionError("waited")),
+            ):
+                gate.wait_for_capacity()
+
+    def test_limit_headroom_reads_the_nearest_ancestor_high_or_max(self):
+        gib = 1024**3
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc = root / "proc"
+            (proc / "self").mkdir(parents=True)
+            (proc / "meminfo").write_text("MemTotal: 134217728 kB\nMemAvailable: 100663296 kB\n")
+            (proc / "self/cgroup").write_text("0::/tauceti.slice/repair.slice/worker.service\n")
+            cg = root / "sys/fs/cgroup"
+            for name, high, current, file in (
+                ("tauceti.slice", "max", 90, 10),
+                ("tauceti.slice/repair.slice", 6 * gib, 5 * gib, 2 * gib),
+                ("tauceti.slice/repair.slice/worker.service", None, 2 * gib, 0),
+            ):
+                group = cg / name
+                group.mkdir(parents=True)
+                if high is not None:
+                    (group / "memory.high").write_text(f"{high}\n")
+                (group / "memory.max").write_text("max\n")
+                (group / "memory.current").write_text(f"{current}\n")
+                (group / "memory.stat").write_text(f"file {file}\nshmem 0\nfile_dirty {gib // 2}\n")
+            slice_ = cg / "tauceti.slice/repair.slice"
+
+            def headroom():
+                with patch.object(gate, "Path", side_effect=lambda path: root / str(path).lstrip("/")):
+                    return gate.limit_headroom()
+
+            # 6 GiB high, 5 GiB charged of which 1.5 GiB is clean cache: 2.5 GiB left.
+            self.assertEqual(headroom(), int(2.5 * gib))
+            # memory.high leaves the hard-limit capacity figure alone.
+            with patch.object(gate, "Path", side_effect=lambda path: root / str(path).lstrip("/")):
+                self.assertEqual(gate.memory(), (128 * gib, 96 * gib))
+            (slice_ / "memory.max").write_text(f"{5 * gib}\n")
+            self.assertEqual(headroom(), int(1.5 * gib), "a lower memory.max is nearer")
+            (slice_ / "memory.max").write_text("max\n")
+            (slice_ / "memory.stat").write_text("garbage\n")
+            self.assertEqual(headroom(), gib, "unreadable memory.stat: all charged memory counts")
+            (slice_ / "memory.stat").unlink()
+            self.assertEqual(headroom(), gib)
+            (slice_ / "memory.current").unlink()
+            self.assertIsNone(headroom(), "no memory.current: no figure")
+            (slice_ / "memory.current").write_text(f"{4 * gib}\n")
+            (slice_ / "memory.high").write_text("max\n")
+            self.assertIsNone(headroom(), "max is unlimited")
+            (slice_ / "memory.high").unlink()
+            (slice_ / "memory.max").unlink()
+            self.assertIsNone(headroom(), "no limit files")
+            (proc / "self/cgroup").write_text("4:memory:/legacy\n")
+            self.assertIsNone(headroom(), "cgroup v1")
+            (proc / "self/cgroup").unlink()
+            self.assertIsNone(headroom(), "no /proc/self/cgroup")
 
     def test_probe_never_waits_and_compile_preserves_every_argument(self):
         with (

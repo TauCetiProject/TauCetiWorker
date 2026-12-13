@@ -242,10 +242,16 @@ current state must force a source read.
 
 ## Qualified actor and repository ACL reads
 
-The direct source's `authenticated_actor()` reads the native authenticated user;
-`repository_access()` reads that actor and the selected repository's native user
-ACL. Both bypass cache lookup, storage and coalescing on every call. PR-content
-invalidation does not interrupt these independent identity reads. Denied, malformed, imported
+The direct source's `authenticated_actor()` reads the native authenticated user.
+A token belongs to one user for its life and Forgejo never reuses a user ID, so a
+successful answer is shared by every process on the host for `ACTOR_TTL` (600 s),
+keyed by a hash of the origin and token: another or rotated token reads for itself,
+failures are never stored and a malformed stored entry is read again live. Its
+display login can be up to that old; `authenticated_actor(live=True)` reads afresh
+for a caller that acts on the login, such as the fork lookup. `repository_access()`
+reads that actor and the selected repository's native user ACL, bypassing cache
+lookup, storage and coalescing on every call. PR-content invalidation does not
+interrupt these independent identity reads. Denied, malformed, imported
 or missing identities remain unavailable and never fall back to a GitHub account.
 Only the native ID and display login are retained from the user profile.
 Token-based actor reads require `read:user`; repository ACL reads also require
@@ -316,11 +322,22 @@ moves no update time, such as mergeability after `main` moves, within one pass o
 pages (about 26 refreshes); at the end of a pass, PRs the issue index no longer lists as
 open are dropped. A refresh reads about four pages where a full listing reads 27.
 
+A busy Forgejo can take more than 30 seconds, the client's default, to render one 50-PR page
+of the pull listing, so the open-PR listing's pull requests may take 120 seconds each (its
+issue index reads keep 30), and one listing or refresh, retries and any full listing after a
+failed refresh included, ends after 40 minutes: enough for a full listing of 1,300 PRs at a
+minute a page. Only the refreshing worker waits that long. A survey waits at most 60 seconds
+for another worker's refresh; past that it uses the last good listing for discovery (not for
+authoring) or, without one, waits a round. After a refresh fails, or its process dies before
+finishing, no worker or agent on the host starts another for two and a half to five minutes,
+the length chosen at random by the failing refresh so hosts do not retry in step.
+
 A round's agent answers `gh pr list --json ...` from the same shared listing when it asks
-for open PRs and only fields the listing holds. Other states (or other fields) come from
-the issue index, which Forgejo serves without per-PR git work; there `merged` includes PRs
-the queue landed (closed under the `[Merged by Bors] - ` prefix), and `closed` excludes
-them. Filters such as `--author` or `--label`, other fields and table output still go
+for open PRs and only fields the listing holds, plus `url`, which follows from the number
+(answered only while the shared listing is current, so a bounded request never refreshes it).
+Other states (or other fields) come from the issue index, which Forgejo serves without per-PR
+git work; there `merged` includes PRs the queue landed (closed under the `[Merged by Bors] - `
+prefix), and `closed` excludes them. Filters such as `--author` or `--label`, other fields and table output still go
 through the native pull listing.
 
 Native `build` statuses are excluded from source survey CI classification. Native
@@ -762,9 +779,14 @@ names and CI's `refs/heads/tauceti-ci/` names. The former map to remote branches
 `refs/heads/tauceti-ci/queue/`; fetch maps back into the original local names.
 This lets Forgejo's ordinary branch rules protect every remote retained ref.
 A frozen request's source identity, candidate tree, base ancestry and commit
-objects are checked before retention. CI refs for one immutable request share a
-bounded API lookup. Other queue refs use exact-name lookups, so a batch spanning
-many inputs never scans the growing retained namespace.
+objects are checked before retention. Remote ref tips are read with one
+`git ls-remote` of the exact names (with `--heads` when they are all branches), using
+the source bearer and the Git transport timeout (120 s by default). Forgejo's refs API
+took 22 to 59 s to list TauCeti's refs on 11 Dec 2026 and `ls-remote` 15 to 31 s, both
+whatever the number of refs asked for, so one read serves a whole batch. The read
+touches only the remote and runs outside the source lock, so a fetch made under the
+controller lock does not wait behind it; identity checks bracket it, and absent-ref
+push leases cover a ref created between the read and a push.
 Configure a `tauceti-ci/**` branch-protection rule that permits the dedicated controller to create refs and refuses contributor writes;
 GitHub builds receive a source read credential. The real-server fixture exercises
 this rule, including a contributor's attempted replacement of a retained ref.

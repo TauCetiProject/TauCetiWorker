@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -391,6 +393,27 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(s["interrupted_unfinished"], 1)
         self.assertEqual(s["running"], 0)
 
+    def test_a_target_list_with_no_eligible_item_has_its_own_outcome(self):
+        from tauceti_worker.config import NoEligibleTarget, NoProgress, SourceUnavailable
+
+        rounds = {}
+        for name, exc in (
+            ("none", NoEligibleTarget("the target list offers nothing to author")),
+            ("plain", NoProgress("none of the 8 eligible target(s) tried this round can be taken")),
+            ("read", SourceUnavailable("open pull requests are unavailable")),
+        ):
+            r = a.Round("worker")
+            r.select("roadmap")
+            r.finish(exc)
+            rounds[name] = r.id
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            outcome = {
+                name: db.execute("SELECT outcome FROM rounds WHERE id=?", (rid,)).fetchone()[0]
+                for name, rid in rounds.items()
+            }
+        self.assertEqual(outcome, {"none": "no-eligible-target", "plain": "no-progress", "read": "failed"})
+
     def test_live_round_kind_follows_its_latest_selection(self):
         def kind(rid):
             with contextlib.closing(a._connect()) as db, db:
@@ -665,6 +688,61 @@ class ActivityTests(unittest.TestCase):
                 self.assertEqual([p for p in requests if p.startswith("/pulls/")], [])
                 self.assertIn("since=", requests[0])
 
+    def test_an_interrupted_forgejo_backfill_resumes_at_its_page(self):
+        from tauceti_worker import activity_forgejo
+
+        machine = "11e2756f00000000"
+        config = Path(self.tmp.name) / "workers.toml"
+        config.write_text('version = 1\n[[workers]]\nid = "w"\nforgejo = true\nnew_pr_forge = "forgejo"\n')
+        pages = {
+            p: [
+                dict(number=10 * p + i, state="open", title="t", closed_at=None, pull_request=dict(merged=False))
+                for i in range(2)
+            ]
+            for p in (1, 2, 3, 4)
+        }
+        requests, failing = [], {3}
+
+        def get(repo, path):
+            requests.append(path)
+            if path.startswith("/issues"):
+                page = int(path.rsplit("page=", 1)[1].split("&")[0])
+                if page in failing:
+                    failing.discard(page)
+                    raise OSError("slow page")
+                return pages.get(page, [])
+            number = int(path.rsplit("/", 1)[1])
+            return dict(
+                number=number, created_at="2026-12-01T00:00:00Z", head=dict(label=f"x-{number}", ref="r", sha="")
+            )
+
+        with (
+            patch.dict(os.environ, {"TAUCETI_FLEET_MACHINE_ID": machine}),
+            patch.object(activity_forgejo, "_get", side_effect=get),
+            patch.object(a, "observe", return_value=None),
+            patch.object(activity_forgejo, "measure"),
+        ):
+            a.prepare(config, now=self.now + 1)
+            listed = [p for p in requests if p.startswith("/issues")]
+            self.assertEqual(len(listed), 3)  # pages 1 and 2, then page 3 fails
+            # A failure on the overlap page (2) does not move the checkpoint back from page 3.
+            requests.clear()
+            failing.add(2)
+            a.prepare(config, now=self.now + 2)
+            self.assertEqual([p for p in requests if p.startswith("/issues")][-1][-6:], "page=2")
+            requests.clear()
+            a.prepare(config, now=self.now + 2)
+            listed = [p for p in requests if p.startswith("/issues")]
+            # Resumed one page before the failed page, not restarted at page 1.
+            self.assertTrue(listed[0].endswith("page=2"), listed)
+            self.assertFalse(any(p.endswith("page=1") for p in listed))
+            requests.clear()
+            a.prepare(config, now=self.now + 3 + activity_forgejo.INTERVAL)
+            listed = [p for p in requests if p.startswith("/issues")]
+            # The backfill completed; incremental passes start from when it began.
+            since = datetime.fromtimestamp(self.now + 1 - activity_forgejo.SLACK, UTC).isoformat()
+            self.assertIn(urllib.parse.urlencode({"since": since}), listed[0])
+
     def test_landed_forgejo_prs_record_lean_loc_and_review_passes_once(self):
         from tauceti_worker import activity_forgejo
 
@@ -917,6 +995,16 @@ class ActivityTests(unittest.TestCase):
         r = a.Round("worker")
         with patch("tauceti_worker.github_transport.blocking_event_since", return_value={"reset": self.now + 60}):
             r.finish(Die("GitHub quota wait"))
+        a.prepare(now=time.time())
+        self.assertEqual(a.cached()["summary"]["rounds"]["total"], {})
+
+    def test_transport_wait_with_no_eligible_target_is_a_wait(self):
+        from tauceti_worker.config import NoEligibleTarget
+
+        r = a.Round("worker")
+        r.select("roadmap")
+        with patch("tauceti_worker.github_transport.blocking_event_since", return_value={"reset": self.now + 60}):
+            r.finish(NoEligibleTarget("the target list offers nothing to author"))
         a.prepare(now=time.time())
         self.assertEqual(a.cached()["summary"]["rounds"]["total"], {})
 

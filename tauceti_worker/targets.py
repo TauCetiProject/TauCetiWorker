@@ -31,7 +31,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .config import Die, NoProgress, SourceUnavailable, log
+from .config import Die, NoEligibleTarget, SourceUnavailable, log
 from .survey import TARGET_MARKER_RE
 
 MARKER_RE = re.compile(r"<!--\s*tauceti-targets:v1\s*-->")
@@ -518,7 +518,7 @@ def candidates(
     outside `skip`, shuffled so that workers started together spread out, in file order within an
     area. `within`, for an umbrella (docs/umbrellas.md), keeps only those of the umbrella's areas that
     are roadmap areas now, which are then taken like all areas; `only` is the umbrella's name.
-    NoProgress, saying why, when the list offers nothing."""
+    NoEligibleTarget, saying why, when the list offers nothing."""
     pinned = within is None and only not in ("auto", "any", "")
     within = None if within is None else set(within)
 
@@ -541,7 +541,7 @@ def candidates(
     else:
         why = "no open items"
     named = only not in ("auto", "any", "")
-    raise NoProgress(f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why})")
+    raise NoEligibleTarget(f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why})")
 
 
 def render_item(targets: Targets, item: TargetItem) -> str:

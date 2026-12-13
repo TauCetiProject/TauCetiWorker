@@ -57,6 +57,7 @@ from .agents import (
     wrapper_bin,
 )
 from .config import (
+    BranchLeaseUnavailable,
     ClaimCollision,
     Config,
     Die,
@@ -87,6 +88,7 @@ from .constants import (
     MAX_FIX_ATTEMPTS,
     MAX_FIX_ROUNDS_WITHOUT_APPROVAL,
     MAX_INFRA_REFUNDS,
+    MAX_REBASE_ATTEMPTS,
     MAX_REVIEW_ERRORS,
     OPENROUTER_MODELS,
     PR_TASKS,
@@ -127,6 +129,7 @@ from .survey import (
     Candidate,
     Counters,
     PRInfo,
+    RebaseBudgetUnavailable,
     Survey,
     age_spread,
     bump_prs,
@@ -242,17 +245,29 @@ def _apply_build_affinity(w, sv, opts) -> None:
             )
 
 
-def _native_forge() -> str | None:
-    """The host name of the native forge the round is working on, None on GitHub."""
+def _native_forge(w=None) -> str | None:
+    """The host name of the native forge the round is working on, None on GitHub. With `w`, also a
+    native source whose activation is still deferred (_activate_source)."""
     from .worker_sources import current
 
     source = current()
+    if source is None:
+        source = getattr(getattr(w, "source_activation", None), "source", None)
     if source is None:
         return None
     try:
         return urlsplit(source.repository.forge.url).hostname or None
     except (AttributeError, TypeError, ValueError):
         return None
+
+
+def _activate_source(w) -> bool:
+    """Activate the round's native source if multi_source deferred it, before the first step that
+    needs it: a request to the forge, the source's Git credentials or its actor. The host-local
+    checks that turn most candidates down come before, and cost the forge nothing. True when this
+    call activated it."""
+    pending = getattr(w, "source_activation", None)
+    return pending.ensure() if pending is not None else False
 
 
 def _claim_scope(w) -> str:
@@ -413,6 +428,9 @@ class RoundOpts:
     # Review sources found unavailable this round, shared by the per-tier copies multi_source makes
     # (dataclasses.replace keeps this list), so the outage cutoff spans the whole round.
     unavailable_sources: list = dataclass_field(default_factory=list)
+    # Forges whose branch lease timed out or could not be placed this round, shared the same way, so
+    # later tiers skip their branch work (and go on to reviews) even when no pause could be recorded.
+    failed_branch_leases: set = dataclass_field(default_factory=set)
 
     @property
     def agent_name(self) -> str:
@@ -925,7 +943,12 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             for c in sv.reviewable.actionable
         )
         reviewer = ""
-        if affinity_present:
+        # A native source's publisher is its actor, which its prepared survey already read; asking
+        # review_publisher would activate a deferred source before the host-local checks below.
+        native_actor = getattr(sv, "source_actor", None) if getattr(w, "source_activation", None) else None
+        if affinity_present and native_actor is not None:
+            reviewer = native_actor.qualified_id
+        elif affinity_present:
             try:
                 reviewer = review_publisher()
             except Die as exc:
@@ -969,11 +992,42 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         # The outer round. multi_source clears it once for all of its tiers, and the unfocused
         # fallback keeps the focused attempt's count.
         unavailable_sources.clear()
+    failed_branch_leases = getattr(opts, "failed_branch_leases", None)
+    if failed_branch_leases is None:
+        failed_branch_leases = set()  # likewise
+    elif prepared_survey is None and use_fleet_focus:
+        failed_branch_leases.clear()
     from .state_repair import retry_key
 
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
     review_pause = None  # the last pause state logged this round, so it is logged once
-    lease_backoff_logged = False  # likewise for a forge's review lease back-off
+    lease_backoff_logged = set()  # likewise for a forge's lease back-off, once per kind
+
+    def lease_held(stage, c):
+        # A review lease timeout on this forge pauses its reviews host-wide, a branch lease timeout
+        # pauses its branch-writing work, a peer may be probing the forge after either pause, and
+        # the host runs only a few lease attempts on it at once (forge_lease_backoff). Skip held
+        # work before the claim read and fresh PR reads below, which are themselves requests to
+        # the forge. Counted as a collision, so the round goes on to other work or a short nap.
+        if stage == "review" and not c.close_at_review_cap:
+            kind = forge_lease_backoff.REVIEW
+        elif stage in BRANCH_LEASE_STAGES or stage == "review":
+            # Closing a PR at the review-error cap takes a branch lease, not a review lease.
+            kind = forge_lease_backoff.BRANCH
+        else:
+            return False
+        if opts.dry_run:
+            return False
+        forge = _native_forge(w)
+        if forge and kind == forge_lease_backoff.BRANCH and forge in failed_branch_leases:
+            # Also when the host's record could not be written: one failed branch lease a round.
+            return True
+        held = forge and forge_lease_backoff.blocked(forge, kind)
+        if held and kind not in lease_backoff_logged:
+            log(f"  {stage}: {held}; selecting other work")
+            lease_backoff_logged.add(kind)
+        return bool(held)
+
     for stage, c in cascade(
         sv,
         stages,
@@ -981,6 +1035,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         tier=getattr(opts, "landing_tier", None),
         review_first=os.environ.get("TAUCETI_REVIEW_FIRST") == "1",
     ):
+        # The lease a peer hint names: closing a PR at the review-error cap takes its branch lease.
+        hint_stage = "branch" if stage == "review" and getattr(c, "close_at_review_cap", False) else stage
         if not opts.dry_run and c.pr and w.counters.read(retry_key(c.pr, c.head)) > time.time():
             w.selection_changed = True
             continue
@@ -1011,24 +1067,14 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             # Each worker keeps its own review ledger, so without this every worker rediscovers it.
             # A known contest reply does not change the head and is always offered.
             continue
-        if not opts.dry_run and c.pr and peer_claims.hinted(_claim_scope(w), stage, c.pr, c.head):
+        if not opts.dry_run and c.pr and peer_claims.hinted(_claim_scope(w), hint_stage, c.pr, c.head):
             log(f"Global PR work: {stage} #{c.pr} recently found claimed by a peer — skipping before fresh PR reads")
             claim_collision = True
             declined.append((stage, c.pr))
             continue
-        if (stage == "review" or stage in BRANCH_LEASE_STAGES) and not opts.dry_run and (forge := _native_forge()):
-            # A lease timeout on this forge pauses its leases host-wide, a peer may be probing the
-            # forge after a pause, and the host runs only a few lease attempts on it at once
-            # (forge_lease_backoff). Reviews and branch-writing work both lease on the forge: skip
-            # them before the claim read and fresh PR reads below, which are themselves requests to
-            # the forge. Counted as a collision, so the round goes on to other work or a short nap.
-            held = forge_lease_backoff.blocked(forge)
-            if held:
-                if not lease_backoff_logged:
-                    log(f"  {stage}: {held}; selecting other work")
-                    lease_backoff_logged = True
-                claim_collision = True
-                continue
+        if lease_held(stage, c):
+            claim_collision = True
+            continue
         if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
             # Settle a host-wide pause before the claim read below: that read is a GitHub Git
             # request, and a paused host would otherwise make one per review candidate per round.
@@ -1042,6 +1088,11 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
                 review_pause = why
                 claim_collision = True
                 continue
+        if _activate_source(w) and lease_held(stage, c):
+            # Activating took two requests to the forge, during which a peer may have paused or
+            # filled its leases.
+            claim_collision = True
+            continue
         if stage == "review" and not opts.dry_run and _review_claimed_elsewhere(w, c):
             log(f"Global PR work: review #{c.pr} claimed by a peer — skipping before fresh PR reads")
             claim_collision = True
@@ -1099,10 +1150,19 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             w.selection_changed = True
             declined.append((stage, c.pr))
             continue
+        except BranchLeaseUnavailable as error:
+            # The branch lease pause (and the PR's peer hint) is recorded; it says nothing about the
+            # forge's reviews or about the source as a whole, so selection goes on to other work.
+            if forge := _native_forge(w):
+                failed_branch_leases.add(forge)
+            log(f"{error}; selecting other work")
+            claim_collision = True
+            declined.append((stage, c.pr))
+            continue
         collided = getattr(getattr(w, "claims", None), "collisions", 0) > collisions_before
         if rc is None and not opts.dry_run and (collided or w.review_claimed_by_peer):
             # Spare every other worker on the host the fresh reads that found this collision.
-            peer_claims.note(_claim_scope(w), stage, c.pr, c.head)
+            peer_claims.note(_claim_scope(w), hint_stage, c.pr, c.head)
         deferred = getattr(getattr(w, "claims", None), "lease_deferrals", 0) > deferrals_before
         claim_collision |= collided or deferred or getattr(w, "review_lease_deferred", False)
         if rc is not None:
@@ -1134,6 +1194,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         # An umbrella round authors in its drawn member; under a target list the list chooses.
         umbrella = getattr(sv, "umbrella", None)
         area = umbrella.area if umbrella is not None and umbrella.area else sv.roadmap_only
+        _activate_source(w)
         rc = dispatch("roadmap", w, sv, Candidate(0, "", area), opts)
         if rc is not None:
             return rc
@@ -1919,6 +1980,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     os.environ["TAUCETI_GITHUB_PHASE"] = stage
     if stage == "fix" and c.final_resolution and w.counters.read(f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS:
         return _close_spent_pr(w, sv, c, explicit=explicit)
+    if stage == "rebase" and getattr(c, "final_resolution", False):
+        return _close_spent_pr(w, sv, c, stage="rebase", explicit=explicit)
     if stage == "review" and c.close_at_review_cap:
         return _close_review_capped_pr(w, sv, c, explicit=explicit)
     profile = _effective_authoring_profile(opts) if stage != "review" else None
@@ -2169,6 +2232,7 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
 
     app_env = None
     github_started = time.time()
+    ticket = None  # the engine's lease slot on a native forge (forge_lease_backoff)
     pr, head = c.pr, c.head
     reviewers = opts.work_model
     strict_file_flags = claude_review_file_flags(reviewers)
@@ -2295,7 +2359,12 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             # discovery on the next ordinary attempt, including a changed head.
             forge = _native_forge()
             if forge and forge_lease_backoff.claim_unavailable(logf):
-                pause = forge_lease_backoff.failed(forge, github_started)
+                # A ticket that settled from this same log line recorded the failure once already;
+                # recording it again now could date it after a newer lease ended the pause.
+                if ticket is not None and ticket.outcome == "failed":
+                    pause = forge_lease_backoff.remaining(forge)
+                else:
+                    pause = forge_lease_backoff.failed(forge, github_started)
                 if pause:
                     log(
                         f"  review #{pr}: {forge} review lease unavailable; host holds its {forge} reviews for {pause:.0f}s"
@@ -2963,19 +3032,53 @@ def _adopted_authors_note(sv) -> str:
     return f", or a PR from a branch of this repository whose live author has Forgejo user ID {listed}"
 
 
-def _close_spent_pr(w, sv, c, *, explicit=False) -> int | None:
-    """Retire an owned, still-blocked head after its existing repair attempts; no model call."""
-    if w.counters.read(f"fix-{c.pr}-{c.head[:12]}") < MAX_FIX_ATTEMPTS:
+def _budget_spent(stage, w, c) -> bool:
+    if stage == "fix":
+        return w.counters.read(f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS
+    key_for = getattr(w.counters, "rebase_budget_key", None)
+    try:
+        # A verified progress checkpoint since the survey starts a new budget under a new key.
+        key = key_for(c.pr) if key_for else f"rebase-pr-{c.pr}"
+        return bool(c.rebase_budget_key) and key == c.rebase_budget_key and w.counters.read(key) >= MAX_REBASE_ATTEMPTS
+    except RebaseBudgetUnavailable:
+        return False
+
+
+def _claim_held(w, pr) -> bool:
+    held = getattr(w.claims, "held", None)
+    lost = getattr(w.claims, "lost", None)
+    return bool(held) and held[0] == f"branch/{pr}" and not (lost is not None and lost.is_set())
+
+
+def _close_spent_pr(w, sv, c, *, stage="fix", explicit=False) -> int | None:
+    """Retire an owned, still-blocked head after its existing repair or rebase attempts; no model call."""
+    if not _budget_spent(stage, w, c):
         return None
+    if stage == "rebase":
+        base = os.environ.get("TAUCETI_BASE_BRANCH", "main")
+        detail = "closing owned PR after spent rebase attempts"
+        comment = (
+            f"Closing because {MAX_REBASE_ATTEMPTS} attempts could not bring this branch up to date "
+            f"with `{base}` at head `{c.head}`. The branch is retained; a fresh attempt can start "
+            f"from current `{base}`."
+        )
+    else:
+        detail = "closing owned PR after spent repair attempts"
+        comment = (
+            f"Closing after {MAX_FIX_ATTEMPTS} repair attempts left review findings unresolved "
+            f"at head `{c.head}`. The branch is retained; a fresh attempt can address the "
+            "remaining findings using the current review rubric."
+        )
     return _close_owned_pr(
         w,
         sv,
         c,
         explicit=explicit,
-        detail="closing owned PR after spent repair attempts",
-        comment=f"Closing after {MAX_FIX_ATTEMPTS} repair attempts left review findings unresolved "
-        f"at head `{c.head}`. The branch is retained; a fresh attempt can address the "
-        "remaining findings using the current review rubric.",
+        detail=detail,
+        comment=comment,
+        stage=stage,
+        # A budget renewed during the claim or the fresh reads cancels the closure.
+        still_due=lambda: _budget_spent(stage, w, c),
     )
 
 
@@ -3026,23 +3129,37 @@ def _close_review_capped_pr(w, sv, c, *, explicit=False) -> int | None:
 
     The survey offers only the fleet's own PRs this way; anyone else's at the cap just get no more
     review rounds from this host. A close that is declined (a `keep` label, a moved head, a peer's
-    claim) is not retried for REVIEW_CAP_CLOSE_RETRY_S, so a kept PR costs one live read per window."""
-    w.counters.write(review_cap_close_key(c.pr), int(time.time() + REVIEW_CAP_CLOSE_RETRY_S))
+    claim) is not retried for REVIEW_CAP_CLOSE_RETRY_S, so a kept PR costs one live read per window.
+    A close turned away by the host's branch lease back-off (forge_lease_backoff), or whose branch
+    lease timed out, never reached the PR: it keeps the earlier retry time, so it is tried again
+    once branch leases run."""
+    key = review_cap_close_key(c.pr)
+    earlier = w.counters.read(key)
+    deferrals = getattr(w.claims, "lease_deferrals", 0)
+    # Stamped first, so a round that dies during the close still waits out the window.
+    w.counters.write(key, int(time.time() + REVIEW_CAP_CLOSE_RETRY_S))
     comment = REVIEW_CAP_COMMENT.format(errors=MAX_REVIEW_ERRORS)
     retained = read_review_failure(w.cfg.state, c.pr) or recover_review_failures(
         w.cfg.state, w.cfg.logdir, worker=w.cfg.wid, pr=c.pr, head=c.head
     )
     if diagnostic := public_review_failure(retained):
         comment += f"\n\nLatest review failures on this host:\n\n{diagnostic}"
-    rc = _close_owned_pr(
-        w,
-        sv,
-        c,
-        explicit=explicit,
-        stage="review",
-        detail=f"closing owned PR after {MAX_REVIEW_ERRORS} review errors",
-        comment=comment,
-    )
+    try:
+        rc = _close_owned_pr(
+            w,
+            sv,
+            c,
+            explicit=explicit,
+            stage="review",
+            detail=f"closing owned PR after {MAX_REVIEW_ERRORS} review errors",
+            comment=comment,
+        )
+    except BranchLeaseUnavailable:
+        w.counters.write(key, earlier)
+        raise
+    if getattr(w.claims, "lease_deferrals", 0) > deferrals:
+        w.counters.write(key, earlier)
+        return rc
     if rc != 0:
         log(f"  review #{c.pr}: {MAX_REVIEW_ERRORS} review errors; not closed, no more review rounds")
     return rc
@@ -3065,11 +3182,11 @@ def _review_cap_still_holds(w, c) -> bool:
     return True
 
 
-def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix") -> int | None:
+def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix", still_due=None) -> int | None:
     """Close an owned PR still blocked at `c.head` with `comment`, after fresh checks; no model call.
 
-    A fix-stage close first re-confirms the live review still asks for a fix; a review-stage close
-    (the review-error cap) has no verdict to re-confirm, only the live PR's state and labels."""
+    A fix- or rebase-stage close first re-confirms the stage is still actionable; a review-stage close
+    (the review-error cap) has no verdict to re-confirm, only the cap and the live PR's state and labels."""
     from .github_transport import read_context
 
     p = next((p for p in sv.open_prs if p.number == c.pr), None)
@@ -3078,14 +3195,18 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix") -> int 
     if not w.claims.begin_branch_work(c.pr, c.head, p.head_ref, p.head_owner, p.head_repo):
         return None
     try:
+        # Past the claim-outage wait, branch work proceeds unclaimed behind its push CAS; a close has none.
+        if not _claim_held(w, c.pr):
+            log(f"{stage} #{c.pr}: no confirmed branch claim; leaving the PR open")
+            return None
         with read_context(fresh=True, direct=True):
-            if stage == "fix" and not _still_actionable(
-                "fix", w, sv, replace(c, partial_history=False), explicit=explicit
-            ):
+            if stage == "review":
+                if not _review_cap_still_holds(w, c):
+                    return None
+            elif not _still_actionable(stage, w, sv, replace(c, partial_history=False), explicit=explicit):
                 return None
-            if stage == "review" and not _review_cap_still_holds(w, c):
-                return None
-            live = w.gh.pr_view(c.pr, ["state", "headRefOid", "author", "labels", "isDraft"])
+            fields = ["state", "headRefOid", "author", "labels", "isDraft"]
+            live = w.gh.pr_view(c.pr, [*fields, "mergeable"] if stage == "rebase" else fields)
             if (
                 not live
                 or live.get("state") != "OPEN"
@@ -3096,6 +3217,15 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix") -> int 
                 or {str(label.get("name", "")).lower() for label in live.get("labels", [])}
                 & {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}
             ):
+                return None
+            if stage == "rebase":
+                resolver = getattr(type(w.gh), "resolve_mergeability", None)
+                if live.get("mergeable") == "UNKNOWN" and resolver is not None:
+                    live["mergeable"] = resolver(w.gh, w.cfg.state, c.pr, c.head)
+                # A mergeable head with a requested integration repair is a handoff, never closed here.
+                if live.get("mergeable") != "CONFLICTING":
+                    return None
+            if (still_due is not None and not still_due()) or not _claim_held(w, c.pr):
                 return None
             from .activity import select
 

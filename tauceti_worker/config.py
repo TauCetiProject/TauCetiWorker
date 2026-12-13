@@ -470,6 +470,12 @@ class ClaimCollision(NoProgress):
     """Available candidates were claimed by peers; reselect without failure backoff."""
 
 
+class NoEligibleTarget(NoProgress):
+    """A target list, read under its live statuses, has no item this worker may take: every open
+    item waits on needs or lies outside the round's areas, or none is open. Not raised for a failed
+    pull-request read or for candidates passed over within the bounded scan."""
+
+
 class ReviewSourceUnavailable(NoProgress):
     """A selected review's source could not be prepared before inference; other PRs may still be workable."""
 
@@ -500,6 +506,12 @@ class AdmissionUnavailable(NoProgress):
 
 class SourceUnavailable(NoProgress):
     """A source dependency failed before a paid unit could start."""
+
+
+class BranchLeaseUnavailable(SourceUnavailable):
+    """A Forgejo branch lease timed out or could not be placed. It pauses the host's branch leases
+    on that forge (forge_lease_backoff) but says nothing about the source as a whole: the round goes
+    on to the forge's other work, such as reviews, rather than giving the source up."""
 
 
 class GitHubUnavailable(NoProgress):

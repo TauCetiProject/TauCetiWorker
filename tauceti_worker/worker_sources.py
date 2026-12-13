@@ -238,9 +238,19 @@ def activate(source, cfg):
         )
         claim_wrapper.chmod(0o700)
         env = scoped_git_environment(source.repository.forge, token_file=source.token_file, purpose="workspace")
+        from tauceti_tools.forge import Incomplete
+
+        from .source_identity import SourceActor
+
         profile = source.api.request("GET", "user")
-        if profile.get("id") != int(actor.principal.native_id):
+        # Commits carry the live profile's login; the shared actor answer may predate a rename.
+        try:
+            current = SourceActor.from_native(source.repository.forge, profile)
+        except (Incomplete, ValueError, TypeError, AttributeError):
+            raise SourceUnavailable("the Forgejo worker identity is unavailable") from None
+        if current.principal.native_id != actor.principal.native_id:
             raise SourceUnavailable("native commit author changed")
+        actor = current
         email = profile.get("email") or ""
         if profile.get("hide_email") or "@" not in email or any(character.isspace() for character in email):
             email = actor.login + "@noreply." + urlsplit(source.repository.forge.url).hostname
