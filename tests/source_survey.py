@@ -7,6 +7,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 import dataclasses
 import importlib
 import json
+import os
 import random
 import sys
 import tempfile
@@ -31,6 +32,14 @@ class SourceSurveys(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        # Each test's host-shared answers (the Forgejo actor among them) start empty.
+        environment = patch.dict(
+            os.environ,
+            TAUCETI_GITHUB_SHARED_DIR=str(Path(self.temporary.name) / "shared"),
+            TAUCETI_GITHUB_CACHE_BYPASS="0",
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
         self.cfg = SimpleNamespace(wid="test", state=Path(self.temporary.name))
         self.forge = Forge("forgejo", "https://git.example.org")
         self.repo = RepositoryRef(self.forge, "one/project")
@@ -210,7 +219,7 @@ class SourceSurveys(unittest.TestCase):
         self.run_survey()
         self.run_survey()
         self.assertEqual(self.api.pulls.call_count, 1)
-        self.assertEqual(self.api.request.call_count, 2, "actor must be fresh on each survey")
+        self.assertEqual(self.api.request.call_count, 1, "the credential's actor is shared across surveys")
         self.source.invalidate(1)
         self.run_survey()
         self.assertEqual(self.api.pulls.call_count, 2)

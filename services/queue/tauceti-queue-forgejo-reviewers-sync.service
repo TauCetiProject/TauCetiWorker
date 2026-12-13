@@ -1,0 +1,29 @@
+# Mirror the GitHub `@TauCetiProject/reviewers` team into the Forgejo `reviewers` team, whose
+# scoreboards count toward Forgejo admission (docs/forgejo-worker.md, "Scoreboard signers"), run
+# every ten minutes by tauceti-queue-forgejo-reviewers-sync.timer. `install-monitoring.sh` installs both.
+#
+# WARNING: never add a systemd drop-in (*.service.d/*.conf) for this unit: drop-ins silently
+# override what install-monitoring.sh installs, and the installer refuses to run while one exists.
+# If the queue's own Forgejo source account is a member of `reviewers` so as to list it (an owner of
+# the organization need not be), set TAUCETI_QUEUE_REVIEWERS_SYNC_ARGS="--keep <that login>" in
+# ~/.config/tauceti-queue/environment so that this sync does not remove it; the queue never counts it
+# as a signer (docs/queue/mixed-sources.md).
+#
+# The installer renders this file with the code paths below pointing at the unit's own release
+# directory, ~/TauCetiQueue-releases/<sha>-<time> (services/queue/release.sh). It runs origin/main
+# HEAD; running any other revision requires explicit permission from a human operator and must be
+# undone as soon as the change lands on main.
+
+[Unit]
+Description=Mirror the Tau Ceti reviewers team from GitHub to Forgejo
+Documentation=https://github.com/TauCetiProject/TauCetiWorker/blob/main/docs/forgejo-worker.md
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/TauCetiQueue
+Environment=PYTHONUNBUFFERED=1
+Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+EnvironmentFile=-%h/.config/tauceti-queue/environment
+ExecStart=%h/TauCetiQueue/.venv/bin/python -m tauceti_queue.forgejo_team_sync --github-team TauCetiProject/reviewers --team reviewers --github-user tauceti-ai-for-science --forgejo-token-file %h/.config/tauceti-queue/forgejo-team-sync-token $TAUCETI_QUEUE_REVIEWERS_SYNC_ARGS
+TimeoutStartSec=5min
+UMask=0077

@@ -1132,8 +1132,9 @@ def main(argv: list[str] | None = None) -> int:
         ("github_state_url", "TAUCETI_GITHUB_STATE_URL"),
         ("github_state_token_file", "TAUCETI_GITHUB_STATE_TOKEN_FILE"),
     ):
-        if hasattr(args, field):
-            value = getattr(args, field)
+        # `workers add` declares these with a None default (the worker definition's "unset"),
+        # unlike the SUPPRESSed process-wide flags: only an explicit value configures this process.
+        if (value := getattr(args, field, None)) is not None:
             os.environ[variable] = str(Path(value).expanduser().resolve()) if field.endswith("file") else value
     from .config import max_open_prs
 
@@ -1402,6 +1403,22 @@ def cmd_usage(args) -> int:
     return 0 if all(v.get("ok") for v in snap.values()) else 1
 
 
+def survey_json(sv, sources=None) -> dict:
+    """A survey for `status --json`, saying whether its account open-PR count and its open-PR
+    totals are complete, and how old a fallback listing behind it is. With `sources`, the
+    surveys of every selected forge, completeness covers all of them (the top-level survey);
+    without, it is this survey's own forge's (each `sources` entry)."""
+    surveys = [value for _, _, value in sources] if sources else [sv]
+    return {
+        **dataclasses.asdict(sv),
+        "open_count_complete": all(getattr(value, "open_count_complete", True) for value in surveys),
+        "open_totals_complete": all(
+            not value.github_failed and getattr(value, "open_totals_complete", True) for value in surveys
+        ),
+        "inventory_fallback_age": getattr(sv, "_inventory_fallback_age", None),
+    }
+
+
 def cmd_status(args) -> int:
     cfg = Config.resolve(getattr(args, "worker_id", None))
     gh = GitHub()
@@ -1430,12 +1447,12 @@ def cmd_status(args) -> int:
 
     if getattr(args, "json", False):
         out = {
-            "survey": dataclasses.asdict(sv),
+            "survey": survey_json(sv, sources),
             "quota": {k: dataclasses.asdict(v) for k, v in quota_snap.items()},
             "pace_curves": effective_pace_specs(),
         }
         if sources is not None:
-            out["sources"] = {name: dataclasses.asdict(value) for name, _, value in sources}
+            out["sources"] = {name: survey_json(value) for name, _, value in sources}
         print(json.dumps(out, indent=2, default=str))
         return int(all(value.github_failed for _, _, value in sources)) if sources else int(sv.github_failed)
 
@@ -2014,6 +2031,30 @@ def cmd_host_doctor(args) -> int:
     return 1 if bad else 0
 
 
+def _review_memberships(cfg: Config) -> list:
+    """Whether this worker's account signs scoreboards, for each forge the run selects: the GitHub
+    account on GitHub and the native one on Forgejo, each against its own forge's signers."""
+    from tauceti_tools.forge import ForgeError
+
+    from .github import scoreboard_membership, signer_spec
+    from .worker_sources import native_source
+
+    if signer_spec() is None:
+        return [True]
+    forges = os.environ.get("TAUCETI_WORKER_FORGES", "github")
+    answers = []
+    if forges != "forgejo":
+        answers.append(scoreboard_membership())
+    if forges != "github":
+        try:
+            answers.append(scoreboard_membership(native_source(cfg)))
+        except (Die, ForgeError, OSError, ValueError) as error:
+            why = error if isinstance(error, Die) else type(error).__name__
+            log(f"review: the Forgejo source is unavailable ({why})")
+            answers.append(None)
+    return answers
+
+
 def preflight(cfg: Config, opts: RoundOpts) -> None:
     """Fail a round early if its chosen mode can't run, rather than partway through. bubble and the
     review engine are fetched on demand, so we don't require them on PATH (only uvx + a runtime)."""
@@ -2030,7 +2071,7 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # engine and never compiles (same reason it's excluded from the fork preflight below). Excluding it
     # keeps a host-default `--only review` worker from being falsely blocked on a machine with no toolchain.
     needs_host_build = any(
-        (not _bubble(s, opts)) for s in WORK_TASKS if want(opts.only, s) and s not in ("review", "overlap-scan")
+        (not _bubble(s, opts)) for s in WORK_TASKS if s not in ("review", "overlap-scan") and want(opts.only, s)
     )
     if needs_host_build:
         from .agents import lake_cache_max_revs
@@ -2041,13 +2082,46 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
             "preflight: host authoring (the default) needs an elan/lake toolchain on PATH "
             "(bubble work rounds are refused: they would build a private Mathlib in the container)"
         )
+    from .github import UNSEEN, signer_spec
+
+    answers: list = []
+
+    def reviews():
+        """Whether Review is selected and this worker's account signs on a forge the run works on."""
+        if opts.only and "review" not in opts.only:
+            return False
+        if not answers:
+            answers.extend(_review_memberships(cfg))
+        return True in answers
+
+    if opts.only == ["review"] and not reviews():
+        if None in answers:
+            raise Die(
+                f"review: cannot read whether this worker's account is a member of {signer_spec()} (see "
+                "the log lines above). The merge queue counts only scoreboards its members post; try "
+                "again once the forge answers."
+            )
+        if UNSEEN in answers:
+            raise Die(
+                f"review: not reviewing: cannot see the reviewers team {signer_spec()} on Forgejo (the log "
+                "lines above say more): the organization lists no team of that name to this worker's "
+                "account, so its membership cannot be established. The team is listed again after a "
+                "growing wait. The merge queue counts only scoreboards its members post; author, fix and "
+                "rebase work needs no membership."
+            )
+        raise Die(
+            f"review: this worker's account is not a member of {signer_spec()} on any forge it works on "
+            "(the log lines above name each). The merge queue counts only scoreboards its members post, "
+            "so a review from it would be ignored. Reviewers join by invitation; author, fix and rebase "
+            "work needs no membership."
+        )
     # bubble (the --bubble sandbox) runs each model on untrusted PR content inside an Incus container.
     # Without Incus, bubble fails deep in the round with a terse "Incus is required but not installed";
     # catch it here with a pointer to the two ways out.
-    uses_bubble = any(_bubble(s, opts) for s in WORK_TASKS if want(opts.only, s))
+    uses_bubble = any(_bubble(s, opts) for s in WORK_TASKS if (reviews() if s == "review" else want(opts.only, s)))
     # Rounds that may push to the contributor's fork (everything except review, which only reads/comments).
     # The fork-PR preflight below is scoped to these so a `--only review` worker is never blocked by it.
-    uses_fork = any(_bubble(s, opts) for s in WORK_TASKS if want(opts.only, s) and s not in ("review", "overlap-scan"))
+    uses_fork = any(_bubble(s, opts) for s in WORK_TASKS if s not in ("review", "overlap-scan") and want(opts.only, s))
     if uses_bubble and opts.work_model == "agy" and not opts.dry_run:
         if not bubble_supports_allow_domain():
             raise Die(
