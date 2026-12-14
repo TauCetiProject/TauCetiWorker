@@ -41,6 +41,7 @@ from .agents import (
     host_agent_argv,
     local_verification,
     note_codex_round_rejection,
+    pi_executable,
     prepare_checkout,
     quality_scope,
     resolve_authoring_profile,
@@ -401,7 +402,7 @@ def round_stages(opts):
 @dataclass
 class RoundOpts:
     only: list[str]
-    agent: str  # auto|codex|claude|kiro|deepseek|minimax (the requested dial)
+    agent: str  # the requested agent, possibly auto
     work_model: str  # the concrete model to run, or 'auto' for dry-run
     sandbox_host: bool  # True = run on the host (the default); False = --bubble (use the sandbox)
     dry_run: bool
@@ -1509,6 +1510,8 @@ def _host_agent_binary(stage: str, model: str) -> str | None:
         if model in OPENROUTER_MODELS:
             return "pi"
         return {"codex": "codex", "claude": "claude", "agy": "agy", "kiro": "kiro-cli"}.get(model)
+    if model == "pi":
+        return pi_executable()
     argv, _ = host_agent_argv("", model)
     return argv[0] if argv else None
 
@@ -2094,6 +2097,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         profile = _effective_authoring_profile(opts)
         effort = profile.effort or "none"
         detail = f"provider={profile.provider}, model={profile.model}, effort={effort}, sandbox={where}"
+        if profile.inference_provider:
+            detail += f", inference_provider={profile.inference_provider}"
     log(f"→ {stage.upper()}: {what}   [{detail}]")
     from .activity import select
 
