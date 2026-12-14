@@ -86,6 +86,15 @@ def process_identity(pid):
         return None
 
 
+def _preparation_timeout(exc):
+    """A BuildCacheUnavailable whose preparation command timed out, and nothing else."""
+    if getattr(exc, "timed_out", False) is not True:
+        return False
+    from .agents import BuildCacheUnavailable
+
+    return isinstance(exc, BuildCacheUnavailable)
+
+
 class Round:
     def __init__(self, worker):
         global _round
@@ -138,9 +147,11 @@ class Round:
             os.environ.pop("TAUCETI_ACTIVITY_ROUND_ID", None)
         code = getattr(exc, "code", None) if exc is not None else self.rc
         if exc is not None and code is None:
-            # NoProgress is intentionally separate from execution failures.
+            # NoProgress is intentionally separate from execution failures. A pre-agent preparation
+            # command that timed out (BuildCacheUnavailable.timed_out, for example shared Mathlib's
+            # `lake env lean --version`) is a deferral: no agent ran, so it is no progress.
             outcome = {"NoProgress": "no-progress", "NoEligibleTarget": "no-eligible-target"}.get(
-                type(exc).__name__, "failed"
+                type(exc).__name__, "no-progress" if _preparation_timeout(exc) else "failed"
             )
         else:
             outcome = (
