@@ -194,6 +194,23 @@ def _pi_text(content: Any) -> str:
     )
 
 
+def _pi_thinking_preview(content: Any) -> str:
+    """Bound the visible thinking for one completed assistant message."""
+    if not isinstance(content, list):
+        return ""
+    text = "\n".join(
+        block["thinking"]
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == "thinking"
+        and not block.get("redacted")
+        and isinstance(block.get("thinking"), str)
+    ).strip()
+    if len(text) <= 200:
+        return text
+    return f"{text[:90]}\n...\n{text[-90:]}"
+
+
 def _pi_tool_args(value: Any) -> Any:
     """Keep tool arguments readable while omitting opaque Pi content blocks and signatures."""
     if isinstance(value, list):
@@ -441,11 +458,15 @@ class AgentTranscriptRenderer:
                     self.usage[target] = self.usage.get(target, 0) + count
             self.saw_work |= type(usage.get("output")) is int and usage["output"] > 0
         rendered = ""
-        text = _pi_text(message.get("content"))
+        content = message.get("content")
+        if thinking := _pi_thinking_preview(content):
+            self.saw_work = True
+            rendered = _section("thinking preview", thinking)
+        text = _pi_text(content)
         if text.strip():
             self.saw_work = True
             self._last_assistant = _utf8_head_tail(text, TOOL_RESULT_LIMIT)
-            rendered = _section("assistant", self._last_assistant)
+            rendered += _section("assistant", self._last_assistant)
         if error := _pi_message_error(message):
             self.terminal_failure_text = error
             self.terminal_failure_final = False

@@ -402,7 +402,9 @@ assistant = {
     "role": "assistant",
     "stopReason": "toolUse",
     "content": [
-        {"type": "thinking", "thinking": "private thinking", "thinkingSignature": "opaque signature"},
+        {"type": "thinking", "thinking": "Check the lemma's imports.", "thinkingSignature": "opaque signature"},
+        {"type": "thinking", "thinking": "redacted thinking", "redacted": True},
+        {"type": "redacted_thinking", "thinking": "private provider payload"},
         {"type": "text", "text": "I will check the lemma π.", "textSignature": "opaque signature"},
         {"type": "image", "data": "base64 image"},
     ],
@@ -418,7 +420,7 @@ pi_events = [
     {"type": "message_update", "assistantMessageEvent": {"type": "thinking_start"}},
     {
         "type": "message_update",
-        "assistantMessageEvent": {"type": "thinking_delta", "delta": "private thinking"},
+        "assistantMessageEvent": {"type": "thinking_delta", "delta": "unconfirmed thinking delta"},
         "usage": assistant["usage"],
     },
     {"type": "message_end", "message": assistant},
@@ -455,6 +457,10 @@ check(
     all(pi_out.count(item) == 1 for item in ("I will check the lemma π.", "Build succeeded", "Second turn")),
 )
 check(
+    "Pi renders visible thinking once, from the completed assistant message",
+    "[thinking preview]\nCheck the lemma's imports.\n[assistant]" in pi_out and pi_out.count("[thinking preview]") == 1,
+)
+check(
     "Pi shows interleaved tools and their results",
     all(item in pi_out for item in ("[tool] bash\n$ lake build", "Lemma.lean", "[output: edit failed]\nedit rejected")),
 )
@@ -463,7 +469,9 @@ check(
     not any(
         item in pi_out
         for item in (
-            "private thinking",
+            "unconfirmed thinking delta",
+            "redacted thinking",
+            "private provider payload",
             "opaque signature",
             "base64 image",
             "original user prompt",
@@ -472,6 +480,33 @@ check(
             "private compaction summary",
         )
     ),
+)
+
+
+def pi_thinking(*blocks):
+    return event(pi, {"type": "message_end", "message": {"role": "assistant", "content": list(blocks)}})
+
+
+check(
+    "Pi preserves all 200 Unicode characters of short thinking",
+    pi_thinking({"type": "thinking", "thinking": "証" * 200}) == "[thinking preview]\n" + "証" * 200 + "\n",
+)
+check(
+    "Pi keeps 90 Unicode characters at either end across multiple thinking blocks",
+    pi_thinking(
+        {"type": "thinking", "thinking": "証" * 90 + "middle" * 4},
+        {"type": "thinking", "thinking": "🦉" * 90},
+    )
+    == "[thinking preview]\n" + "証" * 90 + "\n...\n" + "🦉" * 90 + "\n",
+)
+check(
+    "Pi skips empty, malformed, and signature-only thinking blocks",
+    pi_thinking(
+        {"type": "thinking", "thinking": " \t"},
+        {"type": "thinking", "thinking": ["unexpected"]},
+        {"type": "thinking", "thinkingSignature": "opaque signature"},
+    )
+    == "",
 )
 check(
     "Pi records only completed assistant usage",

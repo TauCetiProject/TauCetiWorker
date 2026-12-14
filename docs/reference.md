@@ -199,8 +199,10 @@ into Pi's PATH. If your installer needs an explicit PATH entry, run
 the Worker.
 
 Use `--stream` to follow Pi's text, tool results, and retry status live. The
-same readable transcript goes to the round log by default. Reported token
-usage comes from completed assistant responses. Generic Pi has no subscription
+same readable transcript goes to the round log by default. Completed
+assistant messages show visible thinking in full up to 200 Unicode characters.
+Longer thinking shows the first and last 90 characters with an ellipsis.
+Reported token usage comes from completed assistant responses. Generic Pi has no subscription
 quota pacing or monetary cost accounting. GitHub pacing still applies.
 
 ## Credit usage
