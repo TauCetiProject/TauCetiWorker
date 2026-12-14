@@ -155,6 +155,8 @@ its source (`default`, `file`, `env:VARIABLE`, `hostname`) and the problems that
 | `admission_lean_root` | `TauCeti` | trusted project root, converted to the allowed Lean path prefix |
 | `admission_rubrics` | the ten standard rubrics | required review rubrics, comma separated; trusted service configuration. A rubric the pinned review policy is phasing in (`PHASED_RUBRICS`) is also required, of PRs above its cutoff for their source repository: GitHub and Forgejo number their PRs separately, so each has its own |
 | `admission_extra_files` | empty | extra allowed repository paths, comma separated, beyond the configured root file, Lake pins and bibliography |
+| `admission_signers` | `@TauCetiProject/reviewers since 2026-12-15T17:00:00Z` | whose GitHub scoreboards count: an `@org/team` (the queue App needs organization Members: read) or a comma-separated login list, either optionally followed by `since <instant>` (ISO-8601 with its offset): a scoreboard last edited before that instant counts whoever posted it. The review Apps always sign. A failed listing leaves PRs pending, before the instant too; once the last listing is an hour old, approved PRs that are still waiting join no batch until the team is listed again, and none is withdrawn. When the listing changes, every PR is evaluated again, waiting approvals first, and an approval joins no batch until it has been evaluated under the new listing |
+| `forgejo_admission_signers` | `@TauCetiProject/reviewers since 2026-12-15T17:00:00Z` | the same for Forgejo scoreboards, as a Forgejo team (the queue's Forgejo source account must be allowed to list its members, as an owner of the organization or a member of the team, needs no site-administrator rights and is never counted as a signer; its token needs `read:organization`; see [mixed sources](mixed-sources.md)) and with the same optional `since` clause; `forgejo_team_sync --github-team` keeps it equal to the GitHub team |
 | `bump_push_logins` | empty | GitHub logins whose Mathlib bump repairs `POST /bump-push` pushes with the App, comma separated; empty turns the route off ([bump-push.md](bump-push.md)) |
 | `[settings] insertion_age_window` | `16` | initial runtime control (plan, "Runtime controls") |
 | `[settings] repair_concurrency` | `1` | initial runtime control |
@@ -855,21 +857,26 @@ waits while `claims` has a row for the running worker with `released_at` unset. 
 counts until the controller releases it (on its next tick), because a renewal waiting for the
 controller's lock keeps it. The worker's name (for example `repair-2@tauchonki2`) is the `TAUCETI_QUEUE_WORKER` of the
 unit's running process, read from its environment, so an environment file edited since the worker
-started does not misname it; a unit with no running process has nothing to wait for. It prints the
-claims it is waiting for, checks every 60 seconds, and waits for as long as it takes unless
-`--idle-timeout SECONDS` is given, after which it exits 3 without restarting. Anything it cannot read
-counts as busy. It waits before choosing the revision, so a long wait installs origin/main as it is
-when the wait ends. Right before the restart, without holding the releases lock, it holds new
-claims: it takes an exclusive flock on `<task root>/claim-hold.lock` (a second installer for the
-same unit waits for it) and writes a token to `claim-hold.json`. The worker probes that lock in its
-serve loop immediately before every claim; while it is taken the worker claims nothing and
-`worker.json` reports state `held` with the token in `hold`. The installer restarts only once the
-running process's `worker.json` echoes its token and the queue shows no claim, so a claim made just
-before the hold landed is waited for rather than cut off, and none can start after. A unit with no
-running process needs no confirmation: a process systemd starts meanwhile runs the installed
-release and finds the hold. The hold is lifted right after the restart and ends with the
-installer's process however it exits (including `--idle-timeout`), so a killed installer leaves
-none behind. One case stays outside it: a claim request that timed out on the worker's side but
+started does not misname it; a unit with no running process has nothing to wait for. Before
+installing anything it holds new claims on the running worker's task root: it takes an exclusive
+flock on `<task root>/claim-hold.lock` (a second installer for the same unit waits for it) and
+writes a token to `claim-hold.json`. The worker probes that lock in its serve loop immediately
+before every claim; while it is taken the worker claims nothing and `worker.json` reports state
+`held` with the token in `hold`. So a worker busy with a task finishes it and takes no other, and
+the next task goes to another worker; without the hold a worker running back-to-back prepares could
+claim the next one between two checks and never be seen idle. The installer waits until the running
+process's `worker.json` echoes its token and the queue shows no claim, so a claim made just before
+the hold landed is waited for rather than cut off. It prints what it is waiting for (at most once a
+minute while nothing changes) and waits for as long as it takes unless `--idle-timeout SECONDS` is
+given, after which it exits 3 without restarting. Anything it cannot read counts as busy. It waits
+before choosing the revision, so a long wait installs origin/main as it is when the wait ends. The
+hold lasts through the handoff (the release's copy inherits the lock and adopts the token) and the
+build and host checks; right before the restart, without holding the releases lock, it checks the
+confirmation and the queue again, placing the hold there if the first pass had no running process
+to hold (a process systemd starts meanwhile runs the installed release and finds the hold, so a
+unit with no running process needs no confirmation) or moving it if the environment file names
+another task root. The hold is lifted right after the restart and ends with the installer's process
+however it exits (including `--idle-timeout`), so a killed installer leaves none behind. One case stays outside it: a claim request that timed out on the worker's side but
 that the controller commits later is a claim no process is running, so the restart cuts off no
 work; the new process releases it (`release_stale_claims`) or it expires. A worker whose
 `worker.json` has no `claim_hold` field predates holds: the installer warns and falls back to the

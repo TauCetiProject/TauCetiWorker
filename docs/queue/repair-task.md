@@ -587,9 +587,14 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      (`TAUCETI_LEAN_SLOT_HELD`), so nested compilers never wait for each other; a lock error that is
      not contention runs Lean without a slot rather than wait.
    - While the critical preparation runs, the worker samples memory every 10 s. When it is tight
-     (under 8 GiB available, or a cgroup's `full` pressure at 40% over 10 s; systemd-oomd kills a
-     repair unit at 80% for 30 s), `limit` drops to the cap at once and `lean-jobs/fallback.json`
-     keeps every worker's builds at the cap for 3 hours. Three samples in a row missing either
+     (under 8 GiB available, a cgroup's `full` pressure over 10 s at 50%, or at 40% in three samples
+     in a row; systemd-oomd kills a repair unit when the repair slice is above 80% for 30 s), `limit`
+     drops to the cap at once and `lean-jobs/fallback.json` keeps later critical preparations at the
+     cap until 30 minutes after the last sample at 40% or tight that the fallen-back preparation's
+     watch took (a later preparation starts a boost only at under 10% pressure over a minute and
+     32 GiB available). A single sample at 40% is not
+     enough: on tauchonki2 such one-off readings ended 12 of 39 boosts (6 to 10 Dec), while each
+     oomd kill followed minutes of climbing pressure. Three samples in a row missing either
      memory figure, `critical_lean_jobs` turned off, the others' reservations unreadable, or another
      worker without a lease (one that gave it up builds unseen) narrow the
      running build the same way, without holding the others back; a lower `critical_lean_jobs` or
@@ -803,11 +808,15 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    to the agent's own session (`repair.early_lint_prompt`, with `check-findings` retargeted at them),
    and the verification starts again; at most `EARLY_LINT_HANDOFFS` (2) times per task, after which it
    runs as before. It takes the heavy-check lock but waits at most `EARLY_LINT_LOCK_WAIT_SECONDS`
-   (120) for it and stops the lint after `EARLY_LINT_TIMEOUT_SECONDS` (300; in its own closure it took
+   (120) for it and stops the lint after `EARLY_LINT_TIMEOUT_SECONDS` (600; in its own closure it took
    24 to 75 s and 10 to 14 GB on tauchonki2; with the whole library imported it needs about one
-   whole-library lint shard's memory, the two shards together peaking at 88 GB). It fails open: a busy lock, a timeout, a driver failure, no changed
+   whole-library lint shard's memory, the two shards together peaking at 88 GB, and took 39 to 83 s, but
+   on a busy host its docstring scan alone took 164 s and the earlier 300 s limit stopped task 2265's lint
+   before it reported two `simpNF` findings). It fails open: a busy lock, a timeout, a driver failure, no changed
    module, too many or any error leaves that check `unavailable` with a `reason`, and the checks run
-   exactly as without it. Each run is in the outcome's `early_lint` list, with its tip, the `lint` and
+   exactly as without it. A failed `@[nolint]` ratchet names declarations but no module; the early lint
+   hands each unaccounted application to the agent as a finding (`repair_audit.nolint_findings`) instead
+   of treating the run as unavailable (task 2282). Each run is in the outcome's `early_lint` list, with its tip, the `lint` and
    `duplicates` records (the `lint` record's `imported_all` is true when the lint said it imported every
    module), `lint_import_all`, `modules` and `neighbour_modules`, and the lint's log is
    `early-lint-env.log`. The checks' own changed-only and whole-library lints are unchanged and stay

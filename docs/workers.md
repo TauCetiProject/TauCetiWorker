@@ -131,7 +131,7 @@ rest) when no review is claimable. A few review-first workers keep approvals flo
 the queue while the rest of the pool works through long conflict rebases.
 
 Set `TAUCETI_PRIORITY_LABELS` in a worker's environment to a comma-separated list of labels
-(case-insensitive, for example `grh`) to have every worker review PRs carrying one of them before
+(case-insensitive, for example `grh`) to have every reviewer's worker review PRs carrying one of them before
 any other PR work, on either forge. On a fleet host, `tauceti-fleet workers HOST --env
 TAUCETI_PRIORITY_LABELS=grh` sets it for every worker and `--unset-env TAUCETI_PRIORITY_LABELS`
 switches it off; empty means off. Label names may contain spaces. Those reviews share the
@@ -898,6 +898,18 @@ To deploy new worker code without losing work:
 A runner still executing the previous release does not understand the
 graceful request; the manager then waits until that worker reports that it is
 sleeping between rounds, and stops it then.
+
+Workers of the old and new release share the host's records while a rolling
+deploy runs, so a change to a shared record format can take full effect only
+once every old round has ended. The Forgejo lease back-off is one: since
+reviews and branch leases (fix, rebase and other branch writes) got separate
+pauses, an old worker's branch lease timeout or success still writes the review
+pause, so it can pause or end the new workers' reviews, and old workers' branch
+work still waits out review pauses and ignores branch pauses. This is intended
+and lasts only until the old rounds exit. The lease slots and each kind's probe
+stay shared and intact throughout, and the slot limit holds with one exception:
+an old worker admits a review probe before counting the slots, so its probe
+can be one attempt over the limit when the slots are full.
 
 ## The manager, and running past logout
 

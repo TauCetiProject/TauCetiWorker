@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import random
 
@@ -11,7 +12,7 @@ from .config import Die, NoProgress, log, roadmap_only
 from .constants import AUTO_STAGES
 from .review_state import ReviewState
 from .survey import Counters, Survey, priority_note, survey
-from .worker_sources import activate, native_source, source_config
+from .worker_sources import activate, deferring, native_source, source_config
 
 
 def collect(w, opts, *, use_fleet_focus=True, display=False):
@@ -22,7 +23,6 @@ def collect(w, opts, *, use_fleet_focus=True, display=False):
     from .source_claims import SourceClaims
     from .work_units import Worker, round_scope, want
 
-    stages = [stage for stage in AUTO_STAGES if want(opts.only, stage)]
     scope, global_pick, focused_round = round_scope(w, opts, use_fleet_focus, display=display)
     scope = "auto" if scope is None else scope
     umbrella = getattr(w, "umbrella", None)
@@ -36,7 +36,7 @@ def collect(w, opts, *, use_fleet_focus=True, display=False):
                     w.rs,
                     w.counters,
                     deep=True,
-                    stages=stages,
+                    stages=[stage for stage in AUTO_STAGES if want(opts.only, stage)],
                     selected_roadmap=scope,
                     numbers=opts.prs,
                     count_all_roadmaps=global_pick or focused_round,
@@ -64,7 +64,7 @@ def collect(w, opts, *, use_fleet_focus=True, display=False):
             worker.rs,
             worker.counters,
             deep=True,
-            stages=stages,
+            stages=[stage for stage in AUTO_STAGES if want(opts.only, stage, source)],
             selected_roadmap=scope,
             numbers=opts.prs,
             count_all_roadmaps=global_pick or focused_round,
@@ -80,6 +80,23 @@ def collect(w, opts, *, use_fleet_focus=True, display=False):
             enrich_targets(worker, observation)
         observation._round_scope = (global_pick, focused_round)
     return result
+
+
+def _reviews_somewhere(w, opts):
+    """Whether Review is enabled on a forge this worker works on, each asked about its own account."""
+    import os
+
+    from .work_units import want
+
+    forges = os.environ.get("TAUCETI_WORKER_FORGES", "github")
+    if forges != "forgejo" and want(opts.only, "review"):
+        return True
+    if forges == "github":
+        return False
+    try:
+        return want(opts.only, "review", native_source(w.cfg))
+    except (Die, ForgeError, OSError, ValueError):
+        return False
 
 
 def enrich_targets(worker, observation):
@@ -138,6 +155,17 @@ def deduplicate(observations):
     github_targets = {target for pr in github for target in pr.work_targets}
     github_urls = {url for name, _, url in known if name == "github"}
     native_origins = {pr.origin_pr for pr in github if pr.origin_pr}
+    # A fallback Forgejo listing may still hold an original that has since closed; only a current
+    # listing is evidence that the GitHub copy is a duplicate.
+    current_native = {
+        url
+        for name, worker, result in observations
+        if name == "forgejo"
+        and not result.github_failed
+        and worker is not None
+        and not getattr(result, "inventory_fallback", False)
+        for url in (worker.gh.repository.pull_url(pr.number) for pr in result.open_prs)
+    }
     for name, _, result in observations:
         duplicates = set()
         for pr in result.open_prs:
@@ -153,7 +181,7 @@ def deduplicate(observations):
                 )
                 if source not in native_origins:
                     duplicates.add(pr.number)
-            if name == "github" and pr.origin_pr in {url for forge, _, url in known if forge == "forgejo"}:
+            if name == "github" and pr.origin_pr in current_native:
                 duplicates.add(pr.number)
         for stage in ("rebase", "review", "fix", "fix-ci", "bump", "lint-repair"):
             kind = result.kind(stage)
@@ -176,6 +204,38 @@ def _focus_slot(w, opts) -> bool:
     )
 
 
+class _DeferredActivation:
+    """`activate(worker.gh, worker.cfg)`, entered by the first `ensure()` and exited with the round."""
+
+    def __init__(self, worker):
+        self.worker, self.source = worker, worker.gh
+        self._stack = contextlib.ExitStack()
+        self._active = False
+
+    def ensure(self):
+        """True when this call activated the source."""
+        if self._active:
+            return False
+        self._stack.enter_context(activate(self.worker.gh, self.worker.cfg))
+        self._active = True
+        return True
+
+
+@contextlib.contextmanager
+def deferred_activation(worker):
+    """Run a native source's round with its activation deferred to work_units._activate_source."""
+    pending = _DeferredActivation(worker)
+    previous = getattr(worker, "source_activation", None)
+    worker.source_activation = pending
+    try:
+        # Review membership and the signers are per forge (github._native), so the round is this
+        # source's before it is activated.
+        with deferring(worker.gh), pending._stack:
+            yield pending
+    finally:
+        worker.source_activation = previous
+
+
 def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
     """One round across both sources. `priority_only` offers only the landing tier that leads
     everywhere (automatic bump work and priority-labelled reviews) and never authors."""
@@ -189,7 +249,9 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
     if use_fleet_focus and isinstance(getattr(opts, "unavailable_sources", None), list):
         # One outage cutoff across every source and landing tier; the unfocused fallback keeps it.
         opts.unavailable_sources.clear()
-    if use_fleet_focus and priority_labels() and want(opts.only, "review") and _focus_slot(w, opts):
+    if use_fleet_focus and isinstance(getattr(opts, "failed_branch_leases", None), set):
+        opts.failed_branch_leases.clear()
+    if use_fleet_focus and priority_labels() and _reviews_somewhere(w, opts) and _focus_slot(w, opts):
         # A focus slot's survey covers its area only, so a priority-labelled PR elsewhere would wait
         # for the other slots. Offer the leading tier across every area first, then the focus.
         try:
@@ -251,7 +313,6 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
     from .config import ClaimCollision, GitHubUnavailable, SourceUnavailable
     from .survey import LANDING_TIERS, bump_prs, landing_tier, review_first_rank
 
-    stages = [stage for stage in AUTO_STAGES if want(opts.only, stage)]
     # A review-first worker (--review-first) offers re-reviews, then first reviews, on either forge
     # before any other PR work, and falls back to the landing order below when no review is
     # claimable. Automatic bumps still come first and overlap work last.
@@ -304,7 +365,8 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
                 for keep in (waiting, {c.pr for c in result.reviewable.actionable} - waiting)
             )
         tiers = {}
-        for stage in stages:
+        # Review is offered per forge: the account this worker publishes as there must sign.
+        for stage in (stage for stage in AUTO_STAGES if want(opts.only, stage, getattr(worker, "gh", None))):
             for candidate in result.kind(stage).actionable:
                 tiers.setdefault(landing_tier(stage, candidate, bumps), []).append(stage)
         for tier, tier_stages in tiers.items():
@@ -363,7 +425,10 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
         try:
             if name == "github":
                 return ordinary_round(worker, selected, prepared_survey=result)
-            with activate(worker.gh, worker.cfg):
+            # Activated only once a candidate passes the round's own host-local checks: most native
+            # tiers end there (leases backing off, peers' claims), and activating reads the binding
+            # and the live profile from the forge for every worker of a host at once.
+            with deferred_activation(worker):
                 return ordinary_round(worker, selected, prepared_survey=result)
         except (ClaimCollision, GitHubUnavailable, SourceUnavailable, NoEligibleWork, ForgeError) as error:
             if isinstance(error, GitHubUnavailable):
@@ -408,7 +473,16 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
             selected = dataclasses.replace(opts, only=["roadmap"])
             if name == "github":
                 return ordinary_round(worker, selected, prepared_survey=result)
-            with activate(worker.gh, worker.cfg):
+            with contextlib.ExitStack() as stack:
+                try:
+                    stack.enter_context(activate(worker.gh, worker.cfg))
+                except (SourceUnavailable, ForgeError) as error:
+                    # The source's PR tiers may all have been declined on host records before
+                    # activating it, so this can be its first activation: an outage found here
+                    # leaves the fallbacks below as a failed tier would.
+                    log(f"{name}: selected work deferred ({type(error).__name__}); checking the other source")
+                    execution_failed.add(name)
+                    continue
                 return ordinary_round(worker, selected, prepared_survey=result)
     if (
         use_fleet_focus
@@ -436,10 +510,16 @@ def display_survey(cfg, gh):
     result.github_failed = all(value.github_failed for _, _, value in observations)
     result.source_states = {}
     for name, _, value in observations:
-        result.source_states[name] = "unavailable" if value.github_failed else "available"
+        fallback = getattr(value, "inventory_fallback", False)
+        result.source_states[name] = (
+            "unavailable" if value.github_failed else "stale (open-PR count unknown)" if fallback else "available"
+        )
         result.errors.extend(f"{name}: {error}" for error in value.errors)
         result.open_prs.extend(value.open_prs)
-        result._mine_open_prs.extend(value._mine_open_prs)
+        if not fallback:  # a fallback listing's count is unknown, never a tally
+            result._mine_open_prs.extend(value._mine_open_prs)
+        if not value.github_failed and not getattr(value, "open_totals_complete", True):
+            result._stale_totals = (*getattr(result, "_stale_totals", ()), name)
         result.n_open_nondraft += value.n_open_nondraft
         for stage in (
             "rebase",
@@ -473,9 +553,12 @@ def display_survey(cfg, gh):
     # The combined survey holds every surveyed forge's own PRs; the dashboard's dials rescope those
     # and keep the other forges' counts, so an unknown one stays blocked. A Fleet-focused survey
     # counts every roadmap, which its focused rows do not hold: keep those totals as they are.
+    # A surveyed forge whose own count is unknown (a fallback listing) stays unknown, as another
+    # forge's would.
+    counted = {name for name in healthy if account.get(name) is not None}
     if any(getattr(value, "_automatic_open_count", None) is not None for value in healthy.values()):
-        result._automatic_open_count = sum(account[name] for name in healthy)
-    result.count_account({name: count for name, count in account.items() if name not in healthy})
+        result._automatic_open_count = sum(account[name] for name in counted)
+    result.count_account({name: count for name, count in account.items() if name not in counted})
     result.next_auto_stage = next((stage for stage in AUTO_STAGES if result.kind(stage).actionable), None)
     if result.next_auto_stage is None and not result.roadmap_backpressure and not result.errors:
         result.next_auto_stage = "roadmap"
@@ -489,6 +572,11 @@ def publish_native_reviews(cfg, prs=()):
     source = native_source(cfg)
     cfg = source_config(cfg, source)
     if source.anonymous_discovery:
+        return False
+    # Activating reads the binding and the live profile from Forgejo. Most rounds have no
+    # review output waiting, and the fleet's rounds start together, so look locally first.
+    root = cfg.state / "review-work"
+    if not root.is_dir() or not any(not work.is_symlink() and work.is_dir() for work in root.iterdir()):
         return False
     with activate(source, cfg):
         return pending(source, cfg, numbers=prs)

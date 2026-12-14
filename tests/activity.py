@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -415,6 +417,42 @@ class ActivityTests(unittest.TestCase):
             outcome, {"none": "no-eligible-target", "plain": "no-progress", "passed": "no-progress", "read": "failed"}
         )
 
+    def test_a_pre_agent_preparation_timeout_is_no_progress(self):
+        # tauchonki, 15 Dec: shared Mathlib's `lake env lean --version` timed out before any agent
+        # started. Other preparation outages (a refused view, a broken checkout) stay failures.
+        from tauceti_worker.agents import BuildCacheUnavailable
+        from tauceti_worker.round_storage import SharedViewMismatch
+
+        rounds = {}
+        for name, exc in (
+            (
+                "timeout",
+                BuildCacheUnavailable(
+                    "shared Mathlib preparation unavailable: Command ['lake', 'env', 'lean', '--version']"
+                    " timed out after 120 seconds",
+                    timed_out=True,
+                ),
+            ),
+            ("refused", BuildCacheUnavailable("shared Mathlib preparation unavailable: Lean toolchain is unavailable")),
+            ("view", SharedViewMismatch("shared Mathlib view changed")),
+            ("crash", RuntimeError("agent session crashed")),
+            ("unrelated", type("Unrelated", (Exception,), {"timed_out": True})("an unrelated timeout")),
+        ):
+            r = a.Round("worker")
+            r.select("fix")
+            r.finish(exc)
+            rounds[name] = r.id
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            outcome = {
+                name: db.execute("SELECT outcome FROM rounds WHERE id=?", (rid,)).fetchone()[0]
+                for name, rid in rounds.items()
+            }
+        self.assertEqual(
+            outcome,
+            {"timeout": "no-progress", "refused": "failed", "view": "failed", "crash": "failed", "unrelated": "failed"},
+        )
+
     def test_live_round_kind_follows_its_latest_selection(self):
         def kind(rid):
             with contextlib.closing(a._connect()) as db, db:
@@ -688,6 +726,61 @@ class ActivityTests(unittest.TestCase):
                 a.prepare(config, now=self.now + 1 + activity_forgejo.INTERVAL)
                 self.assertEqual([p for p in requests if p.startswith("/pulls/")], [])
                 self.assertIn("since=", requests[0])
+
+    def test_an_interrupted_forgejo_backfill_resumes_at_its_page(self):
+        from tauceti_worker import activity_forgejo
+
+        machine = "11e2756f00000000"
+        config = Path(self.tmp.name) / "workers.toml"
+        config.write_text('version = 1\n[[workers]]\nid = "w"\nforgejo = true\nnew_pr_forge = "forgejo"\n')
+        pages = {
+            p: [
+                dict(number=10 * p + i, state="open", title="t", closed_at=None, pull_request=dict(merged=False))
+                for i in range(2)
+            ]
+            for p in (1, 2, 3, 4)
+        }
+        requests, failing = [], {3}
+
+        def get(repo, path):
+            requests.append(path)
+            if path.startswith("/issues"):
+                page = int(path.rsplit("page=", 1)[1].split("&")[0])
+                if page in failing:
+                    failing.discard(page)
+                    raise OSError("slow page")
+                return pages.get(page, [])
+            number = int(path.rsplit("/", 1)[1])
+            return dict(
+                number=number, created_at="2026-12-01T00:00:00Z", head=dict(label=f"x-{number}", ref="r", sha="")
+            )
+
+        with (
+            patch.dict(os.environ, {"TAUCETI_FLEET_MACHINE_ID": machine}),
+            patch.object(activity_forgejo, "_get", side_effect=get),
+            patch.object(a, "observe", return_value=None),
+            patch.object(activity_forgejo, "measure"),
+        ):
+            a.prepare(config, now=self.now + 1)
+            listed = [p for p in requests if p.startswith("/issues")]
+            self.assertEqual(len(listed), 3)  # pages 1 and 2, then page 3 fails
+            # A failure on the overlap page (2) does not move the checkpoint back from page 3.
+            requests.clear()
+            failing.add(2)
+            a.prepare(config, now=self.now + 2)
+            self.assertEqual([p for p in requests if p.startswith("/issues")][-1][-6:], "page=2")
+            requests.clear()
+            a.prepare(config, now=self.now + 2)
+            listed = [p for p in requests if p.startswith("/issues")]
+            # Resumed one page before the failed page, not restarted at page 1.
+            self.assertTrue(listed[0].endswith("page=2"), listed)
+            self.assertFalse(any(p.endswith("page=1") for p in listed))
+            requests.clear()
+            a.prepare(config, now=self.now + 3 + activity_forgejo.INTERVAL)
+            listed = [p for p in requests if p.startswith("/issues")]
+            # The backfill completed; incremental passes start from when it began.
+            since = datetime.fromtimestamp(self.now + 1 - activity_forgejo.SLACK, UTC).isoformat()
+            self.assertIn(urllib.parse.urlencode({"since": since}), listed[0])
 
     def test_landed_forgejo_prs_record_lean_loc_and_review_passes_once(self):
         from tauceti_worker import activity_forgejo
