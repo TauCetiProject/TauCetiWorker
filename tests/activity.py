@@ -433,6 +433,7 @@ class ActivityTests(unittest.TestCase):
             ("refused", BuildCacheUnavailable("shared Mathlib preparation unavailable: Lean toolchain is unavailable")),
             ("view", SharedViewMismatch("shared Mathlib view changed")),
             ("crash", RuntimeError("agent session crashed")),
+            ("unrelated", type("Unrelated", (Exception,), {"timed_out": True})("an unrelated timeout")),
         ):
             r = a.Round("worker")
             r.select("fix")
@@ -444,7 +445,10 @@ class ActivityTests(unittest.TestCase):
                 name: db.execute("SELECT outcome FROM rounds WHERE id=?", (rid,)).fetchone()[0]
                 for name, rid in rounds.items()
             }
-        self.assertEqual(outcome, {"timeout": "no-progress", "refused": "failed", "view": "failed", "crash": "failed"})
+        self.assertEqual(
+            outcome,
+            {"timeout": "no-progress", "refused": "failed", "view": "failed", "crash": "failed", "unrelated": "failed"},
+        )
 
     def test_live_round_kind_follows_its_latest_selection(self):
         def kind(rid):
