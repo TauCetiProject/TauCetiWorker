@@ -198,6 +198,11 @@ into Pi's PATH. If your installer needs an explicit PATH entry, run
 `export PATH="$HOME/.local/share/pi-node/current/bin:$PATH"` before starting
 the Worker.
 
+Use `--stream` to follow Pi's text, tool results, and retry status live. The
+same readable transcript goes to the round log by default. Reported token
+usage comes from completed assistant responses. Generic Pi has no subscription
+quota pacing or monetary cost accounting. GitHub pacing still applies.
+
 ## Credit usage
 
 `tauceti usage [--provider kiro|openrouter] [--json]` is a prompt-free,

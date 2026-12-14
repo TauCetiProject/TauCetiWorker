@@ -642,6 +642,8 @@ CLI flags override their corresponding environment variables. Pi works in
 one-shot and loop mode on the host, with the worker's GitHub credentials and
 network access. Use an explicit `--only` from `roadmap,fix,fix-ci,rebase,bump,lint-repair`.
 Pi selection is available through `work`. See [Pi configuration and isolated homes](docs/reference.md#generic-pi-authoring).
+Add `--stream` to watch Pi's assistant messages, tool activity and errors as
+the round runs.
 
 ### Credit telemetry
 

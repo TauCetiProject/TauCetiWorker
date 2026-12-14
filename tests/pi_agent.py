@@ -4,17 +4,23 @@
 import _isolated_state
 
 # isort: split
+import contextlib
+import io
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from tauceti_worker import agents, cli, loop, work_units
+from tauceti_worker import agents, cli, fleet_capacity, loop, work_units
 from tauceti_worker.config import Die
 from tauceti_worker.constants import PI_TASKS, PI_THINKING_LEVELS
 from tauceti_worker.worker_manager import WorkersError, WorkerSpec
@@ -209,9 +215,152 @@ def loop_handoff():
         assert tail[tail.index("--only") + 1] == "fix,roadmap"
 
 
+FAKE_PI = """\
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+assert sys.argv[1:9] == [
+    "--mode", "json", "--provider", "fixture-provider", "--model", "fixture-model", "--thinking", "low",
+]
+mode = os.environ["PI_FIXTURE_MODE"]
+if mode == "startup-error":
+    print("/usr/bin/env: node: No such file or directory", file=sys.stderr)
+    sys.exit(127)
+
+def emit(kind, **fields):
+    print(json.dumps({"type": kind, **fields}, ensure_ascii=False), flush=True)
+
+emit("session", id="fake-session")
+if mode in {"live", "cancel"}:
+    assert sys.argv[9:] == []
+    Path("received-prompt").write_bytes(sys.stdin.buffer.read())
+    Path("pid").write_text(str(os.getpid()))
+    emit("tool_execution_start", toolCallId="bash1", toolName="bash", args={"command": "lake build"})
+    deadline = time.monotonic() + 15
+    while not Path("continue").exists():
+        if time.monotonic() > deadline:
+            sys.exit(99)
+        time.sleep(0.01)
+    emit("tool_execution_end", toolCallId="bash1", result={"content": [{"type": "text", "text": "Built π."}]})
+else:
+    assert sys.argv[9:] == ["--", "-short prompt"]
+
+if mode in {"error", "nonzero"}:
+    emit("message_end", message={"role": "assistant", "stopReason": "error", "errorMessage": "401 Unauthorized"})
+    emit("agent_end")
+    sys.exit(17 if mode == "nonzero" else 0)
+if mode == "retry":
+    emit("message_end", message={"role": "assistant", "stopReason": "error", "errorMessage": "529 Overloaded"})
+    emit("agent_end", willRetry=True)
+    emit("auto_retry_start", attempt=1)
+    emit("auto_retry_end", success=True)
+emit("message_end", message={"role": "assistant", "content": "Finished.", "usage": {"output": 7}})
+emit("agent_settled")
+"""
+
+
+def supervised_pi(root):
+    pi = root / "bin/pi"
+    pi.parent.mkdir()
+    pi.write_text(f"#!{sys.executable}\n" + FAKE_PI, encoding="utf-8")
+    pi.chmod(0o700)
+    env = {
+        **_isolated_state.settings(root),
+        **PROFILE_ENV,
+        "HOME": str(root / "home"),
+        "PATH": str(pi.parent),
+        "TAUCETI_ROUND_PRIVATE_BYTES": "off",
+    }
+    profile = agents.resolve_authoring_profile(
+        "pi", cli_provider="fixture-provider", cli_model="fixture-model", cli_effort="low"
+    )
+    prompt = "证明 π and 🦉\n" * 12000
+
+    def run(mode, *, cancel_event=None, stream=False):
+        work = root / mode
+        with patch.dict(os.environ, {"PI_FIXTURE_MODE": mode, **({"TAUCETI_STREAM": "1"} if stream else {})}):
+            return agents.run_agent_host(
+                work,
+                prompt if mode in {"live", "cancel"} else "-short prompt",
+                profile,
+                work,
+                cancel_event=cancel_event,
+                cache_note=False,
+                host_caches=False,
+            )
+
+    def wait_for_tool(work, future):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            assert not future.done(), "agent exited before live tool output"
+            for log in work.glob("agent-pi-*.log"):
+                if "$ lake build" in log.read_text(encoding="utf-8"):
+                    return log
+            time.sleep(0.02)
+        raise AssertionError("live Pi transcript did not appear")
+
+    for mode in ("live", "cancel", "error", "nonzero", "startup-error", "retry"):
+        (root / mode).mkdir()
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.object(fleet_capacity, "check_launch_admission"),
+        patch.object(agents, "report_failure") as report,
+    ):
+        agents.pin_pi_installation()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            live = root / "live"
+            future = pool.submit(run, "live")
+            try:
+                log = wait_for_tool(live, future)
+                assert (live / "received-prompt").read_bytes() == prompt.encode()
+            finally:
+                (live / "continue").touch()
+            assert future.result(timeout=8) == 0
+            transcript = log.read_text(encoding="utf-8")
+            assert "$ lake build\n" in transcript and "Built π." in transcript and "Finished." in transcript
+            telemetry = json.loads((live / "agent-pi-telemetry.json").read_text())
+            assert telemetry["usage"] == {"output_tokens": 7}
+            assert agents.take_last_agent_run()["saw_work"]
+
+            cancelled = root / "cancel"
+            cancel = threading.Event()
+            future = pool.submit(run, "cancel", cancel_event=cancel)
+            try:
+                wait_for_tool(cancelled, future)
+            finally:
+                cancel.set()
+            assert future.result(timeout=8) not in (0, 99)
+            try:
+                os.kill(int((cancelled / "pid").read_text()), 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise AssertionError("cancelled Pi still exists")
+
+        assert run("error") == 1  # Process itself returned zero.
+        record = agents.take_last_agent_run()
+        assert record["terminal_failure"] == "401 Unauthorized" and not record["saw_work"] and record["usage"] == {}
+        assert "401 Unauthorized" in report.call_args.args[0]
+        assert agents.take_last_agent_infra_failure() is None
+        with contextlib.redirect_stdout(io.StringIO()) as stream:
+            assert run("nonzero", stream=True) == 17
+        assert "[error]\n401 Unauthorized" in stream.getvalue()
+        assert "PI_CODING_AGENT_DIR" in stream.getvalue()
+        assert run("startup-error") == 127
+        startup_log = next((root / "startup-error").glob("agent-pi-*.log")).read_text()
+        assert "node: No such file" in startup_log and ".local/share/pi-node/current/bin" in startup_log
+        assert run("retry") == 0
+        assert agents.take_last_agent_run()["terminal_failure"] is None
+
+
 if __name__ == "__main__":
     profiles()
     with tempfile.TemporaryDirectory() as tmp:
         launch_and_isolation(Path(tmp))
     loop_handoff()
-    print("Pi configuration, launch, and loop checks passed")
+    with tempfile.TemporaryDirectory() as tmp:
+        supervised_pi(Path(tmp))
+    print("Pi configuration, launch, loop, and subprocess checks passed")
