@@ -44,12 +44,13 @@ it runs (reused phases need none) and holds it until the verification ends, axio
 so a verification that has started its heavy work finishes it rather than queueing again between
 phases. `tauceti-local-checks` (the default V0 prompts' entry point) takes one for its `verify`,
 `test`, `lint`, `module-system`, `style` and `environment` commands, unless it runs under a
-verifier that already holds one (`TAUCETI_VERIFY_SLOT_HELD`). Source guards, shim checks and
+verifier that already holds one (`TAUCETI_VERIFY_SLOT_HELD`); `--help` (the capability probes)
+never waits. Source guards, shim checks and
 changed-module axiom checks never wait.
 
 A slot is an exclusive `flock` on one of N files in `slots/` of the verification cache directory
-(`TAUCETI_VERIFY_SLOTS_DIR` to override), shared by every worker of the host and mounted into
-Bubble. The kernel frees it when its holder exits, however it exits, and it is not inherited by
+(`TAUCETI_VERIFY_SLOTS_DIR` to override), shared by every worker of the host. Helper Bubble rounds
+mount the same directory and receive the host's `TAUCETI_VERIFY_CONCURRENCY`. The kernel frees it when its holder exits, however it exits, and it is not inherited by
 build tools, so it never outlives its verifier. Each slot file holds a note of its holder's pid,
 worker, phase and start time. An unusable directory runs the phase without the limit.
 

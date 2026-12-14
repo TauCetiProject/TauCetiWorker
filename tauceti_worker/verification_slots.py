@@ -215,6 +215,8 @@ def acquire(what: str, *, deadline=None, progress=None, env=None, waiting=None):
         if give_up is not None:
             pause = max(0.0, min(pause, give_up - now))
         time.sleep(pause)
+        if give_up is not None and time.monotonic() >= give_up:
+            continue  # a late wake-up takes no slot: the check at the top gives up
         try:
             slot, held = _try(root, count, what)
         except OSError as error:

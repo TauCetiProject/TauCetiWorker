@@ -633,6 +633,17 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
                     p.kill()
                 p.communicate(timeout=120)
 
+    def test_one_slot_covers_the_shared_checks_a_verifier_runs(self):
+        from tauceti_worker import verification_slots
+
+        os.environ["TAUCETI_VERIFY_CONCURRENCY"] = "1"
+        # A child that waited for a second slot would give up after about five seconds.
+        os.environ["TAUCETI_VERIFY_DEADLINE_S"] = str(verification_slots.MIN_RUN_S + 5)
+        result = self.verify(stage="all")
+        self.assertEqual(result["status"], "success", result.get("error"))
+        shared = [c for c in result["commands"] if any(str(a).endswith("tauceti-local-checks") for a in c["argv"])]
+        self.assertTrue(any(c["phase"] in {"module-system", "lint"} for c in shared))
+
     def test_busy_host_slots_leave_an_incomplete_receipt_without_building(self):
         import fcntl
 

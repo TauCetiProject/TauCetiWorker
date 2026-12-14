@@ -161,6 +161,18 @@ class Slots(unittest.TestCase):
         self.assertIn("Nothing was checked", str(raised.exception))
         self.assertIn("rerun the same verification command", str(raised.exception))
 
+    def test_a_wake_up_after_the_cutoff_takes_no_slot(self):
+        os.environ[slots.LIMIT_ENV] = "1"
+        held = slots.acquire("build")
+        real_sleep = time.sleep
+
+        def oversleep(_):
+            held.release()  # a slot frees, but this waiter wakes after its cutoff
+            real_sleep(0.3)
+
+        with patch.object(slots.time, "sleep", side_effect=oversleep), self.assertRaises(slots.Busy):
+            slots.acquire("build", deadline=time.monotonic() + slots.MIN_RUN_S + 0.1, progress=lambda _: None)
+
     def test_wait_without_a_budget_takes_the_slot_once_free(self):
         os.environ[slots.LIMIT_ENV] = "1"
         holder = self.holder(HOLD="1")
@@ -202,10 +214,21 @@ class Slots(unittest.TestCase):
             contextlib.redirect_stderr(io.StringIO()),
         ):
             self.assertEqual(verification_resources.verify_shared(["sources", "--base", "x"]), 0)
+            # Only the phase argument counts, and help (the capability probes) never waits.
+            self.assertEqual(verification_resources.verify_shared(["sources", "--modules", "environment"]), 0)
+            self.assertEqual(verification_resources.verify_shared(["module-system", "--help"]), 0)
             self.assertEqual(verification_resources.verify_shared(["verify", "--policy", "ordinary"]), 1)
             with patch.dict(os.environ, {slots.HELD_ENV: "1"}):
                 self.assertEqual(verification_resources.verify_shared(["environment"]), 0)
-        self.assertEqual(ran, [["sources", "--base", "x"], ["environment"]])
+        self.assertEqual(
+            ran,
+            [
+                ["sources", "--base", "x"],
+                ["sources", "--modules", "environment"],
+                ["module-system", "--help"],
+                ["environment"],
+            ],
+        )
         self.assertIn("rerun the same verification command", out.getvalue())
 
 

@@ -64,7 +64,9 @@ def verify_shared(args):
         return 75
     defaults(os.environ)
     slot = None
-    if phase := next((arg for arg in args if arg in SHARED_HEAVY_PHASES), None):
+    # The checker's one positional argument is its phase; help (the capability probes) never waits.
+    phase = next((arg for arg in args if not arg.startswith("-")), None)
+    if phase in SHARED_HEAVY_PHASES and not {"-h", "--help"} & set(args):
         try:
             slot = acquire(f"local-checks {phase}", deadline=shell_deadline(margin=SHELL_MARGIN_S))
         except Busy as error:
