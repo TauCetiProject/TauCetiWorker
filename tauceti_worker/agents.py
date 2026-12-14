@@ -3348,12 +3348,8 @@ def run_in_bubble(
     (rounddir / "lean").chmod(0o755)
     (rounddir / "tauceti-tools").write_text('#!/bin/sh\nexec python3 -m tauceti_tools "$@"\n')
     (rounddir / "tauceti-tools").chmod(0o755)
-    shutil.copy(
-        HERE / "verification_resources.py"
-        if (HERE / "verification_resources.py").exists()
-        else HERE / "tauceti_worker/verification_resources.py",
-        rounddir / "verification_resources.py",
-    )
+    for module in ("verification_resources.py", "verification_slots.py"):
+        shutil.copy(HERE / module if (HERE / module).exists() else HERE / "tauceti_worker" / module, rounddir / module)
     # Cheap V0 diagnostics also need these; do not tie them to the helper canary opt-in.
     from tauceti_tools.templates import ASSETS
 

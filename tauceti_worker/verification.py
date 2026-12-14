@@ -25,6 +25,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 
 from . import verification_lazy as lazy
+from . import verification_slots as slots
 from .config import Die
 from .constants import LEAN_ROOT
 from .paths import HERE, legacy_data_root
@@ -40,6 +41,9 @@ HASH_CACHE_LIMIT = 200000
 _HASH_CACHE = contextvars.ContextVar("verification_hash_cache", default=None)
 LEAN_DIR = LEAN_ROOT.replace(".", "/")
 STAGES = ("shim-expiry", "build", "axioms", "module-system", "lint")
+# The phases that load the whole environment. The first of them a verification runs takes one of the
+# host's verification slots (verification_slots.py) and holds it until the verification ends.
+WHOLE_ENVIRONMENT = frozenset({"build", "module-system", "lint"})
 
 
 # The agent's shell kills a command at its budget (`BASH_MAX_TIMEOUT_MS`, one hour by default) with
@@ -59,16 +63,7 @@ POLL_S = 0.25
 
 def own_deadline(environ=None, now=None):
     """The monotonic time this verification stops by, or None without a known budget."""
-    environ = os.environ if environ is None else environ
-    now = time.monotonic() if now is None else now
-    try:
-        if environ.get("TAUCETI_VERIFY_DEADLINE_S"):
-            return now + float(environ["TAUCETI_VERIFY_DEADLINE_S"])
-        if environ.get("BASH_MAX_TIMEOUT_MS"):
-            return now + max(60.0, float(environ["BASH_MAX_TIMEOUT_MS"]) / 1000 - DEADLINE_MARGIN_S)
-    except ValueError:
-        pass
-    return None
+    return slots.shell_deadline(environ, now, margin=DEADLINE_MARGIN_S)
 
 
 class Incomplete(Exception):
@@ -402,6 +397,7 @@ class Verification:
         self.last_watch = 0.0
         self.watch_interval = WATCH_MIN_S
         self.live_lease = None
+        self.slot = None  # The host verification slot, once a whole-environment phase needs one
         self.installations = Installations(
             self.state,
             digest=digest,
@@ -442,6 +438,8 @@ class Verification:
         from .verification_resources import defaults
 
         env = defaults(dict(os.environ if env is None else env))
+        if self.slot is not None:
+            env[slots.HELD_ENV] = "1"  # the shared checks run under this verification's slot
         self.watch()
         report_runtime("verifying", verification_phase=phase, verification_receipt=str(self.path))
         log = self.directory / f"{len(self.receipt['commands']):03d}-{phase}.log"
@@ -875,6 +873,20 @@ class Verification:
             )
         self.save()
 
+    def take_slot(self, phase):
+        """Hold one of the host's whole-environment verification slots from now until the end."""
+        if self.slot is not None:
+            return
+
+        def waiting(detail):
+            report_runtime("verifying", verification_phase=phase, detail=detail)
+
+        try:
+            self.slot = slots.acquire(phase, deadline=self.deadline, progress=self.progress, waiting=waiting)
+        except slots.Busy as error:
+            self.receipt["next_action"] = "rerun the same verification command to wait for a host verification slot"
+            raise Incomplete(str(error), reason="slots-busy") from error
+
     def check_tools(self):
         from . import verification_tools
 
@@ -988,7 +1000,10 @@ class Verification:
                 if phase == "module-system" and (plan := self.lazy_plan()) and plan.mode == "lazy":
                     record["scoped"] = True
                 downloading = phase == "build" and self.lazy_fetching()  # only the build lets Lake download
-                for argv, env in self.phase_commands(phase, modules):
+                commands = self.phase_commands(phase, modules)
+                if commands and phase in WHOLE_ENVIRONMENT:
+                    self.take_slot(phase)
+                for argv, env in commands:
                     if early_sources and phase == "lint" and "sources" in argv:
                         continue
                     try:
@@ -1040,6 +1055,9 @@ class Verification:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
             self.live_lease.close()
+            if self.slot is not None:
+                self.slot.release()
+                self.slot = None
             _HASH_CACHE.reset(cache_token)
             # Bound the metadata cache; immutable input blobs and receipts retain durable evidence.
             try:
