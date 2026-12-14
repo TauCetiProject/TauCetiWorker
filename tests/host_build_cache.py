@@ -460,6 +460,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert "fixture refusal" in str(error)
                 assert error.log_file == co / "logs/shared-mathlib-prepare.log", error.log_file
                 assert "fixture refusal" in error.log_file.read_text()
+                assert not error.timed_out
 
         # signature()'s `lake env lean --version` timing out (tauchonki, 15 Dec): the failure's log
         # exists and records the timed-out command and the output it captured.
@@ -467,7 +468,7 @@ with tempfile.TemporaryDirectory() as tmp:
         def timed_out(cwd, env, logdir, fetch):
             try:
                 raise subprocess.TimeoutExpired(
-                    ["lake", "env", "lean", "--version"], 120, output="", stderr="fixture lake stderr"
+                    ["lake", "env", "lean", "--version"], 120, output=b"", stderr=b"fixture lake stderr \xff"
                 )
             except subprocess.TimeoutExpired as error:
                 raise shared_mathlib.Unavailable(str(error)) from error
@@ -482,7 +483,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 detail = error.log_file.read_text()
                 assert "'lake', 'env', 'lean', '--version'" in detail, detail
                 assert "timed out after 120 seconds" in detail, detail
-                assert "fixture lake stderr" in detail, detail
+                assert "fixture lake stderr \ufffd" in detail, detail
+                assert error.timed_out
     assert entered == [co]
 print("[OK] a round without the TauCeti cache service still requires the shared Mathlib view")
 

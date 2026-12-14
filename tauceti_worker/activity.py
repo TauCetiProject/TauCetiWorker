@@ -137,18 +137,13 @@ class Round:
         if os.environ.get("TAUCETI_ACTIVITY_ROUND_ID") == self.id:
             os.environ.pop("TAUCETI_ACTIVITY_ROUND_ID", None)
         code = getattr(exc, "code", None) if exc is not None else self.rc
-        # Class names along the exception's MRO, so subclasses match without importing them.
-        kinds = {cls.__name__ for cls in type(exc).__mro__} if exc is not None else set()
         if exc is not None and code is None:
-            # NoProgress is intentionally separate from execution failures. BuildCacheUnavailable
-            # (and its subclasses) is a deferral during pre-agent preparation, for example a shared
-            # Mathlib `lake env` timeout: no agent ran, so it is no progress, not a failure.
-            if "NoEligibleTarget" in kinds:
-                outcome = "no-eligible-target"
-            elif type(exc).__name__ == "NoProgress" or "BuildCacheUnavailable" in kinds:
-                outcome = "no-progress"
-            else:
-                outcome = "failed"
+            # NoProgress is intentionally separate from execution failures. A pre-agent preparation
+            # command that timed out (BuildCacheUnavailable.timed_out, for example shared Mathlib's
+            # `lake env lean --version`) is a deferral: no agent ran, so it is no progress.
+            outcome = {"NoProgress": "no-progress", "NoEligibleTarget": "no-eligible-target"}.get(
+                type(exc).__name__, "no-progress" if getattr(exc, "timed_out", False) is True else "failed"
+            )
         else:
             outcome = (
                 "timeout"
@@ -161,7 +156,7 @@ class Round:
                 if code
                 else "completed"
             )
-        if type(exc).__name__ in ("Die", "NoProgress", "NoEligibleTarget") or "BuildCacheUnavailable" in kinds:
+        if type(exc).__name__ in ("Die", "NoProgress", "NoEligibleTarget"):
             # Match cli_main's conversion of transport/quota failures to a wait.
             # This reads local instrumentation only, never GitHub.
             from .github_transport import blocking_event_since

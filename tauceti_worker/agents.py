@@ -1903,9 +1903,12 @@ TAUCETI_CACHE_REVISION_URL = os.environ.get("TAUCETI_CACHE_REVISION_URL", f"http
 class BuildCacheUnavailable(NoProgress):
     """A known pre-agent outage, never chargeable to a PR's attempt budget."""
 
-    def __init__(self, message: str, *, log_file: Path | None = None):
+    def __init__(self, message: str, *, log_file: Path | None = None, timed_out: bool = False):
         super().__init__(message)
         self.log_file = log_file
+        # A preparation command hit its timeout (host contention): a deferral, recorded as
+        # no-progress. Refusals, integrity stops and broken checkouts stay failures.
+        self.timed_out = timed_out
 
 
 class AgentLaunchUnavailable(BuildCacheUnavailable):
@@ -1978,12 +1981,14 @@ def _shared_mathlib_unavailable(error: Exception, logdir: Path) -> BuildCacheUna
 
     Mathlib extraction already appends its own output there; every other cause (a `lake env lean`
     timeout in `signature()`, a lock wait, a refused pin) is recorded here, with whatever output a
-    timed-out command captured, so the log the failure names always exists and describes it."""
+    timed-out command captured, so the log the failure names always exists and describes it. Only a
+    timed-out command marks the deferral `timed_out`."""
     message = f"shared Mathlib preparation unavailable: {error}"
     path = logdir / "shared-mathlib-prepare.log"
     lines = [f"{datetime.now(UTC).isoformat(timespec='seconds')} {message}"]
     cause = error.__cause__
-    if isinstance(cause, subprocess.TimeoutExpired):
+    timed_out = isinstance(cause, subprocess.TimeoutExpired)
+    if timed_out:
         for name in ("stdout", "stderr"):
             output = getattr(cause, name)
             if isinstance(output, bytes):
@@ -1992,12 +1997,12 @@ def _shared_mathlib_unavailable(error: Exception, logdir: Path) -> BuildCacheUna
                 lines.append(f"--- captured {name} before the timeout ---\n{output.rstrip()}")
     try:
         logdir.mkdir(parents=True, exist_ok=True)
-        with path.open("a") as log_file:
+        with path.open("a", encoding="utf-8", errors="replace") as log_file:
             log_file.write("\n".join(lines) + "\n")
     except OSError as write_error:
         log(f"shared Mathlib: could not write {path}: {write_error}")
-        return BuildCacheUnavailable(message)
-    return BuildCacheUnavailable(message, log_file=path)
+        return BuildCacheUnavailable(message, timed_out=timed_out)
+    return BuildCacheUnavailable(message, log_file=path, timed_out=timed_out)
 
 
 @contextlib.contextmanager
