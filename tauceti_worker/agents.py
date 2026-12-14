@@ -1973,6 +1973,33 @@ def host_build_cache_context(cwd: Path, env: dict, logdir: Path, *, cache_wait: 
         env.pop(ENABLE, None)
 
 
+def _shared_mathlib_unavailable(error: Exception, logdir: Path) -> BuildCacheUnavailable:
+    """The round's deferral for a shared Mathlib outage, with its detail in shared-mathlib-prepare.log.
+
+    Mathlib extraction already appends its own output there; every other cause (a `lake env lean`
+    timeout in `signature()`, a lock wait, a refused pin) is recorded here, with whatever output a
+    timed-out command captured, so the log the failure names always exists and describes it."""
+    message = f"shared Mathlib preparation unavailable: {error}"
+    path = logdir / "shared-mathlib-prepare.log"
+    lines = [f"{datetime.now(UTC).isoformat(timespec='seconds')} {message}"]
+    cause = error.__cause__
+    if isinstance(cause, subprocess.TimeoutExpired):
+        for name in ("stdout", "stderr"):
+            output = getattr(cause, name)
+            if isinstance(output, bytes):
+                output = output.decode(errors="replace")
+            if output:
+                lines.append(f"--- captured {name} before the timeout ---\n{output.rstrip()}")
+    try:
+        logdir.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as log_file:
+            log_file.write("\n".join(lines) + "\n")
+    except OSError as write_error:
+        log(f"shared Mathlib: could not write {path}: {write_error}")
+        return BuildCacheUnavailable(message)
+    return BuildCacheUnavailable(message, log_file=path)
+
+
 @contextlib.contextmanager
 def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
     if not TAUCETI_CACHE_SERVICE:
@@ -1993,9 +2020,7 @@ def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
                 finally:
                     env.pop("TAUCETI_SHARED_MATHLIB_VIEW", None)
         except shared_mathlib.Unavailable as error:
-            raise BuildCacheUnavailable(
-                f"shared Mathlib preparation unavailable: {error}", log_file=logdir / "shared-mathlib-prepare.log"
-            ) from error
+            raise _shared_mathlib_unavailable(error, logdir) from error
         return
     with tempfile.TemporaryDirectory(prefix="tauceti-lake-config-") as tmp:
         config = Path(tmp) / "lake.toml"
@@ -2045,9 +2070,7 @@ def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
                 finally:
                     env.pop("TAUCETI_SHARED_MATHLIB_VIEW", None)
         except shared_mathlib.Unavailable as error:
-            raise BuildCacheUnavailable(
-                f"shared Mathlib preparation unavailable: {error}", log_file=logdir / "shared-mathlib-prepare.log"
-            ) from error
+            raise _shared_mathlib_unavailable(error, logdir) from error
 
 
 def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict | None:

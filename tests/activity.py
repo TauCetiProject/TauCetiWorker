@@ -414,6 +414,40 @@ class ActivityTests(unittest.TestCase):
             }
         self.assertEqual(outcome, {"none": "no-eligible-target", "plain": "no-progress", "read": "failed"})
 
+    def test_a_pre_agent_preparation_outage_is_no_progress(self):
+        # tauchonki, 15 Dec: shared Mathlib's `lake env lean --version` timed out before any agent
+        # started; agents raises BuildCacheUnavailable, a NoProgress subclass.
+        from tauceti_worker.agents import AgentLaunchUnavailable, BuildCacheUnavailable
+        from tauceti_worker.round_storage import SharedViewMismatch
+
+        rounds = {}
+        for name, exc in (
+            (
+                "timeout",
+                BuildCacheUnavailable(
+                    "shared Mathlib preparation unavailable: Command ['lake', 'env', 'lean', '--version']"
+                    " timed out after 120 seconds"
+                ),
+            ),
+            ("launch", AgentLaunchUnavailable("could not start the agent process")),
+            ("view", SharedViewMismatch("shared Mathlib view changed")),
+            ("crash", RuntimeError("agent session crashed")),
+        ):
+            r = a.Round("worker")
+            r.select("fix")
+            with patch("tauceti_worker.github_transport.blocking_event_since", return_value=None):
+                r.finish(exc)
+            rounds[name] = r.id
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            outcome = {
+                name: db.execute("SELECT outcome FROM rounds WHERE id=?", (rid,)).fetchone()[0]
+                for name, rid in rounds.items()
+            }
+        self.assertEqual(
+            outcome, {"timeout": "no-progress", "launch": "no-progress", "view": "no-progress", "crash": "failed"}
+        )
+
     def test_live_round_kind_follows_its_latest_selection(self):
         def kind(rid):
             with contextlib.closing(a._connect()) as db, db:
