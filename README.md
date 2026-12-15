@@ -227,7 +227,7 @@ leaves the host's value standing. The merge queue service reads its own
 `admission_signers` setting, so an override has to be made in both.
 
 A team or a login list may end in `since <instant>` (ISO-8601 with its offset); Tau
-Ceti's default is `@TauCetiProject/reviewers since 2026-12-15T17:00:00Z`.
+Ceti's default is `@TauCetiProject/reviewers since 2026-12-17T17:00:00Z`.
 The rule begins at that instant. Until then every worker reviews as before; from
 then on only signers review, and a scoreboard last edited before the instant still
 counts whoever posted it, so the PRs reviewed by then are neither held nor reviewed
