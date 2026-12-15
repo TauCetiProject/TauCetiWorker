@@ -595,11 +595,24 @@ class SourceGit(unittest.TestCase):
         self.assertEqual(self._retention(updates, ["cut", "ok", "cut", "ok"]), dict(updates))
         self.assertEqual((self.pushes, self.reads), ([10, 10, 10, 5], 2))
 
-    def test_consecutive_unknown_retention_pushes_leave_the_rest_for_a_retry(self):
+    def test_consecutive_proxy_cuts_do_not_stop_the_pushes(self):
+        # A 50-member candidate's 51 refs, every group cut by the proxy and applied anyway: one try
+        # pushes all six groups and the observation confirms the complete set.
+        updates = self._updates(51)
+        self.assertEqual(self._retention(updates, ["cut"] * 6), dict(updates))
+        self.assertEqual((self.pushes, self.reads), ([10, 10, 10, 10, 10, 1], 2))
+
+    def test_unapplied_unknown_retention_pushes_are_left_for_a_retry(self):
+        # Every group is pushed; the observation finds the lost groups absent and the try fails.
+        updates = self._updates(35)
         with self.assertRaisesRegex(
             AmbiguousWrite, r"refused or its outcome is uncertain \(HTTP 504, transport failure or timeout\)$"
         ):
-            self._retention(self._updates(35), ["lost", "timeout", "ok", "ok"])
+            self._retention(updates, ["lost", "timeout", "ok", "ok"])
+        self.assertEqual((self.pushes, self.reads), ([10, 10, 10, 5], 2))
+        # The retry pushes only the two lost groups.
+        present = {ref: sha for ref, sha in updates[20:]}
+        self.assertEqual(self._retention(updates, ["ok", "ok"], present=present), dict(updates))
         self.assertEqual((self.pushes, self.reads), ([10, 10], 2))
 
     def test_a_definitive_refusal_stops_the_later_pushes_and_is_reconciled(self):
@@ -638,10 +651,11 @@ class SourceGit(unittest.TestCase):
             patch("tauceti_queue.forgejo_git.time.monotonic", side_effect=lambda: next(ticks)),
             self.assertRaisesRegex(AmbiguousWrite, "refused or its outcome is uncertain"),
         ):
-            # The first cut starts the clock at 0; the checks before groups 2, 3 and 4 read 100,
-            # 200 and 300, and 300 is past the 240 s budget.
-            self._retention(self._updates(45), ["cut", "ok", "ok", "ok", "ok"])
-        self.assertEqual((self.pushes, self.reads), ([10, 10, 10], 2))
+            # The first cut starts the clock at 0; the checks before groups 2 to 7 read 100 to 600,
+            # and 600 is the end of the 600 s budget, so the seventh and eighth groups wait for the
+            # dispatch retry; a failed confirming read is not repeated past the budget either.
+            self._retention(self._updates(75), ["cut"] * 8, [None, "fail"])
+        self.assertEqual((self.pushes, self.reads), ([10] * 6, 2))
 
     def test_a_failed_read_after_complete_retention_pushes_is_read_again(self):
         updates = self._updates(2)
