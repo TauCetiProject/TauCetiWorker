@@ -4557,6 +4557,10 @@ other contributors' claims, or the hard rules of the repo.
 
 """
     umbrella_text = umbrella_prompt(umbrella, only, assigned=targets_path is not None)
+    pr_attribution = opts.agent_name
+    if opts.work_model == "pi":
+        profile = _effective_authoring_profile(opts)
+        pr_attribution += f" ({one_line(profile.model)}, thinking effort {profile.effort})"
     if bubble:
         mounts = [f"{refs / 'roadmap'}:/opt/roadmap:ro", f"{refs / 'review'}:/opt/review:ro"]
         if bundle is not None:
@@ -4574,6 +4578,7 @@ other contributors' claims, or the hard rules of the repo.
                 SKIP=skip_str,
                 CLAIMED=claimed_str,
                 AGENT=opts.agent_name,
+                PR_ATTRIBUTION=pr_attribution,
                 FORK=fork_owner,
                 WORKERID=w.cfg.wid,
                 ROADMAP_DIR="/opt/roadmap/" + roadmap_dir_name,
@@ -4606,6 +4611,7 @@ other contributors' claims, or the hard rules of the repo.
         SKIP=skip_str,
         CLAIMED=claimed_str,
         AGENT=opts.agent_name,
+        PR_ATTRIBUTION=pr_attribution,
         FORK=fork_owner,
         WORKERID=w.cfg.wid,
         ROADMAP_DIR=str(refs / "roadmap" / roadmap_dir_name),

@@ -11,6 +11,7 @@ import tempfile
 import textwrap
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -85,9 +86,9 @@ try:
     )
     opts = types.SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
 
-    def render(area):
+    def render(area, options=opts):
         cap.clear()
-        tc.work_units.do_roadmap(w, None, types.SimpleNamespace(reason=area, pr=0, head=""), opts, bubble=False)
+        tc.work_units.do_roadmap(w, None, types.SimpleNamespace(reason=area, pr=0, head=""), options, bubble=False)
         return cap.get("prompt", "")
 
     os.environ["TAUCETI_EXTRA_ROADMAP_PROMPT"] = GUIDANCE
@@ -116,6 +117,29 @@ try:
     check("no guidance → no section", "Operator guidance" not in prompt)
     check("no guidance → placeholder still filled", "__EXTRA_ROADMAP_PROMPT__" not in prompt)
     check("no guidance → sections stay adjacent", "Work autonomously to completion.\n\n## Choose a target" in prompt)
+    check("Claude roadmap footer retains the agent name", "🤖 Prepared with Claude Code`" in prompt)
+
+    pi_options = tc.RoundOpts(
+        only=["roadmap"],
+        agent="pi",
+        work_model="pi",
+        sandbox_host=True,
+        dry_run=False,
+        authoring_profile=tc.resolve_authoring_profile(
+            "pi", cli_provider="custom", cli_model="deepseek-v4.1-flash", cli_effort="off"
+        ),
+    )
+    for variant in ("0", "1"):
+        with patch.dict(os.environ, {"TAUCETI_VERIFY_HELPER": variant}):
+            pi_prompt = render("Topology", pi_options)
+        check(
+            f"roadmap template {variant} includes Pi model and thinking effort in the footer",
+            "🤖 Prepared with Pi (deepseek-v4.1-flash, thinking effort off)`" in pi_prompt,
+        )
+        check(
+            f"roadmap template {variant} uses the plain Pi name in commit attribution",
+            "Co-Authored-By: Pi <noreply@github.com>" in pi_prompt,
+        )
 
     # ---- workers.toml: the field validates at the boundary and round-trips to the work argv -------
     spec = wm.WorkerSpec.from_dict({"id": "w", "only": ["roadmap"], "extra_roadmap_prompt": f"  {GUIDANCE}  "}, 0)
