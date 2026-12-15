@@ -37,8 +37,8 @@ RETAIN_PUSH_REFS = 10
 # dispatch attempt, so a 76-ref candidate took five failed dispatches and 51 minutes. Stopping after two
 # consecutive cuts still left 40 to 50 PR candidates (5 or 6 groups) needing three dispatch tries and 16 to 25
 # minutes on 15 Dec 2026, because two cuts in a row are the normal case while the proxy cuts most
-# pushes. So no count of unknown outcomes stops the continuation: it stops at a definitive refusal or
-# once `RETAIN_CONTINUE_SECONDS` have passed since the first failure, which bounds a try against a Forgejo
+# pushes. So no count of unknown outcomes stops the continuation: it stops at a definitive refusal, a
+# connection that never opened, or once `RETAIN_CONTINUE_SECONDS` have passed since the first failure, which bounds a try against a Forgejo
 # that is truly down whatever the number of groups (a push cut at 60 s fits ten groups in the budget);
 # the dispatch retry pushes whatever is still absent.
 RETAIN_CONTINUE_SECONDS = 600
@@ -363,10 +363,10 @@ class ForgejoGitSource:
     def update_refs(self, repo, updates, *, continue_past_unknown=False):
         """Create immutable retained refs in atomic groups of `RETAIN_PUSH_REFS`; an existing
         different tip is refused. A failed group leaves earlier groups in place, and a retry
-        pushes only the refs still absent. A definitive refusal always stops the pushes; with
-        `continue_past_unknown` (candidate retention) a group whose outcome is unknown does not,
-        within `RETAIN_CONTINUE_SECONDS` of the first failure. Success always requires the
-        complete expected ref-to-commit map."""
+        pushes only the refs still absent. A definitive refusal or a failed connection always
+        stops the pushes; with `continue_past_unknown` (candidate retention) a group whose outcome
+        is unknown does not, within `RETAIN_CONTINUE_SECONDS` of the first failure. Success always
+        requires the complete expected ref-to-commit map."""
         updates = tuple(updates)
         if not updates or len(updates) > 4096:
             raise ValueError("source retention needs bounded updates")
@@ -411,7 +411,9 @@ class ForgejoGitSource:
                 continue
             failed = True
             since = time.monotonic() if since is None else since
-            if outcome == "rejected":
+            # A refusal is definitive, and a connection that never opened sent nothing, so later
+            # groups would meet the same unreachable server.
+            if outcome == "rejected" or cause == "connect failed":
                 break
         # A lost acknowledgement or another controller creating identical refs is settled
         # only by observing the exact complete target set.
