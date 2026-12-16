@@ -65,6 +65,9 @@ BUILT = re.compile(
     r"^(?:✔|⚠|✖) \[(\d+)/\d+\] Built (TauCeti(?:\.[^\s(]+)+) \((\d+(?:\.\d+)?)(ms|s)\)[^\S\n]*$", re.MULTILINE
 )
 MODULE_PATH = re.compile(r"^(TauCeti/[^\s]+)\.lean$")
+# Any Lean file of the repository, a node of the import graph (`tree_of`): the library imports a few
+# outside `TauCeti/` (for example `scripts.DocRoles`), though only the library's modules are judged.
+LEAN_PATH = re.compile(r"^([^\s]+)\.lean$")
 # Files outside the library that change every module's build: a member changing one is not judged.
 BUILD_INPUTS = ("lean-toolchain", "lake-manifest.json", "lakefile.lean", "lakefile.toml")
 HISTORY_FILE = "tauceti-module-times.sqlite"
@@ -144,7 +147,7 @@ class Tree:
 
 
 def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
-    out = chain_tool.git(clone, "ls-tree", "-r", "-z", revision, "--", "TauCeti", *BUILD_INPUTS)
+    out = chain_tool.git(clone, "ls-tree", "-r", "-z", revision)
     blobs: dict[str, str] = {}
     inputs = []
     for entry in out.split("\0"):
@@ -156,28 +159,28 @@ def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
             continue
         if path in BUILD_INPUTS:
             inputs.append(f"{path} {parts[2]}")
-        elif module := module_of(path):
-            blobs[module] = parts[2]
+        elif match := LEAN_PATH.match(path):
+            blobs[match[1].replace("/", ".")] = parts[2]
     imports.load(blobs.values())
     idents: dict[str, str] = {}
     for root in blobs:
-        stack, visiting = [root], {root}
+        # Depth first, each module after its imports. A module met again while one of its own imports
+        # is being hashed (on the current path) is a cycle; met again elsewhere, it is simply done.
+        stack, path = [(root, False)], set()
         while stack:
-            module = stack[-1]
+            module, expanded = stack.pop()
             if module in idents:
-                stack.pop()
                 continue
-            pending = [d for d in imports.direct(blobs, module) if d not in idents]
-            if pending:
-                for dependency in pending:
-                    if dependency in visiting:
-                        raise ValueError(f"an import cycle through {dependency}")
-                    visiting.add(dependency)
-                    stack.append(dependency)
+            if expanded:
+                path.discard(module)
+                parts = [blobs[module], *sorted(idents[d] for d in imports.direct(blobs, module))]
+                idents[module] = hashlib.sha256(" ".join(parts).encode()).hexdigest()[:24]
                 continue
-            stack.pop()
-            parts = [blobs[module], *sorted(idents[d] for d in imports.direct(blobs, module))]
-            idents[module] = hashlib.sha256(" ".join(parts).encode()).hexdigest()[:24]
+            if module in path:
+                raise ValueError(f"an import cycle through {module}")
+            path.add(module)
+            stack.append((module, True))
+            stack.extend((d, False) for d in imports.direct(blobs, module) if d not in idents)
     return Tree(blobs, hashlib.sha256("\n".join(sorted(inputs)).encode()).hexdigest()[:16], idents)
 
 
@@ -295,26 +298,44 @@ def read_blobs(clone: Path, shas: list[str]) -> dict[str, bytes]:
     return found
 
 
-# A Lean header's tokens: comments (skipped) and words, read up to the first token that is not the header's.
-HEADER_TOKEN = re.compile(r"--[^\n]*|/-.*?-/|\S+", re.DOTALL)
 HEADER_WORDS = ("module", "prelude", "public", "private", "meta", "all")
 
 
 def header_imports(text: str) -> list[str]:
-    """The modules a Lean file's header imports, with Lean's «» quoting removed."""
-    modules, expecting = [], False
-    for match in HEADER_TOKEN.finditer(text):
-        token = match[0]
-        if token.startswith(("--", "/-")):
-            continue
-        if expecting:
-            if token != "all":
-                modules.append(token.replace("«", "").replace("»", ""))
-                expecting = False
-        elif token == "import":
-            expecting = True
-        elif token not in HEADER_WORDS:
-            break
+    """The modules a Lean file's header imports, with Lean's «» quoting removed: its leading ``module``,
+    ``prelude`` and ``import`` lines with their modifiers, line and (nested) block comments skipped, up to
+    the first other token."""
+    modules, expecting, i, n = [], False, 0, len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("--", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif text.startswith("/-", i):
+            depth = 0
+            while i < n:
+                if text.startswith("/-", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("-/", i):
+                    depth, i = depth - 1, i + 2
+                    if depth == 0:
+                        break
+                else:
+                    i += 1
+        else:
+            j = i
+            while j < n and not text[j].isspace() and not text.startswith(("--", "/-"), j):
+                j += 1
+            token, i = text[i:j], j
+            if expecting:
+                if token != "all":
+                    modules.append(token.replace("«", "").replace("»", ""))
+                    expecting = False
+            elif token == "import":
+                expecting = True
+            elif token not in HEADER_WORDS:
+                break
     return modules
 
 
@@ -334,7 +355,7 @@ class Imports:
             self.by_blob[sha] = header_imports(found[sha].decode(errors="replace"))
 
     def direct(self, blobs: dict[str, str], module: str) -> list[str]:
-        return [m for m in self.by_blob[blobs[module]] if m in blobs and m != module]
+        return [m for m in self.by_blob[blobs[module]] if m in blobs]  # a self-import is a cycle
 
     def closure(self, tree: Tree, module: str) -> set[str]:
         """The library modules ``module`` imports, directly or not."""
