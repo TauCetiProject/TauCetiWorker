@@ -171,6 +171,23 @@ class Parsing(Fixture):
         cycle = commit(self.repo, member(7), {"TauCeti/Old1.lean": "import TauCeti.Top\n"})
         with self.assertRaises(ValueError):
             self.tree(cycle)
+        with self.assertRaises(ValueError):
+            self.tree(commit(self.repo, member(8), {"TauCeti/Old1.lean": "import TauCeti.Old1\n"}))
+
+    def test_imports_outside_the_library_and_nested_comments(self):
+        self.assertEqual(
+            mt.header_imports(
+                "/- a /- nested -/ import TauCeti.No -/ import TauCeti.Yes/- c -/\nimport TauCeti.Z--x\n"
+            ),
+            ["TauCeti.Yes", "TauCeti.Z"],
+        )
+        tip = commit(
+            self.repo,
+            member(5),
+            {"scripts/DocRoles.lean": "def x := 1\n", "TauCeti/Uses.lean": "import scripts.DocRoles\n"},
+        )
+        later = commit(self.repo, "chore: scripts", {"scripts/DocRoles.lean": "def x := 2\n"})
+        self.assertNotEqual(self.tree(tip).key("TauCeti.Uses"), self.tree(later).key("TauCeti.Uses"))
 
     def test_the_build_inputs_are_part_of_the_tree(self):
         before = self.tree(self.tip)
