@@ -376,6 +376,17 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # module-system check and the source lints still run. On: a prepare runs every check, as before.
     # Sent in the claim (`extra.whole_library_checks`), so a change reaches the next claimed prepare.
     "prepare_whole_library_checks": False,
+    # Decision 395 B, the per-module elaboration limit (`module_times`): after a green build a `prepare`
+    # task removes a member that adds a module taking over `module_time_new_limit_seconds`, or makes a
+    # module it changes more than `module_time_slowdown_percent` of its earlier time and more than
+    # `module_time_slowdown_seconds` slower. Times are scaled from the prepare's parallel build to a module
+    # built alone by `module_time_queue_factor_percent` (measured 1.54 times, 16 Dec 2026). The member is
+    # emptied with an explanation naming the module, its time and the limit, and withdrawn like a member a
+    # repair emptied. Sent in a prepare's claim (`extra.module_time_limits`); 0 turns a rule off.
+    "module_time_new_limit_seconds": 300,
+    "module_time_slowdown_percent": 150,
+    "module_time_slowdown_seconds": 60,
+    "module_time_queue_factor_percent": 150,
     # A head whose version, tip, base, CI attempt and open task have all stayed the same this long has
     # made no progress: one alert, and one message when it moves again. 0: off.
     "head_progress_alert_seconds": 10800,
@@ -3239,6 +3250,8 @@ class Controller:
                             member["no_repair"]
                             and not member["withdrawn"]
                             and not chain.landed_commit(landed, member["source_pr"])
+                            # Removed under the module-time limit: withdrawn below, not a problem anticipated.
+                            and not self._module_limit(outcome.explanation)
                         ):
                             self.store.update("members", {"id": member["id"]}, **values)
                             self._anticipate(batch, dict(member, **values), outcome.explanation.strip(), now)
@@ -3626,6 +3639,12 @@ class Controller:
         extra["lean_budget"] = self.lean_budget()
         if task["kind"] == TASK_PREPARE:
             extra["whole_library_checks"] = bool(self.setting("prepare_whole_library_checks"))
+            extra["module_time_limits"] = {
+                "new_seconds": int(self.setting("module_time_new_limit_seconds")),
+                "slowdown_percent": int(self.setting("module_time_slowdown_percent")),
+                "slowdown_seconds": int(self.setting("module_time_slowdown_seconds")),
+                "queue_factor_percent": int(self.setting("module_time_queue_factor_percent")),
+            }
         if task["kind"] in BACKGROUND_TASKS or batch["state"] == BATCH_OPEN:
             extra["renew_after"] = HANDOFF_RENEW_SECONDS
             extra["background"] = True  # work for a later batch: its builds yield the CPU to the head's
@@ -9390,14 +9409,37 @@ class Controller:
                         task_id=edit.get("task_id"),
                         commit=sha,
                     )
+                limit = bool(edit) and self._module_limit(edit.get("explanation", ""))
                 if (
                     edit
                     and member["no_repair"]
                     and not member["withdrawn"]
                     and self._commit_empty(sha)
                     and not chain.landed_commit(landed, member["source_pr"])
+                    and not limit
                 ):
                     self._anticipate(head, dict(member, **values), edit.get("explanation", ""), now)
+                elif (
+                    limit
+                    and self.setting("withdraw_emptied_at_adoption")
+                    and not member["withdrawn"]
+                    and self._commit_empty(sha)
+                    and not chain.landed_commit(landed, member["source_pr"])
+                ):
+                    # A prepare of the pre-rebased chain removed it under the module-time limit: withdraw it
+                    # now, as `_adopt` withdraws a member a repair emptied, rather than reject it at landing.
+                    emptied = dict(member, **values)
+                    task_row = self.store.row("tasks", {"id": edit["task_id"]}) if edit.get("task_id") else None
+                    self._withdraw_member(
+                        head,
+                        emptied,
+                        reason=EMPTY_COMMIT,
+                        comment=self._emptied_comment(head, emptied, task_row, edit.get("explanation", "").strip()),
+                        journal_kind="member-withdrawn-empty",
+                        now=now,
+                        task_id=edit.get("task_id"),
+                    )
+                    self._count("prs_withdrawn_empty")
             self.store.update(
                 "batches",
                 {"id": head["id"]},
@@ -13761,10 +13803,36 @@ class Controller:
             lines.append("- no findings were recorded")
         return lines
 
+    @staticmethod
+    def _module_limit(explanation: str) -> bool:
+        """The member was emptied by a prepare under the per-module elaboration limit (decision 395 B),
+        whose explanation starts with `module_times.MARKER`."""
+        from .module_times import MARKER
+
+        return MARKER in (explanation or "")
+
     def _emptied_comment(
-        self, batch: dict[str, Any], member: dict[str, Any], task: dict[str, Any], explanation: str
+        self, batch: dict[str, Any], member: dict[str, Any], task: dict[str, Any] | None, explanation: str
     ) -> str:
         """The withdrawal notice of a member an adopted repair reduced to an empty commit."""
+        if self._module_limit(explanation):
+            lines = [
+                f"The merge queue withdrew this PR from batch {batch['id']}: the batch's build showed that it adds or "
+                "slows down a module beyond the queue's per-module elaboration limit, so the queue reduced it to an "
+                "empty commit. The PR was not merged and stays open; its approval was withdrawn.",
+                "",
+                f"Accepted revision: `{member['accepted_head']}`.",
+                "",
+                "The queue's explanation:",
+                "",
+            ]
+            lines += [f"> {line}" if line else ">" for line in explanation.splitlines()]
+            lines += [
+                "",
+                f"What to do next: rebase onto `{self.canonical_branch}`, make the module faster, push, and approve "
+                "the PR again. A new approval brings it back into the queue.",
+            ]
+            return "\n".join(lines)
         lines = [
             f"The merge queue withdrew this PR from batch {batch['id']}: while repairing the batch, the repair agent "
             "could not make this contribution pass and reduced it to an empty commit. The PR was not merged and "
