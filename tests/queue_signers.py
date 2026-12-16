@@ -269,6 +269,8 @@ class ForgejoRoleTests(unittest.TestCase):
                         "listed": True,
                         "listed_at": self.clock.now,
                         "error": None,
+                        "fallback": False,
+                        "starts_at": None,
                     },
                 )
 

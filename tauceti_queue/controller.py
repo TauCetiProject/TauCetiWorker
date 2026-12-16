@@ -13324,6 +13324,31 @@ class Controller:
         attempt = self._current_attempt(head)
         return "dispatch" if attempt is None else f"ci ({attempt['outcome']})"
 
+    def _signer_alerts(self) -> list[str]:
+        """A status alert for each forge whose scoreboard signers the last poll could not list: before
+        the rule's `since` instant approvals proceed without the listing, from it on every PR waits."""
+        alerts = []
+        for forge, poll in (
+            ("GitHub", self._state("approval_poll")),
+            ("Forgejo", self.store.get_setting("state:forgejo_observation")),
+        ):
+            signers = (poll or {}).get("signers") if isinstance(poll, dict) else None
+            if not isinstance(signers, dict) or not signers.get("error"):
+                continue
+            if signers.get("fallback"):
+                effect = (
+                    "approvals proceed until the rule begins at "
+                    f"{signers.get('starts_at')}, then every PR waits unless the listing succeeds"
+                )
+            elif signers.get("listed"):
+                effect = "deciding by the last listing until it is an hour old"
+            else:
+                effect = "every PR waits for admission"
+            alerts.append(
+                f"{forge} scoreboard signers {signers.get('label')} not listed ({effect}): {signers['error']}"
+            )
+        return alerts
+
     def _progress_alerts(self, now: float) -> list[str]:
         """The status alerts of stalled repairs and of a head without progress, with times in AEDT."""
         alerts = []
@@ -15089,6 +15114,7 @@ class Controller:
             stuck = stuck_heads.read(self.stuck_heads_report, now, self.repository)
             if (stuck_alert := stuck_heads.alert(stuck, now)) is not None:
                 alerts.append(stuck_alert)
+            alerts.extend(self._signer_alerts())
             tasks = self.store.rows("tasks", {"state": TASK_OPEN}, order="id")
             return {
                 "schema": STATUS_SCHEMA,
