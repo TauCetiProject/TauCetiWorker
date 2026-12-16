@@ -76,7 +76,7 @@ try:
     tc.work_units.ensure_fork = lambda: "alice/TauCeti"
     tc.work_units.claims_repo = lambda: "alice/TauCeti"
     tc.work_units.avoid_list = lambda *_args: "none"
-    tc.work_units.fetch_ref = lambda repo, dest: Path(dest).mkdir(parents=True, exist_ok=True) or True
+    tc.work_units.fetch_ref = lambda repo, dest, **_: Path(dest).mkdir(parents=True, exist_ok=True) or True
     tc.work_units.prepare_checkout = lambda cfg, **_: True
     cap = {}
     tc.work_units.run_agent_host = lambda cwd, prompt, model, logdir, **_kwargs: cap.update(prompt=prompt) or 0
