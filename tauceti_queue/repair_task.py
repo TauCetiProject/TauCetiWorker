@@ -3727,24 +3727,26 @@ def _run_task(
                 priority=heavy_check_priority(task),
                 full=whole_library_checks(task),
             )
-        # Decision 395 B: every whole-library build feeds the module-time history, and a prepare judges its
-        # members' new and changed modules after a green build.
+        # Decision 395 B: green whole-library builds feed the module-time history, and a prepare judges its
+        # members' new and changed modules after a green build, measuring the suspects alone. Only where the
+        # worker verifies what it submits (its audits on, artifacts warm): a removal is always rebuilt.
         module_limit = module_times.Tracker(
             cfg.clone,
             task.validation_base,
             module_times.Limits.from_extra(task.extra),
-            judging=task.kind == "prepare",
+            judging=(
+                task.kind == "prepare"
+                and cfg.worker_audits
+                and not (outcome.get("artifacts") or state.record.get("artifacts") or {}).get("cold")
+            ),
+            timer=lambda module, timeout: module_times.time_alone(
+                worktree, env_lake, tuple(cfg.lake), module, timeout, logdir / "module-alone.log"
+            ),
         )
         outcome["module_times"] = module_limit.record
-        stream_observed = False
         limited: list[dict] = []
         limit_note: str | None = None  # for the agent, when the worker could not empty a limited member
-
-        def observe_stream() -> None:
-            nonlocal stream_observed
-            if stream is not None and not stream_observed and stream.finished.is_set():
-                stream_observed = True
-                module_limit.observe(logdir / "stream-build.log", start_tip)
+        ejections = 0  # removals the worker made: each costs a verification, which no agent budget pays for
 
         def remove_limited(tip: str, found: list[dict]) -> str | None:
             """Empty the members over the module-time limit in the chain at ``tip`` and check the worktree out
@@ -3752,7 +3754,7 @@ def _run_task(
             for entry in found:
                 log(
                     f"task {task.task_id}: {entry['member']} {'adds' if entry['kind'] == 'new' else 'changes'} "
-                    f"{entry['module']}, {entry['seconds']:g} s in the build (about {entry['alone']:g} s alone): "
+                    f"{entry['module']}, {entry['alone']:g} s alone against a limit of {entry['threshold']:g} s: "
                     "over the per-module elaboration limit; removing it"
                 )
             ejected = module_limit.reject(tip, found)
@@ -3800,11 +3802,20 @@ def _run_task(
             if not stream.wait_for_agent(cancel):
                 return cancelled("cancelled while the build streamed")
             outcome["stream_build"] = stream.summary()
-            observe_stream()
-            if task.kind == "prepare" and stream.finished.is_set() and stream.rc == 0:
+            streamed = stream.finished.is_set()
+            try:
+                # When the build failed early the agent starts now, while it goes on: only what Lake printed
+                # before then is the build of the chain as assembled.
+                printed = None if streamed else stream.log_path.stat().st_size
+            except OSError:
+                printed = 0
+            module_limit.observe(stream.log_path, start_tip, end=printed, green=streamed and stream.rc == 0)
+            if streamed:
                 limited = module_limit.check(start_tip)
-                if limited and remove_limited(start_tip, limited) is None:
-                    limit_note = module_limit.agent_note()
+                if limited:
+                    ejections += 1
+                    if remove_limited(start_tip, limited) is None:
+                        limit_note = module_limit.agent_note()
             if (
                 task.kind == "prepare"
                 and stream.finished.is_set()
@@ -3902,18 +3913,6 @@ def _run_task(
         # A parallel check with no streamed build goes straight to verification too; a failed
         # verification then runs the agent on its findings like any repair round.
         skip_agent = bool(pending_delivery) or clean_check or (parallel_check_task(task) and stream is None)
-        if limited:
-            if limit_note is None:
-                # The worker emptied the members over the module-time limit: a chain that built clean goes
-                # straight to verification; otherwise the agent repairs the rest of it.
-                chain_before = prompt_chain = read_chain(
-                    cfg.clone, task.validation_base, git(worktree, "rev-parse", "HEAD").strip()
-                )
-                ownership = compute_ownership(chain_before)
-                outcome["repair_context"] = ownership.summary()
-                skip_agent = skip_agent or not (stream.errors or stream.findings)
-            else:
-                feedback = limit_note if not feedback else feedback + "\n\n" + limit_note
         # Numeric projections are rewritten mechanically before an agent sees them: the first findings
         # (the stream's too) and those of each failed verification (`rewrite_projections`).
         projections_due = (
@@ -3922,6 +3921,16 @@ def _run_task(
             and not continuation
             and not (outcome.get("artifacts") or {}).get("cold")
         )
+        if limited and limit_note is None:
+            # The worker emptied the members over the module-time limit. The stream's findings may be theirs:
+            # verify the rest of the chain first, and give the agent what that verification finds.
+            chain_before = prompt_chain = read_chain(
+                cfg.clone, task.validation_base, git(worktree, "rev-parse", "HEAD").strip()
+            )
+            ownership = compute_ownership(chain_before)
+            outcome["repair_context"] = ownership.summary()
+            skip_agent = True
+            projections_due = False
         while True:
             attempt += 1
             if cancel.is_set() or stopping():
@@ -3951,6 +3960,12 @@ def _run_task(
                     if not findings_left(findings, worktree, stream is not None and attempt == 1):
                         log(f"task {task.task_id}: nothing left for the agent after the numeric projection rewrite")
                         skip_agent = True
+            if limit_note is not None:
+                # The worker could not empty the members over the module-time limit (a later member conflicts):
+                # the agent must, whatever else it has to do.
+                feedback = limit_note if not feedback else feedback + "\n\n" + limit_note
+                limit_note = None
+                skip_agent = False
             if (
                 attempt == 1
                 and not early_handoffs
@@ -3959,6 +3974,7 @@ def _run_task(
                 and task.kind in ("repair", "prepare")
                 and cfg.parallel_agents > 1
                 and not (outcome.get("artifacts") or {}).get("cold")
+                and not limited  # the findings may be a removed member's
             ):
                 # Independent failing groups are repaired by concurrent agents first; what they leave
                 # (nothing, a group that failed, a build that still fails) goes to the usual agent below.
@@ -4139,6 +4155,22 @@ def _run_task(
                     prior_base=task.base,
                     large_refactors=task.large_refactor_heads,
                 )
+            stamped = module_limit.stamp(tip)
+            if stamped != tip and not git(worktree, "status", "--porcelain", "--untracked-files=no").strip():
+                # The agent emptied a member over the module-time limit without its explanation: append it, so
+                # the controller withdraws the member with it.
+                git(worktree, "checkout", "--quiet", "--force", "--detach", stamped)
+                tip = stamped
+                git(cfg.clone, "update-ref", f"{RESULT_REF_PREFIX}/{task.task_id}/attempt-{attempt}", tip)
+                report = repair.chain_report(
+                    cfg.clone,
+                    task.validation_base,
+                    task.tip,
+                    tip,
+                    task.member_keys,
+                    prior_base=task.base,
+                    large_refactors=task.large_refactor_heads,
+                )
             for member in module_limit.left_in(tip):
                 # The worker removed it under the module-time limit, or asked the agent to: it stays empty.
                 report["problems"].append(
@@ -4161,7 +4193,7 @@ def _run_task(
                 detail = format_report(report)
                 if agent["status"] == "failed":
                     detail = f"agent exited {agent.get('rc')}\n{detail}"
-                if attempt < cfg.agent_attempts and not rebasing:
+                if attempt < cfg.agent_attempts + ejections and not rebasing:
                     feedback = (
                         "Local validation of the previous attempt's chain:\n"
                         + detail
@@ -4214,6 +4246,10 @@ def _run_task(
                         )
                 # Compile the final chain, capture its native output map and run every check.
                 state.write("verifying", attempt=attempt, tip=tip)
+                try:
+                    verify_log_start = (logdir / "verify-build.log").stat().st_size
+                except OSError:
+                    verify_log_start = 0
                 verification = repair_audit.verify(
                     worktree,
                     env_lake,
@@ -4237,13 +4273,13 @@ def _run_task(
                     # Stopped or the claim lost, perhaps while waiting for the host's heavy-check lock.
                     return cancelled("cancelled while verifying")
                 if (verification.get("build") or {}).get("rc") == 0:
-                    observe_stream()
-                    module_limit.observe(logdir / "verify-build.log", tip)
-                    found = module_limit.check(tip) if task.kind == "prepare" else []
+                    module_limit.observe(logdir / "verify-build.log", tip, start=verify_log_start)
+                    found = module_limit.check(tip)
                     if found:
                         # Members over the module-time limit leave the chain before anything else is fixed:
-                        # the findings of this verification may be theirs.
+                        # the findings of this verification may be theirs. The next verification is free.
                         limited += found
+                        ejections += 1
                         if remove_limited(tip, found) is not None:
                             chain_before = prompt_chain = read_chain(
                                 cfg.clone, task.validation_base, git(worktree, "rev-parse", "HEAD").strip()
@@ -4253,7 +4289,8 @@ def _run_task(
                             skip_agent = True
                         else:
                             findings = repair.empty_findings()
-                            feedback = module_limit.agent_note()
+                            feedback = None
+                            limit_note = module_limit.agent_note()
                         continue
                 if "early_lint" in verification:
                     outcome.setdefault("early_lint", []).append(
@@ -4333,7 +4370,7 @@ def _run_task(
                         for hit in hits:
                             refuse_additive(cfg.clone, task.batch_id, hit["commit"])
                         detail += "\n\n" + additive_feedback(hits)
-                    if verify_rounds < cfg.verify_retries:
+                    if verify_rounds < cfg.verify_retries + ejections:
                         if rebasing:
                             # The agent resolved conflicts and never saw the whole chain: repair the chain
                             # on its target as a repair task would.

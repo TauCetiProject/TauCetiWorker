@@ -5841,11 +5841,22 @@ class ModuleTimeLimit(Fixture):
     limit, emptying its commit with an explanation the withdrawal comment quotes."""
 
     BROKEN = ()
-    MEMBER_FILES = {2: {"TauCeti/Two.lean": "-- STUB_SECONDS 900\ntheorem two : True := trivial\n"}}
+    MEMBER_FILES = {2: {"TauCeti/Two.lean": "-- STUB_SECONDS 400\ntheorem two : True := trivial\n"}}
 
     def setUp(self):
         super().setUp()
         self.service.tasks[1]["kind"] = "prepare"
+        self.alone: list[str] = []
+
+        def time_alone(worktree, env, lake, module, timeout, log):
+            # The stub's `lake env lean`: the module's STUB_SECONDS, as for its build.
+            self.alone.append(module)
+            found = re.search(r"STUB_SECONDS (\d+)", (worktree / module_times.path_of(module)).read_text())
+            return min(float(found[1]) if found else 0.1, timeout)
+
+        patcher = patch.object(module_times, "time_alone", time_alone)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def chain(self, tip: str) -> list:
         return chain_tool.chain_commits(self.content.clone, self.content.base, tip)
@@ -5858,15 +5869,16 @@ class ModuleTimeLimit(Fixture):
         record = outcome["module_times"]
         [rejected] = record["rejected"]
         self.assertEqual(
-            (rejected["member"], rejected["module"], rejected["seconds"], rejected["kind"]),
-            (f"{PROJECT}#2", "TauCeti.Two", 900.0, "new"),
+            (rejected["member"], rejected["module"], rejected["seconds"], rejected["alone"], rejected["kind"]),
+            (f"{PROJECT}#2", "TauCeti.Two", 400.0, 400.0, "new"),
         )
-        self.assertEqual([b["log"] for b in record["builds"]], ["stream-build.log", "verify-build.log"])
+        self.assertEqual(self.alone, ["TauCeti.Two"], "only the suspect is measured alone")
+        self.assertEqual([b["log"] for b in record["builds"]], [repair_stream.BUILD_LOG, "verify-build.log"])
         tip = self.service.results[0]["tip_sha"]
         one, two, three = self.chain(tip)
         self.assertEqual(two.tree, chain_tool.tree_of(self.content.clone, two.parents[0]), "emptied")
         self.assertIn(module_times.MARKER, two.message)
-        self.assertIn("`TauCeti.Two` took 900 s", two.message)
+        self.assertIn("`TauCeti.Two` took 400 s to elaborate on its own", two.message)
         self.assertIn("a new module may take at most 300 s", two.message)
         self.assertNotEqual(one.tree, chain_tool.tree_of(self.content.clone, one.parents[0]))
         self.assertNotEqual(three.tree, chain_tool.tree_of(self.content.clone, three.parents[0]))
@@ -5886,8 +5898,9 @@ class ModuleTimeLimit(Fixture):
         cfg = self.config()
         outcome = repair_task.claim_and_run(cfg, self.client(cfg))
         self.assertEqual((outcome["status"], outcome["reason"]), ("released", "prepared_clean"), outcome)
-        judged = {e["module"]: e["seconds"] for e in outcome["module_times"]["judged"]}
-        self.assertEqual(judged, {"TauCeti.One": 0.1, "TauCeti.Two": 900.0, "TauCeti.Three": 0.1})
+        judged = {e["module"]: e["estimate"] for e in outcome["module_times"]["judged"]}
+        self.assertEqual(judged, {"TauCeti.One": 0.1, "TauCeti.Two": 400.0, "TauCeti.Three": 0.1})
+        self.assertEqual(self.alone, [], "far under the limit: nothing measured alone")
 
     def test_a_repair_is_not_judged(self):
         self.service.tasks[1]["kind"] = "repair"

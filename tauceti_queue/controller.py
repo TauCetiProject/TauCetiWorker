@@ -379,10 +379,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Decision 395 B, the per-module elaboration limit (`module_times`): after a green build a `prepare`
     # task removes a member that adds a module taking over `module_time_new_limit_seconds`, or makes a
     # module it changes more than `module_time_slowdown_percent` of its earlier time and more than
-    # `module_time_slowdown_seconds` slower. Times are scaled from the prepare's parallel build to a module
-    # built alone by `module_time_queue_factor_percent` (measured 1.54 times, 16 Dec 2026). The member is
-    # emptied with an explanation naming the module, its time and the limit, and withdrawn like a member a
-    # repair emptied. Sent in a prepare's claim (`extra.module_time_limits`); 0 turns a rule off.
+    # `module_time_slowdown_seconds` slower, measured alone. The build's times, divided by
+    # `module_time_queue_factor_percent` (measured 1.54 times, 16 Dec 2026), pick the modules to measure.
+    # The member is emptied with an explanation naming the module, its time and the limit, and withdrawn
+    # like a member a repair emptied. Sent in a prepare's claim (`extra.module_time_limits`); 0 turns a
+    # rule off.
     "module_time_new_limit_seconds": 300,
     "module_time_slowdown_percent": 150,
     "module_time_slowdown_seconds": 60,
@@ -3251,7 +3252,9 @@ class Controller:
                             and not member["withdrawn"]
                             and not chain.landed_commit(landed, member["source_pr"])
                             # Removed under the module-time limit: withdrawn below, not a problem anticipated.
-                            and not self._module_limit(outcome.explanation)
+                            and not (
+                                self._module_limit(outcome.explanation) and self.setting("withdraw_emptied_at_adoption")
+                            )
                         ):
                             self.store.update("members", {"id": member["id"]}, **values)
                             self._anticipate(batch, dict(member, **values), outcome.explanation.strip(), now)
@@ -9409,7 +9412,13 @@ class Controller:
                         task_id=edit.get("task_id"),
                         commit=sha,
                     )
-                limit = bool(edit) and self._module_limit(edit.get("explanation", ""))
+                # Removed under the module-time limit: withdrawn now, as `_adopt` withdraws it (with the
+                # setting off, it is anticipated or rejected at landing like any emptied member).
+                limit = (
+                    bool(edit)
+                    and self._module_limit(edit.get("explanation", ""))
+                    and bool(self.setting("withdraw_emptied_at_adoption"))
+                )
                 if (
                     edit
                     and member["no_repair"]
@@ -9421,7 +9430,6 @@ class Controller:
                     self._anticipate(head, dict(member, **values), edit.get("explanation", ""), now)
                 elif (
                     limit
-                    and self.setting("withdraw_emptied_at_adoption")
                     and not member["withdrawn"]
                     and self._commit_empty(sha)
                     and not chain.landed_commit(landed, member["source_pr"])
@@ -13805,11 +13813,11 @@ class Controller:
 
     @staticmethod
     def _module_limit(explanation: str) -> bool:
-        """The member was emptied by a prepare under the per-module elaboration limit (decision 395 B),
-        whose explanation starts with `module_times.MARKER`."""
+        """The member was emptied by a prepare under the per-module elaboration limit (decision 395 B):
+        a line of its explanation starts with `module_times.MARKER`."""
         from .module_times import MARKER
 
-        return MARKER in (explanation or "")
+        return any(line.startswith(MARKER) for line in (explanation or "").splitlines())
 
     def _emptied_comment(
         self, batch: dict[str, Any], member: dict[str, Any], task: dict[str, Any] | None, explanation: str

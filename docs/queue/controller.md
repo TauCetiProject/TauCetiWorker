@@ -1045,7 +1045,7 @@ and reported in status:
 | `module_time_new_limit_seconds` | 300 | the per-module elaboration limit of a `prepare` (decision 395 B, [repair-task.md](repair-task.md), "Per-module elaboration limit"): a member adding a module slower than this, alone, is emptied and withdrawn; 0 turns the rule off |
 | `module_time_slowdown_percent` | 150 | a member making a module it changes slower than this percentage of its earlier time, and by more than `module_time_slowdown_seconds`, is emptied and withdrawn; 0 turns the rule off |
 | `module_time_slowdown_seconds` | 60 | the least slowdown, in seconds alone, the rule above counts |
-| `module_time_queue_factor_percent` | 150 | how much slower a module builds in a typical prepare than alone; the prepare's times are divided by it before the limits apply. All four are sent in a prepare's claim, `extra.module_time_limits` |
+| `module_time_queue_factor_percent` | 150 | how much slower a module builds in a typical prepare than alone; the prepare's times are divided by it to pick the modules measured alone, whose time the limits apply to. All four are sent in a prepare's claim, `extra.module_time_limits` |
 | `stall_interval_seconds` | 900 | build silence after which status raises a stall |
 | `publication_enabled` | false | shadow mode when false: no dispatch, promotion, comment, label, close or ref push; status says what would happen |
 | `claim_ttl_seconds` | 900 | claim lifetime between renewals |

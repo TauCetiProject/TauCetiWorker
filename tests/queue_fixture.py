@@ -3395,6 +3395,14 @@ class RepairOrReject(QueueFixture):
         self.assertEqual((row["state"], row["reason"]), ("cancelled", "empty-commit"))
         self.assertEqual(self.controller.store.journal_entries("problem-anticipated"), [])
 
+    def test_without_withdrawal_at_adoption_a_labelled_member_removed_under_the_limit_is_anticipated(self):
+        from tauceti_queue import module_times
+
+        self.controller.set_setting("withdraw_emptied_at_adoption", False, "t")
+        self.NOTE = module_times.MARKER + " `TauCeti.Other` took 900 s; a new module may take at most 300 s."
+        self.withdrawn_head()
+        self.assertEqual(len(self.controller.store.journal_entries("problem-anticipated")), 1)
+
     def test_a_labelled_member_the_agent_empties_is_withdrawn_and_not_closed_as_merged(self):
         head = self.withdrawn_head()
         row = {i["number"]: i for i in self.controller.inputs()}[102]

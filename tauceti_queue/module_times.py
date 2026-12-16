@@ -1,31 +1,32 @@
 """The per-module elaboration limit of the queue's prepare (decision 395 B).
 
-Lake prints each module it compiles with its time (``✔ [12/345] Built TauCeti.Foo (412s)``). After a
-green build of a ``prepare`` task the worker reads those times for the modules the batch's members
-add or change and removes the member responsible for a module over the limit:
+A ``prepare`` task removes a batch member that adds a new module taking more than ``new_seconds``
+(300 s) to elaborate, or makes a module it changes more than ``slowdown_percent`` (150 %) of its earlier
+time and more than ``slowdown_seconds`` (60 s) slower. The limits mean a module elaborated on its own.
+Modules no member adds or changes are never judged: existing slow modules are grandfathered.
 
-- a new module (no file at the batch's base) slower than ``new_seconds`` (300 s);
-- a changed module more than ``slowdown_percent`` (150 %) of its earlier time and more than
-  ``slowdown_seconds`` (60 s) slower than it.
+**Screening, then measuring.** Lake prints each module it compiles with its time
+(``✔ [12/345] Built TauCeti.Foo (412s)``), but a module built among 32 parallel Lean jobs takes longer
+than alone, by a factor that varies with the host's load. Over the repair workers' build logs on
+tauchonki2 to 16 Dec 2026, the 76 modules of at least 60 s built both in prepare-sized builds (over
+5,000 modules) and in small ones (under 400) took a median 1.54 times as long in the large builds
+(quartiles 1.16 and 1.84), and single builds took several times as long under memory pressure. So the
+build's times only select the modules to measure: each time is scaled by the build's own contention
+factor (the median ratio of its times to the history's over the modules with a history at the same
+source, `contention_factor`) and by ``queue_factor_percent`` (150) to an estimate for the module alone,
+and a module whose estimate reaches `SCREEN_PERCENT` of its limit, or that no build timed, is then
+elaborated on its own in the built worktree (``lake env lean``, `time_alone`). Only that time removes a
+member, within `MEASURE_BUDGET_SECONDS` per task; what the budget leaves unmeasured is not judged.
 
-Modules no member adds or changes are never judged: existing slow modules are grandfathered. A module
-two members change is attributed to the last of them, whose commit leaves its final text.
+**Attribution.** A module is charged to the last member whose commit changes its source. It is not
+judged when another member changes a module it imports (directly or not), since that change may be
+what slowed it, nor when a member changes the build itself (toolchain, manifest or Lakefile).
 
-**Calibration.** The prepare builds about 10,000 modules with 32 Lean jobs, and a module takes longer
-there than alone. Over the repair workers' build logs on tauchonki2 to 16 Dec 2026, the 76 modules of
-at least 60 s built both in prepare-sized builds (over 5,000 modules) and in small ones (under 400)
-took a median 1.54 times as long in the large builds (quartiles 1.16 and 1.84), and some single builds
-took several times as long under memory pressure. So each time is first scaled to typical prepare
-conditions by the build's own contention factor: the median ratio of the build's times to the
-history's, over the modules with a history at the same blob (`contention_factor`). Then
-``queue_factor_percent`` (150) converts typical prepare conditions to a module built alone, which is
-what the limits mean. A small build without such references is taken as alone.
-
-**History.** Earlier times come from the workers' own builds, kept in a SQLite file in the shared
-clone's Git directory (`HISTORY_FILE`): for each module and source blob, its latest `SAMPLES` times from
-builds of at least `HISTORY_MIN_BUILT` modules. A changed module's earlier time is the median of its
-samples at the base's blob; without one the module is not judged (it fails open), and neither is any
-module when the history cannot be read.
+**History.** Earlier times come from the workers' own green builds of at least `HISTORY_MIN_BUILT`
+modules, kept in a SQLite file in the shared clone's Git directory (`HISTORY_FILE`): for each module,
+source blob and build inputs, its latest `SAMPLES` times. A changed module's earlier time is the median
+at the base's source, scaled by the queue factor; without one the module is not judged (it fails open),
+and neither is any module when the history cannot be read.
 
 **Removal.** The worker empties the member's commit itself, replaying the later members onto it
 (`eject`), and appends an explanation that starts with `MARKER` and names the module, its time and the
@@ -36,22 +37,31 @@ the same path as a member a repair reduced to an empty commit (``withdraw_emptie
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import dataclasses
+import hashlib
 import re
 import sqlite3
 import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from tauceti_queue import chain as chain_tool
 
 # What every removal's explanation starts with; the controller recognises it (`Controller._module_limit`).
 MARKER = "Removed by the merge queue's per-module elaboration limit."
-BUILT = re.compile(r"\] Built (TauCeti(?:\.[^\s(]+)+) \((\d+(?:\.\d+)?)(ms|s)\)")
+# Lake's line for a compiled module, at the start of a line. A module or job number seen twice in one
+# build (a diagnostic can quote such a line) is not trusted (`parse_times`).
+BUILT = re.compile(
+    r"^(?:✔|⚠|✖) \[(\d+)/\d+\] Built (TauCeti(?:\.[^\s(]+)+) \((\d+(?:\.\d+)?)(ms|s)\)[^\S\n]*$", re.MULTILINE
+)
 MODULE_PATH = re.compile(r"^(TauCeti/[^\s]+)\.lean$")
+# Files outside the library that change every module's build: a member changing one is not judged.
+BUILD_INPUTS = ("lean-toolchain", "lake-manifest.json", "lakefile.lean", "lakefile.toml")
 HISTORY_FILE = "tauceti-module-times.sqlite"
 SAMPLES = 5  # the latest times kept per module and blob; the baseline is their median
 HISTORY_MIN_BUILT = 1000  # only prepare-sized builds feed the history
@@ -60,6 +70,8 @@ REFERENCE_FLOOR_SECONDS = 10.0  # faster modules are too noisy to measure the bu
 MIN_REFERENCES = 20
 FACTOR_BOUNDS = (0.25, 10.0)
 SQLITE_TIMEOUT_SECONDS = 60.0
+SCREEN_PERCENT = 75  # an estimate this close to its limit is measured alone
+MEASURE_BUDGET_SECONDS = 1800  # per task, for the modules measured alone
 
 
 @dataclasses.dataclass(frozen=True)
@@ -92,12 +104,15 @@ class Limits:
 
 
 def parse_times(text: str) -> dict[str, float]:
-    """Seconds per module from a ``lake build`` log; a module built twice keeps its last time."""
-    times: dict[str, float] = {}
+    """Seconds per module from a ``lake build`` log. A module, or a job number, that appears on more than
+    one line is left out: Lake prints each once, so the other line is not Lake's."""
+    entries = []
     for match in BUILT.finditer(text):
-        value = float(match[2])
-        times[match[1]] = value / 1000 if match[3] == "ms" else value
-    return times
+        value = float(match[3])
+        entries.append((int(match[1]), match[2], value / 1000 if match[4] == "ms" else value))
+    modules = collections.Counter(module for _, module, _ in entries)
+    numbers = collections.Counter(number for number, _, _ in entries)
+    return {module: seconds for number, module, seconds in entries if modules[module] == 1 and numbers[number] == 1}
 
 
 def module_of(path: str) -> str | None:
@@ -109,19 +124,34 @@ def path_of(module: str) -> str:
     return module.replace(".", "/") + ".lean"
 
 
-def tree_blobs(clone: Path, revision: str) -> dict[str, str]:
-    """Module name to source blob, for every ``TauCeti/**.lean`` at ``revision``."""
-    out = chain_tool.git(clone, "ls-tree", "-r", "-z", revision, "--", "TauCeti")
-    blobs = {}
+@dataclasses.dataclass(frozen=True)
+class Tree:
+    """A revision's library: each module's source blob, and a digest of the build inputs."""
+
+    blobs: dict[str, str]
+    inputs: str
+
+    def key(self, module: str) -> str:
+        """The history's key for the module at this revision."""
+        return f"{self.blobs[module]}:{self.inputs}"
+
+
+def tree_of(clone: Path, revision: str) -> Tree:
+    out = chain_tool.git(clone, "ls-tree", "-r", "-z", revision, "--", "TauCeti", *BUILD_INPUTS)
+    blobs: dict[str, str] = {}
+    inputs = []
     for entry in out.split("\0"):
         if not entry:
             continue
         meta, _, path = entry.partition("\t")
         parts = meta.split()
-        module = module_of(path)
-        if module and len(parts) == 3 and parts[1] == "blob":
+        if len(parts) != 3 or parts[1] != "blob":
+            continue
+        if path in BUILD_INPUTS:
+            inputs.append(f"{path} {parts[2]}")
+        elif module := module_of(path):
             blobs[module] = parts[2]
-    return blobs
+    return Tree(blobs, hashlib.sha256("\n".join(sorted(inputs)).encode()).hexdigest()[:16])
 
 
 def history_path(clone: Path) -> Path:
@@ -130,79 +160,144 @@ def history_path(clone: Path) -> Path:
 
 
 class History:
-    """The workers' shared module times (`HISTORY_FILE`). Each call opens its own connection."""
+    """The workers' shared module times (`HISTORY_FILE`), by module and `Tree.key`. Each call opens its
+    own connection; a write holds the database's write lock from its first read."""
 
     def __init__(self, path: Path):
         self.path = path
 
     @contextlib.contextmanager
     def _connect(self):
-        connection = sqlite3.connect(self.path, timeout=SQLITE_TIMEOUT_SECONDS)
+        connection = sqlite3.connect(self.path, timeout=SQLITE_TIMEOUT_SECONDS, isolation_level=None)
         try:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS samples (module TEXT NOT NULL, blob TEXT NOT NULL, "
                 "times TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY (module, blob))"
             )
-            with connection:
-                yield connection
+            yield connection
         finally:
             connection.close()
 
-    def record(self, times: dict[str, float], blobs: dict[str, str], *, now: float | None = None) -> int:
+    def record(self, times: dict[str, float], tree: Tree, *, now: float | None = None) -> int:
         """Add one build's times; returns how many modules were recorded."""
         now = time.time() if now is None else now
-        rows = [(module, blobs[module], seconds) for module, seconds in times.items() if module in blobs]
+        rows = [(module, tree.key(module), seconds) for module, seconds in times.items() if module in tree.blobs]
         with self._connect() as db:
-            for module, blob, seconds in rows:
-                found = db.execute("SELECT times FROM samples WHERE module=? AND blob=?", (module, blob)).fetchone()
-                kept = [float(t) for t in found[0].split()] if found else []
-                kept = (kept + [seconds])[-SAMPLES:]
-                db.execute(
-                    "INSERT OR REPLACE INTO samples (module, blob, times, updated) VALUES (?, ?, ?, ?)",
-                    (module, blob, " ".join(f"{t:g}" for t in kept), now),
-                )
-            db.execute("DELETE FROM samples WHERE updated < ?", (now - HISTORY_RETENTION_SECONDS,))
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                for module, key, seconds in rows:
+                    found = db.execute("SELECT times FROM samples WHERE module=? AND blob=?", (module, key)).fetchone()
+                    kept = [float(t) for t in found[0].split()] if found else []
+                    kept = (kept + [seconds])[-SAMPLES:]
+                    db.execute(
+                        "INSERT OR REPLACE INTO samples (module, blob, times, updated) VALUES (?, ?, ?, ?)",
+                        (module, key, " ".join(f"{t:g}" for t in kept), now),
+                    )
+                db.execute("DELETE FROM samples WHERE updated < ?", (now - HISTORY_RETENTION_SECONDS,))
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            db.execute("COMMIT")
         return len(rows)
 
     def baselines(self, keys: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[float, int]]:
-        """(median, sample count) for each (module, blob) with samples."""
+        """(median, sample count) for each (module, key) with samples."""
         found: dict[tuple[str, str], tuple[float, int]] = {}
         with self._connect() as db:
-            for module, blob in keys:
-                row = db.execute("SELECT times FROM samples WHERE module=? AND blob=?", (module, blob)).fetchone()
+            for module, key in keys:
+                row = db.execute("SELECT times FROM samples WHERE module=? AND blob=?", (module, key)).fetchone()
                 if row:
                     kept = [float(t) for t in row[0].split()]
                     if kept:
-                        found[(module, blob)] = (statistics.median(kept), len(kept))
+                        found[(module, key)] = (statistics.median(kept), len(kept))
         return found
 
 
-def member_changes(clone: Path, base: str, tip: str) -> tuple[dict[str, str], list[chain_tool.ChainCommit]]:
-    """For each module some member's commit adds or changes, the ``Source-PR`` of the last such member;
-    and the chain's commits."""
-    commits = chain_tool.chain_commits(clone, base, tip)
+@dataclasses.dataclass
+class Changes:
+    """Who changes what in a chain: for each module some member's commit gives a new source, the
+    ``Source-PR`` of the last such member; and whether any commit changes a build input."""
+
+    owner: dict[str, str]
+    inputs_changed: bool
+
+
+def member_changes(clone: Path, base: str, tip: str) -> Changes:
     owner: dict[str, str] = {}
-    for commit in commits:
-        if not commit.source_pr:
-            continue
-        out = chain_tool.git(
-            clone, "diff-tree", "-r", "-z", "--no-commit-id", "--no-renames", "--name-status", commit.sha
-        )
+    inputs_changed = False
+    for commit in chain_tool.chain_commits(clone, base, tip):
+        out = chain_tool.git(clone, "diff-tree", "-r", "-z", "--no-commit-id", "--no-renames", "--raw", commit.sha)
         fields = [f for f in out.split("\0") if f]
-        for status, path in zip(fields[::2], fields[1::2], strict=False):
+        for meta, path in zip(fields[::2], fields[1::2], strict=False):
+            parts = meta.split()
+            if len(parts) != 5 or parts[2] == parts[3]:
+                continue  # a mode change alone gives no new source
+            if path in BUILD_INPUTS:
+                inputs_changed = True
             module = module_of(path)
-            if module and status[:1] in ("A", "M", "T"):
+            if module and commit.source_pr and parts[4][:1] in ("A", "M", "T"):
                 owner[module] = commit.source_pr
-    return owner, commits
+    return Changes(owner, inputs_changed)
+
+
+def read_blobs(clone: Path, shas: list[str]) -> dict[str, bytes]:
+    """The contents of ``shas``, with one ``git cat-file --batch``."""
+    if not shas:
+        return {}
+    out = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=clone,
+        input="".join(f"{sha}\n" for sha in shas).encode(),
+        capture_output=True,
+        check=True,
+    ).stdout
+    found: dict[str, bytes] = {}
+    position = 0
+    for sha in shas:
+        end = out.index(b"\n", position)
+        header = out[position:end].split()
+        position = end + 1
+        if len(header) == 3:
+            size = int(header[2])
+            found[sha] = out[position : position + size]
+            position += size + 1
+    return found
+
+
+class Imports:
+    """The library's import graph at a revision, read lazily from the source blobs (cached by blob)."""
+
+    def __init__(self, clone: Path):
+        self.clone = clone
+        self.by_blob: dict[str, list[str]] = {}
+
+    def closure(self, tree: Tree, module: str) -> set[str]:
+        """The library modules ``module`` imports, directly or not."""
+        from tauceti_queue.repair_numproj import header_imports
+
+        seen: set[str] = set()
+        layer = [module]
+        while layer:
+            missing = [tree.blobs[m] for m in layer if tree.blobs[m] not in self.by_blob]
+            for sha, text in read_blobs(self.clone, list(dict.fromkeys(missing))).items():
+                self.by_blob[sha] = header_imports(text.decode(errors="replace"))
+            following = []
+            for current in layer:
+                for imported in self.by_blob.get(tree.blobs[current], []):
+                    if imported in tree.blobs and imported not in seen and imported != module:
+                        seen.add(imported)
+                        following.append(imported)
+            layer = following
+        return seen
 
 
 @dataclasses.dataclass
 class Measurement:
-    """One build's times, scaled to a module built alone (``alone``) with the build's factors."""
+    """One build's times, with the factors that scale them to an estimate for a module built alone."""
 
     times: dict[str, float]
-    blobs: dict[str, str]
+    tree: Tree
     factor: float
     references: int
     queue_factor: float
@@ -215,16 +310,14 @@ def queue_scale(limits: Limits) -> float:
     return (limits.queue_factor_percent or 100) / 100
 
 
-def contention_factor(
-    times: dict[str, float], blobs: dict[str, str], baselines: dict, exclude: set[str]
-) -> tuple[float, int]:
-    """The build's time against the history for modules no member changed (median ratio), and how
-    many modules gave it; 1.0 with fewer than `MIN_REFERENCES`."""
+def contention_factor(times: dict[str, float], tree: Tree, baselines: dict) -> tuple[float, int]:
+    """The build's time against the history (median ratio over the modules with one), and how many
+    modules gave it; 1.0 with fewer than `MIN_REFERENCES`."""
     ratios = []
     for module, seconds in times.items():
-        if module in exclude or module not in blobs:
+        if module not in tree.blobs:
             continue
-        found = baselines.get((module, blobs[module]))
+        found = baselines.get((module, tree.key(module)))
         if found and found[0] >= REFERENCE_FLOOR_SECONDS:
             ratios.append(seconds / found[0])
     if len(ratios) < MIN_REFERENCES:
@@ -233,78 +326,34 @@ def contention_factor(
     return min(high, max(low, statistics.median(ratios))), len(ratios)
 
 
-def measure(times: dict[str, float], blobs: dict[str, str], history: History | None, limits: Limits) -> Measurement:
-    keys = [(m, blobs[m]) for m in times if m in blobs]
+def measure(times: dict[str, float], tree: Tree, history: History | None, limits: Limits) -> Measurement:
+    keys = [(m, tree.key(m)) for m in times if m in tree.blobs]
     baselines = history.baselines(keys) if history is not None and keys else {}
-    factor, references = contention_factor(times, blobs, baselines, set())
+    factor, references = contention_factor(times, tree, baselines)
     # Scaled to typical prepare conditions (by the build's own factor, or as a prepare-sized build), the
     # time is then scaled to a module built alone; a small build without references is taken as alone.
     scaled = references >= MIN_REFERENCES or len(times) >= HISTORY_MIN_BUILT
-    queue_factor = queue_scale(limits) if scaled else 1.0
-    return Measurement(times, blobs, factor, references, queue_factor)
+    return Measurement(times, tree, factor, references, queue_scale(limits) if scaled else 1.0)
 
 
-def judge(
+def assess(
     clone: Path,
     base: str,
     tip: str,
     measurements: list[Measurement],
     history: History | None,
     limits: Limits,
+    imports: Imports,
     skip: set[str] = frozenset(),
-) -> dict:
-    """The modules the members of ``base..tip`` add or change, judged against ``limits`` with their
-    latest measured time at their blob at ``tip``. Returns the record for the outcome, whose
-    ``violations`` name the module, the member and the explanation; members in ``skip`` (already
-    removed) are not judged."""
-    owner, _ = member_changes(clone, base, tip)
-    base_blobs = tree_blobs(clone, base)
-    tip_blobs = tree_blobs(clone, tip)
-    changed = {
-        m for m, pr in owner.items() if pr not in skip and tip_blobs.get(m) and tip_blobs[m] != base_blobs.get(m)
-    }
-    keys = [(m, base_blobs[m]) for m in changed if m in base_blobs]
-    baselines = history.baselines(keys) if history is not None and keys else {}
-    judged: list[dict] = []
-    violations: list[dict] = []
-    for module in sorted(changed):
-        measured = next(
-            (m for m in reversed(measurements) if module in m.times and m.blobs.get(module) == tip_blobs[module]),
-            None,
-        )
-        if measured is None:
-            continue
-        entry = {
-            "module": module,
-            "member": owner[module],
-            "seconds": round(measured.times[module], 1),
-            "alone": round(measured.alone(module), 1),
-            "kind": "new" if module not in base_blobs else "changed",
-        }
-        if entry["kind"] == "new":
-            if limits.new_seconds and entry["alone"] > limits.new_seconds:
-                entry["limit"] = limits.new_seconds
-                violations.append(entry)
-        else:
-            found = baselines.get((module, base_blobs[module]))
-            if found is None:
-                entry["baseline"] = None
-            else:
-                before = found[0] / queue_scale(limits)  # the history's builds are prepare-sized
-                entry["baseline"] = round(before, 1)
-                entry["baseline_samples"] = found[1]
-                if (
-                    limits.slowdown_percent
-                    and entry["alone"] * 100 > before * limits.slowdown_percent
-                    and entry["alone"] - before > limits.slowdown_seconds
-                ):
-                    violations.append(entry)
-        judged.append(entry)
-    for entry in violations:
-        entry["explanation"] = explanation(entry, limits)
-    return {
-        "judged": judged,
-        "violations": violations,
+) -> tuple[list[dict], dict]:
+    """The modules the members of ``base..tip`` add or change (members in ``skip``, already removed, are
+    left out), each with its limit (``threshold``, seconds alone) and the builds' estimate for it alone
+    (``estimate``; None when no build or history has one at its source). Entries with a ``skipped``
+    reason are not judged. Also the summary of the builds."""
+    changes = member_changes(clone, base, tip)
+    base_tree = tree_of(clone, base)
+    tip_tree = tree_of(clone, tip)
+    record = {
         "builds": [
             {
                 "modules": len(m.times),
@@ -313,16 +362,77 @@ def judge(
                 "queue_factor": m.queue_factor,
             }
             for m in measurements
-        ],
+        ]
     }
+    if changes.inputs_changed:
+        record["skipped"] = "a member changes the build inputs"
+        return [], record
+    changed = {
+        m: pr
+        for m, pr in changes.owner.items()
+        if pr not in skip and m in tip_tree.blobs and tip_tree.blobs[m] != base_tree.blobs.get(m)
+    }
+    other = {m for m in tip_tree.blobs if tip_tree.blobs[m] != base_tree.blobs.get(m)}
+    keys = [(m, base_tree.key(m)) for m in changed if m in base_tree.blobs]
+    keys += [(m, tip_tree.key(m)) for m in changed]
+    baselines = history.baselines(keys) if history is not None and keys else {}
+    entries = []
+    for module in sorted(changed):
+        member = changed[module]
+        entry: dict = {
+            "module": module,
+            "member": member,
+            "kind": "new" if module not in base_tree.blobs else "changed",
+        }
+        entries.append(entry)
+        if entry["kind"] == "new":
+            if not limits.new_seconds:
+                entry["skipped"] = "rule off"
+                continue
+            entry["threshold"] = float(limits.new_seconds)
+        else:
+            found = baselines.get((module, base_tree.key(module)))
+            if not limits.slowdown_percent:
+                entry["skipped"] = "rule off"
+                continue
+            if found is None:
+                entry["skipped"] = "no earlier time"
+                continue
+            before = found[0] / queue_scale(limits)  # the history's builds are prepare-sized
+            entry.update(baseline=round(before, 1), baseline_samples=found[1])
+            entry["threshold"] = max(before * limits.slowdown_percent / 100, before + limits.slowdown_seconds)
+        closure = imports.closure(tip_tree, module)
+        others = sorted({changes.owner.get(d, "an unattributed change") for d in closure & other} - {member})
+        if others:
+            entry["skipped"] = "imports changes of " + ", ".join(others)
+            continue
+        signature = hashlib.sha256(
+            "\n".join([tip_tree.inputs, *(f"{d} {tip_tree.blobs[d]}" for d in sorted(closure | {module}))]).encode()
+        ).hexdigest()
+        entry["signature"] = signature
+        measured = next(
+            (
+                m
+                for m in reversed(measurements)
+                if module in m.times
+                and m.tree.inputs == tip_tree.inputs
+                and m.tree.blobs.get(module) == tip_tree.blobs[module]
+            ),
+            None,
+        )
+        if measured is not None:
+            entry.update(seconds=round(measured.times[module], 1), estimate=round(measured.alone(module), 1))
+        elif (found := baselines.get((module, tip_tree.key(module)))) is not None:
+            entry["estimate"] = round(found[0] / queue_scale(limits), 1)
+        else:
+            entry["estimate"] = None
+    return entries, record
 
 
 def explanation(entry: dict, limits: Limits) -> str:
     """The note appended to the removed member's commit, which the author's withdrawal comment quotes."""
-    measured = (
-        f"`{entry['module']}` took {entry['seconds']:g} s to elaborate in the batch's build, "
-        f"about {entry['alone']:g} s for a module built alone"
-    )
+    took = f"more than {entry['alone']:g} s (stopped then)" if entry.get("timed_out") else f"{entry['alone']:g} s"
+    measured = f"`{entry['module']}` took {took} to elaborate on its own (`lake env lean`, after the batch's build)"
     if entry["kind"] == "new":
         rule = f"this PR adds that module, and a new module may take at most {limits.new_seconds} s"
     else:
@@ -332,10 +442,26 @@ def explanation(entry: dict, limits: Limits) -> str:
             "slower than before"
         )
     return (
-        f"{MARKER} {measured}; {rule}. Times are scaled from the queue's parallel build to a module built "
-        "alone. To bring the PR back, make the module faster (for example split it, or simplify its "
-        "slowest proofs; `lake env lean -Dprofiler=true <file>` shows where the time goes)."
+        f"{MARKER} {measured}; {rule}. To bring the PR back, make the module faster (for example split it, or "
+        "simplify its slowest proofs; `lake env lean -Dprofiler=true <file>` shows where the time goes)."
     )
+
+
+def time_alone(
+    worktree: Path, env: dict, lake: tuple[str, ...], module: str, timeout: float, log: Path
+) -> float | None:
+    """Seconds to elaborate ``module`` on its own in the built ``worktree`` (``lake env lean``, sandboxed
+    like the builds); ``timeout`` when it is stopped then; None when it fails."""
+    from tauceti_queue import repair, repair_sandbox
+
+    try:
+        argv = repair_sandbox.sandboxed_lake([*lake, "env", "lean", path_of(module)], worktree, env)
+    except repair_sandbox.SandboxUnavailable:
+        return None
+    run = repair.run_logged(argv, worktree, log, env=env, timeout=timeout)
+    if run["timed_out"]:
+        return float(timeout)
+    return float(run["seconds"]) if run["rc"] == 0 else None
 
 
 def eject(clone: Path, base: str, tip: str, explanations: dict[str, str]) -> str | None:
@@ -382,19 +508,24 @@ def not_empty(clone: Path, base: str, tip: str, members: set[str]) -> list[str]:
 
 
 FAILURES = (OSError, sqlite3.Error, subprocess.SubprocessError, chain_tool.ChainError, RuntimeError, ValueError)
+Timer = Callable[[str, float], "float | None"]
 
 
 class Tracker:
-    """One task's use of the module times: every whole-library build feeds the shared history
-    (`observe`), and a ``prepare`` with ``limits`` judges its chain after a green build (`check`) and
-    removes the members over the limit (`reject`). It fails open: an error is recorded in the summary
-    and nothing is judged."""
+    """One task's use of the module times: whole-library builds feed the shared history (`observe`), and
+    a ``prepare`` with ``limits`` judges its chain after a green build (`check`), measuring the suspects
+    alone with ``timer`` (module, timeout), and removes the members over the limit (`reject`). It fails
+    open: an error is recorded in the summary and nothing is judged."""
 
-    def __init__(self, clone: Path, base: str, limits: Limits | None, *, judging: bool):
+    def __init__(self, clone: Path, base: str, limits: Limits | None, *, judging: bool, timer: Timer | None = None):
         self.clone = clone
         self.base = base
-        self.limits = limits if limits is not None and limits.enabled and judging else None
+        self.limits = limits if limits is not None and limits.enabled and judging and timer is not None else None
+        self.timer = timer
+        self.imports = Imports(clone)
         self.measurements: list[Measurement] = []
+        self.alone: dict[tuple[str, str], tuple[float, bool]] = {}  # (module, signature): seconds, timed out
+        self.spent = 0.0
         self.rejected: dict[str, dict] = {}  # by Source-PR: the violation that removed it
         self.record: dict = {"limits": dataclasses.asdict(self.limits) if self.limits else None, "builds": []}
         try:
@@ -403,40 +534,89 @@ class Tracker:
             self.history = None
             self.record["history_error"] = f"{type(error).__name__}: {error}"
 
-    def observe(self, log: Path, revision: str) -> None:
-        """Read the times of the build of ``revision`` whose log is ``log``; record them in the history
-        when the build was prepare-sized, and keep them for `check` when judging."""
+    def observe(self, log: Path, revision: str, *, start: int = 0, end: int | None = None, green: bool = True) -> None:
+        """Read the times of the build of ``revision`` that wrote bytes ``start`` to ``end`` of ``log``;
+        record them in the history when the build was green (``green``) and prepare-sized, and keep them
+        for `check` when judging."""
         try:
-            times = parse_times(log.read_text(errors="replace"))
+            with log.open("rb") as handle:
+                handle.seek(start if start <= log.stat().st_size else 0)  # 0: the log was written anew
+                data = handle.read() if end is None else handle.read(max(0, end - start))
+            times = parse_times(data.decode(errors="replace"))
             if not times:
                 return
-            blobs = tree_blobs(self.clone, revision)
+            tree = tree_of(self.clone, revision)
             build = {"log": log.name, "revision": revision, "modules": len(times)}
             if self.limits is not None:
-                measured = measure(times, blobs, self.history, self.limits)
+                measured = measure(times, tree, self.history, self.limits)
                 self.measurements.append(measured)
                 build.update(factor=round(measured.factor, 3), references=measured.references)
-            if self.history is not None and len(times) >= HISTORY_MIN_BUILT:
-                build["recorded"] = self.history.record(times, blobs)
+            if self.history is not None and green and len(times) >= HISTORY_MIN_BUILT:
+                build["recorded"] = self.history.record(times, tree)
             self.record["builds"].append(build)
         except FAILURES as error:
             self.record["error"] = f"{type(error).__name__}: {error}"
 
     def check(self, tip: str) -> list[dict]:
-        """The members of the chain at ``tip`` not yet removed that add or change a module over the
-        limit (one entry per member: its slowest module), judged on the builds observed so far."""
-        if self.limits is None or not self.measurements:
+        """The members of the chain at ``tip`` (checked out and built) not yet removed that add or change a
+        module over the limit, one entry per member (its slowest module)."""
+        if self.limits is None:
             return []
         try:
-            verdict = judge(
-                self.clone, self.base, tip, self.measurements, self.history, self.limits, set(self.rejected)
+            entries, summary = assess(
+                self.clone,
+                self.base,
+                tip,
+                self.measurements,
+                self.history,
+                self.limits,
+                self.imports,
+                set(self.rejected),
             )
         except FAILURES as error:
             self.record["error"] = f"{type(error).__name__}: {error}"
             return []
-        self.record["judged"] = verdict["judged"]
+        if "skipped" in summary:
+            self.record["skipped"] = summary["skipped"]
+        # Measure the suspects alone, the likeliest first: then the modules no build timed.
+        due = [
+            e
+            for e in entries
+            if "skipped" not in e and (e["estimate"] is None or e["estimate"] * 100 >= e["threshold"] * SCREEN_PERCENT)
+        ]
+        due.sort(key=lambda e: (e["estimate"] is None, -(e["estimate"] or 0) / e["threshold"]))
+        violations = []
+        for entry in due:
+            key = (entry["module"], entry["signature"])
+            if key not in self.alone:
+                if self.spent >= MEASURE_BUDGET_SECONDS:
+                    entry["skipped"] = "over the measuring budget"
+                    continue
+                timeout = round(entry["threshold"] * 1.5 + 60)
+                started = time.monotonic()
+                try:
+                    seconds = self.timer(entry["module"], timeout)
+                except FAILURES as error:
+                    seconds = None
+                    entry["error"] = f"{type(error).__name__}: {error}"
+                self.spent += time.monotonic() - started
+                if seconds is None:
+                    entry["skipped"] = "could not be measured alone"
+                    continue
+                self.alone[key] = (seconds, seconds >= timeout)
+            seconds, timed_out = self.alone[key]
+            entry.update(alone=round(seconds, 1), timed_out=timed_out)
+            if seconds > entry["threshold"]:
+                entry["explanation"] = explanation(entry, self.limits)
+                violations.append(entry)
+        for entry in entries:
+            entry.pop("signature", None)
+            if "threshold" in entry:
+                entry["threshold"] = round(entry["threshold"], 1)
+        self.record["judged"] = entries
+        self.record["measured_alone_seconds"] = round(self.spent, 1)
         worst: dict[str, dict] = {}
-        for entry in verdict["violations"]:
+        for entry in violations:
             if entry["alone"] > worst.get(entry["member"], {}).get("alone", -1):
                 worst[entry["member"]] = entry
         return list(worst.values())
@@ -453,6 +633,26 @@ class Tracker:
         except FAILURES as error:
             self.record["eject_error"] = f"{type(error).__name__}: {error}"
             return None
+
+    def stamp(self, tip: str) -> str:
+        """The chain at ``tip`` with the explanation appended to each removed member's empty commit that
+        lacks it (the agent emptied it, after a conflict); ``tip`` itself when none does or it fails."""
+        if not self.rejected:
+            return tip
+        try:
+            missing = {}
+            for commit in chain_tool.chain_commits(self.clone, self.base, tip):
+                entry = self.rejected.get(commit.source_pr or "")
+                if (
+                    entry is not None
+                    and commit.tree == chain_tool.tree_of(self.clone, commit.parents[0])
+                    and entry["explanation"] not in commit.message
+                ):
+                    missing[commit.source_pr] = entry["explanation"]
+            return (eject(self.clone, self.base, tip, missing) or tip) if missing else tip
+        except FAILURES as error:
+            self.record["stamp_error"] = f"{type(error).__name__}: {error}"
+            return tip
 
     def left_in(self, tip: str) -> list[str]:
         """Removed members whose commit at ``tip`` is not empty (an agent restored or kept them)."""
@@ -478,7 +678,7 @@ class Tracker:
 def backfill(clone: Path, roots: list[Path], *, out=sys.stdout) -> int:
     """Seed the history from the workers' existing streamed builds (``<root>/tasks/<id>/logs/stream-build.log``),
     oldest first, each read at its task's retained input tip (``refs/tauceti-queue/task/<id>/input``,
-    what the streamed build starts from). Logs whose tip is gone or whose build was small are skipped.
+    what the streamed build starts from). Logs whose tip is gone, or whose build failed or was small, are skipped.
     Returns how many builds were recorded."""
     history = History(history_path(clone))
     logs = sorted(
@@ -490,10 +690,11 @@ def backfill(clone: Path, roots: list[Path], *, out=sys.stdout) -> int:
         task_id = log.parent.parent.name
         try:
             tip = chain_tool.git(clone, "rev-parse", "--verify", "--quiet", f"refs/tauceti-queue/task/{task_id}/input")
-            times = parse_times(log.read_text(errors="replace"))
-            if len(times) < HISTORY_MIN_BUILT:
-                continue
-            count = history.record(times, tree_blobs(clone, tip.strip()), now=log.stat().st_mtime)
+            text = log.read_text(errors="replace")
+            times = parse_times(text)
+            if len(times) < HISTORY_MIN_BUILT or re.search(r"^✖ ", text, re.MULTILINE):
+                continue  # small, or failed: only green prepare-sized builds feed the history
+            count = history.record(times, tree_of(clone, tip.strip()), now=log.stat().st_mtime)
         except FAILURES as error:
             print(f"{log}: skipped ({type(error).__name__}: {error})", file=out)
             continue

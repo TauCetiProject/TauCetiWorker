@@ -1046,50 +1046,66 @@ with it and CI's fetch for the exact staging head finds these outputs.
 Decision 395 B (`tauceti_queue/module_times.py`). Nothing else checks what a module costs to build: in
 the week of 1 Dec 2026 a handful of new modules of 300 to 1,000 s each lengthened the median prepare
 from 35 to 61 minutes. So a `prepare` task judges the modules its members add or change after a green
-build, and removes the member responsible for one over the limit:
+build, and removes the member responsible for one over the limit, measured for the module on its own:
 
 - a new module (no file at the batch's base) slower than `module_time_new_limit_seconds` (300 s);
 - a changed module more than `module_time_slowdown_percent` (150 %) of its earlier time and more than
   `module_time_slowdown_seconds` (60 s) slower than it.
 
 The controller sends the four `module_time_*` runtime settings in the claim (`extra.module_time_limits`);
-a claim without them (an older controller) judges nothing. Modules no member adds or changes are never
-judged, so the library's existing slow modules are grandfathered. A module several members change is
-attributed to the last of them, whose commit leaves its final text.
+a claim without them (an older controller) judges nothing, and so does a worker without its audits or
+with cold artifacts, which would not rebuild the chain after a removal. Modules no member adds or changes
+are never judged, so the library's existing slow modules are grandfathered.
 
-**Times.** Lake prints each module it builds with its time (`Built TauCeti.Foo (412s)`). The worker reads
-them from `stream-build.log` and each `verify-build.log` of the task, with the module's source blob at the
-built revision, and judges a module on the latest time measured for its blob at the chain's tip. A
-prepare builds about 10,000 modules with 32 Lean jobs, and a module takes longer there than alone: over
-the repair workers' logs to 16 Dec 2026, the 76 modules of at least 60 s built both in prepare-sized
-builds (over 5,000 modules) and in small ones (under 400) took a median 1.54 times as long in the large
-ones (quartiles 1.16 and 1.84), and some single builds, under memory pressure, several times as long. So a
-time is first scaled to typical prepare conditions by the build's own contention factor (the median ratio
-of its time to the history's, over the modules of at least 10 s with a history at the same blob, when there
-are at least 20), then divided by `module_time_queue_factor_percent` (150 %) for a module built alone, which
-is what the limits mean. A small build without such references counts as alone.
+**Attribution.** A module is charged to the last member whose commit gives it a new source (a mode change
+alone does not count). It is not judged when another member changes a library module it imports, directly
+or not, since that change may be what slowed it, and nothing is judged when a member changes the build
+itself (`lean-toolchain`, `lake-manifest.json`, the Lakefile).
 
-**History.** Every build of at least 1,000 modules, of any task kind, adds its times to
+**Screening.** Lake prints each module it builds with its time (`✔ [n/m] Built TauCeti.Foo (412s)`, read
+only at the start of a line; a module or job number printed twice in one build is not trusted). The worker
+reads them from the streamed build (only what it printed before an agent started, when it failed early)
+and from each verification build. A prepare builds about 10,000 modules with 32 Lean jobs, and a module
+takes longer there than alone: over the repair workers' logs to 16 Dec 2026, the 76 modules of at least
+60 s built both in prepare-sized builds (over 5,000 modules) and in small ones (under 400) took a median
+1.54 times as long in the large ones (quartiles 1.16 and 1.84), and single builds under memory pressure
+several times as long. So a build's time only estimates the module alone: it is scaled by the build's own
+contention factor (the median ratio of its times to the history's, over the modules of at least 10 s with a
+history at the same source, when there are at least 20) and divided by `module_time_queue_factor_percent`
+(150 %). A small build without such references counts as alone. A module without a build's time at its
+source takes the history's, scaled the same way.
+
+**Measuring.** A module whose estimate reaches 75 % of its limit, or that has none, is then elaborated on
+its own in the built worktree (`lake env lean`, sandboxed like the builds, log `module-alone.log`), stopped
+at one and a half times its limit plus a minute. Only that time removes a member. The worker spends at
+most 30 minutes per task on these runs; a module left over, or whose run fails, is not judged. A module is
+measured again only when its source or an import's changes.
+
+**History.** Every green build of at least 1,000 modules, of any task kind, adds its times to
 `tauceti-module-times.sqlite` in the shared clone's Git directory (`repair-clone/.git`): the latest five
-per module and source blob, dropped after 30 days without a new sample. A changed module's earlier time is
-the median of its samples at the base's blob, divided by the queue factor; without one it is not judged.
-`python -m tauceti_queue.module_times backfill --clone <repair-clone> <task root>...` seeds the history
-from the workers' existing streamed builds, each read at its task's retained input tip.
-Everything fails open: an unreadable history or log, or any error, judges nothing and is recorded.
+per module, source blob and build inputs, dropped after 30 days without a new sample. A changed module's
+earlier time is the median of its samples at the base's source, divided by the queue factor; without one
+it is not judged. `python -m tauceti_queue.module_times backfill --clone <repair-clone> <task root>...`
+seeds the history from the workers' existing green streamed builds, each read at its task's retained
+input tip. Everything fails open: an unreadable history or log, or any error, judges nothing and is
+recorded.
 
 **Removal.** The worker empties the member's commit itself and replays the later members onto it
 (`module_times.eject`; authors and dates kept, so a retry gives the same chain), appending an explanation
-that starts "Removed by the merge queue's per-module elaboration limit." and names the module, its time in
-the build and alone, and the limit. After a green streamed build the result goes straight to verification
-when nothing else failed; after a verification build it is verified again before anything else is fixed.
-When a later member conflicts, the agent is asked to empty the member with that explanation instead, and a
-chain in which a removed member is not empty is not acceptable (a local validation problem). The
-controller withdraws the emptied member as it withdraws one a repair emptied (`withdraw_emptied_at_adoption`,
-input cancelled `empty-commit`, approval withdrawn, the PR's worker handed the comment), at adoption or, for
-a pre-rebased chain, at the seal; the comment says the queue removed it under the per-module elaboration
-limit and quotes the explanation. A `dont-repair-in-queue` member is withdrawn the same way, not as a
-problem anticipated. The outcome's `module_times` records the limits, each build read (`factor`,
-`references`, `recorded`), the modules judged and the members removed.
+that starts "Removed by the merge queue's per-module elaboration limit." and names the module, its time
+alone, and the limit. The result is always verified before anything else: after the streamed build the
+agent waits for that verification's findings, since the stream's may be the removed member's. Each removal
+adds one to the task's agent attempts and verification retries, which it would otherwise spend. When a
+later member conflicts, the agent is asked to empty the member with that explanation instead; the worker
+appends the explanation to an emptied commit that lacks it, and a chain in which a removed member is not
+empty is not acceptable (a local validation problem). The controller withdraws the emptied member as it
+withdraws one a repair emptied (`withdraw_emptied_at_adoption`, input cancelled `empty-commit`, approval
+withdrawn, the PR's worker handed the comment), at adoption or, for a pre-rebased chain, at the seal; the
+comment says the queue removed it under the per-module elaboration limit and quotes the explanation. A
+`dont-repair-in-queue` member is withdrawn the same way, not as a problem anticipated. With
+`withdraw_emptied_at_adoption` off, an emptied member takes the usual paths. The outcome's `module_times`
+records the limits, each build read (`factor`, `references`, `recorded`), the modules judged (estimate,
+time alone, or why not), the time spent measuring and the members removed.
 
 ## Repair cache publication
 

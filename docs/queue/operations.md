@@ -1064,7 +1064,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `module_time_new_limit_seconds` | `300` | integer, at least 0; a prepare removes a member that adds a module slower than this, alone (decision 395 B); 0 turns the rule off |
 | `module_time_slowdown_percent` | `150` | integer, at least 0; a prepare removes a member that makes a module it changes slower than this percentage of its earlier time and by more than `module_time_slowdown_seconds`; 0 turns the rule off |
 | `module_time_slowdown_seconds` | `60` | integer, at least 0 |
-| `module_time_queue_factor_percent` | `150` | integer, at least 0; how much slower a module builds in a typical prepare than alone (measured 1.54 times, 16 Dec 2026); 100 or 0 judges the prepare's times as they are |
+| `module_time_queue_factor_percent` | `150` | integer, at least 0; how much slower a module builds in a typical prepare than alone (measured 1.54 times, 16 Dec 2026); the prepare's times are divided by it to pick the modules measured alone; 100 or 0 takes them as they are |
 | `publication_enabled` | `false` | `true` or `false` |
 | `claim_ttl_seconds` | `900` | integer, at least 0 |
 | `dispatch_timeout_seconds` | `600` | integer, at least 0 |
