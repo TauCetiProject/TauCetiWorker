@@ -1080,7 +1080,7 @@ timed anew. The import graph starts at the library's modules and follows each im
 own modules (a buildable module of a `lakefile.toml` library, as Lake's `isBuildableModule` decides) that names a
 repository file, as Lean maps a module name to a path (`A.«B.C»` is `A/B.C.lean`); a file the library
 never reaches is not read. Imports are read with the pinned Lean's identifier rules; an import it cannot
-read, a cycle or a symbolic link among the files the library reaches, a `lakefile.lean`, no
+read, a cycle among the files the library reaches, a symbolic link Lake may read a source through, a `lakefile.lean`, no
 `lakefile.toml` or a `srcDir` judges and records nothing.
 A module without a build's time at its identity takes the history's, scaled the same way.
 

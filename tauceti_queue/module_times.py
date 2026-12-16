@@ -290,6 +290,13 @@ def buildable(lakefile: str) -> Callable[[tuple[str, ...]], bool]:
             for roots, globs in libraries
         )
 
+    names = [r for roots, globs in libraries for r in roots] + [g for roots, globs in libraries for _, g in globs]
+
+    def covers(path: tuple[str, ...]) -> bool:
+        """Whether Lake could read a module's source through ``path`` (a file or a directory)."""
+        return check(path) or any(name[: len(path)] == path for name in names)
+
+    check.covers = covers  # type: ignore[attr-defined]
     return check
 
 
@@ -297,7 +304,7 @@ def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
     """The graph starts at the library's modules (every ``TauCeti/**.lean``, which Lake's glob builds) and
     follows the imports of the package's own modules (`buildable`) that name a repository file; a file
     nothing reaches is not read. Without a ``lakefile.toml``, with a ``lakefile.lean`` (which Lake reads
-    first) or with a symbolic link among the files reached, it raises: the limit fails open."""
+    first) or with a symbolic link Lake may read a source through, it raises: the limit fails open."""
     out = chain_tool.git(clone, "ls-tree", "-r", "-z", revision)
     listing: dict[tuple[str, ...], str] = {}
     links: set[tuple[str, ...]] = set()
@@ -311,19 +318,23 @@ def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
         parts = meta.split()
         if len(parts) != 3 or parts[1] != "blob":
             continue
+        if parts[0] == "120000":
+            links.add(tuple(path.removesuffix(".lean").split("/")))
         if path in BUILD_INPUTS:
             inputs.append(f"{path} {parts[2]}")
             lakefiles[path] = parts[2]
         elif path.endswith(".lean"):
             components = components_of(path)
             listing[components] = parts[2]
-            if parts[0] == "120000":
-                links.add(components)
             if module_of(path) is not None:
                 roots.append(components)
     if "lakefile.lean" in lakefiles or "lakefile.toml" not in lakefiles:
         raise ValueError("the package has no lakefile.toml, or a lakefile.lean")
     check = buildable(chain_tool.git(clone, "cat-file", "blob", lakefiles["lakefile.toml"]))
+    # A symbolic link Lake may read a source through (a file, or a directory Git lists alone): its blob is
+    # the target's path, and what lies behind a directory link is not listed at all.
+    if linked := sorted(link for link in links if check.covers(link)):
+        raise ValueError(f"{'/'.join(linked[0])} is a symbolic link among the package's sources")
     listing = {c: sha for c, sha in listing.items() if check(c)}
     roots = [c for c in roots if c in listing]
     graph: dict[tuple[str, ...], tuple[tuple[str, ...], ...]] = {}
@@ -336,8 +347,6 @@ def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
             graph[components] = found
             following += [d for d in found if d not in graph]
         layer = list(dict.fromkeys(d for d in following if d not in graph))
-    if linked := sorted(links & graph.keys()):
-        raise ValueError(f"{'/'.join(linked[0])}.lean is a symbolic link")
     names = {c: name_of(c) for c in graph}
     idents: dict[tuple[str, ...], str] = {}
     for root in graph:

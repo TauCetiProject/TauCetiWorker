@@ -310,6 +310,20 @@ class Parsing(Fixture):
         tip = commit(self.repo, member(5), {"TauCeti/Uses.lean": "import scripts.Link\n"})
         with self.assertRaisesRegex(ValueError, "symbolic link"):
             self.tree(tip)
+        sh(self.repo, "rm", "--quiet", "scripts/Link.lean")
+        sh(self.repo, "commit", "--quiet", "-m", "chore: no link")
+        # A directory link inside the library: Git lists the link alone, not the sources behind it.
+        (self.repo / "Elsewhere").mkdir()
+        (self.repo / "Elsewhere" / "Helper.lean").write_text("def h := 1\n")
+        (self.repo / "TauCeti" / "Alias").symlink_to("../Elsewhere")
+        tip = commit(self.repo, member(6), {"TauCeti/Uses.lean": "import TauCeti.Alias.Helper\n"})
+        with self.assertRaisesRegex(ValueError, "TauCeti/Alias is a symbolic link"):
+            self.tree(tip)
+        # A link nowhere near the package's sources is harmless.
+        sh(self.repo, "rm", "--quiet", "TauCeti/Alias")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "refs.bib").symlink_to("../README")
+        self.tree(commit(self.repo, "chore: docs link", {"TauCeti/Uses.lean": "import TauCeti.Old1\n"}))
 
     def test_swapping_two_imports_changes_the_importer(self):
         tip = commit(self.repo, member(5), {"TauCeti/Top.lean": "import all TauCeti.Old1\nimport TauCeti.Old2\n"})
