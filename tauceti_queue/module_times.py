@@ -53,6 +53,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -63,7 +64,7 @@ MARKER = "Removed by the merge queue's per-module elaboration limit."
 # Lake's line for a compiled module, at the start of a line. A module or job number seen twice in one
 # build (a diagnostic can quote such a line) is not trusted (`parse_times`).
 BUILT = re.compile(
-    r"^(?:✔|⚠|✖) \[(\d+)/\d+\] Built (TauCeti(?:\.[^\s(]+)+) \((\d+(?:\.\d+)?)(ms|s)\)[^\S\n]*$", re.MULTILINE
+    r"^(?:✔|⚠|✖) \[(\d+)/\d+\] Built (TauCeti\.[^\n]+?) \((\d+(?:\.\d+)?)(ms|s)\)[^\S\n]*$", re.MULTILINE
 )
 # Files outside the library that change every module's build: a member changing one is not judged.
 BUILD_INPUTS = ("lean-toolchain", "lake-manifest.json", "lakefile.lean", "lakefile.toml")
@@ -121,7 +122,9 @@ def parse_times(text: str) -> dict[str, float]:
 
 
 # Lean's identifier characters (`Lean.isIdFirst`, `Lean.isIdRest` and `Lean.isLetterLike` in
-# src/Init/Meta.lean): a name component made of them needs no «» quoting.
+# src/Init/Meta/Defs.lean at v4.37.0-rc2; `Char.isAlpha` is ASCII): a name component made of them needs no
+# «» quoting. A header whose import runs into any other non-blank character is not trusted
+# (`header_imports`), so a later Lean's wider rules make the limit fail open, not misread an import.
 def _letter_like(c: str) -> bool:
     o = ord(c)
     return (
@@ -131,6 +134,8 @@ def _letter_like(c: str) -> bool:
         or 0x1F00 <= o <= 0x1FFE  # polytonic Greek
         or 0x2100 <= o <= 0x214F  # letter-like symbols
         or 0x1D49C <= o <= 0x1D59F  # script, double-struck and Fraktur letters
+        or (0xC0 <= o <= 0xFF and o not in (0xD7, 0xF7))  # Latin-1 letters, without × and ÷
+        or 0x100 <= o <= 0x17F  # Latin Extended-A
     )
 
 
@@ -242,13 +247,35 @@ class Tree:
         return seen
 
 
+def local_modules(lakefile: str) -> list[tuple[str, ...]]:
+    """The name prefixes of the package's own modules in a ``lakefile.toml``: each ``lean_lib``'s roots
+    (its name by default) and glob bases, and each ``lean_exe``'s root. An import elsewhere is a
+    dependency's (Mathlib's), whatever files the repository holds."""
+    config = tomllib.loads(lakefile)
+    names = []
+    for lib in config.get("lean_lib", []):
+        names += lib.get("roots", [lib.get("name", "")])
+        names += [glob.removesuffix(".*").removesuffix(".+") for glob in lib.get("globs", [])]
+    for exe in config.get("lean_exe", []):
+        names.append(exe.get("root", exe.get("name", "")))
+    prefixes = []
+    for name in names:
+        found = read_ident(str(name), 0)
+        if found is None or found[2] != len(name):
+            raise ValueError(f"cannot read the Lakefile's module {name!r}")
+        prefixes.append(found[0])
+    return list(dict.fromkeys(prefixes))
+
+
 def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
     """The graph starts at the library's modules (every ``TauCeti/**.lean``, which Lake's glob builds) and
-    follows the imports that name a repository file; a file nothing reaches is not read."""
+    follows the imports of the package's own modules (`local_modules`) that name a repository file; a
+    file nothing reaches is not read."""
     out = chain_tool.git(clone, "ls-tree", "-r", "-z", revision)
     listing: dict[tuple[str, ...], str] = {}
     roots: list[tuple[str, ...]] = []
     inputs = []
+    lakefile = None
     for entry in out.split("\0"):
         if not entry:
             continue
@@ -258,11 +285,17 @@ def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
             continue
         if path in BUILD_INPUTS:
             inputs.append(f"{path} {parts[2]}")
+            if path == "lakefile.toml":
+                lakefile = parts[2]
         elif path.endswith(".lean"):
             components = components_of(path)
             listing[components] = parts[2]
             if module_of(path) is not None:
                 roots.append(components)
+    if lakefile is not None:
+        prefixes = local_modules(chain_tool.git(clone, "cat-file", "blob", lakefile))
+        listing = {c: sha for c, sha in listing.items() if any(c[: len(p)] == p for p in prefixes)}
+        roots = [c for c in roots if c in listing]
     graph: dict[tuple[str, ...], tuple[tuple[str, ...], ...]] = {}
     layer = roots
     while layer:
@@ -331,20 +364,27 @@ class History:
             connection.close()
 
     def record(self, times: dict[str, float], tree: Tree, *, now: float | None = None) -> int:
-        """Add one build's times; returns how many modules were recorded."""
+        """Add one build's times, as of ``now``; returns how many modules were recorded. A time is left out
+        where the samples kept are newer than ``now``."""
         now = time.time() if now is None else now
         rows = [(module, tree.key(module), seconds) for module, seconds in times.items() if module in tree.blobs]
+        recorded = 0
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 for module, key, seconds in rows:
-                    found = db.execute("SELECT times FROM samples WHERE module=? AND blob=?", (module, key)).fetchone()
+                    found = db.execute(
+                        "SELECT times, updated FROM samples WHERE module=? AND blob=?", (module, key)
+                    ).fetchone()
+                    if found and found[1] > now:
+                        continue  # older than the samples kept (a backfill after live builds): left out
                     kept = [float(t) for t in found[0].split()] if found else []
                     kept = (kept + [seconds])[-SAMPLES:]
                     db.execute(
                         "INSERT OR REPLACE INTO samples (module, blob, times, updated) VALUES (?, ?, ?, ?)",
                         (module, key, " ".join(f"{t:g}" for t in kept), now),
                     )
+                    recorded += 1
                 db.execute(
                     "DELETE FROM samples WHERE updated < ? OR blob NOT LIKE ?",
                     (now - HISTORY_RETENTION_SECONDS, f"{KEY_FORMAT}:%"),
@@ -353,7 +393,7 @@ class History:
                 db.execute("ROLLBACK")
                 raise
             db.execute("COMMIT")
-        return len(rows)
+        return recorded
 
     def baselines(self, keys: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[float, int]]:
         """(median, sample count) for each (module, key) with samples."""
@@ -418,11 +458,17 @@ def scan_blobs(clone: Path, shas: list[str], parse: Callable[[bytes], object]) -
         return {}
     process = subprocess.Popen(["git", "cat-file", "--batch"], cwd=clone, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
+    failed: list[BaseException] = []
+
     def feed() -> None:
-        with contextlib.suppress(BrokenPipeError):
+        try:
             for sha in shas:
                 process.stdin.write(f"{sha}\n".encode())
-            process.stdin.close()
+        except BaseException as error:  # noqa: BLE001  (reported to the reader below)
+            failed.append(error)
+        finally:
+            with contextlib.suppress(OSError):
+                process.stdin.close()  # git then ends its output, so the reader never waits for more
 
     writer = threading.Thread(target=feed, daemon=True)
     writer.start()
@@ -431,7 +477,7 @@ def scan_blobs(clone: Path, shas: list[str], parse: Callable[[bytes], object]) -
         for sha in shas:
             header = process.stdout.readline().split()
             if not header:
-                raise ValueError("git cat-file --batch ended early")
+                raise ValueError(f"git cat-file --batch ended early{f' ({failed[0]!r})' if failed else ''}")
             if len(header) == 3:
                 size = int(header[2])
                 data = process.stdout.read(size)
@@ -440,11 +486,20 @@ def scan_blobs(clone: Path, shas: list[str], parse: Callable[[bytes], object]) -
                     raise ValueError(f"source blob {sha} is truncated")
                 found[sha] = parse(data)
     finally:
-        process.stdout.close()  # an early stop ends git with a broken pipe
-        process.wait()
-        writer.join()
-    if process.returncode:
-        raise ValueError(f"git cat-file --batch failed ({process.returncode})")
+        with contextlib.suppress(OSError):
+            process.stdout.close()  # an early stop ends git with a broken pipe
+        try:
+            process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        writer.join(timeout=60)
+    if failed or process.returncode:
+        raise ValueError(
+            f"git cat-file --batch failed ({failed[0]!r})"
+            if failed
+            else f"git cat-file --batch failed ({process.returncode})"
+        )
     return found
 
 
@@ -476,13 +531,17 @@ def header_imports(text: str) -> list[tuple[str, ...]]:
                 else:
                     i += 1
         else:
-            found = read_ident(text, i)
+            start, found = i, read_ident(text, i)
             if found is None:
+                if expecting:
+                    raise ValueError(f"cannot read the import at {text[i : i + 40]!r}")
                 break
             components, quoted, i = found
             word = components[0] if len(components) == 1 and not quoted else None
             if expecting:
                 if word != "all":
+                    if i < n and not text[i].isspace() and not text.startswith(("--", "/-"), i):
+                        raise ValueError(f"cannot read the import {text[start : i + 1]!r}")
                     modules.append(components)
                     expecting = False
             elif word == "import":

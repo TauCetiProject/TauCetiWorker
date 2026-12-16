@@ -218,7 +218,8 @@ class Parsing(Fixture):
             [("scripts", "DocRoles"), ("scripts", "A--B"), ("A.B", "C")],
         )
         self.assertEqual(mt.header_imports("import «import»\nimport X\n"), [("import",), ("X",)])
-        self.assertEqual(mt.header_imports("import A.B.\ndef x := 1\n"), [("A", "B")])
+        with self.assertRaises(ValueError):
+            mt.header_imports("import A.B.\ndef x := 1\n")
         self.assertEqual(mt.name_of(("TauCeti", "A.B")), "TauCeti.«A.B»")
         self.assertEqual(mt.name_of(("TauCeti", "Aα₁'")), "TauCeti.Aα₁'")
         self.assertEqual(mt.path_of("TauCeti.«A.B»"), "TauCeti/A.B.lean")
@@ -239,6 +240,39 @@ class Parsing(Fixture):
         self.assertEqual(tree.key("TauCeti.Uses"), self.tree(dotted).key("TauCeti.Uses"))
         quoted = commit(self.repo, "chore: quoted", {"scripts/A.B.lean": "def x := 2\n"})
         self.assertNotEqual(tree.key("TauCeti.Uses"), self.tree(quoted).key("TauCeti.Uses"))
+
+    def test_lean_letters_and_unreadable_imports(self):
+        self.assertEqual(
+            mt.header_imports("import TauCeti.Café\nimport TauCeti.Ωμ₁\n"), [("TauCeti", "Café"), ("TauCeti", "Ωμ₁")]
+        )
+        self.assertEqual(mt.name_of(("TauCeti", "Café")), "TauCeti.Café")
+        self.assertEqual(mt.name_of(("TauCeti", "A×B")), "TauCeti.«A×B»")
+        # A character no pinned rule reads, glued to an import: not trusted, rather than cut short.
+        with self.assertRaises(ValueError):
+            mt.header_imports("import TauCeti.A×B\n")
+        self.assertEqual(
+            mt.parse_times("✔ [1/2] Built TauCeti.«A B» (3s)\n✔ [2/2] Built TauCeti.«A(B» (4s)\n"),
+            {"TauCeti.«A B»": 3.0, "TauCeti.«A(B»": 4.0},
+        )
+
+    def test_only_the_packages_own_modules_are_followed(self):
+        lakefile = '[[lean_lib]]\nname = "TauCeti"\nglobs = ["TauCeti.*"]\n\n[[lean_lib]]\nname = "Roles"\nroots = ["scripts.Roles"]\n'
+        self.assertEqual(mt.local_modules(lakefile), [("TauCeti",), ("scripts", "Roles")])
+        tip = commit(
+            self.repo,
+            member(5),
+            {
+                "lakefile.toml": lakefile,
+                # Mathlib's module, as Lake resolves it, whatever a stray file at the root says.
+                "Mathlib/Data/X.lean": "import Mathlib.Data.X\n",
+                "scripts/Roles.lean": "def r := 1\n",
+                "scripts/Other.lean": "import scripts.Other\n",
+                "TauCeti/Uses.lean": "import Mathlib.Data.X\nimport scripts.Roles\nimport scripts.Other\n",
+            },
+        )
+        tree = self.tree(tip)
+        self.assertEqual(tree.closure("TauCeti.Uses"), {"scripts.Roles"})
+        self.assertNotIn("Mathlib.Data.X", tree.files)
 
     def test_swapping_two_imports_changes_the_importer(self):
         tip = commit(self.repo, member(5), {"TauCeti/Top.lean": "import all TauCeti.Old1\nimport TauCeti.Old2\n"})
@@ -265,6 +299,22 @@ class Parsing(Fixture):
         self.history.record({"TauCeti.Old1": 20.0}, tree)
         self.assertEqual([r[0] for r in db.execute("SELECT blob FROM samples")], [tree.key("TauCeti.Old1")])
         db.close()
+
+    def test_an_older_sample_does_not_displace_newer_ones(self):
+        tree = mt.Tree({"TauCeti.A": "a" * 40}, "x", {"TauCeti.A": "id-a"})
+        self.history.record({"TauCeti.A": 7.0}, tree, now=2000.0)
+        self.assertEqual(self.history.record({"TauCeti.A": 1.0}, tree, now=1000.0), 0)
+        key = tree.key("TauCeti.A")
+        self.assertEqual(self.history.baselines([("TauCeti.A", key)]), {("TauCeti.A", key): (7.0, 1)})
+
+    def test_a_failed_feed_does_not_hang(self):
+        class Unwritable(str):
+            def __format__(self, spec):
+                raise OSError("no")
+
+        shas = sh(self.repo, "ls-tree", "-r", "--object-only", self.base).split()
+        with self.assertRaises(ValueError):
+            mt.scan_blobs(self.repo, [shas[0], Unwritable(shas[1]), shas[2]], len)
 
     def test_blobs_are_streamed(self):
         shas = sh(self.repo, "ls-tree", "-r", "--object-only", self.base).split()
@@ -606,6 +656,22 @@ class Tracking(Fixture):
         self.assertEqual(tracker.record["builds"][1]["recorded"], 30)
         key = self.tree(self.base).key("TauCeti.Old3")
         self.assertEqual(self.history.baselines([("TauCeti.Old3", key)]), {("TauCeti.Old3", key): (20.0, 1)})
+
+    def test_a_cafe_import_charges_the_member_changing_it(self):
+        commit(self.repo, "chore: cafe", {"TauCeti/Café.lean": "theorem c : True := trivial\n"})
+        base = sh(self.repo, "rev-parse", "HEAD")
+        commit(self.repo, member(5), {"TauCeti/Café.lean": "theorem c : True := by trivial\n"})
+        six = commit(self.repo, member(6), {"TauCeti/Uses.lean": "import TauCeti.Café\n"})
+        tracker = mt.Tracker(self.repo, base, self.limits, judging=True, timer=self.timer)
+        self.alone = {"TauCeti.Uses": 900.0}
+        self.assertEqual(tracker.check(six), [])
+        uses = next(e for e in tracker.record["judged"] if e["module"] == "TauCeti.Uses")
+        self.assertEqual(uses["skipped"], f"imports changes of {PROJECT}#5")
+        # An import no rule reads fails open.
+        seven = commit(self.repo, member(7), {"TauCeti/Odd.lean": "import TauCeti.Caf×\n"})
+        tracker = mt.Tracker(self.repo, base, self.limits, judging=True, timer=self.timer)
+        self.assertEqual(tracker.check(seven), [])
+        self.assertIn("cannot read the import", tracker.record["error"])
 
     def test_a_build_neither_judged_nor_recorded_reads_no_sources(self):
         calls = []
