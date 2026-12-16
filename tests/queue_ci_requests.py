@@ -138,6 +138,50 @@ class Requests(unittest.TestCase):
         self.assertEqual([line for line in header.splitlines() if line.startswith("parent ")], ["parent " + self.head])
         self.assertEqual(len(run_git(self.repo.clone, "ls-tree", manifest.commit).splitlines()), 1)
 
+    def test_every_new_request_retains_members_through_one_manifest_ref(self):
+        # Decision 391: one member or many, retention is the candidate plus one manifest ref.
+        for nonce, members in (
+            ("1" * 32, (cc.Member(17, self.head),)),
+            ("2" * 32, (cc.Member(17, self.head), cc.Member(18, self.base))),
+        ):
+            with self.subTest(members=len(members)):
+                frozen = self.ledger.freeze(self.attempt(nonce), members, now=100)
+                request = frozen.request
+                self.assertIsNotNone(request.member_manifest)
+                self.assertEqual(request.member_manifest.count, len(members))
+                self.assertIsInstance(request.record()["members"], dict)
+                self.assertEqual(
+                    frozen.retained_refs(),
+                    ((request.retained_ref, request.head), (request.manifest_ref, request.member_manifest.commit)),
+                )
+                self.ledger.restore_membership(frozen)
+                header = run_git(self.repo.clone, "cat-file", "commit", request.member_manifest.commit)
+                parents = [line[7:] for line in header.split("\n\n", 1)[0].splitlines() if line.startswith("parent ")]
+                self.assertEqual(parents, [member.head for member in members])
+
+    def test_inline_request_frozen_before_manifests_still_loads_with_member_refs(self):
+        attempt = self.attempt()
+        frozen = self.ledger.freeze(attempt, (cc.Member(17, self.head),), now=100)
+        inline = replace(frozen.request, member_manifest=None)
+        self.store.update(
+            "ci_requests",
+            {"attempt_id": attempt},
+            request_digest=inline.digest,
+            request_json=json.dumps(inline.record()),
+            member_manifest=None,
+            manifest_commit=None,
+        )
+        loaded = self.ledger.load(attempt)
+        self.assertIsNone(loaded.request.member_manifest)
+        self.assertEqual(
+            loaded.retained_refs(),
+            (
+                (inline.retained_ref, inline.head),
+                (inline.member_ref(cc.Member(17, self.head)), self.head),
+            ),
+        )
+        self.ledger.restore_membership(loaded)  # nothing to restore for an inline request
+
     def test_legacy_records_and_corrupt_snapshots_are_never_rebound(self):
         other = Store(str(self.root / "legacy.sqlite"))
         self.addCleanup(other.close)

@@ -610,9 +610,14 @@ pipeline upgrade can serve older pending requests with their archived policy. Re
 role or branch changes cannot silently rebind the ledger, and a new binding refuses
 existing unqualified source work without deleting it.
 
-Requests with up to 128 members retain the candidate and original accepted heads. Larger
-requests use a canonical membership document in a metadata Git commit whose parents
-retain the distinct original heads, limiting publication to two refs. The ledger keeps
+Every request retains its members through a canonical membership document in a
+metadata Git commit whose parents retain the distinct original heads, limiting
+publication to two refs (the candidate and `.../members`) whatever the batch size.
+Requests frozen before decision 391 (16 Dec 2026) with at most 128 members carried
+their members inline and retained one `.../member-<key>` ref per accepted head; they
+remain loadable and keep those refs, and the CI workflow verifies either form. Forgejo
+runs its hooks once per new ref, at 2 to 4 s each when loaded, behind a 60 s proxy
+timeout, so one ref per member cost a 50-member batch six pushes. The ledger keeps
 the exact membership and commit bytes so real Git garbage collection cannot change the
 metadata object's identity during recovery. This restores metadata, not missing original
 source history; admission must retain those heads. The 8,192 member maximum is a
@@ -772,7 +777,7 @@ client hooks and inherited Git credential/trace overrides. The controller clone
 is trusted service state; candidate checkouts and their configuration must not be
 used as the controller clone.
 
-Candidate and member refs are created atomically with explicit absent-ref leases.
+Candidate and membership refs are created atomically with explicit absent-ref leases.
 Existing identical refs reconcile without another push; a different existing tip
 is refused. Retention accepts the queue's existing local `refs/tauceti-queue/`
 names and CI's `refs/heads/tauceti-ci/` names. The former map to remote branches under
