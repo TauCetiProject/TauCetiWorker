@@ -1346,13 +1346,14 @@ def _check(
             scope_file.write_text("".join(m + "\n" for m in modules))
         # Sealed before any of this check's sandboxed commands run (TauCetiTools #377, as pr-build does).
         sealing_started = time.monotonic()
-        full_inputs = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-full", None)
+        # Without the whole-library checks only the changed-only lint's inputs are needed.
+        full_inputs = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-full", None) if full else None
         changed_inputs = (
             seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-changed", scope_file)
-            if scope_file is not None and full_inputs is not None
+            if scope_file is not None and (full_inputs is not None or not full)
             else None
         )
-        record["lint_inputs_sealed"] = full_inputs is not None
+        record["lint_inputs_sealed"] = (full_inputs if full else changed_inputs) is not None
         record["lint_inputs_seconds"] = round(time.monotonic() - sealing_started, 3)
         drivers_started = time.monotonic()
         pristine = pristine_driver_root(worktree, tools_root, ref, env)

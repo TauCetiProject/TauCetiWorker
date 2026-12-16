@@ -3803,7 +3803,12 @@ def _run_task(
                     f"the batch built on {where} without errors",
                     outcome,
                     lease,
-                    notes={"attestation": attested} if attested is not None else None,
+                    # The pool's identity goes with or without an attestation (decision 202): a prepare
+                    # without the whole-library checks attests nothing, but its outputs may still seed others.
+                    notes={
+                        "artifact_pool": repair_cache.pool_identity(env_lake),
+                        **({"attestation": attested} if attested is not None else {}),
+                    },
                 )
                 publish_after(task.tip)
                 return released
