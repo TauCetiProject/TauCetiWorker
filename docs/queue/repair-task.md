@@ -1057,45 +1057,48 @@ a claim without them (an older controller) judges nothing, and so does a worker 
 with cold artifacts, which would not rebuild the chain after a removal. Modules no member adds or changes
 are never judged, so the library's existing slow modules are grandfathered.
 
-**Attribution.** A module is charged to the last member whose commit gives it a new source (a mode change
-alone does not count). It is not judged when another member changes a library module it imports, directly
-or not, since that change may be what slowed it, and nothing is judged when a member changes the build
-itself (`lean-toolchain`, `lake-manifest.json`, the Lakefile).
+**Attribution.** A module is charged to the member whose commit gives it a new source (a mode change alone
+does not count). It is not judged when several members change it, or another member changes a library
+module it imports, directly or not, since that change may be what slowed it, and nothing is judged when a
+member changes the build itself (`lean-toolchain`, `lake-manifest.json`, the Lakefile).
 
 **Screening.** Lake prints each module it builds with its time (`✔ [n/m] Built TauCeti.Foo (412s)`, read
 only at the start of a line; a module or job number printed twice in one build is not trusted). The worker
-reads them from the streamed build (only what it printed before an agent started, when it failed early)
-and from each verification build. A prepare builds about 10,000 modules with 32 Lean jobs, and a module
-takes longer there than alone: over the repair workers' logs to 16 Dec 2026, the 76 modules of at least
+reads them from the streamed build (only what it printed before an agent started, when it failed early;
+only a green stream is judged) and from each verification build. A prepare builds about 10,000 modules
+with 32 Lean jobs, and a module takes longer there than alone: over the repair workers' logs to 16 Dec 2026, the 76 modules of at least
 60 s built both in prepare-sized builds (over 5,000 modules) and in small ones (under 400) took a median
 1.54 times as long in the large ones (quartiles 1.16 and 1.84), and single builds under memory pressure
 several times as long. So a build's time only estimates the module alone: it is scaled by the build's own
 contention factor (the median ratio of its times to the history's, over the modules of at least 10 s with a
-history at the same source, when there are at least 20) and divided by `module_time_queue_factor_percent`
-(150 %). A small build without such references counts as alone. A module without a build's time at its
-source takes the history's, scaled the same way.
+history, when there are at least 20) and divided by `module_time_queue_factor_percent` (150 %). A small
+build without such references counts as alone. A time counts only for the module's identity: a hash of its
+source and its imports' identities, with the build inputs, so a module whose import changed is timed anew.
+A module without a build's time at its identity takes the history's, scaled the same way.
 
 **Measuring.** A module whose estimate reaches 75 % of its limit, or that has none, is then elaborated on
-its own in the built worktree (`lake env lean`, sandboxed like the builds, log `module-alone.log`), stopped
-at one and a half times its limit plus a minute. Only that time removes a member. The worker spends at
-most 30 minutes per task on these runs; a module left over, or whose run fails, is not judged. A module is
-measured again only when its source or an import's changes.
+its own in the built worktree (`lake lean`, with the package's Lean options, sandboxed like the builds, log
+`module-alone.log`), stopped at one and a half times its limit plus a minute. A run over the limit is
+repeated, and only the faster of the two removes a member. The worker spends at most 30 minutes per task on
+these runs and starts none that might not fit; a module left over, or whose run fails or is cancelled, is
+not judged. A module is measured again only when its identity changes.
 
 **History.** Every green build of at least 1,000 modules, of any task kind, adds its times to
 `tauceti-module-times.sqlite` in the shared clone's Git directory (`repair-clone/.git`): the latest five
-per module, source blob and build inputs, dropped after 30 days without a new sample. A changed module's
-earlier time is the median of its samples at the base's source, divided by the queue factor; without one
+per module identity, dropped after 30 days without a new sample. A changed module's earlier time is the
+median of its samples at its identity at the base, divided by the queue factor; without one
 it is not judged. `python -m tauceti_queue.module_times backfill --clone <repair-clone> <task root>...`
-seeds the history from the workers' existing green streamed builds, each read at its task's retained
-input tip. Everything fails open: an unreadable history or log, or any error, judges nothing and is
+seeds the history from the workers' existing streamed builds that completed successfully, each read
+at its task's retained input tip. Everything fails open: an unreadable history or log, or any error, judges nothing and is
 recorded.
 
 **Removal.** The worker empties the member's commit itself and replays the later members onto it
 (`module_times.eject`; authors and dates kept, so a retry gives the same chain), appending an explanation
 that starts "Removed by the merge queue's per-module elaboration limit." and names the module, its time
 alone, and the limit. The result is always verified before anything else: after the streamed build the
-agent waits for that verification's findings, since the stream's may be the removed member's. Each removal
-adds one to the task's agent attempts and verification retries, which it would otherwise spend. When a
+agent waits for that verification's findings, since the stream's may be the removed member's (their
+findings are dropped). The verification-only pass after a removal is no agent attempt, and after the
+stream's removal the first failed verification uses no verification retry. When a
 later member conflicts, the agent is asked to empty the member with that explanation instead; the worker
 appends the explanation to an emptied commit that lacks it, and a chain in which a removed member is not
 empty is not acceptable (a local validation problem). The controller withdraws the emptied member as it

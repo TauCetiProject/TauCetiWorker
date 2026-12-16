@@ -3740,13 +3740,15 @@ def _run_task(
                 and not (outcome.get("artifacts") or state.record.get("artifacts") or {}).get("cold")
             ),
             timer=lambda module, timeout: module_times.time_alone(
-                worktree, env_lake, tuple(cfg.lake), module, timeout, logdir / "module-alone.log"
+                worktree, env_lake, tuple(cfg.lake), module, timeout, logdir / "module-alone.log", cancel
             ),
         )
         outcome["module_times"] = module_limit.record
         limited: list[dict] = []
         limit_note: str | None = None  # for the agent, when the worker could not empty a limited member
-        ejections = 0  # removals the worker made: each costs a verification, which no agent budget pays for
+        # The worker's own removals: the verification-only pass after each is no agent attempt, and after the
+        # stream's the first failed verification only replaces the stream's findings.
+        free_attempts = free_verifications = 0
 
         def remove_limited(tip: str, found: list[dict]) -> str | None:
             """Empty the members over the module-time limit in the chain at ``tip`` and check the worktree out
@@ -3810,12 +3812,15 @@ def _run_task(
             except OSError:
                 printed = 0
             module_limit.observe(stream.log_path, start_tip, end=printed, green=streamed and stream.rc == 0)
-            if streamed:
+            if streamed and stream.rc == 0:
                 limited = module_limit.check(start_tip)
                 if limited:
-                    ejections += 1
                     if remove_limited(start_tip, limited) is None:
                         limit_note = module_limit.agent_note()
+                    else:
+                        free_attempts += 1
+                        free_verifications += 1
+                        stream.findings = []  # the removed members' perhaps: the verification checks again
             if (
                 task.kind == "prepare"
                 and stream.finished.is_set()
@@ -4107,6 +4112,12 @@ def _run_task(
                 if agent["status"] in RELEASED_AGENT_STATUSES:
                     return release_task(cfg, client, task, state, agent["status"], agent.get("reason"), outcome, lease)
             tip = git(worktree, "rev-parse", "HEAD").strip()
+            stamped = module_limit.stamp(tip)
+            if stamped != tip and not git(worktree, "status", "--porcelain", "--untracked-files=no").strip():
+                # The agent emptied a member over the module-time limit without its explanation: append it, so
+                # the controller withdraws the member with it (and no explanation turn is needed for it).
+                git(worktree, "checkout", "--quiet", "--force", "--detach", stamped)
+                tip = stamped
             git(cfg.clone, "update-ref", f"{RESULT_REF_PREFIX}/{task.task_id}/attempt-{attempt}", tip)
             report = repair.chain_report(
                 cfg.clone,
@@ -4155,22 +4166,6 @@ def _run_task(
                     prior_base=task.base,
                     large_refactors=task.large_refactor_heads,
                 )
-            stamped = module_limit.stamp(tip)
-            if stamped != tip and not git(worktree, "status", "--porcelain", "--untracked-files=no").strip():
-                # The agent emptied a member over the module-time limit without its explanation: append it, so
-                # the controller withdraws the member with it.
-                git(worktree, "checkout", "--quiet", "--force", "--detach", stamped)
-                tip = stamped
-                git(cfg.clone, "update-ref", f"{RESULT_REF_PREFIX}/{task.task_id}/attempt-{attempt}", tip)
-                report = repair.chain_report(
-                    cfg.clone,
-                    task.validation_base,
-                    task.tip,
-                    tip,
-                    task.member_keys,
-                    prior_base=task.base,
-                    large_refactors=task.large_refactor_heads,
-                )
             for member in module_limit.left_in(tip):
                 # The worker removed it under the module-time limit, or asked the agent to: it stays empty.
                 report["problems"].append(
@@ -4193,7 +4188,7 @@ def _run_task(
                 detail = format_report(report)
                 if agent["status"] == "failed":
                     detail = f"agent exited {agent.get('rc')}\n{detail}"
-                if attempt < cfg.agent_attempts + ejections and not rebasing:
+                if attempt < cfg.agent_attempts + free_attempts and not rebasing:
                     feedback = (
                         "Local validation of the previous attempt's chain:\n"
                         + detail
@@ -4277,10 +4272,10 @@ def _run_task(
                     found = module_limit.check(tip)
                     if found:
                         # Members over the module-time limit leave the chain before anything else is fixed:
-                        # the findings of this verification may be theirs. The next verification is free.
+                        # the findings of this verification may be theirs.
                         limited += found
-                        ejections += 1
                         if remove_limited(tip, found) is not None:
+                            free_attempts += 1
                             chain_before = prompt_chain = read_chain(
                                 cfg.clone, task.validation_base, git(worktree, "rev-parse", "HEAD").strip()
                             )
@@ -4370,7 +4365,7 @@ def _run_task(
                         for hit in hits:
                             refuse_additive(cfg.clone, task.batch_id, hit["commit"])
                         detail += "\n\n" + additive_feedback(hits)
-                    if verify_rounds < cfg.verify_retries + ejections:
+                    if verify_rounds < cfg.verify_retries + free_verifications:
                         if rebasing:
                             # The agent resolved conflicts and never saw the whole chain: repair the chain
                             # on its target as a repair task would.

@@ -5848,7 +5848,7 @@ class ModuleTimeLimit(Fixture):
         self.service.tasks[1]["kind"] = "prepare"
         self.alone: list[str] = []
 
-        def time_alone(worktree, env, lake, module, timeout, log):
+        def time_alone(worktree, env, lake, module, timeout, log, cancel=None):
             # The stub's `lake env lean`: the module's STUB_SECONDS, as for its build.
             self.alone.append(module)
             found = re.search(r"STUB_SECONDS (\d+)", (worktree / module_times.path_of(module)).read_text())
@@ -5872,7 +5872,7 @@ class ModuleTimeLimit(Fixture):
             (rejected["member"], rejected["module"], rejected["seconds"], rejected["alone"], rejected["kind"]),
             (f"{PROJECT}#2", "TauCeti.Two", 400.0, 400.0, "new"),
         )
-        self.assertEqual(self.alone, ["TauCeti.Two"], "only the suspect is measured alone")
+        self.assertEqual(self.alone, ["TauCeti.Two", "TauCeti.Two"], "only the suspect, twice, over the limit")
         self.assertEqual([b["log"] for b in record["builds"]], [repair_stream.BUILD_LOG, "verify-build.log"])
         tip = self.service.results[0]["tip_sha"]
         one, two, three = self.chain(tip)

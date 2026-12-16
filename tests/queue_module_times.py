@@ -51,11 +51,13 @@ def member(number: int) -> str:
     return f"feat: member {number}\n\nSource-PR: {PROJECT}#{number}\nAccepted-Head: {'%040x' % number}"
 
 
-def log_of(times: dict[str, float]) -> str:
+def log_of(times: dict[str, float], *, done: bool = False) -> str:
     lines = ["$ lake build --iofail"]
     for index, (module, seconds) in enumerate(times.items(), 1):
         shown = f"{int(seconds * 1000)}ms" if seconds < 1 else f"{seconds:g}s"
         lines.append(f"✔ [{index}/{len(times)}] Built {module} ({shown})")
+    if done:
+        lines.append(f"Build completed successfully ({len(times)} jobs).")
     return "\n".join(lines) + "\n"
 
 
@@ -90,10 +92,13 @@ class Fixture(unittest.TestCase):
 
     def base_history(self, scale: float = 1.0) -> None:
         """Prepare-sized history for the base: Old* at 20 s, Slow at 100 s."""
-        tree = mt.tree_of(self.repo, self.base)
+        tree = self.tree(self.base)
         times = {f"TauCeti.Old{i}": 20.0 * scale for i in range(30)} | {"TauCeti.Slow": 100.0 * scale}
         for _ in range(3):
             self.history.record(times, tree)
+
+    def tree(self, revision: str) -> mt.Tree:
+        return mt.tree_of(self.repo, revision, mt.Imports(self.repo))
 
     def tracker(self, limits: mt.Limits | None = None) -> mt.Tracker:
         return mt.Tracker(self.repo, self.base, limits or self.limits, judging=True, timer=self.timer)
@@ -133,23 +138,25 @@ class Parsing(Fixture):
         self.assertFalse(off.enabled)
 
     def test_history_keeps_the_latest_samples_per_source_and_build_inputs(self):
-        tree = mt.Tree({"TauCeti.A": "a" * 40}, "inputs")
+        tree = mt.Tree({"TauCeti.A": "a" * 40}, "inputs", {"TauCeti.A": "id-a"})
         for seconds in (1, 2, 3, 4, 5, 6, 100):
             self.history.record({"TauCeti.A": seconds, "TauCeti.Unknown": 9}, tree, now=1000.0)
         key = tree.key("TauCeti.A")
         self.assertEqual(self.history.baselines([("TauCeti.A", key)]), {("TauCeti.A", key): (5.0, 5)})
-        other = mt.Tree({"TauCeti.A": "a" * 40}, "another toolchain")
+        other = mt.Tree({"TauCeti.A": "a" * 40}, "another toolchain", {"TauCeti.A": "id-a"})
         self.assertEqual(self.history.baselines([("TauCeti.A", other.key("TauCeti.A"))]), {})
         # Old entries are pruned by the next write.
         self.history.record(
-            {"TauCeti.B": 1}, mt.Tree({"TauCeti.B": "c" * 40}, "x"), now=1000.0 + mt.HISTORY_RETENTION_SECONDS + 1
+            {"TauCeti.B": 1},
+            mt.Tree({"TauCeti.B": "c" * 40}, "x", {"TauCeti.B": "id-b"}),
+            now=1000.0 + mt.HISTORY_RETENTION_SECONDS + 1,
         )
         self.assertEqual(self.history.baselines([("TauCeti.A", key)]), {})
 
     def test_the_build_inputs_are_part_of_the_tree(self):
-        before = mt.tree_of(self.repo, self.tip)
+        before = self.tree(self.tip)
         bumped = commit(self.repo, "toolchain", {"lean-toolchain": "leanprover/lean4:v4.31.0\n"})
-        after = mt.tree_of(self.repo, bumped)
+        after = self.tree(bumped)
         self.assertEqual(before.blobs, after.blobs)
         self.assertNotEqual(before.inputs, after.inputs)
 
@@ -163,10 +170,14 @@ class Judging(Fixture):
         times |= {"TauCeti.New": 600.0, "TauCeti.Slow": 400.0, "TauCeti.Old0": 21.0, "TauCeti.Other": 340.0}
         self.observe(tracker, times)
         self.assertEqual(tracker.record["builds"][0]["references"], 29)
-        self.alone = {"TauCeti.New": 450.0, "TauCeti.Slow": 250.0, "TauCeti.Other": 200.0}
+        self.alone = {"TauCeti.New": 450.0, "TauCeti.Slow": 240.0, "TauCeti.Other": 200.0}
         found = tracker.check(self.tip)
         # Old0's estimate (14 s against 126.7 s) is far below its limit: not measured.
-        self.assertEqual(sorted(m for m, _ in self.timed), ["TauCeti.New", "TauCeti.Other", "TauCeti.Slow"])
+        # Over the limit, New and Slow are run twice; Other once, under it.
+        self.assertEqual(
+            sorted(m for m, _ in self.timed),
+            ["TauCeti.New", "TauCeti.New", "TauCeti.Other", "TauCeti.Slow", "TauCeti.Slow"],
+        )
         self.assertEqual(
             sorted((v["module"], v["member"], v["kind"]) for v in found),
             [("TauCeti.New", f"{PROJECT}#1", "new"), ("TauCeti.Slow", f"{PROJECT}#2", "changed")],
@@ -186,6 +197,7 @@ class Judging(Fixture):
         slow_note = next(v for v in found if v["module"] == "TauCeti.Slow")["explanation"]
         self.assertIn("at most 1.5 times and 60 s slower", slow_note)
         self.assertIn("about 66.7 s before", slow_note)
+        self.assertIn("(here at most 126.7 s)", slow_note)
         # Measured once per source and imports.
         self.timed.clear()
         tracker.check(self.tip)
@@ -196,7 +208,16 @@ class Judging(Fixture):
         self.observe(tracker, {"TauCeti.New": 330.0})  # a small build: taken as alone
         self.alone = {"TauCeti.New": 210.0}
         self.assertEqual(tracker.check(self.tip), [])
-        self.assertIn(("TauCeti.New", 510), self.timed)
+        self.assertEqual([m for m, _ in self.timed].count("TauCeti.New"), 1, "under the limit: one run")
+
+    def test_one_slow_run_is_not_enough(self):
+        tracker = self.tracker()
+        self.observe(tracker, {"TauCeti.New": 330.0})
+        runs = iter([350.0, 280.0])
+        tracker.timer = lambda module, timeout: next(runs) if module == "TauCeti.New" else None
+        self.assertEqual(tracker.check(self.tip), [])
+        new = next(e for e in tracker.record["judged"] if e["module"] == "TauCeti.New")
+        self.assertEqual((new["alone"], new["runs"]), (280.0, [350.0, 280.0]))
 
     def test_a_module_stopped_at_its_timeout_is_over_the_limit(self):
         tracker = self.tracker()
@@ -205,6 +226,7 @@ class Judging(Fixture):
         [found] = tracker.check(self.tip)
         self.assertEqual((found["alone"], found["timed_out"]), (510.0, True))
         self.assertIn("took more than 510 s (stopped then)", found["explanation"])
+        self.assertEqual(found["runs"], [510.0, 510.0], "confirmed by a second run")
 
     def test_a_contended_build_is_scaled_down_by_its_own_factor(self):
         self.base_history()
@@ -274,12 +296,62 @@ class Judging(Fixture):
         [found] = alone.check(six)
         self.assertEqual(found["module"], "TauCeti.Uses")
 
+    def test_a_time_from_before_an_import_changed_is_not_used(self):
+        # Member 5 adds Uses, importing Old2; member 6 (later) is Uses' own change, and member 7 changes Old2.
+        five = commit(
+            self.repo, member(5), {"TauCeti/Uses.lean": "import TauCeti.Old2\ntheorem uses : True := trivial\n"}
+        )
+        tracker = mt.Tracker(self.repo, self.tip, self.limits, judging=True, timer=self.timer)
+        self.observe(tracker, {"TauCeti.Uses": 30.0}, five)  # fast, with the old Old2
+        self.assertEqual(tracker.check(five), [])
+        self.assertEqual(self.timed, [], "estimate far under the limit")
+        old2 = commit(self.repo, member(5), {"TauCeti/Old2.lean": "theorem old2 : True := by trivial\n"})
+        self.alone = {"TauCeti.Uses": 400.0}
+        [found] = tracker.check(old2)  # the same member changed Old2 too: Uses is its, and timed anew
+        self.assertEqual((found["module"], found["estimate"], found["alone"]), ("TauCeti.Uses", None, 400.0))
+
+    def test_quoted_imports_count(self):
+        self.assertEqual(
+            mt.header_imports(
+                "/- c -/\nmodule\n-- x\npublic import TauCeti.«Old1»\nimport all TauCeti.B\ndef x := 1\nimport TauCeti.C\n"
+            ),
+            ["TauCeti.Old1", "TauCeti.B"],
+        )
+        five = commit(self.repo, member(5), {"TauCeti/Old1.lean": "theorem old1 : True := by trivial\n"})
+        six = commit(
+            self.repo, member(6), {"TauCeti/Uses.lean": "import TauCeti.«Old1»\ntheorem uses : True := trivial\n"}
+        )
+        tracker = mt.Tracker(self.repo, self.tip, self.limits, judging=True, timer=self.timer)
+        self.alone = {"TauCeti.Uses": 900.0}
+        self.assertEqual(tracker.check(six), [])
+        uses = next(e for e in tracker.record["judged"] if e["module"] == "TauCeti.Uses")
+        self.assertEqual(uses["skipped"], f"imports changes of {PROJECT}#5")
+        self.assertNotEqual(self.tree(five).key("TauCeti.Old1"), self.tree(self.tip).key("TauCeti.Old1"))
+
+    def test_a_run_that_cannot_fit_the_budget_is_not_started(self):
+        original = mt.MEASURE_BUDGET_SECONDS
+        mt.MEASURE_BUDGET_SECONDS = 600
+        self.addCleanup(setattr, mt, "MEASURE_BUDGET_SECONDS", original)
+        tracker = self.tracker()
+        tracker.spent = 100  # 500 s left, a new module's run may take 510
+        self.alone = {"TauCeti.New": 400.0}
+        self.assertEqual(tracker.check(self.tip), [])
+        self.assertEqual(self.timed, [])
+
     def test_a_member_changing_the_build_inputs_stops_the_judging(self):
         bumped = commit(self.repo, member(5), {"lean-toolchain": "leanprover/lean4:v4.31.0\n"})
         tracker = self.tracker()
         self.alone = {"TauCeti.New": 900.0}
         self.assertEqual(tracker.check(bumped), [])
         self.assertEqual(tracker.record["skipped"], "a member changes the build inputs")
+
+    def test_a_module_several_members_change_is_not_judged(self):
+        five = commit(self.repo, member(5), {"TauCeti/New.lean": "theorem new : True := by trivial\n"})
+        tracker = self.tracker()
+        self.alone = {"TauCeti.New": 900.0}
+        self.assertNotIn("TauCeti.New", [v["module"] for v in tracker.check(five)])
+        new = next(e for e in tracker.record["judged"] if e["module"] == "TauCeti.New")
+        self.assertEqual(new["skipped"], f"changed by {PROJECT}#1, {PROJECT}#5")
 
     def test_a_mode_change_does_not_take_a_module_over(self):
         sh(self.repo, "update-index", "--chmod=+x", "TauCeti/New.lean")
@@ -377,8 +449,7 @@ class Tracking(Fixture):
         self.assertNotIn("recorded", tracker.record["builds"][0], "a failed build does not")
         self.observe(tracker, times, self.base)
         self.assertEqual(tracker.record["builds"][1]["recorded"], 30)
-        tree = mt.tree_of(self.repo, self.base)
-        key = tree.key("TauCeti.Old3")
+        key = self.tree(self.base).key("TauCeti.Old3")
         self.assertEqual(self.history.baselines([("TauCeti.Old3", key)]), {("TauCeti.Old3", key): (20.0, 1)})
 
     def test_a_slice_of_an_appended_log(self):
@@ -392,11 +463,17 @@ class Tracking(Fixture):
         self.assertEqual(tracker.measurements[0].times, {"TauCeti.Other": 7.0})
         tracker.observe(log, self.tip, end=start)
         self.assertEqual(tracker.measurements[1].times, {"TauCeti.New": 5.0})
-        tracker.observe(log, self.tip, start=10 * start)  # written anew since: the whole log
-        self.assertEqual(len(tracker.measurements), 2, "job number 1 twice: neither line is trusted")
+        tracker.observe(log, self.tip, start=10 * start)  # written anew since: not this build's lines
+        self.assertEqual(len(tracker.measurements), 2)
+        self.assertEqual(tracker.record["unread"], [{"log": "verify-build.log", "revision": self.tip}])
+        # A live log's last line may be incomplete.
+        with log.open("a") as handle:
+            handle.write("✔ [9/9] Built TauCeti.Slow (5s")
+        tracker.observe(log, self.tip, start=start, end=log.stat().st_size)
+        self.assertEqual(tracker.measurements[2].times, {"TauCeti.Other": 7.0})
 
     def test_concurrent_writers_keep_every_sample(self):
-        tree = mt.Tree({"TauCeti.A": "a" * 40}, "x")
+        tree = mt.Tree({"TauCeti.A": "a" * 40}, "x", {"TauCeti.A": "id-a"})
         db = sqlite3.connect(self.history.path)
         db.execute("PRAGMA journal_mode=WAL")
         self.history.record({"TauCeti.A": 1.0}, tree)
@@ -421,23 +498,21 @@ class Tracking(Fixture):
         for task_id, seconds in (("7", 20.0), ("8", 30.0), ("9", 40.0)):
             logs = root / "tasks" / task_id / "logs"
             logs.mkdir(parents=True)
-            (logs / "stream-build.log").write_text(log_of({f"TauCeti.Old{i}": seconds for i in range(30)}))
+            (logs / "stream-build.log").write_text(log_of({f"TauCeti.Old{i}": seconds for i in range(30)}, done=True))
             if task_id != "9":  # task 9's input is gone
                 sh(self.repo, "update-ref", f"refs/tauceti-queue/task/{task_id}/input", self.base)
         small = root / "tasks" / "10" / "logs"
         small.mkdir(parents=True)
-        (small / "stream-build.log").write_text(log_of({"TauCeti.Old1": 99.0}))
+        (small / "stream-build.log").write_text(log_of({"TauCeti.Old1": 99.0}, done=True))
         failed = root / "tasks" / "11" / "logs"
         failed.mkdir(parents=True)
-        (failed / "stream-build.log").write_text(
-            log_of({f"TauCeti.Old{i}": 99.0 for i in range(30)}) + "✖ [31/31] Building TauCeti.Slow\n"
-        )
+        (failed / "stream-build.log").write_text(log_of({f"TauCeti.Old{i}": 99.0 for i in range(30)}))  # stopped
         for task_id in ("10", "11"):
             sh(self.repo, "update-ref", f"refs/tauceti-queue/task/{task_id}/input", self.base)
         out = io.StringIO()
         self.assertEqual(mt.backfill(self.repo, [root], out=out), 2)
         self.assertIn("tasks/9/logs/stream-build.log: skipped", out.getvalue())
-        key = mt.tree_of(self.repo, self.base).key("TauCeti.Old1")
+        key = self.tree(self.base).key("TauCeti.Old1")
         self.assertEqual(self.history.baselines([("TauCeti.Old1", key)]), {("TauCeti.Old1", key): (25.0, 2)})
 
 
