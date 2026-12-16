@@ -1058,9 +1058,11 @@ with cold artifacts, which would not rebuild the chain after a removal. Modules 
 are never judged, so the library's existing slow modules are grandfathered.
 
 **Attribution.** A module is charged to the member whose commit gives it a new source (a mode change alone
-does not count). It is not judged when several members change it, or another member changes a library
-module it imports, directly or not, since that change may be what slowed it, and nothing is judged when a
-member changes the build itself (`lean-toolchain`, `lake-manifest.json`, the Lakefile).
+does not count). It is not judged when several members change it, or any other member changes a file it
+imports, directly or not (a library module or another repository file such as `scripts/DocRoles.lean`),
+since that change may be what slowed it, and nothing is judged when a member changes the build itself
+(`lean-toolchain`, `lake-manifest.json`, the Lakefile). Only library modules (`TauCeti/**.lean`) are
+judged, so only a member changing one can be removed.
 
 **Screening.** Lake prints each module it builds with its time (`✔ [n/m] Built TauCeti.Foo (412s)`, read
 only at the start of a line; a module or job number printed twice in one build is not trusted). The worker
@@ -1073,7 +1075,13 @@ several times as long. So a build's time only estimates the module alone: it is 
 contention factor (the median ratio of its times to the history's, over the modules of at least 10 s with a
 history, when there are at least 20) and divided by `module_time_queue_factor_percent` (150 %). A small
 build without such references counts as alone. A time counts only for the module's identity: a hash of its
-source and its imports' identities, with the build inputs, so a module whose import changed is timed anew.
+source and each import's file and identity, with the build inputs, so a module whose import changed is
+timed anew. The import graph starts at the library's modules and follows each import of the package's
+own modules (a buildable module of a `lakefile.toml` library, as Lake's `isBuildableModule` decides) that names a
+repository file, as Lean maps a module name to a path (`A.«B.C»` is `A/B.C.lean`); a file the library
+never reaches is not read. Imports are read with the pinned Lean's identifier rules; an import it cannot
+read, a cycle among the files the library reaches, a symbolic link Lake may read a source through, a `lakefile.lean`, no
+`lakefile.toml` or a `srcDir` judges and records nothing.
 A module without a build's time at its identity takes the history's, scaled the same way.
 
 **Measuring.** A module whose estimate reaches 75 % of its limit, or that has none, is then elaborated on
@@ -1085,7 +1093,9 @@ not judged. A module is measured again only when its identity changes.
 
 **History.** Every green build of at least 1,000 modules, of any task kind, adds its times to
 `tauceti-module-times.sqlite` in the shared clone's Git directory (`repair-clone/.git`): the latest five
-per module identity, dropped after 30 days without a new sample. A changed module's earlier time is the
+per module identity, dropped after 30 days without a new sample. Keys carry a format version
+(`module_times.KEY_FORMAT`): rows under another one are never compared and the next write drops them.
+A sample older than the ones kept at its key (a backfill after live builds) is left out. A changed module's earlier time is the
 median of its samples at its identity at the base, divided by the queue factor; without one
 it is not judged. `python -m tauceti_queue.module_times backfill --clone <repair-clone> <task root>...`
 seeds the history from the workers' existing streamed builds that completed successfully, each read

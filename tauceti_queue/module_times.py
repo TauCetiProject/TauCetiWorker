@@ -21,9 +21,9 @@ when that run is over the limit; only the faster of the two removes a member, wi
 `MEASURE_BUDGET_SECONDS` per task. What the budget leaves unmeasured is not judged.
 
 **Attribution.** A module is charged to the member whose commit changes its source. It is not judged
-when several members change it, or another member changes a module it imports (directly or not), since
-that change may be what slowed it, nor when a member changes the build itself (toolchain, manifest or
-Lakefile).
+when several members change it, or any other member changes a file it imports (directly or not, in the
+library or not), since that change may be what slowed it, nor when a member changes the build itself
+(toolchain, manifest or Lakefile). Only library modules (``TauCeti/**.lean``) are judged.
 
 **History.** Earlier times come from the workers' own green builds of at least `HISTORY_MIN_BUILT`
 modules, kept in a SQLite file in the shared clone's Git directory (`HISTORY_FILE`): for each module
@@ -51,7 +51,9 @@ import sqlite3
 import statistics
 import subprocess
 import sys
+import threading
 import time
+import tomllib
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -62,12 +64,8 @@ MARKER = "Removed by the merge queue's per-module elaboration limit."
 # Lake's line for a compiled module, at the start of a line. A module or job number seen twice in one
 # build (a diagnostic can quote such a line) is not trusted (`parse_times`).
 BUILT = re.compile(
-    r"^(?:✔|⚠|✖) \[(\d+)/\d+\] Built (TauCeti(?:\.[^\s(]+)+) \((\d+(?:\.\d+)?)(ms|s)\)[^\S\n]*$", re.MULTILINE
+    r"^(?:✔|⚠|✖) \[(\d+)/\d+\] Built (TauCeti\.[^\n]+?) \((\d+(?:\.\d+)?)(ms|s)\)[^\S\n]*$", re.MULTILINE
 )
-MODULE_PATH = re.compile(r"^(TauCeti/[^\s]+)\.lean$")
-# Any Lean file of the repository, a node of the import graph (`tree_of`): the library imports a few
-# outside `TauCeti/` (for example `scripts.DocRoles`), though only the library's modules are judged.
-LEAN_PATH = re.compile(r"^([^\s]+)\.lean$")
 # Files outside the library that change every module's build: a member changing one is not judged.
 BUILD_INPUTS = ("lean-toolchain", "lake-manifest.json", "lakefile.lean", "lakefile.toml")
 HISTORY_FILE = "tauceti-module-times.sqlite"
@@ -123,33 +121,202 @@ def parse_times(text: str) -> dict[str, float]:
     return {module: seconds for number, module, seconds in entries if modules[module] == 1 and numbers[number] == 1}
 
 
+# Lean's identifier characters (`Lean.isIdFirst`, `Lean.isIdRest` and `Lean.isLetterLike` in
+# src/Init/Meta/Defs.lean at v4.37.0-rc2; `Char.isAlpha` is ASCII): a name component made of them needs no
+# «» quoting. A header whose import runs into any other non-blank character is not trusted
+# (`header_imports`), so a later Lean's wider rules make the limit fail open, not misread an import.
+def _letter_like(c: str) -> bool:
+    o = ord(c)
+    return (
+        (0x3B1 <= o <= 0x3C9 and o != 0x3BB)  # Greek lower case, without λ
+        or (0x391 <= o <= 0x3A9 and o not in (0x3A0, 0x3A3))  # Greek upper case, without Π and Σ
+        or 0x3CA <= o <= 0x3FB  # Coptic
+        or 0x1F00 <= o <= 0x1FFE  # polytonic Greek
+        or 0x2100 <= o <= 0x214F  # letter-like symbols
+        or 0x1D49C <= o <= 0x1D59F  # script, double-struck and Fraktur letters
+        or (0xC0 <= o <= 0xFF and o not in (0xD7, 0xF7))  # Latin-1 letters, without × and ÷
+        or 0x100 <= o <= 0x17F  # Latin Extended-A
+    )
+
+
+def _id_first(c: str) -> bool:
+    return ("a" <= c <= "z") or ("A" <= c <= "Z") or c == "_" or _letter_like(c)
+
+
+def _id_rest(c: str) -> bool:
+    o = ord(c)
+    return (
+        _id_first(c)
+        or "0" <= c <= "9"
+        or c in "'!?"
+        or 0x2080 <= o <= 0x2089  # subscript digits
+        or 0x2090 <= o <= 0x209C  # subscript letters
+        or 0x1D62 <= o <= 0x1D6A
+        or o == 0x2C7C
+    )
+
+
+def _plain(component: str) -> bool:
+    return bool(component) and _id_first(component[0]) and all(_id_rest(c) for c in component[1:])
+
+
+def name_of(components: tuple[str, ...]) -> str:
+    """A module's name as Lean prints it: its components joined by dots, each quoted in «» unless plain."""
+    return ".".join(c if _plain(c) else f"«{c}»" for c in components)
+
+
+def read_ident(text: str, i: int) -> tuple[tuple[str, ...], bool, int] | None:
+    """The identifier at ``text[i]`` as Lean's `identFn` reads it: its components (each plain, or quoted
+    in «»), whether any was quoted, and where it ends; None when no identifier starts there."""
+    components, quoted, n = [], False, len(text)
+    while True:
+        if i < n and text[i] == "«":
+            end = text.find("»", i + 1)
+            if end < 0:
+                return None
+            components.append(text[i + 1 : end])
+            quoted, i = True, end + 1
+        elif i < n and _id_first(text[i]):
+            j = i + 1
+            while j < n and _id_rest(text[j]):
+                j += 1
+            components.append(text[i:j])
+            i = j
+        else:
+            return None
+        if i + 1 < n and text[i] == "." and (text[i + 1] == "«" or _id_first(text[i + 1])):
+            i += 1
+            continue
+        return tuple(components), quoted, i
+
+
+def components_of(path: str) -> tuple[str, ...]:
+    """The module a repository file ``<a>/<b>/<c>.lean`` is: (a, b, c), as `Lean.modToFilePath` maps a
+    module's components to path components."""
+    return tuple(path[: -len(".lean")].split("/"))
+
+
 def module_of(path: str) -> str | None:
-    match = MODULE_PATH.match(path)
-    return match[1].replace("/", ".") if match else None
+    """The library module of a repository file, or None outside ``TauCeti/`` (`Tree.blobs`)."""
+    if not path.startswith("TauCeti/") or not path.endswith(".lean"):
+        return None
+    return name_of(components_of(path))
 
 
 def path_of(module: str) -> str:
-    return module.replace(".", "/") + ".lean"
+    found = read_ident(module, 0)
+    if found is None or found[2] != len(module):
+        raise ValueError(f"not a module name: {module}")
+    return "/".join(found[0]) + ".lean"
+
+
+# Bumped whenever an identity's hash changes meaning; part of every history key (`Tree.key`), so the
+# history never compares times kept under another format, and `History.record` prunes those.
+KEY_FORMAT = "v2"
 
 
 @dataclasses.dataclass(frozen=True)
 class Tree:
-    """A revision's library: each module's source blob, a digest of the build inputs, and each module's
-    identity, a hash of its source and its imports' identities (so of everything it is built from)."""
+    """A revision's library: each library module's source blob, a digest of the build inputs, and each
+    module's identity, a hash of its source and its imports' names and identities (so of everything it is
+    built from). ``files`` and ``imports`` are the import graph: the library and every repository file
+    it imports, directly or not, by module name, and each one's imports among them."""
 
     blobs: dict[str, str]
     inputs: str
     idents: dict[str, str]
+    files: dict[str, str] = dataclasses.field(default_factory=dict)
+    imports: dict[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
 
     def key(self, module: str) -> str:
         """The history's key for the module at this revision: the same exactly when it would build the same."""
-        return f"{self.idents[module]}:{self.inputs}"
+        return f"{KEY_FORMAT}:{self.idents[module]}:{self.inputs}"
+
+    def closure(self, module: str) -> set[str]:
+        """The repository files ``module`` imports, directly or not."""
+        seen: set[str] = set()
+        layer = [module]
+        while layer:
+            following = []
+            for current in layer:
+                for imported in self.imports.get(current, ()):
+                    if imported not in seen and imported != module:
+                        seen.add(imported)
+                        following.append(imported)
+            layer = following
+        return seen
+
+
+def _module_name(name: object) -> tuple[str, ...]:
+    found = read_ident(name, 0) if isinstance(name, str) else None
+    if found is None or found[2] != len(name) or not _path_safe(found[0]):
+        raise ValueError(f"cannot read the Lakefile's module {name!r}")
+    return found[0]
+
+
+def _path_safe(components: tuple[str, ...]) -> bool:
+    """Whether a name's components map to path components one for one (a quoted ``«..»`` or ``«a/b»`` would
+    lead Lake's path elsewhere than the graph's)."""
+    return all(c not in ("", ".", "..") and "/" not in c and "\0" not in c for c in components)
+
+
+def buildable(lakefile: str) -> Callable[[tuple[str, ...]], bool]:
+    """Whether a module is one of the package's own, by a ``lakefile.toml``: a buildable module of one of
+    its ``lean_lib``s, as Lake's `LeanLibConfig.isBuildableModule` decides (a glob ``A`` is ``A`` alone,
+    ``A.*`` is ``A`` and its submodules, ``A.+`` its submodules; a root counts with its submodules when a
+    glob matches it; the globs default to the roots, which default to the name). An import of anything
+    else is a dependency's (Mathlib's), whatever files the repository holds. A layout this does not
+    follow (a ``srcDir``) raises, so the limit fails open."""
+    config = tomllib.loads(lakefile)
+    if config.get("srcDir", ".") not in (".", "./"):
+        raise ValueError("the Lakefile sets a srcDir")
+    libraries = []
+    try:
+        for lib in config.get("lean_lib", []):
+            if lib.get("srcDir", ".") not in (".", "./"):
+                raise ValueError(f"the Lakefile's library {lib.get('name')!r} sets a srcDir")
+            roots = [_module_name(r) for r in lib.get("roots", [lib.get("name")])]
+            globs = []
+            for glob in lib.get("globs", [".".join(f"«{c}»" for c in r) for r in roots]):
+                glob = str(glob)
+                kind = "and" if glob.endswith(".*") else "sub" if glob.endswith(".+") else "one"
+                globs.append((kind, _module_name(glob[:-2] if kind != "one" else glob)))
+            libraries.append((roots, globs))
+    except (AttributeError, TypeError) as error:
+        raise ValueError(f"cannot read the Lakefile's libraries ({error})") from error
+
+    def matches(module: tuple[str, ...], kind: str, name: tuple[str, ...]) -> bool:
+        under = module[: len(name)] == name
+        return module == name if kind == "one" else under and (kind == "and" or module != name)
+
+    def check(module: tuple[str, ...]) -> bool:
+        return any(
+            any(matches(module, k, g) for k, g in globs)
+            or any(module[: len(r)] == r and any(matches(r, k, g) for k, g in globs) for r in roots)
+            for roots, globs in libraries
+        )
+
+    names = [r for roots, globs in libraries for r in roots] + [g for roots, globs in libraries for _, g in globs]
+
+    def covers(path: tuple[str, ...]) -> bool:
+        """Whether Lake could read a module's source through ``path`` (a file or a directory)."""
+        return check(path) or any(name[: len(path)] == path for name in names)
+
+    check.covers = covers  # type: ignore[attr-defined]
+    return check
 
 
 def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
+    """The graph starts at the library's modules (every ``TauCeti/**.lean``, which Lake's glob builds) and
+    follows the imports of the package's own modules (`buildable`) that name a repository file; a file
+    nothing reaches is not read. Without a ``lakefile.toml``, with a ``lakefile.lean`` (which Lake reads
+    first) or with a symbolic link Lake may read a source through, it raises: the limit fails open."""
     out = chain_tool.git(clone, "ls-tree", "-r", "-z", revision)
-    blobs: dict[str, str] = {}
+    listing: dict[tuple[str, ...], str] = {}
+    links: set[tuple[str, ...]] = set()
+    roots: list[tuple[str, ...]] = []
     inputs = []
+    lakefiles: dict[str, str] = {}
     for entry in out.split("\0"):
         if not entry:
             continue
@@ -157,31 +324,65 @@ def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
         parts = meta.split()
         if len(parts) != 3 or parts[1] != "blob":
             continue
+        if parts[0] == "120000":
+            links |= {tuple(path.split("/")), tuple(path.removesuffix(".lean").split("/"))}
         if path in BUILD_INPUTS:
             inputs.append(f"{path} {parts[2]}")
-        elif match := LEAN_PATH.match(path):
-            blobs[match[1].replace("/", ".")] = parts[2]
-    imports.load(blobs.values())
-    idents: dict[str, str] = {}
-    for root in blobs:
+            lakefiles[path] = parts[2]
+        elif path.endswith(".lean"):
+            components = components_of(path)
+            listing[components] = parts[2]
+            if module_of(path) is not None:
+                roots.append(components)
+    if "lakefile.lean" in lakefiles or "lakefile.toml" not in lakefiles:
+        raise ValueError("the package has no lakefile.toml, or a lakefile.lean")
+    check = buildable(chain_tool.git(clone, "cat-file", "blob", lakefiles["lakefile.toml"]))
+    # A symbolic link Lake may read a source through (a file, or a directory Git lists alone): its blob is
+    # the target's path, and what lies behind a directory link is not listed at all.
+    if linked := sorted(link for link in links if check.covers(link)):
+        raise ValueError(f"{'/'.join(linked[0])} is a symbolic link among the package's sources")
+    listing = {c: sha for c, sha in listing.items() if check(c)}
+    roots = [c for c in roots if c in listing]
+    graph: dict[tuple[str, ...], tuple[tuple[str, ...], ...]] = {}
+    layer = roots
+    while layer:
+        imports.load(listing[c] for c in layer)
+        following = []
+        for components in layer:
+            found = tuple(dict.fromkeys(d for d in imports.by_blob[listing[components]] if d in listing))
+            graph[components] = found
+            following += [d for d in found if d not in graph]
+        layer = list(dict.fromkeys(d for d in following if d not in graph))
+    names = {c: name_of(c) for c in graph}
+    idents: dict[tuple[str, ...], str] = {}
+    for root in graph:
         # Depth first, each module after its imports. A module met again while one of its own imports
         # is being hashed (on the current path) is a cycle; met again elsewhere, it is simply done.
-        stack, path = [(root, False)], set()
+        stack, on_path = [(root, False)], set()
         while stack:
             module, expanded = stack.pop()
             if module in idents:
                 continue
             if expanded:
-                path.discard(module)
-                parts = [blobs[module], *sorted(idents[d] for d in imports.direct(blobs, module))]
-                idents[module] = hashlib.sha256(" ".join(parts).encode()).hexdigest()[:24]
+                on_path.discard(module)
+                # Each import by its file and identity: swapping two imports' contents changes the key.
+                deps = sorted(f"{'/'.join(d)}.lean={idents[d]}" for d in graph[module])
+                idents[module] = hashlib.sha256(" ".join([KEY_FORMAT, listing[module], *deps]).encode()).hexdigest()[
+                    :24
+                ]
                 continue
-            if module in path:
-                raise ValueError(f"an import cycle through {module}")
-            path.add(module)
+            if module in on_path:
+                raise ValueError(f"an import cycle through {names[module]}")
+            on_path.add(module)
             stack.append((module, True))
-            stack.extend((d, False) for d in imports.direct(blobs, module) if d not in idents)
-    return Tree(blobs, hashlib.sha256("\n".join(sorted(inputs)).encode()).hexdigest()[:16], idents)
+            stack.extend((d, False) for d in graph[module] if d not in idents)
+    return Tree(
+        {names[c]: listing[c] for c in roots},
+        hashlib.sha256("\n".join(sorted(inputs)).encode()).hexdigest()[:16],
+        {names[c]: ident for c, ident in idents.items()},
+        {names[c]: listing[c] for c in graph},
+        {names[c]: tuple(names[d] for d in deps) for c, deps in graph.items()},
+    )
 
 
 def history_path(clone: Path) -> Path:
@@ -210,26 +411,36 @@ class History:
             connection.close()
 
     def record(self, times: dict[str, float], tree: Tree, *, now: float | None = None) -> int:
-        """Add one build's times; returns how many modules were recorded."""
+        """Add one build's times, as of ``now``; returns how many modules were recorded. A time is left out
+        where the samples kept are newer than ``now``."""
         now = time.time() if now is None else now
         rows = [(module, tree.key(module), seconds) for module, seconds in times.items() if module in tree.blobs]
+        recorded = 0
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 for module, key, seconds in rows:
-                    found = db.execute("SELECT times FROM samples WHERE module=? AND blob=?", (module, key)).fetchone()
+                    found = db.execute(
+                        "SELECT times, updated FROM samples WHERE module=? AND blob=?", (module, key)
+                    ).fetchone()
+                    if found and found[1] > now:
+                        continue  # older than the samples kept (a backfill after live builds): left out
                     kept = [float(t) for t in found[0].split()] if found else []
                     kept = (kept + [seconds])[-SAMPLES:]
                     db.execute(
                         "INSERT OR REPLACE INTO samples (module, blob, times, updated) VALUES (?, ?, ?, ?)",
                         (module, key, " ".join(f"{t:g}" for t in kept), now),
                     )
-                db.execute("DELETE FROM samples WHERE updated < ?", (now - HISTORY_RETENTION_SECONDS,))
+                    recorded += 1
+                db.execute(
+                    "DELETE FROM samples WHERE updated < ? OR blob NOT LIKE ?",
+                    (now - HISTORY_RETENTION_SECONDS, f"{KEY_FORMAT}:%"),
+                )
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
             db.execute("COMMIT")
-        return len(rows)
+        return recorded
 
     def baselines(self, keys: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[float, int]]:
         """(median, sample count) for each (module, key) with samples."""
@@ -244,14 +455,29 @@ class History:
         return found
 
 
+UNATTRIBUTED = "an unattributed change"
+
+
 @dataclasses.dataclass
 class Changes:
-    """Who changes what in a chain: for each module some member's commit gives a new source, the
-    ``Source-PR`` of the last such member; and whether any commit changes a build input."""
+    """Who changes what in a chain: for each library module some member's commit gives a new source, the
+    ``Source-PR`` of the last such member (the member it is charged to); for every Lean file of the
+    repository, each member whose commit changes it (`UNATTRIBUTED` for a commit without one); the Lean
+    files whose blob differs between the base and the tip; and whether any commit changes a build input."""
 
     owner: dict[str, str]
     inputs_changed: bool
-    editors: dict[str, set[str]] = dataclasses.field(default_factory=dict)  # every member changing it
+    editors: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    changed: set[str] = dataclasses.field(default_factory=set)
+
+
+def _raw_diff(clone: Path, *args: str) -> Iterable[tuple[list[str], str]]:
+    out = chain_tool.git(clone, "diff-tree", "-r", "-z", "--no-commit-id", "--no-renames", "--raw", *args)
+    fields = [f for f in out.split("\0") if f]
+    for meta, path in zip(fields[::2], fields[1::2], strict=False):
+        parts = meta.split()
+        if len(parts) == 5 and parts[2] != parts[3]:  # a mode change alone gives no new source
+            yield parts, path
 
 
 def member_changes(clone: Path, base: str, tip: str) -> Changes:
@@ -259,53 +485,81 @@ def member_changes(clone: Path, base: str, tip: str) -> Changes:
     editors: dict[str, set[str]] = {}
     inputs_changed = False
     for commit in chain_tool.chain_commits(clone, base, tip):
-        out = chain_tool.git(clone, "diff-tree", "-r", "-z", "--no-commit-id", "--no-renames", "--raw", commit.sha)
-        fields = [f for f in out.split("\0") if f]
-        for meta, path in zip(fields[::2], fields[1::2], strict=False):
-            parts = meta.split()
-            if len(parts) != 5 or parts[2] == parts[3]:
-                continue  # a mode change alone gives no new source
+        for parts, path in _raw_diff(clone, commit.sha):
             if path in BUILD_INPUTS:
                 inputs_changed = True
+            if not path.endswith(".lean"):
+                continue
+            editors.setdefault(name_of(components_of(path)), set()).add(commit.source_pr or UNATTRIBUTED)
             module = module_of(path)
             if module and commit.source_pr and parts[4][:1] in ("A", "M", "T"):
                 owner[module] = commit.source_pr
-                editors.setdefault(module, set()).add(commit.source_pr)
-    return Changes(owner, inputs_changed, editors)
+    changed = {name_of(components_of(path)) for _, path in _raw_diff(clone, base, tip) if path.endswith(".lean")}
+    return Changes(owner, inputs_changed, editors, changed)
 
 
-def read_blobs(clone: Path, shas: list[str]) -> dict[str, bytes]:
-    """The contents of ``shas``, with one ``git cat-file --batch``."""
+def scan_blobs(clone: Path, shas: list[str], parse: Callable[[bytes], object]) -> dict[str, object]:
+    """``parse`` of the contents of each of ``shas`` that exists, streamed through one ``git cat-file
+    --batch``: only one blob is held at a time."""
     if not shas:
         return {}
-    out = subprocess.run(
-        ["git", "cat-file", "--batch"],
-        cwd=clone,
-        input="".join(f"{sha}\n" for sha in shas).encode(),
-        capture_output=True,
-        check=True,
-    ).stdout
-    found: dict[str, bytes] = {}
-    position = 0
-    for sha in shas:
-        end = out.index(b"\n", position)
-        header = out[position:end].split()
-        position = end + 1
-        if len(header) == 3:
-            size = int(header[2])
-            found[sha] = out[position : position + size]
-            position += size + 1
+    process = subprocess.Popen(["git", "cat-file", "--batch"], cwd=clone, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    failed: list[BaseException] = []
+
+    def feed() -> None:
+        try:
+            for sha in shas:
+                process.stdin.write(f"{sha}\n".encode())
+        except BaseException as error:  # noqa: BLE001  (reported to the reader below)
+            failed.append(error)
+        finally:
+            with contextlib.suppress(OSError):
+                process.stdin.close()  # git then ends its output, so the reader never waits for more
+
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+    found: dict[str, object] = {}
+    try:
+        for sha in shas:
+            header = process.stdout.readline().split()
+            if not header:
+                raise ValueError(f"git cat-file --batch ended early{f' ({failed[0]!r})' if failed else ''}")
+            if len(header) == 3:
+                size = int(header[2])
+                data = process.stdout.read(size)
+                process.stdout.read(1)
+                if len(data) != size:
+                    raise ValueError(f"source blob {sha} is truncated")
+                found[sha] = parse(data)
+    finally:
+        with contextlib.suppress(OSError):
+            process.stdout.close()  # an early stop ends git with a broken pipe
+        try:
+            process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        writer.join(timeout=60)
+    if failed or process.returncode:
+        raise ValueError(
+            f"git cat-file --batch failed ({failed[0]!r})"
+            if failed
+            else f"git cat-file --batch failed ({process.returncode})"
+        )
     return found
 
 
 HEADER_WORDS = ("module", "prelude", "public", "private", "meta", "all")
 
 
-def header_imports(text: str) -> list[str]:
-    """The modules a Lean file's header imports, with Lean's «» quoting removed: its leading ``module``,
-    ``prelude`` and ``import`` lines with their modifiers, line and (nested) block comments skipped, up to
-    the first other token."""
-    modules, expecting, i, n = [], False, 0, len(text)
+def header_imports(text: str) -> list[tuple[str, ...]]:
+    """The modules a Lean file's header imports, each as its name components (Lean's «» quoting removed,
+    so ``A.«B.C»`` is (A, B.C)): its leading ``module``, ``prelude`` and ``import`` commands with their
+    modifiers, line and (nested) block comments skipped, up to the first other token. Identifiers are
+    read as Lean's `identFn` reads them, so ``import«A».B`` imports (A, B)."""
+    modules: list[tuple[str, ...]] = []
+    expecting, i, n = False, 0, len(text)
     while i < n:
         if text[i].isspace():
             i += 1
@@ -324,52 +578,50 @@ def header_imports(text: str) -> list[str]:
                 else:
                     i += 1
         else:
-            j = i
-            while j < n and not text[j].isspace() and not text.startswith(("--", "/-"), j):
-                j += 1
-            token, i = text[i:j], j
+            start, found = i, read_ident(text, i)
+            if found is None:
+                if expecting:
+                    raise ValueError(f"cannot read the import at {text[i : i + 40]!r}")
+                break
+            components, quoted, i = found
+            word = components[0] if len(components) == 1 and not quoted else None
             if expecting:
-                if token != "all":
-                    modules.append(token.replace("«", "").replace("»", ""))
+                if word != "all":
+                    if i < n and not text[i].isspace() and not text.startswith(("--", "/-"), i):
+                        raise ValueError(f"cannot read the import {text[start : i + 1]!r}")
+                    if not _path_safe(components):
+                        raise ValueError(f"the import {text[start:i]!r} is not a plain path")
+                    modules.append(components)
                     expecting = False
-            elif token == "import":
+            elif word == "import":
                 expecting = True
-            elif token not in HEADER_WORDS:
+            elif word not in HEADER_WORDS:
                 break
     return modules
 
 
 class Imports:
-    """The library's direct imports by source blob, read with ``git cat-file`` and kept for the task."""
+    """The direct imports of each source blob, as name components, read with ``git cat-file`` and kept for
+    the task. Equal names share one tuple, so the whole library's headers stay small."""
 
     def __init__(self, clone: Path):
         self.clone = clone
-        self.by_blob: dict[str, list[str]] = {}
+        self.by_blob: dict[str, tuple[tuple[str, ...], ...]] = {}
+        self._names: dict[tuple[str, ...], tuple[str, ...]] = {}
+
+    def _parse(self, data: bytes) -> tuple[tuple[str, ...], ...]:
+        return tuple(
+            self._names.setdefault(name, tuple(sys.intern(c) for c in name))
+            for name in header_imports(data.decode(errors="replace"))
+        )
 
     def load(self, blobs: Iterable[str]) -> None:
         missing = [sha for sha in dict.fromkeys(blobs) if sha not in self.by_blob]
-        found = read_blobs(self.clone, missing)
+        found = scan_blobs(self.clone, missing, self._parse)
         for sha in missing:
             if sha not in found:
                 raise ValueError(f"source blob {sha} is missing")
-            self.by_blob[sha] = header_imports(found[sha].decode(errors="replace"))
-
-    def direct(self, blobs: dict[str, str], module: str) -> list[str]:
-        return [m for m in self.by_blob[blobs[module]] if m in blobs]  # a self-import is a cycle
-
-    def closure(self, tree: Tree, module: str) -> set[str]:
-        """The library modules ``module`` imports, directly or not."""
-        seen: set[str] = set()
-        layer = [module]
-        while layer:
-            following = []
-            for current in layer:
-                for imported in self.direct(tree.blobs, current):
-                    if imported not in seen and imported != module:
-                        seen.add(imported)
-                        following.append(imported)
-            layer = following
-        return seen
+            self.by_blob[sha] = found[sha]
 
 
 @dataclasses.dataclass
@@ -452,7 +704,6 @@ def assess(
         for m, pr in changes.owner.items()
         if pr not in skip and m in tip_tree.blobs and tip_tree.blobs[m] != base_tree.blobs.get(m)
     }
-    other = {m for m in tip_tree.blobs if tip_tree.blobs[m] != base_tree.blobs.get(m)}
     keys = [(m, base_tree.key(m)) for m in changed if m in base_tree.blobs]
     keys += [(m, tip_tree.key(m)) for m in changed]
     baselines = history.baselines(keys) if history is not None and keys else {}
@@ -484,8 +735,12 @@ def assess(
         if len(changes.editors.get(module, ())) > 1:
             entry["skipped"] = "changed by " + ", ".join(sorted(changes.editors[module]))
             continue
-        closure = imports.closure(tip_tree, module)
-        others = sorted({changes.owner.get(d, "an unattributed change") for d in closure & other} - {member})
+        # Every member changing a file it imports, directly or not (inside the library or not), other than
+        # its own: if one is, that change may be what slowed it.
+        others = set()
+        for imported in tip_tree.closure(module) & changes.changed:
+            others |= changes.editors.get(imported) or {UNATTRIBUTED}
+        others = sorted(others - {member})
         if others:
             entry["skipped"] = "imports changes of " + ", ".join(others)
             continue
@@ -662,13 +917,17 @@ class Tracker:
             times = parse_times(data.decode(errors="replace"))
             if not times:
                 return
-            tree = tree_of(self.clone, revision, self.imports)
             build = {"log": log.name, "revision": revision, "modules": len(times)}
+            recording = self.history is not None and green and len(times) >= HISTORY_MIN_BUILT
+            if self.limits is None and not recording:
+                self.record["builds"].append(build)  # neither judged nor recorded: no graph to build
+                return
+            tree = tree_of(self.clone, revision, self.imports)
             if self.limits is not None:
                 measured = measure(times, tree, self.history, self.limits)
                 self.measurements.append(measured)
                 build.update(factor=round(measured.factor, 3), references=measured.references)
-            if self.history is not None and green and len(times) >= HISTORY_MIN_BUILT:
+            if recording:
                 build["recorded"] = self.history.record(times, tree)
             self.record["builds"].append(build)
         except FAILURES as error:
