@@ -28,6 +28,10 @@ from tauceti_queue import chain as chain_tool  # noqa: E402
 from tauceti_queue import module_times as mt  # noqa: E402
 
 PROJECT = "TauCetiProject/TauCeti"
+LAKEFILE = (
+    'name = "TauCeti"\n\n[[lean_lib]]\nname = "TauCeti"\nglobs = ["TauCeti.*"]\n\n'
+    '[[lean_lib]]\nname = "Scripts"\nglobs = ["scripts.+"]\n'
+)
 
 
 def sh(repo: Path, *args: str) -> str:
@@ -73,6 +77,7 @@ class Fixture(unittest.TestCase):
         files = {f"TauCeti/Old{i}.lean": f"theorem old{i} : True := trivial\n" for i in range(30)}
         files["TauCeti/Slow.lean"] = "theorem slow : True := trivial\n"
         files["lean-toolchain"] = "leanprover/lean4:v4.30.0\n"
+        files["lakefile.toml"] = LAKEFILE
         self.base = commit(self.repo, "base", files)
         # Member 1 adds a module, member 2 changes Slow, member 3 changes Old0, member 4 adds another.
         self.one = commit(self.repo, member(1), {"TauCeti/New.lean": "theorem new : True := trivial\n"})
@@ -256,8 +261,24 @@ class Parsing(Fixture):
         )
 
     def test_only_the_packages_own_modules_are_followed(self):
-        lakefile = '[[lean_lib]]\nname = "TauCeti"\nglobs = ["TauCeti.*"]\n\n[[lean_lib]]\nname = "Roles"\nroots = ["scripts.Roles"]\n'
-        self.assertEqual(mt.local_modules(lakefile), [("TauCeti",), ("scripts", "Roles")])
+        lakefile = (
+            '[[lean_lib]]\nname = "TauCeti"\nglobs = ["TauCeti.*"]\n\n[[lean_lib]]\nname = "Roles"\n'
+            'roots = ["scripts.Roles"]\n\n[[lean_lib]]\nname = "Sub"\nglobs = ["Sub.+"]\n\n'
+            '[[lean_exe]]\nname = "tool"\nroot = "scripts.Tool"\n'
+        )
+        check = mt.buildable(lakefile)
+        self.assertTrue(check(("TauCeti",)) and check(("TauCeti", "A", "B")))
+        self.assertTrue(check(("scripts", "Roles")) and check(("scripts", "Roles", "X")))
+        self.assertFalse(check(("scripts", "Tool")), "an executable's root is not importable")
+        self.assertFalse(check(("Sub",)), "`.+` leaves its base out")
+        self.assertTrue(check(("Sub", "A")))
+        self.assertFalse(check(("Mathlib", "Data", "X")))
+        with self.assertRaises(ValueError):
+            mt.buildable('srcDir = "src"\n')
+        with self.assertRaises(ValueError):
+            mt.buildable('[[lean_lib]]\nname = "A"\nsrcDir = "src"\n')
+        with self.assertRaises(ValueError):
+            mt.buildable("lean_lib = 3\n")
         tip = commit(
             self.repo,
             member(5),
@@ -273,6 +294,22 @@ class Parsing(Fixture):
         tree = self.tree(tip)
         self.assertEqual(tree.closure("TauCeti.Uses"), {"scripts.Roles"})
         self.assertNotIn("Mathlib.Data.X", tree.files)
+
+    def test_layouts_it_cannot_follow_fail_open(self):
+        with self.assertRaises(ValueError):
+            self.tree(commit(self.repo, "chore: lean lakefile", {"lakefile.lean": "import Lake\n"}))
+        sh(self.repo, "rm", "--quiet", "lakefile.lean")
+        sh(self.repo, "commit", "--quiet", "-m", "chore: back")
+        with self.assertRaises(ValueError):
+            self.tree(commit(self.repo, "chore: no lakefile", {"lakefile.toml": None}))
+        commit(self.repo, "chore: lakefile again", {"lakefile.toml": LAKEFILE})
+        # A symbolic link Lake reads through: its blob is the target's path, not the source.
+        (self.repo / "scripts").mkdir(exist_ok=True)
+        (self.repo / "scripts" / "Target.lean").write_text("def t := 1\n")
+        (self.repo / "scripts" / "Link.lean").symlink_to("Target.lean")
+        tip = commit(self.repo, member(5), {"TauCeti/Uses.lean": "import scripts.Link\n"})
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            self.tree(tip)
 
     def test_swapping_two_imports_changes_the_importer(self):
         tip = commit(self.repo, member(5), {"TauCeti/Top.lean": "import all TauCeti.Old1\nimport TauCeti.Old2\n"})

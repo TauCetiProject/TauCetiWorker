@@ -5842,6 +5842,8 @@ class ModuleTimeLimit(Fixture):
 
     BROKEN = ()
     MEMBER_FILES = {2: {"TauCeti/Two.lean": "-- STUB_SECONDS 400\ntheorem two : True := trivial\n"}}
+    # The module graph follows the Lakefile's libraries (`module_times.buildable`).
+    BASE_FILES = {"lakefile.toml": 'name = "TauCeti"\n\n[[lean_lib]]\nname = "TauCeti"\nglobs = ["TauCeti.*"]\n'}
 
     def setUp(self):
         super().setUp()

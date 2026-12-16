@@ -247,35 +247,63 @@ class Tree:
         return seen
 
 
-def local_modules(lakefile: str) -> list[tuple[str, ...]]:
-    """The name prefixes of the package's own modules in a ``lakefile.toml``: each ``lean_lib``'s roots
-    (its name by default) and glob bases, and each ``lean_exe``'s root. An import elsewhere is a
-    dependency's (Mathlib's), whatever files the repository holds."""
+def _module_name(name: object) -> tuple[str, ...]:
+    found = read_ident(name, 0) if isinstance(name, str) else None
+    if found is None or found[2] != len(name):
+        raise ValueError(f"cannot read the Lakefile's module {name!r}")
+    return found[0]
+
+
+def buildable(lakefile: str) -> Callable[[tuple[str, ...]], bool]:
+    """Whether a module is one of the package's own, by a ``lakefile.toml``: a buildable module of one of
+    its ``lean_lib``s, as Lake's `LeanLibConfig.isBuildableModule` decides (a glob ``A`` is ``A`` alone,
+    ``A.*`` is ``A`` and its submodules, ``A.+`` its submodules; a root counts with its submodules when a
+    glob matches it; the globs default to the roots, which default to the name). An import of anything
+    else is a dependency's (Mathlib's), whatever files the repository holds. A layout this does not
+    follow (a ``srcDir``) raises, so the limit fails open."""
     config = tomllib.loads(lakefile)
-    names = []
-    for lib in config.get("lean_lib", []):
-        names += lib.get("roots", [lib.get("name", "")])
-        names += [glob.removesuffix(".*").removesuffix(".+") for glob in lib.get("globs", [])]
-    for exe in config.get("lean_exe", []):
-        names.append(exe.get("root", exe.get("name", "")))
-    prefixes = []
-    for name in names:
-        found = read_ident(str(name), 0)
-        if found is None or found[2] != len(name):
-            raise ValueError(f"cannot read the Lakefile's module {name!r}")
-        prefixes.append(found[0])
-    return list(dict.fromkeys(prefixes))
+    if config.get("srcDir", ".") not in (".", "./"):
+        raise ValueError("the Lakefile sets a srcDir")
+    libraries = []
+    try:
+        for lib in config.get("lean_lib", []):
+            if lib.get("srcDir", ".") not in (".", "./"):
+                raise ValueError(f"the Lakefile's library {lib.get('name')!r} sets a srcDir")
+            roots = [_module_name(r) for r in lib.get("roots", [lib.get("name")])]
+            globs = []
+            for glob in lib.get("globs", [".".join(f"«{c}»" for c in r) for r in roots]):
+                glob = str(glob)
+                kind = "and" if glob.endswith(".*") else "sub" if glob.endswith(".+") else "one"
+                globs.append((kind, _module_name(glob[:-2] if kind != "one" else glob)))
+            libraries.append((roots, globs))
+    except (AttributeError, TypeError) as error:
+        raise ValueError(f"cannot read the Lakefile's libraries ({error})") from error
+
+    def matches(module: tuple[str, ...], kind: str, name: tuple[str, ...]) -> bool:
+        under = module[: len(name)] == name
+        return module == name if kind == "one" else under and (kind == "and" or module != name)
+
+    def check(module: tuple[str, ...]) -> bool:
+        return any(
+            any(matches(module, k, g) for k, g in globs)
+            or any(module[: len(r)] == r and any(matches(r, k, g) for k, g in globs) for r in roots)
+            for roots, globs in libraries
+        )
+
+    return check
 
 
 def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
     """The graph starts at the library's modules (every ``TauCeti/**.lean``, which Lake's glob builds) and
-    follows the imports of the package's own modules (`local_modules`) that name a repository file; a
-    file nothing reaches is not read."""
+    follows the imports of the package's own modules (`buildable`) that name a repository file; a file
+    nothing reaches is not read. Without a ``lakefile.toml``, with a ``lakefile.lean`` (which Lake reads
+    first) or with a symbolic link among the files reached, it raises: the limit fails open."""
     out = chain_tool.git(clone, "ls-tree", "-r", "-z", revision)
     listing: dict[tuple[str, ...], str] = {}
+    links: set[tuple[str, ...]] = set()
     roots: list[tuple[str, ...]] = []
     inputs = []
-    lakefile = None
+    lakefiles: dict[str, str] = {}
     for entry in out.split("\0"):
         if not entry:
             continue
@@ -285,17 +313,19 @@ def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
             continue
         if path in BUILD_INPUTS:
             inputs.append(f"{path} {parts[2]}")
-            if path == "lakefile.toml":
-                lakefile = parts[2]
+            lakefiles[path] = parts[2]
         elif path.endswith(".lean"):
             components = components_of(path)
             listing[components] = parts[2]
+            if parts[0] == "120000":
+                links.add(components)
             if module_of(path) is not None:
                 roots.append(components)
-    if lakefile is not None:
-        prefixes = local_modules(chain_tool.git(clone, "cat-file", "blob", lakefile))
-        listing = {c: sha for c, sha in listing.items() if any(c[: len(p)] == p for p in prefixes)}
-        roots = [c for c in roots if c in listing]
+    if "lakefile.lean" in lakefiles or "lakefile.toml" not in lakefiles:
+        raise ValueError("the package has no lakefile.toml, or a lakefile.lean")
+    check = buildable(chain_tool.git(clone, "cat-file", "blob", lakefiles["lakefile.toml"]))
+    listing = {c: sha for c, sha in listing.items() if check(c)}
+    roots = [c for c in roots if c in listing]
     graph: dict[tuple[str, ...], tuple[tuple[str, ...], ...]] = {}
     layer = roots
     while layer:
@@ -306,6 +336,8 @@ def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
             graph[components] = found
             following += [d for d in found if d not in graph]
         layer = list(dict.fromkeys(d for d in following if d not in graph))
+    if linked := sorted(links & graph.keys()):
+        raise ValueError(f"{'/'.join(linked[0])}.lean is a symbolic link")
     names = {c: name_of(c) for c in graph}
     idents: dict[tuple[str, ...], str] = {}
     for root in graph:
