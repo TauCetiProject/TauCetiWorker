@@ -86,6 +86,7 @@ from tauceti_queue import chain as chain_tool  # noqa: E402
 from tauceti_queue import diagnostics as queue_diagnostics  # noqa: E402
 from tauceti_queue import (  # noqa: E402
     diff_guard,
+    module_times,
     repair,
     repair_additive,
     repair_audit,
@@ -220,7 +221,8 @@ if args[:1] == ["build"]:
                 print("  [apply] Instead, use `.fst`.")
             rc = 1
         else:
-            print(f"✔ [{index}/{len(modules)}] Built {name} (0.1s)")
+            seconds = re.search(r"STUB_SECONDS (\d+)", path.read_text())
+            print(f"✔ [{index}/{len(modules)}] Built {name} ({seconds[1] + 's' if seconds else '0.1s'})")
     if "-o" in args and rc == 0:
         artifacts = Path(os.environ["LAKE_CACHE_DIR"]) / "artifacts"
         artifacts.mkdir(parents=True, exist_ok=True)
@@ -5832,6 +5834,86 @@ class PreRebasedPrepare(Fixture):
         # publisher's rehash pass skips; what matters here is which tip it was started for.
         self.assertTrue(outcome["publish"]["launched"], outcome["publish"])
         self.assertEqual(outcome["publish"]["revision"], self.raw["tip"])
+
+
+class ModuleTimeLimit(Fixture):
+    """Decision 395 B: a prepare removes the member that adds a module over the per-module elaboration
+    limit, emptying its commit with an explanation the withdrawal comment quotes."""
+
+    BROKEN = ()
+    MEMBER_FILES = {2: {"TauCeti/Two.lean": "-- STUB_SECONDS 400\ntheorem two : True := trivial\n"}}
+
+    def setUp(self):
+        super().setUp()
+        self.service.tasks[1]["kind"] = "prepare"
+        self.alone: list[str] = []
+
+        def time_alone(worktree, env, lake, module, timeout, log, cancel=None):
+            # The stub's `lake env lean`: the module's STUB_SECONDS, as for its build.
+            self.alone.append(module)
+            found = re.search(r"STUB_SECONDS (\d+)", (worktree / module_times.path_of(module)).read_text())
+            return min(float(found[1]) if found else 0.1, timeout)
+
+        patcher = patch.object(module_times, "time_alone", time_alone)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def chain(self, tip: str) -> list:
+        return chain_tool.chain_commits(self.content.clone, self.content.base, tip)
+
+    def test_a_prepare_removes_the_member_that_adds_a_module_over_the_limit(self):
+        self.service.tasks[1]["extra"]["module_time_limits"] = {"new_seconds": 300}
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        record = outcome["module_times"]
+        [rejected] = record["rejected"]
+        self.assertEqual(
+            (rejected["member"], rejected["module"], rejected["seconds"], rejected["alone"], rejected["kind"]),
+            (f"{PROJECT}#2", "TauCeti.Two", 400.0, 400.0, "new"),
+        )
+        self.assertEqual(self.alone, ["TauCeti.Two", "TauCeti.Two"], "only the suspect, twice, over the limit")
+        self.assertEqual([b["log"] for b in record["builds"]], [repair_stream.BUILD_LOG, "verify-build.log"])
+        tip = self.service.results[0]["tip_sha"]
+        one, two, three = self.chain(tip)
+        self.assertEqual(two.tree, chain_tool.tree_of(self.content.clone, two.parents[0]), "emptied")
+        self.assertIn(module_times.MARKER, two.message)
+        self.assertIn("`TauCeti.Two` took 400 s to elaborate on its own", two.message)
+        self.assertIn("a new module may take at most 300 s", two.message)
+        self.assertNotEqual(one.tree, chain_tool.tree_of(self.content.clone, one.parents[0]))
+        self.assertNotEqual(three.tree, chain_tool.tree_of(self.content.clone, three.parents[0]))
+        self.assertEqual(self.agent_calls(), [], "no agent: the rest of the chain built clean")
+        [verification] = outcome["verification"]
+        self.assertEqual(verification["tip"], tip)
+
+    def test_without_limits_in_the_claim_nothing_is_judged(self):
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual((outcome["status"], outcome["reason"]), ("released", "prepared_clean"), outcome)
+        self.assertIsNone(outcome["module_times"]["limits"])
+        self.assertNotIn("rejected", outcome["module_times"])
+
+    def test_a_module_under_the_limit_leaves_the_prepare_clean(self):
+        self.service.tasks[1]["extra"]["module_time_limits"] = {"new_seconds": 1000}
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual((outcome["status"], outcome["reason"]), ("released", "prepared_clean"), outcome)
+        judged = {e["module"]: e["estimate"] for e in outcome["module_times"]["judged"]}
+        self.assertEqual(judged, {"TauCeti.One": 0.1, "TauCeti.Two": 400.0, "TauCeti.Three": 0.1})
+        self.assertEqual(self.alone, [], "far under the limit: nothing measured alone")
+
+    def test_a_repair_is_not_judged(self):
+        self.service.tasks[1]["kind"] = "repair"
+        self.service.tasks[1]["extra"]["module_time_limits"] = {"new_seconds": 300}
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertNotIn("rejected", outcome["module_times"])
+        self.assertIsNone(outcome["module_times"]["limits"])
+
+    def test_the_agent_must_keep_a_removed_member_empty(self):
+        tracker = module_times.Tracker(self.content.clone, self.content.base, module_times.Limits(), judging=True)
+        tracker.rejected[f"{PROJECT}#2"] = {"explanation": module_times.MARKER + " Two is too slow."}
+        self.assertEqual(tracker.left_in(self.content.tip), [f"{PROJECT}#2"])
 
 
 class ErrorParsing(unittest.TestCase):
