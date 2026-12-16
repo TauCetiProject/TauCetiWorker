@@ -179,7 +179,7 @@ class Parsing(Fixture):
             mt.header_imports(
                 "/- a /- nested -/ import TauCeti.No -/ import TauCeti.Yes/- c -/\nimport TauCeti.Z--x\n"
             ),
-            ["TauCeti.Yes", "TauCeti.Z"],
+            [("TauCeti", "Yes"), ("TauCeti", "Z")],
         )
         tip = commit(
             self.repo,
@@ -188,6 +188,90 @@ class Parsing(Fixture):
         )
         later = commit(self.repo, "chore: scripts", {"scripts/DocRoles.lean": "def x := 2\n"})
         self.assertNotEqual(self.tree(tip).key("TauCeti.Uses"), self.tree(later).key("TauCeti.Uses"))
+
+    def test_a_file_the_library_does_not_reach_is_not_read(self):
+        # A scratch file importing itself (Lake never builds it) beside a healthy module importing a script.
+        tip = commit(
+            self.repo,
+            member(5),
+            {
+                "scratch/Unused.lean": "import scratch.Unused\n",
+                "scratch/Cycle.lean": "import scripts.Roles\nimport scratch.Cycle\n",
+                "scripts/Roles.lean": "def r := 1\n",
+                "TauCeti/Uses.lean": "import scripts.Roles\nimport TauCeti.Old1\n",
+            },
+        )
+        tree = self.tree(tip)
+        self.assertNotIn("scratch.Unused", tree.files)
+        self.assertNotIn("scratch.Cycle", tree.files)
+        self.assertIn("scripts.Roles", tree.files)
+        self.assertNotIn("scripts.Roles", tree.blobs, "only the library's modules are judged or recorded")
+        self.assertEqual(tree.closure("TauCeti.Uses"), {"scripts.Roles", "TauCeti.Old1"})
+        self.assertEqual(tree.key("TauCeti.Old2"), self.tree(self.tip).key("TauCeti.Old2"))
+        # A script that imports back into the library closes a real cycle.
+        with self.assertRaises(ValueError):
+            self.tree(commit(self.repo, "chore: cycle", {"scripts/Roles.lean": "import TauCeti.Uses\n"}))
+
+    def test_quoted_names_keep_their_components(self):
+        self.assertEqual(
+            mt.header_imports("module\npublic import«scripts».DocRoles\nimport scripts.«A--B»\nimport «A.B».C\n"),
+            [("scripts", "DocRoles"), ("scripts", "A--B"), ("A.B", "C")],
+        )
+        self.assertEqual(mt.header_imports("import «import»\nimport X\n"), [("import",), ("X",)])
+        self.assertEqual(mt.header_imports("import A.B.\ndef x := 1\n"), [("A", "B")])
+        self.assertEqual(mt.name_of(("TauCeti", "A.B")), "TauCeti.«A.B»")
+        self.assertEqual(mt.name_of(("TauCeti", "Aα₁'")), "TauCeti.Aα₁'")
+        self.assertEqual(mt.path_of("TauCeti.«A.B»"), "TauCeti/A.B.lean")
+        self.assertEqual(mt.module_of("TauCeti/A.B.lean"), "TauCeti.«A.B»")
+        # `scripts.«A.B»` is the file scripts/A.B.lean, not scripts/A/B.lean.
+        tip = commit(
+            self.repo,
+            member(5),
+            {
+                "scripts/A.B.lean": "def x := 1\n",
+                "scripts/A/B.lean": "def y := 1\n",
+                "TauCeti/Uses.lean": "import scripts.«A.B»\n",
+            },
+        )
+        tree = self.tree(tip)
+        self.assertEqual(tree.closure("TauCeti.Uses"), {"scripts.«A.B»"})
+        dotted = commit(self.repo, "chore: dotted", {"scripts/A/B.lean": "def y := 2\n"})
+        self.assertEqual(tree.key("TauCeti.Uses"), self.tree(dotted).key("TauCeti.Uses"))
+        quoted = commit(self.repo, "chore: quoted", {"scripts/A.B.lean": "def x := 2\n"})
+        self.assertNotEqual(tree.key("TauCeti.Uses"), self.tree(quoted).key("TauCeti.Uses"))
+
+    def test_swapping_two_imports_changes_the_importer(self):
+        tip = commit(self.repo, member(5), {"TauCeti/Top.lean": "import all TauCeti.Old1\nimport TauCeti.Old2\n"})
+        swapped = commit(
+            self.repo,
+            "chore: swap",
+            {
+                "TauCeti/Old1.lean": "theorem old2 : True := trivial\n",
+                "TauCeti/Old2.lean": "theorem old1 : True := trivial\n",
+            },
+        )
+        self.assertNotEqual(self.tree(tip).key("TauCeti.Top"), self.tree(swapped).key("TauCeti.Top"))
+
+    def test_history_under_another_key_format_is_pruned(self):
+        tree = self.tree(self.base)
+        self.assertTrue(tree.key("TauCeti.Old1").startswith(mt.KEY_FORMAT + ":"))
+        db = sqlite3.connect(mt.history_path(self.repo))
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS samples (module TEXT NOT NULL, blob TEXT NOT NULL, "
+            "times TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY (module, blob))"
+        )
+        db.execute("INSERT INTO samples VALUES ('TauCeti.Old1', 'abc:def', '9', ?)", (__import__("time").time(),))
+        db.commit()
+        self.history.record({"TauCeti.Old1": 20.0}, tree)
+        self.assertEqual([r[0] for r in db.execute("SELECT blob FROM samples")], [tree.key("TauCeti.Old1")])
+        db.close()
+
+    def test_blobs_are_streamed(self):
+        shas = sh(self.repo, "ls-tree", "-r", "--object-only", self.base).split()
+        many = shas * 400  # far more output than a pipe holds
+        sizes = mt.scan_blobs(self.repo, many, len)
+        self.assertEqual(set(sizes), set(shas))
+        self.assertEqual(mt.scan_blobs(self.repo, ["0" * 40, shas[0]], len), {shas[0]: sizes[shas[0]]})
 
     def test_the_build_inputs_are_part_of_the_tree(self):
         before = self.tree(self.tip)
@@ -346,12 +430,47 @@ class Judging(Fixture):
         [found] = tracker.check(old2)  # the same member changed Old2 too: Uses is its, and timed anew
         self.assertEqual((found["module"], found["estimate"], found["alone"]), ("TauCeti.Uses", None, 400.0))
 
+    def test_a_shared_dependency_is_charged_to_every_member_changing_it(self):
+        # Member 5 slows Old1; member 6 makes another change to Old1 and adds Uses, importing it.
+        commit(self.repo, member(5), {"TauCeti/Old1.lean": "theorem old1 : True := by trivial\n"})
+        six = commit(
+            self.repo,
+            member(6),
+            {
+                "TauCeti/Old1.lean": "theorem old1 : True := by exact trivial\n",
+                "TauCeti/Uses.lean": "import TauCeti.Old1\n",
+            },
+        )
+        tracker = mt.Tracker(self.repo, self.tip, self.limits, judging=True, timer=self.timer)
+        self.alone = {"TauCeti.Uses": 900.0, "TauCeti.Old1": 900.0}
+        self.assertEqual(tracker.check(six), [])
+        uses = next(e for e in tracker.record["judged"] if e["module"] == "TauCeti.Uses")
+        self.assertEqual(uses["skipped"], f"imports changes of {PROJECT}#5")
+
+    def test_a_members_own_change_outside_the_library_does_not_stop_its_judging(self):
+        six = commit(
+            self.repo,
+            member(6),
+            {"scripts/Roles.lean": "def r := 1\n", "TauCeti/Uses.lean": "import scripts.Roles\n"},
+        )
+        tracker = mt.Tracker(self.repo, self.tip, self.limits, judging=True, timer=self.timer)
+        self.alone = {"TauCeti.Uses": 900.0}
+        [found] = tracker.check(six)
+        self.assertEqual((found["module"], found["member"]), ("TauCeti.Uses", f"{PROJECT}#6"))
+        # Another member's change to the script stops it.
+        seven = commit(self.repo, member(7), {"scripts/Roles.lean": "def r := 2\n"})
+        tracker = mt.Tracker(self.repo, self.tip, self.limits, judging=True, timer=self.timer)
+        self.assertEqual(tracker.check(seven), [])
+        uses = next(e for e in tracker.record["judged"] if e["module"] == "TauCeti.Uses")
+        self.assertEqual(uses["skipped"], f"imports changes of {PROJECT}#7")
+        self.assertNotIn("scripts.Roles", [e["module"] for e in tracker.record["judged"]], "only the library is judged")
+
     def test_quoted_imports_count(self):
         self.assertEqual(
             mt.header_imports(
                 "/- c -/\nmodule\n-- x\npublic import TauCeti.«Old1»\nimport all TauCeti.B\ndef x := 1\nimport TauCeti.C\n"
             ),
-            ["TauCeti.Old1", "TauCeti.B"],
+            [("TauCeti", "Old1"), ("TauCeti", "B")],
         )
         five = commit(self.repo, member(5), {"TauCeti/Old1.lean": "theorem old1 : True := by trivial\n"})
         six = commit(
@@ -487,6 +606,19 @@ class Tracking(Fixture):
         self.assertEqual(tracker.record["builds"][1]["recorded"], 30)
         key = self.tree(self.base).key("TauCeti.Old3")
         self.assertEqual(self.history.baselines([("TauCeti.Old3", key)]), {("TauCeti.Old3", key): (20.0, 1)})
+
+    def test_a_build_neither_judged_nor_recorded_reads_no_sources(self):
+        calls = []
+        original = mt.tree_of
+        mt.tree_of = lambda *a: calls.append(a) or original(*a)
+        self.addCleanup(setattr, mt, "tree_of", original)
+        tracker = mt.Tracker(self.repo, self.base, None, judging=False)
+        self.observe(tracker, {"TauCeti.New": 900.0})  # small: not recorded
+        self.observe(tracker, {"TauCeti.New": 900.0}, green=False)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(tracker.record["builds"]), 2)
+        self.observe(self.tracker(), {"TauCeti.New": 900.0})  # judged
+        self.assertEqual(len(calls), 1)
 
     def test_a_slice_of_an_appended_log(self):
         log = self.tmp / "verify-build.log"
