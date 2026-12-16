@@ -249,9 +249,15 @@ class Tree:
 
 def _module_name(name: object) -> tuple[str, ...]:
     found = read_ident(name, 0) if isinstance(name, str) else None
-    if found is None or found[2] != len(name):
+    if found is None or found[2] != len(name) or not _path_safe(found[0]):
         raise ValueError(f"cannot read the Lakefile's module {name!r}")
     return found[0]
+
+
+def _path_safe(components: tuple[str, ...]) -> bool:
+    """Whether a name's components map to path components one for one (a quoted ``«..»`` or ``«a/b»`` would
+    lead Lake's path elsewhere than the graph's)."""
+    return all(c not in ("", ".", "..") and "/" not in c and "\0" not in c for c in components)
 
 
 def buildable(lakefile: str) -> Callable[[tuple[str, ...]], bool]:
@@ -319,7 +325,7 @@ def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
         if len(parts) != 3 or parts[1] != "blob":
             continue
         if parts[0] == "120000":
-            links.add(tuple(path.removesuffix(".lean").split("/")))
+            links |= {tuple(path.split("/")), tuple(path.removesuffix(".lean").split("/"))}
         if path in BUILD_INPUTS:
             inputs.append(f"{path} {parts[2]}")
             lakefiles[path] = parts[2]
@@ -583,6 +589,8 @@ def header_imports(text: str) -> list[tuple[str, ...]]:
                 if word != "all":
                     if i < n and not text[i].isspace() and not text.startswith(("--", "/-"), i):
                         raise ValueError(f"cannot read the import {text[start : i + 1]!r}")
+                    if not _path_safe(components):
+                        raise ValueError(f"the import {text[start:i]!r} is not a plain path")
                     modules.append(components)
                     expecting = False
             elif word == "import":

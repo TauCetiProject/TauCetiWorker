@@ -255,6 +255,11 @@ class Parsing(Fixture):
         # A character no pinned rule reads, glued to an import: not trusted, rather than cut short.
         with self.assertRaises(ValueError):
             mt.header_imports("import TauCeti.A×B\n")
+        for odd in ("TauCeti.«..».Alias", "TauCeti.«a/b»", "TauCeti.«».A", "TauCeti.«.»"):
+            with self.assertRaises(ValueError, msg=odd):
+                mt.header_imports(f"import {odd}\n")
+        with self.assertRaises(ValueError):
+            mt.buildable('[[lean_lib]]\nname = "A"\nroots = ["«..».B"]\n')
         self.assertEqual(
             mt.parse_times("✔ [1/2] Built TauCeti.«A B» (3s)\n✔ [2/2] Built TauCeti.«A(B» (4s)\n"),
             {"TauCeti.«A B»": 3.0, "TauCeti.«A(B»": 4.0},
@@ -319,8 +324,14 @@ class Parsing(Fixture):
         tip = commit(self.repo, member(6), {"TauCeti/Uses.lean": "import TauCeti.Alias.Helper\n"})
         with self.assertRaisesRegex(ValueError, "TauCeti/Alias is a symbolic link"):
             self.tree(tip)
-        # A link nowhere near the package's sources is harmless.
+        # A directory link named like a source, under a library root.
         sh(self.repo, "rm", "--quiet", "TauCeti/Alias")
+        (self.repo / "TauCeti" / "Dir.lean").symlink_to("../Elsewhere")
+        tip = commit(self.repo, member(7), {"TauCeti/Uses.lean": "import TauCeti.«Dir.lean».Helper\n"})
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            self.tree(tip)
+        sh(self.repo, "rm", "--quiet", "TauCeti/Dir.lean")
+        # A link nowhere near the package's sources is harmless.
         (self.repo / "docs").mkdir()
         (self.repo / "docs" / "refs.bib").symlink_to("../README")
         self.tree(commit(self.repo, "chore: docs link", {"TauCeti/Uses.lean": "import TauCeti.Old1\n"}))
