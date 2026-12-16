@@ -9,9 +9,8 @@ Either may end in ` since <instant>` (ISO-8601 with its offset): the rule begins
 last edited before that instant counts whoever posted it.
 A listing that fails, or names nobody, raises `RequestDeferred`, which leaves the PR pending: reading
 it as "no signed scoreboard" would withdraw every queued approval. Before a `since` instant the listing
-cannot change a decision (every board counts whoever posted it), so there a failed listing decides by
-the `since` entry alone (the `fallback` of `status`) and admission proceeds; from the instant on it
-defers. A failed refresh keeps the last
+cannot change a decision (every board counts whoever posted it), so there a failed listing counts every
+board (`EVERYONE`; the `fallback` of `status`) and admission proceeds; from the instant on it defers. A failed refresh keeps the last
 good set for `max_stale_seconds`; past that nothing is decided by it, and an approval already
 recorded waits (`listed`) rather than being withdrawn. The team is asked at most once a minute,
 whatever the answer. Each new cause of failure is logged once, and `status` puts the listing's state
@@ -56,6 +55,8 @@ LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?")
 # In a signer set `since:<epoch seconds>` counts every board last edited before that instant, as in
 # the review policy's sets (admission_policy.SINCE). No login has a colon.
 SINCE = "since:"
+# In a signer set, every board counts: the fallback before a rule begins (`Signers._fallback`).
+EVERYONE = "*"
 SINCE_RE = re.compile(r"(.*\S)\s+since\s+(\S+)")
 
 
@@ -101,7 +102,7 @@ def comment_author(comment):
 def signed(comment, signers):
     """Does the signer set count this comment's board? A comment whose `updated_at` cannot be read
     was not shown to predate a `since` instant."""
-    if comment_author(comment) in signers:
+    if EVERYONE in signers or comment_author(comment) in signers:
         return True
     starts = [int(s[len(SINCE) :]) for s in signers if s.startswith(SINCE) and s[len(SINCE) :].isdigit()]
     edited = instant(comment.get("updated_at")) if starts else None
@@ -135,9 +136,9 @@ class Signers:
         self._start = max(starts) if starts else None
 
     def _fallback(self, now):
-        """Before the rule's `since` instant the set that decides without a listing: the `since`
-        entry counts every board then standing, as a listing would. None from the instant on."""
-        return self._extra if self._start is not None and now < self._start else None
+        """Before the rule's `since` instant the set that decides without a listing: every board
+        counts, as under any listing then. None from the instant on."""
+        return self._extra | {EVERYONE} if self._start is not None and now < self._start else None
 
     def _deciding(self):
         """The set that decides now without asking: a listing within the age limit, else the
@@ -185,12 +186,12 @@ class Signers:
                 if usable:
                     log.warning("signers %s: refresh failed, keeping the last listing: %s", self.label, error)
                     return self._value
-                if self._fallback(now) is not None:
+                if self._fallback(self._clock()) is not None:  # the clock after the request
                     if new_cause:
                         log.warning(
                             "signers %s: cannot list; until the rule begins every board counts: %s", self.label, error
                         )
-                    return self._fallback(now)
+                    return self._fallback(self._clock())
                 if new_cause:  # asked each minute: the PRs show the wait, the log each new cause once
                     log.warning("signers %s: cannot list, so admission waits: %s", self.label, error)
                 raise RequestDeferred(
