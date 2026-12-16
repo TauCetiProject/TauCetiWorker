@@ -1979,6 +1979,23 @@ class PreRebase(ControllerCase):
         with self.assertRaises(ControllerError):
             self.controller.set_setting("repair_lean_job_budget", -1, "kim")
 
+    def test_prepare_claims_carry_the_whole_library_checks_setting(self):
+        """Decision 395 C: a prepare leaves the whole-library lint and audit to CI unless the setting is on;
+        only a prepare's claim carries it."""
+        self.assertIs(DEFAULT_SETTINGS["prepare_whole_library_checks"], False)
+        self.controller.set_setting("prepare_min_members", 1, "kim")
+        self.controller.set_setting("prepare_quiet_seconds", 0, "kim")
+        self.controller.set_setting("pre_rebase_enabled", False, "kim")
+        self.conflicting_batch()
+        task = self.controller.claim_task("w", "admin-worker")
+        self.assertEqual(task.kind, "prepare")
+        self.assertIs(task.extra["whole_library_checks"], False)
+        self.controller.release_task(task.task_id, task.claim_token, "worker-stopped", "")
+        self.controller.set_setting("prepare_whole_library_checks", True, "kim")
+        again = self.controller.claim_task("w", "admin-worker")
+        self.assertEqual(again.kind, "prepare")
+        self.assertIs(again.extra["whole_library_checks"], True)
+
     def test_background_checks_yield_when_the_predecessor_lands(self):
         self.conflicting_batch()
         task = self.controller.claim_task("w", "admin-worker")

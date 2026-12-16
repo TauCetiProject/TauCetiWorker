@@ -774,7 +774,21 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    module, duplicate declarations, axioms), the module-system check (`ModuleSystem.lean`), `lint-env.sh`
    with the `lint-env-driver`, `lint-style.sh` (Mathlib's text linters and the
    header check) and `lint-dot-notation.py` against its baseline. Every task, head or background, gets
-   the same set; there is no check owner and nothing is deferred to staging. The environment lint
+   the same set, with one exception (decision 395 C): a `prepare` task hands its batch to CI once the
+   build is green, so its checks leave out the whole-library steps, which the head's CI runs anyway
+   (`repair_task.whole_library_checks`, `repair_audit.check` without `full`). The audit driver then runs
+   only its whole-library duplicate-declaration check (`--duplicates-only`), the environment lint only
+   over the changed modules (none when there are more than `CHANGED_LINT_MODULE_LIMIT`), and neither
+   the whole-library lint nor its docstring scan runs; the module-system check and the source lints run
+   as usual. The record's `full` is false and `lint.scope` is `changed` (or `none`), so such a pass
+   counts as the prepare's local verification (`local_verification.checks_passed`) but is no
+   attestation. In 770 prepares to 16 Dec 2026 the whole-library lint and audit took about 15 minutes of
+   each prepare's critical path, growing with the library (decision 395, ref-395); a batch that fails
+   them now fails in the head's CI, whose repair task then carries the findings. Running them
+   alongside, advisory, was not done: the prepare's claim ends at its submission, and the two checks
+   need about 100 GB under the host-wide heavy-check lock that the next prepare also takes. The
+   controller's runtime setting `prepare_whole_library_checks` (default off, sent as
+   `extra.whole_library_checks`) restores them. The environment lint
    first covers only the TauCeti modules changed since the base (`LINT_ONLY_MODULES` with
    `LINT_CHANGED_ONLY=1`, an ordinary PR's preflight scope), whose time follows the changed
    declarations rather than the whole library's 20 minutes. When that round finds nothing in any

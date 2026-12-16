@@ -370,6 +370,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # budget of 0: every build at the per-build cap, as before.
     "critical_lean_jobs": 32,
     "repair_lean_job_budget": 48,
+    # Decision 395 C: a `prepare` task hands its batch to CI once the build is green. Its worker checks
+    # leave out the whole-library lint (with its docstring scan) and the audit's import and axiom scan,
+    # which the head's CI runs anyway; the duplicate-declaration check, the changed-module lint, the
+    # module-system check and the source lints still run. On: a prepare runs every check, as before.
+    # Sent in the claim (`extra.whole_library_checks`), so a change reaches the next claimed prepare.
+    "prepare_whole_library_checks": False,
     # A head whose version, tip, base, CI attempt and open task have all stayed the same this long has
     # made no progress: one alert, and one message when it moves again. 0: off.
     "head_progress_alert_seconds": 10800,
@@ -3618,6 +3624,8 @@ class Controller:
                 refs.append(checkpoint["retained_ref"])
                 warm_revs = list(dict.fromkeys([tip, *warm_revs]))
         extra["lean_budget"] = self.lean_budget()
+        if task["kind"] == TASK_PREPARE:
+            extra["whole_library_checks"] = bool(self.setting("prepare_whole_library_checks"))
         if task["kind"] in BACKGROUND_TASKS or batch["state"] == BATCH_OPEN:
             extra["renew_after"] = HANDOFF_RENEW_SECONDS
             extra["background"] = True  # work for a later batch: its builds yield the CPU to the head's

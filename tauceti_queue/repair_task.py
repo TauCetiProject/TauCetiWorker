@@ -1437,6 +1437,16 @@ def parallel_check_task(task: Task) -> bool:
     return isinstance(check, dict) and bool(check.get("proactive"))
 
 
+def whole_library_checks(task: Task) -> bool:
+    """Whether the worker's checks of this task's green builds include the whole-library lint and the
+    full audit (decision 395 C). A ``prepare`` task hands its batch to CI once the build is green: the
+    head's CI runs both anyway, so they leave the queue's critical path, and the prepare runs only the
+    checks that cost little (`repair_audit.check` without ``full``). The controller's runtime setting
+    ``prepare_whole_library_checks`` (``extra.whole_library_checks``) turns them back on. Every other
+    kind runs them, as before."""
+    return task.kind != "prepare" or task.extra.get("whole_library_checks") is True
+
+
 def heavy_check_priority(task: Task) -> bool:
     """Whether the task's checks go ahead of other workers' for the host's heavy-check lock
     (``repair_audit.heavy_lock``): it is on the queue's critical path. That is the preparation of the
@@ -1520,9 +1530,10 @@ def attestation(
     commit, the lint scope, whether the build sandbox was on, the tip's toolchain, whether its
     outputs were published for that revision, and the artifact pool the build restored from
     (``repair_cache.pool_identity``: the batch's own, and the repair-cache revisions seeded into it;
-    decision 202). None unless every check passed. The controller decides whether it counts
+    decision 202). None unless every check passed, the whole-library ones included (a prepare's checks
+    without them, decision 395 C, attest nothing). The controller decides whether it counts
     (`Controller._attestation_problem`); this only reports."""
-    if not isinstance(checks, dict) or checks.get("status") != "passed":
+    if not isinstance(checks, dict) or checks.get("status") != "passed" or checks.get("full") is False:
         return None
     try:
         tree = git(clone, "rev-parse", f"{tip}^{{tree}}").strip()
@@ -3713,6 +3724,7 @@ def _run_task(
                 logdir=logdir,
                 policy_commit=task.extra.get("policy_commit"),
                 priority=heavy_check_priority(task),
+                full=whole_library_checks(task),
             )
         if streaming and (outcome.get("artifacts") or {}).get("available"):
             stream = repair_stream.start_build(
@@ -3734,6 +3746,7 @@ def _run_task(
                     lake=tuple(cfg.lake),
                     timeout=cfg.build_timeout,
                     priority=heavy_check_priority(task),
+                    full=whole_library_checks(task),
                 )
                 if cfg.worker_audits
                 else None,
@@ -3790,7 +3803,12 @@ def _run_task(
                     f"the batch built on {where} without errors",
                     outcome,
                     lease,
-                    notes={"attestation": attested} if attested is not None else None,
+                    # The pool's identity goes with or without an attestation (decision 202): a prepare
+                    # without the whole-library checks attests nothing, but its outputs may still seed others.
+                    notes={
+                        "artifact_pool": repair_cache.pool_identity(env_lake),
+                        **({"attestation": attested} if attested is not None else {}),
+                    },
                 )
                 publish_after(task.tip)
                 return released
@@ -4155,6 +4173,7 @@ def _run_task(
                     ),
                     cancel=cancel,
                     priority=heavy_check_priority(task),
+                    full=whole_library_checks(task),
                 )
                 if cancel.is_set():
                     # Stopped or the claim lost, perhaps while waiting for the host's heavy-check lock.
