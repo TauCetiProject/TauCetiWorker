@@ -153,6 +153,25 @@ class Parsing(Fixture):
         )
         self.assertEqual(self.history.baselines([("TauCeti.A", key)]), {})
 
+    def test_identities_through_shared_imports_and_cycles(self):
+        # A diamond: Top imports Left and Right, which both import Old1 (and Left also Right).
+        tip = commit(
+            self.repo,
+            member(5),
+            {
+                "TauCeti/Left.lean": "import TauCeti.Old1\nimport TauCeti.Right\n",
+                "TauCeti/Right.lean": "import TauCeti.Old1\n",
+                "TauCeti/Top.lean": "import TauCeti.Left\nimport TauCeti.Right\n",
+            },
+        )
+        tree = self.tree(tip)
+        changed = self.tree(commit(self.repo, member(6), {"TauCeti/Old1.lean": "theorem old1 : True := by trivial\n"}))
+        self.assertNotEqual(tree.key("TauCeti.Top"), changed.key("TauCeti.Top"), "a change two levels down")
+        self.assertEqual(tree.key("TauCeti.Old2"), changed.key("TauCeti.Old2"))
+        cycle = commit(self.repo, member(7), {"TauCeti/Old1.lean": "import TauCeti.Top\n"})
+        with self.assertRaises(ValueError):
+            self.tree(cycle)
+
     def test_the_build_inputs_are_part_of_the_tree(self):
         before = self.tree(self.tip)
         bumped = commit(self.repo, "toolchain", {"lean-toolchain": "leanprover/lean4:v4.31.0\n"})

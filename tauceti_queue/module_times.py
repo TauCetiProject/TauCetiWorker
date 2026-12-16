@@ -161,23 +161,23 @@ def tree_of(clone: Path, revision: str, imports: Imports) -> Tree:
     imports.load(blobs.values())
     idents: dict[str, str] = {}
     for root in blobs:
-        stack, visiting = [root], {root}
+        # Depth first, each module after its imports. A module met again while one of its own imports
+        # is being hashed (on the current path) is a cycle; met again elsewhere, it is simply done.
+        stack, path = [(root, False)], set()
         while stack:
-            module = stack[-1]
+            module, expanded = stack.pop()
             if module in idents:
-                stack.pop()
                 continue
-            pending = [d for d in imports.direct(blobs, module) if d not in idents]
-            if pending:
-                for dependency in pending:
-                    if dependency in visiting:
-                        raise ValueError(f"an import cycle through {dependency}")
-                    visiting.add(dependency)
-                    stack.append(dependency)
+            if expanded:
+                path.discard(module)
+                parts = [blobs[module], *sorted(idents[d] for d in imports.direct(blobs, module))]
+                idents[module] = hashlib.sha256(" ".join(parts).encode()).hexdigest()[:24]
                 continue
-            stack.pop()
-            parts = [blobs[module], *sorted(idents[d] for d in imports.direct(blobs, module))]
-            idents[module] = hashlib.sha256(" ".join(parts).encode()).hexdigest()[:24]
+            if module in path:
+                raise ValueError(f"an import cycle through {module}")
+            path.add(module)
+            stack.append((module, True))
+            stack.extend((d, False) for d in imports.direct(blobs, module) if d not in idents)
     return Tree(blobs, hashlib.sha256("\n".join(sorted(inputs)).encode()).hexdigest()[:16], idents)
 
 
