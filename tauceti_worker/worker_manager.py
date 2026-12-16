@@ -1896,6 +1896,15 @@ def _worker_status_lines(config: Path, snapshots: list[dict], online: bool, *, w
             if item.get("wait_detail"):
                 cause += f" ({item['wait_detail']})"
             lines.extend(_status_field("waiting", [f"{item['wait_dependency']}: {cause}"], width))
+        # Saved review recovery can fail while unrelated work keeps succeeding, so neither the
+        # state nor the activity age shows it. No line here does not prove a review was published.
+        reviews = []
+        if item.get("review_recovery_blocked"):
+            reviews.append("saved review needs its original publisher or a record repair (operator action)")
+        if item.get("review_recovery_retry"):
+            reviews.append("saved review publication failed or is unconfirmed; retried each round")
+        if reviews:
+            lines.extend(_status_field("reviews", reviews, width))
         if item.get("next_action_at") and state in {
             "backoff",
             "waiting-github",
