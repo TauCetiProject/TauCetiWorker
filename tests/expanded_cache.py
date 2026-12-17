@@ -656,28 +656,46 @@ class Cache(unittest.TestCase):
             cache.run_tool(run, ["helper"], timeout=5)
         self.assertEqual(deadlines, [5, 10, 20])
 
-    def test_helper_build_survives_one_expired_deadline_during_expansion(self):
-        # A failed build disables expansion on this toolchain for an hour, so a busy host's slow
-        # compile is retried like the other helpers instead.
+    def test_helper_build_retries_lean_and_marks_only_a_broken_toolchain(self):
+        # A busy host's slow `lean -c` is retried; a timeout never disables the toolchain for an
+        # hour; `leanc` is not retried (its compiler outlives a timeout); a real failure is marked.
         prefix = self.root / "toolchain"
         (prefix / "bin").mkdir(parents=True)
         (prefix / "bin/lean").write_bytes(b"lean")
-        calls = []
-
-        def run(command, *, cwd, timeout, **options):
-            calls.append((Path(command[0]).name, timeout))
-            if len(calls) == 1:
-                raise subprocess.TimeoutExpired(command, timeout)
-            if Path(command[0]).name == "leanc":
-                (Path(cwd) / "hash").write_bytes(b"helper")
-
         token = cache.RETRY_TOOLS.set(True)
         self.addCleanup(cache.RETRY_TOOLS.reset, token)
-        with patch.object(cache, "lean_prefix", return_value=prefix), patch.object(subprocess, "run", run):
-            program = cache.native(self.root, {}, self.pool)
+
+        def build(outcomes):
+            calls = []
+
+            def run(command, *, cwd, timeout, **options):
+                tool = Path(command[0]).name
+                calls.append((tool, timeout))
+                outcome = outcomes.pop(0)
+                if outcome == "slow":
+                    raise subprocess.TimeoutExpired(command, timeout)
+                if outcome == "broken":
+                    raise subprocess.CalledProcessError(1, command)
+                (Path(cwd) / ("Main.c" if tool == "lean" else "hash")).write_bytes(tool.encode())
+
+            with patch.object(cache, "lean_prefix", return_value=prefix), patch.object(subprocess, "run", run):
+                try:
+                    return calls, cache.native(self.root, {}, self.pool)
+                except subprocess.SubprocessError as error:
+                    return calls, error
+
+        markers = lambda: list((self.pool / "helpers").glob("*.failed.json"))  # noqa: E731
+        calls, result = build(["slow", "ok", "slow"])
         self.assertEqual(calls, [("lean", 30), ("lean", 60), ("leanc", 30)])
-        self.assertEqual(program.read_bytes(), b"helper")
-        self.assertEqual(list((self.pool / "helpers").glob("*.failed.json")), [])
+        self.assertIsInstance(result, subprocess.TimeoutExpired)
+        self.assertEqual(markers(), [])
+        calls, result = build(["slow", "ok", "ok"])
+        self.assertEqual(calls, [("lean", 30), ("lean", 60), ("leanc", 30)])
+        self.assertEqual(result.read_bytes(), b"leanc")
+        result.unlink()
+        calls, result = build(["broken"])
+        self.assertIsInstance(result, subprocess.CalledProcessError)
+        self.assertEqual(len(markers()), 1)
 
     def test_non_timeout_helper_failure_is_not_retried(self):
         calls = []
