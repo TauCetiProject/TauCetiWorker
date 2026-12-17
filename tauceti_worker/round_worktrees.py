@@ -189,7 +189,20 @@ def _fetch():
     with contextlib.suppress(FileNotFoundError):
         if time.time() - marker.stat().st_mtime < FETCH_INTERVAL:
             return  # another worker's round fetched just now
-    _git("fetch", "--quiet", "--prune", "origin")
+    try:
+        _git("fetch", "--quiet", "--prune", "origin")
+    except subprocess.CalledProcessError as error:
+        # The full fetch asks for every branch. A busy forge can fail to send that pack within its
+        # proxy's timeout (Forgejo's nginx cuts at 60 s: "RPC failed; curl 18"), and every later
+        # round would ask for the same, growing pack again. A round needs only the base branch (a
+        # PR's head comes from `gh pr checkout`), so fetch that alone and leave the rest to a later
+        # round's full fetch.
+        base = os.environ.get("TAUCETI_BASE_BRANCH", "main")
+        try:
+            _git("fetch", "--quiet", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}")
+        except subprocess.CalledProcessError:
+            raise error from None
+        log(f"worktrees: full fetch failed ({ends(error.stderr or '', 200)}); fetched origin/{base} alone")
 
 
 def _worktrees():

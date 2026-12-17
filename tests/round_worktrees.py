@@ -377,6 +377,41 @@ def persistent_rounds(root, origin, seed):
     check("the .lake link is gone", not (two.checkout / ".lake").is_symlink())
     check("its target is untouched", (outside / "keep").read_text() == "not the worker's")
 
+    # 4b. The full fetch fails (a forge's proxy cuts the pack): the round fetches main alone.
+    (seed / "C.lean").write_text("theorem c : True := trivial\n")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-qm", "advance again")
+    git(seed, "push", "-q", str(origin), "main")
+    advanced = git(origin, "rev-parse", "main").strip()
+    real_git = rw._git
+    cut = subprocess.CalledProcessError(128, ["git", "fetch"], "", "error: RPC failed; curl 18 transfer closed")
+
+    def full_fetch_cut(*args, **kwargs):
+        if args == ("fetch", "--quiet", "--prune", "origin"):
+            raise cut
+        return real_git(*args, **kwargs)
+
+    def every_fetch_cut(*args, **kwargs):
+        if args[:1] == ("fetch",):
+            raise cut
+        return real_git(*args, **kwargs)
+
+    os.utime(rw.host_clone() / "FETCH_HEAD", (0, 0))
+    settled(two.checkout)
+    with patch.object(rw, "_git", side_effect=every_fetch_cut):
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), contextlib.redirect_stdout(log):
+            check("with every fetch cut, preparation fails", not agents.prepare_checkout(two, work="fix", pr=2))
+    check("and reports the full fetch's error", "curl 18" in log.getvalue())
+    os.utime(rw.host_clone() / "FETCH_HEAD", (0, 0))
+    settled(two.checkout)
+    with patch.object(rw, "_git", side_effect=full_fetch_cut):
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), contextlib.redirect_stdout(log):
+            check("with the full fetch cut, the round prepares", agents.prepare_checkout(two, work="fix", pr=2))
+    check("the main-only fetch is logged", "fetched origin/main alone" in log.getvalue())
+    check("and the tree is at the new main", git(two.checkout, "rev-parse", "HEAD").strip() == advanced)
+
     # 5. A worktree that cannot be reset is replaced by a fresh one.
     settled(two.checkout)
     with patch.object(rw, "_reset", side_effect=subprocess.CalledProcessError(128, ["git"], "", "index corrupt")):
