@@ -20,6 +20,7 @@ from pathlib import Path
 _fresh = contextvars.ContextVar("overlap_fresh", default=False)
 _revision = contextvars.ContextVar("overlap_revision", default="")
 _cache_hit = contextvars.ContextVar("overlap_cache_hit", default=False)
+SNAPSHOT_PRUNE_AGE = 86400  # unpinned overlap source snapshots older than this are removed
 
 
 def root() -> Path:
@@ -161,6 +162,38 @@ def _remove_snapshot(target: Path):
         shutil.rmtree(target)
 
 
+def snapshot_prune_age() -> float:
+    """Seconds an unpinned overlap snapshot must sit before GC removes it
+    (``TAUCETI_OVERLAP_SNAPSHOT_PRUNE_HOURS``, default 24)."""
+    raw = os.environ.get("TAUCETI_OVERLAP_SNAPSHOT_PRUNE_HOURS")
+    if raw is None or not raw.strip():
+        return SNAPSHOT_PRUNE_AGE
+    try:
+        value = float(raw) * 3600
+    except ValueError:
+        value = float("nan")
+    if value != value or value < 0 or value == float("inf"):
+        from .config import log
+
+        log(
+            f"overlap snapshots: ignoring TAUCETI_OVERLAP_SNAPSHOT_PRUNE_HOURS={raw!r}; "
+            "it must be a non-negative number of hours"
+        )
+        return SNAPSHOT_PRUNE_AGE
+    return value
+
+
+def _prune_unpinned_snapshots(parent: Path, pins, *, now=None):
+    """Remove unpinned snapshot trees older than ``snapshot_prune_age()``."""
+    now = time.time() if now is None else now
+    age = snapshot_prune_age()
+    for old in parent.iterdir():
+        if old.name not in pins and now - old.stat().st_mtime > age:
+            for directory, _, _ in os.walk(old):
+                Path(directory).chmod(0o700)
+            shutil.rmtree(old)
+
+
 def snapshot(repo: str, *, ttl: int = 3600) -> Path | None:
     key = hashlib.sha256(repo.encode()).hexdigest()
     base = root() / "overlap" / "repositories" / key
@@ -224,7 +257,7 @@ def snapshot(repo: str, *, ttl: int = 3600) -> Path | None:
                 temporary.rename(target)
             finally:
                 _remove_snapshot(temporary)
-        # Process leases pin old versions across a refresh. GC only removes unpinned day-old trees.
+        # Process leases pin old versions across a refresh. GC only removes unpinned trees older than snapshot_prune_age().
         atomic(base / "leases" / (str(os.getpid()) + ".json"), {"sha": state["sha"], "time": time.time()})
         pins = {state["sha"]}
         for lease in (base / "leases").glob("*.json"):
@@ -233,9 +266,5 @@ def snapshot(repo: str, *, ttl: int = 3600) -> Path | None:
                 pins.add(json.loads(lease.read_text())["sha"])
             except (ProcessLookupError, ValueError, OSError):
                 lease.unlink(missing_ok=True)
-        for old in target.parent.iterdir():
-            if old.name not in pins and time.time() - old.stat().st_mtime > 86400:
-                for directory, _, _ in os.walk(old):
-                    Path(directory).chmod(0o700)
-                shutil.rmtree(old)
+        _prune_unpinned_snapshots(target.parent, pins)
         return target

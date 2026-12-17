@@ -171,6 +171,40 @@ class CacheTests(unittest.TestCase):
             sleep.assert_not_called()
 
 
+    def test_snapshot_prune_age_comes_from_the_environment(self):
+        from tauceti_worker import overlap_support as support
+
+        self.assertEqual(support.snapshot_prune_age(), support.SNAPSHOT_PRUNE_AGE)
+        with patch.dict(os.environ, {"TAUCETI_OVERLAP_SNAPSHOT_PRUNE_HOURS": "4"}):
+            self.assertEqual(support.snapshot_prune_age(), 4 * 3600)
+        with patch.dict(os.environ, {"TAUCETI_OVERLAP_SNAPSHOT_PRUNE_HOURS": "0"}):
+            self.assertEqual(support.snapshot_prune_age(), 0)
+        for bad in ("-1", "nan", "soon"):
+            with patch.dict(os.environ, {"TAUCETI_OVERLAP_SNAPSHOT_PRUNE_HOURS": bad}):
+                self.assertEqual(support.snapshot_prune_age(), support.SNAPSHOT_PRUNE_AGE)
+
+    def test_unpinned_snapshots_obey_the_configured_prune_age(self):
+        from tauceti_worker import overlap_support as support
+
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            keep = parent / ("a" * 40)
+            old = parent / ("b" * 40)
+            fresh = parent / ("c" * 40)
+            for path in (keep, old, fresh):
+                path.mkdir()
+                (path / "file").write_text("x")
+            now = time.time()
+            os.utime(keep, (now - 5 * 3600, now - 5 * 3600))
+            os.utime(old, (now - 5 * 3600, now - 5 * 3600))
+            os.utime(fresh, (now - 3600, now - 3600))
+            with patch.dict(os.environ, {"TAUCETI_OVERLAP_SNAPSHOT_PRUNE_HOURS": "4"}):
+                support._prune_unpinned_snapshots(parent, {keep.name}, now=now)
+            self.assertTrue(keep.exists())
+            self.assertFalse(old.exists())
+            self.assertTrue(fresh.exists())
+
+
 class SourceTreeTests(unittest.TestCase):
     def test_idle_pinned_trees_are_collected_but_never_the_current_or_a_locked_one(self):
         import fcntl

@@ -1160,6 +1160,7 @@ COLLECTOR_ENV = frozenset(
         "TAUCETI_CACHE_MAX_GIB",
         "TAUCETI_CACHE_INVENTORY_HOURS",
         "TAUCETI_CACHE_CAP_INVENTORY_HOURS",
+        "TAUCETI_CACHE_RECLAIM_COOLDOWN_HOURS",
     }
 )
 # Beyond the timer's set: what a user session supplies to a systemd unit implicitly.
