@@ -2872,6 +2872,15 @@ def _do_fixlike(
 
         if bump_push.routed():
             prompt += bump_push.PROMPT
+    if label == "bump" and not getattr(c, "bump_integration_failure", False):
+        # Merging main into a bump only restarts its hours-long PR build (TauCeti PR 61090).
+        prompt += (
+            "\nDo not merge or rebase origin/main into this branch unless it conflicts with main. "
+            "This overrides the build-cache note below: on a cache miss, build this head as it "
+            "is instead of merging main or stopping (main's cached outputs are built against "
+            "the old Mathlib and do not help a bump build). Every push cancels the running full "
+            "PR build, so a merge of main restarts hours of CI.\n"
+        )
     if label == "bump" and getattr(c, "bump_integration_failure", False):
         prompt += (
             f"\nThe exact head {head} failed alone in Bors integration: "
@@ -2880,7 +2889,8 @@ def _do_fixlike(
             "Fetch and merge current origin/main before diagnosing this failure; preserve the bot's "
             "dependency target. Read the linked integration build's actual diagnostics. "
             "Repair the combined source and verify it before pushing; recheck that the PR is open at the "
-            "expected head and that the Bors repair handoff still holds before pushing. "
+            "expected head and that the Bors repair handoff still holds before pushing. Push the "
+            "verified merge even if it needed no further edit. "
             "Do not request a manual Bors retry.\n"
         )
     if foreign:
