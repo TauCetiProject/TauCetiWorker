@@ -2889,7 +2889,8 @@ def _do_fixlike(
             "Fetch and merge current origin/main before diagnosing this failure; preserve the bot's "
             "dependency target. Read the linked integration build's actual diagnostics. "
             "Repair the combined source and verify it before pushing; recheck that the PR is open at the "
-            "expected head and that the Bors repair handoff still holds before pushing. "
+            "expected head and that the Bors repair handoff still holds before pushing. Push the "
+            "verified merge even if it needed no further edit. "
             "Do not request a manual Bors retry.\n"
         )
     if foreign:
