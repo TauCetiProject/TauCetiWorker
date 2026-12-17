@@ -643,7 +643,10 @@ before.
 The collector measures allocated bytes across shared and worker-private caches, counting
 hard-linked inodes once. Its eviction target defaults to 25% of filesystem capacity;
 `TAUCETI_CACHE_MAX_GIB` sets an explicit target instead. Pressure collection begins when
-that target is exceeded or free space falls below 15%, and aims to restore 20% free space.
+that target is exceeded or free space falls below 15%, and aims to restore 20% free space. On large
+disks these reserves are capped at 40 and 60 GiB free, but never below 2.5% and 3% of the disk: on
+a 3.5 TiB host collection starts below about 89 GiB free and stops at about 107 GiB, above a 60 GiB
+host disk alarm (decision 411). Disks under 1.6 TiB keep the 40 and 60 GiB caps.
 The full measurement walks every name in the shared pool and in every worker's build trees, which
 keeps their filesystem metadata cached, so collections in between reuse the last one, grown by the
 device's growth since. A full measurement runs every 12 hours (`TAUCETI_CACHE_INVENTORY_HOURS`),
@@ -723,9 +726,9 @@ so these policy files are never listed as workers. An operator-supplied `LAKE_CA
 measured or deleted. The cap bounds the store between rounds, not within one: a cold worker's first
 round can still write several GiB before the next boundary.
 
-Below 5% free space, new rounds enter `waiting-storage`, without consuming repair attempts
-or escalating failure backoff. Existing rounds continue; admission resumes automatically above
-15% free. The existing cleanup service is requested asynchronously under pressure, with a
+Below 5% free space (at most 20 GiB), new rounds enter `waiting-storage`, without consuming repair
+attempts or escalating failure backoff. Existing rounds continue; admission resumes automatically
+above 15% free (at most 40 GiB, on every disk size). The existing cleanup service is requested asynchronously under pressure, with a
 five-minute request cooldown, in addition to its hourly schedule. No root, GitHub requests,
 whole-fleet drain, or human-resume action is needed.
 

@@ -61,9 +61,22 @@ def cap_inventory_interval():
     return min(_hours("TAUCETI_CACHE_CAP_INVENTORY_HOURS", CAP_INVENTORY_INTERVAL), inventory_interval())
 
 
-def headroom(total, fraction):
-    """Percentage thresholds on small disks, bounded free-byte reserves on fleet disks."""
+# On very large disks the collector's reserves grow with the disk, above their fixed ceilings: a
+# 60 GiB reserve on a 3.5 TiB host let free space fall below that host's 60 GiB health alarm before
+# any reclamation began (chungus2, decision 411). Disks under 1.6 TiB keep the fixed ceilings.
+LARGE_DISK_SHARE = {LOW: 0.025, TARGET: 0.03}
+
+
+def headroom(total, fraction, *, scaled=True):
+    """Percentage thresholds on small disks, bounded free-byte reserves on fleet disks.
+
+    LOW (collection starts) and TARGET (collection stops) grow on very large disks
+    (``LARGE_DISK_SHARE``). Admission's critical latch and the workers' emergency band pass
+    ``scaled=False``: they keep the fixed 20 and 40 GiB, so a large host recovers from critical
+    headroom as soon as before."""
     ceiling = {CRITICAL: 20, LOW: 40, TARGET: 60}[fraction] * 1024**3
+    if scaled:
+        ceiling = max(ceiling, int(total * LARGE_DISK_SHARE.get(fraction, 0)))
     return min(int(total * fraction), ceiling)
 
 
@@ -306,9 +319,9 @@ def admit(cfg):
             with contextlib.suppress(OSError, ValueError):
                 atomic_json(marker, dict(active=True))
         critical = critical or read_json(marker).get("active", False)
-        if critical and usage.free < headroom(usage.total, LOW):
+        if critical and usage.free < headroom(usage.total, LOW, scaled=False):
             raise AdmissionUnavailable(
-                f"disk headroom low: {usage.free / 1024**3:.1f} GiB free; new work retries automatically above {headroom(usage.total, LOW) / 1024**3:.1f} GiB free",
+                f"disk headroom low: {usage.free / 1024**3:.1f} GiB free; new work retries automatically above {headroom(usage.total, LOW, scaled=False) / 1024**3:.1f} GiB free",
                 state="waiting-storage",
             )
         if critical:

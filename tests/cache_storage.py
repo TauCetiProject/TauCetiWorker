@@ -322,8 +322,47 @@ class Storage(unittest.TestCase):
             storage.admit(SimpleNamespace(state=self.root))
         self.assertFalse(marker.exists())
         self.assertEqual(storage.headroom(3500 * gib, storage.CRITICAL), 20 * gib)
-        self.assertEqual(storage.headroom(3500 * gib, storage.LOW), 40 * gib)
-        self.assertEqual(storage.headroom(3500 * gib, storage.TARGET), 60 * gib)
+        self.assertEqual(storage.headroom(3500 * gib, storage.LOW, scaled=False), 40 * gib)
+
+    def test_collection_reserves_grow_on_very_large_disks_but_admission_keeps_its_floor(self):
+        # A 60 GiB host disk alarm must not fire before a large host's collector reclaims
+        # anything (chungus2, decision 411); smaller disks keep the fixed and percentage reserves.
+        gib = 1024**3
+        for total, low, target in ((3500, 87.5, 105), (1000, 40, 60), (1600, 40, 60), (200, 30, 40)):
+            self.assertEqual(storage.headroom(total * gib, storage.LOW), int(low * gib), total)
+            self.assertEqual(storage.headroom(total * gib, storage.TARGET), int(target * gib), total)
+            self.assertEqual(storage.headroom(total * gib, storage.CRITICAL), min(20 * gib, int(total * gib * 0.05)))
+            self.assertEqual(storage.headroom(total * gib, storage.LOW, scaled=False), min(40, low) * gib, total)
+        self.assertGreater(storage.headroom(3500 * gib, storage.LOW), 60 * gib)
+        self.assertLess(storage.headroom(1599 * gib, storage.LOW), 41 * gib)
+
+    def test_large_disk_admits_and_asks_for_collection_between_the_floors(self):
+        gib = 1024**3
+        marker = self.root / "activity" / f"critical-{self.root.stat().st_dev}.json"
+        atomic_json(marker, dict(active=True))
+        usage = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=usage),
+            patch.object(retention, "request_cleanup") as requested,
+        ):
+            storage.admit(SimpleNamespace(state=self.root))  # 70 GiB free: above the 40 GiB recovery
+        requested.assert_called_once_with()  # and below the 87.5 GiB collection reserve
+        self.assertFalse(marker.exists())
+
+    def test_large_disk_collects_below_its_scaled_reserve(self):
+        gib = 1024**3
+        young = self.entry(age=3600)
+        usage = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
+        with patch.object(storage.shutil, "disk_usage", return_value=usage):
+            result = storage.collect([])
+        self.assertFalse(young.exists(), "70 GiB free on 3.5 TiB is pressure: no waiting for age")
+        self.assertTrue(result["pressure"])
+        kept = self.entry("b" * 16, age=3600)
+        usage = shutil._ntuple_diskusage(3500 * gib, 3390 * gib, 110 * gib)
+        with patch.object(storage.shutil, "disk_usage", return_value=usage):
+            result = storage.collect([])
+        self.assertTrue(kept.exists(), "110 GiB free is above the 105 GiB target")
+        self.assertFalse(result["pressure"])
 
     def test_live_checkout_hardlinks_do_not_flush_pool_or_request_recycle(self):
         entry = self.entry()
