@@ -549,6 +549,27 @@ class Canonical(unittest.TestCase):
         cache.hydrate(entry, private, "d" * 16)
         self.assertTrue((private / "outputs/TauCeti" / ("d" * 16 + ".json")).exists())
 
+    def test_hydration_rescans_before_deferring_a_payload_written_earlier(self):
+        """A scan taken while another round was still writing this entry's payload is stale."""
+        checkout = self.checkout("w", "TauCeti.A")
+        entry = self.entry_for(checkout)
+        name = paths(checkout)[0][1]
+        info = (entry / name).lstat()
+        report = {}
+        stale = canonical.Guard(writable={(info.st_dev, info.st_ino), (None, info.st_ino)}, report=report)
+        private = self.root / "other-store"
+        cache.hydrate(entry, private, "d" * 16, guard=stale)
+        self.assertEqual((private / "artifacts" / name).stat().st_ino, info.st_ino)
+        self.assertEqual(report.get("deferred_busy"), 1)  # The stale scan refused once.
+        # A payload still open for writing is refused by the fresh scan too.
+        other = self.root / "third-store"
+        os.chmod(entry / name, 0o644)
+        held = open(entry / name, "r+b")
+        self.addCleanup(held.close)
+        with self.assertRaises(cache.LinkDeferred):
+            cache.hydrate(entry, other, "d" * 16, guard=canonical.Guard())
+        self.assertFalse((other / "artifacts" / name).exists())
+
     def expander(self, checkout):
         """`(expand, archive)`: `expand()` runs one CI expansion of an archive of `checkout`'s build."""
         payload = b"archive of " + checkout.name.encode()
