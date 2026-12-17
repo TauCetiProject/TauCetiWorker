@@ -2866,13 +2866,17 @@ def _do_fixlike(
             "failures honestly. Never add sorry, admit, native_decide, axioms, or option overrides. "
             "Full CI and review decide when the whole PR can merge. Run builds in the foreground. A correct conflict resolution may be pushed "
             "while unrelated migration failures remain. These instructions override any earlier "
-            "requirement to never push red or to finish the entire library before pushing. "
-            "Do not merge or rebase origin/main into this branch unless it conflicts with main or an "
-            "instruction below about a Bors integration failure asks for it. This holds even if the "
-            "build-cache note below says to merge main on a cache miss: main's cached outputs are "
-            "built against the old Mathlib and do not help a bump build. Every push cancels the "
-            "running full PR build, so a merge of main restarts hours of CI.\n"
+            "requirement to never push red or to finish the entire library before pushing.\n"
         )
+        if label == "bump" and not getattr(c, "bump_integration_failure", False):
+            # Merging main into a bump only restarts its hours-long PR build (TauCeti PR 61090).
+            prompt += (
+                "Do not merge or rebase origin/main into this branch unless it conflicts with main. "
+                "This overrides the build-cache note below: on a cache miss, build this head as it "
+                "is instead of merging main or stopping (main's cached outputs are built against "
+                "the old Mathlib and do not help a bump build). Every push cancels the running full "
+                "PR build, so a merge of main restarts hours of CI.\n"
+            )
         from . import bump_push
 
         if bump_push.routed():
