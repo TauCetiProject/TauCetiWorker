@@ -136,13 +136,22 @@ def link(source, target, guard=None):
     It only creates a new name (an existing target is kept). Build-output payloads pass a
     `canonical_store.Guard`, so a source open for writing, or changed since inspected, is never
     spread (`LinkDeferred`); seeded downloads and revision maps (metadata) pass none.
+
+    A guard scans `/proc` once and an expansion keeps it for minutes, while other rounds finish
+    writing and publish the very entries this round then hydrates. So a source refused as busy
+    is checked once more against a fresh scan, still against the fingerprint first inspected:
+    a source that changed is refused at once.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         if guard is not None:
             before = source.lstat()
             if not guard.link(source, before, target, recent_ok=True):
-                raise LinkDeferred(f"{source} is in use or changed; not linking it into {target}")
+                if not guard.busy(before):
+                    raise LinkDeferred(f"{source} is in use or changed; not linking it into {target}")
+                guard.rescan()
+                if not guard.link(source, before, target, recent_ok=True):
+                    raise LinkDeferred(f"{source} is in use or changed; not linking it into {target}")
             return
         os.link(source, target)
     except (FileExistsError, FileNotFoundError) as error:
