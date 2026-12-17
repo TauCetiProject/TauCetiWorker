@@ -202,6 +202,14 @@ def main():
         "bump.md: keeps main out of the bump branch",
         "Do not merge or rebase `origin/main` into this branch" in (PROMPTS / "bump.md").read_text(),
     )
+    from tauceti_worker import bump_push
+
+    check("bump_push.PROMPT: does not order a merge of main", "Integrate main with" not in bump_push.PROMPT)
+    work_units_source = (Path(__file__).resolve().parents[1] / "tauceti_worker" / "work_units.py").read_text()
+    check(
+        "automatic bump appendix: overrides the cache-miss merge",
+        "Do not merge or rebase origin/main into this branch" in work_units_source,
+    )
 
     # 5) Substituted VALUES are not templates and are not validated. `__CLAIMED__` carries text
     # copied from other contributors' intention issues, which is untrusted and documented as

@@ -40,11 +40,12 @@ end the session once the work you can finish is pushed. Keep the pins fixed and 
 option overrides. Describe what compiled and what remains broken in the commit body. The branch
 and CI logs are the next session's starting point; no separate progress file is needed.
 
-Do not merge or rebase `origin/main` into this branch. The rebase stage owns conflicts with main,
+Do not merge or rebase `origin/main` into this branch unless it conflicts with main or a later
+instruction about a Bors integration failure asks for it. The rebase stage owns conflicts with main,
 and the queue rebases the bump onto main when it lands. Every push cancels the PR's running CI,
 and a full build against a new Mathlib takes hours, so push only commits that repair a failure you
-reproduced. A merge of main is not a repair: it restarts CI and pulls in hundreds of modules this
-session then has to rebuild.
+reproduced (or the empty re-trigger commit above). A merge of main is not a repair: it restarts CI
+and pulls in hundreds of modules this session then has to rebuild.
 
 Run builds synchronously in the foreground; a background build will be abandoned when the session
 ends. Push completed repairs before ending your turn: anything unpushed is discarded when the round
