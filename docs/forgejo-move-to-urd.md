@@ -7,16 +7,23 @@ dump restored on urd that nobody writes to, checked against the live site, then 
 write freeze and a DNS switch. Production configuration rows F19 and F20 in
 [production-config.md](production-config.md) record what is installed on urd.
 
+The rehearsal ran on 18 Dec 2026: the copy on urd matched live as of the dump, and push, hooks,
+tokens, GitHub sign-in and `forgejo_restore.py check` worked on it. The sections below include
+what it found: `forgejo dump` does not work on the loaded live host, so section 1 copies the files
+itself; the restore loops run as `git`; the database goes back to WAL mode; and three checks in
+section 3 used endpoints their tokens cannot read.
+
 Who does what:
 
-- **Joscha or Sebastian** (root on `tauceti-git`): both dumps, stopping the old Forgejo at
-  cutover, and later retiring it in `leanprover/fro-infra`.
+- **Joscha or Sebastian** (who run `tauceti-git`): deploying the fro-infra change that keeps the
+  old Forgejo off after the cutover, and later retiring it in `leanprover/fro-infra`.
 - **David** (urd's owner): opens TCP 80 and 443 in urd's ufw at cutover. SSH (22) is already open.
   `/scratch` and the `norn` account are his workers' and are not touched.
 - **Kim** (Cloudflare Super Administrator of the `taucetiproject.org` zone, with
   ashley@lean-fro.org, row C12): the `git.` DNS records, in the dashboard. Her Wrangler login cannot
   edit DNS.
-- **The operator**: everything on urd, the queue and fleet freeze, the checks.
+- **The operator**: both dumps and stopping the old Forgejo (chungus2's key logs in as `root` on
+  `tauceti-git` since 18 Dec 2026), everything on urd, the queue and fleet freeze, the checks.
 
 ## What the live host runs
 
@@ -48,80 +55,204 @@ Before the final cutover, decide which binary goes public (section 4): 17.0.3 (1
 security fixes, and without `pr-list-stat.patch` every listing the queue and workers make with
 `stat=false` runs one `git diff-tree` per PR again. Rehearse with the binary that will go public.
 
-## 1. The rehearsal dump (Joscha or Sebastian, as root on tauceti-git)
+## 1. The dump (as root on tauceti-git)
 
-Blocks that start with `set -euo pipefail` stop at the first failure; run each in a fresh `bash`,
-so that ends only that shell.
+The same steps serve the rehearsal and, with `ROUND=final`, the final copy at cutover.
 
-`forgejo dump` copies SQLite's files as they are, which is not a consistent copy while Forgejo
-runs, and its `forgejo-db.sql` does not load into urd's `sqlite3` 3.46 (the dump uses `unistr()`,
-SQLite 3.50 and later). So the database also comes as a `.backup` copy, which SQLite makes
-consistently while Forgejo runs. A list of every repository's refs, read on the server, comes
-with them; in the final round it is the baseline urd must match. Run at a quiet time; the host is
-CPU-bound:
+`forgejo dump` does not work here. While Forgejo runs it fails when the live bleve issue index
+deletes a file it is reading; with `--skip-index` its SQL export crawled at about 19 MB/min of a
+2.8 GB database on the loaded host, and that SQL does not load into urd's `sqlite3` 3.46 anyway
+(it uses `unistr()`, SQLite 3.50 and later). So the dump is a tar of `custom/`, `data/` and
+`repositories/` in `forgejo dump`'s layout (`app.ini`, `custom/`, `data/`, `repos/`), leaving out
+the search indexes (urd rebuilds them on start), queues, temporary files, repository archives and
+the live database files. The database comes as a `VACUUM INTO` copy, which reads one consistent
+snapshot; `sqlite3 .backup` copies 100 pages at a time and restarts whenever Forgejo writes, so
+under constant writes it may never finish. A list of every repository's refs, read on the server,
+and the counts the API checks compare come with them; in the final round they are the baseline urd
+must match.
+
+Write the script once, as root on tauceti-git. With `ROUND=rehearsal` it tolerates files that
+change or vanish while Forgejo runs; with `ROUND=final` (Forgejo stopped) any such warning fails
+it:
 
 ```sh
+cat > /root/forgejo-move-dump.sh <<'SCRIPT'
+#!/usr/bin/env bash
 set -euo pipefail
-ROUND=rehearsal
-FORGEJO=$(systemctl show forgejo.service -P ExecStart | grep -o '/nix/store/[^ ;]*/bin/forgejo' | head -n1)
+: "${ROUND:?}"
+export LC_ALL=C
 SQLITE=$(systemctl show forgejo-sqlite-analyze.service -P ExecStart | grep -o '/nix/store/[^ ;]*/bin/sqlite3' | head -n1)
+t() { echo "$(date -u +%FT%TZ) $*"; }
 install -d -o git -g git -m 700 /var/lib/forgejo/move
 cd /var/lib/forgejo/move
-runuser -u git -- env HOME=/var/lib/forgejo FORGEJO_WORK_DIR=/var/lib/forgejo FORGEJO_CUSTOM=/var/lib/forgejo/custom \
-  nice -n 19 ionice -c3 "$FORGEJO" dump --config /var/lib/forgejo/custom/conf/app.ini \
-  --type tar.zst --file /var/lib/forgejo/move/forgejo-dump-$ROUND.tar.zst \
-  --tempdir /var/lib/forgejo/move --skip-repo-archives
-runuser -u git -- "$SQLITE" /var/lib/forgejo/data/forgejo.db ".backup /var/lib/forgejo/move/forgejo-$ROUND.sqlite"
+umask 077
+if [ "$ROUND" = final ]; then
+  LIVE_OPTS=() THREADS=0 TAR_OK=0
+else
+  LIVE_OPTS=(--warning=no-file-changed --warning=no-file-removed --ignore-failed-read) THREADS=2 TAR_OK=1
+fi
+F="forgejo-$ROUND.sqlite refs-$ROUND.txt counts-$ROUND.txt"
+rm -f forgejo-dump-$ROUND.tar.zst /home/kim/forgejo-move/*-$ROUND*
+if [ "${TAR:-yes}" = yes ]; then
+t start-tar
+set +e
+tar -C /var/lib/forgejo -cf - "${LIVE_OPTS[@]}" \
+  --exclude='./data/forgejo.db' --exclude='./data/forgejo.db-*' --exclude='./data/indexers' \
+  --exclude='./data/repo-archive' --exclude='./data/tmp' --exclude='./data/queues' \
+  --transform='s|^\./custom/conf/app\.ini$|./app.ini|' --transform='s|^\./repositories|./repos|' \
+  ./custom ./data ./repositories \
+  | zstd -q -f -1 -T"$THREADS" -o forgejo-dump-$ROUND.tar.zst
+st=("${PIPESTATUS[@]}")
+set -e
+t end-tar "tar=${st[0]} zstd=${st[1]}"
+{ [ "${st[0]}" -le "$TAR_OK" ] && [ "${st[1]}" -eq 0 ]; } || { t FAILED-tar; exit 1; }
+F="forgejo-dump-$ROUND.tar.zst $F"
+fi
+rm -f forgejo-$ROUND.sqlite
+runuser -u git -- "$SQLITE" /var/lib/forgejo/data/forgejo.db "VACUUM INTO '/var/lib/forgejo/move/forgejo-$ROUND.sqlite'"
+t end-sqlite
+"$SQLITE" -readonly forgejo-$ROUND.sqlite > counts-$ROUND.txt <<'SQL'
+select 'repos', count(*) from repository;
+select 'users', count(*) from user where type = 0;
+select 'PRs', count(*) from pull_request p join issue i on i.id = p.issue_id join repository r on r.id = i.repo_id
+  where r.lower_name = 'tauceti' and lower(r.owner_name) = 'taucetiproject';
+select 'newest', max(i."index") from issue i join repository r on r.id = i.repo_id
+  where r.lower_name = 'tauceti' and lower(r.owner_name) = 'taucetiproject';
+SQL
 for r in /var/lib/forgejo/repositories/*/*.git; do
   echo "== ${r#/var/lib/forgejo/repositories/}"
-  runuser -u git -- git -C "$r" for-each-ref --format='%(objectname) %(refname)' | sort
+  runuser -u git -- git -C "$r" for-each-ref --format='%(objectname) %(refname)' | LC_ALL=C sort
 done > refs-$ROUND.txt
-sha256sum forgejo-dump-$ROUND.tar.zst forgejo-$ROUND.sqlite refs-$ROUND.txt > SHA256SUMS-$ROUND
+t end-refs
+sha256sum $F > SHA256SUMS-$ROUND
 install -d -o kim -m 700 /home/kim/forgejo-move
-mv forgejo-dump-$ROUND.tar.zst forgejo-$ROUND.sqlite refs-$ROUND.txt SHA256SUMS-$ROUND /home/kim/forgejo-move/
+mv $F SHA256SUMS-$ROUND /home/kim/forgejo-move/
 chown kim /home/kim/forgejo-move/*-$ROUND*
 chmod 600 /home/kim/forgejo-move/*-$ROUND*
+t done
+SCRIPT
 ```
 
-Expect about 11 GB. The dump holds `app.ini` and the secret files: it stays readable by `kim` only,
-and is deleted from both hosts once the move is done (section 7).
-
-Copy it to urd from chungus2 (urd pulls with the forwarded agent), with `ROUND` set to the round:
+Run it as a transient system service, not in the ssh session. With cgroup v2's CPU controller on,
+`user.slice` and `system.slice` get equal shares, so even a `nice -n 19` job in a root ssh session
+can take up to half the CPU from Forgejo. NixOS units have no `PATH` by default. In the rehearsal
+(live host, CPU-bound) cap it:
 
 ```sh
-ROUND=rehearsal
-ssh -A kim@54.39.100.138 "scp 'kim@git.taucetiproject.org:forgejo-move/*-$ROUND*' /var/lib/forgejo-move/ && cd /var/lib/forgejo-move && sha256sum -c SHA256SUMS-$ROUND"
+ROUND=rehearsal UNIT=forgejo-move-rehearsal-$(date +%H%M%S)
+systemd-run --unit=$UNIT --slice=system.slice --collect \
+  -p CPUWeight=10 -p CPUQuota=100% -p IOWeight=10 -p Nice=19 -p IOSchedulingClass=idle \
+  -E PATH=/run/wrappers/bin:/run/current-system/sw/bin -E ROUND=$ROUND \
+  bash /root/forgejo-move-dump.sh
+journalctl -fu $UNIT
 ```
+
+In the final round Forgejo is stopped, so drop the caps and let it run at full speed:
+
+```sh
+ROUND=final UNIT=forgejo-move-final-$(date +%H%M%S)
+systemd-run --unit=$UNIT --slice=system.slice --collect \
+  -E PATH=/run/wrappers/bin:/run/current-system/sw/bin -E ROUND=$ROUND \
+  bash /root/forgejo-move-dump.sh
+journalctl -fu $UNIT
+```
+
+Each run gets its own unit name, so the journal shows only this run. It is done when the journal
+shows `done`; any failure ends the unit with a nonzero status there instead. The script removes
+the round's earlier output first, so a rerun starts clean. In the rehearsal, under a load of 45 to 70 on 8 vCPUs with these caps, the tar took
+11 min 38 s (11.25 GB from 17 GB of repositories), `VACUUM INTO` 23 s (2.76 GB), the ref list
+1 s and the sums 80 s: 13 min 22 s and 14 GB in all, and live's load stayed in its usual range.
+With Forgejo stopped and no caps the disk is the limit; expect 5 to 8 minutes. The dump holds
+`app.ini` and the secret files: it stays readable by `kim` only, and is deleted from both hosts
+once the move is done (section 7).
+
+Copy it to urd from chungus2 as one tar stream, then check the sums on urd (119 s in the
+rehearsal, about 117 MB/s):
+
+```sh
+set -o pipefail
+ROUND=rehearsal
+ssh kim@54.39.100.138 "rm -f /var/lib/forgejo-move/*-$ROUND.tar.zst /var/lib/forgejo-move/*-$ROUND.sqlite /var/lib/forgejo-move/*-$ROUND.txt /var/lib/forgejo-move/SHA256SUMS-$ROUND"
+ssh kim@git.taucetiproject.org "set -e; cd forgejo-move; tar -cf - SHA256SUMS-$ROUND \$(awk '{print \$2}' SHA256SUMS-$ROUND)" \
+  | ssh kim@54.39.100.138 "tar -C /var/lib/forgejo-move -xf - && cd /var/lib/forgejo-move && sha256sum -c SHA256SUMS-$ROUND" \
+  && echo copy-ok
+```
+
+### Optional: pre-seeding urd to shorten the freeze
+
+urd keeps the rehearsal's unpacked copy in `/var/lib/forgejo-move/unpack-rehearsal`. In the final
+round an `rsync` of only what changed can replace the 11 GB tar and its copy, which would cut the
+freeze from about 45 to about 25 minutes. This was not rehearsed; the plain copy above is already
+short. From chungus2, with the agent forwarded so that urd reaches `root@` on the old host:
+
+```sh
+ssh -A kim@54.39.100.138 'set -euo pipefail
+cd /var/lib/forgejo-move
+test -d unpack-final || mv unpack-rehearsal unpack-final
+S=root@git.taucetiproject.org:/var/lib/forgejo
+rsync -a --delete $S/repositories/ unpack-final/repos/
+rsync -a --checksum --delete --exclude="/forgejo.db*" --exclude=/indexers --exclude=/repo-archive \
+  --exclude=/tmp --exclude=/queues $S/data/ unpack-final/data/
+rsync -a --checksum --delete $S/custom/ unpack-final/custom/
+rm -f unpack-final/app.ini && cp unpack-final/custom/conf/app.ini unpack-final/app.ini'
+```
+
+Run it once before the freeze, while live still runs, to move the bulk, and again right after the
+old Forgejo stops (section 5, step 3); the second pass copies only the changes. `data/` and `custom/` are small and compared by
+checksum; the repositories are compared by size and time, which is safe for git's
+content-named objects, and section 2's server-side ref comparison and fsck catch any ref file the
+quick check skipped. In the final round
+the dump script is then needed only for the database, counts and refs: run it as above with
+`-E TAR=no` added, which skips the tar. Section 2 then starts from `unpack-final` and skips the
+unpacking.
 
 ## 2. Restore on urd
 
 On urd. The same steps serve the final restore with `ROUND=final`. First unpack and check
 everything while the current install is untouched; the block stops at the first failure. The root
-disk has room for the archive, the unpacked copy and the installed copy (about 35 GB together):
+disk has room for the archive, the unpacked copy and the installed copy (about 35 GB together).
+After pre-seeding (section 1) there is no archive and `unpack-final` is already in place:
 
 ```sh
 set -euo pipefail
 ROUND=rehearsal
 cd /var/lib/forgejo-move
 sha256sum -c SHA256SUMS-$ROUND
-rm -rf unpack-$ROUND && mkdir -m 700 unpack-$ROUND
-tar --zstd -xf forgejo-dump-$ROUND.tar.zst -C unpack-$ROUND
+if grep -q " forgejo-dump-$ROUND.tar.zst\$" SHA256SUMS-$ROUND; then
+  rm -rf unpack-$ROUND && mkdir -m 700 unpack-$ROUND
+  tar --zstd -xf forgejo-dump-$ROUND.tar.zst -C unpack-$ROUND
+fi
 test "$(sqlite3 forgejo-$ROUND.sqlite 'PRAGMA integrity_check;')" = ok
 for f in secret_key internal_token oauth2_jwt_secret; do test -s unpack-$ROUND/custom/conf/$f; done
 test -d unpack-$ROUND/repos/taucetiproject/tauceti.git
 ```
 
-Compare live's settings with urd's without showing secrets, and carry over anything urd lacks
-(sections and keys, not the secret lines):
+Since the rehearsal `/etc/forgejo/app.ini` on urd is a rehearsal version that keeps the copy
+inert if anyone starts it: all cron tasks, mirrors (`[mirror] ENABLED = false`,
+`cron.update_mirrors`), the update checker and the external user sync are off, and webhooks and
+migrations may only reach `rehearsal.invalid`. It is also kept as
+`/etc/forgejo/app.ini.rehearsal`; the production settings are in
+`/etc/forgejo/app.ini.pre-rehearsal`, which goes back in place at cutover (section 5, step 6). For
+extra isolation while a copy runs, `sudo systemctl set-property --runtime forgejo.service
+IPAddressDeny=any IPAddressAllow=localhost` blocks all but local traffic; remove it afterwards with
+`sudo systemctl revert forgejo.service`.
+
+Compare live's settings with urd's production settings without showing secrets, and carry over
+anything urd lacks (sections and keys, not the secret lines) into `app.ini.pre-rehearsal`:
 
 ```sh
-grep -vE '^\s*(SECRET_KEY|INTERNAL_TOKEN|JWT_SECRET|LFS_JWT_SECRET|PASSWD)\s*=' unpack-$ROUND/app.ini | diff - <(sudo cat /etc/forgejo/app.ini)
+grep -vE '^\s*(SECRET_KEY|INTERNAL_TOKEN|JWT_SECRET|LFS_JWT_SECRET|PASSWD)\s*=' unpack-$ROUND/app.ini | diff - <(sudo cat /etc/forgejo/app.ini.pre-rehearsal) || :
 ```
+
+(Differences are expected here; the `|| :` keeps the `set -e` shell from the block above, whose
+`ROUND` and directory the next block uses.)
 
 Then replace the install. This keeps `custom/templates/home.tmpl` (in the dump it is a dangling
 link into `/nix/store`; urd has fro-infra's file) and `/etc/forgejo/app.ini`, and takes live's
 secrets. Forgejo 17 keeps its git hooks centrally under `data/home` and writes them at start, so no
-per-repository hook needs rewriting:
+per-repository hook needs rewriting. The repositories are readable only by `git`, so the loops over
+them run as `git`, and both ref lists sort with `LC_ALL=C` so they compare byte for byte. The
+database copy comes out in rollback-journal mode; live uses WAL, so it is switched back:
 
 ```sh
 sudo systemctl stop nginx forgejo
@@ -134,23 +265,56 @@ for f in secret_key internal_token oauth2_jwt_secret; do
   sudo install -o root -g git -m 640 unpack-$ROUND/custom/conf/$f /etc/forgejo/$f
 done
 sudo chown -R git:git /var/lib/forgejo
-for r in /var/lib/forgejo/repositories/*/*.git; do
-  echo "== ${r#/var/lib/forgejo/repositories/}"
-  sudo -u git git -C "$r" for-each-ref --format='%(objectname) %(refname)' | sort
-done > refs-$ROUND-urd.txt
-diff refs-$ROUND.txt refs-$ROUND-urd.txt && echo refs-equal
-for r in /var/lib/forgejo/repositories/*/*.git; do sudo -u git git -C "$r" fsck --connectivity-only --no-progress; done
+test "$(sudo -u git sqlite3 /var/lib/forgejo/data/forgejo.db 'PRAGMA journal_mode=WAL;')" = wal
+sudo -u git env LC_ALL=C bash -c 'set -euo pipefail; cd /var/lib/forgejo/repositories; for r in */*.git; do
+  echo "== $r"
+  git -C "$r" for-each-ref --format="%(objectname) %(refname)" | sort
+done' > refs-$ROUND-urd.txt
+diff refs-$ROUND.txt refs-$ROUND-urd.txt
+sudo -u git env LC_ALL=C bash -c 'set -euo pipefail; cd /var/lib/forgejo/repositories; for r in */*.git; do
+  echo "== $r"; git -C "$r" fsck --connectivity-only --no-progress
+done'
+echo refs-equal fsck-ok
+```
+
+Each command stops the `set -e` shell on failure: the ref lists must be equal (they come from the
+same files) and `fsck` must succeed on every repository. In the rehearsal fsck took 203 s, most of
+the restore's five minutes.
+
+`fsck` also reports "object file is empty" for five loose objects in TauCetiProject/TauCeti, under
+`objects/64/5135…`, `63/592f…`, `50/e76d…`, `2a/0049…` and `93/496f…`. They are 0 bytes, dated
+18 Nov 2026 12:12 UTC (around the 18 Nov restore), present on live too, and unreachable: fsck
+reports no broken links and `forgejo_restore.py check` no broken refs. Left in place they may make
+urd's weekly `git_gc_repos` fail. In the final round delete them before starting Forgejo; nothing
+reachable changes. The block lists every empty loose object and deletes only if there are exactly
+five, with these prefixes, all modified on 18 Nov 2026 between 12:00 and 12:30 UTC:
+
+```sh
+O=/var/lib/forgejo/repositories/taucetiproject/tauceti.git/objects
+sudo -u git env TZ=UTC find $O -path "$O/[0-9a-f][0-9a-f]/*" -type f -empty -printf '%TY-%Tm-%TdT%TH:%TM %P\n' \
+  | LC_ALL=C sort -k2 > empty-objects-$ROUND.txt
+cat empty-objects-$ROUND.txt
+if [ "$(awk '$1 >= "2026-11-18T12:00" && $1 <= "2026-11-18T12:30" {print substr($2, 1, 7)}' empty-objects-$ROUND.txt | tr '\n' ' ')" \
+     = "2a/0049 50/e76d 63/592f 64/5135 93/496f " ] && [ "$(wc -l < empty-objects-$ROUND.txt)" -eq 5 ]; then
+  awk -v O=$O '{print O "/" $2}' empty-objects-$ROUND.txt | sudo -u git xargs -r rm -v --
+else
+  echo 'unexpected empty objects: stop and look before deleting anything'
+fi
+```
+
+Then check the database and start:
+
+```sh
 FJ='sudo -u git env HOME=/var/lib/forgejo FORGEJO_WORK_DIR=/var/lib/forgejo FORGEJO_CUSTOM=/var/lib/forgejo/custom /usr/local/bin/forgejo --config /etc/forgejo/app.ini'
-cd / && $FJ doctor check
+(cd / && $FJ doctor check)
 sudo systemctl start forgejo nginx
 journalctl -u forgejo -n 50 --no-pager
 sudo -u git git config -f /var/lib/forgejo/data/home/.gitconfig core.hooksPath
 ```
 
-The ref lists must be equal (they come from the same files), `fsck` must report no missing
-objects, and `core.hooksPath` must point into `/var/lib/forgejo/data/home/hooks`.
+`core.hooksPath` must point into `/var/lib/forgejo/data/home/hooks`.
 
-During the rehearsal `SSH_CREATE_AUTHORIZED_KEYS_FILE = false` in `/etc/forgejo/app.ini` leaves
+Until the cutover `SSH_CREATE_AUTHORIZED_KEYS_FILE = false` in `/etc/forgejo/app.ini` leaves
 `/var/lib/forgejo/.ssh/authorized_keys` absent, so nobody reaches the copy over urd's open port 22;
 HTTP stays on 127.0.0.1 (`ss -tlnp`) behind ufw. The live instance has no webhooks or push mirrors
 (F15) and urd's mailer is off, so the copy sends nothing out.
@@ -158,31 +322,45 @@ HTTP stays on 127.0.0.1 (`ss -tlnp`) behind ufw. The live instance has no webhoo
 ## 3. Check it through an SSH tunnel (from chungus2)
 
 The tunnel reaches urd's nginx, so the checks also cover the proxy. Tokens are sent from files in
-headers and never appear on a command line:
+headers and never appear on a command line. Each check uses a token that can read its endpoint:
+`repos/search` returns 403 with `admin-setup-token`, so it uses `operator-token`; only
+`admin-setup-token` has `read:admin` for the user count; and the PR listing uses `pulls`, because
+`issues?type=pulls` returns 403 with the issue unit off:
 
 ```sh
-ssh -fN -M -S /tmp/urd-tunnel -L 13000:127.0.0.1:80 kim@54.39.100.138
+ssh -fN -M -S /tmp/urd-tunnel -o ExitOnForwardFailure=yes -L 13000:127.0.0.1:80 kim@54.39.100.138
 U=http://127.0.0.1:13000 L=https://git.taucetiproject.org
 auth() { printf 'Authorization: token %s\n' "$(cat ~/.config/tauceti-forgejo/$1)"; }
-total() { curl -fsS -D - -o /dev/null -H @<(auth admin-setup-token) "$1" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-total-count" {print $2}'; }
+total() { local h; h=$(curl -fsS -D - -o /dev/null -H @<(auth $1) "$2") || { echo FAILED; return; }
+  printf '%s\n' "$h" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-total-count" {print $2}'; }
 for B in $L $U; do
   echo "== $B"
   curl -fsS $B/api/v1/version; echo
-  echo "repos $(total "$B/api/v1/repos/search?limit=1")  users $(total "$B/api/v1/admin/users?limit=1")"
-  echo "PRs $(total "$B/api/v1/repos/TauCetiProject/TauCeti/pulls?state=all&limit=1&stat=false")"
-  curl -fsS -H @<(auth operator-token) "$B/api/v1/repos/TauCetiProject/TauCeti" | jq -c '{open_pr_counter, size}'
-  curl -fsS -H @<(auth operator-token) "$B/api/v1/repos/TauCetiProject/TauCeti/issues?type=pulls&state=all&limit=5" | jq -c '[.[].number]'
-  curl -fsS -H @<(auth operator-token) $B/api/v1/user | jq -r .login
-  curl -fsS -H @<(auth mirror-reader-token) $B/api/v1/user | jq -r .login
+  echo "repos $(total operator-token "$B/api/v1/repos/search?limit=1")  users $(total admin-setup-token "$B/api/v1/admin/users?limit=1")"
+  echo "PRs $(total operator-token "$B/api/v1/repos/TauCetiProject/TauCeti/pulls?state=all&limit=1&stat=false")"
+  curl -fsS -H @<(auth operator-token) "$B/api/v1/repos/TauCetiProject/TauCeti" | jq -ec '{open_pr_counter, size}'
+  curl -fsS -H @<(auth operator-token) "$B/api/v1/repos/TauCetiProject/TauCeti/pulls?state=all&sort=newest&limit=5&stat=false" | jq -ec '[.[].number]'
+  curl -fsS -H @<(auth operator-token) $B/api/v1/user | jq -er .login
+  curl -fsS -H @<(auth mirror-reader-token) $B/api/v1/user | jq -er .login
   curl -fsS $B/user/login | grep -o 'oauth2/GitHub' | head -n1
 done
 ```
 
 Expect the same version apart from the suffix, the same repository and user counts, `kim-em` and
-`tauceti-mirror-reader` from the two tokens, and `oauth2/GitHub` on the login page. In the
-rehearsal, live is ahead by whatever happened after the dump: PRs numbered above urd's newest
-were opened later. In the final round the old host is stopped, so run the loop with `$U` only and
-compare with the values Joscha or Sebastian read from the stopped database (section 5, step 3).
+`tauceti-mirror-reader` from the two tokens, and `oauth2/GitHub` on the login page. `FAILED`, a
+blank count or a `jq` error means a request failed; look at it before going on. In the
+rehearsal both sides had 4 repositories and 13 users, and all 13 accounts matched in id, login,
+authentication source, admin flag, active and prohibit-login. `main-sync-token` cannot read
+`/user` (403 on both sides, a matter of its scope), so `/user` is no check for it; the queue's main
+synchronization exercises it after the unfreeze (section 5, step 9).
+
+In the rehearsal, live is ahead by whatever happened after the dump: PRs numbered above urd's
+newest were opened later, and PRs closed or reviewed on live after the snapshot differ (open PRs
+were 574 on urd against 570 on live ten minutes later). In the final round the old host is
+stopped, so run the loop with `$U` only and compare with `counts-final.txt` from the dump
+(section 1), which counts the same things as the API: repositories, individual users (not
+organizations), TauCetiProject/TauCeti's pull requests, and its highest issue number, which is the
+newest PR because the issue unit is off.
 
 Refs as clients see them, for each repository in the ref list (empty or failed listings stop
 the loop):
@@ -242,7 +420,8 @@ cutover. Stop urd's Forgejo again (`sudo systemctl stop nginx forgejo`) if it is
   `go.mod` names). Install it as `/usr/local/bin/forgejo-<version>` and move the `forgejo` link to
   it. A minor version starts on a 17.0.2 database without manual steps, but rerun section 3 with
   the chosen binary on the rehearsal copy, including a browser GitHub sign-in if possible, before
-  the cutover.
+  the cutover. The rehearsal copy is still in place on urd, so this needs no new dump and takes
+  about 10 minutes.
 - **DNS TTL.** A day ahead, Kim sets the `git.` A and AAAA records' TTL to 60 s (they are DNS-only,
   not proxied).
 - **TLS.** Prefer DNS-01, which gets the certificate before the cutover with no open port: Kim
@@ -284,8 +463,10 @@ cutover. Stop urd's Forgejo again (`sudo systemctl stop nginx forgejo`) if it is
 - **The old host's fence.** At cutover the old Forgejo is stopped, and a reboot or a
   `nixos-rebuild` would start it again. Agree with Joscha or Sebastian on a fro-infra change setting
   `services.forgejo.enable = false` for `tauceti-git`, ready to deploy right after the final dump.
-- **Announce** the window (Zulip and the TauCeti contributors) at least a day ahead, and agree a
-  time with Joscha or Sebastian (final dump) and David (ports).
+- **Pre-seeding (optional).** To shorten the freeze, run section 1's `rsync` pre-seeding once
+  shortly before the window, while live still runs.
+- **Announce** a one-hour window (Zulip and the TauCeti contributors) at least a day ahead, and
+  agree a time with Joscha or Sebastian (the fro-infra change) and David (ports).
 
 ## 5. Cutover
 
@@ -325,18 +506,21 @@ for H in tauchonki chungus4 chungus5; do ssh $H cat .config/tauceti-fleet/host.j
    GitHub landing, the team, claims and reviewers syncs on tauchonki2 still run, and contributors
    can push. Stopping the old Forgejo in step 3 fences all of them; the main synchronization stays
    pending and catches up in step 9, and the syncs fail a run and retry.
-3. **Stop the old Forgejo and dump** (Joscha or Sebastian): `systemctl stop forgejo`, then section 1
-   with `ROUND=final`. With Forgejo stopped, the dump, the `.backup` copy and `refs-final.txt` are
-   consistent; `refs-final.txt` is the baseline. Also ask for the counts the API checks compare,
-   read from the stopped database:
-   `"$SQLITE" /var/lib/forgejo/data/forgejo.db 'select count(*) from repository; select count(*) from user; select count(*) from pull_request; select max("index") from issue;'`.
-   Then deploy the fro-infra change that keeps it off (section 4). nginx there answers 502 from now
-   on.
-4. **Restore** on urd: section 2 with `ROUND=final`.
+3. **Stop the old Forgejo and dump**: `ssh root@git.taucetiproject.org systemctl stop forgejo`
+   (the freeze starts here), then section 1 with `ROUND=final`, uncapped, and the copy to urd
+   (with pre-seeding: the second `rsync` pass, and the dump script with `TAR=no`). With Forgejo
+   stopped, the tar, the `VACUUM INTO` copy, `refs-final.txt` and `counts-final.txt` are
+   consistent; `refs-final.txt` and `counts-final.txt` are the baseline. Then Joscha or Sebastian
+   deploy the fro-infra change that keeps it off (section 4). nginx there answers 502 from now on.
+4. **Restore** on urd: section 2 with `ROUND=final`: unpack, install, WAL mode, refs equal to
+   `refs-final.txt`, fsck, deleting the five empty objects, `doctor check`, start.
 5. **Check** through the tunnel: section 3 without the push, `$U` only. The server-side refs must
-   equal `refs-final.txt` and the counts must equal step 3's. Stop here and use section 6 if
-   anything differs.
-6. **Open urd**: set `SSH_CREATE_AUTHORIZED_KEYS_FILE = true` in `/etc/forgejo/app.ini`, run
+   equal `refs-final.txt` and the counts must equal `counts-final.txt`. Stop here and use
+   section 6 if anything differs.
+6. **Open urd**: first put the production settings back, or cron, mirrors and webhooks stay off in
+   production: `sudo cp -p /etc/forgejo/app.ini.pre-rehearsal /etc/forgejo/app.ini`, and
+   `sudo systemctl revert forgejo.service` if a runtime `IPAddressDeny` is still set (section 2).
+   Then set `SSH_CREATE_AUTHORIZED_KEYS_FILE = true` in `/etc/forgejo/app.ini`, run
    `$FJ admin regenerate keys` (section 2) and restart Forgejo; enable the public nginx server block
    (section 4) and `sudo nginx -t && sudo systemctl restart nginx`; David opens 80 and 443
    (`ufw allow 80/tcp`, `ufw allow 443/tcp`). With a DNS-01 certificate, check both addresses
@@ -359,18 +543,37 @@ for H in tauchonki chungus4 chungus5; do ssh $H cat .config/tauceti-fleet/host.j
    main synchronization brings Forgejo main to GitHub main, and the tauchonki mirror's next run
    succeeds (`systemctl --user is-failed tauceti-forgejo-mirror.service` on tauchonki).
 
-The freeze lasts from step 1 to step 9: about an hour, most of it the dump, copy and restore.
+Estimated times, from the rehearsal:
+
+| Step | Estimate | Notes |
+|---|---|---|
+| 1. Quiet our writers | 10 to 15 min | before Forgejo stops; GitHub work continues |
+| 3. Stop the old Forgejo | 1 min | the freeze starts |
+| 3. Final dump: tar uncapped, `VACUUM INTO`, refs, counts, sums | 5 to 8 min | 13 min in the rehearsal, capped and under load; with Forgejo stopped the disk is the limit |
+| 3. Copy to urd | 2 min | 119 s in the rehearsal |
+| 4. Restore | 6 min | about 5 min in the rehearsal, most of it fsck |
+| 5. Check through the tunnel | 5 to 10 min | |
+| 6. Open urd | 5 min | needs David present |
+| 7 and 8. DNS switch and outside checks | 5 to 10 min | TTL 60 s |
+| 9. Unfreeze, then watch the first Forgejo batches | 5 min | |
+
+The freeze, from stopping the old Forgejo to the unfreeze, is about 45 minutes, and about an hour
+counting step 1; announce a one-hour window. Copying, restoring and checking take about 20 of
+those minutes; the rest is coordination (David for the ports, Kim for DNS). Pre-seeding (section
+1) would cut the freeze to about 25 minutes.
 
 ## 6. Fallback
 
-Before step 6 (nothing can reach urd yet): Joscha or Sebastian start the old Forgejo again (and
-hold back the fro-infra change), and step 9 unfreezes. Nothing on urd has to be kept.
+Before step 6 (nothing can reach urd yet): if the fro-infra change that keeps the old Forgejo off
+is already deployed, Joscha or Sebastian revert it and deploy again, which brings the service back;
+otherwise start it (`ssh root@git.taucetiproject.org systemctl start forgejo`). Check that it
+answers (`curl -fsS https://git.taucetiproject.org/api/v1/version`), then step 9 unfreezes. Nothing on urd has to be kept.
 
 After step 6, urd may have taken writes, and the old host must not take any until they are
 reconciled:
 
 1. Fence urd first: `sudo systemctl stop nginx forgejo`, and ask David to close 80 and 443.
-2. Take a quiesced copy on urd: `sqlite3 .backup` of the database and the ref list of every
+2. Take a quiesced copy on urd: a `VACUUM INTO` copy of the database and the ref list of every
    repository, as in section 1.
 3. Kim decides how to carry writes back. Git refs can be pushed to the old host from urd's copy, but
    `forgejo_restore.py` only fills in missing refs (it leaves a ref that moved alone and replays no
@@ -386,12 +589,15 @@ possible.
 ## 7. After the move
 
 - The old host keeps `/var/lib/forgejo` for two weeks with Forgejo disabled (step 3), then
-  Joscha or Sebastian retire it.
+  Joscha or Sebastian retire it. Before Forgejo there is shut down for good, remove chungus2's line
+  from `/root/.ssh/authorized_keys` on `tauceti-git` (added by hand on 18 Dec 2026, outside
+  fro-infra).
 - Once that backup has been restored elsewhere, delete the dumps: `/home/kim/forgejo-move` on the
   old host, `/var/lib/forgejo-move` on urd.
-- Add a backup on urd (F17 has none): a daily `sqlite3 .backup` and `forgejo dump` to
-  `/var/lib/forgejo-backup` on the root disk, copied off the host, together with `/etc/forgejo`
-  (the dump does not hold urd's secret files). Test a restore from it on another machine before
+- Add a backup on urd (F17 has none): a daily `VACUUM INTO` copy of the database and a tar of
+  `custom/`, `data/` and `repositories/` as in section 1 to `/var/lib/forgejo-backup` on the root
+  disk, copied off the host, together with `/etc/forgejo` (the tar does not hold urd's secret
+  files). Test a restore from it on another machine before
   deleting the final dump.
 - Update [production-config.md](production-config.md): F1, F2 and F3 to urd and `/etc/forgejo/app.ini`,
   F19 and F20 to their live state, C12 to the new addresses.
