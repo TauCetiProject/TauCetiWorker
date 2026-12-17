@@ -225,7 +225,10 @@ def native(cwd, env, pool):
                 work = Path(tmp)
                 leases.enter_context(locked(pool, "helperstage-" + work.name))
                 shutil.copyfile(driver, work / "Main.lean")
-                subprocess.run(
+                # A host busy with many rounds' expansions can run `lean -c` past its deadline.
+                # It is one process that writes `Main.c` by rename, so `run_tool` may retry it.
+                run_tool(
+                    subprocess.run,
                     [str(prefix / "bin/lean"), "-c", "Main.c", "Main.lean"],
                     cwd=work,
                     env=clean,
@@ -233,6 +236,7 @@ def native(cwd, env, pool):
                     capture_output=True,
                     timeout=30,
                 )
+                # Not retried: `leanc` runs a C compiler that a timeout leaves running.
                 subprocess.run(
                     [
                         str(prefix / "bin/leanc"),
@@ -250,6 +254,8 @@ def native(cwd, env, pool):
                     timeout=30,
                 )
                 os.replace(work / "hash", target)  # Our helper binary; no build output.
+        except subprocess.TimeoutExpired:
+            raise  # A slow host, not a broken toolchain: the next round tries again.
         except (OSError, subprocess.SubprocessError):
             atomic_json(failed, dict(until=time.time() + 3600))
             raise
