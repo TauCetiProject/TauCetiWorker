@@ -7946,6 +7946,29 @@ class WorkerAudits(Fixture):
         )
         self.assertEqual(record["changed_lint"], {"skipped": "module_limit", "modules": 3})
 
+    def test_without_full_checks_an_unsealed_whole_library_lint_leaves_the_other_checks(self):
+        cfg = self.config()
+        self.findings("lint-prepare-fails", "")
+        self.findings("audit-findings", "duplicate-declarations: Foo is declared in both TauCeti.One and TauCeti.Two")
+        changed = ["TauCeti.One", "TauCeti.Three", "TauCeti.Two"]
+        with (
+            patch.object(repair_audit, "CHANGED_LINT_MODULE_LIMIT", 2),
+            patch.object(repair_audit, "changed_modules", return_value=changed),
+        ):
+            record = repair_audit.check(
+                self.content.clone,
+                repair.lake_env(cfg.root),
+                base=self.content.base,
+                tools_root=cfg.root / "tools",
+                logdir=cfg.root / "logs",
+                full=False,
+            )
+        self.assertEqual(record["status"], "failed", record)
+        self.assertEqual({d["kind"] for d in record["diagnostics"]}, {"audit"})
+        self.assertEqual(record["lint"], {"findings": 0, "skipped": "lint_inputs_unavailable", "scope": "none"})
+        self.assertIn("sealing the environment lint's inputs", record["lint_inputs_unavailable"])
+        self.assertFalse((self.stub_dir / "lint-runs.log").exists())
+
     def test_the_runtime_setting_restores_a_prepares_whole_library_checks(self):
         if type(self) is not WorkerAudits:
             self.skipTest("a clean streamed prepare is released without verification")

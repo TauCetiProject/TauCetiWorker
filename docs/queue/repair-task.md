@@ -783,7 +783,8 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    `CHANGED_LINT_MODULE_LIMIT` changed modules, which the changed-only lint cannot take, the
    whole-library lint runs in its place (decision 410 A: batch 1756, 2007 changed modules, otherwise got
    no environment lint at all and failed CI on 3 lint findings); a driver failure of that run, naming no
-   module, leaves the lint to CI (`lint.skipped` is `driver_failure`). The record's `full` is false and
+   module, leaves the lint to CI (`lint.skipped` is `driver_failure`), as does a failure to seal its
+   inputs (`lint_inputs_unavailable`), which leaves the other checks running. The record's `full` is false and
    `lint.scope` is `changed` (`full` over the limit, or `none`), so such a pass
    counts as the prepare's local verification (`local_verification.checks_passed`) but is no
    attestation. In 770 prepares to 16 Dec 2026 the whole-library lint and audit took about 15 minutes of

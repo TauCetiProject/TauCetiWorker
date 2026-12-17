@@ -1344,7 +1344,7 @@ def _check(
         # The environment lint's scope is the whole library with the whole-library checks or over the
         # limit; the audit's stays on ``full``.
         lint_full = full or module_limit_hit
-        environment_lint = lint_full or modules is not None
+        lint_skipped = "whole_library_checks_off"
         scope_file = None
         if modules is not None:
             scope_file = verifier / "lint-modules.txt"
@@ -1352,9 +1352,19 @@ def _check(
         # Sealed before any of this check's sandboxed commands run (TauCetiTools #377, as pr-build does).
         sealing_started = time.monotonic()
         # Without the whole-library lint only the changed-only lint's inputs are needed.
-        full_inputs = (
-            seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-full", None) if lint_full else None
-        )
+        full_inputs = None
+        if lint_full:
+            try:
+                full_inputs = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-full", None)
+            except Unavailable as error:
+                if full:
+                    raise
+                # Over the limit without the whole-library checks: keep the other checks and leave the lint
+                # to CI, as before decision 410 A, rather than make the whole check unavailable.
+                record["lint_inputs_unavailable"] = str(error)
+                lint_full = False
+                lint_skipped = "lint_inputs_unavailable"
+        environment_lint = lint_full or modules is not None
         changed_inputs = (
             seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-changed", scope_file)
             if scope_file is not None and (full_inputs is not None or not lint_full)
@@ -1592,7 +1602,7 @@ def _check(
         record[name] = {k: v for k, v in runs[name].items() if k != "output"} | {"findings": len(found[name])}
         record["diagnostics"] += found[name]
     if not environment_lint:
-        record["lint"] = {"findings": 0, "skipped": "whole_library_checks_off"}
+        record["lint"] = {"findings": 0, "skipped": lint_skipped}
     record["lint"]["scope"] = scope
     if lint_driver_failed:
         record["lint"]["skipped"] = "driver_failure"
