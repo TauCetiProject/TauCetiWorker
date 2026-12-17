@@ -570,6 +570,30 @@ class Canonical(unittest.TestCase):
             cache.hydrate(entry, other, "d" * 16, guard=canonical.Guard())
         self.assertFalse((other / "artifacts" / name).exists())
 
+    def test_a_link_source_that_changed_is_refused_even_after_a_rescan(self):
+        """The retry after a stale scan still compares against the first inspection."""
+
+        class Editing(canonical.Guard):
+            def link(self, source, before, target, **options):
+                if not edited:
+                    edited.append(1)
+                    source.write_bytes(b"rewritten after inspection")
+                return super().link(source, before, target, **options)
+
+        source = self.root / "payload.c"
+        for stale in (True, False):
+            edited = []
+            source.write_bytes(b"payload")
+            info = source.lstat()
+            writable = {(info.st_dev, info.st_ino)} if stale else set()
+            guard = Editing(writable=writable)
+            target = self.root / f"linked-{stale}" / "payload.c"
+            with self.assertRaises(cache.LinkDeferred):
+                cache.link(source, target, guard)
+            self.assertFalse(target.exists())
+            # Only a busy refusal rescans; a changed source is refused on the old scan.
+            self.assertEqual(guard._writable is not writable, stale)
+
     def expander(self, checkout):
         """`(expand, archive)`: `expand()` runs one CI expansion of an archive of `checkout`'s build."""
         payload = b"archive of " + checkout.name.encode()
