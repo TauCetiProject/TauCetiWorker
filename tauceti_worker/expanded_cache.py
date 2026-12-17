@@ -216,7 +216,10 @@ def native(cwd, env, pool):
                 work = Path(tmp)
                 leases.enter_context(locked(pool, "helperstage-" + work.name))
                 shutil.copyfile(driver, work / "Main.lean")
-                subprocess.run(
+                # `run_tool`: a host busy with many rounds' expansions can run these past their
+                # deadline, and a failure here disables expansion for this toolchain for an hour.
+                run_tool(
+                    subprocess.run,
                     [str(prefix / "bin/lean"), "-c", "Main.c", "Main.lean"],
                     cwd=work,
                     env=clean,
@@ -224,7 +227,8 @@ def native(cwd, env, pool):
                     capture_output=True,
                     timeout=30,
                 )
-                subprocess.run(
+                run_tool(
+                    subprocess.run,
                     [
                         str(prefix / "bin/leanc"),
                         "-O1",

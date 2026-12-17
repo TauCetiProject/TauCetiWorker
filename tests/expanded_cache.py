@@ -656,6 +656,29 @@ class Cache(unittest.TestCase):
             cache.run_tool(run, ["helper"], timeout=5)
         self.assertEqual(deadlines, [5, 10, 20])
 
+    def test_helper_build_survives_one_expired_deadline_during_expansion(self):
+        # A failed build disables expansion on this toolchain for an hour, so a busy host's slow
+        # compile is retried like the other helpers instead.
+        prefix = self.root / "toolchain"
+        (prefix / "bin").mkdir(parents=True)
+        (prefix / "bin/lean").write_bytes(b"lean")
+        calls = []
+
+        def run(command, *, cwd, timeout, **options):
+            calls.append((Path(command[0]).name, timeout))
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(command, timeout)
+            if Path(command[0]).name == "leanc":
+                (Path(cwd) / "hash").write_bytes(b"helper")
+
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        with patch.object(cache, "lean_prefix", return_value=prefix), patch.object(subprocess, "run", run):
+            program = cache.native(self.root, {}, self.pool)
+        self.assertEqual(calls, [("lean", 30), ("lean", 60), ("leanc", 30)])
+        self.assertEqual(program.read_bytes(), b"helper")
+        self.assertEqual(list((self.pool / "helpers").glob("*.failed.json")), [])
+
     def test_non_timeout_helper_failure_is_not_retried(self):
         calls = []
 
