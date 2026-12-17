@@ -653,7 +653,8 @@ for name, text in (
 # ``audit-driver`` prints the lines of ``$STUB_DIR/audit-findings`` once (the file is then renamed, as if the
 # agent's fix removed the duplicate) or of ``$STUB_DIR/audit-findings-always`` on every run, exiting 1 when
 # it printed any (with ``--duplicates-only`` it logs to ``duplicates-runs.log`` instead of ``audit-runs.log``); ``lint-env.sh`` records its scope (also appended to ``lint-runs.log``) and does the same with ``lint-findings``,
-# printing ``lint-driver-failure`` and failing on every changed-only run while that file exists. ``lint-style.sh``
+# printing ``lint-driver-failure`` and failing on every changed-only run while that file exists (and
+# ``lint-driver-failure-always`` on every run). ``lint-style.sh``
 # and ``lint-dot-notation.py`` print ``$STUB_DIR/style-findings`` and ``$STUB_DIR/dot-notation-findings``.
 # ``lint-env.sh`` also logs ``LINT_CHANGED_ONLY LINT_IMPORT_ALL`` to ``lint-import-all.log`` and, given
 # ``LINT_IMPORT_ALL=1``, prints the line the real script prints when it imports the whole library.
@@ -745,6 +746,7 @@ TOOLS_SCRIPTS = {
         'test -x "$LINT_DRIVER_EXE" || { echo "LINT-ENV: FAIL no driver"; exit 1; }\n'
         'if [ "${LINT_CHANGED_ONLY:-0}" = 1 ] && [ -f "$STUB_DIR/lint-driver-failure" ]; then '
         'cat "$STUB_DIR/lint-driver-failure"; exit 1; fi\n'
+        'if [ -f "$STUB_DIR/lint-driver-failure-always" ]; then cat "$STUB_DIR/lint-driver-failure-always"; exit 1; fi\n'
         'if [ -f "$STUB_DIR/lint-findings" ]; then cat "$STUB_DIR/lint-findings"; mv "$STUB_DIR/lint-findings" '
         '"$STUB_DIR/lint-findings.reported"; echo "LINT-ENV: FAIL"; exit 1; fi\n'
         'echo "LINT-ENV: PASS"\n'
@@ -7870,7 +7872,10 @@ class WorkerAudits(Fixture):
         self.assertEqual(notes["local_verification"], {"tip": outcome["tip"], "checks_passed": True})
         self.assertNotIn("attestation", notes)
 
-    def test_a_prepare_with_too_many_changed_modules_runs_no_environment_lint(self):
+    def test_a_prepare_with_too_many_changed_modules_runs_the_whole_library_lint(self):
+        """Decision 410 A: over `CHANGED_LINT_MODULE_LIMIT` a prepare runs the whole-library lint in place
+        of the changed-module lint it cannot run, rather than no environment lint at all (batch 1756). The
+        audit stays duplicates-only."""
         if type(self) is not WorkerAudits:
             self.skipTest("a clean streamed prepare is released without verification")
         self.service.tasks[1]["kind"] = "prepare"
@@ -7881,8 +7886,87 @@ class WorkerAudits(Fixture):
         [verification] = outcome["verification"]
         self.assertTrue(verification["ok"], verification)
         checks = verification["checks"]
-        self.assertEqual(checks["lint"], {"findings": 0, "skipped": "whole_library_checks_off", "scope": "none"})
+        self.assertIs(checks["full"], False)
+        self.assertEqual((checks["lint"]["scope"], checks["lint"]["findings"], checks["lint"]["rc"]), ("full", 0, 0))
         self.assertEqual(checks["changed_lint"], {"skipped": "module_limit", "modules": 3})
+        self.assertNotIn("docscan", checks)
+        self.assertIs(checks["lint_inputs_sealed"], True)
+        # One environment lint, over the whole library from sealed inputs.
+        self.assertEqual(
+            (self.stub_dir / "lint-runs.log").read_text().splitlines(),
+            ["0 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two"],
+        )
+        self.assertEqual((self.stub_dir / "lint-sealed.log").read_text().split(), ["sealed"])
+        # The audit driver still ran only its duplicate check, beside the early lint and in the checks.
+        self.assertFalse((self.stub_dir / "audit-runs.log").exists())
+        self.assertEqual(len((self.stub_dir / "duplicates-runs.log").read_text().splitlines()), 2)
+
+    def test_without_full_checks_over_the_module_limit_the_whole_library_lint_reports(self):
+        cfg = self.config()
+        self.findings("lint-findings", "LINT-ENV: NEW finding TauCeti.Two unusedArguments foo")
+        changed = ["TauCeti.One", "TauCeti.Three", "TauCeti.Two"]
+        with (
+            patch.object(repair_audit, "CHANGED_LINT_MODULE_LIMIT", 2),
+            patch.object(repair_audit, "changed_modules", return_value=changed),
+        ):
+            record = repair_audit.check(
+                self.content.clone,
+                repair.lake_env(cfg.root),
+                base=self.content.base,
+                tools_root=cfg.root / "tools",
+                logdir=cfg.root / "logs",
+                full=False,
+            )
+        self.assertEqual(record["status"], "failed", record)
+        self.assertEqual((record["lint"]["scope"], record["lint"]["findings"]), ("full", 1))
+        self.assertEqual({d["kind"] for d in record["diagnostics"]}, {"lint"})
+        self.assertEqual(record["changed_lint"], {"skipped": "module_limit", "modules": 3})
+        self.assertEqual(len((self.stub_dir / "lint-runs.log").read_text().splitlines()), 1)
+
+    def test_without_full_checks_a_whole_library_lint_driver_failure_is_left_to_ci(self):
+        cfg = self.config()
+        self.findings("lint-driver-failure-always", "LINT-ENV: FAIL \u2014 driver failure: report parsing failed")
+        changed = ["TauCeti.One", "TauCeti.Three", "TauCeti.Two"]
+        with (
+            patch.object(repair_audit, "CHANGED_LINT_MODULE_LIMIT", 2),
+            patch.object(repair_audit, "changed_modules", return_value=changed),
+        ):
+            record = repair_audit.check(
+                self.content.clone,
+                repair.lake_env(cfg.root),
+                base=self.content.base,
+                tools_root=cfg.root / "tools",
+                logdir=cfg.root / "logs",
+                full=False,
+            )
+        self.assertEqual(record["status"], "passed", record)
+        self.assertEqual(
+            (record["lint"]["scope"], record["lint"]["findings"], record["lint"]["skipped"]),
+            ("none", 0, "driver_failure"),
+        )
+        self.assertEqual(record["changed_lint"], {"skipped": "module_limit", "modules": 3})
+
+    def test_without_full_checks_an_unsealed_whole_library_lint_leaves_the_other_checks(self):
+        cfg = self.config()
+        self.findings("lint-prepare-fails", "")
+        self.findings("audit-findings", "duplicate-declarations: Foo is declared in both TauCeti.One and TauCeti.Two")
+        changed = ["TauCeti.One", "TauCeti.Three", "TauCeti.Two"]
+        with (
+            patch.object(repair_audit, "CHANGED_LINT_MODULE_LIMIT", 2),
+            patch.object(repair_audit, "changed_modules", return_value=changed),
+        ):
+            record = repair_audit.check(
+                self.content.clone,
+                repair.lake_env(cfg.root),
+                base=self.content.base,
+                tools_root=cfg.root / "tools",
+                logdir=cfg.root / "logs",
+                full=False,
+            )
+        self.assertEqual(record["status"], "failed", record)
+        self.assertEqual({d["kind"] for d in record["diagnostics"]}, {"audit"})
+        self.assertEqual(record["lint"], {"findings": 0, "skipped": "lint_inputs_unavailable", "scope": "none"})
+        self.assertIn("sealing the environment lint's inputs", record["lint_inputs_unavailable"])
         self.assertFalse((self.stub_dir / "lint-runs.log").exists())
 
     def test_the_runtime_setting_restores_a_prepares_whole_library_checks(self):

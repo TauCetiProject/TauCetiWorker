@@ -1271,10 +1271,11 @@ def check(
     the modules changed since ``base`` first and the whole library once nothing else is found, so
     ``lint.scope`` is ``changed`` only on a failed round. Without ``full`` (a ``prepare`` task, decision
     395 C) the whole-library steps are left to the head's CI: the audit driver runs only its
-    whole-library duplicate-declaration check (``--duplicates-only``), the environment lint only over
-    the changed modules (none when there are too many for the changed-only driver), and neither the
-    whole-library lint nor its docstring scan runs; the record's ``full`` is false and ``lint.scope``
-    is never ``full``. ``status`` is ``passed``, ``failed``
+    whole-library duplicate-declaration check (``--duplicates-only``) and the environment lint only over
+    the changed modules, with no whole-library lint or docstring scan after it; the record's ``full`` is
+    false. With more changed modules than the changed-only driver takes (`CHANGED_LINT_MODULE_LIMIT`),
+    the whole-library lint runs in its place, ``full`` or not (decision 410 A), and ``lint.scope`` is
+    ``full``. ``status`` is ``passed``, ``failed``
     (``diagnostics`` lists every check's findings in the controller's shape) or ``unavailable``
     (``reason``). ``cancel``, an event, ends a wait for the host-wide heavy-check lock (`heavy_lock`),
     or stops the running checks, with ``unavailable`` and ``cancelled`` set: the task is stopped or its
@@ -1334,26 +1335,42 @@ def _check(
             modules = changed_modules(worktree, base)
         except (Unavailable, OSError, subprocess.SubprocessError):
             modules = None
-        if modules is not None and len(modules) > CHANGED_LINT_MODULE_LIMIT:
-            # Too many for the changed-only driver: the whole-library lint (CI's own scope) covers them.
+        module_limit_hit = modules is not None and len(modules) > CHANGED_LINT_MODULE_LIMIT
+        if module_limit_hit:
+            # Too many for the changed-only driver: the whole-library lint (CI's own scope) covers them,
+            # in a prepare too (decision 410 A), which otherwise would run no environment lint at all.
             record["changed_lint"] = {"skipped": "module_limit", "modules": len(modules)}
             modules = None
-        # Without the whole-library checks and with no changed-only scope, no environment lint runs here.
-        environment_lint = full or modules is not None
+        # The environment lint's scope is the whole library with the whole-library checks or over the
+        # limit; the audit's stays on ``full``.
+        lint_full = full or module_limit_hit
+        lint_skipped = "whole_library_checks_off"
         scope_file = None
         if modules is not None:
             scope_file = verifier / "lint-modules.txt"
             scope_file.write_text("".join(m + "\n" for m in modules))
         # Sealed before any of this check's sandboxed commands run (TauCetiTools #377, as pr-build does).
         sealing_started = time.monotonic()
-        # Without the whole-library checks only the changed-only lint's inputs are needed.
-        full_inputs = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-full", None) if full else None
+        # Without the whole-library lint only the changed-only lint's inputs are needed.
+        full_inputs = None
+        if lint_full:
+            try:
+                full_inputs = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-full", None)
+            except Unavailable as error:
+                if full:
+                    raise
+                # Over the limit without the whole-library checks: keep the other checks and leave the lint
+                # to CI, as before decision 410 A, rather than make the whole check unavailable.
+                record["lint_inputs_unavailable"] = str(error)
+                lint_full = False
+                lint_skipped = "lint_inputs_unavailable"
+        environment_lint = lint_full or modules is not None
         changed_inputs = (
             seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-changed", scope_file)
-            if scope_file is not None and (full_inputs is not None or not full)
+            if scope_file is not None and (full_inputs is not None or not lint_full)
             else None
         )
-        record["lint_inputs_sealed"] = (full_inputs if full else changed_inputs) is not None
+        record["lint_inputs_sealed"] = (full_inputs if lint_full else changed_inputs) is not None
         record["lint_inputs_seconds"] = round(time.monotonic() - sealing_started, 3)
         drivers_started = time.monotonic()
         pristine = pristine_driver_root(worktree, tools_root, ref, env)
@@ -1456,6 +1473,7 @@ def _check(
         docscan_dir = verifier / DOCSCAN_DIR
         docscan_dir.mkdir()
     docscan_reused = False
+    lint_driver_failed = False
     # The audit and the lints together, then the whole-library lint: one worker on the host at a time.
     try:
         with heavy_lock(env, record, logdir, cancel, priority=priority) as held:
@@ -1505,14 +1523,17 @@ def _check(
             found = {name: findings_of(kind, log.removesuffix(".log"), runs[name]) for name, kind, _, _, log, _ in jobs}
             if "docscan" in runs:
                 found["docscan"] = findings_of("lint", "lint-env", runs["docscan"])
-            scope = "full" if full else "changed" if environment_lint else "none"
+            scope = "full" if lint_full else "changed" if environment_lint else "none"
             if not full and environment_lint and driver_failure(runs["lint"], found["lint"]):
-                # Without the whole-library lint to take its place, a changed-only run that failed in its
-                # own driver, naming no module, leaves the lint to CI: nothing here for a repair to fix.
-                record["changed_lint"] = {k: v for k, v in runs["lint"].items() if k != "output"} | {
-                    "modules": len(modules or []),
-                    "skipped": "driver_failure",
-                }
+                # Without the whole-library checks, a lint run that failed in its own driver, naming no
+                # module, leaves the lint to CI: nothing here for a repair to fix.
+                if module_limit_hit:
+                    lint_driver_failed = True
+                else:
+                    record["changed_lint"] = {k: v for k, v in runs["lint"].items() if k != "output"} | {
+                        "modules": len(modules or []),
+                        "skipped": "driver_failure",
+                    }
                 found["lint"] = []
                 scope = "none"
             if modules is not None and full:
@@ -1581,8 +1602,10 @@ def _check(
         record[name] = {k: v for k, v in runs[name].items() if k != "output"} | {"findings": len(found[name])}
         record["diagnostics"] += found[name]
     if not environment_lint:
-        record["lint"] = {"findings": 0, "skipped": "whole_library_checks_off"}
+        record["lint"] = {"findings": 0, "skipped": lint_skipped}
     record["lint"]["scope"] = scope
+    if lint_driver_failed:
+        record["lint"]["skipped"] = "driver_failure"
     if "docscan" in runs:
         record["lint"]["docscan_reused"] = docscan_reused
     # The scripts, scope files, sealed lint inputs and drivers lived outside the worktree and were mounted
