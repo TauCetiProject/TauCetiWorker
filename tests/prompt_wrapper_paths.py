@@ -94,8 +94,23 @@ CALL_SITES = {
         UMBRELLA="",
         TARGET_LIST="",
         BIN="/bin",
+        PARKING="",
         **VERIFY,
         **QUALITY,
+    ),
+    "roadmap-resume.md": dict(
+        FOCUS="CFSGStatement",
+        TARGET_ID="big-cell-multiplication",
+        BRANCH="roadmap/big-cell-worker5",
+        ORIGINAL="c" * 40,
+        BLOCKED_BY="TauCeti/Algebra/Lie/FullCartan.lean",
+        BODY_FILE="/state/roadmap-parking/parked/1/body.md",
+        CLAIMED="none",
+        AGENT="Claude Code",
+        FORK="alice",
+        RUBRICS="/opt/rubrics/rubrics.md",
+        BIN="/bin",
+        **VERIFY,
     ),
 }
 NO_WRAPPER = {"overlap-scan.md", "pr-outcome.md", "local-verification.md"}
