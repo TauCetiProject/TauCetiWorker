@@ -419,12 +419,12 @@ cutover. Stop urd's Forgejo again (`sudo systemctl stop nginx forgejo`) if it is
   `make TAGS="bindata timetzdata sqlite sqlite_unlock_notify" backend` and the Go version its
   `go.mod` names (1.26.11), installed as `/usr/local/bin/forgejo-17.0.2-tauceti` with the
   `forgejo` link pointing to it and the official `forgejo-17.0.2` beside it for rollback (F19).
-  For a later move or upgrade, build the same way from the signed source of the chosen version,
-  install it as `/usr/local/bin/forgejo-<version>` and move the `forgejo` link to it. A minor
-  version starts on an older 17.0.x database without manual steps, but rerun section 3 with the
-  chosen binary on the rehearsal copy, including a browser GitHub sign-in if possible, before the
-  cutover. With the rehearsal copy still in place this needs no new dump and takes about 10
-  minutes.
+  17.0.3 (10 Dec 2026) has security fixes; upgrading to it is a separate decision. For a later
+  move, build the same way from the signed source of the chosen version, install it as
+  `/usr/local/bin/forgejo-<version>` and move the `forgejo` link to it. A minor version starts on
+  an older 17.0.x database without manual steps, but rerun section 3 with the chosen binary on
+  the move's rehearsal copy (before it goes public), including a browser GitHub sign-in if
+  possible, before the cutover.
 - **DNS TTL.** A day ahead, Kim sets the `git.` A and AAAA records' TTL to 60 s (they are DNS-only,
   not proxied).
 - **TLS.** Prefer DNS-01, which gets the certificate before the cutover with no open port: Kim
@@ -603,11 +603,12 @@ possible.
   disk, copied off the host, together with `/etc/forgejo` (the tar does not hold urd's secret
   files). Test a restore from it on another machine before
   deleting the final dump.
-- Settings that live outside the dump and `app.ini`, so the new host lacks them until set by hand
-  (both were missed on 18 Dec 2026 and set later that day):
+- Settings to check on the new host by hand, since `app.ini` does not hold them (both were missing
+  after 18 Dec 2026 and set later that day):
   - `receive.autogc false` on TauCetiProject/TauCeti (decision 308, F3):
     `sudo -u git git -C /var/lib/forgejo/repositories/taucetiproject/tauceti.git config receive.autogc false`.
-    The dump copies the old repository's `config`, which never had it, so set it and read it back.
+    The dump copies the repository's `config` from the old host, which never had it set; read it
+    back after the restore and set it if it is not `false`.
   - The weekly `forgejo-sqlite-analyze.timer` (F1): Forgejo never runs `ANALYZE` itself, so
     without it the query planner statistics go stale. Install the service and timer F1 describes,
     `sudo systemctl daemon-reload && sudo systemctl enable --now forgejo-sqlite-analyze.timer`,
