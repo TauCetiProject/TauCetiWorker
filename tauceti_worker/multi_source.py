@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import json
 import random
 
 from tauceti_tools.forge import ForgeError
@@ -123,18 +124,37 @@ def enrich_targets(worker, observation):
     lagging = [pr for pr in observation.open_prs if (pr.number, pr.head_oid) not in bodies]
     observation.target_inventory_available = available and not lagging
     # The survey and the cached inventory are two snapshots, so a push between them leaves a PR's
-    # body listed only at its other head. That body is still this PR's own and names the targets it
-    # holds; authoring treats those targets as held, while dedup and priority ordering keep
-    # requiring the exact head. A PR the inventory does not list at all may hold any target.
+    # body listed only at its other head. Authoring may treat the targets that body names as the
+    # PR's own when the survey's own focuses for the head it saw (read from the current body's
+    # markers) name no area that body lacks; dedup and priority ordering keep requiring the exact
+    # head. A PR the inventory does not list, or lists with other focuses, may hold any target.
     latest = {
-        row["number"]: row["body"]
+        row["number"]: (row["headRefOid"], work_target_keys(row["body"]))
         for row in rows or []
-        if isinstance(row, dict) and isinstance(row.get("body"), str) and type(row.get("number")) is int
+        if isinstance(row, dict)
+        and isinstance(row.get("body"), str)
+        and type(row.get("number")) is int
+        and isinstance(row.get("headRefOid"), str)
+        and row["headRefOid"]
     }
-    unlisted = [pr.number for pr in lagging if pr.number not in latest]
+
+    def accounted(pr):
+        if pr.number not in latest:
+            return False
+        listed = {json.loads(key)[0] for key in latest[pr.number][1]}
+        return set(pr.target_focuses) <= listed
+
+    unlisted = [pr.number for pr in lagging if not accounted(pr)]
     observation.target_authoring_available = available and not unlisted
+    # Every listed PR the survey did not see at that head holds its listed targets for authoring,
+    # including one opened after the survey's snapshot.
+    surveyed = {(pr.number, pr.head_oid) for pr in observation.open_prs}
     observation.lagging_targets = (
-        [(pr.number, pr.head_oid, work_target_keys(latest[pr.number])) for pr in lagging]
+        [
+            (number, head, targets)
+            for number, (head, targets) in sorted(latest.items())
+            if (number, head) not in surveyed
+        ]
         if observation.target_authoring_available
         else []
     )
@@ -144,7 +164,7 @@ def enrich_targets(worker, observation):
         )
     elif unlisted:
         observation.errors.append(
-            "GitHub target-marker inventory lacks "
+            "GitHub target-marker inventory lacks the current markers of "
             + ", ".join(f"#{number}" for number in sorted(unlisted))
             + "; new authoring waits for complete target coverage"
         )

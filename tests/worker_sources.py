@@ -2632,6 +2632,7 @@ ci="one/project"
                 [
                     {"number": 1, "headRefOid": "b" * 40, "body": body},
                     {"number": 3, "headRefOid": "c" * 40, "body": ""},
+                    {"number": 5, "headRefOid": "e" * 40, "body": body.replace("one-target", "opened-since")},
                 ],
             ),
         ):
@@ -2639,7 +2640,11 @@ ci="one/project"
         github = observations[0][2]
         self.assertFalse(github.target_inventory_available, "exact-head coverage is still incomplete")
         self.assertTrue(github.target_authoring_available)
-        self.assertEqual(github.lagging_targets, [(1, "a" * 40, ('["Algebra","one-target"]',))])
+        # A PR opened after the survey's snapshot holds its targets too.
+        self.assertEqual(
+            github.lagging_targets,
+            [(1, "b" * 40, ('["Algebra","one-target"]',)), (5, "e" * 40, ('["Algebra","opened-since"]',))],
+        )
         self.assertEqual(github.errors, [])
         self.assertIn("#1 at another head", github.target_inventory_note)
         # Dedup still needs the exact head: the other head's body names neither targets nor origin.
@@ -2665,8 +2670,36 @@ ci="one/project"
         self.assertFalse(github.target_authoring_available)
         self.assertEqual(github.lagging_targets, [])
         self.assertEqual(
-            github.errors, ["GitHub target-marker inventory lacks #4; new authoring waits for complete target coverage"]
+            github.errors,
+            [
+                "GitHub target-marker inventory lacks the current markers of #4; new authoring waits for complete target coverage"
+            ],
         )
+        # A listed body whose markers name fewer areas than the survey saw at the current head, or a
+        # row without a head, is no account of the PR's targets.
+        moved = '<!--tauceti-target:v1 {"focus":"Algebra","id":"one-target"}-->'
+        for row in (
+            {"number": 1, "headRefOid": "b" * 40, "body": moved},
+            {"number": 1, "body": moved},
+        ):
+            observations = self.observations(
+                [PRInfo.from_json({"number": 1, "headRefOid": "a" * 40, "target_focuses": ["Algebra", "Geometry"]})],
+                [],
+            )
+            if "headRefOid" not in row:
+                observations[0][2].open_prs[0] = PRInfo.from_json({"number": 1, "headRefOid": "a" * 40})
+            with patch("tauceti_worker.github_state.read", return_value=(True, [row])):
+                enrich_targets(observations[0][1], observations[0][2])
+            self.assertFalse(observations[0][2].target_authoring_available, row)
+        observations = self.observations(
+            [PRInfo.from_json({"number": 1, "headRefOid": "a" * 40, "target_focuses": ["Algebra"]})], []
+        )
+        with patch(
+            "tauceti_worker.github_state.read",
+            return_value=(True, [{"number": 1, "headRefOid": "b" * 40, "body": moved}]),
+        ):
+            enrich_targets(observations[0][1], observations[0][2])
+        self.assertTrue(observations[0][2].target_authoring_available)
         observations = self.observations([PRInfo.from_json({"number": 1, "headRefOid": "a" * 40})], [])
         with patch("tauceti_worker.github_state.read", return_value=(False, None)):
             enrich_targets(observations[0][1], observations[0][2])
