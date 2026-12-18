@@ -120,12 +120,39 @@ def enrich_targets(worker, observation):
         and type(row.get("number")) is int
         and isinstance(row.get("headRefOid"), str)
     }
-    observation.target_inventory_available = available and all(
-        (pr.number, pr.head_oid) in bodies for pr in observation.open_prs
+    lagging = [pr for pr in observation.open_prs if (pr.number, pr.head_oid) not in bodies]
+    observation.target_inventory_available = available and not lagging
+    # The survey and the cached inventory are two snapshots, so a push between them leaves a PR's
+    # body listed only at its other head. That body is still this PR's own and names the targets it
+    # holds; authoring treats those targets as held, while dedup and priority ordering keep
+    # requiring the exact head. A PR the inventory does not list at all may hold any target.
+    latest = {
+        row["number"]: row["body"]
+        for row in rows or []
+        if isinstance(row, dict) and isinstance(row.get("body"), str) and type(row.get("number")) is int
+    }
+    unlisted = [pr.number for pr in lagging if pr.number not in latest]
+    observation.target_authoring_available = available and not unlisted
+    observation.lagging_targets = (
+        [(pr.number, pr.head_oid, work_target_keys(latest[pr.number])) for pr in lagging]
+        if observation.target_authoring_available
+        else []
     )
-    if not observation.target_inventory_available:
+    if not available:
         observation.errors.append(
             "GitHub target-marker inventory unavailable; new authoring waits for complete target coverage"
+        )
+    elif unlisted:
+        observation.errors.append(
+            "GitHub target-marker inventory lacks "
+            + ", ".join(f"#{number}" for number in sorted(unlisted))
+            + "; new authoring waits for complete target coverage"
+        )
+    elif lagging:
+        observation.target_inventory_note = (
+            "GitHub target-marker inventory lists "
+            + ", ".join(f"#{pr.number}" for pr in sorted(lagging, key=lambda pr: pr.number))
+            + " at another head; authoring treats the targets those bodies name as held"
         )
     observation.open_prs = [
         dataclasses.replace(
@@ -276,6 +303,8 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
                 )
             for error in result.errors:
                 log(error)
+            if note := getattr(result, "target_inventory_note", None):
+                log(note)
     healthy = [
         (name, worker, result)
         for name, worker, result in observations
@@ -393,7 +422,9 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
                     continue
             choices.append((tier, name, worker, publishable, tier_stages, False, False))
     complete = all(
-        not value.github_failed and not value.dependency_wait and getattr(value, "target_inventory_available", True)
+        not value.github_failed
+        and not value.dependency_wait
+        and getattr(value, "target_authoring_available", getattr(value, "target_inventory_available", True))
         for _, _, value in observations
     )
     execution_failed = set()
@@ -449,6 +480,11 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
         for name, _, result in healthy
         for pr in result.open_prs
         if pr.work_targets
+    ] + [
+        {"source": name, "pr": number, "head": head, "targets": targets}
+        for name, _, result in healthy
+        for number, head, targets in getattr(result, "lagging_targets", ())
+        if targets
     ]
     authored = sum(count for count in account.values() if count is not None)
     # An account count unknown on any project forge never reads as room to author.

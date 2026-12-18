@@ -2612,6 +2612,104 @@ ci="one/project"
         self.assertFalse(observations[0][2].target_inventory_available)
         self.assertFalse(observations[0][2].open_prs[0].origin_pr)
 
+    def test_a_body_listed_at_another_head_holds_its_targets_for_authoring(self):
+        # The survey and the cached inventory are two snapshots; a push between them must not stop
+        # every round's authoring, but the lagging PR's listed targets stay held.
+        from tauceti_worker.multi_source import enrich_targets
+
+        body = '<!--tauceti-target:v1 {"focus":"Algebra","id":"one-target"}-->\nOrigin-PR: https://git.example.org/one/project/pulls/2'
+        observations = self.observations(
+            [
+                PRInfo.from_json({"number": 1, "headRefOid": "a" * 40}),
+                PRInfo.from_json({"number": 3, "headRefOid": "c" * 40}),
+            ],
+            [],
+        )
+        with patch(
+            "tauceti_worker.github_state.read",
+            return_value=(
+                True,
+                [
+                    {"number": 1, "headRefOid": "b" * 40, "body": body},
+                    {"number": 3, "headRefOid": "c" * 40, "body": ""},
+                ],
+            ),
+        ):
+            enrich_targets(observations[0][1], observations[0][2])
+        github = observations[0][2]
+        self.assertFalse(github.target_inventory_available, "exact-head coverage is still incomplete")
+        self.assertTrue(github.target_authoring_available)
+        self.assertEqual(github.lagging_targets, [(1, "a" * 40, ('["Algebra","one-target"]',))])
+        self.assertEqual(github.errors, [])
+        self.assertIn("#1 at another head", github.target_inventory_note)
+        # Dedup still needs the exact head: the other head's body names neither targets nor origin.
+        self.assertEqual(github.open_prs[0].work_targets, ())
+        self.assertFalse(github.open_prs[0].origin_pr)
+
+    def test_a_pr_missing_from_the_marker_inventory_still_stops_authoring(self):
+        from tauceti_worker.multi_source import enrich_targets
+
+        observations = self.observations(
+            [
+                PRInfo.from_json({"number": 1, "headRefOid": "a" * 40}),
+                PRInfo.from_json({"number": 4, "headRefOid": "d" * 40}),
+            ],
+            [],
+        )
+        with patch(
+            "tauceti_worker.github_state.read",
+            return_value=(True, [{"number": 1, "headRefOid": "b" * 40, "body": ""}]),
+        ):
+            enrich_targets(observations[0][1], observations[0][2])
+        github = observations[0][2]
+        self.assertFalse(github.target_authoring_available)
+        self.assertEqual(github.lagging_targets, [])
+        self.assertEqual(
+            github.errors, ["GitHub target-marker inventory lacks #4; new authoring waits for complete target coverage"]
+        )
+        observations = self.observations([PRInfo.from_json({"number": 1, "headRefOid": "a" * 40})], [])
+        with patch("tauceti_worker.github_state.read", return_value=(False, None)):
+            enrich_targets(observations[0][1], observations[0][2])
+        self.assertFalse(observations[0][2].target_authoring_available)
+        self.assertIn("inventory unavailable", observations[0][2].errors[0])
+
+    def test_authoring_proceeds_past_a_lagging_head_and_avoids_its_targets(self):
+        from tauceti_worker.config import ClaimCollision
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import NoEligibleWork, RoundOpts
+
+        target = '["Algebra","one-target"]'
+        worker = SimpleNamespace(cfg=self.cfg, gh=self.source)
+        options = RoundOpts(only=["roadmap"], agent="auto", work_model="auto", sandbox_host=True, dry_run=False)
+        for authoring in (True, False):
+            github = Survey("test")
+            github.open_prs = [PRInfo.from_json({"number": 1, "headRefOid": "a" * 40})]
+            github.target_inventory_available = False
+            github.target_authoring_available = authoring
+            github.lagging_targets = [(1, "a" * 40, (target,))] if authoring else []
+            observations = [
+                ("github", SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project")), github),
+                ("forgejo", worker, Survey("test")),
+            ]
+            with (
+                patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": "forgejo"}),
+                patch("tauceti_worker.multi_source.collect", return_value=observations),
+                patch("tauceti_worker.account_pressure.count_account", return_value={"github": 0, "forgejo": 0}),
+                patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+                patch("tauceti_worker.work_units.run_round", return_value=0) as execute,
+            ):
+                if authoring:
+                    self.assertEqual(run_round(None, options, use_fleet_focus=False), 0)
+                    self.assertEqual(execute.call_args.args[1].only, ["roadmap"])
+                    self.assertEqual(
+                        worker.cross_source_targets,
+                        [{"source": "github", "pr": 1, "head": "a" * 40, "targets": (target,)}],
+                    )
+                else:
+                    with self.assertRaises((ClaimCollision, NoEligibleWork)):
+                        run_round(None, options, use_fleet_focus=False)
+                    execute.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
