@@ -137,6 +137,7 @@ RUN_STDLIB=(
   fork_authoring.py
   fleet_capacity.py
   forge_inventory.py
+  forgejo_backup.py
   forgejo_mirror.py
   forgejo_restore.py
   forge_contracts.py
