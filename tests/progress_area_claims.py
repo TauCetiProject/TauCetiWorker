@@ -4,11 +4,14 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -27,22 +30,41 @@ def plan_for(area):
 
 
 class Scripted:
-    """claim.sh with its verdicts scripted: `calls` is every (subcommand, key)."""
+    """claim.sh with its verdicts scripted: `calls` is every (subcommand, key), `details` the
+    CLAIM_DETAIL each was given."""
 
     def __init__(self, verdicts=None, listing=""):
-        self.verdicts, self.listing, self.calls = dict(verdicts or {}), listing, []
+        self.verdicts, self.listing, self.calls, self.details = dict(verdicts or {}), listing, [], []
 
     def __call__(self, argv, **kwargs):
         sub, key = argv[1], argv[2] if len(argv) > 2 else ""
         if argv[0] != wu.CLAIM_SH:
             return subprocess.CompletedProcess(argv, 0)  # the roadmap clone's fetch
         self.calls.append((sub, key))
+        self.details.append(kwargs["env"].get("CLAIM_DETAIL"))
         if sub == "list":
-            return subprocess.CompletedProcess(argv, 0, self.listing, "")
+            return subprocess.CompletedProcess(argv, self.verdicts.get("list", 0), self.listing, "")
         verdict = self.verdicts.get((sub, key), 0)
         if isinstance(verdict, list):  # one verdict per call, then 0
             verdict = verdict.pop(0) if verdict else 0
         return subprocess.CompletedProcess(argv, verdict)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    with contextlib.suppress(OSError):  # a zombie is dead, whoever reaps it
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    return True
+
+
+@contextlib.contextmanager
+def scripted(script):
+    """`script` answers claim.sh, and the roadmap clone's fetch."""
+    with patch.object(wu.subprocess, "run", side_effect=script), patch.object(wu, "_claim_call", side_effect=script):
+        yield
 
 
 class ExchangeTests(unittest.TestCase):
@@ -53,12 +75,11 @@ class ExchangeTests(unittest.TestCase):
 
     def choosing(self, **kwargs):
         script = Scripted(**kwargs)
-        run = patch.object(wu.subprocess, "run", side_effect=script)
-        run.start()
-        self.addCleanup(run.stop)
+        self.enterContext(scripted(script))
         claim = wu._ProgressClaim()
         self.assertEqual(claim.acquire("progress"), 0)
         script.calls.clear()
+        script.details.clear()
         return claim, script
 
     def test_the_roadmaps_lease_is_taken_before_progress_is_released(self):
@@ -110,7 +131,11 @@ class ExchangeTests(unittest.TestCase):
             claim.narrow("Alpha")
             return 7
 
-        with patch.object(wu.subprocess, "run", side_effect=script), patch.object(wu, "_do_progress_inner", inner):
+        with (
+            scripted(script),
+            patch.object(wu, "_do_progress_inner", inner),
+            patch.object(wu, "me", return_value="author"),
+        ):
             self.assertEqual(wu._do_progress_claimed(None, None), 7)
         self.assertEqual(
             script.calls,
@@ -121,6 +146,153 @@ class ExchangeTests(unittest.TestCase):
                 ("release", "progress-report/Alpha"),
             ],
         )
+
+    def test_the_rounds_leases_name_its_account(self):
+        self.assertTrue(wu._ProgressClaim("Author").env["TAUCETI_WORKER_ID"].endswith("@author"))
+        self.assertNotIn("@", wu._ProgressClaim().env["TAUCETI_WORKER_ID"])
+
+    def test_each_report_lease_names_the_report_it_is_for(self):
+        claim, script = self.choosing()
+        alpha = "progress/ccccccc-bbbbbbb/Alpha"
+        self.assertEqual(wu._progress_report_branch(plan_for("Alpha")), alpha)
+        self.assertIsNone(wu._progress_report_branch({"roadmap": "Alpha"}))
+        self.assertTrue(wu._progress_narrow_claim(claim, "Alpha", alpha))
+        claim.renew()
+        self.assertTrue(wu._progress_narrow_claim(claim, "Alpha", "progress/bbbbbbb-ddddddd/Alpha"))  # a replan
+        claim.narrow("Beta")
+        claim.release()
+        self.assertEqual(
+            list(zip(script.calls, script.details, strict=True)),
+            [
+                (("acquire", "progress-report/Alpha"), alpha),
+                (("release", "progress"), None),
+                (("renew", "progress-report/Alpha"), alpha),
+                (("renew", "progress-report/Alpha"), "progress/bbbbbbb-ddddddd/Alpha"),
+                (("acquire", "progress-report/Beta"), None),
+                (("release", "progress-report/Alpha"), "progress/bbbbbbb-ddddddd/Alpha"),
+                (("release", "progress-report/Beta"), None),
+            ],
+        )
+        self.assertEqual((claim.held, claim.reports), ([], {}))
+
+    def test_reports_being_written_by_this_account(self):
+        live, old = 2**40, 5
+        listing = "".join(
+            f"{key}\t{json.dumps({'owner': owner, 'expires_at': expires, **extra})}\n"
+            for key, owner, expires, extra in (
+                ("progress-report/Alpha", "worker1.1@author", live, {"detail": "progress/a-b/Alpha"}),
+                ("progress-report/Beta", "worker1.2@author", old, {}),
+                ("progress-report/Gamma", "worker1.3@peer", live, {}),
+                ("progress-report/Delta", "worker1.4", live, {}),
+                ("progress-report/Mine", "worker1.5@author", live, {}),
+                ("progress-report/Zeta", "worker1.6@author", live, {"detail": ["not", "a", "branch"]}),
+                ("branch/7", "worker1.7@author", live, {}),
+            )
+        )
+        script = Scripted(listing=listing)
+        with scripted(script):
+            claim = wu._ProgressClaim("author")
+            claim.held.append("progress-report/Mine")
+            self.assertEqual(claim.written_by_account(), {"Alpha": "progress/a-b/Alpha", "Zeta": None})
+            self.assertEqual(claim.written_elsewhere(), ["Alpha", "Delta", "Gamma", "Zeta"])
+            self.assertIsNone(wu._ProgressClaim().written_by_account(), "a round without an account")
+            script.listing += "progress-report/Epsilon\t\n"  # a lease whose body could not be fetched
+            self.assertIsNone(claim.written_by_account())
+            self.assertEqual(claim.written_elsewhere(), ["Alpha", "Delta", "Gamma", "Zeta"])
+            script.verdicts["list"] = 2
+            self.assertIsNone(claim.written_by_account())
+            self.assertEqual(claim.written_elsewhere(), [])
+
+    def test_held_leases_are_renewed_while_the_report_is_written(self):
+        claim, script = self.choosing()
+        claim.narrow("Alpha")
+        script.calls.clear()
+        with patch.object(wu, "CLAIM_TTL_S", 3):  # whole seconds, as claim.sh's leases: renewed every second
+            with claim.renewing():
+                time.sleep(2.5)
+            renewed = len(script.calls)
+            time.sleep(1.2)
+        self.assertGreaterEqual(renewed, 2)
+        self.assertEqual(set(script.calls), {("renew", "progress-report/Alpha")})
+        self.assertEqual(len(script.calls), renewed, "no renewal once the writer is done")
+        self.assertFalse(claim.lapsed)
+
+    def frozen_clock(self):
+        self.now = 1_000_000.0
+        clock = patch.object(wu.time, "time", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_a_lease_is_kept_until_its_term_may_have_run_out(self):
+        """A renewal that fails costs nothing within the lease's term. Once the term may have run out,
+        other rounds may have stopped counting the lease, and a later renewal does not undo that."""
+        self.frozen_clock()
+        ttl = wu.CLAIM_TTL_S
+        claim, script = self.choosing(verdicts={("renew", "progress-report/Alpha"): [2, 0, 2, 0]})
+        claim.narrow("Alpha")
+        self.now += ttl * 2 / 3
+        self.assertFalse(claim.renew())  # claims unreachable
+        self.now += ttl / 4
+        self.assertTrue(claim.kept())
+        self.now += ttl + 1
+        self.assertFalse(claim.renew())
+        self.assertFalse(claim.kept())  # renewed, but after its term
+        self.assertEqual(claim.held, ["progress-report/Alpha"])
+        self.assertFalse(claim.kept(), "a lease that may have run out stays so")
+
+    def test_progress_that_ran_out_under_the_plan_or_a_lost_lease_is_not_kept(self):
+        self.frozen_clock()
+        claim, script = self.choosing()
+        self.now += wu.CLAIM_TTL_S + 1  # a long `plan`
+        claim.narrow("Alpha")
+        self.assertFalse(claim.kept())
+        claim, script = self.choosing(verdicts={("renew", "progress-report/Alpha"): 1})
+        claim.narrow("Alpha")
+        self.assertFalse(claim.kept())
+        self.assertEqual(claim.held, [])
+
+    def test_a_round_whose_claim_ran_out_counts_again_under_progress(self):
+        full = "2 report(s) of this account open (#1, #2), the limit is 2; waiting for one to land or close"
+        claim, script = self.choosing()
+        claim.narrow("Alpha")
+        counted = []
+        for verdict, expected in ((full, f"this round's claim ran out, and {full}"), (None, None)):
+            claim.lapsed = True
+            script.calls.clear()
+            counted.clear()
+
+            def count(_w, c, verdict=verdict):
+                counted.append(sorted(c.held))
+                return verdict
+
+            with patch.object(wu, "_progress_reports_held", count):
+                self.assertEqual(wu._progress_place_lost(None, claim, "Alpha"), expected)
+            self.assertEqual(counted, [["progress", "progress-report/Alpha"]], "counted under `progress`")
+            self.assertEqual(
+                script.calls, [("acquire", "progress"), ("renew", "progress-report/Alpha"), ("release", "progress")]
+            )
+            self.assertEqual((claim.held, claim.lapsed), (["progress-report/Alpha"], bool(verdict)))
+        self.assertTrue(claim.kept(), "a place found again is kept from then on")
+
+    def test_a_round_whose_claim_ran_out_does_not_count_without_its_claims(self):
+        alpha = ["progress-report/Alpha"]
+        cases = (
+            # verdicts, whether Alpha's lease was already lost, the leases held after, the reason
+            ({("renew", alpha[0]): 1}, True, [], "claim on Alpha's report ran out, and another worker took it"),
+            ({("acquire", "progress"): [0, 1]}, False, alpha, "the progress claim is held by another worker"),
+            ({("acquire", "progress"): [0, 2]}, False, alpha, "the progress claim is unavailable (rc=2)"),
+            ({("renew", alpha[0]): 2}, False, alpha, "Alpha's report claim is unavailable (rc=2)"),
+            ({("renew", alpha[0]): 1}, False, [], "Alpha's report claim is held by another worker"),
+        )
+        for verdicts, lost, held, reason in cases:
+            claim, script = self.choosing(verdicts=verdicts)
+            claim.narrow("Alpha")
+            claim.lapsed = True
+            if lost:
+                self.assertFalse(claim.kept())
+            with patch.object(wu, "_progress_reports_held", side_effect=AssertionError("counted")):
+                self.assertIn(reason, wu._progress_place_lost(None, claim, "Alpha"))
+            self.assertEqual(claim.held, held, reason)
 
 
 class PlanTests(unittest.TestCase):
@@ -161,7 +333,7 @@ class PlanTests(unittest.TestCase):
 
     def prepare(self, **kwargs):
         script = Scripted(**kwargs)
-        with patch.object(wu.subprocess, "run", side_effect=script):
+        with scripted(script):
             claim = wu._ProgressClaim()
             claim.acquire("progress")
             result = wu._prepare_progress(self.worker, self.run_tool, self.roadmap, self.work, claim)
@@ -206,7 +378,7 @@ class PlanTests(unittest.TestCase):
         for verdict in (1, 2):
             self.stages.clear()
             script = Scripted(verdicts={("acquire", "progress"): [0, verdict]})
-            with patch.object(wu.subprocess, "run", side_effect=script):
+            with scripted(script):
                 claim = wu._ProgressClaim()
                 claim.acquire("progress")
                 result = wu._prepare_progress(self.worker, self.stale_facts_once, self.roadmap, self.work, claim)
@@ -225,7 +397,7 @@ class PlanTests(unittest.TestCase):
         for verdict, stages in ((1, ["plan"]), (0, ["plan", "plan", "facts"])):
             self.stages.clear()
             script = Scripted(verdicts={("renew", "progress"): verdict})
-            with patch.object(wu.subprocess, "run", side_effect=script):
+            with scripted(script):
                 claim = wu._ProgressClaim()
                 claim.acquire("progress")
                 result = wu._prepare_progress(self.worker, plan_again_once, self.roadmap, self.work, claim)
@@ -236,7 +408,7 @@ class PlanTests(unittest.TestCase):
 
     def test_a_replan_chooses_under_progress_and_gives_it_up_again(self):
         script = Scripted()
-        with patch.object(wu.subprocess, "run", side_effect=script):
+        with scripted(script):
             claim = wu._ProgressClaim()
             claim.acquire("progress")
             result = wu._prepare_progress(self.worker, self.stale_facts_once, self.roadmap, self.work, claim)
@@ -265,7 +437,7 @@ class PlanTests(unittest.TestCase):
                 script.listing = f"progress-report/Alpha\t{json.dumps({'owner': 'peer', 'expires_at': 2**40})}\n"
             return self.stale_facts_once(stage, *args, **kwargs)
 
-        with patch.object(wu.subprocess, "run", side_effect=script):
+        with scripted(script):
             claim = wu._ProgressClaim()
             claim.acquire("progress")
             result = wu._prepare_progress(self.worker, run_tool, self.roadmap, self.work, claim)
@@ -290,7 +462,7 @@ class PlanTests(unittest.TestCase):
                 return work / "plan.json", work / "facts.json"
 
             with (
-                patch.object(wu.subprocess, "run", side_effect=script),
+                scripted(script),
                 patch.object(wu, "_progress_mechanical_delay") as delay,
                 patch.object(wu, "prepare_checkout", return_value=True),
                 patch.object(wu, "_prepare_progress", prepared),
@@ -318,8 +490,8 @@ class PlanTests(unittest.TestCase):
             return self.stale_facts_once(stage, *args, **kwargs)
 
         script = Scripted()
-        with patch.object(wu.subprocess, "run", side_effect=script):
-            claim = wu._ProgressClaim(lock)
+        with scripted(script):
+            claim = wu._ProgressClaim(host_lock=lock)
             claim.acquire("progress")
             result = wu._prepare_progress(self.worker, run_tool, self.roadmap, self.work, claim)
         return result, seen, script, lock
@@ -352,7 +524,7 @@ class PlanTests(unittest.TestCase):
         receipt = {"actor": "author", "attempts": publication.MAX_ATTEMPTS - 1}
         script = Scripted(verdicts={("acquire", "progress-report/Alpha"): [1, 2, 0]})
         with (
-            patch.object(wu.subprocess, "run", side_effect=script),
+            scripted(script),
             patch.object(wu, "me", return_value="author"),
             patch.object(wu, "bust_progress_cache"),
             patch.object(publication, "retained", return_value=receipt),
@@ -368,7 +540,7 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(claim.held, ["progress-report/Alpha"])
 
     def test_without_a_claim_the_plan_is_as_before(self):
-        with patch.object(wu.subprocess, "run", side_effect=Scripted()):
+        with scripted(Scripted()):
             self.assertIsNotNone(wu._prepare_progress(self.worker, self.run_tool, self.roadmap, self.work))
         self.assertFalse([a for a in self.stages[0][1] if a.startswith("--skip-area")])
 
@@ -430,6 +602,106 @@ class NamespaceTests(unittest.TestCase):
             self.assertFalse(claim.renew())
             self.assertEqual((claim.held, claim.written_elsewhere()), ([], ["Alpha"]))
 
+    def test_a_lease_renewed_while_the_listing_runs_is_counted(self):
+        """claim.sh lists the refs first and then reads each lease in turn, so a lease read early can
+        be renewed before the listing ends, by when the term the listing read is over. Its holder
+        never let it run out: it counts, as one that was live when the listing began."""
+        writer_env, report = {**self.env, "TAUCETI_WORKER_ID": "worker-A"}, "progress/ccccccc-bbbbbbb/Zeta"
+        with patch.dict(os.environ, writer_env):
+            writer = wu._ProgressClaim("author")
+            self.assertEqual(writer.narrow("Zeta", report), 0)
+        self.now = time.time()
+        run, renewed = wu._ProgressClaim._run, []
+
+        def slow_listing(claim, *args, **kwargs):
+            proc = run(claim, *args, **kwargs)
+            if args[0] == "list" and not renewed:
+                line = next(line for line in proc.stdout.splitlines() if line.startswith("progress-report/Zeta\t"))
+                with patch.dict(os.environ, writer_env):
+                    renewed.append(writer.renew())  # within its term
+                self.now = json.loads(line.partition("\t")[2])["expires_at"] + 1  # the listing ends after it
+            return proc
+
+        with (
+            patch.dict(os.environ, self.env),
+            patch.object(wu._ProgressClaim, "_run", slow_listing),
+            patch.object(wu.time, "time", lambda: self.now),
+        ):
+            self.assertEqual(wu._ProgressClaim("author").written_by_account(), {"Zeta": report})
+        self.assertEqual(renewed, [True])
+        self.assertEqual(json.loads(self.claim("read", "progress-report/Zeta").stdout)["detail"], report)  # renewed
+
+    def test_a_lease_renewed_once_its_whole_second_term_is_over_has_lapsed(self):
+        """claim.sh's lease runs from the whole second it was taken in (`date +%s`) for its term, and
+        peers count it as run out from that time on. A round taken at T+0.9 whose renewals failed
+        until T+term+0.2 holds a lease that peers stopped counting at T+term: it has lapsed, as has
+        one renewed or released at the very second its term ends."""
+        clock_dir = Path(self.env["CLAIM_GITDIR_BASE"]) / "clock"
+        clock_dir.mkdir(parents=True)
+        (clock_dir / "date").write_text('#!/bin/sh\ncat "$CLAIM_TEST_CLOCK"\n')  # claim.sh's only `date +%s`
+        (clock_dir / "date").chmod(0o755)
+        env = {
+            **self.env,
+            "PATH": f"{clock_dir}{os.pathsep}{os.environ['PATH']}",
+            "CLAIM_TEST_CLOCK": str(clock_dir / "now"),
+        }
+        start, ttl = 2_000_000_000, wu.CLAIM_TTL_S
+
+        def at(offset):
+            self.now = start + offset
+            (clock_dir / "now").write_text(f"{int(self.now)}\n")
+
+        with patch.dict(os.environ, env), patch.object(wu.time, "time", lambda: self.now):
+            with patch.dict(os.environ, {"TAUCETI_WORKER_ID": "worker-A"}):
+                at(0.9)
+                late = wu._ProgressClaim("author")
+                self.assertEqual(late.narrow("Eta", "progress/ccccccc-bbbbbbb/Eta"), 0)
+                at(0)
+                exact = wu._ProgressClaim("author")
+                self.assertEqual(exact.narrow("Theta"), 0)
+                at(0.5)
+                released = wu._ProgressClaim("author")
+                self.assertEqual(released.acquire("progress"), 0)
+            for area in ("Eta", "Theta"):
+                self.assertEqual(
+                    json.loads(self.claim("read", f"progress-report/{area}").stdout)["expires_at"], start + ttl
+                )
+            at(ttl + 0.1)
+            self.assertEqual(wu._ProgressClaim("author").written_by_account(), {}, "a peer counts neither")
+            with patch.dict(os.environ, {"TAUCETI_WORKER_ID": "worker-A"}):
+                at(ttl + 0.2)
+                self.assertTrue(late.renew())
+                self.assertFalse(late.kept(), "renewed after its term")
+                at(ttl)
+                self.assertTrue(exact.renew())
+                self.assertFalse(exact.kept(), "renewed at the second its term ends")
+                self.assertEqual(released.narrow("Iota"), 0)  # releases `progress` at that second
+                self.assertTrue(released.lapsed, "`progress` ran out under the plan")
+
+    def test_a_claim_call_that_hangs_is_stopped_with_its_children(self):
+        """A claim.sh call that outlasts its time, or that is cancelled (a renewal still running when
+        the writer is done), is killed with the Git processes it started, and reads as an error."""
+        script = Path(self.env["CLAIM_GITDIR_BASE"]) / "hang.sh"
+        script.write_text('#!/usr/bin/env bash\nsleep 30 & echo $! > "$0.pid"; wait\n')
+        script.chmod(0o755)
+        pid = Path(f"{script}.pid")
+        for timeout, cancel in ((0.5, None), (30, threading.Event())):
+            pid.unlink(missing_ok=True)
+            if cancel:
+                threading.Timer(0.5, cancel.set).start()
+            started = time.monotonic()
+            proc = wu._claim_call([str(script)], env=self.env, timeout=timeout, text=True, cancel=cancel)
+            self.assertEqual((proc.returncode, proc.stdout), (2, ""))
+            self.assertLess(time.monotonic() - started, 5)
+            child, deadline = int(pid.read_text()), time.monotonic() + 5
+            while time.monotonic() < deadline and alive(child):
+                time.sleep(0.05)
+            self.assertFalse(alive(child), "its `sleep` was killed with it")
+        pid.unlink()
+        self.assertEqual(wu._claim_call([str(script)], env=self.env, timeout=30, cancel=cancel).returncode, 2)
+        self.assertFalse(pid.exists(), "a call cancelled before it began does not start")
+        self.assertEqual(wu._claim_call(["true"], env=self.env, timeout=30).returncode, 0)
+
     def test_a_lease_a_peer_took_and_released_is_lost_not_taken_anew(self):
         with patch.dict(os.environ, self.env), patch.object(wu, "CLAIM_TTL_S", -5):
             mine = wu._ProgressClaim()
@@ -451,6 +723,103 @@ class NamespaceTests(unittest.TestCase):
             self.assertTrue(first.renew())
         with patch.dict(os.environ, {**self.env, "GIT_CONFIG_KEY_0": "url.file:///absent.git.insteadOf"}):
             self.assertEqual(wu._ProgressClaim().written_elsewhere(), [])
+
+
+# A progress round as the loop runs it: in a session of its own, ended by RoundContext's SIGTERM
+# handler. Its claim.sh call named by $HANG hangs, with a child, until something stops it.
+ROUND = """
+import signal, sys, time
+sys.path.insert(0, sys.argv[1])
+from tauceti_worker import work_units as wu
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+wu.CLAIM_SH, wu.me = sys.argv[2], lambda: "author"
+
+def writing(w, opts, claim):
+    open(sys.argv[3], "w").close()
+    time.sleep(60)
+
+wu._do_progress_inner = writing
+wu._do_progress_claimed(None, None)
+"""
+
+
+class TeardownTests(unittest.TestCase):
+    """A round torn down by the loop (kill_round_group, then reap_round_group) leaves no claim.sh
+    call running: one in flight when the round is killed, or one its cleanup started on SIGTERM."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.claim_sh = self.root / "claim.sh"
+        self.claim_sh.write_text(
+            "#!/usr/bin/env bash\n"
+            '[[ $1 == "$HANG" ]] && { sleep 60 & echo "$$ $!" > "$PIDS.tmp"; mv "$PIDS.tmp" "$PIDS"; wait; }\n'
+            "exit 0\n"
+        )
+        self.claim_sh.chmod(0o755)
+        self.pids, self.writing = self.root / "pids", self.root / "writing"
+
+    def wait_for(self, path):
+        deadline = time.monotonic() + 20
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(path.exists(), path.name)
+
+    def round(self, hang):
+        repo = str(Path(__file__).resolve().parent.parent)
+        p = subprocess.Popen(
+            [sys.executable, "-c", ROUND, repo, str(self.claim_sh), str(self.writing)],
+            env={**os.environ, "CLAIM_REPO": "fixture/claims", "HANG": hang, "PIDS": str(self.pids)},
+            start_new_session=True,  # as spawn_round
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        def stop():
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+
+        self.addCleanup(stop)
+        return p
+
+    def assert_stopped(self, teardown):
+        self.assertTrue(self.pids.exists(), f"{teardown}: the claim.sh call had started")
+        pids = [int(pid) for pid in self.pids.read_text().split()]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and any(alive(pid) for pid in pids):
+            time.sleep(0.05)
+        survivors = [pid for pid in pids if alive(pid)]
+        for pid in survivors:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        self.assertEqual(survivors, [], f"{teardown}: claim.sh and its child outlived the round")
+
+    def test_a_round_killed_during_a_claim_call_leaves_none_running(self):
+        from tauceti_worker.round import reap_round_group
+
+        p = self.round("acquire")
+        self.wait_for(self.pids)
+        os.killpg(p.pid, signal.SIGKILL)  # kill_round_group's last step, or the OOM killer
+        p.wait()
+        reap_round_group(p.pid)
+        self.assert_stopped("killed in `acquire`")
+
+    def test_a_release_that_outlasts_the_rounds_grace_is_stopped_with_the_round(self):
+        """kill_round_group's steps, each once the round has reached the point under test: SIGTERM
+        unwinds the round into claim.release(), which hangs past the grace, and the group is killed."""
+        from tauceti_worker.round import reap_round_group, signal_group
+
+        p = self.round("release")
+        self.wait_for(self.writing)
+        self.assertEqual(signal_group(p.pid, signal.SIGTERM), "sent")
+        self.wait_for(self.pids)
+        self.assertIsNone(p.poll(), "the round is in its release, within its grace")
+        self.assertEqual(signal_group(p.pid, signal.SIGKILL), "sent")
+        p.wait()
+        reap_round_group(p.pid)
+        self.assert_stopped("killed in the release its SIGTERM started")
 
 
 if __name__ == "__main__":
