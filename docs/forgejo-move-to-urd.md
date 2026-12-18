@@ -595,14 +595,16 @@ possible.
   Joscha or Sebastian retire it. Before Forgejo there is shut down for good, remove chungus2's line
   from `/root/.ssh/authorized_keys` on `tauceti-git` (added by hand on 18 Dec 2026, outside
   fro-infra).
-- Once that backup has been restored elsewhere, delete the dumps: `/var/lib/forgejo/move` on the
-  old host (where the 18 Dec 2026 final dump was made, as root; a run of the section 1 script
-  would instead leave its files in `/home/kim/forgejo-move`), `/var/lib/forgejo-move` on urd.
 - The nightly backup of the database, `/etc/forgejo` and `custom/` (F17, decision 427) is
   [services/forgejo-backup](../services/forgejo-backup/README.md): an online `.backup` copy,
   checked with `PRAGMA integrity_check`, encrypted with age and pushed to tauchonki2, with an
-  hourly freshness check there and a weekly restore test on chungus2. The repositories' off-host
-  copy is the mirror (F16). Its README has the restore steps.
+  hourly freshness check there and a weekly restore test on chungus2. Its README has the restore
+  steps. It holds no repositories: the tauchonki mirror (F16) covers TauCetiProject/TauCeti and its
+  forks, but not `tauceti-claims`, whose only other copies are urd's disk and the move dumps.
+- Once that backup has passed a restore test, and `tauceti-claims` has a copy off urd, delete the
+  dumps: `/var/lib/forgejo/move` on the old host (where the 18 Dec 2026 final dump was made, as
+  root; a run of the section 1 script would instead leave its files in `/home/kim/forgejo-move`),
+  `/var/lib/forgejo-move` on urd.
 - Settings to check on the new host by hand, since `app.ini` does not hold them (both were missing
   after 18 Dec 2026 and set later that day):
   - `receive.autogc false` on TauCetiProject/TauCeti (decision 308, F3):

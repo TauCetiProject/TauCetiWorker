@@ -82,7 +82,7 @@ digest="$(sha256sum "$work/$name" | cut -d' ' -f1)"
 
 # --- 4. push --------------------------------------------------------------------------------------
 ssh_opts=(-F /dev/null -i "$CONFIG/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes
-          -o "UserKnownHostsFile=$CONFIG/known_hosts" -o StrictHostKeyChecking=yes
+          -o "UserKnownHostsFile=$CONFIG/known_hosts" -o GlobalKnownHostsFile=none -o StrictHostKeyChecking=yes
           -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=4)
 for attempt in $(seq 1 "$PUSH_ATTEMPTS"); do
   if answer="$(ssh "${ssh_opts[@]}" "$DEST" "store $name $size $digest" <"$work/$name")" \

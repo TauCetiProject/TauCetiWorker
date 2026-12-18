@@ -31,11 +31,12 @@ import datetime as dt
 import json
 import os
 import re
+import stat
 import sys
 import time
 from pathlib import Path
 
-from tauceti_queue.escalation import progress_notifier_from_environment, quote
+from tauceti_queue.escalation import PROGRESS_ALERT_CONFIG_ENV, progress_notifier_from_environment, quote
 
 ROOT = Path("~/.local/share/tauceti-forgejo-backup").expanduser()
 NAME_RE = re.compile(r"^forgejo-(\d{8}T\d{6}Z)\.tar\.zst\.age$")
@@ -116,13 +117,23 @@ def assess(root: Path, now: float, args: argparse.Namespace) -> dict:
     """The status record: the newest backups, the restore test and the list of problems."""
     archive = root / "archive"
     backups = []
-    if archive.is_dir():
-        for path in archive.iterdir():
-            taken = backup_time(path.name)
-            if taken is not None and path.is_file():
-                backups.append((taken, path.name, path.stat().st_size))
-    backups.sort()
     problems: list[dict] = []
+    try:
+        names = [p.name for p in archive.iterdir()] if archive.is_dir() else []
+    except OSError as error:
+        names = []
+        problems.append({"kind": "unreadable", "text": f"cannot list {archive}: {error}"})
+    for name in names:
+        taken = backup_time(name)
+        if taken is None:
+            continue
+        try:  # the receiver may prune a file between the listing and here
+            info = (archive / name).lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            backups.append((taken, name, info.st_size))
+    backups.sort()
     status: dict = {
         "checked_at": now,
         "copies": len(backups),
@@ -139,6 +150,8 @@ def assess(root: Path, now: float, args: argparse.Namespace) -> dict:
             "age_hours": round((now - taken) / 3600, 2),
             "size": size,
         }
+        if taken > now + 3600:
+            problems.append({"kind": "future", "text": f"the newest backup, {name}, is dated in the future"})
         if now - taken > args.max_age_hours * 3600:
             problems.append(
                 {
@@ -146,8 +159,11 @@ def assess(root: Path, now: float, args: argparse.Namespace) -> dict:
                     "text": f"the newest backup, {name}, is {_hours(now - taken)} old (limit {args.max_age_hours:g} h)",
                 }
             )
-        with (archive / name).open("rb") as stream:
-            header_problem = check_age_header(stream.read(HEADER_BYTES), size)
+        try:
+            with (archive / name).open("rb") as stream:
+                header_problem = check_age_header(stream.read(HEADER_BYTES), size)
+        except OSError as error:
+            header_problem = f"cannot read it ({error})"
         if header_problem:
             problems.append({"kind": "header", "text": f"{name} fails the age header check: {header_problem}"})
         if size < args.min_bytes:
@@ -215,7 +231,9 @@ def _save(path: Path, value: dict) -> None:
 
 
 def plan_messages(state: dict, status: dict, now: float, reminder_hours: float, label: str = "") -> list[dict]:
-    """The messages this run adds (and updates `state["incident"]` to match)."""
+    """The messages this run adds (and updates `state["incident"]` to match). An incident alerts when
+    it opens, again every `reminder_hours`, and again when a kind of problem the previous run did not
+    see appears."""
     problems = status["problems"]
     incident = state.get("incident")
     footer = (
@@ -224,20 +242,14 @@ def plan_messages(state: dict, status: dict, now: float, reminder_hours: float, 
     )
     if problems:
         kinds = sorted({p["kind"] for p in problems})
-        if (
-            incident
-            and not set(kinds) - set(incident["kinds"])
-            and now - incident["alerted_at"] < reminder_hours * 3600
-        ):
-            return []
+        if incident:
+            new = set(kinds) - set(incident.get("active", ()))
+            incident["active"] = kinds
+            if not new and now - incident["alerted_at"] < reminder_hours * 3600:
+                return []
         since = incident["since"] if incident else now
         number = incident["alerts"] if incident else 0
-        state["incident"] = {
-            "since": since,
-            "kinds": sorted(set(kinds) | set(incident["kinds"] if incident else ())),
-            "alerted_at": now,
-            "alerts": number + 1,
-        }
+        state["incident"] = {"since": since, "active": kinds, "alerted_at": now, "alerts": number + 1}
         heading = (
             "Forgejo database backup needs attention"
             if not incident
@@ -262,6 +274,8 @@ def plan_messages(state: dict, status: dict, now: float, reminder_hours: float, 
 
 
 def deliver(state: dict, notifier) -> None:
+    """Send the outbox in order; what is not delivered (no notifier, or a failure) stays for the next
+    run, so fixing the configuration delivers the alerts it missed."""
     outbox = state.get("outbox", [])
     while outbox:
         message = outbox[0]
@@ -270,8 +284,12 @@ def deliver(state: dict, notifier) -> None:
             file=sys.stderr,
         )
         if notifier is None:
-            outbox.pop(0)
-            continue
+            print(
+                f"forgejo backup check: {len(outbox)} alert(s) not delivered: {PROGRESS_ALERT_CONFIG_ENV} "
+                "is unset or unusable in ~/.config/tauceti-queue/monitoring-environment",
+                file=sys.stderr,
+            )
+            return
         try:
             receipt = notifier.send(message["marker"], message["content"], reconcile=True)
         except Exception as error:  # noqa: BLE001 - delivery is retried next run
@@ -317,13 +335,15 @@ def main(argv: list[str] | None = None, *, clock=time.time, notifier_factory=pro
             print("--- would send nothing")
         return 0 if status["ok"] else 1
     state.setdefault("outbox", []).extend(plan_messages(state, status, now, args.reminder_hours))
+    # Persisted before any send, so a message Zulip accepted is reconciled by its marker, never re-planned.
+    args.root.mkdir(parents=True, exist_ok=True)
+    _save(args.root / "check-state.json", state)
     try:
         notifier = notifier_factory()
     except (OSError, ValueError) as error:
         print(f"forgejo backup check: alert configuration unusable ({error}); journal only", file=sys.stderr)
         notifier = None
     deliver(state, notifier)
-    args.root.mkdir(parents=True, exist_ok=True)
     _save(args.root / "check-state.json", state)
     _save(args.root / "status.json", status)
     summary = status.get("newest") or {}

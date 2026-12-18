@@ -6,7 +6,8 @@ This is the forced command of urd's push key in kim's `~/.ssh/authorized_keys` o
     restrict,from="54.39.100.138,2607:5300:203:378a::",command="/usr/bin/env python3 -I /home/kim/.local/share/tauceti-forgejo-backup/bin/receive.py" ssh-ed25519 AAAA... tauceti-forgejo-backup@urd
 
 The key can do exactly one thing: `store NAME SIZE SHA256` (from `SSH_ORIGINAL_COMMAND`) with the
-archive on standard input. NAME must look like `forgejo-YYYYMMDDTHHMMSSZ.tar.zst.age`; the archive
+archive on standard input. NAME must look like `forgejo-YYYYMMDDTHHMMSSZ.tar.zst.age`, with a time
+within the last day by this host's clock (retention goes by it); the archive
 is written only under `archive/` of the backup root, checked (exact size, SHA-256, a well-formed
 age v1 header with an X25519 recipient), then renamed into place. It cannot read, list, overwrite
 or delete anything else. Storing a name that already exists with the same content succeeds again
@@ -30,13 +31,18 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sys
 import time
 from pathlib import Path
 
 ROOT = Path(os.environ.get("TAUCETI_FORGEJO_BACKUP_ROOT") or "~/.local/share/tauceti-forgejo-backup").expanduser()
 NAME_RE = re.compile(r"^forgejo-(\d{8}T\d{6}Z)\.tar\.zst\.age$")
-MAX_SIZE = 64 * 1024**3
+MAX_SIZE = 16 * 1024**3
+# A backup's name carries urd's clock: accept it up to a day old (a retry) and 10 minutes ahead.
+MAX_AGE_SECONDS = 86400
+MAX_SKEW_SECONDS = 600
+DEADLINE_SECONDS = 2 * 3600
 KEEP_DAILY = 14
 KEEP_WEEKLY = 8
 CHUNK = 1024 * 1024
@@ -131,7 +137,7 @@ def prune(archive: Path, stored: str) -> list[str]:
     for name in sorted(set(names) - keep):
         (archive / name).unlink()
         removed.append(name)
-    for partial in archive.glob(".*.partial"):
+    for partial in archive.glob(".*.partial"):  # left by a receiver that was killed
         if partial.stat().st_mtime < time.time() - 86400:
             partial.unlink()
     return removed
@@ -150,13 +156,19 @@ def fail(message: str) -> int:
     return 1
 
 
-def parse(command: str) -> tuple[str, int, str]:
+def parse(command: str, now: float | None = None) -> tuple[str, int, str]:
     parts = command.split()
     if len(parts) != 4 or parts[0] != "store":
         raise ValueError("the only command is: store NAME SIZE SHA256")
     _, name, size, digest = parts
-    if backup_time(name) is None:
+    taken = backup_time(name)
+    if taken is None:
         raise ValueError(f"refusing name {name!r}")
+    # Retention and the freshness check go by the name's time, so it must be about now: a
+    # future-dated name would outrank every real backup and could prune them all.
+    now = time.time() if now is None else now
+    if not now - MAX_AGE_SECONDS <= taken.timestamp() <= now + MAX_SKEW_SECONDS:
+        raise ValueError(f"refusing {name}: its time is not within the last day (receiver clock {now:.0f})")
     if not size.isdigit() or not 0 < int(size) <= MAX_SIZE:
         raise ValueError(f"refusing size {size!r}")
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -164,59 +176,85 @@ def parse(command: str) -> tuple[str, int, str]:
     return name, int(size), digest
 
 
+def _read_exactly(stdin, size: int, sink) -> tuple[str, bytes]:
+    """Read exactly `size` bytes from `stdin` into `sink`; returns their SHA-256 and first 64 KiB."""
+    hasher = hashlib.sha256()
+    received = 0
+    head = b""
+    while block := stdin.read(CHUNK):
+        received += len(block)
+        if received > size:
+            raise ValueError(f"more than the announced {size} bytes")
+        if len(head) < 65536:
+            head += block[: 65536 - len(head)]
+        hasher.update(block)
+        sink(block)
+    if received != size:
+        raise ValueError(f"received {received} bytes, announced {size}")
+    return hasher.hexdigest(), head
+
+
 def store(stdin, name: str, size: int, digest: str, root: Path = ROOT) -> dict:
+    """Receive into a private partial file, check it, then (under the lock, briefly) rename it into
+    place and prune. A slow or stuck upload never holds the lock."""
     archive = root / "archive"
     archive.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (root / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        final = archive / name
-        if final.exists():
-            # A retry whose first answer was lost: the content must be the same.
-            while stdin.read(CHUNK):
-                pass
-            if final.stat().st_size != size or sha256_file(final) != digest:
-                raise ValueError(f"{name} already exists with other content")
+    final = archive / name
+    if final.exists():
+        # A retry whose first answer was lost: the content must be the same.
+        sent, _ = _read_exactly(stdin, size, lambda block: None)
+        if sent != digest or final.stat().st_size != size or sha256_file(final) != digest:
+            raise ValueError(f"{name} already exists with other content")
+        with _locked(root):
             return {"stored": name, "size": size, "sha256": digest, "existing": True, "pruned": prune(archive, name)}
-        partial = archive / f".{name}.partial"
-        partial.unlink(missing_ok=True)
-        hasher = hashlib.sha256()
-        received = 0
-        head = b""
-        try:
-            fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as out:
-                while block := stdin.read(CHUNK):
-                    received += len(block)
-                    if received > size:
-                        raise ValueError(f"more than the announced {size} bytes")
-                    if len(head) < 65536:
-                        head += block[: 65536 - len(head)]
-                    hasher.update(block)
-                    out.write(block)
-                out.flush()
-                os.fsync(out.fileno())
-            if received != size:
-                raise ValueError(f"received {received} bytes, announced {size}")
-            if hasher.hexdigest() != digest:
-                raise ValueError("SHA-256 does not match")
-            if problem := check_age_header(head, size):
-                raise ValueError(problem)
+    partial = archive / f".{name}.{os.getpid()}.partial"
+    try:
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            sent, head = _read_exactly(stdin, size, out.write)
+            out.flush()
+            os.fsync(out.fileno())
+        if sent != digest:
+            raise ValueError("SHA-256 does not match")
+        if problem := check_age_header(head, size):
+            raise ValueError(problem)
+        with _locked(root):
+            if final.exists():
+                raise ValueError(f"{name} appeared during the upload")
             os.rename(partial, final)
-        except BaseException:
-            partial.unlink(missing_ok=True)
-            raise
-        dirfd = os.open(archive, os.O_RDONLY)
-        try:
-            os.fsync(dirfd)
-        finally:
-            os.close(dirfd)
-        return {"stored": name, "size": size, "sha256": digest, "existing": False, "pruned": prune(archive, name)}
+            dirfd = os.open(archive, os.O_RDONLY)
+            try:
+                os.fsync(dirfd)
+            finally:
+                os.close(dirfd)
+            return {"stored": name, "size": size, "sha256": digest, "existing": False, "pruned": prune(archive, name)}
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+class _locked:
+    def __init__(self, root: Path):
+        self.path = root / ".lock"
+
+    def __enter__(self):
+        self.handle = self.path.open("a")
+        fcntl.flock(self.handle, fcntl.LOCK_EX)
+
+    def __exit__(self, *exc):
+        self.handle.close()
+
+
+def _deadline(signum, frame):
+    raise TimeoutError(f"upload not finished within {DEADLINE_SECONDS} s")
 
 
 def main() -> int:
     try:
         name, size, digest = parse(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+        signal.signal(signal.SIGALRM, _deadline)
+        signal.alarm(DEADLINE_SECONDS)
         result = store(sys.stdin.buffer, name, size, digest)
+        signal.alarm(0)
     except (ValueError, OSError) as error:
         return fail(str(error))
     print(json.dumps(result, sort_keys=True), flush=True)

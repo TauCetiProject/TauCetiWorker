@@ -98,7 +98,8 @@ class Receive(unittest.TestCase):
 
     def test_parse(self):
         digest = "0" * 64
-        self.assertEqual(receive.parse(f"store {name_at(self.now)} 10 {digest}"), (name_at(self.now), 10, digest))
+        now = self.now.timestamp()
+        self.assertEqual(receive.parse(f"store {name_at(self.now)} 10 {digest}", now), (name_at(self.now), 10, digest))
         for command in (
             "",
             "ls",
@@ -108,9 +109,12 @@ class Receive(unittest.TestCase):
             f"store {name_at(self.now)} -1 {digest}",
             f"store {name_at(self.now)} 10 xyz",
             f"store {name_at(self.now)} 10 {digest} extra",
+            f"store {name_at(self.now + dt.timedelta(hours=1))} 10 {digest}",
+            f"store {name_at(self.now - dt.timedelta(days=2))} 10 {digest}",
+            f"store forgejo-29991231T000000Z.tar.zst.age 10 {digest}",
         ):
             with self.subTest(command), self.assertRaises(ValueError):
-                receive.parse(command)
+                receive.parse(command, now)
 
     def test_store_and_retry(self):
         data = age_bytes()
@@ -120,6 +124,7 @@ class Receive(unittest.TestCase):
         self.assertEqual((self.root / "archive" / name).read_bytes(), data)
         self.assertEqual((self.root / "archive" / name).stat().st_mode & 0o777, 0o600)
         self.assertTrue(store(self.root, name, data)["existing"])
+        self.assertEqual([p.name for p in (self.root / "archive").iterdir()], [name])
         with self.assertRaisesRegex(ValueError, "other content"):
             store(self.root, name, age_bytes(payload=b"\x01" * 64))
 
@@ -255,6 +260,33 @@ class Check(unittest.TestCase):
         self.run_check()
         self.assertIn("header", {p["kind"] for p in self.status()["problems"]})
 
+    def test_future_dated(self):
+        self.add(-48)
+        self.restore_result()
+        self.run_check()
+        self.assertEqual({p["kind"] for p in self.status()["problems"]}, {"future"})
+
+    def test_problem_returning_alerts_again(self):
+        self.add(40)
+        self.restore_result(ok=False, error="x")
+        self.run_check()
+        self.restore_result()
+        self.run_check(hours_later=1)
+        self.restore_result(ok=False, error="y")
+        self.run_check(hours_later=2)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_unconfigured_notifier_keeps_alerts(self):
+        self.add(40)
+        self.restore_result()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            check.main(["check", "--root", str(self.root)], clock=lambda: self.now, notifier_factory=lambda: None)
+        self.assertIn("not delivered", err.getvalue())
+        self.assertEqual(len(json.loads((self.root / "check-state.json").read_text())["outbox"]), 1)
+        self.run_check(hours_later=1)
+        self.assertEqual(len(self.sent), 1)
+
     def test_restore_missing_and_stale(self):
         self.add(2)
         self.run_check()
@@ -318,8 +350,22 @@ class RestoreTest(unittest.TestCase):
 
     def test_verify_failures(self):
         for label, change, pattern in (
-            ("manifest", lambda r: (r / "MANIFEST").write_text("count_user=15\n"), "MANIFEST says 15"),
+            (
+                "manifest",
+                lambda r: (r / "MANIFEST").write_text("count_repository=4\ncount_pull_request=17\ncount_user=15\n"),
+                "MANIFEST says 15",
+            ),
             ("secret", lambda r: (r / "etc/forgejo/secret_key").write_text(""), "secret_key"),
+            ("no manifest", lambda r: (r / "MANIFEST").unlink(), "no MANIFEST"),
+            ("manifest field", lambda r: (r / "MANIFEST").write_text("created=x\n"), "no count_"),
+            (
+                "symlink",
+                lambda r: (
+                    (r / "etc/forgejo/app.ini").unlink(),
+                    (r / "etc/forgejo/app.ini").symlink_to("/etc/hostname"),
+                ),
+                "app.ini",
+            ),
             ("database", lambda r: (r / "forgejo.db").write_bytes(b"not a database" * 100), "sqlite|integrity"),
         ):
             with self.subTest(label), tempfile.TemporaryDirectory() as tmp:

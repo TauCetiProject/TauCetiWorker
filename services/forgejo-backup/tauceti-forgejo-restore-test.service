@@ -19,3 +19,5 @@ UMask=0077
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=1h
+# SIGTERM fails the test; the script then removes its decrypted scratch copy and reports.
+TimeoutStopSec=2min

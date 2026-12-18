@@ -9,7 +9,8 @@ with `age` and the key `--identity`, unpacks it into a private scratch directory
 - the tables repository, pull_request and user have rows, as many as the MANIFEST urd wrote;
 - `etc/forgejo` holds a non-empty app.ini, secret_key, internal_token and oauth2_jwt_secret.
 
-Nothing from the backup is printed. The result (time, archive, ok, counts or the failure) is written
+Nothing from the backup is printed. A SIGTERM (systemd's timeout) fails the test, removes the
+scratch directory and still reports. The result (time, archive, ok, counts or the failure) is written
 to the receiver as `restore-test.json`, where the hourly freshness check
 (`tauceti_queue/forgejo_backup.py`) alerts a human when it failed or is over 8 days old. The scratch
 directory is removed in every case.
@@ -26,7 +27,9 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -79,25 +82,40 @@ def unpack(archive: Path, identity: Path, dest: Path) -> None:
         stderr=subprocess.PIPE,
     )
     zstd.stdout.close()
-    tar_err = tar.communicate()[1]
-    zstd_err = zstd.communicate()[1]
-    age_err = age.communicate()[1]
+    try:
+        tar_err = tar.communicate()[1]
+        zstd_err = zstd.communicate()[1]
+        age_err = age.communicate()[1]
+    finally:  # a SIGTERM (Failed) mid-way: stop the pipeline before the scratch directory goes
+        for process in (age, zstd, tar):
+            if process.poll() is None:
+                process.kill()
+                process.wait()
     for step, process, err in (("age", age, age_err), ("zstd", zstd, zstd_err), ("tar", tar, tar_err)):
         if process.returncode != 0:
             raise Failed(f"{step} failed: {err.decode(errors='replace').strip()[:300]}")
 
 
+def regular(root: Path, relative: str) -> Path:
+    """`root/relative` when the archive holds it as a non-empty regular file (not a symlink)."""
+    path = root / relative
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise Failed(f"the backup holds no {relative}") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+        raise Failed(f"{relative} in the backup is not a non-empty regular file")
+    return path
+
+
 def manifest(root: Path) -> dict[str, str]:
-    path = root / "MANIFEST"
-    if not path.exists():
-        return {}
-    return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+    text = regular(root, "MANIFEST").read_text()
+    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
 
 
 def verify(root: Path) -> dict:
-    database = root / "forgejo.db"
-    if not database.is_file():
-        raise Failed("the backup holds no forgejo.db")
+    database = regular(root, "forgejo.db")
+    expected = manifest(root)
     connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
     try:
         rows = [r[0] for r in connection.execute("PRAGMA integrity_check")]
@@ -111,16 +129,16 @@ def verify(root: Path) -> dict:
     for table, count in counts.items():
         if count <= 0:
             raise Failed(f"table {table} is empty")
-    expected = manifest(root)
     for table, count in counts.items():
         recorded = expected.get(f"count_{table}")
-        if recorded is not None and recorded.strip() != str(count):
+        if recorded is None:
+            raise Failed(f"the MANIFEST has no count_{table}")
+        if recorded.strip() != str(count):
             raise Failed(f"table {table} has {count} rows, the MANIFEST says {recorded.strip()}")
     for name in SECRETS:
-        path = root / "etc/forgejo" / name
-        if not path.is_file() or path.stat().st_size == 0:
-            raise Failed(f"etc/forgejo/{name} is missing or empty")
-    if not (root / "var/lib/forgejo/custom").is_dir():
+        regular(root, f"etc/forgejo/{name}")
+    custom = root / "var/lib/forgejo/custom"
+    if custom.is_symlink() or not custom.is_dir():
         raise Failed("var/lib/forgejo/custom is missing")
     return {"counts": counts, "database_bytes": database.stat().st_size, "created": expected.get("created")}
 
@@ -147,6 +165,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-report", action="store_true", help="do not write the result to the receiver")
     args = parser.parse_args(argv)
 
+    def terminated(signum, frame):
+        raise Failed(f"stopped by signal {signum} (TimeoutStartSec?)")
+
+    signal.signal(signal.SIGTERM, terminated)
     started = dt.datetime.now(dt.UTC)
     result: dict = {"tested_at": started.isoformat(timespec="seconds"), "host": os.uname().nodename, "ok": False}
     status = 1

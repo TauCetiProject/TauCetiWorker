@@ -26,7 +26,8 @@ journal, and refuses to ship it unless `PRAGMA integrity_check` says `ok`. It th
 It pushes the file over SSH with its own key, `/etc/tauceti-forgejo-backup/id_ed25519` (owner
 `git`, mode 600). On tauchonki2 that key's `authorized_keys` entry is `restrict`ed, accepted only
 from urd's addresses, and forced to run `receive.py`, which accepts one command,
-`store NAME SIZE SHA256`. It writes the file under `archive/` only, checks its size, SHA-256 and age
+`store NAME SIZE SHA256`, with NAME's time within the last day by tauchonki2's clock (so a
+future-dated name cannot outrank and prune the real copies). It writes the file under `archive/` only, checks its size, SHA-256 and age
 header before renaming it into place, and answers with JSON that the sender checks. A failed push
 is retried twice. After each store the receiver keeps the newest copy of each of the 14 most recent
 days and of the 8 most recent ISO weeks, and deletes the rest.
@@ -82,7 +83,8 @@ sends one Zulip direct message to the operator per incident, through the queue's
 configuration (`TAUCETI_QUEUE_PROGRESS_ALERT_ZULIP_CONFIG` in
 `~/.config/tauceti-queue/monitoring-environment`, the same bot as the queue's other alerts), a
 reminder every 24 h while it lasts or when a new kind of problem joins it, and a recovery message
-when it clears. While a problem lasts the unit shows failed.
+when it clears. Messages are saved before they are sent; one that is not delivered (Zulip down, the
+configuration missing) is retried on the next run. While a problem lasts the unit shows failed.
 
 Each run writes `~/.local/share/tauceti-forgejo-backup/status.json` on tauchonki2 (newest backup,
 age, size, copies, restore test, problems). To see what a run would send, with any threshold,
