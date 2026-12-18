@@ -663,16 +663,18 @@ base is covered by its own map, or by that of a first-parent ancestor at most `B
 (20) commits back whose tree differs from the base's only outside the Lake build inputs (every
 `.lean` file, `lakefile.toml`, `lakefile.lean`, `lake-manifest.json`, `lean-toolchain`;
 `lake_build_input`), since the walk of staging's lookup finds that map and every input hash matches.
-The probe runs without the controller lock, and the head is re-read after it (a head that moved is
-left to the next pass). A covering revision is remembered for the process; a miss is not. When no
-map covers the base, typically after an out-of-queue push that changed a build input, the head is
-dispatched at once anyway: staging builds the base cold on the self-hosted fleet, which has no
-hosted-runner time limit, and publishes the map for the head's tip when it lands. Waiting for
+The probe runs without the controller lock; the head and `publication_enabled` are re-read after it
+(a head that moved, or publication turned off, is left to the next pass). A covering revision is
+remembered for the process; a miss for `BASE_CACHE_MISS_SECONDS` (600), so a retried dispatch does
+not probe again. When no map covers the base, typically after an out-of-queue push that changed a
+build input, the head is dispatched at once anyway: staging builds what it cannot restore (all of
+it, cold, after a `leanOptions` change) on the self-hosted fleet, which has no hosted-runner time
+limit, and a passing run publishes its tip's map before promotion. Waiting for
 `main`'s push CI instead cost more than the cold build (that CI's successful runs take 80 minutes to
 over 5 hours, and one that fails or times out publishes nothing). The dispatch journals
 `dispatch-unpublished-base` (`base`, `version`, `detail`, the probe's finding, and `reason`:
-`emergency batch` for an emergency batch, `batches.urgent == 2`, otherwise that staging builds the
-map cold) and the reason line says `head N dispatching on base SHA with no published Lake cache`.
+`emergency batch` for an emergency batch, `batches.urgent == 2`, otherwise that the head does not
+wait for a published base) and the reason line says `head N dispatching on base SHA with no published Lake cache`.
 Source-candidate CI, which reads its own cache scope, and a controller built without
 `revision_map_probe` (the fixtures, native sources) skip the probe.
 
@@ -1106,8 +1108,8 @@ and reported in status:
 | `forgejo_pr_build_status_creators` | `["tauceti-live-ci"]` | the GitHub accounts whose `main-integration` status is a verdict |
 | `forgejo_admission_requires_build` | false | admit an unlabelled Forgejo head only once its PR build (below) is green, as GitHub admission waits for `build`; a `self-tested` head needs none |
 
-Retired settings (`RETIRED_SETTINGS`) are accepted and ignored by `set_setting`, `seed_setting` and
-`POST /admin/settings`, so an older client or script that still sends one gets no error; a value
+Retired settings (`RETIRED_SETTINGS`) are accepted and ignored by `set_setting`, `seed_setting`,
+`POST /admin/settings` and `tauceti-queue settings set`, so an older client or script that still sends one gets no error; a value
 left in the store is never read. `base_cache_recheck_seconds` and `base_cache_alert_seconds` were
 retired with the wait for a published base (decision 425).
 

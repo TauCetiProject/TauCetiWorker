@@ -4105,7 +4105,7 @@ class PublishedBaseCache(QueueFixture):
         self.assertEqual(entry["batch_id"], 1)
         self.assertEqual(entry["detail"]["base"], base)
         self.assertIn("no published Lake map for the base itself", entry["detail"]["detail"])
-        self.assertIn("staging builds it cold", entry["detail"]["reason"])
+        self.assertIn("no wait for a published base", entry["detail"]["reason"])
         self.assertNotIn("base_cache_wait", self.controller.status()["head"])
         self.assertEqual(self.journal("base-cache-wait"), [])
         self.assertEqual(self.notifier.messages, [])
@@ -4113,17 +4113,38 @@ class PublishedBaseCache(QueueFixture):
         self.tick(2)
         self.assertEqual(self.repo.main_sha(), self.controller.store.row("batches", {"id": 1})["tip"])
 
-    def test_a_covering_map_is_remembered_and_a_miss_is_probed_again(self):
+    def test_a_miss_is_remembered_for_a_while_and_a_covering_map_for_good(self):
         base = self.repo.main_sha()
         self.approve(101, {"TauCeti/A.lean": "a\n"})
         self.tick()
         self.assertEqual(len(self.probed), 1)
-        self.published.add(base)
         head = self.head()
+        self.published.add(base)
+        # A retried dispatch on the same base within `BASE_CACHE_MISS_SECONDS` does not probe again.
         self.assertTrue(self.controller._base_cache_ready(head, self.clock()))
+        self.assertEqual(len(self.probed), 1)
+        self.assertEqual(len(self.journal("dispatch-unpublished-base")), 2)
+        self.clock.advance(600)
+        self.assertTrue(self.controller._base_cache_ready(head, self.clock()))
+        self.clock.advance(600)
         self.assertTrue(self.controller._base_cache_ready(head, self.clock()))
         self.assertEqual(len(self.probed), 2, "a covered base is probed once")
-        self.assertEqual(len(self.journal("dispatch-unpublished-base")), 1)
+        self.assertEqual(len(self.journal("dispatch-unpublished-base")), 2)
+
+    def test_publication_turned_off_during_the_probe_holds_the_dispatch(self):
+        self.controller.set_setting("publication_enabled", False, "t")
+        self.approve(101, {"TauCeti/A.lean": "a\n"})
+        self.tick()
+        self.controller.set_setting("publication_enabled", True, "t")
+        head = self.head()
+
+        def probe(url):
+            self.controller.store.set_setting("publication_enabled", False, "t", self.clock())
+            return False
+
+        self.controller.revision_map_probe = probe
+        self.assertFalse(self.controller._base_cache_ready(head, self.clock()))
+        self.assertEqual(self.journal("dispatch-unpublished-base"), [])
 
     def test_base_differing_from_a_published_ancestor_outside_build_inputs_is_covered(self):
         published = self.repo.main_sha()
@@ -4177,6 +4198,12 @@ class PublishedBaseCache(QueueFixture):
     def test_retired_wait_settings_are_accepted_and_ignored(self):
         from tauceti_queue.controller import DEFAULT_SETTINGS
 
+        # A value stored before the settings were retired is never read and does not block an update.
+        self.controller.store.set_setting("base_cache_alert_seconds", 7200, "kim-em", self.clock())
+        self.controller.set_setting("lost_run_seconds", 7200, "t")
+        self.assertEqual(self.controller.effective_settings()["lost_run_seconds"], 7200)
+        self.assertNotIn("base_cache_alert_seconds", self.controller.status()["settings"])
+        self.controller.store.execute("DELETE FROM settings WHERE key=?", ("base_cache_alert_seconds",))
         for key in ("base_cache_recheck_seconds", "base_cache_alert_seconds"):
             self.assertNotIn(key, DEFAULT_SETTINGS)
             self.assertNotIn(key, self.controller.set_setting(key, 7200, "t"))

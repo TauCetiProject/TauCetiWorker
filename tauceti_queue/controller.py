@@ -135,6 +135,9 @@ REPAIR_OUTPUTS_LANDED_HEADS = 2
 # first-parent ancestor at most this many commits back whose difference from the base touches no
 # Lake build input (`lake_build_input`).
 BASE_CACHE_ANCESTORS = 20
+# How long a base found unpublished is remembered before it is probed again: a dispatch retried on
+# the same base does not repeat the probe, which can take minutes when the endpoint is slow.
+BASE_CACHE_MISS_SECONDS = 600
 # `batches.urgent` of an emergency batch.
 URGENT_EMERGENCY = 2
 # An emergency request whose allocation ends empty without a refusal (`_build_emergency`) is retried on
@@ -1084,9 +1087,10 @@ class Controller:
         self.stuck_heads_report: str | None = None
         # Reads a Lake revision-map URL for the published-base check (`_base_cache_ready`). None (the
         # fixtures, native sources) leaves the check off; the service passes `revision_map_published`.
-        # Per covered base: (covering revision, detail). A miss is not remembered.
+        # Per base: (covering revision or None, checked at, detail); a miss is probed again after
+        # `BASE_CACHE_MISS_SECONDS`.
         self.revision_map_probe = revision_map_probe
-        self._base_cache: dict[str, tuple[str, str]] = {}
+        self._base_cache: dict[str, tuple[str | None, float, str]] = {}
 
     # --- settings ----------------------------------------------------------------------------------
 
@@ -10953,31 +10957,35 @@ class Controller:
 
     def _base_cache_ready(self, head: dict[str, Any], now: float) -> bool:
         """Whether the head may be dispatched on its base now. A base with no published Lake map does
-        not hold the head (decision 425, A0): staging builds it cold and publishes the map when the
-        head lands, so the dispatch goes ahead and journals `dispatch-unpublished-base` with the
-        reason. False only when the head moved during the probe; the next pass decides."""
+        not hold the head (decision 425, A0): staging may build cold, and a passing staging run
+        publishes its tip's map before promotion, so the dispatch goes ahead and journals
+        `dispatch-unpublished-base` with the reason. False only when the head moved or publication
+        was turned off during the unlocked probe; the next pass decides."""
         endpoint = self.setting("base_cache_endpoint")
         if self.revision_map_probe is None or not endpoint:
             return True
         if self._candidate_coordinator(batch_id=head["id"]) is not None:
             return True  # source-candidate CI reads its own cache scope
         base = head["base"]
-        if base in self._base_cache:
-            return True
-        with self._lock.unlocked():
-            covering, detail = self._covering_revision(base, endpoint)
-        current = self.store.row("batches", {"id": head["id"]})
-        if current is None or any(current[key] != head[key] for key in ("state", "version", "tip", "base")):
-            return False
-        if covering is not None:
+        known = self._base_cache.get(base)
+        if known is None or (known[0] is None and now - known[1] >= BASE_CACHE_MISS_SECONDS):
+            with self._lock.unlocked():
+                covering, detail = self._covering_revision(base, endpoint)
+            current = self.store.row("batches", {"id": head["id"]})
+            if current is None or any(current[key] != head[key] for key in ("state", "version", "tip", "base")):
+                return False  # the head moved during the probe; the next pass decides
+            if not self.setting("publication_enabled"):
+                return False  # turned off during the probe; `_dispatch` reports it on the next pass
             if len(self._base_cache) > 256:
                 self._base_cache.clear()
-            self._base_cache[base] = (covering, detail)
+            known = self._base_cache[base] = (covering, now, detail)
+        covering, _, detail = known
+        if covering is not None:
             return True
         reason = (
             "emergency batch"
             if head["urgent"] == URGENT_EMERGENCY
-            else "no published Lake map for the base; staging builds it cold and publishes it on landing"
+            else "no wait for a published base (decision 425); staging may build cold and publishes the tip's map"
         )
         with self.store.transaction():
             self.store.journal(

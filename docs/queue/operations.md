@@ -1046,7 +1046,8 @@ is persisted in the store, and appears in `status.settings` immediately. Every k
 `DEFAULT_SETTINGS` can be set, and the value is parsed by the type of its initial value (below);
 anything else is rejected before the request is sent. `/admin/settings` itself takes one JSON object
 of keys to values, refuses the whole request when any key is unknown, and checks each value's type;
-a retired key (`base_cache_recheck_seconds`, `base_cache_alert_seconds`) is accepted and ignored.
+a retired key (`base_cache_recheck_seconds`, `base_cache_alert_seconds`) is accepted and ignored,
+by `settings set` too.
 `--url` points the command at the public endpoint when run from another machine. What each setting
 means is in the settings table of [controller.md](controller.md); `insertion_probe_budget_seconds` and
 `outbox_drain_budget_seconds` bound one pass's insertion probes and outbox pushes in wall-clock seconds
@@ -1104,7 +1105,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `early_staging_enabled` | `false` | `true` or `false` |
 | `early_staging_infrastructure_retries` | `1` | non-negative integer |
 | `attested_landing_enabled` | `false` | `true` or `false` |
-| `base_cache_endpoint` | `https://cache.taucetiproject.org/revisions` | text; empty skips the published-base lookup, whose only effect is the `dispatch-unpublished-base` journal entry: a head on a base with no published Lake map is dispatched at once and builds cold ([controller.md](controller.md), CI section; decision 425) |
+| `base_cache_endpoint` | `https://cache.taucetiproject.org/revisions` | text; empty skips the published-base lookup, whose only effect is the `dispatch-unpublished-base` journal entry: a head on a base with no published Lake map is dispatched at once, its staging building what it cannot restore ([controller.md](controller.md), CI section; decision 425) |
 | `withdraw_emptied_at_adoption` | `true` | `true` or `false` ([reject-empty-commits.md](reject-empty-commits.md)) |
 | `infrastructure_failure_limit` | `5` | integer, at least 0; 0 disables the automatic backoff ([escalation.md](escalation.md)) |
 | `automatic_retry_seconds` | `1800` | integer, at least 0; below 60 counts as 60 |
