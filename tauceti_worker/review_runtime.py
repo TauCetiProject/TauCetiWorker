@@ -15,6 +15,45 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import NoProgress
+from .runtime_status import report_runtime, runtime_snapshot
+
+# Runtime status fields for saved review recovery. Recovery runs before provider admission and the
+# round then selects unrelated work whatever the outcome, so these are the only sign of a stuck review.
+# BLOCKED: retained output needs its original publisher or a record repair, which only an operator gives.
+# RETRY: a publisher failed, was interrupted or exited without confirmation; the next round retries.
+RECOVERY_BLOCKED = "review_recovery_blocked"
+RECOVERY_RETRY = "review_recovery_retry"
+_raised: set[str] = set()
+
+
+class RecoveryWithheld(NoProgress):
+    """Recovery visited every eligible workspace and some output stays retained.
+
+    Other NoProgress from ``recover`` (an engine that could not be prepared, an App token that could
+    not be minted) means recovery did not run, so it proves nothing about the status fields.
+    """
+
+
+def _raise_recovery(field: str) -> None:
+    # Report at once, before another publisher can fail or the round is killed. Never include
+    # identities, PR numbers or retained output in the runtime signal.
+    _raised.add(field)
+    report_runtime(**{field: True})
+
+
+def settle_recovery_status(*, complete: bool) -> None:
+    """End a round's recovery: when it ran completely, clear the fields it did not raise.
+
+    A warning set by an earlier round therefore stays visible, through any unrelated work, until a
+    later round's recovery runs to the end without raising it again.
+    """
+    if complete:
+        fields = {field: field in _raised for field in (RECOVERY_BLOCKED, RECOVERY_RETRY)}
+        current = runtime_snapshot()
+        # Most rounds change nothing; skip the write and its activity refresh then.
+        if any(current.get(field, False) is not value for field, value in fields.items()):
+            report_runtime(**fields)
+    _raised.clear()
 
 
 @dataclass(frozen=True)
@@ -169,9 +208,12 @@ def recover(worker, *, numbers=()):
                     eligible.append((work.name, record.get("pr"), receipt.get("actor") or context.get("publisher")))
         except (BlockingIOError, FileNotFoundError):
             continue
+    if unreadable:
+        # The round goes on to other work and this record stays unreadable until an operator repairs it.
+        _raise_recovery(RECOVERY_BLOCKED)
     if not eligible:
         if unreadable:
-            raise NoProgress("retained review publication record is unreadable; preserving workspace")
+            raise RecoveryWithheld("retained review publication record is unreadable; preserving workspace")
         return False
     runtime = worker.review_runtime = resolve(worker.cfg)
     from . import review_app
@@ -202,7 +244,15 @@ def recover(worker, *, numbers=()):
             *([str(numbers[0])] if len(numbers) == 1 else []),
         )
         env = {**os.environ, **review_app.engine_overrides()} if app else None
-        results.append(subprocess.run(command, **({"env": env} if env is not None else {})).returncode)
+        code = subprocess.run(command, **({"env": env} if env is not None else {})).returncode
+        results.append(code)
+        # 0 published, 82 head changed, 84 nothing to recover, 87 superseded: nothing awaits an
+        # operator or a retry. 85 and any other code, a signal included, may have lost the
+        # acknowledgement of a write that succeeded, so the next round reconciles it.
+        if code == 86:
+            _raise_recovery(RECOVERY_BLOCKED)
+        elif code not in (0, 82, 84, 87):
+            _raise_recovery(RECOVERY_RETRY)
     result = subprocess.CompletedProcess([], next((code for code in results if code), 0))
     if result.returncode == 0:
         return True
@@ -211,5 +261,5 @@ def recover(worker, *, numbers=()):
 
         log("review recovery: paid output awaits its original publisher or record repair; affected heads withheld")
     if result.returncode not in (82, 84, 86, 87):
-        raise NoProgress("rendered review output remains retained for publication retry")
+        raise RecoveryWithheld("rendered review output remains retained for publication retry")
     return False

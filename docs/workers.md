@@ -1118,6 +1118,34 @@ Each managed worker publishes a structured state such as `waiting-quota`,
 the path to its logfile. That is what `tauceti workers status` and the
 dashboard's workers view read.
 
+Each round first tries to publish rendered reviews that are still retained, then
+selects other work whatever the outcome, so a stuck review does not show in the
+worker's state. The round reports what recovery found in two status fields, which
+`workers status` shows on a `reviews:` line:
+
+- `review_recovery_blocked`: a saved review waits for its original publisher
+  (the account or the review App that rendered it), or its publication record is
+  unreadable. Each round tries again, but only an operator can make it succeed,
+  by restoring that publisher's credentials or repairing the record under
+  `review-work/`.
+- `review_recovery_retry`: a publication attempt failed, was interrupted, or ended
+  without confirmation. The next round retries it, and a write whose
+  acknowledgement was lost is reconciled then.
+
+A round sets a field as soon as its recovery finds the problem, and clears it only
+after its recovery has run to the end over every PR without finding it again. A
+warning therefore stays visible while unrelated work succeeds, and disappears once
+recovery stops failing. The fields name no PR, account or path; the round log does.
+
+A missing warning does not prove that a review was published. Recovery skips
+retained work that a live process still holds, or that belongs to another source
+or store. A round leaves both fields as they were when its recovery could not run
+(GitHub unavailable, an engine that could not be prepared, a review App token that
+could not be minted), when it published on GitHub and ended before trying native
+sources, or when it was limited with `--pr`. A worker that only runs such rounds,
+or that never runs recovery (`--dry-run`, or only `security-audit`), can keep a
+stale field.
+
 Work rounds read kernel resource counters at start and finish, with live refreshes once a
 minute. Telemetry never scans the host process table. Live statistics appear under
 `resources` in `workers status --json`; completed rounds append structured records to

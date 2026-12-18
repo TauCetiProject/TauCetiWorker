@@ -1455,6 +1455,49 @@ def check_roadmap_scope(gh=None) -> None:
         warn_red(warning)
 
 
+def _recover_saved_reviews(cfg, prs) -> bool:
+    """Retry publication of rendered review output; True when something was published.
+
+    Recovery raises the saved review status fields as it finds problems. Clear the others only
+    when every path below ran to the end over every PR: one that could not start, a GitHub
+    publication that ends the round before native sources are tried, or a round limited to some
+    PRs proves nothing about the rest. RecoveryWithheld is the one failure that means recovery ran.
+    """
+    from .review_runtime import RecoveryWithheld, settle_recovery_status
+
+    github_complete, complete = True, False
+    try:
+        from .worker_sources import enabled
+
+        native = enabled()
+        if os.environ.get("TAUCETI_WORKER_FORGES") != "forgejo":
+            try:
+                review_gh = GitHub()
+                from types import SimpleNamespace
+
+                from .review_runtime import recover as recover_review
+
+                if recover_review(SimpleNamespace(cfg=cfg, gh=review_gh), numbers=prs):
+                    complete = not native
+                    return True
+            except Exception as error:
+                github_complete = isinstance(error, RecoveryWithheld)
+                log(f"review publication retry deferred ({type(error).__name__}); checking other sources")
+        if native:
+            from .multi_source import publish_native_reviews
+
+            if publish_native_reviews(cfg, prs):
+                complete = github_complete
+                return True
+        complete = github_complete
+    except Exception as error:
+        complete = github_complete and isinstance(error, RecoveryWithheld)
+        log(f"review publication retry deferred: {type(error).__name__}: {error}")
+    finally:
+        settle_recovery_status(complete=complete and not prs)
+    return False
+
+
 def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[int, ...] = ()) -> int:
     if "security-audit" in only:
         from .security_audit import require_admin
@@ -1683,28 +1726,8 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
 
         # Rendered review output awaiting publication is posted before provider admission: it only
         # retries GitHub (or native forge) API writes of a review that already finished.
-        if not dry and set(only) != {"security-audit"}:
-            try:
-                if os.environ.get("TAUCETI_WORKER_FORGES") != "forgejo":
-                    try:
-                        review_gh = GitHub()
-                        from types import SimpleNamespace
-
-                        from .review_runtime import recover as recover_review
-
-                        if recover_review(SimpleNamespace(cfg=cfg, gh=review_gh), numbers=prs):
-                            return 0
-                    except Exception as error:
-                        log(f"review publication retry deferred ({type(error).__name__}); checking other sources")
-                from .worker_sources import enabled
-
-                if enabled():
-                    from .multi_source import publish_native_reviews
-
-                    if publish_native_reviews(cfg, prs):
-                        return 0
-            except Exception as error:
-                log(f"review publication retry deferred: {type(error).__name__}: {error}")
+        if not dry and set(only) != {"security-audit"} and _recover_saved_reviews(cfg, prs):
+            return 0
 
         # A `_round` child is spawned by a loop driver that forced a usage read moments ago, so it may
         # use that. A one-shot `tauceti work` has nothing recent behind it and must look for itself,
