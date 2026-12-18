@@ -1045,7 +1045,9 @@ repository-admin permission on `TauCetiProject/TauCeti` with the same predicate 
 is persisted in the store, and appears in `status.settings` immediately. Every key of the controller's
 `DEFAULT_SETTINGS` can be set, and the value is parsed by the type of its initial value (below);
 anything else is rejected before the request is sent. `/admin/settings` itself takes one JSON object
-of keys to values, refuses the whole request when any key is unknown, and checks each value's type.
+of keys to values, refuses the whole request when any key is unknown, and checks each value's type;
+a retired key (`base_cache_recheck_seconds`, `base_cache_alert_seconds`) is accepted and ignored,
+by `settings set` too.
 `--url` points the command at the public endpoint when run from another machine. What each setting
 means is in the settings table of [controller.md](controller.md); `insertion_probe_budget_seconds` and
 `outbox_drain_budget_seconds` bound one pass's insertion probes and outbox pushes in wall-clock seconds
@@ -1103,6 +1105,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `early_staging_enabled` | `false` | `true` or `false` |
 | `early_staging_infrastructure_retries` | `1` | non-negative integer |
 | `attested_landing_enabled` | `false` | `true` or `false` |
+| `base_cache_endpoint` | `https://cache.taucetiproject.org/revisions` | text; empty skips the published-base lookup, whose only effect is the `dispatch-unpublished-base` journal entry: a head on a base with no published Lake map is dispatched at once, its staging building what it cannot restore ([controller.md](controller.md), CI section; decision 425) |
 | `withdraw_emptied_at_adoption` | `true` | `true` or `false` ([reject-empty-commits.md](reject-empty-commits.md)) |
 | `infrastructure_failure_limit` | `5` | integer, at least 0; 0 disables the automatic backoff ([escalation.md](escalation.md)) |
 | `automatic_retry_seconds` | `1800` | integer, at least 0; below 60 counts as 60 |
@@ -1476,7 +1479,7 @@ to 15 minutes for the answer, since the controller answers only once it holds it
 recording a large batch's landing can keep for minutes; if the answer is lost anyway, the request
 may still have been applied, so check `status`. Use this, not an admin
 merge: an admin merge supersedes the running head's CI and leaves `main` on a revision only `ci.yml`
-publishes, while the emergency lane lands the PR through the queue, as the next head in a batch of
+publishes (a change to a Lake build input then makes the next head's staging build cold), while the emergency lane lands the PR through the queue, as the next head in a batch of
 its own, on a pass of its own staging run, with its Lake cache published. With `emergency_evict` off
 the emergency batch waits for the running head to land. With it on (`uv run tauceti-queue settings
 set emergency_evict true`), the emergency batch takes the head at once unless the running head is about

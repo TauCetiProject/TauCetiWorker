@@ -130,12 +130,15 @@ UNAUDITED_SEED_SERVICE = "tauceti-unaudited"
 REPAIR_OUTPUTS_PREVIOUS_TIPS = 4
 # How many of the most recently landed heads lend their published tips as fetch candidates.
 REPAIR_OUTPUTS_LANDED_HEADS = 2
-# Staging is dispatched only on a base with a published Lake cache (`Controller._base_cache_ready`).
-# The base is covered by the revision map of itself or of a first-parent ancestor at most this many
-# commits back whose difference from the base touches no Lake build input (`lake_build_input`).
+# Staging on a base with no published Lake cache journals `dispatch-unpublished-base`
+# (`Controller._base_cache_ready`). The base is covered by the revision map of itself or of a
+# first-parent ancestor at most this many commits back whose difference from the base touches no
+# Lake build input (`lake_build_input`).
 BASE_CACHE_ANCESTORS = 20
-# `batches.urgent` of an emergency batch, which dispatches without waiting for a published base: it
-# is the means of publishing `main` again after an out-of-queue push.
+# How long a base found unpublished is remembered before it is probed again: a dispatch retried on
+# the same base does not repeat the probe, which can take minutes when the endpoint is slow.
+BASE_CACHE_MISS_SECONDS = 600
+# `batches.urgent` of an emergency batch.
 URGENT_EMERGENCY = 2
 # An emergency request whose allocation ends empty without a refusal (`_build_emergency`) is retried on
 # the next pass once; each further consecutive empty allocation for the same accepted head waits
@@ -405,14 +408,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # the attribution follow-ups in https://github.com/TauCetiProject/TauCetiWorker/issues/1250 are
     # addressed: ordinary heads are then only reported, and `gerat eject` pulls their blocking PR by hand.
     "stalled_head_eject_ordinary": False,
-    # Staging is dispatched only on a base whose exact Lake revision map (or that of an ancestor with
-    # the same build inputs) is published at this public endpoint, the one `pr-build.yml` reads
-    # (`LAKE_CACHE_REVISION_ENDPOINT_PUBLIC`). Empty disables the requirement. A base found
-    # unpublished is probed again after `base_cache_recheck_seconds`; a wait of
-    # `base_cache_alert_seconds` raises a status alert and one direct message (0: never).
+    # Before staging, a head's base is looked up at this public endpoint, the one `pr-build.yml`
+    # reads (`LAKE_CACHE_REVISION_ENDPOINT_PUBLIC`): with no exact Lake revision map for it (or for
+    # an ancestor with the same build inputs) the head is still dispatched, cold, and the dispatch
+    # journals `dispatch-unpublished-base` (decision 425). Empty skips the lookup.
     "base_cache_endpoint": "https://cache.taucetiproject.org/revisions",
-    "base_cache_recheck_seconds": 120,
-    "base_cache_alert_seconds": 7200,
     # The emergency lane (`bors emergency`, `POST /admin/emergency`): a repository admin's request that
     # an approved PR become the next head as a single-member batch (`_emergency`). Off: every request
     # is refused `disabled`; a request already accepted keeps running.
@@ -456,6 +456,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Empty: normal batching.
     "sprint_label": "",
 }
+
+# Settings that no longer exist. Setting or seeding one is accepted and ignored, so an older client,
+# script or stored value keeps working; a value still in the store is never read.
+# `base_cache_recheck_seconds`, `base_cache_alert_seconds`: the wait for a published base (decision 425).
+RETIRED_SETTINGS = frozenset({"base_cache_recheck_seconds", "base_cache_alert_seconds"})
 
 # The actor of the values `seed_setting` writes from the configuration file's `[settings]`.
 SEED_ACTOR = "configuration"
@@ -1080,9 +1085,10 @@ class Controller:
         # The CI recovery pass's stuck-head report (configuration `ci_recovery_report`), read for the
         # status and its one direct message per stuck period (`stuck_heads`). None: not reported.
         self.stuck_heads_report: str | None = None
-        # Reads a Lake revision-map URL for the published-base requirement (`_base_cache_ready`). None
-        # (the fixtures, native sources) leaves the requirement off; the service passes
-        # `revision_map_published`. Per base: (covering revision or None, checked at, detail).
+        # Reads a Lake revision-map URL for the published-base check (`_base_cache_ready`). None (the
+        # fixtures, native sources) leaves the check off; the service passes `revision_map_published`.
+        # Per base: (covering revision or None, checked at, detail); a miss is probed again after
+        # `BASE_CACHE_MISS_SECONDS`.
         self.revision_map_probe = revision_map_probe
         self._base_cache: dict[str, tuple[str | None, float, str]] = {}
 
@@ -1101,6 +1107,8 @@ class Controller:
             "host_jobs": int(self.setting("repair_lean_job_budget")),
         }
 
+    retired_settings = RETIRED_SETTINGS
+
     def effective_settings(self) -> dict[str, Any]:
         return {key: self.setting(key) for key in DEFAULT_SETTINGS}
 
@@ -1111,6 +1119,9 @@ class Controller:
         store then only records the actor, when it held no value for the key or the value was a
         configuration seed, so an operator's explicit choice is not replaced by a later seed."""
         with self._lock:
+            if key in RETIRED_SETTINGS:
+                self.log.info("ignoring retired setting %s", key)
+                return self.effective_settings()
             if key not in DEFAULT_SETTINGS:
                 raise ControllerError("unknown-setting", key)
             expected = DEFAULT_SETTINGS[key]
@@ -1169,6 +1180,8 @@ class Controller:
         for the key, or when the stored value was itself written by `actor` and differs; a value an
         operator set (any other actor) is kept. Returns whether the seed was written."""
         with self._lock:
+            if key in RETIRED_SETTINGS:
+                return False
             if key not in DEFAULT_SETTINGS:
                 raise ControllerError("unknown-setting", key)
             record = self.store.setting_record(key)
@@ -10943,9 +10956,11 @@ class Controller:
         return None, f"no published Lake map for the base {searched}{last_error}"
 
     def _base_cache_ready(self, head: dict[str, Any], now: float) -> bool:
-        """Whether the head may be dispatched on its base: the staging build must never start from a
-        `main` revision whose Lake cache is not published. False records the wait (a reason, one
-        `base-cache-wait` journal entry per base and, after `base_cache_alert_seconds`, one alert)."""
+        """Whether the head may be dispatched on its base now. A base with no published Lake map does
+        not hold the head (decision 425, A0): staging may build cold, and a passing staging run
+        publishes its tip's map before promotion, so the dispatch goes ahead and journals
+        `dispatch-unpublished-base` with the reason. False only when the head moved or publication
+        was turned off during the unlocked probe; the next pass decides."""
         endpoint = self.setting("base_cache_endpoint")
         if self.revision_map_probe is None or not endpoint:
             return True
@@ -10953,65 +10968,37 @@ class Controller:
             return True  # source-candidate CI reads its own cache scope
         base = head["base"]
         known = self._base_cache.get(base)
-        recheck = int(self.setting("base_cache_recheck_seconds"))
-        if known is None or (known[0] is None and now - known[1] >= recheck):
+        if known is None or (known[0] is None and now - known[1] >= BASE_CACHE_MISS_SECONDS):
             with self._lock.unlocked():
                 covering, detail = self._covering_revision(base, endpoint)
-            if len(self._base_cache) > 256:
-                self._base_cache.clear()
-            known = self._base_cache[base] = (covering, now, detail)
             current = self.store.row("batches", {"id": head["id"]})
             if current is None or any(current[key] != head[key] for key in ("state", "version", "tip", "base")):
                 return False  # the head moved during the probe; the next pass decides
+            if not self.setting("publication_enabled"):
+                return False  # turned off during the probe; `_dispatch` reports it on the next pass
+            if len(self._base_cache) > 256:
+                self._base_cache.clear()
+            known = self._base_cache[base] = (covering, now, detail)
         covering, _, detail = known
-        wait = self._state("base_cache_wait")
         if covering is not None:
-            if wait:
-                with self.store.transaction():
-                    self._set_state("base_cache_wait", None)
-                    if wait["base"] == base:
-                        self.store.journal(
-                            now,
-                            "base-cache-published",
-                            head["id"],
-                            base=base,
-                            revision=covering,
-                            waited_seconds=now - wait["since"],
-                        )
             return True
-        if head["urgent"] == URGENT_EMERGENCY:
-            with self.store.transaction():
-                self.store.journal(
-                    now, "dispatch-unpublished-base", head["id"], version=head["version"], base=base, detail=detail
-                )
-            return True
-        if not wait or wait["base"] != base or wait["batch_id"] != head["id"]:
-            wait = {"batch_id": head["id"], "base": base, "since": now, "detail": detail, "alerted_at": None}
-            with self.store.transaction():
-                self._set_state("base_cache_wait", wait)
-                self.store.journal(
-                    now, "base-cache-wait", head["id"], version=head["version"], base=base, detail=detail
-                )
-        elif wait["detail"] != detail:
-            wait["detail"] = detail
-            with self.store.transaction():
-                self._set_state("base_cache_wait", wait)
-        alert_after = int(self.setting("base_cache_alert_seconds"))
-        if alert_after and wait["alerted_at"] is None and now - wait["since"] >= alert_after:
-            wait["alerted_at"] = now
-            record = {
-                "action": "waiting for a published base cache",
-                "batch_id": head["id"],
-                "version": head["version"],
-                "cause": f"no Lake cache is published for base {base} after {now - wait['since']:.0f}s: {detail}",
-                "detail": "staging is not dispatched until it is; publish the base's cache (main push CI or by hand)",
-            }
-            with self.store.transaction():
-                self._set_state("base_cache_wait", wait)
-                self.store.journal(now, "base-cache-alert", head["id"], base=base, waited_seconds=now - wait["since"])
-                self._notify(f"base-cache-wait:{head['id']}:{base}", record)
-        self._reasons.append(f"head {head['id']} waiting for base {base} cache to be published ({detail})")
-        return False
+        reason = (
+            "emergency batch"
+            if head["urgent"] == URGENT_EMERGENCY
+            else "no wait for a published base (decision 425); staging may build cold and publishes the tip's map"
+        )
+        with self.store.transaction():
+            self.store.journal(
+                now,
+                "dispatch-unpublished-base",
+                head["id"],
+                version=head["version"],
+                base=base,
+                detail=detail,
+                reason=reason,
+            )
+        self._reasons.append(f"head {head['id']} dispatching on base {base} with no published Lake cache ({detail})")
+        return True
 
     def _dispatch(self, head: dict[str, Any], now: float, retry: int) -> None:
         candidate_ci = self._candidate_coordinator(batch_id=head["id"])
@@ -15481,16 +15468,6 @@ class Controller:
         else:
             stage = attempt["outcome"]
         info["stage"] = stage
-        wait = self._state("base_cache_wait")
-        info["base_cache_wait"] = None
-        if wait and wait["batch_id"] == head["id"] and wait["base"] == head["base"]:
-            info["base_cache_wait"] = wait
-            alert_after = int(settings["base_cache_alert_seconds"])
-            if alert_after and now - wait["since"] >= alert_after:
-                alerts.append(
-                    f"head {head['id']} has waited {now - wait['since']:.0f}s for base {head['base']} cache to be "
-                    f"published: {wait['detail']}"
-                )
         if candidate_ci is not None:
             failure = self.store.get_setting(f"source-ci:freeze-error:{head['id']}")
             if failure and failure["binding"] == [head["version"], head["tip"], head["base"]] and failure["count"] >= 3:
