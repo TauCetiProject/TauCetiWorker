@@ -232,7 +232,7 @@ class Sources(unittest.TestCase):
         shared = RepositoryIdentity(RepositoryRef(self.repo.forge, "TauCetiProject/tauceti-claims"), 11)
         self.assertEqual(claim.call_args.args[0], shared, "as the review engine's leases")
         self.assertEqual(claim.call_args.kwargs["source"], tauceti, "the key stays qualified by the PR's repository")
-        self.assertEqual(claim.call_args.kwargs["legacy"], tauceti, "old clients' leases in TauCeti are still read")
+        self.assertNotIn("legacy", claim.call_args.kwargs, "no lease is read in TauCeti")
         self.assertEqual(claim.call_args.kwargs["cache_base"], self.cfg.state / "claims")
         claims._lease_repository_ids.clear()
         self.source.api.repository.side_effect = OSError("unreachable")
@@ -1182,6 +1182,37 @@ ci="one/project"
             self.assertEqual(run_round(None, options, use_fleet_focus=False), 0)
         self.assertEqual(events, ["git.example.org", "work"], "a round that needs no source never activates it")
 
+    def test_a_deferred_native_round_asks_about_review_on_its_own_forge(self):
+        from tauceti_worker import github
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts, want
+
+        self.source.direct_source = True
+        native = Survey(worker_id="test")
+        native.reviewable.actionable.append(Candidate(2, "b" * 40))
+        worker = SimpleNamespace(cfg=self.cfg, gh=self.source)
+        asked = []
+
+        def execute(w, opts, prepared_survey):
+            asked.append(want(opts.only, "review"))
+            return 0
+
+        options = RoundOpts(only=["review"], agent="auto", work_model="auto", sandbox_host=True, dry_run=False)
+        with (
+            patch(
+                "tauceti_worker.multi_source.collect",
+                return_value=[
+                    ("github", SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project")), Survey("test")),
+                    ("forgejo", worker, native),
+                ],
+            ),
+            patch.object(github, "scoreboard_membership", lambda source=None: github._native(source) is self.source),
+            patch("tauceti_worker.multi_source.activate", side_effect=AssertionError("activated")),
+            patch("tauceti_worker.work_units.run_round", side_effect=execute),
+        ):
+            self.assertEqual(run_round(None, options, use_fleet_focus=False), 0)
+        self.assertEqual(asked, [True], "the not yet activated Forgejo round asks about its own forge, not GitHub")
+
     def test_native_authoring_activation_outage_falls_back_like_a_failed_tier(self):
         # The native PR tiers may all be declined on host records without activating the source,
         # so authoring's activation can be the first to find the source down.
@@ -1275,6 +1306,30 @@ ci="one/project"
         selected = execute.call_args.args[1]
         self.assertIs(execute.call_args.args[0], observations[1][1])
         self.assertEqual((selected.only, selected.landing_tier), (["review"], 1))
+
+    def test_review_is_offered_only_on_a_forge_where_this_workers_account_signs(self):
+        import contextlib
+
+        from tauceti_worker import github
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts
+
+        observations = self.observations([], [])
+        github_worker, native_worker = observations[0][1], observations[1][1]
+        for _, worker, survey in observations:
+            worker.cfg = self.cfg
+            survey.reviewable.actionable.append(Candidate(2, "b" * 40))
+        options = RoundOpts(only=["review"], agent="auto", work_model="auto", sandbox_host=True, dry_run=True)
+        for signing, expected in ((native_worker, native_worker), (github_worker, github_worker)):
+            with (
+                self.subTest(signs=expected is native_worker and "forgejo" or "github"),
+                patch.object(github, "signs_scoreboards", lambda source=None, signing=signing: source is signing.gh),
+                patch("tauceti_worker.multi_source.collect", return_value=observations),
+                patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+                patch("tauceti_worker.work_units.run_round", return_value=0) as execute,
+            ):
+                self.assertEqual(run_round(None, options), 0)
+            self.assertEqual([call.args[0] for call in execute.call_args_list], [expected])
 
     def test_a_forge_preference_walks_that_forges_landing_tiers_first(self):
         import contextlib
@@ -2556,6 +2611,137 @@ ci="one/project"
             enrich_targets(observations[0][1], observations[0][2])
         self.assertFalse(observations[0][2].target_inventory_available)
         self.assertFalse(observations[0][2].open_prs[0].origin_pr)
+
+    def test_a_body_listed_at_another_head_holds_its_targets_for_authoring(self):
+        # The survey and the cached inventory are two snapshots; a push between them must not stop
+        # every round's authoring, but the lagging PR's listed targets stay held.
+        from tauceti_worker.multi_source import enrich_targets
+
+        body = '<!--tauceti-target:v1 {"focus":"Algebra","id":"one-target"}-->\nOrigin-PR: https://git.example.org/one/project/pulls/2'
+        observations = self.observations(
+            [
+                PRInfo.from_json({"number": 1, "headRefOid": "a" * 40}),
+                PRInfo.from_json({"number": 3, "headRefOid": "c" * 40}),
+            ],
+            [],
+        )
+        with patch(
+            "tauceti_worker.github_state.read",
+            return_value=(
+                True,
+                [
+                    {"number": 1, "headRefOid": "b" * 40, "body": body},
+                    {"number": 3, "headRefOid": "c" * 40, "body": ""},
+                    {"number": 5, "headRefOid": "e" * 40, "body": body.replace("one-target", "opened-since")},
+                ],
+            ),
+        ):
+            enrich_targets(observations[0][1], observations[0][2])
+        github = observations[0][2]
+        self.assertFalse(github.target_inventory_available, "exact-head coverage is still incomplete")
+        self.assertTrue(github.target_authoring_available)
+        # A PR opened after the survey's snapshot holds its targets too.
+        self.assertEqual(
+            github.lagging_targets,
+            [(1, "b" * 40, ('["Algebra","one-target"]',)), (5, "e" * 40, ('["Algebra","opened-since"]',))],
+        )
+        self.assertEqual(github.errors, [])
+        self.assertIn("#1 at another head", github.target_inventory_note)
+        # Dedup still needs the exact head: the other head's body names neither targets nor origin.
+        self.assertEqual(github.open_prs[0].work_targets, ())
+        self.assertFalse(github.open_prs[0].origin_pr)
+
+    def test_a_pr_missing_from_the_marker_inventory_still_stops_authoring(self):
+        from tauceti_worker.multi_source import enrich_targets
+
+        observations = self.observations(
+            [
+                PRInfo.from_json({"number": 1, "headRefOid": "a" * 40}),
+                PRInfo.from_json({"number": 4, "headRefOid": "d" * 40}),
+            ],
+            [],
+        )
+        with patch(
+            "tauceti_worker.github_state.read",
+            return_value=(True, [{"number": 1, "headRefOid": "b" * 40, "body": ""}]),
+        ):
+            enrich_targets(observations[0][1], observations[0][2])
+        github = observations[0][2]
+        self.assertFalse(github.target_authoring_available)
+        self.assertEqual(github.lagging_targets, [])
+        self.assertEqual(
+            github.errors,
+            [
+                "GitHub target-marker inventory lacks the current markers of #4; new authoring waits for complete target coverage"
+            ],
+        )
+        # A listed body whose markers name fewer areas than the survey saw at the current head, or a
+        # row without a head, is no account of the PR's targets.
+        moved = '<!--tauceti-target:v1 {"focus":"Algebra","id":"one-target"}-->'
+        for row in (
+            {"number": 1, "headRefOid": "b" * 40, "body": moved},
+            {"number": 1, "body": moved},
+        ):
+            observations = self.observations(
+                [PRInfo.from_json({"number": 1, "headRefOid": "a" * 40, "target_focuses": ["Algebra", "Geometry"]})],
+                [],
+            )
+            if "headRefOid" not in row:
+                observations[0][2].open_prs[0] = PRInfo.from_json({"number": 1, "headRefOid": "a" * 40})
+            with patch("tauceti_worker.github_state.read", return_value=(True, [row])):
+                enrich_targets(observations[0][1], observations[0][2])
+            self.assertFalse(observations[0][2].target_authoring_available, row)
+        observations = self.observations(
+            [PRInfo.from_json({"number": 1, "headRefOid": "a" * 40, "target_focuses": ["Algebra"]})], []
+        )
+        with patch(
+            "tauceti_worker.github_state.read",
+            return_value=(True, [{"number": 1, "headRefOid": "b" * 40, "body": moved}]),
+        ):
+            enrich_targets(observations[0][1], observations[0][2])
+        self.assertTrue(observations[0][2].target_authoring_available)
+        observations = self.observations([PRInfo.from_json({"number": 1, "headRefOid": "a" * 40})], [])
+        with patch("tauceti_worker.github_state.read", return_value=(False, None)):
+            enrich_targets(observations[0][1], observations[0][2])
+        self.assertFalse(observations[0][2].target_authoring_available)
+        self.assertIn("inventory unavailable", observations[0][2].errors[0])
+
+    def test_authoring_proceeds_past_a_lagging_head_and_avoids_its_targets(self):
+        from tauceti_worker.config import ClaimCollision
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import NoEligibleWork, RoundOpts
+
+        target = '["Algebra","one-target"]'
+        worker = SimpleNamespace(cfg=self.cfg, gh=self.source)
+        options = RoundOpts(only=["roadmap"], agent="auto", work_model="auto", sandbox_host=True, dry_run=False)
+        for authoring in (True, False):
+            github = Survey("test")
+            github.open_prs = [PRInfo.from_json({"number": 1, "headRefOid": "a" * 40})]
+            github.target_inventory_available = False
+            github.target_authoring_available = authoring
+            github.lagging_targets = [(1, "a" * 40, (target,))] if authoring else []
+            observations = [
+                ("github", SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project")), github),
+                ("forgejo", worker, Survey("test")),
+            ]
+            with (
+                patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": "forgejo"}),
+                patch("tauceti_worker.multi_source.collect", return_value=observations),
+                patch("tauceti_worker.account_pressure.count_account", return_value={"github": 0, "forgejo": 0}),
+                patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+                patch("tauceti_worker.work_units.run_round", return_value=0) as execute,
+            ):
+                if authoring:
+                    self.assertEqual(run_round(None, options, use_fleet_focus=False), 0)
+                    self.assertEqual(execute.call_args.args[1].only, ["roadmap"])
+                    self.assertEqual(
+                        worker.cross_source_targets,
+                        [{"source": "github", "pr": 1, "head": "a" * 40, "targets": (target,)}],
+                    )
+                else:
+                    with self.assertRaises((ClaimCollision, NoEligibleWork)):
+                        run_round(None, options, use_fleet_focus=False)
+                    execute.assert_not_called()
 
 
 if __name__ == "__main__":

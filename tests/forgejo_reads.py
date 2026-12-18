@@ -23,7 +23,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tauceti_tools.forge import GITHUB, Forge, ForgeError, Incomplete, RepositoryRef
 
 from tauceti_worker import github_transport as transport
-from tauceti_worker.forgejo_reads import BoundedReadCache, ForgejoReadSource, ReadInvalidated, prune_state_cache
+from tauceti_worker.forgejo_reads import (
+    LISTING_PAGE_SIZE,
+    SWEEP_PAGES,
+    BoundedReadCache,
+    ForgejoReadSource,
+    ReadInvalidated,
+    prune_state_cache,
+)
 from tauceti_worker.github import GitHub
 from tauceti_worker.review_state import ReviewState
 
@@ -865,10 +872,12 @@ class IncrementalInventory(unittest.TestCase):
         self.repo = RepositoryRef(self.forge, "one/project")
         self.client = Forgejo(self.forge, token="t" * 8)
         self.now = time.time()
-        # number -> native state; three listing pages of open PRs, older ones last updated longer ago
+        # number -> native state; three sweeps of three listing pages of open PRs, older ones last
+        # updated longer ago
+        self.assertEqual((LISTING_PAGE_SIZE, SWEEP_PAGES), (20, 3))
         self.prs = {
-            n: dict(open=True, updated=self.now - 3600 - 60 * (121 - n), head="a" * 40, mergeable=True)
-            for n in range(1, 121)
+            n: dict(open=True, updated=self.now - 3600 - 60 * (181 - n), head="a" * 40, mergeable=True)
+            for n in range(1, 181)
         }
         self.calls = []
 
@@ -936,10 +945,10 @@ class IncrementalInventory(unittest.TestCase):
 
     def test_a_refresh_reads_closures_changes_and_one_page_instead_of_the_whole_listing(self):
         full = self.source.inventory(None)
-        self.assertEqual(self.numbers(full), list(range(120, 0, -1)))
+        self.assertEqual(self.numbers(full), list(range(180, 0, -1)))
         self.assertEqual(full["sweep"], 1)
         self.assertLess(full["since"], self.now - 3660)
-        self.assertEqual(len(self.calls), 4, "three pages and the empty page that ends them")
+        self.assertEqual(len(self.calls), 10, "nine pages and the empty page that ends them")
         self.calls.clear()
         self.prs[5].update(updated=time.time(), head="b" * 40)
         self.prs[7].update(updated=time.time(), open=False)
@@ -950,7 +959,7 @@ class IncrementalInventory(unittest.TestCase):
         self.assertEqual(refreshed["sweep"], 2)
         self.assertGreater(refreshed["since"], full["since"])
         self.assertEqual(
-            [path.split("?")[0].rsplit("/", 1)[1] for path in self.calls], ["issues", "issues", "pulls", "pulls"]
+            [path.split("?")[0].rsplit("/", 1)[1] for path in self.calls], ["issues", "issues"] + ["pulls"] * 4
         )
         self.assertEqual(sum("sort=recentupdate" in path for path in self.calls), 1)
 
@@ -963,8 +972,10 @@ class IncrementalInventory(unittest.TestCase):
         full = self.source.inventory(None)
         self.source.inventory(full)
         pulls = [path for path in self.calls if urlsplit(path).path.endswith("/pulls")]
-        self.assertEqual(len(pulls), 6, "the full listing's four pages and the refresh's two")
+        self.assertEqual(len(pulls), 14, "the full listing's ten pages and the refresh's four")
         self.assertTrue(all(stat(path) == ["false"] for path in pulls), pulls)
+        # Forgejo renders each listed PR with git work, so every pull listing asks for short pages.
+        self.assertTrue(all(parse_qs(urlsplit(path).query)["limit"] == ["20"] for path in pulls), pulls)
         self.assertTrue(all(stat(path) is None for path in self.calls if path not in pulls))
 
         # A projection that reads the diff stat keeps it; one that does not drops it.
@@ -972,7 +983,7 @@ class IncrementalInventory(unittest.TestCase):
         self.assertIs(self.source._fields_reader(None), self.source.reader)
         self.calls.clear()
         rows = self.source._fields_reader(["number", "title"]).pulls(self.repo, ["number", "title"], state="open")
-        self.assertEqual(len(rows), 120)
+        self.assertEqual(len(rows), 180)
         self.assertTrue(self.calls and all(stat(path) == ["false"] for path in self.calls))
         self.assertFalse([path for path in self.calls if "/files" in path or "/git/refs" in path], "no stat recovery")
         self.calls.clear()
@@ -984,21 +995,36 @@ class IncrementalInventory(unittest.TestCase):
 
     def test_the_sweep_sees_unmoved_changes_and_drops_closures_the_index_missed(self):
         inventory = self.source.inventory(None)
-        self.prs[15]["mergeable"] = False  # on the last page; its update time does not move
-        self.prs[60]["open"] = False  # closed without a newer update, so the closed feed misses it
+        self.prs[15]["mergeable"] = False  # in the last sweep; its update time does not move
+        self.prs[90]["open"] = False  # closed without a newer update, so the closed feed misses it
         for sweep in (1, 2):
             self.assertEqual(inventory["sweep"], sweep)
             inventory = self.source.inventory(inventory)
             self.assertEqual(next(r for r in inventory["rows"] if r["number"] == 15)["mergeable"], "MERGEABLE")
         inventory = self.source.inventory(inventory)
         self.assertEqual(next(r for r in inventory["rows"] if r["number"] == 15)["mergeable"], "UNKNOWN")
-        self.assertIn(60, self.numbers(inventory), "absence from one page proves nothing")
+        self.assertIn(90, self.numbers(inventory), "absence from one page proves nothing")
         self.calls.clear()
-        inventory = self.source.inventory(inventory)  # page 4 is empty: the sweep comes round
+        inventory = self.source.inventory(inventory)  # page 10 is empty: the sweep comes round
         self.assertEqual(inventory["sweep"], 1)
-        self.assertNotIn(60, self.numbers(inventory))
-        self.assertEqual(len(self.numbers(inventory)), 119)
-        self.assertEqual(sum("state=open" in path and "/issues" in path for path in self.calls), 4)
+        self.assertNotIn(90, self.numbers(inventory))
+        self.assertEqual(len(self.numbers(inventory)), 179)
+        # The issue index does no git work, so it keeps 50-row pages: four and the empty one ending them.
+        self.assertEqual(sum("state=open&limit=50" in path and "/issues" in path for path in self.calls), 5)
+
+    def test_an_empty_page_inside_a_sweep_ends_its_round(self):
+        for n in range(131, 181):
+            del self.prs[n]  # 130 open PRs: the third sweep reads page 7's ten rows, then an empty page 8
+        inventory = self.source.inventory(None)
+        self.prs[40]["open"] = False  # closed without a newer update, so the closed feed misses it
+        for sweep in (1, 2):
+            inventory = self.source.inventory(inventory)
+            self.assertEqual(inventory["sweep"], sweep + 1)
+        self.calls.clear()
+        inventory = self.source.inventory(inventory)
+        self.assertEqual(inventory["sweep"], 1)
+        self.assertNotIn(40, self.numbers(inventory))
+        self.assertEqual(sum("/pulls?" in path and "sort" not in path for path in self.calls), 2)
 
     def test_an_unusable_base_lists_in_full_and_a_failed_refresh_is_unavailable(self):
         for previous in (
@@ -1009,7 +1035,7 @@ class IncrementalInventory(unittest.TestCase):
             {"rows": {}, "since": 1.0, "sweep": 1},
         ):
             self.calls.clear()
-            self.assertEqual(len(self.source.inventory(previous)["rows"]), 120)
+            self.assertEqual(len(self.source.inventory(previous)["rows"]), 180)
             self.assertNotIn("issues", " ".join(self.calls))
         full = self.source.inventory(None)
         from tauceti_worker import forgejo_reads
@@ -1029,8 +1055,8 @@ class IncrementalInventory(unittest.TestCase):
         # A refresh the server rejects would fail every time, so it lists in full instead.
         self.client.request = rejecting
         self.calls.clear()
-        self.assertEqual(len(self.source.inventory(full)["rows"]), 120)
-        self.assertEqual(sum("/pulls?" in path and "sort" not in path for path in self.calls), 4)
+        self.assertEqual(len(self.source.inventory(full)["rows"]), 180)
+        self.assertEqual(sum("/pulls?" in path and "sort" not in path for path in self.calls), 10)
 
     def through_opener(self, before=None):
         """Answer the fixture through the real client's request; `opened` lists (endpoint, timeout).
@@ -1061,29 +1087,35 @@ class IncrementalInventory(unittest.TestCase):
             self.source.inventory(full)
             self.assertEqual(
                 opened,
-                [("pulls", 120)] * 4 + [("issues", 30), ("pulls", 120), ("pulls", 120)],
+                [("pulls", 120)] * 10 + [("issues", 30)] + [("pulls", 120)] * 4,
             )
             opened.clear()
-            self.client.request("GET", "repos/one/project/pulls?state=open&limit=50&page=1")
+            self.client.request("GET", "repos/one/project/pulls?state=open&limit=20&page=1")
         self.assertEqual(opened, [("pulls", 30)], "the client's own listing keeps its timeout")
         self.assertEqual(self.client.timeout, 30)
 
-    def test_a_cold_listing_of_1300_prs_at_a_minute_a_page_completes(self):
+    def test_a_cold_listing_of_1300_prs_at_over_a_second_a_pr_completes(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE
+
         self.prs = {n: dict(self.prs[1], updated=self.now - 3600 - n) for n in range(1, 1301)}
         now = [0.0]
 
-        def minute(path, timeout):
-            if timeout < 60:
-                now[0] += timeout
-                raise TimeoutError("timed out")  # each page takes a minute
-            now[0] += 60
+        def per_pr(path, timeout):
+            # 14 Dec 2026: Forgejo spent about 1.2 s rendering each listed PR, under nginx's 60 s cut.
+            cost = 1.3 * int(parse_qs(urlsplit(path).query)["limit"][0])
+            if cost >= 60 or timeout < cost:
+                now[0] += min(timeout, 60)
+                raise TimeoutError("timed out")
+            now[0] += cost
 
-        opened, opener = self.through_opener(minute)
+        opened, opener = self.through_opener(per_pr)
         with opener, patch("tauceti_worker.forgejo_reads._now", lambda: now[0]):
             inventory = self.source.inventory(None)
         self.assertIsNotNone(inventory, self.source.last_failure)
         self.assertEqual(len(inventory["rows"]), 1300)
-        self.assertEqual(len(opened), 27)
+        self.assertEqual(len(opened), 1300 // LISTING_PAGE_SIZE + 1)
 
     def test_a_full_listing_after_a_rejected_refresh_shares_the_refresh_deadline(self):
         import urllib.error

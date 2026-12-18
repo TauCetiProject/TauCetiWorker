@@ -1455,6 +1455,23 @@ class WithdrawnAtAdoption(QueueFixture):
         self.assertEqual((counters["prs_landed"], counters.get("prs_rejected", 0)), (1, 0))
         self.assertEqual(self.controller.input_for(PROJECT, 102)["reason"], "empty-commit")
 
+    def test_a_member_removed_under_the_module_time_limit_gets_the_queues_explanation(self):
+        """Decision 395 B: the worker's explanation names the module, its time and the limit."""
+        from tauceti_queue import module_times
+
+        note = module_times.MARKER + " `TauCeti.F102` took 900 s to elaborate; a new module may take at most 300 s."
+        self.emptied(explanation=note)
+        row = self.controller.input_for(PROJECT, 102)
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "empty-commit"))
+        self.tick()
+        [comment] = self.github.comments_for(102)
+        body = comment["body"]
+        self.assertIn("beyond the queue's per-module elaboration limit", body)
+        self.assertNotIn("the repair agent could not make this contribution pass", body)
+        self.assertNotIn("What failed", body)
+        self.assertIn("> " + note, body)
+        self.assertIn("make the module faster", body)
+
     def test_a_later_repair_cannot_restore_a_withdrawn_member(self):
         self.emptied()
         self.github.ci_policy = verdicts("fail")
@@ -3368,6 +3385,23 @@ class RepairOrReject(QueueFixture):
         self.assertEqual(seen, {101: (False, False), 102: (True, False)})
         self.assertEqual(adoption.provenance[f"{PROJECT}#102"], "withdrawn")
         return head
+
+    def test_a_labelled_member_removed_under_the_module_time_limit_is_withdrawn_not_anticipated(self):
+        from tauceti_queue import module_times
+
+        self.NOTE = module_times.MARKER + " `TauCeti.Other` took 900 s; a new module may take at most 300 s."
+        self.withdrawn_head()
+        row = {i["number"]: i for i in self.controller.inputs()}[102]
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "empty-commit"))
+        self.assertEqual(self.controller.store.journal_entries("problem-anticipated"), [])
+
+    def test_without_withdrawal_at_adoption_a_labelled_member_removed_under_the_limit_is_anticipated(self):
+        from tauceti_queue import module_times
+
+        self.controller.set_setting("withdraw_emptied_at_adoption", False, "t")
+        self.NOTE = module_times.MARKER + " `TauCeti.Other` took 900 s; a new module may take at most 300 s."
+        self.withdrawn_head()
+        self.assertEqual(len(self.controller.store.journal_entries("problem-anticipated")), 1)
 
     def test_a_labelled_member_the_agent_empties_is_withdrawn_and_not_closed_as_merged(self):
         head = self.withdrawn_head()

@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tauceti_tools.ci_candidate import RepositoryIdentity
 from tauceti_tools.forge import AmbiguousWrite, Forge, ForgeError, Forgejo, Incomplete, RepositoryRef
 
-from tauceti_queue.forgejo_git import ForgejoGitSource
+from tauceti_queue.forgejo_git import ForgejoGitSource, push_cause
 
 
 class SourceGit(unittest.TestCase):
@@ -596,18 +596,33 @@ class SourceGit(unittest.TestCase):
         self.assertEqual((self.pushes, self.reads), ([10, 10, 10, 5], 2))
 
     def test_consecutive_unknown_retention_pushes_leave_the_rest_for_a_retry(self):
-        with self.assertRaisesRegex(AmbiguousWrite, "refused or its outcome is uncertain"):
+        with self.assertRaisesRegex(
+            AmbiguousWrite, r"refused or its outcome is uncertain \(HTTP 504, transport failure or timeout\)$"
+        ):
             self._retention(self._updates(35), ["lost", "timeout", "ok", "ok"])
         self.assertEqual((self.pushes, self.reads), ([10, 10], 2))
 
     def test_a_definitive_refusal_stops_the_later_pushes_and_is_reconciled(self):
         updates = self._updates(23)
-        with self.assertRaisesRegex(AmbiguousWrite, "refused or its outcome is uncertain"):
+        with self.assertRaisesRegex(AmbiguousWrite, r"refused or its outcome is uncertain \(rejected\)$"):
             self._retention(updates, ["reject", "ok", "ok"])
         self.assertEqual((self.pushes, self.reads), ([10], 2))
         # Refused because another controller already created the identical refs: reconciled.
         self._retention(updates, ["reject"], [None, dict(updates)])
         self.assertEqual((self.pushes, self.reads), ([10], 2))
+
+    def test_push_causes_are_fixed_labels_never_gits_text(self):
+        def result(code, stderr):
+            return subprocess.CompletedProcess([], code, b"", stderr)
+
+        url = b"https://git.example.org/team/Math.git"
+        self.assertEqual(push_cause(result(128, b"error: RPC failed; HTTP 502 curl 22 " + url)), "HTTP 502")
+        self.assertEqual(
+            push_cause(result(128, b"fatal: unable to access '" + url + b"': Operation timed out")), "timeout"
+        )
+        self.assertEqual(push_cause(result(128, b"fatal: the remote end hung up unexpectedly")), "disconnect")
+        self.assertEqual(push_cause(result(128, b"fatal: unable to access: Could not resolve host")), "connect failed")
+        self.assertEqual(push_cause(result(1, b"fatal: " + url + b" said something new")), "git exit 1")
 
     def test_shared_outbox_retention_stops_at_the_first_unknown_outcome(self):
         with self.assertRaisesRegex(AmbiguousWrite, "refused or its outcome is uncertain"):

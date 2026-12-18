@@ -132,7 +132,7 @@ rest) when no review is claimable. A few review-first workers keep approvals flo
 the queue while the rest of the pool works through long conflict rebases.
 
 Set `TAUCETI_PRIORITY_LABELS` in a worker's environment to a comma-separated list of labels
-(case-insensitive, for example `grh`) to have every worker review PRs carrying one of them before
+(case-insensitive, for example `grh`) to have every reviewer's worker review PRs carrying one of them before
 any other PR work, on either forge. On a fleet host, `tauceti-fleet workers HOST --env
 TAUCETI_PRIORITY_LABELS=grh` sets it for every worker and `--unset-env TAUCETI_PRIORITY_LABELS`
 switches it off; empty means off. Label names may contain spaces. Those reviews share the
@@ -645,11 +645,15 @@ before.
 The collector measures allocated bytes across shared and worker-private caches, counting
 hard-linked inodes once. Its eviction target defaults to 25% of filesystem capacity;
 `TAUCETI_CACHE_MAX_GIB` sets an explicit target instead. Pressure collection begins when
-that target is exceeded or free space falls below 15%, and aims to restore 20% free space.
+that target is exceeded or free space falls below 15%, and aims to restore 20% free space. On large
+disks these reserves are capped at 40 and 60 GiB free, but never below 2.5% and 3% of the disk: on
+a 3.5 TiB host collection starts below about 89 GiB free and stops at about 107 GiB, above a 60 GiB
+host disk alarm (decision 411). The start reserve grows only on disks over 1600 GiB, the stop
+reserve over 2000 GiB.
 The full measurement walks every name in the shared pool and in every worker's build trees, which
 keeps their filesystem metadata cached, so collections in between reuse the last one, grown by the
 device's growth since. A full measurement runs every 12 hours (`TAUCETI_CACHE_INVENTORY_HOURS`),
-at once when free space nears 20% or growth may have crossed the target, and, once one has found
+at once when free space nears 20% (at most 60 GiB, on every disk size) or growth may have crossed the target, and, once one has found
 the target exceeded, again for the target alone only every 6 hours
 (`TAUCETI_CACHE_CAP_INVENTORY_HOURS`): where workers' own build trees hold most of the bytes,
 deletion cannot meet the target, and walking again every run only confirms it. The cleanup report's
@@ -725,9 +729,9 @@ so these policy files are never listed as workers. An operator-supplied `LAKE_CA
 measured or deleted. The cap bounds the store between rounds, not within one: a cold worker's first
 round can still write several GiB before the next boundary.
 
-Below 5% free space, new rounds enter `waiting-storage`, without consuming repair attempts
-or escalating failure backoff. Existing rounds continue; admission resumes automatically above
-15% free. The existing cleanup service is requested asynchronously under pressure, with a
+Below 5% free space (at most 20 GiB), new rounds enter `waiting-storage`, without consuming repair
+attempts or escalating failure backoff. Existing rounds continue; admission resumes automatically
+above 15% free (at most 40 GiB, on every disk size). The existing cleanup service is requested asynchronously under pressure, with a
 five-minute request cooldown, in addition to its hourly schedule. No root, GitHub requests,
 whole-fleet drain, or human-resume action is needed.
 
@@ -899,6 +903,18 @@ To deploy new worker code without losing work:
 A runner still executing the previous release does not understand the
 graceful request; the manager then waits until that worker reports that it is
 sleeping between rounds, and stops it then.
+
+Workers of the old and new release share the host's records while a rolling
+deploy runs, so a change to a shared record format can take full effect only
+once every old round has ended. The Forgejo lease back-off is one: since
+reviews and branch leases (fix, rebase and other branch writes) got separate
+pauses, an old worker's branch lease timeout or success still writes the review
+pause, so it can pause or end the new workers' reviews, and old workers' branch
+work still waits out review pauses and ignores branch pauses. This is intended
+and lasts only until the old rounds exit. The lease slots and each kind's probe
+stay shared and intact throughout, and the slot limit holds with one exception:
+an old worker admits a review probe before counting the slots, so its probe
+can be one attempt over the limit when the slots are full.
 
 ## The manager, and running past logout
 

@@ -94,5 +94,10 @@
   "bump_auto_max_seconds": 14400,
   "bump_auto_blocked": false,
   "control_lane_enabled": false,
-  "sprint_label": ""
+  "sprint_label": "",
+  "prepare_whole_library_checks": false,
+  "module_time_new_limit_seconds": 300,
+  "module_time_slowdown_percent": 150,
+  "module_time_slowdown_seconds": 60,
+  "module_time_queue_factor_percent": 150
 }
