@@ -47,13 +47,12 @@ From `leanprover/fro-infra` `machines/tauceti-git/` (row F1) and the public API:
   kim-em/TauCeti and CBirkbeck/TauCeti (1.5 GB each), TauCetiProject/tauceti-claims.
 
 urd mirrors these settings in `/etc/forgejo/app.ini` and nginx (F19, F20). Differences that stay:
-the official Forgejo binary has neither patch and reports its version as `17.0.2+gitea-1.22.0`
-rather than `17.0.2`; nginx on urd has 180 s proxy timeouts (decision 365); `[cron.git_gc_repos]`
-is weekly with a 2 h timeout, as in fro-infra PR 31.
-
-Before the final cutover, decide which binary goes public (section 4): 17.0.3 (10 Dec 2026) has
-security fixes, and without `pr-list-stat.patch` every listing the queue and workers make with
-`stat=false` runs one `git diff-tree` per PR again. Rehearse with the binary that will go public.
+nginx on urd has 180 s proxy timeouts (decision 365); `[cron.git_gc_repos]` is weekly with a 2 h
+timeout, as in fro-infra PR 31. urd runs Forgejo 17.0.2 built with both patches (section 4), which
+reports `17.0.2` like the old host; the official binary has neither patch and reports
+`17.0.2+gitea-1.22.0`, and without `pr-list-stat.patch` every listing the queue and workers make
+with `stat=false` runs one `git diff-tree` per PR again. Rehearse with the binary that will go
+public.
 
 ## 1. The dump (as root on tauceti-git)
 
@@ -281,13 +280,14 @@ Each command stops the `set -e` shell on failure: the ref lists must be equal (t
 same files) and `fsck` must succeed on every repository. In the rehearsal fsck took 203 s, most of
 the restore's five minutes.
 
-`fsck` also reports "object file is empty" for five loose objects in TauCetiProject/TauCeti, under
-`objects/64/5135…`, `63/592f…`, `50/e76d…`, `2a/0049…` and `93/496f…`. They are 0 bytes, dated
+`fsck` also reports "object file is empty" for six loose objects in TauCetiProject/TauCeti, under
+`objects/64/5135…`, `63/592f…`, `50/e76d…`, `2a/0049…`, `93/496f…` and `f4/4374…` (the rehearsal
+counted five and missed `f4/4374…`; the final round on 18 Dec found all six). They are 0 bytes, dated
 18 Nov 2026 12:12 UTC (around the 18 Nov restore), present on live too, and unreachable: fsck
 reports no broken links and `forgejo_restore.py check` no broken refs. Left in place they may make
 urd's weekly `git_gc_repos` fail. In the final round delete them before starting Forgejo; nothing
 reachable changes. The block lists every empty loose object and deletes only if there are exactly
-five, with these prefixes, all modified on 18 Nov 2026 between 12:00 and 12:30 UTC:
+six, with these prefixes, all modified on 18 Nov 2026 between 12:00 and 12:30 UTC:
 
 ```sh
 O=/var/lib/forgejo/repositories/taucetiproject/tauceti.git/objects
@@ -295,7 +295,7 @@ sudo -u git env TZ=UTC find $O -path "$O/[0-9a-f][0-9a-f]/*" -type f -empty -pri
   | LC_ALL=C sort -k2 > empty-objects-$ROUND.txt
 cat empty-objects-$ROUND.txt
 if [ "$(awk '$1 >= "2026-11-18T12:00" && $1 <= "2026-11-18T12:30" {print substr($2, 1, 7)}' empty-objects-$ROUND.txt | tr '\n' ' ')" \
-     = "2a/0049 50/e76d 63/592f 64/5135 93/496f " ] && [ "$(wc -l < empty-objects-$ROUND.txt)" -eq 5 ]; then
+     = "2a/0049 50/e76d 63/592f 64/5135 93/496f f4/4374 " ] && [ "$(wc -l < empty-objects-$ROUND.txt)" -eq 6 ]; then
   awk -v O=$O '{print O "/" $2}' empty-objects-$ROUND.txt | sudo -u git xargs -r rm -v --
 else
   echo 'unexpected empty objects: stop and look before deleting anything'
@@ -413,15 +413,18 @@ cutover. Stop urd's Forgejo again (`sudo systemctl stop nginx forgejo`) if it is
 
 ## 4. Before the cutover
 
-- **Binary.** Live runs 17.0.2 with two patches; 17.0.3 (10 Dec 2026) has security fixes. Choose
-  one of: the official 17.0.3 release (verified as 17.0.2 was, F19), or 17.0.3 built with
-  fro-infra's two patches (the signed `forgejo-src-17.0.3.tar.gz`, patched, built with
-  `TAGS="bindata timetzdata sqlite sqlite_unlock_notify" make backend` and the Go version its
-  `go.mod` names). Install it as `/usr/local/bin/forgejo-<version>` and move the `forgejo` link to
-  it. A minor version starts on a 17.0.2 database without manual steps, but rerun section 3 with
-  the chosen binary on the rehearsal copy, including a browser GitHub sign-in if possible, before
-  the cutover. The rehearsal copy is still in place on urd, so this needs no new dump and takes
-  about 10 minutes.
+- **Binary.** The 18 Dec 2026 move used 17.0.2 with fro-infra's two patches, the version the old
+  host ran: the signed `forgejo-src-17.0.2.tar.gz`, patched with `fix-model-init-funcs.patch` and
+  `pr-list-stat.patch` (fro-infra 4805c0f), built with
+  `make TAGS="bindata timetzdata sqlite sqlite_unlock_notify" backend` and the Go version its
+  `go.mod` names (1.26.11), installed as `/usr/local/bin/forgejo-17.0.2-tauceti` with the
+  `forgejo` link pointing to it and the official `forgejo-17.0.2` beside it for rollback (F19).
+  17.0.3 (10 Dec 2026) has security fixes; upgrading to it is a separate decision. For a later
+  move, build the same way from the signed source of the chosen version, install it as
+  `/usr/local/bin/forgejo-<version>` and move the `forgejo` link to it. A minor version starts on
+  an older 17.0.x database without manual steps, but rerun section 3 with the chosen binary on
+  the move's rehearsal copy (before it goes public), including a browser GitHub sign-in if
+  possible, before the cutover.
 - **DNS TTL.** A day ahead, Kim sets the `git.` A and AAAA records' TTL to 60 s (they are DNS-only,
   not proxied).
 - **TLS.** Prefer DNS-01, which gets the certificate before the cutover with no open port: Kim
@@ -513,7 +516,7 @@ for H in tauchonki chungus4 chungus5; do ssh $H cat .config/tauceti-fleet/host.j
    consistent; `refs-final.txt` and `counts-final.txt` are the baseline. Then Joscha or Sebastian
    deploy the fro-infra change that keeps it off (section 4). nginx there answers 502 from now on.
 4. **Restore** on urd: section 2 with `ROUND=final`: unpack, install, WAL mode, refs equal to
-   `refs-final.txt`, fsck, deleting the five empty objects, `doctor check`, start.
+   `refs-final.txt`, fsck, deleting the six empty objects, `doctor check`, start.
 5. **Check** through the tunnel: section 3 without the push, `$U` only. The server-side refs must
    equal `refs-final.txt` and the counts must equal `counts-final.txt`. Stop here and use
    section 6 if anything differs.
@@ -592,12 +595,23 @@ possible.
   Joscha or Sebastian retire it. Before Forgejo there is shut down for good, remove chungus2's line
   from `/root/.ssh/authorized_keys` on `tauceti-git` (added by hand on 18 Dec 2026, outside
   fro-infra).
-- Once that backup has been restored elsewhere, delete the dumps: `/home/kim/forgejo-move` on the
-  old host, `/var/lib/forgejo-move` on urd.
+- Once that backup has been restored elsewhere, delete the dumps: `/var/lib/forgejo/move` on the
+  old host (where the 18 Dec 2026 final dump was made, as root; a run of the section 1 script
+  would instead leave its files in `/home/kim/forgejo-move`), `/var/lib/forgejo-move` on urd.
 - Add a backup on urd (F17 has none): a daily `VACUUM INTO` copy of the database and a tar of
   `custom/`, `data/` and `repositories/` as in section 1 to `/var/lib/forgejo-backup` on the root
   disk, copied off the host, together with `/etc/forgejo` (the tar does not hold urd's secret
   files). Test a restore from it on another machine before
   deleting the final dump.
+- Settings to check on the new host by hand, since `app.ini` does not hold them (both were missing
+  after 18 Dec 2026 and set later that day):
+  - `receive.autogc false` on TauCetiProject/TauCeti (decision 308, F3):
+    `sudo -u git git -C /var/lib/forgejo/repositories/taucetiproject/tauceti.git config receive.autogc false`.
+    The dump copies the repository's `config` from the old host, which never had it set; read it
+    back after the restore and set it if it is not `false`.
+  - The weekly `forgejo-sqlite-analyze.timer` (F1): Forgejo never runs `ANALYZE` itself, so
+    without it the query planner statistics go stale. Install the service and timer F1 describes,
+    `sudo systemctl daemon-reload && sudo systemctl enable --now forgejo-sqlite-analyze.timer`,
+    and run `sudo systemctl start forgejo-sqlite-analyze.service` once to check it.
 - Update [production-config.md](production-config.md): F1, F2 and F3 to urd and `/etc/forgejo/app.ini`,
   F19 and F20 to their live state, C12 to the new addresses.
