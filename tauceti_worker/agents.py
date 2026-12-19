@@ -3,6 +3,7 @@ argv path and the repo-scoped bubble sandbox path (plus per-worker $HOME isolati
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import fcntl
 import functools
@@ -1902,9 +1903,12 @@ TAUCETI_CACHE_REVISION_URL = os.environ.get("TAUCETI_CACHE_REVISION_URL", f"http
 class BuildCacheUnavailable(NoProgress):
     """A known pre-agent outage, never chargeable to a PR's attempt budget."""
 
-    def __init__(self, message: str, *, log_file: Path | None = None):
+    def __init__(self, message: str, *, log_file: Path | None = None, timed_out: bool = False):
         super().__init__(message)
         self.log_file = log_file
+        # A preparation command hit its timeout (host contention): a deferral, recorded as
+        # no-progress. Refusals, integrity stops and broken checkouts stay failures.
+        self.timed_out = timed_out
 
 
 class AgentLaunchUnavailable(BuildCacheUnavailable):
@@ -1972,6 +1976,35 @@ def host_build_cache_context(cwd: Path, env: dict, logdir: Path, *, cache_wait: 
         env.pop(ENABLE, None)
 
 
+def _shared_mathlib_unavailable(error: Exception, logdir: Path) -> BuildCacheUnavailable:
+    """The round's deferral for a shared Mathlib outage, with its detail in shared-mathlib-prepare.log.
+
+    Mathlib extraction already appends its own output there; every other cause (a `lake env lean`
+    timeout in `signature()`, a lock wait, a refused pin) is recorded here, with whatever output a
+    timed-out command captured, so the log the failure names always exists and describes it. Only a
+    timed-out command marks the deferral `timed_out`."""
+    message = f"shared Mathlib preparation unavailable: {error}"
+    path = logdir / "shared-mathlib-prepare.log"
+    lines = [f"{datetime.now(UTC).isoformat(timespec='seconds')} {message}"]
+    cause = error.__cause__
+    timed_out = isinstance(cause, subprocess.TimeoutExpired)
+    if timed_out:
+        for name in ("stdout", "stderr"):
+            output = getattr(cause, name)
+            if isinstance(output, bytes):
+                output = output.decode(errors="replace")
+            if output:
+                lines.append(f"--- captured {name} before the timeout ---\n{output.rstrip()}")
+    try:
+        logdir.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", errors="replace") as log_file:
+            log_file.write("\n".join(lines) + "\n")
+    except OSError as write_error:
+        log(f"shared Mathlib: could not write {path}: {write_error}")
+        return BuildCacheUnavailable(message, timed_out=timed_out)
+    return BuildCacheUnavailable(message, log_file=path, timed_out=timed_out)
+
+
 @contextlib.contextmanager
 def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
     if not TAUCETI_CACHE_SERVICE:
@@ -1992,9 +2025,7 @@ def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
                 finally:
                     env.pop("TAUCETI_SHARED_MATHLIB_VIEW", None)
         except shared_mathlib.Unavailable as error:
-            raise BuildCacheUnavailable(
-                f"shared Mathlib preparation unavailable: {error}", log_file=logdir / "shared-mathlib-prepare.log"
-            ) from error
+            raise _shared_mathlib_unavailable(error, logdir) from error
         return
     with tempfile.TemporaryDirectory(prefix="tauceti-lake-config-") as tmp:
         config = Path(tmp) / "lake.toml"
@@ -2044,9 +2075,7 @@ def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
                 finally:
                     env.pop("TAUCETI_SHARED_MATHLIB_VIEW", None)
         except shared_mathlib.Unavailable as error:
-            raise BuildCacheUnavailable(
-                f"shared Mathlib preparation unavailable: {error}", log_file=logdir / "shared-mathlib-prepare.log"
-            ) from error
+            raise _shared_mathlib_unavailable(error, logdir) from error
 
 
 def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict | None:
@@ -2752,6 +2781,23 @@ def _parse_agy_token_json(raw: str) -> str | None:
     return text if isinstance(parsed, dict) and parsed else None
 
 
+_GO_KEYRING_B64_PREFIX = "go-keyring-base64:"
+_GO_KEYRING_HEX_PREFIX = "go-keyring-encoded:"  # older go-keyring releases wrote hex
+
+
+def _decode_agy_keyring_value(raw: str) -> str:
+    """Decode Antigravity's OS keyring payload, including go-keyring's macOS wrappers."""
+    text = (raw or "").strip()
+    try:
+        if text.startswith(_GO_KEYRING_B64_PREFIX):
+            return base64.b64decode(text[len(_GO_KEYRING_B64_PREFIX) :].strip(), validate=True).decode("utf-8")
+        if text.startswith(_GO_KEYRING_HEX_PREFIX):
+            return bytes.fromhex(text[len(_GO_KEYRING_HEX_PREFIX) :].strip()).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return ""
+    return text
+
+
 def _agy_keyring_token() -> str | None:
     """Read only Antigravity's OAuth token entry from the OS keyring when available."""
     if sys.platform.startswith("linux"):
@@ -2772,7 +2818,7 @@ def _agy_keyring_token() -> str | None:
         return None
     if proc.returncode != 0:
         return None
-    return _parse_agy_token_json(proc.stdout)
+    return _parse_agy_token_json(_decode_agy_keyring_value(proc.stdout))
 
 
 def _read_agy_oauth_token(cfg: Config) -> str | None:

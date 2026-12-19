@@ -542,6 +542,66 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    Final verification's build and the drivers' builds are capped; cache fetches and the audit and lint
    drivers themselves are not, since `lint-env.sh` picks its shards' threads and the heavy-check lock
    bounds those checks.
+
+   **Host-wide Lean job budget** (decision 330, option A; decision 231, option C;
+   `tauceti_queue/repair_lean_budget.py`). The next head's pre-rebased preparation is the queue's long
+   pole, and its whole-library build is about two thirds of it, so that one build may run wider while
+   the other workers' builds run narrower and the host's total stays as it was. The controller's
+   runtime settings `critical_lean_jobs` (default 32) and `repair_lean_job_budget` (default 48, three
+   builds at 16) reach the worker in the claim's `extra.lean_budget` and in every renewal; a
+   controller that sends neither, `critical_lean_jobs` at most the per-build cap, or a budget of 0
+   leaves every build at the per-build cap.
+   - Each worker process holds a lease in `lean-jobs/` beside the task roots (as the heavy-check
+     lock; `TAUCETI_REPAIR_LEAN_BUDGET_DIR` overrides, `off` disables) from its start for as long as
+     it lives, idle or not (a worker that cannot publish its task's reservation gives its lease up,
+     so no boost runs beside it unseen): it holds the flock of `worker-<pid>.lock`, so the next reader clears a killed worker's
+     lease, and `worker-<pid>.json` says whether its task is the critical preparation
+     (`repair_task.pre_rebased`) and the task's reservation: the most Lean jobs granted to one of its
+     builds plus its lookahead helpers' jobs. The reservation only grows during a task, even when a
+     fallback narrows it (the compilers already running keep their memory until they finish), and
+     drops to 0 when the task ends. Workers read the leases, decide and publish under one host-wide
+     flock, `lean-jobs/allocation.lock`, so two workers never decide on the same stale picture.
+   - Each worker `lake build` at the per-build cap is granted its jobs as it starts. The critical
+     preparation gets `critical_lean_jobs` when both other workers hold leases (a worker on older
+     code, or one that could not register, never builds unseen beside a boost), none holds a boost,
+     and memory allows (at least 32 GiB available and every enclosing cgroup's `full` memory
+     pressure under 10% over a minute), less what the others' reservations take beyond the budget,
+     never below the cap. Any other task, while a critical lease holds more than the cap (or has
+     not built yet), gets half of what that leaves of the budget, no more than the budget has left,
+     at least 4 and at most the cap: 32 + 8 + 8 with the defaults, and its lookahead budget shrinks
+     in proportion and to what the others' reservations leave (with the defaults 4 helpers at 1 job
+     beside a boost alone). A worker that was already building at 16
+     keeps that build; a third worker starting beside a boost and a full build then gets 4, so the
+     host's worst case is 52 jobs, against 48 with three 16-job builds. Other commands (`lake env`,
+     the source lints), builds capped lower (a lookahead helper's share) and the agent's own builds
+     never boost; the agent and the parallel repair's group runners take the task's narrower share
+     when there is one. A boost whose slots or reservation cannot be written gets the cap, and a
+     lookahead plan whose reservation cannot be written gets one helper at one job. Boosting off, a
+     fallback or unreadable memory stop new boosts only: another task still narrows beside a boost
+     whose compilers may be running.
+   - A boosted build's Lake pool is wider, but each of its Lean processes is as today's: the compiler
+     wrapper (`scripts/tauceti-lean`) gives it the per-build cap as its thread count and holds one of
+     the lease's `slots-<pid>/slot-<n>` flocks while it runs, taking only `n` below the number in
+     `slots-<pid>/limit` (bound read-only into the sandbox). Lowering `limit` narrows the running build
+     as its current modules finish. A Lean started by a slot holder runs under its holder's slot
+     (`TAUCETI_LEAN_SLOT_HELD`), so nested compilers never wait for each other; a lock error that is
+     not contention runs Lean without a slot rather than wait.
+   - While the critical preparation runs, the worker samples memory every 10 s. When it is tight
+     (under 8 GiB available, a cgroup's `full` pressure over 10 s at 50%, or at 40% in three samples
+     in a row; systemd-oomd kills a repair unit when the repair slice is above 80% for 30 s), `limit`
+     drops to the cap at once and `lean-jobs/fallback.json` keeps later critical preparations at the
+     cap until 30 minutes after the last sample at 40% or tight that the fallen-back preparation's
+     watch took (a later preparation starts a boost only at under 10% pressure over a minute and
+     32 GiB available). A single sample at 40% is not
+     enough: on tauchonki2 such one-off readings ended 12 of 39 boosts (6 to 10 Dec), while each
+     oomd kill followed minutes of climbing pressure. Three samples in a row missing either
+     memory figure, `critical_lean_jobs` turned off, the others' reservations unreadable, or another
+     worker without a lease (one that gave it up builds unseen) narrow the
+     running build the same way, without holding the others back; a lower `critical_lean_jobs` or
+     `repair_lean_job_budget` narrows it to what they now allow. A `limit` write that fails is
+     retried at every sample. The compilers already running finish their current modules, so memory
+     recovers as they do, not at once.
+
 4. **Agent.** The prompt (`repair.compose_prompt`) opens with the task's instruction verbatim, then
    says what happened in plain words (for a rebase conflict: the queue is replaying this batch onto the
    current `main` commit with git, the replay stopped at PR N's commit with conflicts in these files,
@@ -617,7 +677,47 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    and the turn's prompt says so (`repair.fix_lean_limit_note`). `lake build` (unless an argument is
    exactly `env` or `lean`), `check-findings` and the worker's own checks are not limited, and a value the shim cannot read leaves the command unlimited.
    Task 1985's fix agent once spent 58 of its session's 60 minutes in one `lake env lean` of a scratch
-   profiler with `maxHeartbeats 0`. The prompt states the aim (every constituent PR's mathematics
+   profiler with `maxHeartbeats 0`. In every turn the task also sets `TAUCETI_AGENT_COMMAND_LIMIT_SECONDS`
+   to `RunnerConfig.command_limit` (ten minutes; `repair.COMMAND_LIMIT_SECONDS`, 0 turns it off): the
+   shell guard starts `agent-tools/command-watch` beside each command the agent runs (the outermost
+   `bash -c` of one tool call; a bash that command starts finds its owner, `__TAUCETI_WATCHED`, alive
+   and adds no watch). The command is the shell, everything below it and everything in its session
+   that started after it (Claude Code and Codex start each command's shell as a session leader, so an
+   orphaned grandchild or a background job stays in it). At the limit the watch freezes all of that
+   (the shell first, and only while it is still the watch's parent, so its pid cannot have been
+   reused; every signal goes through a pidfd checked against the process's start time),
+   SIGKILLs everything but the shell, appends a message to the shell's stderr telling the
+   agent not to rerun the command but to narrow it (with the import queries below), and kills the
+   shell last, so nothing writes after the message and the agent sees status 137. A command whose
+   shell exits within the limit but leaves a background job in its session has the job killed at the
+   same limit. Whatever the program, Python, a shell loop, `find`, `grep -r` or `lake env lean`, it is
+   limited. A command line that builds or waits for a build is not (`repair_agent_tools.unlimited`:
+   a simple command with a `lake` word followed by `build` and no `env` or `lean` between, whatever
+   Lake's options, quoting, redirections or line continuations, anything naming `.tauceti-repair/build*` or
+   `.tauceti-repair/check*`, which covers the scoped build, `check`, `check-findings` and waiting out
+   the worker's streamed build on `build.lock` or `build.log`, and the parallel groups'
+   `python3 <tools>/build`), anywhere in the line, a comment or heredoc included, so a compound command
+   that also builds runs unlimited. The worker's own builds and checks never source the guard. The
+   watch holds none of the command's output, waits on a pidfd (polling each second where the worker's
+   Python has none), and leaves the command unlimited on any error or a value it cannot read. What it
+   does not cover: a shell other than bash (Codex can be told to run one), a process that starts its
+   own session and whose parent exits (it has left both the tree and the session; only a cgroup would
+   hold it), and a harness whose stderr
+   is a socket, which `/proc/<pid>/fd/2` cannot reopen, so the message is lost though the command is
+   still stopped. Task 2046's first turn (batch 1551's prepare, 6 December) spent 24, 20 and 15 minutes in
+   three Python scripts under `.lake/scratch` that walked the whole library's import closures, the last
+   ended only by the session limit, while the queue's head waited with 255 PRs behind it. Over the two
+   weeks before it, 37,193 agent commands in the Claude repair transcripts on `tauchonki2` (2,870
+   sessions), split by that rule: the 29,009 that were not builds had a median under a second, a 99th
+   percentile of 9 s and a 99.9th of 105 s, and all 9 over ten minutes were runaways (the three above, a
+   whole-library import, `git log -S` in Mathlib's history and a hand-rolled recompile loop, each to the
+   two-hour shell limit, unbounded `lake env lean` scratch files of 58 and 60 minutes, and a 600 s
+   `sleep` on a build the agent had put in the background); the 8,184 builds and waits had a 99th
+   percentile of 28 minutes and 196 over ten minutes (waits on the worker's build of up to 94), which
+   is why they are left alone. The prompt names the limit and the cheap import
+   queries (`repair.command_limit_sentence`, `repair_agent_tools.IMPORT_QUERIES`): `lake query
+   +Module.Name:imports` and `+Module.Name:transImports` (a module's direct imports and its whole
+   closure, about 2 s through the shims) and `git grep -lw <name> -- 'TauCeti/*.lean'`. The prompt states the aim (every constituent PR's mathematics
    lands as its author intended, compiled and checked) before the hard rules (no `sorry`, no
    `native_decide`, no new axioms, no `set_option`, no silenced linters), and asks for a closing
    summary of what changed in which PR's commit and the exit status of the final build. The
@@ -674,7 +774,26 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    module, duplicate declarations, axioms), the module-system check (`ModuleSystem.lean`), `lint-env.sh`
    with the `lint-env-driver`, `lint-style.sh` (Mathlib's text linters and the
    header check) and `lint-dot-notation.py` against its baseline. Every task, head or background, gets
-   the same set; there is no check owner and nothing is deferred to staging. The environment lint
+   the same set, with one exception (decision 395 C): a `prepare` task hands its batch to CI once the
+   build is green, so its checks leave out the whole-library steps, which the head's CI runs anyway
+   (`repair_task.whole_library_checks`, `repair_audit.check` without `full`). The audit driver then runs
+   only its whole-library duplicate-declaration check (`--duplicates-only`), the environment lint only
+   over the changed modules, and neither the whole-library lint nor its docstring scan runs after it;
+   the module-system check and the source lints run as usual. With more than
+   `CHANGED_LINT_MODULE_LIMIT` changed modules, which the changed-only lint cannot take, the
+   whole-library lint runs in its place (decision 410 A: batch 1756, 2007 changed modules, otherwise got
+   no environment lint at all and failed CI on 3 lint findings); a driver failure of that run, naming no
+   module, leaves the lint to CI (`lint.skipped` is `driver_failure`), as does a failure to seal its
+   inputs (`lint_inputs_unavailable`), which leaves the other checks running. The record's `full` is false and
+   `lint.scope` is `changed` (`full` over the limit, or `none`), so such a pass
+   counts as the prepare's local verification (`local_verification.checks_passed`) but is no
+   attestation. In 770 prepares to 16 Dec 2026 the whole-library lint and audit took about 15 minutes of
+   each prepare's critical path, growing with the library (decision 395, ref-395); a batch that fails
+   them now fails in the head's CI, whose repair task then carries the findings. Running them
+   alongside, advisory, was not done: the prepare's claim ends at its submission, and the two checks
+   need about 100 GB under the host-wide heavy-check lock that the next prepare also takes. The
+   controller's runtime setting `prepare_whole_library_checks` (default off, sent as
+   `extra.whole_library_checks`) restores them. The environment lint
    first covers only the TauCeti modules changed since the base (`LINT_ONLY_MODULES` with
    `LINT_CHANGED_ONLY=1`, an ordinary PR's preflight scope), whose time follows the changed
    declarations rather than the whole library's 20 minutes. When that round finds nothing in any
@@ -708,11 +827,15 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    to the agent's own session (`repair.early_lint_prompt`, with `check-findings` retargeted at them),
    and the verification starts again; at most `EARLY_LINT_HANDOFFS` (2) times per task, after which it
    runs as before. It takes the heavy-check lock but waits at most `EARLY_LINT_LOCK_WAIT_SECONDS`
-   (120) for it and stops the lint after `EARLY_LINT_TIMEOUT_SECONDS` (300; in its own closure it took
+   (120) for it and stops the lint after `EARLY_LINT_TIMEOUT_SECONDS` (600; in its own closure it took
    24 to 75 s and 10 to 14 GB on tauchonki2; with the whole library imported it needs about one
-   whole-library lint shard's memory, the two shards together peaking at 88 GB). It fails open: a busy lock, a timeout, a driver failure, no changed
+   whole-library lint shard's memory, the two shards together peaking at 88 GB, and took 39 to 83 s, but
+   on a busy host its docstring scan alone took 164 s and the earlier 300 s limit stopped task 2265's lint
+   before it reported two `simpNF` findings). It fails open: a busy lock, a timeout, a driver failure, no changed
    module, too many or any error leaves that check `unavailable` with a `reason`, and the checks run
-   exactly as without it. Each run is in the outcome's `early_lint` list, with its tip, the `lint` and
+   exactly as without it. A failed `@[nolint]` ratchet names declarations but no module; the early lint
+   hands each unaccounted application to the agent as a finding (`repair_audit.nolint_findings`) instead
+   of treating the run as unavailable (task 2282). Each run is in the outcome's `early_lint` list, with its tip, the `lint` and
    `duplicates` records (the `lint` record's `imported_all` is true when the lint said it imported every
    module), `lint_import_all`, `modules` and `neighbour_modules`, and the lint's log is
    `early-lint-env.log`. The checks' own changed-only and whole-library lints are unchanged and stay
@@ -922,6 +1045,85 @@ commits below it are not the agent's to edit. A green build releases the task as
 cases the publisher then publishes the outputs for the tip: the pre-rebased tip, or the submitted
 one. The controller adopts that tip as the batch's pre-rebase, so a head that lands unchanged seals
 with it and CI's fetch for the exact staging head finds these outputs.
+
+## Per-module elaboration limit
+
+Decision 395 B (`tauceti_queue/module_times.py`). Nothing else checks what a module costs to build: in
+the week of 1 Dec 2026 a handful of new modules of 300 to 1,000 s each lengthened the median prepare
+from 35 to 61 minutes. So a `prepare` task judges the modules its members add or change after a green
+build, and removes the member responsible for one over the limit, measured for the module on its own:
+
+- a new module (no file at the batch's base) slower than `module_time_new_limit_seconds` (300 s);
+- a changed module more than `module_time_slowdown_percent` (150 %) of its earlier time and more than
+  `module_time_slowdown_seconds` (60 s) slower than it.
+
+The controller sends the four `module_time_*` runtime settings in the claim (`extra.module_time_limits`);
+a claim without them (an older controller) judges nothing, and so does a worker without its audits or
+with cold artifacts, which would not rebuild the chain after a removal. Modules no member adds or changes
+are never judged, so the library's existing slow modules are grandfathered.
+
+**Attribution.** A module is charged to the member whose commit gives it a new source (a mode change alone
+does not count). It is not judged when several members change it, or any other member changes a file it
+imports, directly or not (a library module or another repository file such as `scripts/DocRoles.lean`),
+since that change may be what slowed it, and nothing is judged when a member changes the build itself
+(`lean-toolchain`, `lake-manifest.json`, the Lakefile). Only library modules (`TauCeti/**.lean`) are
+judged, so only a member changing one can be removed.
+
+**Screening.** Lake prints each module it builds with its time (`✔ [n/m] Built TauCeti.Foo (412s)`, read
+only at the start of a line; a module or job number printed twice in one build is not trusted). The worker
+reads them from the streamed build (only what it printed before an agent started, when it failed early;
+only a green stream is judged) and from each verification build. A prepare builds about 10,000 modules
+with 32 Lean jobs, and a module takes longer there than alone: over the repair workers' logs to 16 Dec 2026, the 76 modules of at least
+60 s built both in prepare-sized builds (over 5,000 modules) and in small ones (under 400) took a median
+1.54 times as long in the large ones (quartiles 1.16 and 1.84), and single builds under memory pressure
+several times as long. So a build's time only estimates the module alone: it is scaled by the build's own
+contention factor (the median ratio of its times to the history's, over the modules of at least 10 s with a
+history, when there are at least 20) and divided by `module_time_queue_factor_percent` (150 %). A small
+build without such references counts as alone. A time counts only for the module's identity: a hash of its
+source and each import's file and identity, with the build inputs, so a module whose import changed is
+timed anew. The import graph starts at the library's modules and follows each import of the package's
+own modules (a buildable module of a `lakefile.toml` library, as Lake's `isBuildableModule` decides) that names a
+repository file, as Lean maps a module name to a path (`A.«B.C»` is `A/B.C.lean`); a file the library
+never reaches is not read. Imports are read with the pinned Lean's identifier rules; an import it cannot
+read, a cycle among the files the library reaches, a symbolic link Lake may read a source through, a `lakefile.lean`, no
+`lakefile.toml` or a `srcDir` judges and records nothing.
+A module without a build's time at its identity takes the history's, scaled the same way.
+
+**Measuring.** A module whose estimate reaches 75 % of its limit, or that has none, is then elaborated on
+its own in the built worktree (`lake lean`, with the package's Lean options, sandboxed like the builds, log
+`module-alone.log`), stopped at one and a half times its limit plus a minute. A run over the limit is
+repeated, and only the faster of the two removes a member. The worker spends at most 30 minutes per task on
+these runs and starts none that might not fit; a module left over, or whose run fails or is cancelled, is
+not judged. A module is measured again only when its identity changes.
+
+**History.** Every green build of at least 1,000 modules, of any task kind, adds its times to
+`tauceti-module-times.sqlite` in the shared clone's Git directory (`repair-clone/.git`): the latest five
+per module identity, dropped after 30 days without a new sample. Keys carry a format version
+(`module_times.KEY_FORMAT`): rows under another one are never compared and the next write drops them.
+A sample older than the ones kept at its key (a backfill after live builds) is left out. A changed module's earlier time is the
+median of its samples at its identity at the base, divided by the queue factor; without one
+it is not judged. `python -m tauceti_queue.module_times backfill --clone <repair-clone> <task root>...`
+seeds the history from the workers' existing streamed builds that completed successfully, each read
+at its task's retained input tip. Everything fails open: an unreadable history or log, or any error, judges nothing and is
+recorded.
+
+**Removal.** The worker empties the member's commit itself and replays the later members onto it
+(`module_times.eject`; authors and dates kept, so a retry gives the same chain), appending an explanation
+that starts "Removed by the merge queue's per-module elaboration limit." and names the module, its time
+alone, and the limit. The result is always verified before anything else: after the streamed build the
+agent waits for that verification's findings, since the stream's may be the removed member's (their
+findings are dropped). The verification-only pass after a removal is no agent attempt, and after the
+stream's removal the first failed verification uses no verification retry. When a
+later member conflicts, the agent is asked to empty the member with that explanation instead; the worker
+appends the explanation to an emptied commit that lacks it, and a chain in which a removed member is not
+empty is not acceptable (a local validation problem). The controller withdraws the emptied member as it
+withdraws one a repair emptied (`withdraw_emptied_at_adoption`, input cancelled `empty-commit`, approval
+withdrawn, the PR's worker handed the comment), at adoption or, for a pre-rebased chain, at the seal; the
+comment says the queue removed it under the per-module elaboration limit and quotes the explanation. A
+`dont-repair-in-queue` member is withdrawn the same way, not as a problem anticipated. With
+`withdraw_emptied_at_adoption` off, an emptied member takes the usual paths. The outcome's `module_times`
+records the limits, each build read (`factor`, `references`, `recorded`), the modules judged (estimate,
+time alone, or why not), the time spent measuring and the members removed.
 
 ## Repair cache publication
 

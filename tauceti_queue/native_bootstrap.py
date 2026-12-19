@@ -20,6 +20,7 @@ from .ci_requests import RequestLedger
 from .controller import Controller
 from .forgejo_source import ForgejoSourceAdapter, NativeAdmissionPolicy, NativePublishers
 from .server import ServerConfig
+from .signers import forgejo_signers
 from .source_authority import (
     NativeQueueAuthority,
     QueueControlPolicy,
@@ -140,6 +141,7 @@ class NativeBootstrap:
             prefix=root.replace(".", "/") + "/",
             allow_files=review_policy.default_allow_files(root)
             + [s for s in config.admission_extra_files.split(",") if s],
+            signers=forgejo_signers(config.forgejo_admission_signers, self.source_client, clock=clock),
         )
         source = ForgejoSourceAdapter(
             approved.source,

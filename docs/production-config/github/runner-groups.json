@@ -82,6 +82,7 @@
     "selected_workflows": [],
     "default": false,
     "selected_repositories": [
+      "TauCetiProject/embeddings",
       "TauCetiProject/TauCetiCI",
       "TauCetiProject/TauCetiFleet",
       "TauCetiProject/TauCetiTools",

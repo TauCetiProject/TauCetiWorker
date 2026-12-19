@@ -1,0 +1,14 @@
+# Hourly run of tauceti-queue-forgejo-backup-check.service (services/forgejo-backup/README.md).
+
+[Unit]
+Description=Check the Forgejo backups on this host hourly
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=60
+Persistent=true
+Unit=tauceti-queue-forgejo-backup-check.service
+
+[Install]
+WantedBy=timers.target

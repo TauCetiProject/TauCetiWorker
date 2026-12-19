@@ -1,0 +1,28 @@
+# Nightly encrypted backup of Forgejo's database, /etc/forgejo and custom/ to tauchonki2
+# (services/forgejo-backup/README.md). A system unit on urd, run as the Forgejo user `git`;
+# services/forgejo-backup/install.sh installs it. Never add a drop-in: the installer refuses to run
+# while one exists.
+
+[Unit]
+Description=Back up the Forgejo database, configuration and secrets to tauchonki2 (encrypted)
+Documentation=https://github.com/TauCetiProject/TauCetiWorker/blob/main/services/forgejo-backup/README.md
+Wants=network-online.target
+After=network-online.target forgejo.service
+
+[Service]
+Type=oneshot
+User=git
+Group=git
+Environment=TAUCETI_FORGEJO_BACKUP_DEST=kim@tauchonki2.lean-fro.org
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/lib/tauceti-forgejo-backup/forgejo-backup.sh
+SyslogIdentifier=tauceti-forgejo-backup
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+# The working copy (database plus archive, about 3.2 GB in Dec 2026) goes to a private /var/tmp.
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+TimeoutStartSec=2h

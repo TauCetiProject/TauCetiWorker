@@ -377,6 +377,64 @@ def persistent_rounds(root, origin, seed):
     check("the .lake link is gone", not (two.checkout / ".lake").is_symlink())
     check("its target is untouched", (outside / "keep").read_text() == "not the worker's")
 
+    # 4b. The full fetch fails (a forge's proxy cuts the pack): the round fetches main alone.
+    (seed / "C.lean").write_text("theorem c : True := trivial\n")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-qm", "advance again")
+    git(seed, "push", "-q", str(origin), "main")
+    git(seed, "push", "-q", str(origin), "main:side")  # another branch the full fetch would bring
+    advanced = git(origin, "rev-parse", "main").strip()
+    real_git = rw._git
+    fetches = []
+
+    def cut(args):
+        return subprocess.CalledProcessError(128, ["git", *args], "", f"cut {' '.join(args)}")
+
+    def full_fetch_cut(*args, **kwargs):
+        if args[:1] == ("fetch",):
+            fetches.append(args)
+        if args == ("fetch", "--quiet", "--prune", "origin"):
+            raise cut(args)
+        return real_git(*args, **kwargs)
+
+    def every_fetch_cut(*args, **kwargs):
+        if args[:1] == ("fetch",):
+            raise cut(args)
+        return real_git(*args, **kwargs)
+
+    clone = rw.host_clone()
+    os.utime(clone / "FETCH_HEAD", (0, 0))
+    settled(two.checkout)
+    with patch.object(rw, "_git", side_effect=every_fetch_cut):
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), contextlib.redirect_stdout(log):
+            check("with every fetch cut, preparation fails", not agents.prepare_checkout(two, work="fix", pr=2))
+    check("and reports the full fetch's error", "cut fetch --quiet --prune origin" in log.getvalue())
+    check("and the main-only fetch's error", "origin/main alone also failed" in log.getvalue())
+    check("FETCH_HEAD does not look fresh", (clone / "FETCH_HEAD").stat().st_mtime == 0)
+    settled(two.checkout)
+    with patch.object(rw, "_git", side_effect=full_fetch_cut):
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), contextlib.redirect_stdout(log):
+            check("with the full fetch cut, the round prepares", agents.prepare_checkout(two, work="fix", pr=2))
+    check("the main-only fetch is logged", "fetched origin/main alone" in log.getvalue())
+    check("and the tree is at the new main", git(two.checkout, "rev-parse", "HEAD").strip() == advanced)
+    check(
+        "only main was fetched",
+        fetches[-1] == ("fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
+        and not git(clone, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/side", check_rc=False).strip(),
+    )
+    check("the partial fetch is recorded", (clone / rw.PARTIAL_FETCH).read_text().strip() == "main")
+    # Within the fetch interval, a round on main trusts it; a round on another base does not.
+    fetches.clear()
+    with patch.object(rw, "_git", side_effect=full_fetch_cut), patch.dict(os.environ, {"TAUCETI_BASE_BRANCH": "main"}):
+        rw._fetch()
+    check("a round on main skips the fresh fetch", fetches == [])
+    with patch.dict(os.environ, {"TAUCETI_BASE_BRANCH": "side"}):
+        rw._fetch()
+    check("a round on another base fetches", git(clone, "rev-parse", "refs/remotes/origin/side").strip() == advanced)
+    check("and a full fetch clears the record", not (clone / rw.PARTIAL_FETCH).exists())
+
     # 5. A worktree that cannot be reset is replaced by a fresh one.
     settled(two.checkout)
     with patch.object(rw, "_reset", side_effect=subprocess.CalledProcessError(128, ["git"], "", "index corrupt")):
