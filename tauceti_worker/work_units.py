@@ -4526,8 +4526,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     targets_path = roadmap_targets()
     refs = w.cfg.state / "refs"
     goal_name = goal()
-    listed = None
-    item = None
+    listed = item = None
     if goal_name is not None:
         if targets_path is not None:
             raise Die("--goal and --roadmap-targets are exclusive: a goal is a target list")
@@ -4552,11 +4551,8 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
                 raise
             log(str(nothing))
             only = goal_fallback_area(w, goal_name, listed, only, skip, within)
-            item = None
         if item is not None:
             only = item.area
-            assignment = render_assignment(live, item)
-            os.environ["TAUCETI_TARGET_MARKER"] = "\n".join(target_markers(item))
             report_runtime(target=f"new PR (target: {only}/{item.slug})", roadmap_target=f"{only}/{item.slug}")
     elif umbrella is not None:
         only = umbrella.area or random_umbrella_area(w, umbrella)
@@ -4580,6 +4576,10 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     roadmap_dir_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
     roadmap_sha = roadmap_head(refs / "roadmap")
     core = core_rule(only, refs / "roadmap" / roadmap_dir_name)
+    if item is not None:
+        # The marker records the checkout this round's agent reads, so it is rendered only now.
+        assignment = render_assignment(live, item, roadmap_sha)
+        os.environ["TAUCETI_TARGET_MARKER"] = "\n".join(target_markers(item, roadmap_sha))
     # Author from the contributor's OWN fork: push the new branch there and open the PR from it, so the
     # worker never needs write access to canonical (and canonical stays free of WIP branches). The agent
     # builds against canonical main (the bubble/checkout still targets TAUCETI) — only the push redirects.
