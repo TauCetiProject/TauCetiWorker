@@ -414,6 +414,42 @@ class ActivityTests(unittest.TestCase):
             }
         self.assertEqual(outcome, {"none": "no-eligible-target", "plain": "no-progress", "read": "failed"})
 
+    def test_a_pre_agent_preparation_timeout_is_no_progress(self):
+        # tauchonki, 15 Dec: shared Mathlib's `lake env lean --version` timed out before any agent
+        # started. Other preparation outages (a refused view, a broken checkout) stay failures.
+        from tauceti_worker.agents import BuildCacheUnavailable
+        from tauceti_worker.round_storage import SharedViewMismatch
+
+        rounds = {}
+        for name, exc in (
+            (
+                "timeout",
+                BuildCacheUnavailable(
+                    "shared Mathlib preparation unavailable: Command ['lake', 'env', 'lean', '--version']"
+                    " timed out after 120 seconds",
+                    timed_out=True,
+                ),
+            ),
+            ("refused", BuildCacheUnavailable("shared Mathlib preparation unavailable: Lean toolchain is unavailable")),
+            ("view", SharedViewMismatch("shared Mathlib view changed")),
+            ("crash", RuntimeError("agent session crashed")),
+            ("unrelated", type("Unrelated", (Exception,), {"timed_out": True})("an unrelated timeout")),
+        ):
+            r = a.Round("worker")
+            r.select("fix")
+            r.finish(exc)
+            rounds[name] = r.id
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            outcome = {
+                name: db.execute("SELECT outcome FROM rounds WHERE id=?", (rid,)).fetchone()[0]
+                for name, rid in rounds.items()
+            }
+        self.assertEqual(
+            outcome,
+            {"timeout": "no-progress", "refused": "failed", "view": "failed", "crash": "failed", "unrelated": "failed"},
+        )
+
     def test_live_round_kind_follows_its_latest_selection(self):
         def kind(rid):
             with contextlib.closing(a._connect()) as db, db:

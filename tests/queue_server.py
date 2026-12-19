@@ -648,6 +648,11 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("batch_cap", reply["error"])
         self.assertEqual(applied, [], "nothing is applied when any key is unknown")
+        # A retired setting is not unknown: it reaches the controller, which ignores it.
+        self.controller.retired_settings = frozenset({"base_cache_alert_seconds"})
+        status, _ = self.request("POST", "/admin/settings", {"base_cache_alert_seconds": 60}, self.bearer("ghp_kim"))
+        self.assertEqual(status, 200)
+        self.assertEqual(applied, [("base_cache_alert_seconds", 60, "kim-em")])
 
     def test_admin_endpoints(self):
         self.assertEqual(self.request("POST", "/admin/settings", {"insertion_age_window": 8})[0], 401)
