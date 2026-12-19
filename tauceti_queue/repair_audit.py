@@ -1527,6 +1527,11 @@ def _check(
             found = {name: findings_of(kind, log.removesuffix(".log"), runs[name]) for name, kind, _, _, log, _ in jobs}
             if "docscan" in runs:
                 found["docscan"] = findings_of("lint", "lint-env", runs["docscan"])
+                if driver_failure(runs["docscan"], found["docscan"]):
+                    # The scan's own driver failed, naming no module: nothing for a repair to fix, and the
+                    # whole-library lint that follows scans again rather than reuse it.
+                    found["docscan"] = []
+                    record["docscan_driver_failure"] = True
             scope = "full" if lint_full else "changed" if environment_lint else "none"
             # The whole-library lint follows a changed-only first stage, and replaces it after a driver failure.
             followed = modules is not None and lint_full

@@ -851,7 +851,9 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    It copies the file to a directory made after the job ended, read-only, and the whole-library lint reads
    that (`LINT_DOCSCAN_RESULT`, validated again against the sealed nonce) instead of scanning again
    (`lint.docscan_reused`; `checks.docscan_not_reused` says why not). When the lint rejects the saved
-   scan, it runs again with its own scan (`checks.docscan_reuse_failed`). The scan adds under 1 GB of anonymous memory to the first round: its
+   scan, it runs again with its own scan (`checks.docscan_reuse_failed`). A scan that fails in its own
+   driver, naming no module, is no finding: the whole-library lint scans again
+   (`checks.docscan_driver_failure`). The scan adds under 1 GB of anonymous memory to the first round: its
    29.5 GB peak RSS is mostly the mapped build outputs. A pin whose `lint-env.sh` lacks `--docscan-only`
    scans in the whole-library lint as before. The sources are the TauCetiTools pin
    that `tauceti.toml` names (`[tools.tools] repo`, `ref`), and its `scripts/` the policy directory,

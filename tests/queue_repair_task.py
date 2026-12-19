@@ -7878,7 +7878,8 @@ class WorkerAudits(Fixture):
     def test_a_prepare_finds_a_simp_nf_break_in_an_unchanged_module(self):
         """Batches 1773, 1782, 1790 and 1792 (17 to 19 Dec 2026): a member's new simp lemma or instance took
         an unchanged declaration out of simp normal form. The changed-module lints pass; the prepare's
-        whole-library lint reports it, so the repair loop fixes it before staging does."""
+        whole-library lint reports it and the finding goes back to the agent (the stub reports it once,
+        so the second verification's pass shows the loop continues, not that the agent fixed it)."""
         if type(self) is not WorkerAudits:
             self.skipTest("a clean streamed prepare is released without verification")
         self.service.tasks[1]["kind"] = "prepare"
@@ -9273,6 +9274,23 @@ class FirstStageDocscan(Fixture):
         [scan] = [c["argv"] for c in self.bwrap_calls() if c["argv"][-1] == repair_audit.DOCSCAN_OPTION]
         writable = [scan[i + 1] for i, a in enumerate(scan[: scan.index("--")]) if a == "--bind"]
         self.assertEqual([Path(w).name for w in writable if "verifier" in w], [repair_audit.DOCSCAN_DIR])
+
+    def test_a_scan_driver_failure_leaves_the_scan_to_the_whole_library_lint(self):
+        self.findings("docscan-findings", "LINT-ENV: FAIL \u2014 driver failure: the module list did not compile")
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        checks = verification["checks"]
+        self.assertIs(checks["docscan_driver_failure"], True)
+        self.assertEqual((checks["docscan"]["findings"], checks["lint"]["scope"]), (0, "full"))
+        self.assertIs(checks["lint"]["docscan_reused"], False)
+        self.assertEqual(self.log("docscan-reused.log"), [])
+        self.assertEqual(
+            self.log("lint-runs.log"),
+            ["1 TauCeti.One TauCeti.Three TauCeti.Two", "0 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two"],
+        )
 
     def test_a_docstring_finding_comes_with_the_other_first_stage_findings(self):
         location = {"linter": "docString", "declaration": "TauCeti.A.a", "unknown": "missing_or_ambiguous_record"}
