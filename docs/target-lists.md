@@ -59,6 +59,24 @@ tauceti work --loop --goal PadicSimpson
   [workers](workers.md). A worker manager that does not know the keys loads no
   worker from definitions naming them, so check for `goal: 1` (below) before
   writing them.
+- The generated lists on the roadmap repository's default branch can trail its
+  READMEs. `TAUCETI_ROADMAP_LISTS_REF=lists` reads the roadmap checkout from the
+  `lists` branch instead: the default branch's tree with the lists regenerated,
+  plus a root file `.lists-source` naming the default-branch commit it was built
+  from, which is the commit PR markers record. It is fetched on the same hourly
+  shallow refresh, into its own host-wide mirror beside the default branch's, so
+  it costs one more small mirror on disk. When a refresh cannot fetch the branch:
+  - if the remote answers and does not list the branch (a repository that has
+    not published one), the checkout is the default branch, goal rounds assign
+    from its lists as without the setting, and one line says so;
+  - otherwise (the network, the remote, or a branch it lists that still fails)
+    the last snapshot is kept, branch or default as above, and one line says
+    so; later refreshes retry;
+  - with no snapshot kept, the checkout is the default branch for readers other
+    than goal rounds, and one line says so. A goal round assigns nothing from
+    it: under `--goal-only` it ends without a model (`no-progress`), naming the
+    branch; under `--goal` it falls back to an ordinary round as when nothing is
+    eligible, drawing its area from the goal's areas in that checkout.
 
 ## The file
 

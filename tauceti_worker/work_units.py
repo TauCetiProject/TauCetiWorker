@@ -4490,7 +4490,15 @@ def goal_fallback_area(w, name: str, listed: Targets, only: str, skip: list[str]
 
 
 def roadmap_head(path: Path) -> str:
-    """The commit of the roadmap checkout at `path`, or "" when it cannot be read."""
+    """The roadmap commit the checkout at `path` was built from, or "" when it cannot be read: the
+    default-branch commit named in the root file `.lists-source` of a lists-branch checkout
+    (config.roadmap_lists_ref), else the checkout's own commit."""
+    try:
+        source = (Path(path) / ".lists-source").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        source = ""
+    if re.fullmatch(r"[0-9a-f]{40}", source):
+        return source
     head = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True)
     sha = head.stdout.strip() if head.returncode == 0 else ""
     return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
@@ -4601,12 +4609,23 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
         # this round, so the item the round assigns is the one that checkout's README describes.
         if not fetch_ref(ROADMAP, refs / "roadmap"):
             raise Die(f"fetch {ROADMAP} failed")
+        from .shared_repositories import lists_unavailable
+
+        unavailable = lists_unavailable(refs / "roadmap")
+        if unavailable is not None and goal_only():
+            raise NoProgress(f"roadmap: goal {goal_name}: {unavailable}; no item is assigned")
         listed = load_goal(refs / "roadmap", goal_name)
-        targets_path = goal_items(refs / "roadmap", goal_name)
+        targets_path = None if unavailable is not None else goal_items(refs / "roadmap", goal_name)
     # An umbrella round (docs/umbrellas.md) brings the member it drew as `c.reason`; a target list
     # chooses among the umbrella's areas instead. Either way the area is then treated as pinned.
     umbrella = getattr(sv, "umbrella", None)
-    if targets_path is not None:
+    if goal_name is not None and targets_path is None:
+        log(f"roadmap: goal {goal_name}: {unavailable}; no item is assigned")
+        within = None
+        if umbrella is not None:
+            within = umbrella.current or frozenset(m.area for m in umbrella_members_now(w, umbrella))
+        only = goal_fallback_area(w, goal_name, listed, only, skip, within)
+    elif targets_path is not None:
         # An umbrella's list items count only in members that are roadmap areas now; the others wait.
         within = None
         if umbrella is not None:
