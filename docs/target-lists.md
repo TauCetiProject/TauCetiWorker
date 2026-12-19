@@ -139,6 +139,24 @@ other text does not release the item, and neither does a marker without one,
 whose basis is unknown; record `[x]` for a held item an earlier landing is known
 to complete. Items without `held:` are unaffected.
 
+When the list's items carry fingerprints, the round first reads the
+[credits](credits.md) for them, with one fetch of the credit store. A live
+credit for an item's own section and fingerprint puts it in flight, so it is not
+handed out and what needs it waits; a confirmed credit makes it done, a `held:`
+item included. An expired or withdrawn credit, a later unconfirmed one, and a
+credit for another fingerprint change nothing. A credit chain whose records
+cannot be read holds its own item, and nothing else, until it is repaired; when
+the round then finds nothing eligible and such a chain holds an item in its
+scope, or a prerequisite such an item still needs in any area, it ends as
+`no-progress` naming each such chain and its problem, never as
+`no-eligible-target`, so a goal round does not fall back to an ordinary round.
+An unreadable chain nothing in scope depends on does not change the outcome. The agent's listing marks such items
+`credit: awaiting confirmation`, `credit: confirmed` or
+`credit: record unreadable, held until repaired`, the log names them, and a
+round that finds nothing eligible says how many items live credits hold.
+A credit store that cannot be read ends the round as `no-progress`, never as a
+store without credits. A list without fingerprints never reads it.
+
 The overlay only moves an item forward: `[x]` in the file stays done and `[~]`
 stays in flight until the file changes. The merged side reads, on each forge,
 the 200 most recent pull requests merged into the base branch that carry a target marker (on GitHub

@@ -31,7 +31,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .config import Die, NoEligibleTarget, SourceUnavailable, log
+from .config import Die, NoEligibleTarget, NoProgress, SourceUnavailable, log
 from .survey import TARGET_MARKER_RE
 
 MARKER_RE = re.compile(r"<!--\s*tauceti-targets:v1\s*-->")
@@ -73,6 +73,8 @@ class TargetItem:
     fp: str | None = None  # the section fingerprint of an `fp:` clause, under the file's `fp_rule`
     fp_rule: int | None = None
     held: bool = False  # a `held:` clause: the list's author keeps the item from being assigned
+    credit: str | None = None  # the state of a credit for its section and fingerprint (credits.py)
+    credit_problem: str = ""  # why a `malformed` chain cannot be read
 
 
 @dataclass(frozen=True)
@@ -313,6 +315,48 @@ def overlay_live(targets: Targets, inflight: set[Key], done: set[Key]) -> Target
     return Targets(
         targets.preamble, {a: [replace(it, status=effective(it)) for it in items] for a, items in targets.areas.items()}
     )
+
+
+CREDIT_NOTES = {
+    "live": "credit: awaiting confirmation",
+    "confirmed": "credit: confirmed",
+    "malformed": "credit: record unreadable, held until repaired",
+}
+
+
+def overlay_credits(targets: Targets, states: dict) -> Targets:
+    """The list with each item's credit applied (`states` maps a credits.Pair to its PairState). A
+    confirmed credit makes the item done; a live one, or a chain that cannot be read, keeps an open
+    item from being handed out without making it done, so its dependents wait (`candidates` turns a
+    list that offers nothing because of an unreadable chain into a failure). An item is looked up
+    by its own fingerprint and rule, so a credit for other text holds nothing, and an item without a
+    fingerprint is unchanged."""
+    from .credits import Pair
+
+    def apply(it: TargetItem) -> TargetItem:
+        pair = Pair.of(it)
+        state = states.get(pair) if pair is not None else None
+        if state is None or state.state not in CREDIT_NOTES:
+            return it
+        if state.done:
+            return replace(it, status="done", credit=state.state)
+        return replace(
+            it,
+            status="inflight" if it.status == "open" else it.status,
+            credit=state.state,
+            credit_problem=state.problem,
+        )
+
+    return Targets(targets.preamble, {a: [apply(it) for it in items] for a, items in targets.areas.items()})
+
+
+def credited(targets: Targets) -> dict[str, list[str]]:
+    """The slugs of the items each credit state applies to, for logs and status."""
+    found: dict[str, list[str]] = {}
+    for it in targets.items():
+        if it.credit is not None:
+            found.setdefault(it.credit, []).append(it.slug)
+    return found
 
 
 def content_base() -> str:
@@ -592,7 +636,9 @@ def candidates(
     outside `skip`, shuffled so that workers started together spread out, in file order within an
     area. `within`, for an umbrella (docs/umbrellas.md), keeps only those of the umbrella's areas that
     are roadmap areas now, which are then taken like all areas; `only` is the umbrella's name.
-    NoEligibleTarget, saying why, when the list offers nothing."""
+    NoEligibleTarget, saying why, when the list offers nothing; plain NoProgress, naming each chain's
+    problem, when it offers nothing and a credit chain that cannot be read holds an item in scope or
+    a prerequisite such an item still needs, in whatever area, since what may be authored is then unknown."""
     pinned = within is None and only not in ("auto", "any", "")
     within = None if within is None else set(within)
 
@@ -606,6 +652,17 @@ def candidates(
         return [it for a in areas for it in eligible_items(targets, a)]
     waiting = sum(it.status == "open" for it in targets.items() if scoped(it.area))
     outside = [] if within is None else [a for a in eligible_areas(targets) if a not in within]
+    held = sum(it.status == "inflight" and it.credit == "live" for it in targets.items() if scoped(it.area))
+    relevant: set[tuple[str, str]] = set()
+    pending = [
+        it for it in targets.items() if it.status != "done" and scoped(it.area) and (pinned or it.area not in skip)
+    ]
+    while pending:
+        it = pending.pop()
+        if (it.area, it.slug) not in relevant:
+            relevant.add((it.area, it.slug))
+            pending += [dep for dep in map(targets.find, it.needs) if dep is not None and dep.status != "done"]
+    broken = [it for it in targets.items() if it.credit == "malformed" and (it.area, it.slug) in relevant]
     if eligible and not pinned:
         why = f"every area with an eligible item is in --roadmap-skip: {', '.join(eligible)}"
     elif waiting:
@@ -614,7 +671,16 @@ def candidates(
         why = f"its eligible items are only in areas outside {only}'s current roadmap areas: {', '.join(outside)}"
     else:
         why = "no open items"
+    if held:
+        why += f"; {held} item(s) held by a credit awaiting confirmation"
     named = only not in ("auto", "any", "")
+    if broken:
+        problems = "; ".join(f"{it.area}/{it.slug}: {it.credit_problem}" for it in broken[:5])
+        raise NoProgress(
+            f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why}), and "
+            f"{len(broken)} item(s) are held by a credit chain that cannot be read: {problems}"
+            f"{' …' if len(broken) > 5 else ''}"
+        )
     raise NoEligibleTarget(f"roadmap: the target list offers nothing to author{f' in {only}' if named else ''} ({why})")
 
 
@@ -626,6 +692,8 @@ def render_item(targets: Targets, item: TargetItem) -> str:
         dep = targets.find(slug)
         needs.append(f"`{slug}` {_BOX[dep.status] if dep else '[?]'}")
     clauses = [*item.meta, "needs: " + (", ".join(needs) or "none")]
+    if item.credit in CREDIT_NOTES:
+        clauses.append(CREDIT_NOTES[item.credit])
     return f"- {_BOX[item.status]} `{item.slug}` — {item.text} ({'; '.join(clauses)})"
 
 
