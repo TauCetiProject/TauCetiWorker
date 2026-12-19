@@ -2088,3 +2088,192 @@ def record_result(env, code, *, phase="invocation", **fields):
         from .config import log
 
         log("shared Mathlib result receipt unavailable; paid invocation exit status preserved")
+
+
+# Lake artifact-store seeding for the shared Mathlib build.
+#
+# With `LAKE_ARTIFACT_CACHE=1`, a module whose saved trace is up to date is looked up in Lake's
+# store by the trace's outputs first, then by the store's input mapping. On the first build of a
+# round both miss for shared Mathlib: the trace names artifact hashes that are not in this
+# worker's store. Lake then treats the module as built here and "saves" it: it chmods every
+# output in the build directory and links it into the store. The build directory is the
+# rootless overlay of the published entry, and a rootless overlay cannot copy up metadata only,
+# so the chmod copies each whole file into the round's upper; the link into the store cannot
+# cross the overlay either, so each file is copied there too. The entry ends up on disk about
+# three times, once per worker and Mathlib version.
+
+_SEED_MARKER = ".tauceti-shared-mathlib-seed.json"
+_SEED_SCHEMA = "2026-02-25"  # Lake's cache output schema, as written by `lake cache get`
+_SEED_HASH = re.compile(r"[0-9a-f]{16}")
+# Where each artifact of a module lives, relative to the package's build directory.
+_SEED_LIBRARY = frozenset({"olean", "olean.server", "olean.private", "ilean", "ir", "ir.sig"})
+_SEED_IR = frozenset({"c", "bc", "ltar"})
+_SEED_FALSE = frozenset({"0", "false", "no", "off", "n", "f"})
+
+
+def _seed_descriptions(data):
+    """Artifact names of a module trace's outputs, or None for a shape this does not seed."""
+    if not isinstance(data, dict) or not isinstance(data.get("o"), list) or not data["o"] or "i" not in data:
+        return None
+    names = []
+    for key in ("o", "i", "rs", "r", "c", "b", "l"):
+        values = data.get(key, [])
+        for name in values if isinstance(values, list) else [values]:
+            if not isinstance(name, str):
+                return None
+            digest, _, extension = name.partition(".")
+            if not _SEED_HASH.fullmatch(digest) or extension not in _SEED_LIBRARY | _SEED_IR:
+                return None
+            names.append(name)
+    return names
+
+
+def _seed_modules(build):
+    """Yield `(trace, data, {artifact name: published file})` for every verified module of an entry."""
+    lib, ir = build / "lib" / "lean", build / "ir"
+    for base, dirs, files in os.walk(lib):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(base, d))]
+        for file in files:
+            if not file.endswith(".trace") or file.endswith(".ir.trace"):
+                continue
+            trace = Path(base) / file
+            try:
+                saved = json.loads(trace.read_text())
+                key, data = saved["depHash"], saved["outputs"]
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            names = _seed_descriptions(data)
+            if names is None or not isinstance(key, str) or not _SEED_HASH.fullmatch(key):
+                continue
+            relative = trace.relative_to(lib)
+            module = file[: -len(".trace")]
+            sources = {}
+            for name in dict.fromkeys(names):
+                digest, extension = name.split(".", 1)
+                root = lib if extension in _SEED_LIBRARY else ir
+                source = root / relative.parent / f"{module}.{extension}"
+                try:
+                    # The sidecar holds the hash Lake recorded, without leading zeros.
+                    recorded = Path(f"{source}.hash").read_text().strip().zfill(16)
+                    if recorded != digest or not stat.S_ISREG(source.stat().st_mode):
+                        break
+                except OSError:
+                    break
+                sources[name] = source
+            else:
+                yield key, data, sources
+
+
+def _seed_link(source, target):
+    """Create `target` as a symlink to `source` unless the name is taken. True if created."""
+    if os.path.lexists(target):
+        return False
+    temporary = target.with_name(f".{target.name}.seed-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+    os.symlink(source, temporary)
+    try:
+        try:
+            os.link(temporary, target, follow_symlinks=False)
+        except FileExistsError:
+            return False  # Lake or another pass created it first; theirs stands.
+        except PermissionError:
+            # A filesystem that refuses hard links to symlinks: fall back to a direct symlink.
+            try:
+                os.symlink(source, target)
+            except FileExistsError:
+                return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+    return True
+
+
+def _seed_mapping(path, data):
+    """Write a mapping unless one exists. True if written."""
+    if os.path.lexists(path):
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(dict(schemaVersion=_SEED_SCHEMA, service=None, data=data), stream, separators=(",", ":"))
+        os.chmod(raw, 0o644)
+        try:
+            os.link(raw, path)
+        except FileExistsError:
+            return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(raw)
+    return True
+
+
+def _seed_state(entry):
+    ready = entry / "ready.json"
+    st = ready.stat()
+    return [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def seed_lake_store(cwd, env=None) -> dict | None:
+    """Map the round's shared Mathlib build in this worker's Lake store, so Lake restores instead of saving.
+
+    For the view's published entry, writes `outputs/<package>/<input hash>.json` for every module
+    from its own trace, and `artifacts/<hash>.<ext>` symlinks to the entry's files. Lake then finds
+    the module in the store, and restoring an artifact that is already in the build directory does
+    nothing: no chmod, no copy-up into the upper, no copy into the store. The symlinks never make
+    Lake write through to the entry: a restore only happens for a missing file, and it hard-links
+    the symlink itself.
+
+    Existing mappings and artifacts are never replaced. A failure is logged and never stops the
+    round: without seeding, Lake behaves as before. Returns counts, or None when nothing applies.
+    """
+    from .config import log
+
+    env = os.environ if env is None else env
+    try:
+        if env.get("LAKE_ARTIFACT_CACHE", "1").strip().lower() in _SEED_FALSE or not env.get("LAKE_CACHE_DIR"):
+            return None
+        marker = view_marker(cwd)
+        key, packages = marker.get("key"), marker.get("packages")
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key) or not isinstance(packages, list):
+            return None
+        entry = Path(marker["layout"]) / "entries" / key
+        if not (entry / "ready.json").is_file():
+            return None
+        store = Path(env["LAKE_CACHE_DIR"])
+        state = dict(key=key, entry=_seed_state(entry))
+        mark = store / _SEED_MARKER
+        previous = read_json(mark)
+        if (
+            previous.get("state") == state
+            and all(os.path.lexists(store / "outputs" / name) for name in previous.get("mappings", []))
+            and all(os.path.lexists(store / "artifacts" / name) for name in previous.get("artifacts", []))
+        ):
+            return dict(skipped=True, key=key)
+        started = time.monotonic()
+        mappings, links, modules = 0, 0, 0
+        mapped, linked = [], []
+        (store / "artifacts").mkdir(parents=True, exist_ok=True)
+        for package in sorted(p for p in packages if isinstance(p, str) and "/" not in p and p not in {".", ".."}):
+            build = entry / "build" / package
+            if not (build / "lib" / "lean").is_dir():
+                continue
+            for input_hash, data, sources in _seed_modules(build):
+                modules += 1
+                for name, source in sources.items():
+                    links += _seed_link(source, store / "artifacts" / name)
+                    linked.append(name)
+                mappings += _seed_mapping(store / "outputs" / package / f"{input_hash}.json", data)
+                mapped.append(f"{package}/{input_hash}.json")
+        with contextlib.suppress(OSError):
+            atomic_json(mark, dict(state=state, mappings=mapped, artifacts=sorted(set(linked))), durable=False)
+        report = dict(
+            key=key, modules=modules, mappings=mappings, links=links, seconds=round(time.monotonic() - started, 2)
+        )
+        log(
+            f"shared Mathlib: seeded Lake store for entry {key[:12]}: {modules} modules, "
+            f"{mappings} mappings and {links} artifact links added ({report['seconds']}s)"
+        )
+        return report
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        log(f"shared Mathlib: Lake store not seeded ({error}); Lake may copy Mathlib outputs as before")
+        return None

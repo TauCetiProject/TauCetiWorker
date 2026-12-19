@@ -141,10 +141,18 @@ host's workers. Deploy every worker on a host together: an older worker's round 
 holds an old-layout build is killed once a new version needs its slot. Keep funding and
 worker capacity unchanged, and use only naturally selected work.
 
-Known remaining copy: with `LAKE_ARTIFACT_CACHE=1`, Lake saves Mathlib's outputs into each
-worker's `LAKE_CACHE_DIR` the first time that worker builds against a new version, because
-its hard links cannot cross the overlay. Publishing those mappings with the entry is a
-follow-up.
+With `LAKE_ARTIFACT_CACHE=1`, Lake used to save Mathlib's outputs into each worker's
+`LAKE_CACHE_DIR` the first time that worker built against a version: the entry had no
+mappings in that store, and Lake's hard links and chmod cannot cross the rootless overlay, so
+the chmod copied every output into the round's upper and the save copied it into the store.
+Before preparing build caches, the worker now seeds its store from the view's published entry
+(`shared_mathlib.seed_lake_store`): one `outputs/<package>/<input hash>.json` mapping per
+module, from the module's own trace, and one `artifacts/<hash>.<ext>` symlink per output to
+the entry's file. Lake then finds each Mathlib module in the store and restores it; a restore
+of a file already in the build directory does nothing, so nothing is copied up or copied.
+Existing store entries are never replaced, a repeat preparation of an unchanged entry only
+checks that the seeded names still exist, and a seeding failure is logged without stopping
+the round. Mathlib executables the round builds itself are still cached by Lake as before.
 
 The [historical #311 validation record](evidence/shared-mathlib-311.json) predates
 #364. Its containment deployment requirements are retired; it establishes neither
