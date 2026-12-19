@@ -541,7 +541,14 @@ def shared_read(
             atomic(attempt, {"finished_at": time.time(), "revision": _revision.get(), "outcome": outcome})
 
     try:
-        cm = locked(path.with_suffix(".lock"), timeout=lock_timeout)
+        # A caller under a network deadline (the review-index refresher, which holds the host's
+        # refresh lock) waits for this one no longer than its time left.
+        from .net_connect import remaining
+
+        left = remaining()
+        cm = locked(
+            path.with_suffix(".lock"), timeout=lock_timeout if left is None else max(0.0, min(lock_timeout, left))
+        )
         cm.__enter__()
     except LockWaitExpired:
         if coalesce_failures:

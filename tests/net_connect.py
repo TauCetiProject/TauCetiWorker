@@ -8,6 +8,7 @@ a connect to it sits in SYN-SENT, as one to a blackholed IPv6 route does.
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import http.client
 import http.server
 import selectors
 import socket
@@ -177,6 +178,46 @@ class Deadlines(unittest.TestCase):
                 with net_connect.create_connection(("forge.test", 443), None) as sock:
                     self.assertIsNone(sock.gettimeout(), "no deadline keeps a blocking request blocking")
 
+    def test_a_hung_resolver_ends_at_the_deadline(self):
+        release = threading.Event()
+
+        def getaddrinfo(*args, **kwargs):
+            release.wait(30)
+            return [_info(1)]
+
+        try:
+            with patch.object(net_connect.socket, "getaddrinfo", getaddrinfo), net_connect.deadline(0.5):
+                started = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    net_connect.create_connection(("forge.test", 443), 30)
+                self.assertLess(time.monotonic() - started, 2)
+        finally:
+            release.set()
+
+    def test_a_fixed_source_port_tries_addresses_one_at_a_time(self):
+        with _Blackhole() as dead, _Live() as live:
+            probe = socket.socket()
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            probe.close()
+            resolver, _ = _resolver(_info(dead.port), _info(live.port))
+            with resolver:
+                sock = net_connect.create_connection(("forge.test", 443), 30, ("127.0.0.1", port), connect_timeout=0.5)
+            with sock:
+                self.assertEqual(sock.getpeername()[1], live.port)
+                self.assertEqual(sock.getsockname()[1], port)
+
+    def test_a_shared_cache_lock_wait_ends_at_the_deadline(self):
+        from tauceti_worker import github_transport as transport
+
+        key, identity = ["net_connect", "deadline"], "net-connect-test"
+        path = transport._shared_path(key, identity)
+        with transport.locked(path.with_suffix(".lock"), timeout=1), net_connect.deadline(0.5):
+            started = time.monotonic()
+            value = transport.shared_read(key, lambda: "fetched", identity=identity, lock_timeout=300)
+            self.assertLess(time.monotonic() - started, 2, "not the 300 s lock wait")
+        self.assertEqual(value, "fetched")
+
     def test_nested_deadlines_keep_the_earlier(self):
         with net_connect.deadline(5):
             with net_connect.deadline(100):
@@ -209,6 +250,41 @@ class HTTPRequests(unittest.TestCase):
                         self.assertEqual(response.read(), b"ok")
                     self.assertLess(time.monotonic() - started, 2)
                 self.assertEqual(calls, [("forge.test", 80)], "http.client connected through net_connect")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_a_trickling_response_ends_at_the_deadline(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "1000")
+                self.end_headers()
+                for _ in range(1000):  # a byte every 50 ms: each wait is short, the whole is not
+                    try:
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    time.sleep(0.05)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with net_connect.deadline(1):
+                started = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    with opener.open(f"http://127.0.0.1:{server.server_address[1]}/", timeout=30) as response:
+                        response.read()
+                self.assertLess(time.monotonic() - started, 3)
+            with opener.open(f"http://127.0.0.1:{server.server_address[1]}/", timeout=30) as response:
+                self.assertIsInstance(response, http.client.HTTPResponse)
         finally:
             server.shutdown()
             server.server_close()

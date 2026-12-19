@@ -854,6 +854,40 @@ class PriorityRefresh(unittest.TestCase):
         self.assertEqual(remaining, [REFRESH_DEADLINE_S * (4 - i) / 4 for i in range(4)])
         self.assertIsNone(net_connect.remaining(), "the deadline ends with the lock")
 
+    def test_no_thread_read_starts_after_the_deadline(self):
+        import contextlib
+
+        from tauceti_worker import net_connect
+        from tauceti_worker.source_survey import REFRESH_DEADLINE_S, refresh_index
+
+        clock = [1000.0]
+        threads = []
+
+        class Index:
+            thread_failures = set()
+
+            def current(self, number, contest=False):
+                return False
+
+            def refresh_lock(self, wait):
+                return contextlib.nullcontext(True)
+
+            def gh_meta(self, number):
+                clock[0] += REFRESH_DEADLINE_S  # this read uses the whole budget
+                return SimpleNamespace(provenance="fresh")
+
+            def newest_contest_reply(self, number):
+                threads.append(number)
+
+        entries = [
+            (PRInfo(n, "a" * 40, "b", "o", "r", False, "MERGEABLE", "x", True, False), frozenset({"contest"}))
+            for n in range(1, 4)
+        ]
+        with patch.object(net_connect, "_now", lambda: clock[0]):
+            reads, deferred = refresh_index(Index(), entries)
+        self.assertEqual(threads, [])
+        self.assertEqual((reads, deferred), (1, 3), "the PR whose thread was not read is deferred too")
+
 
 if __name__ == "__main__":
     unittest.main()

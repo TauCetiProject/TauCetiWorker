@@ -391,6 +391,8 @@ def refresh_index(rs, entries):
                 reads += 1
                 failed = rs.gh_meta(p.number).provenance in ("stale", "fetch_failed")
             if not failed and _wants_thread(rs, p, stages) and not rs.current(p.number, contest=True):
+                if net_connect.expired():
+                    return reads, len(stale) - index
                 reads += 1
                 rs.newest_contest_reply(p.number)
                 failed = p.number in rs.thread_failures
