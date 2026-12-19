@@ -1,0 +1,4 @@
+# Public age key the Forgejo backups are encrypted to (services/forgejo-backup/README.md, "Keys").
+# The private key is on chungus2 at ~/.config/tauceti-forgejo/backup-age-key.txt (mode 600) and in
+# Kim's password manager; never on urd or tauchonki2. Generated 18 Dec 2026.
+age1ad4duj0duns290y0rlfkucj0dpd4nncpx7a5vaq29w36437dtsps2xkk0h

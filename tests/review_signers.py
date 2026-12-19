@@ -51,7 +51,7 @@ class ReviewSigners(unittest.TestCase):
             with mock.patch("tauceti_tools.project.active", lambda: None):
                 team, start = github._signer_setting()
         self.assertEqual(team, "@TauCetiProject/reviewers")
-        self.assertEqual(start, 1797354000)  # 2026-12-15T17:00:00Z
+        self.assertEqual(start, 1797526800)  # 2026-12-17T17:00:00Z
 
     def test_the_wildcard_restricts_nobody(self):
         self.spec("*")
