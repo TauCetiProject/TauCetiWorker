@@ -293,6 +293,36 @@ class ParseLog(unittest.TestCase):
             ],
         )
 
+    def test_fail_fast_canceled_jobs_prove_no_failure(self):
+        # A failed job line that Lake's cancellation trace follows (116 of them in batch 1786's log) is a
+        # canceled job: an import of it is no finding.
+        log = [
+            "✖ [10/99] Building TauCeti.Root (2s)",
+            "error: TauCeti/Root.lean:1:1: unknown identifier 'x'",
+            "✖ [28298/29633] Running TauCeti.Analysis.ODE.Linear",
+            "trace: canceled after earlier build failure",
+            "✖ [28299/29633] Running TauCeti.A",
+            "error: TauCeti/A.lean: bad import 'TauCeti.Analysis.ODE.Linear'",
+        ]
+        self.assertEqual(kinds(d.parse_log(log)), [("compiler", "TauCeti.Root")])
+        # A sampled log (TauCetiTools `ci_log_filter.py` keeps the first five bad imports) can name a
+        # failed target whose bad import it dropped. Beside a runner's out-of-memory kill, such a
+        # target is no source finding.
+        killed = "error: Lean process for /w/TauCeti/Root.lean was killed by signal 9 after 90s, likely out of memory"
+        sampled = [
+            "✖ [10/99] Building TauCeti.Root",
+            killed,
+            "⊘ [11/99] Canceled Mathlib.X",
+            "✖ [12/99] Running TauCeti.A",
+            *[f"error: TauCeti/A.lean: bad import 'Mathlib.Cancel{i}'" for i in range(5)],
+            "Some required targets logged failures:",
+            "- TauCeti.Root",
+            "- TauCeti.A",
+            "- TauCeti.B",
+            "error: build failed",
+        ]
+        self.assertEqual([(f["kind"], f["module"]) for f in d.parse_log(sampled)], [("infrastructure", "TauCeti.Root")])
+
     def test_lean_killed_by_signal_9_is_infrastructure(self):
         module = "TauCeti.GroupTheory.SpecificGroups.Sporadic.Fischer.TwentyTwo.Presentation"
         killed = (

@@ -27,10 +27,11 @@ same `bad import` error, although that import builds (batches 1783 and 1786 repo
 'Mathlib.Algebra.Ring.CentroidHom'` and others for modules that exist at the pin and that `main` had
 imported for weeks). Once the log shows a cancellation (a `⊘ [N/M] Canceled` job line or Lake's
 `canceled after earlier build failure` trace), a bad import counts only when the imported module
-itself failed: it has a `✖` job line and no bad import of its own, or another compiler finding (a
-located error or a missing source), or a bad import that counts. The other bad imports, and failed
-targets that failed only through them, are dropped, so the findings name the module that broke
-rather than the importers of canceled jobs.
+itself failed: it has a `✖` job line that Lake's cancellation trace does not follow and no bad
+import of its own, or another compiler finding (a located error or a missing source), or a bad
+import that counts. The other bad imports, and failed targets that did not fail in one of these
+ways, are dropped, so the findings name the module that broke rather than the importers of canceled
+jobs.
 
 Infrastructure findings come from the run and jobs rather than the log: a cancelled, timed out or
 startup-failed run, a lost runner (the job log says so), a Lean process the watchdog reports killed
@@ -113,7 +114,8 @@ JOB = re.compile(r"^(?:[✔✖⚠ℹ✓×!]\s*)?\[\d+/\d+\] ")
 #   ✖ [19767/28602] Building TauCeti.A.B (17s)
 FAILED_JOB = re.compile(r"^✖\s*\[\d+/\d+\] [A-Za-z]+ (" + ANY_MODULE + r")(?::[A-Za-z0-9_]+)?(?: \([^)]*\))?$")
 # `--fail-fast` cancellation: a job line for a canceled job, or the trace Lake logs for one.
-CANCELED = re.compile(r"^⊘\s*\[\d+/\d+\] Canceled |^trace: canceled after earlier build failure$")
+CANCELED_TRACE = "trace: canceled after earlier build failure"
+CANCELED = re.compile(r"^⊘\s*\[\d+/\d+\] Canceled |^" + re.escape(CANCELED_TRACE) + "$")
 BAD_IMPORT_TARGET = re.compile(r"^bad import '([^']{1,512})'$")
 NO_SUCH_FILE = "error: no such file or directory (error code: 2)"
 MISSING_FILE = re.compile(r"^\s+file: (\S{1,4096})$")
@@ -164,7 +166,8 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
     killed: dict[str, dict] = {}
     running: str | None = None  # the module of the last failed `Running` job line
     missing = False  # the last line was NO_SUCH_FILE
-    failed_jobs: set[str] = set()  # modules with a failed (`✖`) job line
+    failed_jobs: set[str] = set()  # modules with a failed (`✖`) job line that was not canceled
+    last_failed: str | None = None  # the module of the previous line's failed job line
     canceled = False  # the log shows a `--fail-fast` cancellation
     for raw in lines:
         if len(located) >= MAX_FINDINGS:
@@ -183,8 +186,13 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
         if JOB.match(line):
             job = RUNNING.match(line)
             running = job.group(1) if job else None
-            if failed := FAILED_JOB.match(line):
-                failed_jobs.add(failed.group(1))
+        # A failed job line followed by Lake's cancellation trace is a canceled job, not a failure.
+        if last_failed is not None and line == CANCELED_TRACE:
+            failed_jobs.discard(last_failed)
+        last_failed = None
+        if JOB.match(line) and (failed := FAILED_JOB.match(line)):
+            failed_jobs.add(failed.group(1))
+            last_failed = failed.group(1)
         if not canceled and CANCELED.match(line):
             canceled = True
         if line == NO_SUCH_FILE:
@@ -347,7 +355,10 @@ def _drop_canceled_imports(located: dict[tuple, dict], fallback: dict[tuple, dic
     for key, (_, imported) in imports.items():
         if imported not in broken:
             del located[key]
-    for key in [k for k, f in fallback.items() if f["module"] in importers and f["module"] not in broken]:
+    # A failed target with no failure of its own failed through an import: TauCetiTools `ci_log_filter.py`
+    # keeps every `Building` job line but drops the `Running` line and bad import of an importer past
+    # its first five bad imports, so such a target may show no bad import at all.
+    for key in [k for k, f in fallback.items() if f["module"] not in broken]:
         del fallback[key]
 
 
