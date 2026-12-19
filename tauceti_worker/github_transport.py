@@ -12,6 +12,7 @@ import contextvars
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -399,6 +400,11 @@ def stored_shared(key, *, identity):
         return None
 
 
+# How recently a leader must have started for its still-pending attempt to count as a failure
+# when the next caller takes the lock (see shared_read). Older pending attempts are forgotten.
+DEAD_LEADER_WINDOW = 3600
+
+
 def shared_read(
     key,
     fetch,
@@ -410,6 +416,10 @@ def shared_read(
     generation_scope=None,
     coalesce_failures: bool = False,
     keep_base: bool = False,
+    failure_backoff: float = 0,
+    failure_jitter: float = 0,
+    stale_for: float = 0,
+    fallback: dict | None = None,
 ):
     """Coalesce a complete logical read under a per-key lock. Never cache failures.
 
@@ -421,6 +431,17 @@ def shared_read(
     With `keep_base`, a value that a write invalidated while it was fetched is still stored, under
     the generation it began in, so it never answers a read but stays a base for stored_shared.
     The default invokes each caller's fetch after failures, preserving fetch side effects.
+
+    With `failure_backoff`, a leader whose fetch returns None records that under the key's lock,
+    and for that many seconds, lengthened by a random fraction of up to `failure_jitter` of it so
+    hosts do not retry in step, no caller elects a new leader; a stored current result clears the
+    record. A leader that died while fetching (its attempt still pending when the next caller takes
+    the lock, within DEAD_LEADER_WINDOW) counts as a failure too: callers that time out, or a
+    process killed mid-listing, would otherwise start the next listing at once. With `stale_for`,
+    a caller that gets no answer (a failed fetch, a coalesced failure, the backoff or an expired
+    wait) is answered instead by the stored value if it is at most that many seconds old and still
+    of the current generation and revision; `fallback` then receives its `age`. A read that
+    bypasses the shared cache never backs off or reads a stale value.
     """
     identity = identity or scope()
     bypass = not identity or _fresh.get() or os.environ.get("TAUCETI_GITHUB_CACHE_BYPASS") == "1"
@@ -431,9 +452,72 @@ def shared_read(
     requested_at = time.time()
     path = _shared_path(key, identity)
     attempt = path.with_suffix(".attempt")
+    unavailable_marker = _shared_path([*key, "unavailable"], identity)
 
     def current_generation():
         return generation(key) if generation_scope is None else shared_generation(generation_scope)
+
+    def backing_off():
+        if not failure_backoff:
+            return False
+        try:
+            marker = json.loads(unavailable_marker.read_text())
+            # The failing leader chose this backoff's length; older runtimes record none.
+            length = marker.get("for", failure_backoff)
+            if isinstance(length, bool) or not isinstance(length, (int, float)):
+                length = failure_backoff
+            length = min(max(length, failure_backoff), failure_backoff * (1 + failure_jitter))
+            return marker.get("revision", "") == _revision.get() and 0 <= time.time() - marker["time"] < length
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+
+    def record_failure():
+        with contextlib.suppress(OSError):
+            atomic(
+                unavailable_marker,
+                {
+                    "time": time.time(),
+                    "revision": _revision.get(),
+                    "for": failure_backoff * (1 + random.uniform(0, failure_jitter)),
+                },
+            )
+
+    def published_since(started, cached):
+        """Whether a value or a failure was recorded after an attempt that began at `started`."""
+        for record in (cached, None):
+            try:
+                if record is None:
+                    record = json.loads(unavailable_marker.read_text())
+                if record["time"] >= started:
+                    return True
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return False
+
+    def last_good(cached):
+        """The stored value as a bounded-age answer when no current one is available, else None."""
+        if not stale_for:
+            return None
+        try:
+            age = time.time() - cached["time"]
+            if (
+                cached["generation"] == current_generation()
+                and cached.get("revision", "") == _revision.get()
+                and 0 <= age <= stale_for
+            ):
+                if fallback is not None:
+                    fallback["age"] = age
+                _cache_hit.set(True)
+                return cached["value"]
+        except (KeyError, TypeError):
+            pass
+        return None
+
+    def stored():
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
 
     if _cache_only.get():
         # Atomic replacement makes an unlocked read safe; waiting on a leader would be a fetch.
@@ -457,18 +541,38 @@ def shared_read(
             atomic(attempt, {"finished_at": time.time(), "revision": _revision.get(), "outcome": outcome})
 
     try:
-        cm = locked(path.with_suffix(".lock"), timeout=lock_timeout)
+        # A caller under a network deadline (the review-index refresher, which holds the host's
+        # refresh lock) waits for this one no longer than its time left. This module also runs as
+        # the standalone `gh` proxy script, where net_connect is not loaded and no deadline is set.
+        net_connect = sys.modules.get("tauceti_worker.net_connect")
+        left = None if net_connect is None else net_connect.remaining()
+        cm = locked(
+            path.with_suffix(".lock"), timeout=lock_timeout if left is None else max(0.0, min(lock_timeout, left))
+        )
         cm.__enter__()
     except LockWaitExpired:
         if coalesce_failures:
             # The leader is still fetching. A second fetch would only compete with it (every
-            # waiter of a slow full listing would start its own), so this wait is unavailable.
-            return None
+            # waiter of a slow full listing would start its own), so this wait is unavailable,
+            # unless the leader has just published a current answer.
+            cached = stored()
+            try:
+                if (
+                    (immutable or cached["generation"] == current_generation())
+                    and cached.get("revision", "") == _revision.get()
+                    and 0 <= time.time() - cached["time"] < ttl
+                ):
+                    _cache_hit.set(True)
+                    return cached["value"]
+            except (KeyError, TypeError):
+                pass
+            return last_good(cached)
         return fetch()
     except OSError:
         return fetch()
     try:
         epoch = current_generation()
+        cached = None
         try:
             cached = json.loads(path.read_text())
             if (
@@ -483,9 +587,29 @@ def shared_read(
                 return cached["value"]
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        if backing_off():
+            # Checked under the lock, so no caller elects a leader after one recorded a failure.
+            return last_good(cached)
         retry_unlocked = False
         refetched = False
         if coalesce_failures:
+            if failure_backoff:
+                try:
+                    previous = json.loads(attempt.read_text())
+                    started = attempt.stat().st_mtime
+                    abandoned = (
+                        previous.get("outcome") == "pending"
+                        and previous.get("revision") == _revision.get()
+                        and 0 <= time.time() - started <= DEAD_LEADER_WINDOW
+                    )
+                except (OSError, ValueError, AttributeError):
+                    abandoned = False
+                if abandoned and not published_since(started, cached):
+                    # We hold the lock, so no leader is running: the last one died mid-fetch,
+                    # before publishing a value or recording its failure.
+                    record_failure()
+                    finished("unavailable")
+                    return last_good(cached)
             try:
                 previous = json.loads(attempt.read_text())
                 completed = previous["finished_at"]
@@ -497,7 +621,7 @@ def shared_read(
                     if previous["outcome"] == "unavailable":
                         # Coalesce only callers that already waited for this attempt.
                         # A request starting after it ended still gets its own fetch.
-                        return None
+                        return last_good(cached)
                     # A successful read invalidated by an overlapping write
                     # needs one new leader, not one full read per waiter.
                     refetched = previous["outcome"] == "invalidated"
@@ -525,6 +649,12 @@ def shared_read(
                         saved = generation_current
                     except OSError:
                         pass
+                if failure_backoff and (value is None or saved):
+                    if value is None:
+                        record_failure()
+                    else:
+                        with contextlib.suppress(OSError):
+                            unavailable_marker.unlink(missing_ok=True)
                 if saved:
                     prune_shared_cache()
                 if saved and coalesce_failures:
@@ -540,7 +670,7 @@ def shared_read(
                         else ("retry" if generation_current else "invalidated")
                     )
                     finished(outcome)
-                return value
+                return last_good(cached) if value is None else value
             except BaseException:
                 finished("retry")
                 raise
@@ -1130,8 +1260,16 @@ def cached_metadata(args, fetch, *, env=None):
 
 
 def execute(argv, *, env=None, wait: bool = False, **kwargs):
-    effective = dict(os.environ if env is None else env)
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from tauceti_worker.round_phases import timed
+
+    # Every GitHub CLI call, the agent's through the proxy included, counts toward its round.
+    with timed("github"):
+        return _execute_accounted(argv, env=env, wait=wait, **kwargs)
+
+
+def _execute_accounted(argv, *, env=None, wait: bool = False, **kwargs):
+    effective = dict(os.environ if env is None else env)
     from tauceti_worker import github_outbox
 
     args = argv[1:]

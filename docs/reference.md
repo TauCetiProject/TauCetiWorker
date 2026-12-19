@@ -20,14 +20,17 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--bubble` | Run code and review agents inside the Bubble sandbox instead of directly on the host. The outer survey and coordination, plus all progress-report rounds, remain on the host. |
 | `--host` | Deprecated no-op: the host is now the default. It only warns; pass `--bubble` for the sandbox. |
 | `--stream` | Stream the agent's log to the terminal instead of a file under `logs/`. |
-| `--roadmap-only AREA` | The single roadmap area for roadmap rounds (empty = all areas), or an [umbrella](umbrellas.md): a set of areas named by `umbrellas/NAME.toml` in the roadmap repository. An umbrella round authors in one member area drawn by weight and maintains pull requests in every member; an area of the same name wins. A name that is neither is refused at startup, with the closest names suggested. |
+| `--roadmap-only AREA` | The single roadmap area for roadmap rounds (empty = the agent chooses among the eligible areas), or an [umbrella](umbrellas.md): a set of areas named by `umbrellas/NAME.toml` in the roadmap repository. An umbrella round authors in one member area drawn by weight and maintains pull requests in every member; an area of the same name wins. A name that is neither is refused at startup, with the closest names suggested. |
 | `--roadmap-skip AREA[,AREA...]` | Roadmap areas to exclude from selection (`--roadmap-only` wins on overlap; an umbrella loses the skipped members). An entry that names no area draws a warning at startup. |
+| `--all-roadmaps` | Let rounds that choose their own area (no `--roadmap-only`, or an empty one) choose among every roadmap. Without it they choose among the core roadmaps, those whose `metadata.toml` sets `core = true`, or among every roadmap when the repository marks none. A pinned area, umbrella, target list or fleet focus is used as given either way. `--no-all-roadmaps` overrides `TAUCETI_ALL_ROADMAPS=1`. |
 | `--roadmap-targets FILE` | Author only from an operator [target list](target-lists.md): each roadmap round takes one open item whose prerequisites have landed, claims it, and assigns it to the agent; with nothing eligible the round authors nothing. `--roadmap-only` and `--roadmap-skip` narrow the areas it draws from (an umbrella to its members that are roadmap areas now). Re-read every round; an empty value means no list. |
+| `--goal NAME` | Author from the [goal](target-lists.md#goals) `goals/NAME-items.md` of the roadmap repository, read each round from that round's roadmap checkout and taken like `--roadmap-targets`. With no eligible item the round authors as under `--roadmap-only` in one of the goal's areas outside `--roadmap-skip`. A missing or unmarked file stops the round. Exclusive with `--roadmap-targets`. |
+| `--goal-only` | With `--goal`, a round with no eligible item authors nothing. |
 | `--extra-roadmap-prompt TEXT` | Operator guidance rendered into the roadmap prompt as its own section, steering the choice of target within the designated roadmap (and of area under `--roadmap-only ""`; an unpinned worker still draws its area at random first). It cannot override `--roadmap-skip`, others' claims, or the repository's rules; other phases ignore it. At most 4096 characters, not blank. |
 | `--source PATH_OR_URL` | Supplementary local Git repository directory or Git repository URL (checked-out/default `HEAD`) for authoring a PR. A shallow snapshot is stored in worker state, refreshed on later rounds, and mounted read-only in Bubble mode. Requires the roadmap phase to be enabled and one specific `--roadmap-only AREA` (an umbrella is refused); other enabled phases ignore it, and the roadmap and review quality remain authoritative. |
 | `--roadmap-extra-identities LOGIN[,LOGIN...]` | Extra GitHub logins, beyond your `gh auth` identity, whose claimed intentions the worker treats as its own (won't avoid). |
 | `--ignore-claims` | Don't avoid targets others have claimed on the intentions board (claim-respect is on by default). |
-| `--auto-refresh` | Renew this worker's Claude access token when it expires, instead of reporting Claude unavailable until a human runs `claude` again. Off by default, and only safe when nothing else uses the same credential file — the refresh token is single-use, so the rotation logs out an interactive `claude`, a second refresher, or a copy of the credential elsewhere. See [quota and pacing](quota.md). |
+| `--auto-refresh` | Renew this worker's Claude access token when it expires, instead of reporting Claude unavailable until a human runs `claude` again. Off by default, and only safe when nothing else uses the same credential file — the refresh token is single-use, so the rotation logs out an interactive `claude`, a second refresher, or a copy of the credential elsewhere. Codex has its own opt-in, `TAUCETI_CODEX_AUTO_REFRESH`. See [quota and pacing](quota.md). |
 | `--ignore-quota` | Ignore soft pacing for an explicit `--agent codex\|claude\|agy`; unreadable usage and provider hard limits still stop the round. Kiro and OpenRouter agents do not use the subscription pacer. |
 | `--quota-cmd CMD` | External pacer, run as `<cmd> <agent>`: first stdout token = model to run, empty output or nonzero exit = wait. |
 | `--pace T:B[,T:B...]` | Pacing curve as `time%:budget%` points (e.g. `0:10,50:70,90:90`): usage must remain below the interpolated budget; time 0/100 default to 0/100. Default is `60:40`; `0:0,100:100` gives the plain `used% < elapsed%` rule. |
@@ -112,6 +115,10 @@ acquire, recorded in the worker's `claim-outage.json` state file so that round
 exits, retries and other candidates do not restart the wait; only a successful
 acquire ends it (a collision shows the namespace readable, not writable), and a
 record with no failure in the last 30 minutes is forgotten. Progress rounds keep skipping, which stops no other work.
+
+Credits for goal sections live in the same shared repository, under
+`refs/tauceti-credits/v1/`, which lease clean-up leaves alone; a worker that
+leases in its fork reads them but cannot write one. See [credits](credits.md).
 
 ## Claims on the intentions board
 
@@ -429,23 +436,33 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_WORKER_ID` | _(unset)_ | Pin the id; when unset, `work` takes the lowest free `workerN`. |
 | `TAUCETI_FORK` | auto-created | Point at an existing fork instead of the one the worker creates. |
 | `TAUCETI_BUMP_PUSH_SERVICE` | _(unset)_ | The queue service URL (`https://...`). When set and the account cannot push to TauCeti, the worker tends automatic Mathlib bump PRs and `git-safe-push` stages their repairs on the worker's fork for the service to push with its App; see [bump pushes](queue/bump-push.md). |
-| `TAUCETI_ROADMAP_ONLY` | _(unset)_ | The single roadmap area or umbrella for `--roadmap-only`. Unset = a fresh random area each round (falls back to all areas if the list can't be fetched); `""` = all areas. |
+| `TAUCETI_ROADMAP_ONLY` | _(unset)_ | The single roadmap area or umbrella for `--roadmap-only`. Unset = a fresh random area each round (falls back to all areas if the list can't be fetched); `""` = the agent chooses the area. |
 | `TAUCETI_ROADMAP_SKIP` | _(unset)_ | Comma-separated roadmap areas to exclude, for `--roadmap-skip`. |
+| `TAUCETI_ALL_ROADMAPS` | `0` | `1` for `--all-roadmaps`. |
 | `TAUCETI_ROADMAP_TARGETS` | _(unset)_ | Path of the operator target list, for `--roadmap-targets`; blank means no list. |
+| `TAUCETI_GOAL` | _(unset)_ | The goal name, for `--goal`; blank means no goal. |
+| `TAUCETI_GOAL_ONLY` | _(unset)_ | `1` for `--goal-only`. |
+| `TAUCETI_ROADMAP_LISTS_REF` | _(unset)_ | Branch of the roadmap repository to read the roadmap checkout from instead of its default branch, typically `lists` (see [goals](target-lists.md#goals)). A plain branch name; unset, blank or anything else means the default branch. A remote that does not list the branch means the default branch; a failed refresh keeps the last snapshot, and with none kept, goal rounds assign nothing until one is fetched. |
+| `TAUCETI_CREDIT_FORGE` | `github` | Whose shared claims repository holds [credits](credits.md): `github` or `forgejo`. |
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
+| `TAUCETI_ROADMAP_REPORT_LABEL` | _(unset)_ | Label of the open library issue, on the round's own forge (GitHub or Forgejo), that collects [roadmap reports](roadmap-reports.md) from authoring rounds that open no PR. A short plain name (letters, digits, `.`, `_`, `:`, `-`; at most 50 characters); unset, empty or anything else, the prompt does not mention it and nothing is posted. |
 | `TAUCETI_FORGEJO_CLAIM_REPO` | per content repository | Testing override (`owner/name`) for where native Forgejo leases, review and branch, live; read by TauCetiTools, so the review engine follows it too. By default leases on TauCetiProject/TauCeti pull requests live in TauCetiProject/tauceti-claims on the same Forgejo, and other content repositories lease in themselves; naming the content repository keeps leases there. Leases elsewhere do not exclude each other, so production leaves it unset. A malformed value, or a lease repository that cannot be read, makes leases unavailable rather than moving them. |
 | `TAUCETI_FORGE_LEASE_SLOTS` | `4` | Most lease attempts the host runs at once on a native forge (Forgejo), review and branch leases together; a review holds its slot only until the review engine reports the lease outcome, a branch lease only while it is being taken. Anything but a positive integer means the default. GitHub leases are not limited. See the README, "review lease" back-off. |
 | `TAUCETI_CLAIM_UNREACHABLE_WAIT_S` | `600` | Seconds a worker defers claimed work while its claim namespace is unreachable before running it unclaimed; `0` never waits. |
 | `TAUCETI_PR` | _(unset)_ | Comma-separated pull request numbers for `--pr`. |
 | `TAUCETI_QUOTA_CMD` | — | Default for `--quota-cmd`. |
 | `TAUCETI_AUTO_REFRESH` | _(unset)_ | `1` is the same as `--auto-refresh`. |
+| `TAUCETI_CODEX_AUTO_REFRESH` | _(unset)_ | `1` lets the worker renew the operator's Codex access token when it expires. It asserts the worker is the only process that renews that `auth.json`: an interactive `codex` sharing the file spends the same single-use refresh token without TauCeti's lock. `--auto-refresh` does not turn it on; set it in a worker's `env` table. Any value but `1`, `0` or empty stops the worker at startup. See [quota and pacing](quota.md). |
+| `TAUCETI_CODEX_REFRESH_PLANS` | _(unset)_ | Comma-separated Codex plan names that `TAUCETI_CODEX_AUTO_REFRESH` renews beyond its built-in list when the Codex configs do not set `cli_auth_credentials_store = "file"` explicitly, for example `edu_pro`. A malformed value stops the worker at startup. See [quota and pacing](quota.md). |
 | `TAUCETI_CLAUDE_USAGE_CREDENTIALS` | _(unset)_ | A second Claude login, as a config directory or a credentials file, that the pacer reads usage with. For workers whose agents run on a `claude setup-token` token; see [quota](quota.md#agents-on-a-setup-token-a-separate-usage-login). |
 | `TAUCETI_PACE` | _(unset)_ | Pacing curve for `--pace` (`time%:budget%` points); unset = `60:40`. |
 | `TAUCETI_PACE_CLAUDE`, `TAUCETI_PACE_CODEX`, `TAUCETI_PACE_AGY` | _(unset)_ | Pacing curve for `--pace-claude` / `--pace-codex` / `--pace-agy`; unset or empty = that provider follows `TAUCETI_PACE`. |
 | `TAUCETI_STREAM` | — | `1` is the same as `--stream`. |
 | `TAUCETI_VERIFY_IMMUTABLE_INSTALLATIONS` | unset | JSON mapping of absolute resolved installation paths to publisher provenance tokens. Only validated read-only installations use compact cached identities; writable inputs retain full validation. See [verification](verification.md). |
+| `TAUCETI_VERIFY_LAZY_BUILD` | unset | `1` is the same as `tauceti verify --lazy-build`: fetch only the cache map and build the changed modules and their importers. See [verification](verification.md#lazy-build). |
+| `TAUCETI_VERIFY_LAZY_IDLE_S` | `1800` | Seconds of silent build log after which a lazy build is stopped as incomplete (`stalled`); `0` never. |
 | `TAUCETI_VERIFY_HELPER` | `0` | V0 dispatch remains the default. Set `1` only for an opt-in natural canary; helper CLI and receipts are available independently. Dispatch changes preserve running helpers and recovery jobs. |
 | `TAUCETI_VERIFY_CACHE_DIR` | actual host identity under `/tmp` | Shared immutable-installation identity cache; no verification admission limit. Bubble mounts it automatically. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude config/credential source (account switching; Bubble uses a private transient handoff on macOS). |
@@ -454,6 +471,8 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_MATHLIB_POOL` | `$XDG_CACHE_HOME/mathlib`, else login user's `~/.cache/mathlib` | The pool those hardlinks go to and come from. |
 | `LAKE_CACHE_DIR` | `<worker state>/.cache/lake` | Lake's own build-output cache. Per-worker: unlike a toolchain install it is written throughout a build. |
 | `TAUCETI_LAKE_STORE_CAP_GIB` | unset (no cap) | Cap on the bytes a worker's default `LAKE_CACHE_DIR` holds alone; overrides `cap_gib` in `<workers state>/lake-store.json`. See [workers](workers.md), "Capping each worker's Lake store". |
+| `TAUCETI_LAKE_PRUNE` | `1` | `0` turns off the between-rounds prune of a worker's default Lake store. `TAUCETI_LAKE_PRUNE_PER_PASS` (`50000` names), `_BUDGET_S` (`120`), `_REVISIONS` (`4` newest revision maps kept), `_GRACE_H` (`2`), `_LOCAL_AGE_H` (`24`), `_ARTIFACT_HOURS` (`6`) and `_REST_MIN` (`30`) tune it. See [workers](workers.md), "Pruning each worker's Lake store". |
+| `TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN` | `8` | Unreconcilable review scratch directories (no publication receipt or review context, last record 7 days old) whose inputs one cleanup command removes; `0` keeps them. See [workers](workers.md). |
 | `LAKE_CACHE_MAX_REVS` | `100` | Maximum revision history searched for published TauCeti artifacts; `0` searches all history. Host coding rounds warm both their selected branch and current main, and wait rather than start when the revision found has different dependencies (see [workers](workers.md), "Waiting for a matching TauCeti cache"). |
 | `LAKE_ARTIFACT_CACHE` | `1` | Keep local build outputs in Lake's artifact store so later rounds can reuse them. |
 | `LAKE_RESTORE_ARTIFACTS` | `1` | Copy artifact-store hits into the build directory for TauCeti's post-build audits. |
@@ -487,6 +506,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_PROGRESS_GAP` | `28800` | Minimum gap between progress prose attempts (seconds; eight hours by default). Mechanical documentation retries do not spend this window. |
 | `TAUCETI_GH_MIN_BUDGET` | `200` | GitHub requests (REST core and GraphQL) the loop requires before launching a round; below it on either bucket, the loop waits for the hourly reset. A loop dedicated to `overlap-scan` requires only REST core. |
 | `TAUCETI_OVERLAP_BATCH_COMMITS` | `160` | First-parent Mathlib commits examined per overlap-scan conversation; `--overlap-batch-commits` overrides it. Calibrated with Codex `gpt-6.1-sol` at high effort. |
+| `TAUCETI_OVERLAP_RECLAIM_DAYS` | `5` | Days a contributor's `awaiting-author` overlap fix PR may go without a push before overlap-fix reclaims its issue with a new PR crediting it; `0` disables. See [Mathlib overlap maintenance](mathlib-overlaps.md). |
 | `TAUCETI_GH_PROXY_WAIT` | `900` | Maximum host child `gh` quota wait, capped at 900 seconds to preserve the round deadline. |
 | `TAUCETI_GH_FALLBACK_SHARE` | `0.5` | Fraction of the account's remaining GitHub quota per hour one host may spend on direct reads while the state service is unavailable. |
 | `TAUCETI_GH_RESET_JITTER` | `120` | Maximum random delay (seconds) added to a wait for a GitHub quota reset. |

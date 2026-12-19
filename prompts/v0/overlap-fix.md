@@ -7,7 +7,7 @@ actual Mathlib pin before changing code. Do not bump the pin in this phase.
 The host checked the complete open-PR inventory for this issue's finding marker
 under your shared lease immediately before launch. Avoid fetching that inventory
 again; use a focused issue/PR query if further investigation is needed.
-
+__RECLAIM__
 Read AGENTS.md and obey the repository's refactor contract. Use Mathlib's
 constructions, naming, conventions, and normalization for shared functionality.
 Remove superseded declarations and migrate every in-repository caller and
@@ -44,7 +44,7 @@ When `.github/pull_request_template.md` has a `Quality pass:` block, the body
 carries it completed, one line per check in the template's format.
 Describe what remains additional. Do not merge the PR or close the issue while
 its repair is unmerged; existing review/fix/CI phases own that lifecycle.
-If another account already opened a repair PR, post its URL on this issue before stopping, unless a comment already links that repair. Leave the issue open until its repair merges; a final transcript is not a notification. If the issue
+If another account already opened a repair PR not named as reclaimed above, post its URL on this issue before stopping, unless a comment already links that repair. Leave the issue open until its repair merges; a final transcript is not a notification. If the issue
 is a false positive or no useful repair is possible, leave an evidence-backed
 comment and close it as not planned. Do not launch other agents.
 

@@ -6,7 +6,10 @@ You are adapting TauCetiProject/TauCeti, an AIs-welcome Lean 4 library downstrea
 
 ## Reproduce and adapt
 If CI has failed, read the failing log first and reproduce the stage that failed, not every check.
-If the build is still running, build locally instead of waiting for it. The usual failure is the
+If this head's build is still running, do not wait for it: first read the newest failed build of
+an earlier head of this PR (`gh run list --repo TauCetiProject/TauCeti --branch "$(gh pr view __PR__ --repo TauCetiProject/TauCeti --json headRefName -q .headRefName)" --status failure --limit 10`,
+skipping runs that stopped before building). Its error list usually still applies and saves a full
+local build to find the broken modules. Then build locally. The usual failure is the
 build: use the helper's `--stage build`. If the expired-shim check failed:
 ```
 "$TAUCETI_VERIFY_PYTHON" "__BIN__/tauceti-verify" --stage shim-expiry
@@ -36,6 +39,15 @@ Push coherent source repairs through the safe wrapper, even when unrelated modul
 end the session once the work you can finish is pushed. Keep the pins fixed and never introduce `sorry`, `admit`, `native_decide`, axioms, or
 option overrides. Describe what compiled and what remains broken in the commit body. The branch
 and CI logs are the next session's starting point; no separate progress file is needed.
+
+Do not merge or rebase `origin/main` into this branch unless it conflicts with main or a later
+instruction about a Bors integration failure asks for it (then push the merge once it verifies,
+even if it needed no further edit). The rebase stage owns conflicts with main,
+and the queue rebases the bump onto main when it lands. Every push cancels the PR's running CI,
+and a full build against a new Mathlib takes hours, so push only commits that repair a failure you
+reproduced (or the empty re-trigger commit above). Outside those two cases, a merge of main is
+not a repair: it restarts CI
+and pulls in hundreds of modules this session then has to rebuild.
 
 Run builds synchronously in the foreground; a background build will be abandoned when the session
 ends. Push completed repairs before ending your turn: anything unpushed is discarded when the round

@@ -1,0 +1,10 @@
+[Unit]
+Description=Update PH1793 worktree STATUS.md from GitHub and Bors
+
+[Service]
+Type=oneshot
+ExecStart=/run/current-system/sw/bin/python3 /home/kim/.local/lib/tauceti-ph1793-status/update.py
+Environment=PATH=/home/kim/.local/bin:/run/current-system/sw/bin:/home/kim/.nix-profile/bin
+TimeoutStartSec=5min
+UMask=0022
+

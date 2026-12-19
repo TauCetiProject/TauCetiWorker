@@ -1,0 +1,152 @@
+{
+  "required_status_checks": {
+    "strict": false,
+    "contexts": [
+      "build",
+      "bump-guard"
+    ],
+    "checks": [
+      {
+        "context": "build",
+        "app_id": 5374491
+      },
+      {
+        "context": "bump-guard",
+        "app_id": 5374491
+      }
+    ]
+  },
+  "required_pull_request_reviews": {
+    "dismiss_stale_reviews": false,
+    "require_code_owner_reviews": false,
+    "require_last_push_approval": false,
+    "required_approving_review_count": 0,
+    "bypass_pull_request_allowances": {
+      "users": [],
+      "teams": [],
+      "apps": [
+        {
+          "client_id": "Iv23lifi7b30h4MvlhPX",
+          "slug": "tau-ceti-bors",
+          "owner": {
+            "login": "TauCetiProject",
+            "avatar_url": "https://avatars.githubusercontent.com/u/298123923?v=4",
+            "gravatar_id": "",
+            "followers_url": "https://api.github.com/users/TauCetiProject/followers",
+            "following_url": "https://api.github.com/users/TauCetiProject/following{/other_user}",
+            "gists_url": "https://api.github.com/users/TauCetiProject/gists{/gist_id}",
+            "starred_url": "https://api.github.com/users/TauCetiProject/starred{/owner}{/repo}",
+            "subscriptions_url": "https://api.github.com/users/TauCetiProject/subscriptions",
+            "organizations_url": "https://api.github.com/users/TauCetiProject/orgs",
+            "repos_url": "https://api.github.com/users/TauCetiProject/repos",
+            "events_url": "https://api.github.com/users/TauCetiProject/events{/privacy}",
+            "received_events_url": "https://api.github.com/users/TauCetiProject/received_events",
+            "type": "Organization",
+            "user_view_type": "public",
+            "site_admin": false
+          },
+          "name": "Tau Ceti bors",
+          "description": "Serial staging and bisecting merge queue for Tau Ceti",
+          "external_url": "https://bors.taucetiproject.org/",
+          "permissions": {
+            "actions": "write",
+            "actions_variables": "write",
+            "checks": "write",
+            "contents": "write",
+            "issues": "write",
+            "members": "read",
+            "metadata": "read",
+            "pull_requests": "write",
+            "statuses": "write",
+            "workflows": "write"
+          },
+          "events": [
+            "check_run",
+            "check_suite",
+            "issue_comment",
+            "member",
+            "membership",
+            "organization",
+            "pull_request",
+            "pull_request_review",
+            "pull_request_review_comment",
+            "repository",
+            "status",
+            "team"
+          ]
+        },
+        {
+          "client_id": "Iv23li4RfOZ9K2cUpU5j",
+          "slug": "tauceti-queue",
+          "owner": {
+            "login": "TauCetiProject",
+            "avatar_url": "https://avatars.githubusercontent.com/u/298123923?v=4",
+            "gravatar_id": "",
+            "followers_url": "https://api.github.com/users/TauCetiProject/followers",
+            "following_url": "https://api.github.com/users/TauCetiProject/following{/other_user}",
+            "gists_url": "https://api.github.com/users/TauCetiProject/gists{/gist_id}",
+            "starred_url": "https://api.github.com/users/TauCetiProject/starred{/owner}{/repo}",
+            "subscriptions_url": "https://api.github.com/users/TauCetiProject/subscriptions",
+            "organizations_url": "https://api.github.com/users/TauCetiProject/orgs",
+            "repos_url": "https://api.github.com/users/TauCetiProject/repos",
+            "events_url": "https://api.github.com/users/TauCetiProject/events{/privacy}",
+            "received_events_url": "https://api.github.com/users/TauCetiProject/received_events",
+            "type": "Organization",
+            "user_view_type": "public",
+            "site_admin": false
+          },
+          "name": "TauCeti Queue",
+          "description": "Scripted merge queue with AI conflict and CI repair for Tau Ceti",
+          "external_url": "https://github.com/TauCetiProject/TauCetiWorker/blob/main/docs/queue/operations.md",
+          "permissions": {
+            "actions": "write",
+            "checks": "write",
+            "contents": "write",
+            "issues": "write",
+            "metadata": "read",
+            "pull_requests": "write",
+            "statuses": "write",
+            "workflows": "write"
+          },
+          "events": [
+            "check_run",
+            "check_suite",
+            "issue_comment",
+            "pull_request",
+            "pull_request_review",
+            "push",
+            "status",
+            "workflow_run"
+          ]
+        }
+      ]
+    }
+  },
+  "required_signatures": {
+    "enabled": false
+  },
+  "enforce_admins": {
+    "enabled": false
+  },
+  "required_linear_history": {
+    "enabled": false
+  },
+  "allow_force_pushes": {
+    "enabled": false
+  },
+  "allow_deletions": {
+    "enabled": false
+  },
+  "block_creations": {
+    "enabled": false
+  },
+  "required_conversation_resolution": {
+    "enabled": false
+  },
+  "lock_branch": {
+    "enabled": false
+  },
+  "allow_fork_syncing": {
+    "enabled": false
+  }
+}

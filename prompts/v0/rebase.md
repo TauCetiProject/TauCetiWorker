@@ -28,7 +28,7 @@ If the branch already includes current `main`, semantic repair may still be need
 - **Never write to the roadmaps.** Do not open a PR or an issue in `TauCetiProject/TauCetiRoadmap`. Resolve roadmap scope findings using the PR outcome instructions below: adapt to an existing target or close your own PR with an explanation.
 - Must end green AND axiom-clean: no `sorry`, no `native_decide`, no new axioms (allowlist: `propext`, `Classical.choice`, `Quot.sound`), no `maxHeartbeats` overrides, and never silence a linter.
 
-Merging upstream workflow or pin changes as part of bringing in `main` is expected. Do not author independent changes to those human-owned files. The sweep request is bound to the old head; after a successful push it no longer schedules rebase work. Do not remove the request label yourself or reset any attempt counter.
+Merging upstream workflow or pin changes as part of bringing in `main` is expected. Do not author independent changes to those human-owned files. On an automatic Mathlib bump branch (`bump-mathlib/...`) the branch's own Mathlib pin is the newer one and is the point of the PR: keep the branch's `lake-manifest.json` Mathlib entry and `lean-toolchain` when merging `main`; the host prepared that Mathlib for this round. The sweep request is bound to the old head; after a successful push it no longer schedules rebase work. Do not remove the request label yourself or reset any attempt counter.
 
 ## Verify before pushing (all MUST pass, after the merge/rebase)
 __LOCAL_VERIFICATION__

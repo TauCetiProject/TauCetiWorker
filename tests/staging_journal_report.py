@@ -399,6 +399,8 @@ def test_queue_infrastructure_and_readoption():
         },
     ]
     assert sjr.describe(candidate)["outcome"] is None
+    candidate["events"][-1]["kind"] = "late-run-adopted"  # decision 304: a late run of the attempt adopted
+    assert sjr.describe(candidate)["outcome"] is None
     candidate["events"].pop()
     assert sjr.describe(candidate)["outcome"] == "infrastructure"
     candidate["events"][-1]["details"]["attempt_id"] = 1

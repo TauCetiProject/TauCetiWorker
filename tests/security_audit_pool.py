@@ -649,6 +649,9 @@ class DurableRanges(PoolFixture):
                 (self.shas[2], self.shas[3:5], "blocked"),
             ],
         )
+        # blocked.json names the block's remaining commits from the cursor, never the attested one.
+        blocked = json.loads((self.state / "blocked.json").read_text())
+        self.assertEqual((blocked["from_sha"], blocked["to_sha"]), (self.shas[1], self.shas[2]))
 
     def test_a_passed_range_the_cursor_entered_is_inspected_again_for_its_rest(self):
         p = pool.Pool(self.state, parallel=3)
@@ -849,6 +852,104 @@ class Lookahead(PoolFixture):
         self.serve(lambda batch, attempt: self.verdict(batch), parallel=2)
         self.assertEqual(self.launches, [])
         self.assertEqual(self.cursor, self.shas[-1])
+
+
+class Uninspectable(PoolFixture):
+    """A commit no inspection input can be built for, found while planning ahead of the cursor."""
+
+    executable = 5  # c5 adds an executable library file: planning from c4 fails.
+
+    def commit(self, i):
+        if i != self.executable:
+            return super().commit(i)
+        path = self.root / "TauCeti" / "Exec.lean"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("theorem e : True := trivial\n")
+        path.chmod(0o755)
+        self.git("add", "--", "TauCeti/Exec.lean")
+        self.git("commit", "-qm", f"c{i}")
+        return self.git("rev-parse", "HEAD")
+
+    def test_the_reason_names_the_executable_file_and_the_refused_commit(self):
+        with self.assertRaises(sa.Uninspectable) as raised:
+            sa.commit_input(self.repo, self.shas[self.executable])
+        self.assertIn(
+            f"executable library file (mode 100755) at {self.shas[self.executable]}:TauCeti/Exec.lean",
+            str(raised.exception),
+        )
+        self.assertEqual(raised.exception.sha, self.shas[self.executable])
+        # A symbolic link is a non-regular library file, and is named as one.
+        os.symlink("A.lean", self.root / "TauCeti" / "Link.lean")
+        self.git("add", "--", "TauCeti/Link.lean")
+        self.git("commit", "-qm", "link")
+        link = self.git("rev-parse", "HEAD")
+        with self.assertRaises(sa.Uninspectable) as raised:
+            sa.commit_input(self.repo, link)
+        self.assertEqual(raised.exception.sha, link)
+        self.assertIn(
+            f"non-regular library file (mode 120000, blob) at {link}:TauCeti/Link.lean", str(raised.exception)
+        )
+
+    def test_a_block_found_ahead_is_mirrored_and_alerted_when_the_cursor_reaches_it(self):
+        parent, refused = self.shas[self.executable - 1], self.shas[self.executable]
+        # A stale block file from a commit the cursor has already passed.
+        (self.state / "blocked.json").write_text(sa.serialize({"from_sha": "f" * 40, "to_sha": "e" * 40}))
+        alerted = []
+        pool.notify_block.side_effect = lambda work, block: alerted.append((self.cursor, block))
+
+        def stop(p):
+            blocked = self.state / "blocked.json"
+            return self.cursor == parent and blocked.exists() and json.loads(blocked.read_text())["from_sha"] == parent
+
+        self.serve(lambda batch, attempt: self.verdict(batch), stop=stop)
+        self.assertEqual(self.advanced, [(self.shas[0], self.shas[2]), (self.shas[2], parent)])
+        blocked = json.loads((self.state / "blocked.json").read_text())
+        self.assertEqual(
+            (blocked["from_sha"], blocked["to_sha"], blocked["outcome"]), (parent, refused, "uninspectable")
+        )
+        self.assertIn("executable library file (mode 100755)", blocked["reason"])
+        self.assertIn("TauCeti/Exec.lean", blocked["reason"])
+        # Found while planning ahead, it is alerted only once the cursor sits on its parent.
+        held = [cursor for cursor, block in alerted if block.get("to_sha") == refused]
+        self.assertTrue(held)
+        self.assertEqual(set(held), {parent})
+        row = next(r for r in self.ledger() if r.get("to_sha") == refused)
+        self.assertEqual((row["from_sha"], row["outcome"], row["commits"]), (parent, "uninspectable", [refused]))
+
+    def test_a_planning_block_at_the_cursor_is_written_at_once(self):
+        self.cursor = self.shas[self.executable - 1]
+        with self.assertRaises(NoProgress):
+            self.round(lambda b, a: self.verdict(b))
+        blocked = json.loads((self.state / "blocked.json").read_text())
+        self.assertEqual((blocked["from_sha"], blocked["outcome"]), (self.cursor, "uninspectable"))
+        pool.notify_block.assert_called()
+
+    def test_the_block_file_is_removed_once_the_cursor_passes_it(self):
+        self.cursor = self.shas[self.executable - 1]
+        with self.assertRaises(NoProgress):
+            self.round(lambda b, a: self.verdict(b))
+        self.assertTrue((self.state / "blocked.json").exists())
+        # A human attestation moves the cursor past the refused commit.
+        self.cursor = self.shas[self.executable]
+        self.assertEqual(self.round(lambda b, a: self.verdict(b)), 0)
+        self.assertFalse((self.state / "blocked.json").exists())
+        self.assertEqual(self.cursor, self.shas[-1])
+
+    def test_below_the_threshold_an_uninspectable_next_commit_still_holds(self):
+        # A planning block found ahead is lost with a restart, and the few commits left after the
+        # cursor are below the admission threshold: the next commit is still checked and reported.
+        self.cursor = self.shas[self.executable - 1]
+        with self.assertRaises(NoProgress):
+            self.round(lambda b, a: self.verdict(b), min_commits=6)
+        self.assertEqual(self.calls, [])
+        blocked = json.loads((self.state / "blocked.json").read_text())
+        self.assertEqual(
+            (blocked["from_sha"], blocked["to_sha"], blocked["outcome"]),
+            (self.cursor, self.shas[self.executable], "uninspectable"),
+        )
+        pool.notify_block.assert_called()
+
+    round = WorkerRounds.round
 
 
 if __name__ == "__main__":

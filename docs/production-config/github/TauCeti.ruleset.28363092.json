@@ -1,0 +1,25 @@
+{
+  "name": "main-snapshot-tags-app",
+  "target": "tag",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "exclude": [],
+      "include": [
+        "refs/tags/main-*"
+      ]
+    }
+  },
+  "rules": [
+    {
+      "type": "creation"
+    }
+  ],
+  "bypass_actors": [
+    {
+      "actor_id": 5842160,
+      "actor_type": "Integration",
+      "bypass_mode": "always"
+    }
+  ]
+}
