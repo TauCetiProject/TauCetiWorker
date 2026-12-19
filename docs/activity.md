@@ -239,6 +239,27 @@ controller is present; this adds no GitHub requests. Non-fleet consumers can set
 `TAUCETI_ACTIVITY_CI_DB` to a compatible receipt database or omit this optional
 source.
 
+## Round phases and resources
+
+Each round, waits included, also gets a `round_metrics` row keyed by its round ID, so how its
+time went can be read back after the console logs are gone:
+
+- `wall`, `selection`: seconds from the round's start to its end and to its last work selection;
+- `cpu`, `max_rss`: the round's CPU seconds and largest process RSS in bytes, the figures of its
+  `resources:` log line;
+- `cache_preparation`, `agent`, `review`, `verify`, `forgejo`, `github`: seconds spent preparing the
+  expanded build cache, in agent sessions, in review engine runs, in `tauceti-verify`, in Forgejo
+  source commands (the agent's `gh` against Forgejo and the worker's own) and in GitHub CLI calls;
+  `phase_counts` holds how many intervals each total adds up;
+- `kind`, `outcome`: as in `rounds`, with `waiting` for a round that waited.
+
+Phases nest (verify and Forgejo calls mostly run inside an agent session), so they do not add up
+to `wall`. Every process of a round, agent sessions and the `gh` wrappers included, appends its
+intervals to `phases/<round>.jsonl` in this directory (named by `TAUCETI_ROUND_PHASES`), and the
+round turns them into one receipt when it ends. Forgejo reads the worker makes in process, without a
+source command, are not counted. Per-rubric review times belong to TauCetiReview's engine, which runs
+as one `review` interval here.
+
 ## Preparation and freshness
 
 Workers write small private receipts into `~/.local/state/tauceti/activity/pending`.

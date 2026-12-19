@@ -450,6 +450,69 @@ class ActivityTests(unittest.TestCase):
             {"timeout": "no-progress", "refused": "failed", "view": "failed", "crash": "failed", "unrelated": "failed"},
         )
 
+    def test_round_metrics_record_phases_from_every_process_and_resources_in_either_order(self):
+        from tauceti_worker import round_phases
+        from tauceti_worker.config import ClaimCollision
+
+        r = a.Round("worker")
+        journal = os.environ[round_phases.ENV]
+        r.select("fix")
+        round_phases.record("cache_preparation", 240.5)
+        round_phases.record("agent", 1800)
+        # A child process of the round (an agent's `gh` against Forgejo) writes to the same journal.
+        child = (
+            "import sys; sys.path.insert(0, sys.argv[1]); from tauceti_worker import round_phases as p;"
+            " p.record('forgejo', 12.25); p.record('forgejo', 0.75); p.record('unknown', 9)"
+        )
+        subprocess.run([sys.executable, "-c", child, str(Path(__file__).resolve().parent.parent)], check=True)
+        with round_phases.timed("verify"):
+            pass
+        # The resource sampler finishes after the round, so its receipt may be ingested first.
+        a.emit(
+            "resource_report",
+            key=r.id + ":resources",
+            round_id=r.id,
+            wall_seconds=2400.0,
+            cpu_seconds=900.5,
+            max_rss_bytes=2**30,
+        )
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+        r.finish()
+        self.assertNotIn(round_phases.ENV, os.environ)
+        self.assertFalse(Path(journal).exists())
+        waited = a.Round("worker")
+        waited.select("review")
+        waited.finish(ClaimCollision("peer owns this PR"))
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            row = dict(db.execute("SELECT * FROM round_metrics WHERE round_id=?", (r.id,)).fetchone())
+            wait = dict(db.execute("SELECT * FROM round_metrics WHERE round_id=?", (waited.id,)).fetchone())
+        self.assertEqual((row["kind"], row["outcome"], row["cpu"], row["max_rss"]), ("fix", "completed", 900.5, 2**30))
+        self.assertEqual(
+            (row["cache_preparation"], row["agent"], row["forgejo"], row["review"], row["github"]),
+            (240.5, 1800.0, 13.0, None, None),
+        )
+        self.assertGreaterEqual(row["verify"], 0)
+        self.assertLess(row["wall"], 60)  # The round's own clock wins over the sampler's.
+        self.assertIsNotNone(row["selection"])
+        self.assertEqual(
+            json.loads(row["phase_counts"]), {"agent": 1, "cache_preparation": 1, "forgejo": 2, "verify": 1}
+        )
+        self.assertEqual((wait["kind"], wait["outcome"], wait["cpu"]), ("review", "waiting", None))
+        # Phase receipts are not round lifecycle receipts.
+        with contextlib.closing(a._connect()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM rounds").fetchone()[0], 2)
+
+    def test_round_phase_recording_never_raises(self):
+        from tauceti_worker import round_phases
+
+        with patch.dict(os.environ, {round_phases.ENV: self.tmp.name + "/missing/dir/round.jsonl"}):
+            round_phases.record("agent", 5)
+            with round_phases.timed("agent"):
+                pass
+        self.assertEqual(round_phases.collect(Path(self.tmp.name) / "absent.jsonl"), dict(seconds={}, counts={}))
+
     def test_live_round_kind_follows_its_latest_selection(self):
         def kind(rid):
             with contextlib.closing(a._connect()) as db, db:

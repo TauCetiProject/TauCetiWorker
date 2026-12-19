@@ -271,6 +271,14 @@ def api_command(command, source):
 
 
 def main(argv=None):
+    from .round_phases import timed
+
+    # The agent's `gh` against Forgejo and the worker's own source commands both come through here.
+    with timed("forgejo"):
+        return _main(argv)
+
+
+def _main(argv=None):
     from tauceti_tools.forge_cli import run
     from tauceti_tools.forge_command import parse_command
 

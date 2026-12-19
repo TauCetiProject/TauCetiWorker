@@ -1103,6 +1103,9 @@ def preparation(cwd, env, *, refetch=None, report=None):
 def finish(pool, private, report, started, env, warm_env):
     report["seconds"] = round(time.monotonic() - started, 3)
     report["at"] = time.time()
+    from .round_phases import record
+
+    record("cache_preparation", report["seconds"])
     status_key = hashlib.sha256(str(private).encode()).hexdigest()
     with contextlib.suppress(OSError):
         atomic_json(pool / "status" / (status_key + ".json"), report)
