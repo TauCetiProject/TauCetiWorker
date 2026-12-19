@@ -608,6 +608,18 @@ class GenerationRetryTests(unittest.TestCase):
             self.assertTrue(all("=== stdout ===" in p.read_text() and "=== stderr ===" in p.read_text() for p in logs))
         self.assertGreater(self.values["progress-attempt-ts"], 123)
 
+    def test_a_launched_writer_marks_the_round_even_if_publication_is_deferred(self):
+        # A deferred or parked publication declines the candidate and selection goes on; if it then
+        # runs out, activity must still record a progress round, not one with no work.
+        with patch("tauceti_worker.activity.agent_ran") as ran:
+            with self.assertRaises(Die):
+                self.drive_inner(failures=1, fail_stage="plan", code=1)
+            ran.assert_not_called()
+            self.calls.clear()
+            self.assertEqual(self.drive_inner(), 0)
+        self.assertIn("writer", self.calls)
+        ran.assert_called_once_with("progress")
+
     def test_writer_never_launched_on_mechanical_failure(self):
         for failures, stage, code, error in (
             (3, "facts", 76, DocumentationUnavailable),

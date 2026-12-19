@@ -393,6 +393,103 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(s["interrupted_unfinished"], 1)
         self.assertEqual(s["running"], 0)
 
+    def test_exhausted_selection_is_no_work_and_real_failures_still_fail(self):
+        # A selected PR can move (or a peer claim it) before checkout. When selection then runs out
+        # of candidates, no agent ran, so the round is no work rather than a failure of whichever
+        # stage was selected last. An agent that ran and landed nothing keeps its own stage.
+        from tauceti_worker.config import NoProgress
+        from tauceti_worker.work_units import NoEligibleWork
+
+        exhausted = NoEligibleWork("no eligible work this round")
+        rounds = {}
+        with patch("tauceti_worker.github_transport.blocking_event_since", return_value=None):
+            for name, steps, exc in (
+                ("unselected", (), exhausted),
+                ("declined", ("fix-ci",), exhausted),
+                ("declined-twice", ("fix-ci", "review"), exhausted),
+                ("agent-ran-then-declined", ("fix-ci", "ran", "review"), exhausted),
+                ("stage-no-progress", ("progress",), NoProgress("progress: not due")),
+                ("failed", ("fix-ci",), RuntimeError("repair failed")),
+                ("agent-failed", ("fix-ci", "rc=1"), None),
+            ):
+                r = a.Round("worker")
+                for step in steps:
+                    if step == "ran":
+                        a.agent_ran(r.kind)
+                    elif step == "rc=1":
+                        r.rc = 1
+                    else:
+                        r.select(step)
+                r.finish(exc)
+                rounds[name] = r.id
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            recorded = {
+                name: tuple(db.execute("SELECT kind, outcome FROM rounds WHERE id=?", (rid,)).fetchone())
+                for name, rid in rounds.items()
+            }
+        self.assertEqual(
+            recorded,
+            {
+                "unselected": ("no-work", "no-progress"),
+                "declined": ("no-work", "no-progress"),
+                "declined-twice": ("no-work", "no-progress"),
+                "agent-ran-then-declined": ("fix-ci", "no-progress"),
+                "stage-no-progress": ("progress", "no-progress"),
+                "failed": ("fix-ci", "failed"),
+                "agent-failed": ("fix-ci", "failed"),
+            },
+        )
+
+    def test_exhausted_selection_with_transport_block_is_a_wait(self):
+        from tauceti_worker.work_units import NoEligibleWork
+
+        r = a.Round("worker")
+        r.select("fix-ci")
+        with patch("tauceti_worker.github_transport.blocking_event_since", return_value={"reset": self.now + 60}):
+            r.finish(NoEligibleWork("no eligible work this round"))
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            row = db.execute("SELECT finished, outcome FROM rounds WHERE id=?", (r.id,)).fetchone()
+        self.assertEqual(tuple(row), (None, "waiting"))
+
+    def test_an_agent_that_lands_nothing_on_an_unchanged_checkout_marks_its_round(self):
+        # dispatch declines such a candidate so selection goes on; the round must remember the agent.
+        from tauceti_worker import work_units as wu
+
+        stub = SimpleNamespace(read=lambda key: 0, write=lambda *args: None)
+        worker = SimpleNamespace(
+            cfg=SimpleNamespace(logdir=self.tmp.name, wid="worker"),
+            counters=stub,
+            gh=SimpleNamespace(repo="o/r", worker_capable=True),
+        )
+        opts = wu.RoundOpts(only=["fix-ci"], agent="claude", work_model="claude", sandbox_host=True, dry_run=False)
+        r = a.Round("worker")
+        with (
+            patch.multiple(
+                wu,
+                _bubble=lambda stage, opts: False,
+                _build_cache_deferral=lambda stage, c: None,
+                _check_stage_read_quota=lambda stage: None,
+                _still_actionable=lambda *args, **kwargs: True,
+                do_fix_ci=lambda *args: 0,
+                _progress_snapshot=lambda w, c: None,
+                _checkout_head=lambda cfg: None,
+                log_round_file_changes=lambda *args: None,
+                _progressed=lambda w, c, pre: False,
+                _candidate_checkout_unchanged=lambda cfg, c: True,
+                report_runtime=lambda *args, **kwargs: None,
+            ),
+            patch("tauceti_worker.self_tested_label.label_round_pushes", return_value=()),
+            patch.object(wu.shutil, "which", lambda name: f"/usr/bin/{name}"),
+            contextlib.redirect_stderr(io.StringIO()),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = wu.dispatch("fix-ci", worker, SimpleNamespace(open_prs=()), wu.Candidate(726, "deadbeef", "t"), opts)
+        self.assertIsNone(rc)
+        self.assertEqual((r.kind, r.attempted), ("fix-ci", "fix-ci"))
+        r.finish()
+
     def test_a_target_list_with_no_eligible_item_has_its_own_outcome(self):
         from tauceti_worker.config import NoEligibleTarget, NoProgress, SourceUnavailable
 
