@@ -397,5 +397,209 @@ check(
     "plain-text providers remain passthrough", plain.render_line('{"type":"assistant"}\n') == '{"type":"assistant"}\n'
 )
 
+pi = tc.AgentTranscriptRenderer("pi")
+assistant = {
+    "role": "assistant",
+    "stopReason": "toolUse",
+    "content": [
+        {"type": "thinking", "thinking": "Check the lemma's imports.", "thinkingSignature": "opaque signature"},
+        {"type": "thinking", "thinking": "redacted thinking", "redacted": True},
+        {"type": "redacted_thinking", "thinking": "private provider payload"},
+        {"type": "text", "text": "I will check the lemma π.", "textSignature": "opaque signature"},
+        {"type": "image", "data": "base64 image"},
+    ],
+    "usage": {"input": 12, "output": 6, "cacheRead": 5, "cacheWrite": 2, "reasoning": 4},
+}
+tool_result = {"content": [{"type": "text", "text": "Build succeeded"}, {"type": "image", "data": "base64 image"}]}
+pi_events = [
+    {"type": "session", "id": "pi-fixture"},
+    {"type": "agent_start"},
+    {"type": "turn_start"},
+    {"type": "message_start", "message": {"role": "user", "content": "original user prompt"}},
+    {"type": "message_end", "message": {"role": "user", "content": "original user prompt"}},
+    {"type": "message_update", "assistantMessageEvent": {"type": "thinking_start"}},
+    {
+        "type": "message_update",
+        "assistantMessageEvent": {"type": "thinking_delta", "delta": "unconfirmed thinking delta"},
+        "usage": assistant["usage"],
+    },
+    {"type": "message_end", "message": assistant},
+    {"type": "tool_execution_start", "toolCallId": "bash1", "toolName": "bash", "args": {"command": "lake build"}},
+    {
+        "type": "tool_execution_start",
+        "toolCallId": "edit1",
+        "toolName": "edit",
+        "args": {"path": "Lemma.lean", "oldText": "old file body", "newText": "new file body"},
+    },
+    {"type": "tool_execution_update", "toolCallId": "bash1", "partialResult": "intermediate tool output"},
+    {"type": "tool_execution_end", "toolCallId": "edit1", "isError": True, "result": {"content": "edit rejected"}},
+    {"type": "tool_execution_end", "toolCallId": "bash1", "result": tool_result},
+    {"type": "message_end", "message": {"role": "toolResult", **tool_result}},
+    {"type": "turn_end", "message": assistant, "toolResults": [tool_result]},
+    {"type": "auto_compaction_start"},
+    {"type": "auto_compaction_end", "result": {"summary": "private compaction summary"}},
+    {"type": "turn_start"},
+    {
+        "type": "message_end",
+        "message": {"role": "assistant", "content": "Second turn", "usage": {"output": 7}},
+    },
+    {"type": "agent_end", "messages": [assistant]},
+    {"type": "agent_settled"},
+]
+pi_out = "".join(event(pi, item) for item in pi_events)
+check(
+    "Pi displays session, turns and a single thinking indicator",
+    all(item in pi_out for item in ("[session] pi pi-fixture", "[agent] started", "[turn] started", "[thinking]"))
+    and pi_out.count("[thinking]") == 1,
+)
+check(
+    "Pi renders assistant turns and tool results once",
+    all(pi_out.count(item) == 1 for item in ("I will check the lemma π.", "Build succeeded", "Second turn")),
+)
+check(
+    "Pi renders visible thinking once, from the completed assistant message",
+    "[thinking preview]\nCheck the lemma's imports.\n[assistant]" in pi_out and pi_out.count("[thinking preview]") == 1,
+)
+check(
+    "Pi shows interleaved tools and their results",
+    all(item in pi_out for item in ("[tool] bash\n$ lake build", "Lemma.lean", "[output: edit failed]\nedit rejected")),
+)
+check(
+    "Pi suppresses payloads",
+    not any(
+        item in pi_out
+        for item in (
+            "unconfirmed thinking delta",
+            "redacted thinking",
+            "private provider payload",
+            "opaque signature",
+            "base64 image",
+            "original user prompt",
+            "file body",
+            "intermediate tool output",
+            "private compaction summary",
+        )
+    ),
+)
+
+
+def pi_thinking(*blocks):
+    return event(pi, {"type": "message_end", "message": {"role": "assistant", "content": list(blocks)}})
+
+
+check(
+    "Pi preserves all 200 Unicode characters of short thinking",
+    pi_thinking({"type": "thinking", "thinking": "証" * 200}) == "[thinking preview]\n" + "証" * 200 + "\n",
+)
+check(
+    "Pi keeps 90 Unicode characters at either end across multiple thinking blocks",
+    pi_thinking(
+        {"type": "thinking", "thinking": "証" * 90 + "middle" * 4},
+        {"type": "thinking", "thinking": "🦉" * 90},
+    )
+    == "[thinking preview]\n" + "証" * 90 + "\n...\n" + "🦉" * 90 + "\n",
+)
+check(
+    "Pi skips empty, malformed, and signature-only thinking blocks",
+    pi_thinking(
+        {"type": "thinking", "thinking": " \t"},
+        {"type": "thinking", "thinking": ["unexpected"]},
+        {"type": "thinking", "thinkingSignature": "opaque signature"},
+    )
+    == "",
+)
+check(
+    "Pi records only completed assistant usage",
+    pi.usage
+    == {
+        "input_tokens": 12,
+        "output_tokens": 13,
+        "cache_read_input_tokens": 5,
+        "cache_creation_input_tokens": 2,
+    },
+)
+check(
+    "Pi records compaction and work, and a tool error is nonterminal",
+    pi.compactions == 1 and pi.saw_work and not pi.terminal_failure_text,
+)
+large_output = event(pi, {"type": "tool_execution_end", "result": {"content": "π" * TOOL_RESULT_LIMIT}})
+check(
+    "Pi bounds large tool results without splitting UTF-8",
+    "omitted" in large_output
+    and len(large_output.encode("utf-8")) < TOOL_RESULT_LIMIT + 100
+    and "\ufffd" not in large_output,
+)
+check(
+    "Pi handles unknown event types without payloads",
+    event(
+        pi,
+        {
+            "type": "future_event",
+            "private": "x" * TOOL_RESULT_LIMIT,
+        },
+    )
+    == "[pi event] future_event\n",
+)
+check("Pi suppresses malformed structured lines", pi.render_line('{"private":\n') == "[pi malformed event]\n")
+check(
+    "Pi tolerates missing and malformed fields",
+    all(
+        event(pi, item) is not None
+        for item in (
+            {"type": {}},
+            {"type": "tool_execution_start", "toolCallId": []},
+            {"type": "message_update", "assistantMessageEvent": []},
+            {"type": "agent_end", "messages": ["unexpected"]},
+        )
+    ),
+)
+check("Pi preserves plain subprocess diagnostics", pi.render_line("[pi] missing runtime\n") == "[pi] missing runtime\n")
+
+
+def pi_error(text, *, stop="error"):
+    return {"type": "message_end", "message": {"role": "assistant", "stopReason": stop, "errorMessage": text}}
+
+
+pi = tc.AgentTranscriptRenderer("pi")
+event(pi, {"type": "session"})
+event(pi, {"type": "turn_start"})
+check("Pi shows authentication errors", "401 Unauthorized" in event(pi, pi_error("401 Unauthorized")))
+event(pi, {"type": "agent_end"})
+check("Pi waits for settlement or EOF", not pi.terminal_failure_final)
+pi.finish()
+check(
+    "Pi older stream retains terminal error at EOF, without fabricating token counts",
+    pi.terminal_failure_final and not pi.saw_work and pi.usage == {},
+)
+
+pi = tc.AgentTranscriptRenderer("pi")
+event(pi, pi_error("529 overloaded"))
+event(pi, {"type": "agent_end", "willRetry": True})
+retry = event(pi, {"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3})
+check("Pi shows retry status without marking work", retry == "[retry] attempt 1/3\n" and not pi.saw_work)
+event(pi, {"type": "message_end", "message": {"role": "assistant", "content": "Recovered", "stopReason": "stop"}})
+event(pi, {"type": "auto_retry_end", "success": True})
+event(pi, {"type": "agent_settled", "aborted": False})
+check("Pi successful retry clears the intermediate failure", pi.saw_work and not pi.terminal_failure_text)
+
+event(pi, pi_error("529 overloaded"))
+event(pi, {"type": "auto_retry_start", "attempt": 3})
+retry = event(pi, {"type": "auto_retry_end", "success": False, "finalError": "503 retries exhausted"})
+event(pi, {"type": "agent_settled", "aborted": False})
+check(
+    "Pi exhausted retries preserve the final error",
+    "503 retries exhausted" in retry
+    and pi.terminal_failure_final
+    and pi.terminal_failure_text == "503 retries exhausted",
+)
+
+pi = tc.AgentTranscriptRenderer("pi")
+event(pi, {"type": "agent_settled", "aborted": True})
+check("Pi handles abort at settlement", pi.terminal_failure_final and pi.terminal_failure_text == "Pi run aborted")
+pi = tc.AgentTranscriptRenderer("pi")
+event(pi, pi_error(None, stop="aborted"))
+pi.finish()
+check("Pi handles an older assistant abort with no error message", pi.terminal_failure_final and not pi.saw_work)
+
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")
 sys.exit(1 if fails else 0)

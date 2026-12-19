@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -180,8 +181,65 @@ def _content_text(value: Any) -> str:
     return _json(value)
 
 
+def _pi_text(content: Any) -> str:
+    """Read only display text from Pi message and tool-result content."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        block["text"]
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+    )
+
+
+def _pi_thinking_preview(content: Any) -> str:
+    """Bound the visible thinking for one completed assistant message."""
+    if not isinstance(content, list):
+        return ""
+    text = "\n".join(
+        block["thinking"]
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == "thinking"
+        and not block.get("redacted")
+        and isinstance(block.get("thinking"), str)
+    ).strip()
+    if len(text) <= 200:
+        return text
+    return f"{text[:90]}\n...\n{text[-90:]}"
+
+
+def _pi_tool_args(value: Any) -> Any:
+    """Keep tool arguments readable while omitting opaque Pi content blocks and signatures."""
+    if isinstance(value, list):
+        return [_pi_tool_args(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if value.get("type") in ("image", "audio", "thinking", "redacted_thinking"):
+        return {"type": value["type"], "content": "[omitted]"}
+    return {
+        key: _pi_tool_args(item)
+        for key, item in value.items()
+        if not key.lower().endswith("signature")
+        and key.lower() not in {"thinking", "reasoning", "reasoning_content", "encrypted_content"}
+    }
+
+
+def _pi_message_error(message: dict) -> str | None:
+    error = message.get("errorMessage")
+    if isinstance(error, str) and error.strip():
+        return _utf8_prefix(error, TOOL_INPUT_LIMIT)
+    if message.get("stopReason") == "aborted":
+        return "Pi run aborted"
+    if message.get("stopReason") == "error":
+        return "Pi inference failed"
+    return None
+
+
 class AgentTranscriptRenderer:
-    """Turn Codex/Claude JSONL into one stable, human-readable transcript.
+    """Turn agent JSONL into one stable, human-readable transcript.
 
     The renderer is deliberately line-oriented so the same instance works for a host CLI and for a
     Bubble command whose plain-text bootstrap output precedes the inner agent's JSONL stream.
@@ -196,6 +254,7 @@ class AgentTranscriptRenderer:
         self._tools: dict[str, str] = {}
         self._started: set[str] = set()
         self._agy_text: dict[int, list[str]] = {}
+        self._pi_thinking = False
         self._last_assistant: str | None = None
         self._last_plan: tuple[tuple[str, bool], ...] | None = None
         self.saw_work = False
@@ -213,6 +272,8 @@ class AgentTranscriptRenderer:
         return self._last_assistant
 
     def render_line(self, raw: str) -> str:
+        if self.provider == "pi":
+            return self._render_pi_line(raw)
         if self.provider not in {"codex", "claude", "agy"}:
             return raw
         stripped = raw.strip()
@@ -271,6 +332,176 @@ class AgentTranscriptRenderer:
         if subtype:
             kind += f"/{subtype}"
         return _line(f"{self.provider} event {kind}", _utf8_prefix(_diagnostic_json(event), TOOL_INPUT_LIMIT))
+
+    def finish(self) -> None:
+        """At EOF an unresolved Pi error is final, including on older streams without settlement."""
+        if self.provider == "pi":
+            self.terminal_failure_final = bool(self.terminal_failure_text)
+
+    def _render_pi_line(self, raw: str) -> str:
+        stripped = raw.lstrip()
+        if not stripped.startswith(("{", "[")) or re.match(r"\[[A-Za-z][A-Za-z0-9_. -]*\]", stripped):
+            bounded = _utf8_prefix(raw, TOOL_RESULT_LIMIT)
+            return bounded if bounded == raw else bounded + "\n"
+        try:
+            event = json.loads(stripped)
+            if not isinstance(event, dict):
+                return _line("pi malformed event")
+            rendered = self._render_pi(event)
+        except (ValueError, TypeError, RecursionError):
+            return _line("pi malformed event")
+        if rendered is not None:
+            self.active = True
+            return rendered
+        kind = event.get("type")
+        if isinstance(kind, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,79}", kind):
+            return _line("pi event", kind)
+        return _line("pi malformed event")
+
+    def _render_pi(self, event: dict) -> str | None:
+        kind = event.get("type")
+        if kind == "session":
+            session = event.get("id") or event.get("sessionId") or event.get("session_id")
+            return _line("session", "pi" + (f" {_utf8_prefix(session, 128)}" if isinstance(session, str) else ""))
+        if kind == "agent_start":
+            return _line("agent", "started")
+        if kind == "turn_start":
+            self._pi_thinking = False
+            return _line("turn", "started")
+        if kind in ("message_start", "tool_execution_update"):
+            return ""
+        if kind == "message_update":
+            update = event.get("assistantMessageEvent")
+            if isinstance(update, dict):
+                update_kind = update.get("type")
+                if update_kind in ("text_delta", "thinking_delta") and isinstance(update.get("delta"), str):
+                    self.saw_work |= bool(update["delta"])
+                if update_kind in ("thinking_start", "thinking_delta") and not self._pi_thinking:
+                    self._pi_thinking = True
+                    return _line("thinking")
+            return ""
+        if kind == "message_end":
+            message = event.get("message")
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                return self._pi_assistant(message)
+            return ""  # Pi also sends the prompt and tool results through message_end.
+        if kind in ("tool_execution_start", "tool_execution_end"):
+            return self._pi_tool(event, starting=kind == "tool_execution_start")
+        if kind == "turn_end":
+            return _line("turn", "completed")
+        if kind == "agent_end":
+            # Recover a final error from the envelope if the stream omitted its message_end.
+            result = ""
+            messages = event.get("messages")
+            if not self.terminal_failure_text and isinstance(messages, list):
+                last = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "assistant"), {})
+                if error := _pi_message_error(last):
+                    self.terminal_failure_text = error
+                    result = _section("error", error)
+            return result + _line("agent", "run ended; retrying" if event.get("willRetry") is True else "run ended")
+        if kind == "agent_settled":
+            if event.get("aborted") is True and not self.terminal_failure_text:
+                self.terminal_failure_text = "Pi run aborted"
+                result = _section("error", self.terminal_failure_text)
+            else:
+                result = ""
+            self.finish()
+            return result + _line("agent", "settled")
+        if kind in ("compaction_start", "auto_compaction_start"):
+            return _line("compaction", "started")
+        if kind in ("compaction_end", "auto_compaction_end"):
+            if event.get("aborted") is True:
+                return _line("compaction", "aborted")
+            if isinstance(error := event.get("errorMessage"), str) and error:
+                return _section("compaction failed", _utf8_prefix(error, TOOL_INPUT_LIMIT))
+            self.compactions += 1
+            return _line("compaction", "completed; retrying" if event.get("willRetry") is True else "completed")
+        if kind in ("auto_retry_start", "summarization_retry_scheduled"):
+            attempt, maximum = event.get("attempt"), event.get("maxAttempts")
+            detail = f"attempt {attempt}" if type(attempt) is int else "scheduled"
+            if type(attempt) is int and type(maximum) is int:
+                detail += f"/{maximum}"
+            return _line("retry" if kind == "auto_retry_start" else "summary retry", detail)
+        if kind == "auto_retry_end":
+            if event.get("success") is True:
+                self.terminal_failure_text = None
+                self.terminal_failure_final = False
+                return _line("retry", "succeeded")
+            if event.get("success") is False:
+                error = event.get("finalError")
+                if isinstance(error, str) and error:
+                    error = _utf8_prefix(error, TOOL_INPUT_LIMIT)
+                else:
+                    error = self.terminal_failure_text or "Pi retries exhausted"
+                rendered = _section("error", error) if error != self.terminal_failure_text else ""
+                self.terminal_failure_text = error
+                return _line("retry", "failed") + rendered
+            return _line("retry", "finished")
+        if kind == "summarization_retry_attempt_start":
+            return _line("summary retry", "started")
+        if kind == "summarization_retry_finished":
+            return _line("summary retry", "finished")
+        return None
+
+    def _pi_assistant(self, message: dict) -> str:
+        usage = message.get("usage")
+        if isinstance(usage, dict):
+            # Pi reports fresh input separately from both cache buckets. Its output already includes
+            # any reported reasoning tokens. Sum only completed assistant messages.
+            for source, target in (
+                ("input", "input_tokens"),
+                ("output", "output_tokens"),
+                ("cacheRead", "cache_read_input_tokens"),
+                ("cacheWrite", "cache_creation_input_tokens"),
+            ):
+                if type(count := usage.get(source)) is int and count >= 0:
+                    self.usage[target] = self.usage.get(target, 0) + count
+            self.saw_work |= type(usage.get("output")) is int and usage["output"] > 0
+        rendered = ""
+        content = message.get("content")
+        if thinking := _pi_thinking_preview(content):
+            self.saw_work = True
+            rendered = _section("thinking preview", thinking)
+        text = _pi_text(content)
+        if text.strip():
+            self.saw_work = True
+            self._last_assistant = _utf8_head_tail(text, TOOL_RESULT_LIMIT)
+            rendered += _section("assistant", self._last_assistant)
+        if error := _pi_message_error(message):
+            self.terminal_failure_text = error
+            self.terminal_failure_final = False
+            return rendered + _section("error", error)
+        if text.strip() or message.get("stopReason") in ("stop", "length", "toolUse"):
+            self.terminal_failure_text = None
+            self.terminal_failure_final = False
+        return rendered
+
+    def _pi_tool(self, event: dict, *, starting: bool) -> str:
+        call = event.get("toolCallId")
+        name = event.get("toolName")
+        if not starting and isinstance(call, str):
+            name = self._tools.pop(call, None) or name
+        if not isinstance(name, str) or not name:
+            name = "tool"
+        name = _utf8_prefix(name, 128)
+        self.saw_work = True
+        if starting:
+            if isinstance(call, str):
+                self._tools[call] = name
+            args = event.get("args")
+            rendered = _line("tool", name)
+            if isinstance(args, dict):
+                if isinstance(command := args.get("command"), str):
+                    return rendered + "$ " + _command_input(command) + "\n"
+                return rendered + _tool_input(name, _pi_tool_args(args)) + "\n"
+            return rendered
+        result = event.get("result")
+        text = _pi_text(result.get("content") if isinstance(result, dict) else result)
+        failed = event.get("isError") is True
+        if text.strip():
+            label = f"output: {name} failed" if failed else "output"
+            return _section(label, _utf8_head_tail(text, TOOL_RESULT_LIMIT))
+        return _line("tool", f"{name} {'failed' if failed else 'completed'}")
 
     def _render_codex(self, event: dict[str, Any]) -> str | None:
         kind = event.get("type")

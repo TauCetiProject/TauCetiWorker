@@ -116,6 +116,7 @@ RUN_STDLIB=(
   self_tested_label.py
   native_self_tested.py
   authoring_profiles.py
+  pi_agent.py
   bubble_cache.py
   bubble_mounts.py
   cache_probe_user_agent.py

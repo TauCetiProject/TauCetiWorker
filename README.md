@@ -595,6 +595,7 @@ rather than wandering onto other work.
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
 | `deepseek` | `deepseek/deepseek-v4-pro` via OpenRouter + [`pi`](https://github.com/badlogic/pi-mono) | pay-per-token (`OPENROUTER_API_KEY`) |
 | `minimax` | `minimax/minimax-m3` via OpenRouter + `pi` | pay-per-token (`OPENROUTER_API_KEY`) |
+| `pi` | An explicit provider and model from your Pi configuration | provider-dependent, unpaced |
 
 Claude authoring and reviews both default to exact `claude-opus-5-5`, on the host and in Bubble.
 Set `TAUCETI_CLAUDE_MODEL` to override reviews independently of the authoring profile.
@@ -618,6 +619,36 @@ For an explicit provider, `--author-model` and `--author-effort` override the
 profile for one run. Pinning a Codex model also disables the automatic Luna
 fallback. Every authoring launch prints its effective provider, model, effort,
 and sandbox.
+
+### Generic Pi authoring
+
+[Install Pi](https://docs.pi.dev/latest/quickstart) separately and configure its
+provider, model and credentials. With `pi` on your PATH, substitute the exact
+provider and model IDs from your installation in this example:
+
+```bash
+export PI_CODING_AGENT_DIR="$HOME/.pi/agent"  # reuse your Pi configuration
+export PATH="$HOME/.local/share/pi-node/current/bin:$PATH"  # shell installer workaround, if needed
+
+tauceti work --agent pi --provider my-deepseek \
+    --author-model deepseek-v4.1-flash --author-effort high --only roadmap
+```
+
+Or set the profile in the environment:
+
+```bash
+export TAUCETI_AUTHORING_PI_PROVIDER=my-deepseek
+export TAUCETI_AUTHORING_PI_MODEL=deepseek-v4.1-flash
+export TAUCETI_AUTHORING_PI_EFFORT=high
+tauceti work --agent pi --only roadmap
+```
+
+CLI flags override their corresponding environment variables. Pi works in
+one-shot and loop mode on the host, with the worker's GitHub credentials and
+network access. Use an explicit `--only` from `roadmap,fix,fix-ci,rebase,bump,lint-repair`.
+Pi selection is available through `work`. See [Pi configuration and isolated homes](docs/reference.md#generic-pi-authoring).
+Add `--stream` to watch Pi's assistant messages, tool activity and errors as
+the round runs.
 
 ### Credit telemetry
 

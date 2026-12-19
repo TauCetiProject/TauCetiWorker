@@ -74,7 +74,15 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
     then settle (short pause if productive, escalating back-off otherwise). Ctrl-C stops the current
     round and exits. Keeps the escalating back-off that stopped ~700 no-op rounds hammering a
     rate-limited GitHub."""
-    unpaced = agent in OPENROUTER_MODELS or agent == "kiro" or api_mode()
+    unpaced = agent in OPENROUTER_MODELS or agent in {"kiro", "pi"} or api_mode()
+    pi_profile = getattr(args, "pi_profile", None)
+    if agent == "pi" and pi_profile is None:
+        pi_profile = resolve_authoring_profile(
+            agent,
+            cli_provider=getattr(args, "provider", None),
+            cli_model=getattr(args, "author_model", None),
+            cli_effort=getattr(args, "author_effort", None),
+        )
     ignore_quota = getattr(args, "ignore_quota", False)
     bubble = getattr(args, "bubble", False)
     quota_cmd = getattr(args, "quota_cmd", None)
@@ -273,7 +281,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
             # Audit-capable workers use a fixed Luna/Haiku inspection profile and reject
             # authoring overrides. Their maintenance fallback resolves its normal defaults.
             if model and "security-audit" not in only:
-                profile = resolve_authoring_profile(
+                profile = pi_profile or resolve_authoring_profile(
                     model,
                     cli_model=getattr(args, "author_model", None),
                     cli_effort=getattr(args, "author_effort", None),
@@ -282,6 +290,8 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                 # child must not re-read a different HOME or upstream CLI default. Preserve fallback
                 # provenance separately: --author-model alone looks like an operator pin to the child.
                 tail += ["--author-model", profile.model]
+                if profile.inference_provider:
+                    tail += ["--provider", profile.inference_provider]
                 if profile.effort:
                     tail += ["--author-effort", profile.effort]
                 if profile.fallback_model:
@@ -491,6 +501,9 @@ def choose_model(
         r = subprocess.run(shlex.split(quota_cmd) + [agent], capture_output=True, text=True)
         out = (r.stdout or "").split()
         model = out[0] if (r.returncode == 0 and out) else None
+        if model == "pi" and agent != "pi":
+            log("quota command selected Pi; select it explicitly with --agent pi")
+            model = None
         return (model or None), {"quota-cmd": Provider("quota-cmd", bool(model), model)}
     quota = Quota(cfg)
     baseline, options = _wait.prepare(quota) if _wait else ({}, {})
@@ -580,7 +593,7 @@ def resolve_work_model(
     `already_paced` carries only the parent's soft pacing decision, never outage permission."""
     if dry:
         return agent
-    if agent in OPENROUTER_MODELS or agent == "kiro":
+    if agent in OPENROUTER_MODELS or agent in {"kiro", "pi"}:
         return agent
     if ignore_quota and not quota_cmd and agent == "auto":
         raise SystemExit(

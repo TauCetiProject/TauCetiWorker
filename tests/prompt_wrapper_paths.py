@@ -83,6 +83,7 @@ CALL_SITES = {
         CORE="",
         CLAIMED="none",
         AGENT="Claude Code",
+        PR_ATTRIBUTION="Claude Code",
         FORK="alice",
         WORKERID="worker5",
         ROADMAP_DIR="/opt/roadmap/TauCetiRoadmap",
