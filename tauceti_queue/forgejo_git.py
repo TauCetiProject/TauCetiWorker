@@ -30,6 +30,8 @@ SHA = re.compile(r"[0-9a-f]{40}")
 # Refs per retention push. Forgejo runs its hooks for each new ref inside the request, at about
 # 2 to 4 s per ref when slow, so one push of a 100-member candidate's refs outlived the front
 # proxy (HTTP 504) and was never applied. Each group is atomic; a retry pushes only what is absent.
+# Candidates frozen since decision 391 retain only two refs (candidate and member manifest); the
+# groups still serve requests frozen with one ref per member and the queue's other retained refs.
 RETAIN_PUSH_REFS = 10
 # Candidate retention (`retain_candidate`) pushes past a group whose outcome is unknown. The front proxy
 # cuts a request at 60 s, and on 10 Dec 2026 (Forgejo load about 34 on 8 cores) a ten-ref push took 18 to

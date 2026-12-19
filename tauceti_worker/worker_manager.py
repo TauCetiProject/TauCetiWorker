@@ -63,6 +63,7 @@ _WORKER_KEYS = {
     "auto_refresh",
     "roadmap_only",
     "roadmap_skip",
+    "all_roadmaps",
     "roadmap_targets",
     "goal",
     "goal_only",
@@ -370,6 +371,8 @@ class WorkerSpec:
     anthropic_api_key_file: str | None = None
     roadmap_only: str | None = None
     roadmap_skip: tuple[str, ...] = ()
+    # None leaves TAUCETI_ALL_ROADMAPS as the runner inherits it; False and True override it.
+    all_roadmaps: bool | None = None
     roadmap_targets: str | None = None
     goal: str | None = None
     goal_only: bool = False
@@ -457,6 +460,9 @@ class WorkerSpec:
             ),
             roadmap_only=_string(raw.get("roadmap_only"), f"workers[{index}].roadmap_only", optional=True),
             roadmap_skip=_strings(raw.get("roadmap_skip", []), f"workers[{index}].roadmap_skip"),
+            all_roadmaps=None
+            if raw.get("all_roadmaps") is None
+            else _boolean(raw["all_roadmaps"], f"workers[{index}].all_roadmaps"),
             roadmap_targets=_roadmap_targets(raw.get("roadmap_targets"), f"workers[{index}].roadmap_targets"),
             goal=_goal(raw.get("goal"), f"workers[{index}].goal"),
             goal_only=_boolean(raw.get("goal_only", False), f"workers[{index}].goal_only"),
@@ -563,6 +569,8 @@ class WorkerSpec:
             value["roadmap_only"] = self.roadmap_only
         if self.roadmap_skip:
             value["roadmap_skip"] = list(self.roadmap_skip)
+        if self.all_roadmaps is not None:
+            value["all_roadmaps"] = self.all_roadmaps
         if self.roadmap_extra_identities:
             value["roadmap_extra_identities"] = list(self.roadmap_extra_identities)
         if self.goal_only:
@@ -645,6 +653,8 @@ class WorkerSpec:
             argv += ["--roadmap-only", self.roadmap_only]
         if self.roadmap_skip:
             argv += ["--roadmap-skip", ",".join(self.roadmap_skip)]
+        if self.all_roadmaps is not None:
+            argv.append("--all-roadmaps" if self.all_roadmaps else "--no-all-roadmaps")
         if self.roadmap_extra_identities:
             argv += ["--roadmap-extra-identities", ",".join(self.roadmap_extra_identities)]
         if not self.respect_claims:
@@ -1210,6 +1220,7 @@ def _defer_read_policy_reload(spec: WorkerSpec, live: dict) -> bool:
         "full_quality",
         "audits",
         "audits_per_day",
+        "all_roadmaps",
         "github",
         "forgejo",
         "new_pr_forge",
@@ -2513,6 +2524,7 @@ def parse_legacy_config(path: Path) -> list[WorkerSpec]:
                 "--bubble",
                 "--self-tested",
                 "--full-quality",
+                "--all-roadmaps",
             ):
                 values[
                     {
@@ -2523,11 +2535,15 @@ def parse_legacy_config(path: Path) -> list[WorkerSpec]:
                         "--bubble": "bubble",
                         "--self-tested": "self_tested",
                         "--full-quality": "full_quality",
+                        "--all-roadmaps": "all_roadmaps",
                     }[token]
                 ] = True
                 continue
             if token == "--ignore-claims":
                 values["respect_claims"] = False
+                continue
+            if token == "--no-all-roadmaps":
+                values["all_roadmaps"] = False
                 continue
             if token.startswith("--") and "=" in token:
                 token, value = token.split("=", 1)
@@ -2649,6 +2665,13 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument("--full-quality", action="store_true", help="run all five quality-pass checks, not Q1, Q2, Q5")
     add.add_argument("--roadmap-only", help="pin roadmap rounds to one area or umbrella")
     add.add_argument("--roadmap-skip", default="", help="comma-separated roadmap areas to exclude")
+    add.add_argument(
+        "--all-roadmaps",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="draw roadmap areas from every roadmap, not only the core ones (--no-all-roadmaps: only the core "
+        "ones, whatever $TAUCETI_ALL_ROADMAPS the runner inherits; neither: as it inherits)",
+    )
     add.add_argument("--roadmap-targets", metavar="FILE", help="operator target list that roadmap rounds author from")
     add.add_argument("--goal", metavar="NAME", help="goal of the roadmap repository that roadmap rounds author from")
     add.add_argument(
@@ -2751,6 +2774,7 @@ def cmd_workers(args) -> int:
                     "self_tested": args.self_tested,
                     "full_quality": args.full_quality,
                     "roadmap_skip": [item for item in args.roadmap_skip.split(",") if item],
+                    "all_roadmaps": args.all_roadmaps,
                     "roadmap_targets": str(Path(args.roadmap_targets).expanduser().resolve())
                     if args.roadmap_targets
                     else None,

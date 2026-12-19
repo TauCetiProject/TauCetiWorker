@@ -56,5 +56,16 @@
     "repositories": [
       "TauCetiProject/TauCeti"
     ]
+  },
+  {
+    "name": "reviewers",
+    "description": "Mirror of @TauCetiProject/reviewers on GitHub; kept in sync by tauceti-queue-forgejo-reviewers-sync. Do not edit by hand.",
+    "permission": "read",
+    "units_map": {
+      "repo.code": "read"
+    },
+    "includes_all_repositories": false,
+    "can_create_org_repo": false,
+    "repositories": []
   }
 ]
