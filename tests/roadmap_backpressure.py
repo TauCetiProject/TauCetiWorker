@@ -68,6 +68,20 @@ def main():
         tc.roadmap_open_count(prs, "Topology", ["Topology"]),
         3,
     )
+    supplier = pr(9, "roadmap/Topology", body="Roadmap: Topology\nConsumer roadmap: PDE\n")
+    check("consumer scope counts its prerequisite", tc.roadmap_open_count([supplier], "PDE", []), 1)
+    check("primary scope still counts the prerequisite", tc.roadmap_open_count([supplier], "Topology", []), 1)
+    check(
+        "an umbrella matching primary and consumer counts the prerequisite once",
+        tc.roadmap_open_count([supplier], "umbrella", [], within={"PDE", "Topology"}),
+        1,
+    )
+    check("an unrelated area excludes the prerequisite", tc.roadmap_open_count([supplier], "Algebra", []), 0)
+    check(
+        "a consumer line alone cannot turn non-roadmap work into roadmap work",
+        tc.roadmap_open_count([pr(10, "roadmap/none", body="Consumer roadmap: PDE")], "PDE", []),
+        0,
+    )
     marker = '<!--tauceti-target:v1 {"focus":"Topology","id":"target"}-->'
     check("target marker covers asynchronous label lag", tc.roadmap_open_count([pr(8, body=marker)], "Topology", []), 1)
     check("target marker remains scoped", tc.roadmap_open_count([pr(8, body=marker)], "PDE", []), 0)
