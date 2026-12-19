@@ -218,7 +218,7 @@ class FetchReuse(unittest.TestCase):
         shutil.copyfile(self.service / f"{self.branch}.jsonl", download / "revisions/TauCeti" / f"{self.branch}.jsonl")
         self.assertEqual(cache._fetch_revision(["--max-revs=100"], self.repo, download), self.branch)
 
-    def service_answer(self, prefix, revision):
+    def service_answer(self, prefix, revision, env=None):
         """The fake service's answer to Lake's lookup: True for a 404, as `_unpublished`."""
         self.lookups.append((prefix, revision))
         return not (self.service / f"{revision}.jsonl").is_file()
@@ -264,6 +264,18 @@ class FetchReuse(unittest.TestCase):
         with patch.object(cache, "FETCH_REUSE_PROBES", 0):
             self.assertIsNone(cache._fetch_revision(command, self.repo, download, prefix=PREFIX, probe=lambda *_: True))
         self.assertNotEqual(fix, self.branch)
+
+    def test_only_a_clean_404_from_lakes_curl_counts_as_unpublished(self):
+        curl = self.root / "curl"
+        for output, status, expected in (("404", 0, True), ("200", 0, False), ("403", 0, False), ("404", 7, False)):
+            curl.write_text(f'#!/bin/sh\necho "$@" > "{self.root}/curl.args"\nprintf {output}\nexit {status}\n')
+            curl.chmod(0o755)
+            env = dict(os.environ, CURL=str(curl))
+            self.assertIs(cache._unpublished(PREFIX, "1" * 40, env), expected, (output, status))
+        args = (self.root / "curl.args").read_text().split()
+        self.assertEqual(args[-1], f"{PREFIX}/{'1' * 40}.jsonl")
+        self.assertIn("-L", args)
+        self.assertFalse(cache._unpublished(PREFIX, "1" * 40, dict(os.environ, CURL=str(self.root / "absent"))))
 
     def test_lakes_lookup_url_is_read_from_its_log(self):
         rev, other = "1" * 40, "2" * 40

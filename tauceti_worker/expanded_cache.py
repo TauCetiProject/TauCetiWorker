@@ -1084,25 +1084,29 @@ def lookup_prefix(output):
     return prefixes.pop() if len(prefixes) == 1 else None
 
 
-def _unpublished(prefix, revision, *, timeout=10):
+def _unpublished(prefix, revision, env=None, *, timeout=30):
     """True only when the service answers this revision's map with 404, which Lake reads as "none".
 
-    Lake GETs the map (`curl -L --retry 3`): 200 uses it, 404 moves to the next commit and anything
-    else fails the fetch. So any answer but a clean 404, or any error, is False here (Lake runs)."""
-    import urllib.error
-    import urllib.request
-
+    Asked as Lake asks (`getUrl?`: `curl -s -L --retry 3`, a GET), since the service need not answer
+    other clients alike (it refuses Python's default client with 403). 200 is a map Lake would use,
+    404 moves Lake to the next commit and anything else fails Lake's fetch; so any answer but a
+    clean 404, or any error, is False here, and Lake runs."""
     try:
-        with urllib.request.urlopen(f"{prefix}/{revision}.jsonl", timeout=timeout):
-            return False
-    except urllib.error.HTTPError as error:
-        error.close()
-        return error.code == 404
-    except Exception:
+        result = subprocess.run(
+            [(env or os.environ).get("CURL") or "curl", "-s", "-L", "--retry", "3", "-o", "/dev/null"]
+            + ["-w", "%{response_code}"]
+            + ["--max-time", str(timeout), f"{prefix}/{revision}.jsonl"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=4 * timeout + 30,
+        )
+    except (OSError, subprocess.SubprocessError):
         return False
+    return result.returncode == 0 and result.stdout.strip() == "404"
 
 
-def _fetch_revision(command, cwd, download, *, prefix=None, probe=None):
+def _fetch_revision(command, cwd, download, *, prefix=None, probe=None, env=None):
     """The revision whose map this fetch would use, or None unless that is certain here.
 
     With `--rev`, that revision's map must be in `download`. Without, Lake walks
@@ -1133,7 +1137,7 @@ def _fetch_revision(command, cwd, download, *, prefix=None, probe=None):
     if index is None or index > FETCH_REUSE_PROBES:
         return None  # no map within the walk (Lake reports the miss), or too many lookups to confirm
     probe = _unpublished if probe is None else probe
-    if index and (prefix is None or not all(probe(prefix, r) for r in revisions[:index])):
+    if index and (prefix is None or not all(probe(prefix, r, env) for r in revisions[:index])):
         return None
     return revisions[index]
 
@@ -1169,7 +1173,9 @@ def reuse_fetch(command, cwd, env):
         if not _path_dependencies_present(cwd):
             return None  # Lake would fail to load this workspace: let it say so.
         prefix = record.get("revision_url")
-        revision = _fetch_revision(command, cwd, state.download, prefix=prefix if isinstance(prefix, str) else None)
+        revision = _fetch_revision(
+            command, cwd, state.download, prefix=prefix if isinstance(prefix, str) else None, env=env
+        )
         if revision is None:
             return None
         rows = read_revision_map(state.download / "revisions/TauCeti" / f"{revision}.jsonl")
