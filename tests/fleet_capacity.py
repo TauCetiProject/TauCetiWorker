@@ -283,7 +283,8 @@ class FleetTests(unittest.TestCase):
             record.select("fix")
             record.finish(refusal)
         self.assertEqual(
-            [call.args[0] for call in emit.call_args_list], ["round_started", "round_selected", "round_waited"]
+            [call.args[0] for call in emit.call_args_list],
+            ["round_started", "round_selected", "round_waited", "phase_report"],
         )
 
     def test_claim_released_and_local_work_preserved_then_head_and_lease_rechecked(self):

@@ -1260,8 +1260,16 @@ def cached_metadata(args, fetch, *, env=None):
 
 
 def execute(argv, *, env=None, wait: bool = False, **kwargs):
-    effective = dict(os.environ if env is None else env)
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from tauceti_worker.round_phases import timed
+
+    # Every GitHub CLI call, the agent's through the proxy included, counts toward its round.
+    with timed("github"):
+        return _execute_accounted(argv, env=env, wait=wait, **kwargs)
+
+
+def _execute_accounted(argv, *, env=None, wait: bool = False, **kwargs):
+    effective = dict(os.environ if env is None else env)
     from tauceti_worker import github_outbox
 
     args = argv[1:]
