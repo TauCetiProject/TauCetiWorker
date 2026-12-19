@@ -529,12 +529,18 @@ Most preparations have nothing to expand, yet each ran `lake cache get` twice (t
 main) at about a minute of CPU each, only to rewrite mappings the host already had. A fetch's
 effect is fixed by the revision map it picks, the archives that map names and the mapping form
 Lake writes for a row. So when the map Lake would pick is already in the round's download
-directory (with `--rev`, that revision; without, HEAD, since Lake asks the service about any
-unmapped commit first), every archive it names was seeded there, every local-path dependency
+directory (with `--rev`, that revision; without, the first commit on `git rev-list HEAD -n
+<max-revs>` with a map there), every archive it names was seeded there, every local-path dependency
 exists, and a real fetch for the same workspace configuration (lakefile, `lake-manifest.json`,
 `lean-toolchain`, `.lake/package-overrides.json`, Lake executable, `ELAN_TOOLCHAIN`, Lake
 configuration and command shape) recorded its mapping form under the pool's
 `fetch-reuse/` in the last 12 hours, preparation answers the fetch itself and Lake does not run.
+Without `--rev`, Lake asks the service about each commit above that first map, so a fix branch,
+whose own commits CI has usually not published, would always run Lake. Preparation instead asks
+the service the same question, at the revision-map URL Lake logged for this configuration (kept in
+the record): only when each of those commits (at most 32) gets a 404, which Lake reads as "no map",
+is the walk answered from the nearest mapped ancestor. Any other answer, including a published map
+or an error, runs Lake. These answers are not remembered between rounds.
 Anything else, including any error, runs Lake as before, and a real fetch re-records. Answered
 mappings enter the manifest exactly as Lake's would; a later real fetch in the same round still
 writes after them. The receipt counts `fetch_reused`; `TAUCETI_CACHE_FETCH_REUSE=0` turns it off.
