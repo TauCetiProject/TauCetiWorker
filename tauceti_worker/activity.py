@@ -213,7 +213,10 @@ class Round:
             _round = None
 
     def _report_phases(self, outcome):
-        """One phase record per round, waits included (ref-441: phase times lived only in console logs)."""
+        """One phase record per round, waits included (ref-441: phase times lived only in console logs).
+
+        Kind and outcome stay in the receipt for readers of the journal; the database keeps them only
+        in `rounds`, where later publication evidence can still change the outcome."""
         try:
             phases = round_phases.collect(self.phases)
             emit(
@@ -292,8 +295,7 @@ def _connect():
       CREATE TABLE IF NOT EXISTS ci_activity(id TEXT PRIMARY KEY,scope TEXT,at REAL,
         conclusion TEXT,wait_seconds REAL,run_seconds REAL);
       CREATE INDEX IF NOT EXISTS ci_activity_scope ON ci_activity(scope,at);
-      CREATE TABLE IF NOT EXISTS round_metrics(round_id TEXT PRIMARY KEY,worker TEXT,scope TEXT,kind TEXT,
-        outcome TEXT,wall REAL,cpu REAL,max_rss INTEGER,selection REAL,cache_preparation REAL,agent REAL,
+      CREATE TABLE IF NOT EXISTS round_metrics(round_id TEXT PRIMARY KEY,worker TEXT,scope TEXT,wall REAL,cpu REAL,max_rss INTEGER,selection REAL,cache_preparation REAL,agent REAL,
         review REAL,verify REAL,forgejo REAL,github REAL,phase_counts TEXT);
     """)
     if db.execute("INSERT OR IGNORE INTO meta VALUES ('contribution_schema','1')").rowcount:
@@ -417,18 +419,16 @@ def _ingest(db, e):
         phases = e.get("phases") if isinstance(e.get("phases"), dict) else {}
         values = [_seconds(phases.get(name)) for name in round_phases.PHASES]
         db.execute(
-            f"""INSERT INTO round_metrics(round_id,worker,scope,kind,outcome,wall,selection,
-                  {",".join(round_phases.PHASES)},phase_counts) VALUES (?,?,?,?,?,?,?,{",".join("?" * len(values))},?)
+            f"""INSERT INTO round_metrics(round_id,worker,scope,wall,selection,
+                  {",".join(round_phases.PHASES)},phase_counts) VALUES (?,?,?,?,?,{",".join("?" * len(values))},?)
                 ON CONFLICT(round_id) DO UPDATE SET worker=excluded.worker,scope=excluded.scope,
-                  kind=excluded.kind,outcome=excluded.outcome,wall=excluded.wall,selection=excluded.selection,
+                  wall=excluded.wall,selection=excluded.selection,
                   {",".join(f"{name}=excluded.{name}" for name in round_phases.PHASES)},
                   phase_counts=excluded.phase_counts""",
             (
                 e["round_id"],
                 worker,
                 scope,
-                e.get("round_type"),
-                e.get("outcome"),
                 _seconds(e.get("wall_seconds")),
                 _seconds(e.get("selection_seconds")),
                 *values,
@@ -487,6 +487,11 @@ def _consume(db, errors):
             alive = False
         if not alive:
             db.execute("UPDATE rounds SET outcome='interrupted-unfinished' WHERE id=?", (row["id"],))
+    # Phase journals of rounds killed before they could report them (rounds last at most hours).
+    for path in (root() / "phases").glob("*.jsonl"):
+        with contextlib.suppress(OSError):
+            if path.stat().st_mtime < time.time() - 2 * 86400:
+                path.unlink()
 
 
 def backfill_file(db, path, convert):

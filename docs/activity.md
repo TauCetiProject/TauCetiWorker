@@ -251,13 +251,15 @@ time went can be read back after the console logs are gone:
   expanded build cache, in agent sessions, in review engine runs, in `tauceti-verify`, in Forgejo
   source commands (the agent's `gh` against Forgejo and the worker's own) and in GitHub CLI calls;
   `phase_counts` holds how many intervals each total adds up;
-- `kind`, `outcome`: as in `rounds`, with `waiting` for a round that waited.
+Kind and outcome are read from `rounds` (join on the round ID), where later publication evidence
+can still change an outcome.
 
 Phases nest (verify and Forgejo calls mostly run inside an agent session), so they do not add up
 to `wall`. Every process of a round, agent sessions and the `gh` wrappers included, appends its
 intervals to `phases/<round>.jsonl` in this directory (named by `TAUCETI_ROUND_PHASES`), and the
 round turns them into one receipt when it ends. Forgejo reads the worker makes in process, without a
-source command, are not counted. Per-rubric review times belong to TauCetiReview's engine, which runs
+source command, are not counted, nor is `tauceti-verify` inside a Bubble sandbox, which cannot reach
+the journal. Per-rubric review times belong to TauCetiReview's engine, which runs
 as one `review` interval here.
 
 ## Preparation and freshness

@@ -4132,7 +4132,10 @@ def _review_in_bubble_with(
         setup_parts.append(f"exec {inner}")
         inner = "sh -c " + shlex.quote("; ".join(setup_parts))
     # target is the PR so bubble checks it out; prompt unused by the engine.
-    return run_in_bubble(w, f"{TAUCETI}/pull/{pr}", "", opts, mounts=mounts, inner_cmd=inner, cred_model=reviewers)
+    from .round_phases import timed
+
+    with timed("review"):
+        return run_in_bubble(w, f"{TAUCETI}/pull/{pr}", "", opts, mounts=mounts, inner_cmd=inner, cred_model=reviewers)
 
 
 def _worker_iso_home(wid: str, _base: Path | None = None) -> Path:

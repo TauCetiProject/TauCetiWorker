@@ -488,7 +488,7 @@ class ActivityTests(unittest.TestCase):
             a._consume(db, [])
             row = dict(db.execute("SELECT * FROM round_metrics WHERE round_id=?", (r.id,)).fetchone())
             wait = dict(db.execute("SELECT * FROM round_metrics WHERE round_id=?", (waited.id,)).fetchone())
-        self.assertEqual((row["kind"], row["outcome"], row["cpu"], row["max_rss"]), ("fix", "completed", 900.5, 2**30))
+        self.assertEqual((row["cpu"], row["max_rss"]), (900.5, 2**30))
         self.assertEqual(
             (row["cache_preparation"], row["agent"], row["forgejo"], row["review"], row["github"]),
             (240.5, 1800.0, 13.0, None, None),
@@ -499,7 +499,14 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(
             json.loads(row["phase_counts"]), {"agent": 1, "cache_preparation": 1, "forgejo": 2, "verify": 1}
         )
-        self.assertEqual((wait["kind"], wait["outcome"], wait["cpu"]), ("review", "waiting", None))
+        self.assertEqual((wait["cpu"], wait["selection"] is not None), (None, True))
+        with contextlib.closing(a._connect()) as db:
+            outcomes = dict(
+                db.execute(
+                    "SELECT m.round_id, r.kind || ':' || r.outcome FROM round_metrics m JOIN rounds r ON r.id=m.round_id"
+                )
+            )
+        self.assertEqual(outcomes, {r.id: "fix:completed", waited.id: "review:waiting"})
         # Phase receipts are not round lifecycle receipts.
         with contextlib.closing(a._connect()) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM rounds").fetchone()[0], 2)
@@ -512,6 +519,15 @@ class ActivityTests(unittest.TestCase):
             with round_phases.timed("agent"):
                 pass
         self.assertEqual(round_phases.collect(Path(self.tmp.name) / "absent.jsonl"), dict(seconds={}, counts={}))
+        # A killed round never collects its journal; preparation removes it once it is days old.
+        stale, live = a.root() / "phases" / "killed.jsonl", a.root() / "phases" / "running.jsonl"
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        for path in (stale, live):
+            round_phases.record("agent", 1, path)
+        os.utime(stale, (time.time() - 3 * 86400,) * 2)
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+        self.assertEqual((stale.exists(), live.exists()), (False, True))
 
     def test_live_round_kind_follows_its_latest_selection(self):
         def kind(rid):
