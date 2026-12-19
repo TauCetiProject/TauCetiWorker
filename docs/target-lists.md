@@ -24,6 +24,37 @@ with the list's own marks for those items and logs why. Once the file marks
 every GitHub-era item, set `TAUCETI_ROADMAP_TARGETS_GITHUB=0` (in the worker's
 environment, or its `env` in `workers.toml`) to stop that read.
 
+## Goals
+
+A goal is a target list published in the roadmap repository: the file
+`goals/NAME-items.md` that the repository generates from `goals/NAME.toml`.
+`--goal NAME` (or `TAUCETI_GOAL`) authors from it:
+
+```bash
+tauceti work --loop --goal PadicSimpson
+```
+
+- Each roadmap round reads the file from the roadmap checkout it gives the agent,
+  after refreshing that checkout, and does not refresh it again that round. The
+  item is then chosen, claimed and assigned exactly as from `--roadmap-targets`.
+- A file that is missing, unreadable, malformed or without the
+  `<!-- tauceti-targets:v1 -->` marker stops the round with a message naming it.
+  It never counts as a goal with nothing eligible.
+- When the goal has no eligible item (the `no-eligible-target` outcome below),
+  the round instead authors as under `--roadmap-only AREA`, in one area drawn at
+  random from the areas the goal's items belong to that are roadmap areas now and
+  not in `--roadmap-skip`. A skipped area is never drawn; when every one of the
+  goal's areas is skipped or not a roadmap area, the round ends without a model,
+  naming them. A pinned `--roadmap-only AREA` is used when it is one of the goal's
+  areas (it wins over the skip list, as everywhere) and otherwise ends the round;
+  an umbrella narrows the draw to its current members. Such a round holds no
+  host-side claim, so its agent claims in the ordinary claim namespace, as any
+  ordinary round's does.
+- `--goal-only` (or `TAUCETI_GOAL_ONLY=1`) leaves that fallback out: a round with
+  no eligible item ends as it would under `--roadmap-targets`.
+- `--goal` and `--roadmap-targets` are exclusive. Maintenance priority for listed
+  pull requests (below) applies to `--roadmap-targets` only.
+
 ## The file
 
 ```markdown

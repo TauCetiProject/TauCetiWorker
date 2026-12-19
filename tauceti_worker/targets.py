@@ -178,6 +178,33 @@ def load_targets(path: Path) -> Targets:
         raise Die(f"roadmap targets: {path}: {getattr(e, 'strerror', None) or e}") from None
 
 
+GOAL_DIR = "goals"
+_GOAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def check_goal_name(name: str) -> str:
+    """`name` when it can name a goal file (`goals/NAME-items.md`); Die otherwise."""
+    if not _GOAL_RE.fullmatch(name):
+        raise Die(f"goal {name!r}: a goal name is letters, digits, `_` and `-`, as in {GOAL_DIR}/NAME.toml")
+    return name
+
+
+def goal_items(roadmap: Path, name: str) -> Path:
+    """The items file of goal `name` in the roadmap checkout at `roadmap`."""
+    return Path(roadmap) / GOAL_DIR / f"{check_goal_name(name)}-items.md"
+
+
+def load_goal(roadmap: Path, name: str) -> Targets:
+    """Goal `name`'s items, read and validated like a target list. A file that is missing, unreadable
+    or not a target list is a Die naming it, never an empty goal."""
+    path = goal_items(roadmap, name)
+    try:
+        return parse_targets(path.read_text())
+    except (OSError, UnicodeDecodeError, Die) as e:
+        where = f"{GOAL_DIR}/{path.name}"
+        raise Die(f"goal {name}: {where} in the roadmap checkout: {getattr(e, 'strerror', None) or e}") from None
+
+
 def marker_keys(body: str) -> tuple[set[Key], set[Key]]:
     """The (focus, id) pairs of a pull request body's target markers, and the subset whose marker
     says `"partial": true`: a part or a prerequisite of the item, which merging does not complete."""
