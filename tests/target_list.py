@@ -330,7 +330,9 @@ class Round(unittest.TestCase):
             patch.object(work, "ensure_fork", return_value="alice/TauCeti"),
             patch.object(work, "avoid_list", return_value="none"),
             patch.object(
-                work, "fetch_ref", side_effect=lambda repo, dest: Path(dest).mkdir(parents=True, exist_ok=True) or True
+                work,
+                "fetch_ref",
+                side_effect=lambda repo, dest, **_: Path(dest).mkdir(parents=True, exist_ok=True) or True,
             ),
             patch.object(work, "prepare_checkout", return_value=True),
             patch.object(work, "claims_repo", return_value="org/claims"),

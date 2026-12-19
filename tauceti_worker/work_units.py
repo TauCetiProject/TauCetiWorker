@@ -4514,7 +4514,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     # Ordinary cross-contributor claims remain cooperative, fail-open, and optional.
     claimed_str = avoid_list(w.gh, None if only in ("any", "") else only, respect_claims())
     refs = w.cfg.state / "refs"
-    if not fetch_ref(ROADMAP, refs / "roadmap"):
+    if not fetch_ref(ROADMAP, refs / "roadmap", roadmap_area=None if only in ("any", "") else only):
         raise Die(f"fetch {ROADMAP} failed")
     if not fetch_ref(REVIEW, refs / "review"):
         raise Die(f"fetch {REVIEW} failed")

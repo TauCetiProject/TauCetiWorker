@@ -237,7 +237,7 @@ class Round(unittest.TestCase):
         self.addCleanup(self.env.stop)
         work = tc.work_units
 
-        def fetch_ref(repo, dest):
+        def fetch_ref(repo, dest, **_):
             dest = Path(dest)
             if repo == tc.ROADMAP and not (dest / ".git").exists():
                 (dest / "TauCetiRoadmap" / "QuadraticFormInvariants").mkdir(parents=True)

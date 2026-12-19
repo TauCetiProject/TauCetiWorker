@@ -1127,13 +1127,33 @@ def _fetch_shallow(url: str, dir: Path) -> bool:
     )
 
 
-def fetch_ref(repo: str, dir: Path) -> bool:
-    """Worker-owned throwaway shallow mirror of repo's default branch (reset hard, clean)."""
+def fetch_ref(repo: str, dir: Path, *, roadmap_area: str | None = None) -> bool:
+    """Worker-owned throwaway shallow mirror of repo's default branch (reset hard, clean).
+
+    With `roadmap_area`, the attached roadmap must hold that area: the scope check may have confirmed
+    it against the API while the shared snapshot is up to an hour older. A checkout without it is
+    refreshed once; if the area is still absent the round makes no progress rather than send an agent
+    to a directory it cannot read."""
     if repo in (ROADMAP, REVIEW):
         from .shared_repositories import attach
 
-        return attach(repo, dir, ttl=3600 if repo == ROADMAP else 900)
+        if not attach(repo, dir, ttl=3600 if repo == ROADMAP else 900):
+            return False
+        if repo == ROADMAP and roadmap_area and not _holds_area(dir, roadmap_area):
+            if not attach(repo, dir, ttl=0) or not _holds_area(dir, roadmap_area):
+                raise NoProgress(f"roadmap area {roadmap_area!r} is not in the roadmap checkout yet")
+        return True
     return _fetch_shallow(f"https://github.com/{repo}", dir)
+
+
+def _holds_area(checkout: Path, area: str) -> bool:
+    """Whether `area` is a directory of the checkout's roadmap folder, spelled exactly (a
+    case-insensitive file system would also find another spelling by path)."""
+    root = checkout / os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
+    try:
+        return any(p.name == area and p.is_dir() for p in root.iterdir())
+    except OSError:
+        return False
 
 
 def fetch_git_source(url: str, dir: Path) -> bool:

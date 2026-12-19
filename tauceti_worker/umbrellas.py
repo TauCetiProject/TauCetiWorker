@@ -17,7 +17,7 @@ import subprocess
 import tomllib
 from dataclasses import dataclass, replace
 
-from .config import Die, log, roadmap_areas, roadmap_only, roadmap_skip
+from .config import Die, log, roadmap_area_listing, roadmap_areas, roadmap_only, roadmap_skip
 from .constants import ROADMAP, ROADMAP_DIR
 
 UMBRELLA_DIR = "umbrellas"
@@ -195,12 +195,12 @@ def unknown_roadmap(gh, name: str | None) -> str | None:
     # The lists above may come from a snapshot up to an hour old: confirm a miss against the API, so
     # an area or umbrella merged since is not refused. A miss that cannot be confirmed is let through;
     # every round checks again.
-    fresh = gh.api_jq(f"repos/{ROADMAP}/contents/{ROADMAP_DIR}", '.[] | select(.type=="dir") | .name')
-    if fresh is None or name in fresh.splitlines():
+    fresh = roadmap_area_listing(gh)
+    if fresh is None or name in fresh:
         return None
     if is_candidate(name) and gh.api_jq(f"repos/{ROADMAP}/contents/{UMBRELLA_DIR}/{name}.toml", ".type") == "file":
         return None
-    areas = sorted(set(areas) | set(fresh.splitlines()))
+    areas = sorted(set(areas) | set(fresh))
     close = close_names(name, [*areas, *names])
     hint = f"did you mean {' or '.join(close)}?" if close else f"see the directories of {ROADMAP} and its umbrellas/"
     return f"--roadmap-only {name!r} names no roadmap area or umbrella in {ROADMAP}; {hint}"

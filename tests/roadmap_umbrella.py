@@ -9,8 +9,11 @@ import base64
 import contextlib
 import dataclasses
 import importlib
+import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -182,7 +185,7 @@ class Reading(unittest.TestCase):
         def api_jq(path, jq):
             if path == f"repos/{ROADMAP}/contents/{umbrellas.UMBRELLA_DIR}/GRH.toml":
                 return listed["file"]
-            if path == f"repos/{ROADMAP}/contents/{ROADMAP_DIR}":
+            if path == f"repos/{ROADMAP}/git/trees/HEAD:{ROADMAP_DIR}":
                 return "\n".join(listed["areas"])
             self.fail(f"unexpected read {path}")
 
@@ -207,7 +210,7 @@ def roadmap_api(areas=AREAS, files=("GRH",)):
     repository does now (a fresher view than a snapshot)."""
 
     def api_jq(path, jq):
-        if path == f"repos/{ROADMAP}/contents/{ROADMAP_DIR}":
+        if path == f"repos/{ROADMAP}/git/trees/HEAD:{ROADMAP_DIR}":
             return "\n".join(areas)
         if path == f"repos/{ROADMAP}/contents/{umbrellas.UMBRELLA_DIR}":
             return "\n".join(files)
@@ -217,6 +220,40 @@ def roadmap_api(areas=AREAS, files=("GRH",)):
         return None
 
     return SimpleNamespace(api_jq=Mock(side_effect=api_jq))
+
+
+class GitHubDirectories:
+    """GitHub's two directory endpoints for the roadmap folder, answered from `areas` with the shapes
+    GitHub returns and filtered by the real jq program, as `gh api --jq` filters them. The contents
+    endpoint stops at 1,000 entries without saying so; the trees endpoint lists every child unless
+    `truncated`. `down` leaves the trees endpoint unanswered, as when the network or the API fails."""
+
+    def __init__(self, test, areas, *, truncated=False):
+        assert shutil.which("jq"), "jq is required to apply the worker's filters to the fake responses"
+        self.areas, self.truncated, self.down = list(areas), truncated, False
+        self.paths = []
+
+    def response(self, path):
+        if path == f"repos/{ROADMAP}/contents/{ROADMAP_DIR}":
+            return [{"name": a, "path": f"{ROADMAP_DIR}/{a}", "type": "dir"} for a in self.areas[:1000]]
+        if path == f"repos/{ROADMAP}/git/trees/HEAD:{ROADMAP_DIR}":
+            tree = [{"path": a, "mode": "040000", "type": "tree", "sha": "b" * 40} for a in self.areas]
+            return {
+                "sha": "c" * 40,
+                "tree": [*tree, {"path": "README.md", "type": "blob"}],
+                "truncated": self.truncated,
+            }
+        if path == f"repos/{ROADMAP}/contents/{umbrellas.UMBRELLA_DIR}":
+            return [{"name": "GRH.toml", "type": "file"}]
+        return None
+
+    def api_jq(self, path, jq):
+        self.paths.append(path)
+        answer = None if self.down and "/git/trees/" in path else self.response(path)
+        if answer is None:
+            return None
+        out = subprocess.run(["jq", "-r", jq], input=json.dumps(answer), text=True, capture_output=True, check=True)
+        return out.stdout.strip()
 
 
 class Validation(unittest.TestCase):
@@ -251,12 +288,45 @@ class Validation(unittest.TestCase):
         unanswered = SimpleNamespace(api_jq=Mock(return_value=None))
         self.assertIsNone(umbrellas.unknown_roadmap(unanswered, "Typo"), "a miss that cannot be confirmed")
 
+    def test_areas_past_the_first_thousand_are_accepted_from_a_stale_or_missing_snapshot(self):
+        areas = [f"Area{i:04}" for i in range(1191)]
+        roadmap = Roadmap(self, areas=areas[:1000], files={"GRH": GRH}).install(self)
+        gh = GitHubDirectories(self, areas)
+        for available in (True, False):
+            with self.subTest(snapshot="stale" if available else "unavailable"):
+                roadmap.available = available
+                for name in (areas[1000], areas[-1]):
+                    self.assertIsNone(umbrellas.unknown_roadmap(gh, name))
+                if not available:  # a stale snapshot still serves the skip warning and the picker
+                    self.assertIsNone(umbrellas.unknown_skips(gh, [areas[-1]]))
+                self.assertIn("did you mean Area1190?", umbrellas.unknown_roadmap(gh, "area1190"))
+                self.assertIn("see the directories of", umbrellas.unknown_roadmap(gh, "Zzzzzz"))
+                self.assertIsNone(umbrellas.unknown_roadmap(gh, "GRH"))
+        self.assertEqual(umbrellas.roadmap_areas(gh), areas)
+        self.assertNotIn(f"repos/{ROADMAP}/contents/{ROADMAP_DIR}", gh.paths)
+
+    def test_a_truncated_or_unanswered_tree_cannot_refuse_a_name(self):
+        areas = [f"Area{i:04}" for i in range(1191)]
+        roadmap = Roadmap(self, areas=areas[:1000], files={"GRH": GRH}).install(self)
+        gh = GitHubDirectories(self, areas, truncated=True)
+        for available in (True, False):
+            roadmap.available = available
+            for name in (areas[-1], "Zzzzzz"):
+                self.assertIsNone(umbrellas.unknown_roadmap(gh, name), "a partial list confirms no miss")
+        self.assertEqual(umbrellas.roadmap_areas(gh), [], "the picker falls back to free text")
+        gh.truncated, gh.down = False, True
+        roadmap.available = True
+        for name in (areas[-1], "Zzzzzz"):
+            gh.paths.clear()
+            self.assertIsNone(umbrellas.unknown_roadmap(gh, name), "the tree could not be read")
+            self.assertIn(f"repos/{ROADMAP}/git/trees/HEAD:{ROADMAP_DIR}", gh.paths)
+
     def test_unreadable_lists_do_not_refuse(self):
         roadmap = Roadmap(self).install(self)
         roadmap.available = False
         gh = SimpleNamespace(api_jq=Mock(return_value=None))
         self.assertIsNone(umbrellas.unknown_roadmap(gh, "Typo"))
-        listed = {f"repos/{ROADMAP}/contents/{ROADMAP_DIR}": "\n".join(AREAS)}
+        listed = {f"repos/{ROADMAP}/git/trees/HEAD:{ROADMAP_DIR}": "\n".join(AREAS)}
         gh = SimpleNamespace(api_jq=Mock(side_effect=lambda path, jq: listed.get(path)))
         self.assertIsNone(umbrellas.unknown_roadmap(gh, "Typo"), "the umbrella list could not be read")
         listed[f"repos/{ROADMAP}/contents/{umbrellas.UMBRELLA_DIR}"] = "GRH"
@@ -573,7 +643,9 @@ class Prompt(unittest.TestCase):
                 work, "avoid_list", side_effect=lambda _gh, area, _respect: self.claimed.append(area) or "none"
             ),
             patch.object(
-                work, "fetch_ref", side_effect=lambda repo, dest: Path(dest).mkdir(parents=True, exist_ok=True) or True
+                work,
+                "fetch_ref",
+                side_effect=lambda repo, dest, **_: Path(dest).mkdir(parents=True, exist_ok=True) or True,
             ),
             patch.object(work, "prepare_checkout", return_value=True),
             patch.object(
@@ -593,6 +665,49 @@ class Prompt(unittest.TestCase):
         opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
         work.do_roadmap(self.w, sv, SimpleNamespace(reason=reason, pr=0, head=""), opts, bubble=False)
         return self.prompts[-1]
+
+    def test_the_attached_roadmap_must_hold_the_pinned_area_before_an_agent_starts(self):
+        from tauceti_worker import agents, shared_repositories
+
+        attached = []
+        fresh = {"has": {ANT}, "reachable": True}
+
+        def attach(repo, dest, *, ttl):
+            """The hourly snapshot has only Topology; a forced refresh sees `fresh` when reachable."""
+            attached.append((repo, ttl))
+            if repo == ROADMAP and ttl == 0 and not fresh["reachable"]:
+                return True  # the fetch failed and the snapshot it had is attached again
+            shutil.rmtree(dest, ignore_errors=True)
+            for area in ["Topology", *(fresh["has"] if repo == ROADMAP and ttl == 0 else ())]:
+                (dest / "custom" / area).mkdir(parents=True)
+            return True
+
+        with (
+            patch.dict(os.environ, {"TAUCETI_ROADMAP_DIR": "custom"}),
+            patch.object(work, "fetch_ref", agents.fetch_ref),
+            patch.object(shared_repositories, "attach", side_effect=attach),
+        ):
+            # Unpinned rounds and areas already in the snapshot keep the hourly attach.
+            self.author("any")
+            self.author("Topology")
+            self.assertEqual([t for r, t in attached if r == ROADMAP], [3600, 3600])
+            attached.clear()
+            # An area merged since the snapshot: one forced refresh, then the agent sees it.
+            self.assertIn(f"Start with `{ANT}`", self.author(ANT, grh_round(ANT)))
+            self.assertEqual([t for r, t in attached if r == ROADMAP], [3600, 0])
+            work.ensure_fork.reset_mock()
+            self.prompts.clear()
+            # Still absent after the refresh (a true miss, another spelling, a path, or no network).
+            cases = [(name, True) for name in ("NotAnArea", ANT.lower(), f"../custom/{ANT}")] + [(ANT, False)]
+            for name, reachable in cases:
+                with self.subTest(name=name, reachable=reachable):
+                    fresh["reachable"] = reachable
+                    attached.clear()
+                    with self.assertRaisesRegex(NoProgress, "not in the roadmap checkout"):
+                        self.author(name)
+                    self.assertEqual([t for r, t in attached if r == ROADMAP], [3600, 0])
+            work.ensure_fork.assert_not_called()
+            self.assertEqual(self.prompts, [])
 
     def test_a_drawn_member_with_sections_gets_one_preference_sentence(self):
         prompt = self.author(ANT, grh_round(ANT))

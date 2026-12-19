@@ -199,8 +199,20 @@ def roadmap_areas(gh) -> list[str]:
                 return sorted(path.name for path in (tree / ROADMAP_DIR).iterdir() if path.is_dir())
     except (OSError, TimeoutError, subprocess.SubprocessError):
         pass
-    out = gh.api_jq(f"repos/{ROADMAP}/contents/{ROADMAP_DIR}", '.[] | select(.type=="dir") | .name')
-    return sorted(out.splitlines()) if out else []
+    return roadmap_area_listing(gh) or []
+
+
+def roadmap_area_listing(gh) -> list[str] | None:
+    """The roadmap areas as the API lists them now, or None when that list cannot be read whole.
+
+    The Git trees endpoint lists a directory's children in full; the contents endpoint used before
+    stops at 1,000 entries without saying so, and the roadmap has more areas than that. A truncated
+    or unreadable tree is unavailable, never evidence that an area does not exist."""
+    out = gh.api_jq(
+        f"repos/{ROADMAP}/git/trees/HEAD:{ROADMAP_DIR}",
+        'select(.truncated == false) | .tree[] | select(.type == "tree") | .path',
+    )
+    return sorted(out.splitlines()) if out else None
 
 
 def core_areas(root: Path) -> frozenset[str]:
