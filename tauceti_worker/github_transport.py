@@ -542,10 +542,10 @@ def shared_read(
 
     try:
         # A caller under a network deadline (the review-index refresher, which holds the host's
-        # refresh lock) waits for this one no longer than its time left.
-        from .net_connect import remaining
-
-        left = remaining()
+        # refresh lock) waits for this one no longer than its time left. This module also runs as
+        # the standalone `gh` proxy script, where net_connect is not loaded and no deadline is set.
+        net_connect = sys.modules.get("tauceti_worker.net_connect")
+        left = None if net_connect is None else net_connect.remaining()
         cm = locked(
             path.with_suffix(".lock"), timeout=lock_timeout if left is None else max(0.0, min(lock_timeout, left))
         )
