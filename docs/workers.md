@@ -525,6 +525,19 @@ restores CI's outputs by hard link. Modules CI has not published are the agent's
 are left alone. The receipt counts `ci_disagreeing_traces`, `ci_disagreeing_removed` and
 `ci_disagreeing_skipped` (deferred because a file was busy).
 
+Most preparations have nothing to expand, yet each ran `lake cache get` twice (the branch, then
+main) at about a minute of CPU each, only to rewrite mappings the host already had. A fetch's
+effect is fixed by the revision map it picks, the archives that map names and the mapping form
+Lake writes for a row. So when the map Lake would pick is already in the round's download
+directory (with `--rev`, that revision; without, the first mapped commit on the walk from HEAD,
+each commit before it answered 404 by the service, at most 4), every archive it names is on the
+host, and a real fetch for the same workspace configuration (lakefile, `lake-manifest.json`,
+`lean-toolchain`, Lake configuration and command shape) recorded its mapping form under the pool's
+`fetch-reuse/` in the last 12 hours, preparation answers the fetch itself and Lake does not run.
+Anything else, including any error, runs Lake as before, and a real fetch re-records. Answered
+mappings enter the manifest exactly as Lake's would; a later real fetch in the same round still
+writes after them. The receipt counts `fetch_reused`; `TAUCETI_CACHE_FETCH_REUSE=0` turns it off.
+
 Agents do not fetch TauCeti's cache themselves. Run with the worker's private `LAKE_CACHE_DIR`,
 `lake cache get` would rewrite every mapping preparation expanded back to its archive, Lake would
 unpack a private copy of each module it then builds, and the next preparation would rewrite the

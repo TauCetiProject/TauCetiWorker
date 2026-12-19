@@ -2210,14 +2210,22 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
         raise BuildCacheUnavailable(message, log_file=logf)
 
     def fetch(label: str, command: list[str]) -> str:
+        from .expanded_cache import before_fetch, measured, record_fetch, reuse_fetch
+
+        with measured(report, label.lower().replace(" ", "_") + "_fetch"):
+            reused = reuse_fetch(command, cwd, env)
+        if reused is not None:
+            with logf.open("a") as output:
+                output.write(f"{label} cache: {' '.join(command)} answered from this host (map {reused})\n")
+            log(f"host build caches: {label} cache ready (this host's map for {reused[:12]}; Lake not run)")
+            return "ready"
+        before_fetch(env)
         for attempt in range(1, 3):
             with logf.open("ab") as output:
                 offset = output.tell()
                 output.write(f"{label} cache, attempt {attempt}: {' '.join(command)}\n".encode())
                 output.flush()
                 try:
-                    from .expanded_cache import measured
-
                     with measured(report, label.lower().replace(" ", "_") + "_fetch"):
                         rc = _cache_fetch([*prefix, *command], cwd, env, output, None)
                 except (OSError, subprocess.TimeoutExpired) as e:
@@ -2227,6 +2235,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
                 output.seek(offset)
                 detail = output.read().decode(errors="replace")
             if rc == 0:
+                record_fetch(command, cwd, env)
                 log(f"host build caches: {label} cache ready")
                 return "ready"
             if attempt == 1 and re.search(r"(?i)no space left on device|disk quota exceeded|\bENOSPC\b", detail):
