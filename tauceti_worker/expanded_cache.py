@@ -136,13 +136,22 @@ def link(source, target, guard=None):
     It only creates a new name (an existing target is kept). Build-output payloads pass a
     `canonical_store.Guard`, so a source open for writing, or changed since inspected, is never
     spread (`LinkDeferred`); seeded downloads and revision maps (metadata) pass none.
+
+    A guard scans `/proc` once and an expansion keeps it for minutes, while other rounds finish
+    writing and publish the very entries this round then hydrates. So a source refused as busy
+    is checked once more against a fresh scan, still against the fingerprint first inspected:
+    a source that changed is refused at once.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         if guard is not None:
             before = source.lstat()
             if not guard.link(source, before, target, recent_ok=True):
-                raise LinkDeferred(f"{source} is in use or changed; not linking it into {target}")
+                if not guard.busy(before):
+                    raise LinkDeferred(f"{source} is in use or changed; not linking it into {target}")
+                guard.rescan()
+                if not guard.link(source, before, target, recent_ok=True):
+                    raise LinkDeferred(f"{source} is in use or changed; not linking it into {target}")
             return
         os.link(source, target)
     except (FileExistsError, FileNotFoundError) as error:
@@ -216,7 +225,10 @@ def native(cwd, env, pool):
                 work = Path(tmp)
                 leases.enter_context(locked(pool, "helperstage-" + work.name))
                 shutil.copyfile(driver, work / "Main.lean")
-                subprocess.run(
+                # A host busy with many rounds' expansions can run `lean -c` past its deadline.
+                # It is one process that writes `Main.c` by rename, so `run_tool` may retry it.
+                run_tool(
+                    subprocess.run,
                     [str(prefix / "bin/lean"), "-c", "Main.c", "Main.lean"],
                     cwd=work,
                     env=clean,
@@ -224,6 +236,7 @@ def native(cwd, env, pool):
                     capture_output=True,
                     timeout=30,
                 )
+                # Not retried: `leanc` runs a C compiler that a timeout leaves running.
                 subprocess.run(
                     [
                         str(prefix / "bin/leanc"),
@@ -241,6 +254,8 @@ def native(cwd, env, pool):
                     timeout=30,
                 )
                 os.replace(work / "hash", target)  # Our helper binary; no build output.
+        except subprocess.TimeoutExpired:
+            raise  # A slow host, not a broken toolchain: the next round tries again.
         except (OSError, subprocess.SubprocessError):
             atomic_json(failed, dict(until=time.time() + 3600))
             raise

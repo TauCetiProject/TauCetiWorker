@@ -20,8 +20,9 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--bubble` | Run code and review agents inside the Bubble sandbox instead of directly on the host. The outer survey and coordination, plus all progress-report rounds, remain on the host. |
 | `--host` | Deprecated no-op: the host is now the default. It only warns; pass `--bubble` for the sandbox. |
 | `--stream` | Stream the agent's log to the terminal instead of a file under `logs/`. |
-| `--roadmap-only AREA` | The single roadmap area for roadmap rounds (empty = all areas), or an [umbrella](umbrellas.md): a set of areas named by `umbrellas/NAME.toml` in the roadmap repository. An umbrella round authors in one member area drawn by weight and maintains pull requests in every member; an area of the same name wins. A name that is neither is refused at startup, with the closest names suggested. |
+| `--roadmap-only AREA` | The single roadmap area for roadmap rounds (empty = the agent chooses among the eligible areas), or an [umbrella](umbrellas.md): a set of areas named by `umbrellas/NAME.toml` in the roadmap repository. An umbrella round authors in one member area drawn by weight and maintains pull requests in every member; an area of the same name wins. A name that is neither is refused at startup, with the closest names suggested. |
 | `--roadmap-skip AREA[,AREA...]` | Roadmap areas to exclude from selection (`--roadmap-only` wins on overlap; an umbrella loses the skipped members). An entry that names no area draws a warning at startup. |
+| `--all-roadmaps` | Let rounds that choose their own area (no `--roadmap-only`, or an empty one) choose among every roadmap. Without it they choose among the core roadmaps, those whose `metadata.toml` sets `core = true`, or among every roadmap when the repository marks none. A pinned area, umbrella, target list or fleet focus is used as given either way. `--no-all-roadmaps` overrides `TAUCETI_ALL_ROADMAPS=1`. |
 | `--roadmap-targets FILE` | Author only from an operator [target list](target-lists.md): each roadmap round takes one open item whose prerequisites have landed, claims it, and assigns it to the agent; with nothing eligible the round authors nothing. `--roadmap-only` and `--roadmap-skip` narrow the areas it draws from (an umbrella to its members that are roadmap areas now). Re-read every round; an empty value means no list. |
 | `--goal NAME` | Author from the [goal](target-lists.md#goals) `goals/NAME-items.md` of the roadmap repository, read each round from that round's roadmap checkout and taken like `--roadmap-targets`. With no eligible item the round authors as under `--roadmap-only` in one of the goal's areas outside `--roadmap-skip`. A missing or unmarked file stops the round. Exclusive with `--roadmap-targets`. |
 | `--goal-only` | With `--goal`, a round with no eligible item authors nothing. |
@@ -435,8 +436,9 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_WORKER_ID` | _(unset)_ | Pin the id; when unset, `work` takes the lowest free `workerN`. |
 | `TAUCETI_FORK` | auto-created | Point at an existing fork instead of the one the worker creates. |
 | `TAUCETI_BUMP_PUSH_SERVICE` | _(unset)_ | The queue service URL (`https://...`). When set and the account cannot push to TauCeti, the worker tends automatic Mathlib bump PRs and `git-safe-push` stages their repairs on the worker's fork for the service to push with its App; see [bump pushes](queue/bump-push.md). |
-| `TAUCETI_ROADMAP_ONLY` | _(unset)_ | The single roadmap area or umbrella for `--roadmap-only`. Unset = a fresh random area each round (falls back to all areas if the list can't be fetched); `""` = all areas. |
+| `TAUCETI_ROADMAP_ONLY` | _(unset)_ | The single roadmap area or umbrella for `--roadmap-only`. Unset = a fresh random area each round (falls back to all areas if the list can't be fetched); `""` = the agent chooses the area. |
 | `TAUCETI_ROADMAP_SKIP` | _(unset)_ | Comma-separated roadmap areas to exclude, for `--roadmap-skip`. |
+| `TAUCETI_ALL_ROADMAPS` | `0` | `1` for `--all-roadmaps`. |
 | `TAUCETI_ROADMAP_TARGETS` | _(unset)_ | Path of the operator target list, for `--roadmap-targets`; blank means no list. |
 | `TAUCETI_GOAL` | _(unset)_ | The goal name, for `--goal`; blank means no goal. |
 | `TAUCETI_GOAL_ONLY` | _(unset)_ | `1` for `--goal-only`. |

@@ -8,7 +8,9 @@ A spec is `@org/team` or a comma-separated login list (`admission_signers` in th
 Either may end in ` since <instant>` (ISO-8601 with its offset): the rule begins then, and a board
 last edited before that instant counts whoever posted it.
 A listing that fails, or names nobody, raises `RequestDeferred`, which leaves the PR pending: reading
-it as "no signed scoreboard" would withdraw every queued approval. A failed refresh keeps the last
+it as "no signed scoreboard" would withdraw every queued approval. Before a `since` instant the listing
+cannot change a decision (every board counts whoever posted it), so there a failed listing counts every
+board (`EVERYONE`; the `fallback` of `status`) and admission proceeds; from the instant on it defers. A failed refresh keeps the last
 good set for `max_stale_seconds`; past that nothing is decided by it, and an approval already
 recorded waits (`listed`) rather than being withdrawn. The team is asked at most once a minute,
 whatever the answer. Each new cause of failure is logged once, and `status` puts the listing's state
@@ -53,6 +55,8 @@ LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?")
 # In a signer set `since:<epoch seconds>` counts every board last edited before that instant, as in
 # the review policy's sets (admission_policy.SINCE). No login has a colon.
 SINCE = "since:"
+# In a signer set, every board counts: the fallback before a rule begins (`Signers._fallback`).
+EVERYONE = "*"
 SINCE_RE = re.compile(r"(.*\S)\s+since\s+(\S+)")
 
 
@@ -98,7 +102,7 @@ def comment_author(comment):
 def signed(comment, signers):
     """Does the signer set count this comment's board? A comment whose `updated_at` cannot be read
     was not shown to predate a `since` instant."""
-    if comment_author(comment) in signers:
+    if EVERYONE in signers or comment_author(comment) in signers:
         return True
     starts = [int(s[len(SINCE) :]) for s in signers if s.startswith(SINCE) and s[len(SINCE) :].isdigit()]
     edited = instant(comment.get("updated_at")) if starts else None
@@ -128,6 +132,21 @@ class Signers:
         self._lock = threading.Lock()
         self._value = self._error = None
         self._fetched_at = self._attempted_at = float("-inf")
+        starts = [int(s[len(SINCE) :]) for s in self._extra if s.startswith(SINCE) and s[len(SINCE) :].isdigit()]
+        self._start = max(starts) if starts else None
+
+    def _fallback(self, now):
+        """Before the rule's `since` instant the set that decides without a listing: every board
+        counts, as under any listing then. None from the instant on."""
+        return self._extra | {EVERYONE} if self._start is not None and now < self._start else None
+
+    def _deciding(self):
+        """The set that decides now without asking: a listing within the age limit, else the
+        fallback before the rule's instant, else None."""
+        now = self._clock()
+        if self._value is not None and now - self._fetched_at < self._max_stale:
+            return self._value
+        return self._fallback(now)
 
     @classmethod
     def unchecked(cls):
@@ -150,6 +169,8 @@ class Signers:
             if now - self._attempted_at < 60:
                 if usable:
                     return self._value
+                if self._fallback(now) is not None:
+                    return self._fallback(now)
                 raise RequestDeferred(
                     f"scoreboard signers {self.label} unavailable: {self._error}",
                     retry_at=self._attempted_at + 60,
@@ -165,6 +186,12 @@ class Signers:
                 if usable:
                     log.warning("signers %s: refresh failed, keeping the last listing: %s", self.label, error)
                     return self._value
+                if self._fallback(self._clock()) is not None:  # the clock after the request
+                    if new_cause:
+                        log.warning(
+                            "signers %s: cannot list; until the rule begins every board counts: %s", self.label, error
+                        )
+                    return self._fallback(self._clock())
                 if new_cause:  # asked each minute: the PRs show the wait, the log each new cause once
                     log.warning("signers %s: cannot list, so admission waits: %s", self.label, error)
                 raise RequestDeferred(
@@ -182,17 +209,21 @@ class Signers:
         it last listed, and why the last attempt failed (None after a listing). Asks nothing."""
         if self._unchecked:
             return {"label": "unchecked", "listed": True}
+        deciding = self._deciding()
         return {
             "label": self.label,
-            "listed": self.listed(),
+            "listed": deciding is not None,
             "listed_at": None if self._value is None else self._fetched_at,
             "error": None if self._error is None else str(self._error),
+            # Deciding by the `since` entry alone: no listing stands, but the rule has not begun.
+            "fallback": deciding is not None and deciding is not self._value,
+            "starts_at": self._start,
         }
 
     def listed(self):
         """Is the last listing young enough to decide by? Asks nothing, so the controller may call
         it under its lock; `current` and `digest` do the asking."""
-        return self._unchecked or (self._value is not None and self._clock() - self._fetched_at < self._max_stale)
+        return self._unchecked or self._deciding() is not None
 
     def named(self, logins):
         """The name of a listing `current` returned: equal names, equal signers."""
@@ -203,7 +234,10 @@ class Signers:
     def stands(self, name):
         """Is `name` the last listing, and that listing young enough to decide by? An approval is
         acted on only while the listing it was evaluated under stands. Asks nothing, as `listed`."""
-        return self._unchecked or (self.listed() and name == self.named(self._value))
+        if self._unchecked:
+            return True
+        deciding = self._deciding()
+        return deciding is not None and name == self.named(deciding)
 
     def digest(self):
         """Names the current listing, refreshing it when due: a membership change re-evaluates every

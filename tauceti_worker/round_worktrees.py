@@ -38,6 +38,7 @@ PREPARED = []
 # source is active, so `host_clone()` names another repository's clone by the time the round ends.
 CLONES: dict[Path, Path] = {}
 FETCH_INTERVAL = 60
+PARTIAL_FETCH = "tauceti-partial-fetch"
 FETCH_REFSPEC = "+refs/heads/*:refs/remotes/origin/*"
 # Shared-config keys that could run code or redirect traffic for every round on the host. An agent
 # writing `git config` in its worktree writes the shared file, so they are cleared at every round.
@@ -186,10 +187,40 @@ def harden(url):
 
 def _fetch():
     marker = host_clone() / "FETCH_HEAD"
-    with contextlib.suppress(FileNotFoundError):
-        if time.time() - marker.stat().st_mtime < FETCH_INTERVAL:
+    # Names the one branch a fallback fetch brought; a round on another base must not trust it.
+    partial = host_clone() / PARTIAL_FETCH
+    base = os.environ.get("TAUCETI_BASE_BRANCH", "main")
+    with contextlib.suppress(OSError):
+        fresh = time.time() - marker.stat().st_mtime < FETCH_INTERVAL
+        if fresh and (not partial.exists() or partial.read_text().strip() == base):
             return  # another worker's round fetched just now
-    _git("fetch", "--quiet", "--prune", "origin")
+    try:
+        _git("fetch", "--quiet", "--prune", "origin")
+        partial.unlink(missing_ok=True)
+        return
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        failure = error
+    # The full fetch asks for every branch. A busy forge can fail to send that pack within its
+    # proxy's timeout (Forgejo's nginx cuts at 60 s: "RPC failed; curl 18"), and every later round
+    # would ask for the same, growing pack again. A round needs only the base branch (a PR's head
+    # comes from `gh pr checkout`), so fetch that alone and leave the rest to a later full fetch.
+    full = ends(_stderr(failure), 200)
+    try:
+        _git("fetch", "--quiet", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        # Git truncates FETCH_HEAD before it transfers anything: make sure it does not look fresh.
+        with contextlib.suppress(OSError):
+            os.utime(marker, (0, 0))
+        if isinstance(failure, subprocess.CalledProcessError):
+            failure.stderr = f"{_stderr(failure)}\n(origin/{base} alone also failed: {ends(_stderr(error), 200)})"
+        raise failure from None
+    partial.write_text(base + "\n")
+    log(f"worktrees: full fetch failed ({full}); fetched origin/{base} alone")
+
+
+def _stderr(error) -> str:
+    text = getattr(error, "stderr", None) or ""
+    return text.decode(errors="replace") if isinstance(text, bytes) else str(text)
 
 
 def _worktrees():

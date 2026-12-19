@@ -575,6 +575,15 @@ class Guard:
             self._writable = open_for_writing()
         return self._writable
 
+    def rescan(self):
+        """Forget this guard's `/proc` scan, so the next check scans again.
+
+        A scan describes the moment it ran. An inode some process was writing then may since
+        have been closed and published under a new name, and a freed inode number is reused at
+        once (XFS), so an old scan can call a finished file busy.
+        """
+        self._writable = None
+
     def _count(self, key):
         self.report[key] = self.report.get(key, 0) + 1
 
