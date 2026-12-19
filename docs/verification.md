@@ -31,6 +31,36 @@ All stages run the whole-library `lake build --iofail` (or the lazy build below)
 module-system, source style lint, changed-module environment/documentation lint, and the shim ratchet.
 A stage-only call runs that stage; it does not assert that prerequisites or other stages passed.
 
+## Host verification slots
+
+The full `lake build`, the module-system audit and the style and environment lint load the whole
+library: a large `lake` job graph and thousands of memory-mapped `.olean` files. When about 45 fix
+rounds ran them at once on one host (decision 390), the workers' memory filled, the `.olean` page
+cache was evicted and every phase re-read the library from disk, so no round finished for hours.
+So at most `TAUCETI_VERIFY_CONCURRENCY` (default 6) of these phases run at once per host.
+
+`tauceti verify` takes a slot before the first of the `build`, `module-system` and `lint` phases
+it runs (reused phases need none) and holds it until the verification ends, axiom checks included,
+so a verification that has started its heavy work finishes it rather than queueing again between
+phases. `tauceti-local-checks` (the default V0 prompts' entry point) takes one for its `verify`,
+`test`, `lint`, `module-system`, `style` and `environment` commands, unless it runs under a
+verifier that already holds one (`TAUCETI_VERIFY_SLOT_HELD`); `--help` (the capability probes)
+never waits. Source guards, shim checks and
+changed-module axiom checks never wait.
+
+A slot is an exclusive `flock` on one of N files in `slots/` of the verification cache directory
+(`TAUCETI_VERIFY_SLOTS_DIR` to override), shared by every worker of the host. Helper Bubble rounds
+mount the same directory and receive the host's `TAUCETI_VERIFY_CONCURRENCY`. The kernel frees it when its holder exits, however it exits, and it is not inherited by
+build tools, so it never outlives its verifier. Each slot file holds a note of its holder's pid,
+worker, phase and start time. An unusable directory runs the phase without the limit.
+
+A verifier that finds every slot busy prints one line naming the holders, then a progress line a
+minute, and takes the first slot that frees. Inside an agent's shell budget it stops waiting 15
+minutes before its own deadline: a slot taken later would only start work the deadline stops
+again. It then exits incomplete (reason `slots-busy`; V0 prints the same message and exits 1),
+saying that nothing was checked and that the agent should rerun the same command. Without a
+known budget it waits until a slot frees. `TAUCETI_VERIFY_CONCURRENCY=0` turns the limit off.
+
 ## Lazy build
 
 `tauceti verify --lazy-build` (or `TAUCETI_VERIFY_LAZY_BUILD=1`) is for a contributor on one machine
@@ -188,10 +218,9 @@ configuration and tool-search variables; provider credentials and agent-session 
 built inputs; they do not establish proof correctness or make writable caches or local receipts a
 security boundary. Verification never weakens the axiom checks.
 
-Independent workers run build, axiom/duplicate audit, module-system audit and lint commands
-concurrently. Verification adds no host-wide slot limit, ticket scheduler, polling wait or
-capacity-specific retry/accounting path. Existing worker/fleet admission and host CPU/memory
-limits continue to apply.
+Independent workers run verification concurrently, except that at most a few whole-environment
+phases run at once on a host (below). Existing worker/fleet admission and host CPU/memory limits
+continue to apply.
 Per-job leases prevent duplicate execution of the same candidate; they never serialize independent
 candidates. The existing source/import guards and new-file length check run before the default build.
 Source style and environment lint run after their required artifacts exist. These checks use

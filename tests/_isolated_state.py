@@ -37,6 +37,8 @@ def settings(root):
         "TAUCETI_BUILD_CACHE_ROOT": str(activity / "builds"),
         "TAUCETI_REVIEW_MATHLIB_CACHE": str(activity / "review-sources"),
         "TAUCETI_VERIFY_STORAGE_DIR": str(activity / "verification-storage"),
+        # The host-wide whole-environment verification slots: the module's own, never the host's.
+        "TAUCETI_VERIFY_SLOTS_DIR": str(activity / "verification-slots"),
         "TAUCETI_BUDGET_DIR": str(activity / "budget"),
         # Unit fixtures use their mocked transport, never the public production mirror. Service
         # tests explicitly override this; default-resolution tests remove it.
