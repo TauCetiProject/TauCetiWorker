@@ -508,6 +508,31 @@ time.sleep(float(os.environ.get('FAKE_POST_RESULT_DELAY', '0')))
             **kwargs,
         )
 
+    def test_capacity_hold_publishes_when_launch_was_first_held_and_clears_it(self):
+        # The fleet controller gives a reduced allowance to held launches first, oldest first,
+        # so the mark is the first refusal's time and must not outlive the held launch.
+        status = self.root / "status.json"
+        request = dict(action="admit", id="d" * 32, model="opus", process=identity())
+        with patch.dict(os.environ, TAUCETI_RUNTIME_STATUS=str(status)):
+            with ClaudeAPIContext("worker1", "fix") as context:
+                with patch("tauceti_worker.fleet_capacity.admission_reason", return_value="host memory headroom low"):
+                    self.assertTrue(context.handle(request)["capacity"])
+                    first = json.loads(status.read_text())
+                    self.assertEqual(first["state"], "waiting-capacity")
+                    self.assertIsInstance(first["launch_held_since"], float)
+                    context.handle(request)
+                    self.assertEqual(json.loads(status.read_text())["launch_held_since"], first["launch_held_since"])
+                self.assertEqual(self.run_claude().returncode, 0)
+                admitted = json.loads(status.read_text())
+                self.assertEqual(admitted["state"], "running")
+                self.assertIsNone(admitted["launch_held_since"])
+            with ClaudeAPIContext("worker1", "fix") as context:
+                with patch("tauceti_worker.fleet_capacity.admission_reason", return_value="host memory headroom low"):
+                    context.handle(request)
+                self.assertIsNotNone(json.loads(status.read_text())["launch_held_since"])
+            # A round that gives up its held launch leaves no mark for the next pass to rank.
+            self.assertIsNone(json.loads(status.read_text())["launch_held_since"])
+
     def test_refusals_refund_all_stage_budgets_and_recover_without_paid_launch(self):
         head = "a" * 40
         candidate = SimpleNamespace(pr=7, head=head, rebase_budget_key="rebase-pr-7", foreign_repair_base="main")

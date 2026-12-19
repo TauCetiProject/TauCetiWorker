@@ -163,6 +163,9 @@ class ClaudeAPIContext:
         self.deferred_admissions = {}
         self.blocked_reason = None
         self.wait_state = None
+        # When fleet capacity first refused this context's prepared launch. Published as
+        # launch_held_since, so a reduced fleet allowance goes to held work before idle workers.
+        self.held_since = None
         # Set when the provider refused a call for lack of credit. A review stops there: its later
         # calls would be refused identically (provider_pause pauses the host's reviews).
         self.credit_refused = False
@@ -289,7 +292,9 @@ class ClaudeAPIContext:
             if not self.launched and (reason := fleet_admission_reason(self.worker)):
                 self.blocked_reason = reason
                 self.wait_state = "waiting-capacity"
-                report_runtime(self.wait_state, detail=reason)
+                if self.held_since is None:
+                    self.held_since = time.time()
+                report_runtime(self.wait_state, detail=reason, launch_held_since=self.held_since)
                 # The shim holds prepared work for fleet capacity; other refusals end the round.
                 return dict(allowed=False, reason=reason, capacity=True)
             ticket = request["id"]
@@ -347,10 +352,12 @@ class ClaudeAPIContext:
                 self.models[invocation] = request["model"]
                 self.blocked_reason = None
                 self.wait_state = None
+                self.held_since = None
                 answer["id"] = invocation
                 report_runtime(
                     "running",
                     phase=self.phase,
+                    launch_held_since=None,
                     claude_billing="api",
                     detail="Claude API session running",
                     **({"budget": self.budget.runtime_snapshot() or {}} if self.enabled else {}),
@@ -428,6 +435,10 @@ class ClaudeAPIContext:
         try:
             self.finish()
         finally:
+            # After finish has joined the bridge thread, so no request in flight can mark a hold again.
+            if self.held_since is not None:
+                self.held_since = None
+                report_runtime(launch_held_since=None)
             self.restore()
             self.cleanup_key()
 
