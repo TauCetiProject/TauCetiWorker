@@ -219,7 +219,7 @@ def test_roadmap():
         "roadmap: never waits in-round for another PR to land",
         "never wait for a landing" in prompt
         and "do not `sleep` waiting for a PR to land" in prompt
-        and "A later round picks the target up once it lands." in prompt,
+        and "name that PR in your final report" in prompt,
     )
     check("roadmap: bubble source path is in prompt", "read-only at `/opt/source`" in prompt)
     priorities = (
