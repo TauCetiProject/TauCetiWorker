@@ -215,6 +215,12 @@ def test_roadmap():
         "release your claim and stop without a PR" in prompt,
     )
     check("roadmap: no unactionable obstruction report", "precise obstruction report" not in prompt)
+    check(
+        "roadmap: never waits in-round for another PR to land",
+        "never wait for a landing" in prompt
+        and "do not `sleep` waiting for a PR to land" in prompt
+        and "A later round picks the target up once it lands." in prompt,
+    )
     check("roadmap: bubble source path is in prompt", "read-only at `/opt/source`" in prompt)
     priorities = (
         "(1) satisfy the `Topology` roadmap exactly as written; (2) write excellent library code that will\n"
