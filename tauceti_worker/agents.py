@@ -2099,7 +2099,11 @@ def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict
 
 def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
     """Fetch and hydrate shared artifacts before either normal work or recovery verification."""
-    from . import expanded_cache
+    from . import expanded_cache, shared_mathlib
+
+    # Map the shared Mathlib build in this worker's Lake store, so Lake restores Mathlib
+    # outputs it already has instead of saving (and copying) them. Never stops the round.
+    shared_mathlib.seed_lake_store(cwd, env)
 
     prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))
     wait = None
