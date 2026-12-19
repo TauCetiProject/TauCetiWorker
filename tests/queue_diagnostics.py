@@ -214,6 +214,85 @@ class ParseLog(unittest.TestCase):
         self.assertEqual(kinds(located), [("compiler", "TauCeti.A.B")])
         self.assertNotIn("located", located[0])
 
+    def test_fail_fast_canceled_imports_are_no_findings(self):
+        # Batch 1786's staging log (candidate run 50350652997): one type mismatch, then the importers of
+        # Mathlib modules whose jobs `--fail-fast` canceled. Both modules exist at the pin.
+        stamp = "2026-12-18T18:30:38.1602521Z "
+        commutator = "TauCeti/Algebra/Lie/UniversalEnveloping/Commutator/Basic.lean"
+        log = [
+            "✖ [131427/134078] Building TauCeti.Algebra.Lie.UniversalEnveloping.Commutator.Basic (3.9s)",
+            f"error: {commutator}:79:64: Application type mismatch: The argument",
+            stamp + "⊘ [131437/134082] Canceled TauCeti.Geometry.Symplectic.Hamiltonian.MomentMap.EquivariantFormality",
+            "✖ [132704/134160] Running TauCeti.RingTheory.Idempotented.Center",
+            "error: TauCeti/RingTheory/Idempotented/Center.lean: bad import 'Mathlib.Algebra.Ring.CentroidHom'",
+            "✖ [132879/134337] Running TauCeti.RingTheory.Perfectoid.BDeRham.Valuation",
+            "error: TauCeti/RingTheory/Perfectoid/BDeRham/Valuation.lean: bad import 'Mathlib.RingTheory.Perfectoid.BDeRham'",
+            # A project importer of a module that failed only by a canceled import is canceled too.
+            "✖ [132881/134337] Running TauCeti.RingTheory.Perfectoid.BDeRham.CompletionEquiv",
+            "error: TauCeti/RingTheory/Perfectoid/BDeRham/CompletionEquiv.lean: "
+            "bad import 'TauCeti.RingTheory.Perfectoid.BDeRham.Valuation'",
+            "Some required targets logged failures:",
+            "- TauCeti.Algebra.Lie.UniversalEnveloping.Commutator.Basic",
+            "- TauCeti.RingTheory.Idempotented.Center",
+            "error: build failed",
+        ]
+        findings = d.parse_log(log)
+        self.assertEqual(kinds(findings), [("compiler", "TauCeti.Algebra.Lie.UniversalEnveloping.Commutator.Basic")])
+        self.assertEqual(findings[0]["line_number"], 79)
+        # Lake's cancellation trace marks the build as cancelled just as a `⊘` job line does.
+        traced = [line for line in log if "⊘" not in line]
+        traced.insert(2, "trace: canceled after earlier build failure")
+        self.assertEqual(kinds(d.parse_log(traced)), kinds(findings))
+        # Without the located error, only the failed target that broke on its own is left.
+        unlocated = [line for line in log if not line.startswith("error: TauCeti/Algebra")]
+        self.assertEqual(
+            kinds(d.parse_log(unlocated)), [("compiler", "TauCeti.Algebra.Lie.UniversalEnveloping.Commutator.Basic")]
+        )
+        # A build that canceled nothing keeps every bad import.
+        complete = d.parse_log([line for line in log if "⊘" not in line])
+        self.assertEqual(
+            [(f["module"], f.get("reason")) for f in complete],
+            [
+                ("TauCeti.Algebra.Lie.UniversalEnveloping.Commutator.Basic", None),
+                ("TauCeti.RingTheory.Idempotented.Center", "bad_import"),
+                ("TauCeti.RingTheory.Perfectoid.BDeRham.Valuation", "bad_import"),
+                ("TauCeti.RingTheory.Perfectoid.BDeRham.CompletionEquiv", "bad_import"),
+            ],
+        )
+
+    def test_fail_fast_keeps_imports_of_modules_that_failed(self):
+        # Under `--fail-fast`, a bad import of a module that failed (missing, broken, or broken by its
+        # own import of such a module) is still a finding; one of a canceled module is not.
+        log = [
+            "⊘ [1/90] Canceled TauCeti.Other",
+            "✖ [10/90] Running TauCeti.Old",
+            "error: no such file or directory (error code: 2)",
+            "  file: /w/TauCeti/Old.lean",
+            "✖ [11/90] Running TauCeti.Imp",
+            "error: TauCeti/Imp.lean: bad import 'TauCeti.Old'",
+            "✖ [12/90] Running TauCeti.Imp.Two",
+            "error: TauCeti/Imp/Two.lean: bad import 'TauCeti.Imp'",
+            "✖ [13/90] Building TauCeti.Broken (2s)",
+            "error: TauCeti/Broken.lean:3:4: unknown identifier 'x'",
+            "✖ [14/90] Running TauCeti.UsesBroken",
+            "error: TauCeti/UsesBroken.lean: bad import 'TauCeti.Broken'",
+            "error: TauCeti/UsesBroken.lean: bad import 'Mathlib.Canceled'",
+            "✖ [15/90] Running TauCeti.Mixed",
+            "error: TauCeti/Mixed.lean: bad import 'Mathlib.Canceled'",
+            "error: TauCeti/Mixed.lean: bad import 'TauCeti.Imp.Two'",
+        ]
+        self.assertEqual(
+            [(f["module"], f["message"]) for f in d.parse_log(log)],
+            [
+                ("TauCeti.Old", d.MISSING_MESSAGE),
+                ("TauCeti.Imp", "bad import 'TauCeti.Old'"),
+                ("TauCeti.Imp.Two", "bad import 'TauCeti.Imp'"),
+                ("TauCeti.Broken", "error: TauCeti/Broken.lean:3:4: unknown identifier 'x'"),
+                ("TauCeti.UsesBroken", "bad import 'TauCeti.Broken'"),
+                ("TauCeti.Mixed", "bad import 'TauCeti.Imp.Two'"),
+            ],
+        )
+
     def test_lean_killed_by_signal_9_is_infrastructure(self):
         module = "TauCeti.GroupTheory.SpecificGroups.Sporadic.Fischer.TwentyTwo.Presentation"
         killed = (

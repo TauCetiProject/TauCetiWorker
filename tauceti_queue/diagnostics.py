@@ -15,11 +15,22 @@ defining module path):
 | `LINT-ENV-LOCATIONS {...}` (the environment linter's JSON findings) | `lint` on the defining path, `unknown` kept when the linter could not locate it |
 | `TauCeti/A/B.lean:12:0: error: dot-notation namespace lint: D puts ...` | `lint` (`dot-notation`) on `TauCeti.A.B`, declaration `D` |
 | `error: TauCeti/A/B.lean:12: ...` (the style lint's text linters, which give no column) | `lint` (`style`) on `TauCeti.A.B` |
-| `error: TauCeti/A.lean: bad import 'TauCeti.B'` | `compiler` (`bad_import`, no line) on `TauCeti.A`, with Lake's message |
+| `error: TauCeti/A.lean: bad import 'TauCeti.B'` | `compiler` (`bad_import`, no line) on `TauCeti.A`, with Lake's message, unless `--fail-fast` canceled `TauCeti.B` (below) |
 | `✖ [N/M] Running TauCeti.B` then `error: no such file or directory (error code: 2)` and `  file: .../TauCeti/B.lean` | `compiler` (`missing_source`, no line) on `TauCeti.B` |
 | `Some required targets logged failures:` followed by `- TauCeti.A.B` lines | `compiler` on each target, only when no located finding exists |
 | `TauCeti/A.lean: missing project import ...` and other located import-header findings | `compiler` on the importing module |
 | `MEMBER-POLICY-REJECTED {...}` (the source member review-size policy's JSON record of one member) | `policy` naming that member by its accepted head and source identity |
+
+A staging build runs `lake build --fail-fast` (TauCetiTools `sandbox-build.sh`): after the first
+failure Lake cancels the jobs not yet run, and an importer whose import job was canceled logs the
+same `bad import` error, although that import builds (batches 1783 and 1786 reported `bad import
+'Mathlib.Algebra.Ring.CentroidHom'` and others for modules that exist at the pin and that `main` had
+imported for weeks). Once the log shows a cancellation (a `⊘ [N/M] Canceled` job line or Lake's
+`canceled after earlier build failure` trace), a bad import counts only when the imported module
+itself failed: it has a `✖` job line and no bad import of its own, or another compiler finding (a
+located error or a missing source), or a bad import that counts. The other bad imports, and failed
+targets that failed only through them, are dropped, so the findings name the module that broke
+rather than the importers of canceled jobs.
 
 Infrastructure findings come from the run and jobs rather than the log: a cancelled, timed out or
 startup-failed run, a lost runner (the job log says so), a Lean process the watchdog reports killed
@@ -98,6 +109,12 @@ IMPORT_HEADER = re.compile(
 BAD_IMPORT = re.compile(r"^error: (" + PATH + r"): (bad import '[^']{1,512}')$")
 RUNNING = re.compile(r"^✖\s*\[\d+/\d+\] Running (" + MODULE + r")(?: \([^)]*\))?$")
 JOB = re.compile(r"^(?:[✔✖⚠ℹ✓×!]\s*)?\[\d+/\d+\] ")
+# Any failed job line, of a project module or a dependency's, with an optional facet and duration:
+#   ✖ [19767/28602] Building TauCeti.A.B (17s)
+FAILED_JOB = re.compile(r"^✖\s*\[\d+/\d+\] [A-Za-z]+ (" + ANY_MODULE + r")(?::[A-Za-z0-9_]+)?(?: \([^)]*\))?$")
+# `--fail-fast` cancellation: a job line for a canceled job, or the trace Lake logs for one.
+CANCELED = re.compile(r"^⊘\s*\[\d+/\d+\] Canceled |^trace: canceled after earlier build failure$")
+BAD_IMPORT_TARGET = re.compile(r"^bad import '([^']{1,512})'$")
 NO_SUCH_FILE = "error: no such file or directory (error code: 2)"
 MISSING_FILE = re.compile(r"^\s+file: (\S{1,4096})$")
 MISSING_MESSAGE = "no such file or directory: Lake could not read this module's source, which another module imports"
@@ -147,6 +164,8 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
     killed: dict[str, dict] = {}
     running: str | None = None  # the module of the last failed `Running` job line
     missing = False  # the last line was NO_SUCH_FILE
+    failed_jobs: set[str] = set()  # modules with a failed (`✖`) job line
+    canceled = False  # the log shows a `--fail-fast` cancellation
     for raw in lines:
         if len(located) >= MAX_FINDINGS:
             break
@@ -164,6 +183,10 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
         if JOB.match(line):
             job = RUNNING.match(line)
             running = job.group(1) if job else None
+            if failed := FAILED_JOB.match(line):
+                failed_jobs.add(failed.group(1))
+        if not canceled and CANCELED.match(line):
+            canceled = True
         if line == NO_SUCH_FILE:
             missing = True
             continue
@@ -294,12 +317,38 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
             in_targets = False
         if runner_lost is None and RUNNER_LOST.search(line):
             runner_lost = _finding("infrastructure", "", line, reason="runner_lost")
+    if canceled:
+        _drop_canceled_imports(located, fallback, failed_jobs)
     # Lake lists a killed module among its failed targets too; that entry is no source finding.
     findings = list(located.values()) or [f for f in fallback.values() if f["module"] not in killed]
     findings.extend(killed.values())
     if runner_lost is not None:
         findings.append(runner_lost)
     return findings
+
+
+def _drop_canceled_imports(located: dict[tuple, dict], fallback: dict[tuple, dict], failed_jobs: set[str]) -> None:
+    """Drop the bad imports of jobs `--fail-fast` canceled, and the targets that failed only by them."""
+    imports: dict[tuple, tuple[str, str]] = {}  # finding key -> (importer, imported module)
+    for key, finding in located.items():
+        if finding.get("reason") == "bad_import" and (target := BAD_IMPORT_TARGET.match(finding["message"])):
+            imports[key] = (finding["module"], target.group(1))
+    importers = {importer for importer, _ in imports.values()}
+    # A module failed for its own reason: a failed job with no bad import, or any other source finding.
+    broken = {m for m in failed_jobs if m not in importers}
+    broken.update(
+        f["module"] for f in located.values() if f.get("kind") == "compiler" and f.get("reason") != "bad_import"
+    )
+    while True:
+        more = {importer for importer, imported in imports.values() if imported in broken} - broken
+        if not more:
+            break
+        broken |= more
+    for key, (_, imported) in imports.items():
+        if imported not in broken:
+            del located[key]
+    for key in [k for k, f in fallback.items() if f["module"] in importers and f["module"] not in broken]:
+        del fallback[key]
 
 
 def header_style_findings(lines: Iterable[str]) -> list[dict]:
