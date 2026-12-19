@@ -751,7 +751,7 @@ def recycle(cfg, *, now=None, dry=False):
         usage = shutil.disk_usage(location)
         latched = read_json(activity_root() / f"critical-{location.stat().st_dev}.json").get("active", False)
         critical |= usage.free < headroom(usage.total, CRITICAL) or (
-            latched and usage.free < headroom(usage.total, LOW)
+            latched and usage.free < headroom(usage.total, LOW, scaled=False)
         )
     # Emergency reclamation must not depend on collector availability or its records.
     # Ordinary pressure still targets one worker and preserves young build trees.

@@ -61,9 +61,24 @@ def cap_inventory_interval():
     return min(_hours("TAUCETI_CACHE_CAP_INVENTORY_HOURS", CAP_INVENTORY_INTERVAL), inventory_interval())
 
 
-def headroom(total, fraction):
-    """Percentage thresholds on small disks, bounded free-byte reserves on fleet disks."""
+# On very large disks the collector's reserves grow with the disk, above their fixed ceilings: a
+# 60 GiB reserve on a 3.5 TiB host let free space fall below that host's 60 GiB health alarm before
+# any reclamation began (chungus2, decision 411). Disks under 1.6 TiB keep the fixed ceilings.
+LARGE_DISK_SHARE = {LOW: 0.025, TARGET: 0.03}
+
+
+def headroom(total, fraction, *, scaled=True):
+    """Percentage thresholds on small disks, bounded free-byte reserves on fleet disks.
+
+    LOW (collection starts) and TARGET (collection stops) grow on very large disks
+    (``LARGE_DISK_SHARE``). Admission's critical latch and the workers' emergency band pass
+    ``scaled=False``: they keep the fixed 20 and 40 GiB, so a large host recovers from critical
+    headroom as soon as before. So does the free-space trigger for a full inventory: on a large
+    host a walk costs tens of millions of names, and collection between full inventories
+    reuses the last one."""
     ceiling = {CRITICAL: 20, LOW: 40, TARGET: 60}[fraction] * 1024**3
+    if scaled:
+        ceiling = max(ceiling, int(total * LARGE_DISK_SHARE.get(fraction, 0)))
     return min(int(total * fraction), ceiling)
 
 
@@ -306,9 +321,9 @@ def admit(cfg):
             with contextlib.suppress(OSError, ValueError):
                 atomic_json(marker, dict(active=True))
         critical = critical or read_json(marker).get("active", False)
-        if critical and usage.free < headroom(usage.total, LOW):
+        if critical and usage.free < headroom(usage.total, LOW, scaled=False):
             raise AdmissionUnavailable(
-                f"disk headroom low: {usage.free / 1024**3:.1f} GiB free; new work retries automatically above {headroom(usage.total, LOW) / 1024**3:.1f} GiB free",
+                f"disk headroom low: {usage.free / 1024**3:.1f} GiB free; new work retries automatically above {headroom(usage.total, LOW, scaled=False) / 1024**3:.1f} GiB free",
                 state="waiting-storage",
             )
         if critical:
@@ -353,7 +368,7 @@ def _plan(record, pool, observed, now):
     totals, and a full inventory is retried only after _retry_wait."""
     from .retention import _stamp
 
-    if any(usage.free < headroom(usage.total, TARGET) for _, usage, _ in observed.values()):
+    if any(usage.free < headroom(usage.total, TARGET, scaled=False) for _, usage, _ in observed.values()):
         return "full", "free space"
     attempted = _stamp(record.get("attempted_at")) if isinstance(record, dict) else 0
     waiting = now - attempted < _retry_wait(record)
@@ -467,7 +482,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 for path, _, _ in observed.values():
                     with contextlib.suppress(OSError):
                         usage = shutil.disk_usage(path)
-                        if usage.free < headroom(usage.total, TARGET):
+                        if usage.free < headroom(usage.total, TARGET, scaled=False):
                             pressured_walk.append(path)
                             return True
                 return False
@@ -533,9 +548,10 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     pool_device = pool.stat().st_dev if owned else None
     urgent = str(pool_device) in pressured
     if owned and "shared-cache-inventory" in report.get("deferred", []):
-        # The pool's size is unknown: free space alone decides, up to the usual target.
+        # The pool's size is unknown: free space alone decides, up to the usual target (on a very
+        # large disk, up to where collection starts).
         usage = shutil.disk_usage(pool)
-        urgent = urgent or usage.free < headroom(usage.total, TARGET)
+        urgent = urgent or usage.free < max(headroom(usage.total, TARGET, scaled=False), headroom(usage.total, LOW))
     # Oldest reuse first. These are disposable entries, not source or accounting records.
     candidates = []
     for entry in (pool / "entries").glob("*") if owned else ():
@@ -595,6 +611,12 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         try:
             with expanded_cache.locked(pool, key, readonly=dry):
                 disposable_stage = entry.parent.name in ("downloads", "staging", "helpers")
+                # Hydration refreshes the reuse stamp under this key's shared lock, so it can land
+                # between the look above and this lock: decide expiry again on the stamp now held.
+                if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
+                    continue
+                if disposable_stage and now - stamp((clock, entry, key)) < 4 * 3600:
+                    continue
                 names = (
                     list(entry.rglob("*"))
                     if disposable_stage
@@ -678,6 +700,12 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 note(report, "protected", str(path))
             except FileNotFoundError:
                 continue
+    if owned and urgent and not dry:
+        # Bundle deletion may have restored the target already (or found nothing to delete):
+        # the canonical sweep then evicts only what has expired.
+        usage, cap = limits(pool)
+        if usage.free >= headroom(usage.total, TARGET) and remaining <= cap:
+            urgent = False
     if owned:
         from .canonical_store import sweep
 

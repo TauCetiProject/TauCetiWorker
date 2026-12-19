@@ -60,6 +60,7 @@ from tauceti_queue import (
     repair,
     repair_audit,
     repair_context,
+    repair_lean_budget,
     repair_publish,
     repair_sandbox,
     repair_stream,
@@ -438,7 +439,8 @@ def group_prompt(context: PromptContext, group: Group, chain: list[ChainCommit],
         "its exit status. Do not run `lake build` directly, and do not run `lake exe cache get` or `lake cache get`. "
         "The whole-library build is the worker's; do not run it here. "
         f"Shell commands have a {repair._hours_text(context.shell_limit)} limit, and if one times out, rerun the same "
-        "command in the same checkout, completed modules are kept.",
+        "command in the same checkout, completed modules are kept. "
+        + repair.command_limit_sentence(context.command_limit, f"`python3 {tools}/{repair_tools.BUILD_FILE}`"),
         "",
         repair.HARD_RULES,
         "",
@@ -812,7 +814,7 @@ def repair_groups(
         if ownership is not None and hasattr(ownership, "members"):
             repair_context.write_files(ownership, path)
         repair_tools.write_build_script(path / repair_tools.TOOLS_DIR, lock=lock)
-        from tauceti_queue.repair_task import heavy_check_priority
+        from tauceti_queue.repair_task import heavy_check_priority, whole_library_checks
 
         repair_audit.write_settings(
             path,
@@ -821,6 +823,7 @@ def repair_groups(
             lake=tuple(cfg.lake),
             policy_commit=task.extra.get("policy_commit"),
             priority=heavy_check_priority(task),
+            full=whole_library_checks(task),
         )
         group.worktree = str(path)
         return path
@@ -844,12 +847,13 @@ def repair_groups(
             "state_dir": str(group_dir),
             "result": str(result_path),
             "label": group.name,
-            "env_lake": env_lake,
+            # The task's share of the host-wide Lean job budget (``repair_lean_budget.child_env``).
+            "env_lake": repair_lean_budget.child_env(env_lake) if env_lake is not None else None,
             "providers": list(providers),
         }
         job_path = group_dir / "job.json"
         job_path.write_text(json.dumps(job, default=str))
-        env = dict(os.environ)
+        env = repair_lean_budget.child_env(dict(os.environ))
         if cfg.api_key:
             env[API_KEY_ENV] = cfg.api_key
         cancelled, returncode = run_child(
