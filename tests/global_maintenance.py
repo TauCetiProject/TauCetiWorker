@@ -494,14 +494,32 @@ class GlobalMaintenance(unittest.TestCase):
 
         prepared = Survey(worker_id="test", roadmap_only="Algebra")
         prepared._round_scope = (False, True)
-        prepared.roadmap_backpressure = True
+        prepared.count_account({"forgejo": None})
         self.opts.only = ["roadmap"]
         with (
             patch.dict(os.environ, {"TAUCETI_WORKER_FORGES": "both", "TAUCETI_NEW_PR_FORGE": "github"}),
             patch("tauceti_worker.multi_source.run_round", return_value=0) as global_round,
+            patch.object(work, "log") as logged,
         ):
             self.assertEqual(run_round(self.w, self.opts, prepared_survey=prepared), 0)
         self.assertFalse(global_round.call_args.kwargs["use_fleet_focus"])
+        logged.assert_any_call("Fleet roadmap focus: open PR count incomplete; selecting global maintenance")
+
+    def test_missing_count_and_claimed_maintenance_preserve_collision(self):
+        from tauceti_worker.survey import Candidate, Survey
+
+        prepared = Survey(worker_id="test", roadmap_only="auto")
+        prepared._round_scope = (True, False)
+        prepared.count_account({"forgejo": None})
+        prepared.needs_fix.actionable = [Candidate(10, HEAD)]
+        self.opts.only = ["fix", "roadmap"]
+        with (
+            patch.object(work, "_branch_claimed_elsewhere", return_value=True),
+            patch.object(work, "dispatch") as dispatch,
+            self.assertRaisesRegex(ClaimCollision, "open PR count is incomplete"),
+        ):
+            run_round(self.w, self.opts, prepared_survey=prepared)
+        dispatch.assert_not_called()
 
     def test_priority_labelled_reviews_come_before_all_other_pr_work(self):
         from tauceti_worker.config import NoProgress as Declined

@@ -122,6 +122,19 @@ def count_account(worker, surveyed, *, unknown=()) -> dict[str, int | None]:
     return counts
 
 
+def authoring_wait(count: int, limit: int, *, complete: bool) -> str:
+    """Why roadmap authoring waits on the account's open PRs. `count` sums the known forge counts;
+    when one is unknown (`complete` false) it proves the limit reached only if it already reaches
+    it, and otherwise it is no count to compare with the limit."""
+    if count >= limit or complete:
+        known = "" if complete else "at least "
+        return f"roadmap: {known}{count} open PRs in selected scope (>= {limit}) — backpressure, not authoring"
+    return (
+        f"roadmap: open PR count incomplete in selected scope ({count} known, limit {limit})"
+        " — backpressure, not authoring"
+    )
+
+
 def report(counts, result) -> None:
     """Publish the authoring backpressure this round enforces, for supervisors such as Fleet:
     the account's count on every project forge, and whether every count was known."""
