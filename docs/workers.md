@@ -529,10 +529,11 @@ Most preparations have nothing to expand, yet each ran `lake cache get` twice (t
 main) at about a minute of CPU each, only to rewrite mappings the host already had. A fetch's
 effect is fixed by the revision map it picks, the archives that map names and the mapping form
 Lake writes for a row. So when the map Lake would pick is already in the round's download
-directory (with `--rev`, that revision; without, the first mapped commit on the walk from HEAD,
-each commit before it answered 404 by the service, at most 4), every archive it names is on the
-host, and a real fetch for the same workspace configuration (lakefile, `lake-manifest.json`,
-`lean-toolchain`, Lake configuration and command shape) recorded its mapping form under the pool's
+directory (with `--rev`, that revision; without, HEAD, since Lake asks the service about any
+unmapped commit first), every archive it names was seeded there, every local-path dependency
+exists, and a real fetch for the same workspace configuration (lakefile, `lake-manifest.json`,
+`lean-toolchain`, `.lake/package-overrides.json`, Lake executable, `ELAN_TOOLCHAIN`, Lake
+configuration and command shape) recorded its mapping form under the pool's
 `fetch-reuse/` in the last 12 hours, preparation answers the fetch itself and Lake does not run.
 Anything else, including any error, runs Lake as before, and a real fetch re-records. Answered
 mappings enter the manifest exactly as Lake's would; a later real fetch in the same round still

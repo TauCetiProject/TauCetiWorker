@@ -201,25 +201,24 @@ class FetchReuse(unittest.TestCase):
         _, report = self.round("changed-workspace")
         self.assertEqual(report["fetch_reused"], 0)
 
-    def test_a_walk_past_unmapped_revisions_needs_each_one_unpublished(self):
+    def test_only_a_map_lake_would_take_without_asking_the_service_is_answered(self):
         download = self.root / "download"
         (download / "revisions/TauCeti").mkdir(parents=True)
         shutil.copyfile(self.service / f"{self.main}.jsonl", download / "revisions/TauCeti" / f"{self.main}.jsonl")
-        command = ["lake", "cache", "get", "--max-revs=100"]
-        asked = []
+        # HEAD (the branch) has no map here: Lake would ask the service about it first.
+        self.assertIsNone(cache._fetch_revision(["--max-revs=100"], self.repo, download))
+        self.assertEqual(cache._fetch_revision(["--rev", self.main], self.repo, download), self.main)
+        self.assertIsNone(cache._fetch_revision(["--rev", self.branch], self.repo, download))
+        shutil.copyfile(self.service / f"{self.branch}.jsonl", download / "revisions/TauCeti" / f"{self.branch}.jsonl")
+        self.assertEqual(cache._fetch_revision(["--max-revs=100"], self.repo, download), self.branch)
 
-        def unpublished(revision, toolchain):
-            asked.append((revision, toolchain))
-            return True
-
-        self.assertEqual(cache._fetch_revision(command, self.repo, download, probe=unpublished), self.main)
-        self.assertEqual(asked, [(self.branch, "leanprover/lean4:v4.37.0")])
-        self.assertIsNone(cache._fetch_revision(command, self.repo, download, probe=lambda *_: False))
-        # Lake would not walk as far as the map, so neither may the host.
-        self.assertIsNone(cache._fetch_revision(["--max-revs=1"], self.repo, download, probe=unpublished))
-        rev = ["--rev", self.main]
-        self.assertEqual(cache._fetch_revision(rev, self.repo, download, probe=None), self.main)
-        self.assertIsNone(cache._fetch_revision(["--rev", self.branch], self.repo, download, probe=None))
+    def test_a_missing_path_dependency_is_left_to_lake(self):
+        self.round("first")
+        packages = [dict(name="local", type="path", dir="../local")]
+        (self.repo / "lake-manifest.json").write_text(json.dumps(dict(version="1.1.0", packages=packages)))
+        self.assertFalse(cache._path_dependencies_present(self.repo))
+        (self.root / "local").mkdir()
+        self.assertTrue(cache._path_dependencies_present(self.repo))
 
     def test_unusual_maps_and_records_are_left_to_lake(self):
         path = self.root / "map.jsonl"
@@ -227,6 +226,9 @@ class FetchReuse(unittest.TestCase):
         self.assertIsNone(cache.read_revision_map(path))
         path.write_text('"2026-03-17"\n\n["' + SHARED + '", "' + ARCHIVES["1"] + '"]\n')
         self.assertEqual(cache.read_revision_map(path), {SHARED: ARCHIVES["1"]})
+        row = '["' + SHARED + '", "' + ARCHIVES["1"] + '"]'
+        path.write_text('"2026-03-17"\n' + row + "\r" + row + "\n")  # one line to Lake
+        self.assertIsNone(cache.read_revision_map(path))
         self.round("first")
         records = list((self.pool / "fetch-reuse").glob("*.json"))
         self.assertEqual(len(records), 2)

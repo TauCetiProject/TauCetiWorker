@@ -928,7 +928,6 @@ def drop_disagreeing_traces(checkout, ci_outputs, report, *, guard=None):
 
 
 FETCH_REUSE_SECONDS = 12 * 3600  # a recorded fetch is re-proved by a real one at least this often
-FETCH_REUSE_WALK = 4  # unpublished revisions a reused no-`--rev` fetch may confirm ahead of its map
 _FETCH = contextvars.ContextVar("expanded_cache_fetch", default=None)
 
 
@@ -944,9 +943,9 @@ class FetchReuse:
     already assume. The mapping form is recorded host-wide, per workspace configuration, from a real
     fetch's own output, and re-proved by a real fetch every `FETCH_REUSE_SECONDS`.
 
-    A fetch is answered here only when the map is already in the download directory, every revision
-    the walk passes first is answered "404" by the service (as Lake would see it), every archive the
-    map names is on the host, and a record matches. Otherwise Lake runs exactly as before. The
+    A fetch is answered here only when the map is already in the download directory (for a walk,
+    HEAD's own map: Lake would ask the service about an unmapped HEAD first), every archive the map
+    names was seeded there, every local-path dependency exists, and a record matches. Otherwise Lake runs exactly as before. The
     answered mappings stay in memory (`virtual`) and enter the manifest as if Lake had written them;
     before Lake writes into the directory itself, they are written out first, so later writes win.
     `TAUCETI_CACHE_FETCH_REUSE=0` turns this off.
@@ -1004,15 +1003,27 @@ def _fetch_key(command, cwd, env):
         skip = word == "--rev"
         shape.append("--rev=<rev>" if word.startswith("--rev=") else word)
     files = {}
-    for name in ("lakefile.toml", "lakefile.lean", "lake-manifest.json", "lean-toolchain"):
+    for name in (
+        "lakefile.toml",
+        "lakefile.lean",
+        "lake-manifest.json",
+        "lean-toolchain",
+        ".lake/package-overrides.json",
+    ):
         try:
             files[name] = hashlib.sha256((Path(cwd) / name).read_bytes()).hexdigest()
         except FileNotFoundError:
             files[name] = None
     config = env.get("LAKE_CONFIG")
     files["LAKE_CONFIG"] = hashlib.sha256(Path(config).read_bytes()).hexdigest() if config else None
+    lake = shutil.which("lake", path=env.get("PATH"))
     value = dict(
-        version=1, command=shape, files=files, view=bool(json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]")))
+        lake=os.path.realpath(lake) if lake else None,
+        elan_toolchain=env.get("ELAN_TOOLCHAIN"),
+        version=1,
+        command=shape,
+        files=files,
+        view=bool(json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))),
     )
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -1026,13 +1037,15 @@ def read_revision_map(path):
 
     Lake skips a line it cannot parse with a warning; a map like that is left to Lake."""
     rows = {}
-    with open(path) as stream:
-        header = json.loads(stream.readline() or "null")
-        if not isinstance(header, str):
-            return None
-        for line in stream:
-            if not line.strip():
-                continue
+    with open(path, encoding="utf-8", newline="") as stream:
+        text = stream.read()
+    if "\r" in text:
+        return None  # Lake splits at LF only; leave any other framing to Lake.
+    header, *lines = text.split("\n")
+    if not isinstance(json.loads(header or "null"), str):
+        return None
+    for line in lines:
+        if line.strip():
             row = json.loads(line)
             if not (
                 isinstance(row, list)
@@ -1048,52 +1061,42 @@ def read_revision_map(path):
     return rows
 
 
-def _not_published(revision, toolchain, timeout=5):
-    """True only when the service answers 404 for this revision's map, as Lake's lookup would see it."""
-    import urllib.error
-    import urllib.request
+def _fetch_revision(command, cwd, download):
+    """The revision whose map this fetch would use, when Lake would look no further than `download`.
 
-    from .build_cache_wait import revision_url
-
-    request = urllib.request.Request(revision_url(revision, toolchain), method="HEAD")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout):
-            return False
-    except urllib.error.HTTPError as error:
-        error.close()
-        return error.code == 404
-    except (urllib.error.URLError, OSError, ValueError):
-        return False
-
-
-def _fetch_revision(command, cwd, download, *, probe=_not_published):
-    """The revision whose map this fetch would use, when that map is already in `download`; else None."""
+    With `--rev`, that revision's map must be there. Without, HEAD's must: Lake asks the service
+    about each unmapped commit it walks past, and only Lake can answer that exactly as Lake would."""
     maps = download / "revisions/TauCeti"
     revision = _option(command, "--rev")
-    if revision is not None:
-        return revision if REVISION.fullmatch(revision) and (maps / f"{revision}.jsonl").is_file() else None
-    max_revs = _option(command, "--max-revs")
-    if max_revs is None or not max_revs.isdigit():
-        return None
-    count = FETCH_REUSE_WALK + 1 if max_revs == "0" else min(FETCH_REUSE_WALK + 1, int(max_revs))
-    walk = subprocess.run(
-        ["git", "rev-list", f"--max-count={count}", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=60
-    )
-    if walk.returncode != 0:
-        return None
-    revisions = walk.stdout.split()
-    index = next((i for i, revision in enumerate(revisions) if (maps / f"{revision}.jsonl").is_file()), None)
-    if index is None:
-        return None
-    revision = revisions[index]
-    if index:
-        toolchain = (Path(cwd) / "lean-toolchain").read_text().strip()
-        if not toolchain or not all(probe(earlier, toolchain) for earlier in revisions[:index]):
+    if revision is None:
+        max_revs = _option(command, "--max-revs")
+        if max_revs is None or not max_revs.isdigit():
             return None
-    return revision
+        head = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=60
+        )
+        if head.returncode != 0:
+            return None
+        revision = head.stdout.strip()
+    return revision if REVISION.fullmatch(revision) and (maps / f"{revision}.jsonl").is_file() else None
 
 
-def reuse_fetch(command, cwd, env, *, probe=_not_published):
+def _path_dependencies_present(cwd):
+    """Whether every local-path package the manifest names exists (Lake loads them before fetching)."""
+    packages = json.loads((Path(cwd) / "lake-manifest.json").read_text()).get("packages", [])
+    if not isinstance(packages, list):
+        return False
+    for package in packages:
+        if not isinstance(package, dict):
+            return False
+        if package.get("type") == "path":
+            folder = package.get("dir")
+            if not isinstance(folder, str) or not (Path(cwd) / folder).is_dir():
+                return False
+    return True
+
+
+def reuse_fetch(command, cwd, env):
     """Answer `lake cache get` (`command`, no runner prefix) from the host; the revision used, or None."""
     state = _fetch_reuse(env)
     if state is None:
@@ -1106,24 +1109,19 @@ def reuse_fetch(command, cwd, env, *, probe=_not_published):
             return None
         if not 0 <= time.time() - at < FETCH_REUSE_SECONDS:
             return None
-        revision = _fetch_revision(command, cwd, state.download, probe=probe)
+        if not _path_dependencies_present(cwd):
+            return None  # Lake would fail to load this workspace: let it say so.
+        revision = _fetch_revision(command, cwd, state.download)
         if revision is None:
             return None
         rows = read_revision_map(state.download / "revisions/TauCeti" / f"{revision}.jsonl")
         if not rows:
             return None
         artifacts = state.download / "artifacts"
-        for name in set(rows.values()):
-            if (artifacts / name).is_file():
-                continue
-            for source in (state.pool / "archives" / name, state.private / "artifacts" / name):
-                with contextlib.suppress(FileNotFoundError):
-                    if not source.is_symlink():
-                        link(source, artifacts / name)
-                        break
-            else:
-                return None  # Lake would download it: let Lake.
-    except (OSError, ValueError, Unavailable, subprocess.SubprocessError) as error:
+        # Only what seeding already put there, which Lake would also find: nothing is linked late.
+        if not all((artifacts / name).is_file() for name in set(rows.values())):
+            return None  # Lake would download (and check) an archive: let Lake.
+    except Exception as error:
         log(f"expanded cache: running Lake's fetch ({type(error).__name__}: {error})")
         return None
     for key, archive in rows.items():
@@ -1168,10 +1166,12 @@ def record_fetch(command, cwd, env):
                 return
         path = _record_path(state.pool, _fetch_key(command, cwd, env))
         known = read_json(path)
-        if known.get("template") == template and 0 <= time.time() - known.get("at", 0) < FETCH_REUSE_SECONDS / 12:
+        at = known.get("at")
+        fresh = isinstance(at, (int, float)) and 0 <= time.time() - at < FETCH_REUSE_SECONDS / 12
+        if known.get("template") == template and fresh:
             return
         atomic_json(path, dict(template=template, at=time.time(), revision=revision))
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except Exception as error:
         log(f"expanded cache: not recording this fetch for reuse ({type(error).__name__}: {error})")
 
 
