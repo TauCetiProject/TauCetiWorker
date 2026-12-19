@@ -1787,8 +1787,11 @@ def run_agent_proc(
             quota_reader.note_model_refusal(provider, launch_credential)
         return reason
 
+    from .round_phases import timed
+
     if os.environ.get("TAUCETI_STREAM"):
-        rc = run_rendered(sys.stdout)
+        with timed("agent"):
+            rc = run_rendered(sys.stdout)
         if rc != 0:
             _LAST_AGENT_FAILURE = classify_rendered_failure()
             report_failure(f"{label.removeprefix('agent-')} agent exited with status {rc}", code=rc)
@@ -1796,7 +1799,7 @@ def run_agent_proc(
     logdir.mkdir(parents=True, exist_ok=True)
     logf = logdir / f"{label}-{time.strftime('%Y%m%d-%H%M%S')}.log"
     log(f"{label}: output → {logf}  (run with --stream to watch live)")
-    with open(logf, "a", encoding="utf-8", errors="replace") as f:
+    with open(logf, "a", encoding="utf-8", errors="replace") as f, timed("agent"):
         rc = run_rendered(f)
     if rc != 0:
         log(f"{label}: exited {rc}; last lines of {logf.name}:")
@@ -1846,11 +1849,15 @@ def run_to_logfile(argv: list[str], logf: Path, label: str, *, env_overrides: di
         else:
             environment[name] = value
     env_kwargs = {"env": _without_usage_credentials(environment)}
+    from .round_phases import timed
+
+    phase = timed("review") if label.startswith("review #") else contextlib.nullcontext()
     if os.environ.get("TAUCETI_STREAM"):
-        return run_process(argv, **env_kwargs).returncode
+        with phase:
+            return run_process(argv, **env_kwargs).returncode
     logf.parent.mkdir(parents=True, exist_ok=True)
     log(f"  {label}: engine output → {logf}  (run with --stream to watch live)")
-    with open(logf, "ab") as f:
+    with open(logf, "ab") as f, phase:
         rc = run_process(argv, stdout=f, stderr=subprocess.STDOUT, **env_kwargs).returncode
     if rc != 0 and not (rc in (EX_CLAIM_COLLISION, REVIEW_HEAD_CHANGED_EXIT) and label.startswith("review #")):
         log(f"{label}: exited {rc}; last lines of {logf.name}:")
@@ -1903,9 +1910,12 @@ TAUCETI_CACHE_REVISION_URL = os.environ.get("TAUCETI_CACHE_REVISION_URL", f"http
 class BuildCacheUnavailable(NoProgress):
     """A known pre-agent outage, never chargeable to a PR's attempt budget."""
 
-    def __init__(self, message: str, *, log_file: Path | None = None):
+    def __init__(self, message: str, *, log_file: Path | None = None, timed_out: bool = False):
         super().__init__(message)
         self.log_file = log_file
+        # A preparation command hit its timeout (host contention): a deferral, recorded as
+        # no-progress. Refusals, integrity stops and broken checkouts stay failures.
+        self.timed_out = timed_out
 
 
 class AgentLaunchUnavailable(BuildCacheUnavailable):
@@ -1973,6 +1983,35 @@ def host_build_cache_context(cwd: Path, env: dict, logdir: Path, *, cache_wait: 
         env.pop(ENABLE, None)
 
 
+def _shared_mathlib_unavailable(error: Exception, logdir: Path) -> BuildCacheUnavailable:
+    """The round's deferral for a shared Mathlib outage, with its detail in shared-mathlib-prepare.log.
+
+    Mathlib extraction already appends its own output there; every other cause (a `lake env lean`
+    timeout in `signature()`, a lock wait, a refused pin) is recorded here, with whatever output a
+    timed-out command captured, so the log the failure names always exists and describes it. Only a
+    timed-out command marks the deferral `timed_out`."""
+    message = f"shared Mathlib preparation unavailable: {error}"
+    path = logdir / "shared-mathlib-prepare.log"
+    lines = [f"{datetime.now(UTC).isoformat(timespec='seconds')} {message}"]
+    cause = error.__cause__
+    timed_out = isinstance(cause, subprocess.TimeoutExpired)
+    if timed_out:
+        for name in ("stdout", "stderr"):
+            output = getattr(cause, name)
+            if isinstance(output, bytes):
+                output = output.decode(errors="replace")
+            if output:
+                lines.append(f"--- captured {name} before the timeout ---\n{output.rstrip()}")
+    try:
+        logdir.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", errors="replace") as log_file:
+            log_file.write("\n".join(lines) + "\n")
+    except OSError as write_error:
+        log(f"shared Mathlib: could not write {path}: {write_error}")
+        return BuildCacheUnavailable(message, timed_out=timed_out)
+    return BuildCacheUnavailable(message, log_file=path, timed_out=timed_out)
+
+
 @contextlib.contextmanager
 def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
     if not TAUCETI_CACHE_SERVICE:
@@ -1993,9 +2032,7 @@ def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
                 finally:
                     env.pop("TAUCETI_SHARED_MATHLIB_VIEW", None)
         except shared_mathlib.Unavailable as error:
-            raise BuildCacheUnavailable(
-                f"shared Mathlib preparation unavailable: {error}", log_file=logdir / "shared-mathlib-prepare.log"
-            ) from error
+            raise _shared_mathlib_unavailable(error, logdir) from error
         return
     with tempfile.TemporaryDirectory(prefix="tauceti-lake-config-") as tmp:
         config = Path(tmp) / "lake.toml"
@@ -2045,9 +2082,7 @@ def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
                 finally:
                     env.pop("TAUCETI_SHARED_MATHLIB_VIEW", None)
         except shared_mathlib.Unavailable as error:
-            raise BuildCacheUnavailable(
-                f"shared Mathlib preparation unavailable: {error}", log_file=logdir / "shared-mathlib-prepare.log"
-            ) from error
+            raise _shared_mathlib_unavailable(error, logdir) from error
 
 
 def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict | None:
@@ -2071,6 +2106,14 @@ def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict
 
 def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
     """Fetch and hydrate shared artifacts before either normal work or recovery verification."""
+    from .round_phases import timed
+
+    # Failed preparations count too: their time is as lost as a successful one's.
+    with timed("cache_preparation"):
+        _prepare_host_build_caches(cwd, env, logdir, report=report)
+
+
+def _prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
     from . import expanded_cache
 
     prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))
@@ -2182,14 +2225,22 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
         raise BuildCacheUnavailable(message, log_file=logf)
 
     def fetch(label: str, command: list[str]) -> str:
+        from .expanded_cache import before_fetch, measured, record_fetch, reuse_fetch
+
+        with measured(report, label.lower().replace(" ", "_") + "_fetch"):
+            reused = reuse_fetch(command, cwd, env)
+        if reused is not None:
+            with logf.open("a") as output:
+                output.write(f"{label} cache: {' '.join(command)} answered from this host (map {reused})\n")
+            log(f"host build caches: {label} cache ready (this host's map for {reused[:12]}; Lake not run)")
+            return "ready"
+        before_fetch(env)
         for attempt in range(1, 3):
             with logf.open("ab") as output:
                 offset = output.tell()
                 output.write(f"{label} cache, attempt {attempt}: {' '.join(command)}\n".encode())
                 output.flush()
                 try:
-                    from .expanded_cache import measured
-
                     with measured(report, label.lower().replace(" ", "_") + "_fetch"):
                         rc = _cache_fetch([*prefix, *command], cwd, env, output, None)
                 except (OSError, subprocess.TimeoutExpired) as e:
@@ -2199,6 +2250,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
                 output.seek(offset)
                 detail = output.read().decode(errors="replace")
             if rc == 0:
+                record_fetch(command, cwd, env)
                 log(f"host build caches: {label} cache ready")
                 return "ready"
             if attempt == 1 and re.search(r"(?i)no space left on device|disk quota exceeded|\bENOSPC\b", detail):
@@ -4097,7 +4149,10 @@ def _review_in_bubble_with(
         setup_parts.append(f"exec {inner}")
         inner = "sh -c " + shlex.quote("; ".join(setup_parts))
     # target is the PR so bubble checks it out; prompt unused by the engine.
-    return run_in_bubble(w, f"{TAUCETI}/pull/{pr}", "", opts, mounts=mounts, inner_cmd=inner, cred_model=reviewers)
+    from .round_phases import timed
+
+    with timed("review"):
+        return run_in_bubble(w, f"{TAUCETI}/pull/{pr}", "", opts, mounts=mounts, inner_cmd=inner, cred_model=reviewers)
 
 
 def _worker_iso_home(wid: str, _base: Path | None = None) -> Path:

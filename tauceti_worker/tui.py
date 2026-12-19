@@ -15,6 +15,8 @@ from .config import (
     _only_label,
     _skip_label,
     extra_roadmap_prompt,
+    goal,
+    goal_only,
     roadmap_areas,
     roadmap_only,
     roadmap_skip,
@@ -92,7 +94,10 @@ def _roadmap_note(sv: Survey, esc=lambda s: s) -> tuple[str, str]:
     if (umbrella := getattr(sv, "umbrella", None)) is not None:
         only += f" (umbrella of {len(umbrella.scope)} areas)"
     if sv.roadmap_backpressure:
-        return "⛔", f"backpressure: {sv.n_mine_open}/{sv.max_open_prs} open in scope  (only: {only}){skip_note}"
+        count = (
+            f"{sv.n_mine_open}" if getattr(sv, "open_count_complete", True) else f"{sv.n_mine_open}+? (count unknown)"
+        )
+        return "⛔", f"backpressure: {count}/{sv.max_open_prs} open in scope  (only: {only}){skip_note}"
     return "∞", f"only: {only}{skip_note}"
 
 
@@ -155,6 +160,9 @@ def render_survey(
     titles = {candidate_key(p): p.title for p in sv.open_prs}
 
     header = f"[bold]{TAUCETI}[/]   worker: {sv.worker_id}   open: {sv.status_label_line()}"
+    if not getattr(sv, "open_totals_complete", True):
+        stale = ", ".join(getattr(sv, "_stale_totals", ())) or "this source"
+        header += f" (incomplete: {stale} listing stale)"
     if account := os.environ.get("TAUCETI_GITHUB_ACCOUNT"):
         header += "\ngithub: " + escape(account)
     if getattr(sv, "source_states", None):
@@ -197,6 +205,8 @@ def launch_cmd(
     github_account: str | None = None,
     extra_roadmap_prompt: str | None = None,
     roadmap_targets: Path | None = None,
+    goal: str | None = None,
+    goal_only: bool = False,
 ) -> list[str]:
     """Build the exact `tauceti work` command a TUI action runs/spawns (also shown via 'copy command').
     `roadmap_only`/`roadmap_skip` (the raw env values for the current roadmap dials) are embedded as
@@ -224,6 +234,10 @@ def launch_cmd(
         cmd.append(f"--extra-roadmap-prompt={extra_roadmap_prompt}")  # one argument: the text may start with `-`
     if roadmap_targets is not None:
         cmd += ["--roadmap-targets", str(Path(roadmap_targets).expanduser().resolve())]
+    if goal is not None:
+        cmd += ["--goal", goal]
+        if goal_only:
+            cmd.append("--goal-only")
     return cmd
 
 
@@ -860,6 +874,8 @@ def _dashboard_app(cfg, loader=None):
                     skip,
                     extra_roadmap_prompt=guidance,
                     roadmap_targets=roadmap_targets(),
+                    goal=goal(),
+                    goal_only=goal_only(),
                 )
             )
             loop = " ".join(
@@ -873,6 +889,8 @@ def _dashboard_app(cfg, loader=None):
                     skip,
                     extra_roadmap_prompt=guidance,
                     roadmap_targets=roadmap_targets(),
+                    goal=goal(),
+                    goal_only=goal_only(),
                 )
             )
             copied = True
@@ -901,6 +919,8 @@ def _dashboard_app(cfg, loader=None):
                         github_account=os.environ.get("TAUCETI_GITHUB_ACCOUNT"),
                         extra_roadmap_prompt=guidance,
                         roadmap_targets=str(targets) if (targets := roadmap_targets()) is not None else None,
+                        goal=goal(),
+                        goal_only=goal_only(),
                     )
                     self.notify(
                         f"saved {spec.id} in {self.workers_config}\nmanager will keep it running",

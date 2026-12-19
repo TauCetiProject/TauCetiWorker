@@ -122,6 +122,7 @@ class FleetTests(unittest.TestCase):
         worker = SimpleNamespace(cfg=SimpleNamespace(wid="a"), gh=None)
         with (
             patch.object(work_units, "roadmap_areas", return_value=["Algebra", "PDE", "SymplecticGeometry"]),
+            patch.object(work_units, "roadmap_core_areas", return_value=frozenset()),
             patch.object(work_units, "roadmap_skip", return_value=["PDE"]) as skip,
             patch("tauceti_worker.fleet_capacity.roadmap_focus", return_value=["PDE", "SymplecticGeometry"]) as focus,
             patch.object(work_units.random, "choice", side_effect=lambda areas: areas[0]) as choice,
@@ -282,7 +283,8 @@ class FleetTests(unittest.TestCase):
             record.select("fix")
             record.finish(refusal)
         self.assertEqual(
-            [call.args[0] for call in emit.call_args_list], ["round_started", "round_selected", "round_waited"]
+            [call.args[0] for call in emit.call_args_list],
+            ["round_started", "round_selected", "round_waited", "phase_report"],
         )
 
     def test_claim_released_and_local_work_preserved_then_head_and_lease_rechecked(self):
