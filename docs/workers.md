@@ -32,7 +32,10 @@ account's existing manager. Its `TAUCETI_FLEET_ADMISSION_FILE` names a private,
 controller-owned version-1 JSON policy with `expires_at` and an allowed `workers`
 list. The controller refreshes it while running. Missing, malformed, expired, or
 clock-inconsistent policies prevent new rounds and paid Claude API admissions;
-an already-started agent session runs to completion. Workers report
+an already-started agent session runs to completion. A review round is checked
+only when it starts: its engine builds nothing and its reviewers have no shell,
+so its Claude calls are admitted without a further fleet check (funding checks
+still apply to each call). Workers report
 `waiting-capacity` while draining instead of being terminated. Workers without
 the environment variable behave as before.
 

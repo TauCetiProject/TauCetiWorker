@@ -526,6 +526,10 @@ time.sleep(float(os.environ.get('FAKE_POST_RESULT_DELAY', '0')))
             ("overlap-fix", ()),
         ):
             for refusal in ("capacity", "funding"):
+                if stage == "review" and refusal == "capacity":
+                    # A review meets fleet capacity only when its round and context start
+                    # (test_context_start_refuses_capacity_before_setup), never at a call.
+                    continue
                 with self.subTest(stage=stage, refusal=refusal):
                     self.budget.configure(set_grant=100)
                     for key in keys:
