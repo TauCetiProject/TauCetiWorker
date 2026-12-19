@@ -36,11 +36,14 @@ RETAIN_PUSH_REFS = 10
 # Candidate retention (`retain_candidate`) pushes past a group whose outcome is unknown. The front proxy
 # cuts a request at 60 s, and on 10 Dec 2026 (Forgejo load about 34 on 8 cores) a ten-ref push took 18 to
 # over 60 s; the cut pushes were applied anyway. Stopping at the first cut pushed one or two groups per
-# dispatch attempt, so a 76-ref candidate took five failed dispatches and 51 minutes. The continuation
-# stops after `RETAIN_PUSH_FAILURES` consecutive unknown outcomes, at a definitive refusal, or once
-# `RETAIN_CONTINUE_SECONDS` have passed since the first failure; the dispatch retry does the rest.
-RETAIN_PUSH_FAILURES = 2
-RETAIN_CONTINUE_SECONDS = 240
+# dispatch attempt, so a 76-ref candidate took five failed dispatches and 51 minutes. Stopping after two
+# consecutive cuts still left 40 to 50 PR candidates (5 or 6 groups) needing three dispatch tries and 16 to 25
+# minutes on 15 Dec 2026, because two cuts in a row are the normal case while the proxy cuts most
+# pushes. So no count of unknown outcomes stops the continuation: it stops at a definitive refusal, a
+# connection that never opened, or once `RETAIN_CONTINUE_SECONDS` have passed since the first failure, which bounds a try against a Forgejo
+# that is truly down whatever the number of groups (a push cut at 60 s fits ten groups in the budget);
+# the dispatch retry pushes whatever is still absent.
+RETAIN_CONTINUE_SECONDS = 600
 # Candidate retention reads the complete target set up to this many times after the pushes, within the
 # same budget. The ref listing took 25 to over 60 s that day; one cut listing must not discard a
 # retention whose pushes all succeeded.
@@ -362,10 +365,10 @@ class ForgejoGitSource:
     def update_refs(self, repo, updates, *, continue_past_unknown=False):
         """Create immutable retained refs in atomic groups of `RETAIN_PUSH_REFS`; an existing
         different tip is refused. A failed group leaves earlier groups in place, and a retry
-        pushes only the refs still absent. A definitive refusal always stops the pushes; with
-        `continue_past_unknown` (candidate retention) a group whose outcome is unknown does not,
-        within `RETAIN_PUSH_FAILURES` and `RETAIN_CONTINUE_SECONDS`. Success always requires the
-        complete expected ref-to-commit map."""
+        pushes only the refs still absent. A definitive refusal or a failed connection always
+        stops the pushes; with `continue_past_unknown` (candidate retention) a group whose outcome
+        is unknown does not, within `RETAIN_CONTINUE_SECONDS` of the first failure. Success always
+        requires the complete expected ref-to-commit map."""
         updates = tuple(updates)
         if not updates or len(updates) > 4096:
             raise ValueError("source retention needs bounded updates")
@@ -390,7 +393,7 @@ class ForgejoGitSource:
                 pending.append((ref, sha))
         if not pending:
             return  # every ref already names its expected commit; nothing to push or re-read
-        failed, failures, since = False, 0, None
+        failed, since = False, None
         causes = []
 
         def within_budget():
@@ -401,19 +404,18 @@ class ForgejoGitSource:
             # other source reads are not held up for the whole retention. The refs are unique to
             # their request and leased as absent, so pushing past a group whose outcome is unknown
             # is what a retry would do; the final observation settles the full set either way.
-            if since is not None and not (
-                continue_past_unknown and failures < RETAIN_PUSH_FAILURES and within_budget()
-            ):
+            if since is not None and not (continue_past_unknown and within_budget()):
                 break
             outcome, cause = self._push_group(pending[start : start + RETAIN_PUSH_REFS])
             if cause:
                 causes.append(cause)
             if outcome == "accepted":
-                failures = 0
                 continue
-            failed, failures = True, failures + 1
+            failed = True
             since = time.monotonic() if since is None else since
-            if outcome == "rejected":
+            # A refusal is definitive, and a connection that never opened sent nothing, so later
+            # groups would meet the same unreachable server.
+            if outcome == "rejected" or cause == "connect failed":
                 break
         # A lost acknowledgement or another controller creating identical refs is settled
         # only by observing the exact complete target set.
