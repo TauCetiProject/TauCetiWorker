@@ -537,10 +537,13 @@ configuration and command shape) recorded its mapping form under the pool's
 `fetch-reuse/` in the last 12 hours, preparation answers the fetch itself and Lake does not run.
 Without `--rev`, Lake asks the service about each commit above that first map, so a fix branch,
 whose own commits CI has usually not published, would always run Lake. Preparation instead asks
-the service the same question, at the revision-map URL Lake logged for this configuration (kept in
-the record): only when each of those commits (at most 32) gets a 404, which Lake reads as "no map",
-is the walk answered from the nearest mapped ancestor. Any other answer, including a published map
-or an error, runs Lake. These answers are not remembered between rounds.
+the service the same question, last and only once everything local qualifies: the same `curl`
+command Lake runs, in the checkout with the fetch's environment, at the revision-map URL Lake
+logged for this configuration (kept in the record, and used only while its toolchain scope names
+the toolchain elan selects for the checkout). Only when each of those commits (at most 32, within
+60 seconds in all) gets a 404, which Lake reads as "no map", is the walk answered from the nearest
+mapped ancestor. Any other answer, including a published map or an error, runs Lake. These
+answers are not remembered between rounds.
 Anything else, including any error, runs Lake as before, and a real fetch re-records. Answered
 mappings enter the manifest exactly as Lake's would; a later real fetch in the same round still
 writes after them. The receipt counts `fetch_reused`; `TAUCETI_CACHE_FETCH_REUSE=0` turns it off.
