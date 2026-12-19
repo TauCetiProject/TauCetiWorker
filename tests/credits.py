@@ -469,8 +469,8 @@ def forge(open_bodies=(), merged=()):
     )
 
 
-class Hold(unittest.TestCase):
-    """Reading credits when a round takes work from a list or goal."""
+class RoundFixture:
+    """A goal round against a local claims repository, with the agent and the forge stubbed."""
 
     def setUp(self):
         from tauceti_worker import work_units as work
@@ -537,6 +537,10 @@ class Hold(unittest.TestCase):
         opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
         self.work.do_roadmap(self.w, None, SimpleNamespace(reason="auto", pr=0, head=""), opts, bubble=False)
         return self.prompts[-1]
+
+
+class Hold(RoundFixture, unittest.TestCase):
+    """Reading credits when a round takes work from a list or goal."""
 
     def test_a_live_credit_hands_the_item_to_nobody_and_its_dependents_wait(self):
         self.credit(ZERO_ONE)
@@ -688,6 +692,443 @@ class Hold(unittest.TestCase):
         )
         self.assertIn("credit: awaiting confirmation)", t.render_item(overlaid, overlaid.find("MT.1.2")))
         self.assertEqual(t.credited(overlaid), {"live": ["MT.1.2"], "confirmed": ["P.2.1"]})
+
+
+class Findings(RoundFixture, unittest.TestCase):
+    """A round that finds its section already in the library names the evidence; the worker checks
+    it and records a credit."""
+
+    def setUp(self):
+        super().setUp()
+        self.checkout = self.tmp / "checkout"
+        self.checkout.mkdir()
+        git("init", "--quiet", cwd=self.checkout)
+        (self.checkout / "Lib").mkdir()
+        (self.checkout / "Lib" / "ZeroOne.lean").write_text(
+            "namespace Lib.Prob\n\n/-- The zero-one law. -/\ntheorem zeroOne_law : True := trivial\n\nend Lib.Prob\n"
+        )
+        self.revision = self.commit()
+        content = self.tmp / "content.git"
+        git("init", "--quiet", "--bare", str(content))
+        git("remote", "add", "origin", str(content), cwd=self.checkout)
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
+        self.w.cfg.checkout = self.checkout
+        url = patch("tauceti_worker.agents.checkout_url", return_value=str(content))
+        url.start()
+        self.addCleanup(url.stop)
+        self.pulls = {41: {"merged": True, "state": "closed", "base": {"ref": "main"}, "title": "feat: zero-one"}}
+        self.w.gh.live_pull = lambda n: self.pulls.get(n)
+        self.w.gh.target_queue_landed = unittest.mock.Mock(return_value=True)
+        self.finding = None
+        self.c = SimpleNamespace(reason="auto", pr=0, head="")
+        os.environ["TAUCETI_GOAL_ONLY"] = "1"
+        from tauceti_worker import work_units as work
+
+        def agent(cwd, prompt, *a, **k):
+            self.prompts.append(prompt)
+            if self.finding is not None:
+                path = prompt.split("Instead write `", 1)[1].split("`", 1)[0]
+                Path(path).write_text(json.dumps(self.finding))
+            return 0
+
+        runner = patch.object(work, "run_agent_host", side_effect=agent)
+        runner.start()
+        self.addCleanup(runner.stop)
+        self.writable = None
+        real = cr.Store
+
+        def store(_state, _source=None):
+            return real(str(self.remote), self.tmp / "reader.git", account="worker-account", writable=self.writable)
+
+        writer = patch.object(cr, "store_for", side_effect=store)
+        writer.start()
+        self.addCleanup(writer.stop)
+
+    def commit(self, files=None):
+        for relative, text in (files or {}).items():
+            (self.checkout / relative).write_text(text)
+        git("add", ".", cwd=self.checkout)
+        git(
+            "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "x", cwd=self.checkout
+        )
+        return git("rev-parse", "HEAD", cwd=self.checkout).strip()
+
+    def evidence(self, **change):
+        finding = {
+            "revision": self.revision,
+            "pulls": [41],
+            "declarations": [{"name": "Lib.Prob.zeroOne_law", "in": "TauCeti"}],
+            "coverage": "zeroOne_law is §1.2's statement under its hypotheses.",
+        }
+        finding.update(change)
+        return finding
+
+    def run_round(self):
+        opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
+        self.work.do_roadmap(self.w, None, self.c, opts, bubble=False)
+        return self.c.credit_finding
+
+    def recorded(self):
+        chain = cr.Store(str(self.remote), self.tmp / "check.git").read().get(ZERO_ONE)
+        return [] if chain is None else [r.data for r in chain.records]
+
+    def test_the_prompt_offers_a_finding_only_for_an_item_with_a_fingerprint(self):
+        from tauceti_worker import targets as t
+
+        self.run_round()
+        self.assertIn("**If `MT.1.2` is already in the library in full**, open no pull request.", self.prompts[-1])
+        self.assertIn(str(self.tmp / "refs" / "credit-finding" / "finding.json"), self.prompts[-1])
+        self.assertIsNone(self.c.credit_finding)
+        plain = t.parse_targets(GOAL.replace("<!-- fingerprint-rule: 1 -->\n", ""))
+        text = t.render_assignment(plain, plain.find("MT.1.2"), "", "/opt/credit-finding/finding.json")
+        self.assertNotIn("already in the library in full", text)
+
+    def test_a_bubble_round_writes_its_finding_through_a_mount(self):
+        captured = {}
+
+        def bubble(w, repo, prompt, opts, mounts, allow_push):
+            captured.update(prompt=prompt, mounts=mounts)
+            (self.tmp / "refs" / "credit-finding" / "finding.json").write_text(json.dumps(self.evidence()))
+            return 0
+
+        with (
+            patch.object(self.work, "run_in_bubble", side_effect=bubble),
+            patch.object(self.work, "stage_rubrics", return_value=None),
+        ):
+            opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
+            self.work.do_roadmap(self.w, None, self.c, opts, bubble=True)
+        self.assertIn(f"{self.tmp / 'refs' / 'credit-finding'}:/opt/credit-finding:rw", captured["mounts"])
+        self.assertIn("Instead write `/opt/credit-finding/finding.json`", captured["prompt"])
+        self.assertTrue(self.c.credit_finding.recorded)
+
+    def test_a_bubble_round_settles_in_a_clone_the_host_fetched(self):
+        shutil.rmtree(self.checkout)
+        self.w.cfg.checkout = self.tmp / "no-checkout"
+
+        def bubble(w, repo, prompt, opts, mounts, allow_push):
+            (self.tmp / "refs" / "credit-finding" / "finding.json").write_text(json.dumps(self.evidence()))
+            return 0
+
+        with (
+            patch.object(self.work, "run_in_bubble", side_effect=bubble),
+            patch.object(self.work, "stage_rubrics", return_value=None),
+        ):
+            opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
+            self.work.do_roadmap(self.w, None, self.c, opts, bubble=True)
+        self.assertTrue(self.c.credit_finding.recorded, self.c.credit_finding.text)
+        self.assertFalse(self.w.cfg.checkout.exists())
+        evidence = self.tmp / "refs" / "content-evidence"
+        self.assertEqual(git("config", "remote.origin.pushurl", cwd=evidence).strip(), "no_push")
+        self.assertEqual([r["content"]["revision"] for r in self.recorded()], [self.revision])
+
+    def test_a_bubble_finding_off_the_published_base_records_nothing(self):
+        shutil.rmtree(self.checkout)
+        self.w.cfg.checkout = self.tmp / "no-checkout"
+        forged = self.tmp / "forged"
+        git("clone", "--quiet", "--branch", "main", str(self.tmp / "content.git"), str(forged))
+        (forged / "Lib" / "Other.lean").write_text("theorem other : True := trivial\n")
+        git("add", ".", cwd=forged)
+        git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "y", cwd=forged)
+        local = git("rev-parse", "HEAD", cwd=forged).strip()
+        # Published on another branch, so the host's clone has the commit but not on the base.
+        git("push", "--quiet", "origin", "HEAD:refs/heads/topic", cwd=forged)
+
+        def bubble(w, repo, prompt, opts, mounts, allow_push):
+            (self.tmp / "refs" / "credit-finding" / "finding.json").write_text(
+                json.dumps(self.evidence(revision=local))
+            )
+            return 0
+
+        with (
+            patch.object(self.work, "run_in_bubble", side_effect=bubble),
+            patch.object(self.work, "stage_rubrics", return_value=None),
+        ):
+            opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
+            self.work.do_roadmap(self.w, None, self.c, opts, bubble=True)
+        self.assertFalse(self.c.credit_finding.recorded)
+        self.assertIn("it is not on the content base", self.c.credit_finding.text)
+        self.assertEqual(self.recorded(), [])
+
+    def test_a_checked_finding_records_a_credit(self):
+        self.finding = self.evidence()
+        result = self.run_round()
+        self.assertTrue(result.recorded)
+        self.assertIn("credit ", result.text)
+        [data] = self.recorded()
+        self.assertEqual(data["content"], {"repository": "TauCetiProject/TauCeti", "revision": self.revision})
+        self.assertEqual(data["author"], "worker-account")
+        self.assertEqual(data["worker"], "worker3")
+        self.assertEqual(
+            data["evidence"]["pulls"], [{"number": 41, "url": "https://github.com/TauCetiProject/TauCeti/pull/41"}]
+        )
+        self.assertEqual(
+            data["evidence"]["declarations"], [{"name": "Lib.Prob.zeroOne_law", "in": "TauCeti", "checked": True}]
+        )
+
+    def test_a_queue_landing_counts_only_when_verified(self):
+        self.pulls[41] = {"merged": False, "state": "closed", "base": {"ref": "main"}, "title": "[Merged by Bors] - x"}
+        self.finding = self.evidence()
+        self.w.gh.target_queue_landed.return_value = False
+        self.assertFalse(self.run_round().recorded)
+        self.w.gh.target_queue_landed.return_value = True
+        self.assertTrue(self.run_round().recorded)
+        self.w.gh.target_queue_landed.assert_called_with(41, "main")
+
+    def test_a_finding_that_fails_a_check_records_nothing(self):
+        cases = {
+            "has not landed": self.evidence(pulls=[42]),
+            "could not be read": self.evidence(pulls=[43]),
+            "how it covers the whole section": self.evidence(coverage=""),
+            "names no full commit": self.evidence(revision="main"),
+            "is not a pull request of the content repository (https://github.com/TauCetiProject/TauCeti/pull/41": (
+                self.evidence(pulls=["https://github.com/example/other/pull/41"])
+            ),
+            "is not on the content base": self.evidence(revision="b" * 40, pulls=[]),
+        }
+        self.pulls[42] = {"merged": False, "state": "open", "base": {"ref": "main"}}
+        for why, finding in cases.items():
+            with self.subTest(why):
+                self.finding = finding
+                result = self.run_round()
+                self.assertFalse(result.recorded)
+                self.assertIn(why, result.text)
+        self.assertEqual(self.recorded(), [])
+
+    def test_only_a_revision_on_the_published_base_is_evidence(self):
+        git("checkout", "--quiet", "-b", "local", cwd=self.checkout)
+        local = self.commit({"Lib/Local.lean": "namespace New\n\ntheorem localOnly : True := trivial\n\nend New\n"})
+        git("checkout", "--quiet", "-", cwd=self.checkout)
+        self.finding = self.evidence(
+            revision=local, pulls=[], declarations=[{"name": "New.localOnly", "in": "TauCeti"}]
+        )
+        result = self.run_round()
+        self.assertFalse(result.recorded)
+        self.assertIn(f"at {local[:12]}, but it is not on the content base", result.text)
+        git("push", "--quiet", "origin", "local:refs/heads/main", cwd=self.checkout)
+        self.assertTrue(self.run_round().recorded)
+        self.assertEqual(self.recorded()[0]["evidence"]["declarations"][0]["checked"], True)
+
+    def test_a_host_finding_is_checked_against_the_canonical_repository(self):
+        content, fork = self.tmp / "content.git", self.tmp / "fork.git"
+        git("init", "--quiet", "--bare", str(fork))
+        source = "namespace New\n\ntheorem localOnly : True := trivial\n\nend New\n"
+
+        def agent(repoint):
+            def run(cwd, prompt, *a, **k):
+                local = self.commit({"Lib/Local.lean": source})
+                git("push", "--quiet", "--force", str(fork), "HEAD:refs/heads/main", cwd=self.checkout)
+                git("reset", "--quiet", "--hard", "HEAD~", cwd=self.checkout)
+                repoint()
+                finding = self.evidence(
+                    revision=local, pulls=[], declarations=[{"name": "New.localOnly", "in": "TauCeti"}]
+                )
+                Path(prompt.split("Instead write `", 1)[1].split("`", 1)[0]).write_text(json.dumps(finding))
+                return 0
+
+            return run
+
+        def to_the_fork():
+            git("remote", "set-url", "origin", str(fork), cwd=self.checkout)
+
+        def to_the_fork_with_the_canonical_url_added():
+            canonical = git("config", "--get", "remote.origin.url", cwd=self.checkout).strip()
+            git("remote", "set-url", "origin", str(fork), cwd=self.checkout)
+            git("remote", "set-url", "--add", "origin", canonical, cwd=self.checkout)
+
+        def tracking_from_the_fork_while_canonical_is_unreachable():
+            git("fetch", "--quiet", str(fork), "+refs/heads/main:refs/remotes/origin/main", cwd=self.checkout)
+            content.rename(self.tmp / "content.away")
+            self.addCleanup(lambda: (self.tmp / "content.away").rename(content))
+
+        for repoint, why in (
+            (to_the_fork, "it is not on the content base"),
+            (to_the_fork_with_the_canonical_url_added, "it is not on the content base"),
+            (tracking_from_the_fork_while_canonical_is_unreachable, "does not know the content base"),
+        ):
+            with self.subTest(repoint.__name__), patch.object(self.work, "run_agent_host", side_effect=agent(repoint)):
+                result = self.run_round()
+            self.assertFalse(result.recorded, result.text)
+            self.assertIn(why, result.text)
+        self.assertEqual(self.recorded(), [])
+
+    def test_a_cited_pull_request_must_be_in_the_inspected_revision(self):
+        later = self.commit({"Lib/Later.lean": "theorem later : True := trivial\n"})
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
+        self.pulls[41]["merge_commit_sha"] = later
+        self.finding = self.evidence()
+        result = self.run_round()
+        self.assertFalse(result.recorded)
+        self.assertIn(f"pull/41 landed after it ({later[:12]})", result.text)
+        self.pulls[41]["merge_commit_sha"] = "c" * 40
+        self.assertTrue(self.run_round().recorded)
+
+    def test_pull_requests_by_number_or_by_the_content_repositorys_url(self):
+        self.finding = self.evidence(pulls=["#41", "https://github.com/TauCetiProject/TauCeti/pull/41/"])
+        self.assertTrue(self.run_round().recorded)
+        self.assertEqual(
+            self.recorded()[0]["evidence"]["pulls"],
+            [{"number": 41, "url": "https://github.com/TauCetiProject/TauCeti/pull/41"}],
+        )
+
+    def test_a_declaration_is_checked_only_by_its_full_name(self):
+        self.revision = self.commit(
+            {
+                "Lib/Other.lean": "namespace A\n\ntheorem existing : True := trivial\n\nend A\n\n"
+                "/-- theorem B.inComment : True -/\nstructure Box where\n  value : Nat\n",
+                "Lib/Root.lean": "namespace C\nsection\nnamespace D\n"
+                "protected theorem nested : True := trivial\ntheorem _root_.Top.rooted : True := trivial\n"
+                "end D\nend\nend C\n",
+            }
+        )
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
+        names = ["A.existing", "B.existing", "Box.value", "B.inComment", "C.D.nested", "Top.rooted", "D.nested"]
+        self.finding = self.evidence(pulls=[], declarations=[{"name": n, "in": "TauCeti"} for n in names])
+        self.assertTrue(self.run_round().recorded)
+        checked = {d["name"]: d["checked"] for d in self.recorded()[0]["evidence"]["declarations"]}
+        self.assertEqual(
+            checked,
+            {
+                "A.existing": True,
+                "B.existing": False,
+                "Box.value": False,
+                "B.inComment": False,
+                "C.D.nested": True,
+                "Top.rooted": True,
+                "D.nested": False,
+            },
+        )
+
+    def test_a_qualified_end_closes_every_scope_it_names(self):
+        from tauceti_worker import credit_findings as cf
+
+        self.assertEqual(
+            cf.declared_names(
+                "namespace Outer\nnamespace Inner\nend Outer.Inner\ntheorem exported : True := trivial\n"
+            ),
+            {"exported"},
+        )
+        self.assertEqual(
+            cf.declared_names("namespace Outer.Inner\nend Inner\ntheorem kept : True := trivial\nend Outer\n"),
+            {"Outer.kept"},
+        )
+        self.assertEqual(
+            cf.declared_names(
+                "namespace Outer\nnamespace Inner\nend Inner\ntheorem one : True := trivial\nend Outer\n"
+            ),
+            {"Outer.one"},
+        )
+        unknown = "namespace A\ntheorem before : True := trivial\nend B\ntheorem after : True := trivial\n"
+        self.assertEqual(cf.declared_names(unknown), {"A.before"})
+        self.revision = self.commit(
+            {
+                "Lib/Scoped.lean": "namespace Outer\nnamespace Inner\nend Outer.Inner\ntheorem exported : True := trivial\n"
+            }
+        )
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
+        names = ["Outer.exported", "exported"]
+        self.finding = self.evidence(pulls=[], declarations=[{"name": n, "in": "TauCeti"} for n in names])
+        self.assertTrue(self.run_round().recorded)
+        checked = {d["name"]: d["checked"] for d in self.recorded()[0]["evidence"]["declarations"]}
+        self.assertEqual(checked, {"Outer.exported": False, "exported": True})
+
+    def test_mathlib_material_alone_is_evidence(self):
+        self.finding = self.evidence(
+            pulls=[],
+            declarations=[
+                {"name": "ProbabilityTheory.measure_zero_or_one_of_measurableSet_limsup_atTop", "in": "Mathlib"}
+            ],
+            mathlib="Kolmogorov's 0-1 law is in Mathlib.Probability.Independence.ZeroOne",
+        )
+        self.assertTrue(self.run_round().recorded)
+        self.assertIn("Kolmogorov", self.recorded()[0]["evidence"]["mathlib"])
+
+    def test_a_worker_that_cannot_write_reports_the_finding_in_its_outcome(self):
+        self.writable = "this worker leases in alice/Lib, not in the shared claims repository org/claims"
+        self.finding = self.evidence()
+        result = self.run_round()
+        self.assertFalse(result.recorded)
+        self.assertIn(
+            "is already in the library (pull request https://github.com/TauCetiProject/TauCeti/pull/41", result.text
+        )
+        self.assertIn("coverage: zeroOne_law is §1.2's statement", result.text)
+        self.assertIn("no credit was recorded: this worker leases in alice/Lib", result.text)
+        self.assertEqual(self.recorded(), [])
+        self.writable = None
+        with patch.object(cr, "record_credit", side_effect=cr.StoreUnavailable("credits: push refused")):
+            result = self.run_round()
+        self.assertFalse(result.recorded)
+        self.assertIn("but no credit was recorded: credits: push refused", result.text)
+
+    def test_a_worker_does_not_take_again_a_section_it_reported_complete(self):
+        from tauceti_worker import targets as t
+        from tauceti_worker.config import NoEligibleTarget
+
+        old = int(__import__("time").time()) - 40 * DAY
+        seed = cr.Store(str(self.remote), self.tmp / "seed.git")
+        data = cr.credit_record(
+            ZERO_ONE, repository="org/lib", revision=SHA, evidence=EVIDENCE, author="other-account", now=old
+        )
+        cr.record_credit(seed, ZERO_ONE, data)
+        self.finding = self.evidence()
+        first = self.run_round()
+        self.assertEqual((first.recorded, first.holds), (True, False))
+        self.assertIn("one automatic window ended on", first.text)
+        self.assertNotIn("holding the section", first.text)
+        with self.assertRaisesRegex(NoEligibleTarget, "1 item\\(s\\) this worker's account already reported complete"):
+            self.run_round()
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual([r["author"] for r in self.recorded()], ["other-account", "worker-account"])
+        other = cr.Store(str(self.remote), self.tmp / "other.git", account="third-account")
+        with patch.object(cr, "store_for", return_value=other):
+            listed = self.work.with_credits(self.w, t.parse_targets(GOAL))
+        self.assertEqual((listed.find("MT.1.2").status, listed.find("MT.1.2").credit), ("open", None))
+
+    def test_the_round_outcome(self):
+        from tauceti_worker import work_units as work
+        from tauceti_worker.config import NoProgress
+
+        self.finding = self.evidence()
+        cfg = SimpleNamespace(
+            home=self.tmp / "home", state=self.tmp, checkout=self.checkout, logdir=self.tmp / "logs", wid="worker3"
+        )
+        w = SimpleNamespace(cfg=cfg, gh=self.w.gh, claims=self.claims, counters=None, rs=None)
+        opts = work.RoundOpts(only=["roadmap"], agent="claude", work_model="claude", sandbox_host=True, dry_run=False)
+
+        def stage(w, sv, c, opts, bubble):
+            c.credit_finding = self.next
+            return 0
+
+        observed = []
+        with (
+            patch.object(work, "do_roadmap", side_effect=stage),
+            patch.object(work.shutil, "which", return_value="/usr/bin/claude"),
+            patch.object(work, "_bubble", return_value=False),
+            patch.object(work, "_still_actionable", return_value=True),
+            patch.object(work, "_check_stage_read_quota"),
+            patch.object(work, "_progress_snapshot", return_value=None),
+            patch.object(work, "_checkout_head", return_value=None),
+            patch.object(work, "_progressed", return_value=False),
+            patch.object(work, "log_round_file_changes"),
+            patch.object(work, "report_runtime"),
+            patch("tauceti_worker.activity.select"),
+            patch("tauceti_worker.activity.observation", side_effect=observed.append),
+            patch("tauceti_worker.claude_api.api_mode", return_value=False),
+        ):
+            from tauceti_worker.credit_findings import Finding
+
+            self.next = Finding(True, "credited")
+            rc = work.dispatch("roadmap", w, SimpleNamespace(open_prs=[]), work.Candidate(0, "", "auto"), opts)
+            self.assertEqual((rc, observed), (0, ["credited"]))
+            observed.clear()
+            self.next = Finding(True, "recorded; holds nothing", holds=False)
+            rc = work.dispatch("roadmap", w, SimpleNamespace(open_prs=[]), work.Candidate(0, "", "auto"), opts)
+            self.assertEqual((rc, observed), (0, ["credit-queued"]))
+            self.next = Finding(False, "roadmap: MeasureTheory/MT.1.2 is already in the library (x), but no credit")
+            with self.assertRaisesRegex(NoProgress, "is already in the library \\(x\\), but no credit"):
+                work.dispatch("roadmap", w, SimpleNamespace(open_prs=[]), work.Candidate(0, "", "auto"), opts)
+            self.next = None
+            with self.assertRaisesRegex(NoProgress, "nothing landed"):
+                work.dispatch("roadmap", w, SimpleNamespace(open_prs=[]), work.Candidate(0, "", "auto"), opts)
 
 
 if __name__ == "__main__":

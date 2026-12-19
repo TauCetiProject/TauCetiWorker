@@ -144,7 +144,10 @@ When the list's items carry fingerprints, the round first reads the
 credit for an item's own section and fingerprint puts it in flight, so it is not
 handed out and what needs it waits; a confirmed credit makes it done, a `held:`
 item included. An expired or withdrawn credit, a later unconfirmed one, and a
-credit for another fingerprint change nothing. A credit chain whose records
+credit for another fingerprint change nothing, except that a worker is not
+handed an item its own account already credited under that fingerprint
+(`credit: this worker's account already reported it complete, awaiting
+confirmation`). A credit chain whose records
 cannot be read holds its own item, and nothing else, until it is repaired; when
 the round then finds nothing eligible and such a chain holds an item in its
 scope, or a prerequisite such an item still needs in any area, it ends as
@@ -215,6 +218,9 @@ assigned slug and area, the instruction to author that item or a prerequisite
 inside the same roadmap and nothing else, the exact marker for the pull request
 body (with `"partial":true` when the pull request lands only part of the item),
 and the area's items with their live statuses under the file's preamble.
+For an item with a fingerprint the bullet also says how to
+report the section as [already in the library](credits.md#how-a-round-records-one)
+instead of opening a pull request.
 `gh-safe-pr-create` refuses a body that does not carry the assigned item's
 marker; in a Forgejo round its `gh pr create` goes through the source-bound
 `gh`, so the check is the same on both forges.

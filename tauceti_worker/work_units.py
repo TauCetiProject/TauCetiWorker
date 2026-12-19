@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 from tauceti_tools.forge import ForgeError
 
-from . import forge_lease_backoff, peer_claims, provider_pause
+from . import credit_findings, forge_lease_backoff, peer_claims, provider_pause
 from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
@@ -2159,6 +2159,16 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     # worker pushed the branch first and safe-push declined rather than clobber, or the agent chose not
     # to act. Surface it as no-progress (so the loop backs off) but say so plainly and point at the log.
     progress = _progressed(w, c, pre) if rc == 0 and stage in PROGRESS_GUARDED else None
+    finding = getattr(c, "credit_finding", None)
+    if rc == 0 and stage == "roadmap" and finding is not None and progress is not True:
+        # A round that found its section already in the library ends with that finding, recorded
+        # as a credit or, when it could not be, as the text of its outcome.
+        if not finding.recorded:
+            raise NoProgress(finding.text)
+        from .activity import observation
+
+        observation("credited" if finding.holds else "credit-queued")
+        return rc
     if (
         rc == 0
         and (progress is True or (progress is False and stage == "bump"))
@@ -4341,6 +4351,29 @@ def _open_link(item, source) -> str | None:
     return _pull_link(source, open_pr(item, source))
 
 
+def _reported_by_this_account(store, states: dict) -> set:
+    """The pairs whose credits hold nothing now although this worker's account wrote one that was not
+    withdrawn: it found the section complete under this fingerprint already, and its credit waits for
+    a second opinion. Empty, with a log line, when the account cannot be named."""
+    from . import credits
+
+    waiting = [pair for pair, state in states.items() if state.state == "expired"]
+    if not waiting:
+        return set()
+    try:
+        me = store.account()
+    except Exception as error:  # noqa: BLE001 - the memory saves rounds; it never stops one
+        log(f"target list: cannot name this worker's credit account ({error}); sections it reported may be offered")
+        return set()
+    return {
+        pair
+        for pair in waiting
+        if any(
+            c.state in ("expired", "unconfirmed") and credits.same_account(c.author, me) for c in states[pair].credits
+        )
+    }
+
+
 def with_credits(w, listed: Targets, source=None) -> Targets:
     """`listed` with the credits for its items' sections applied (targets.overlay_credits). A list
     whose items carry no fingerprint is returned as it is, without reading the credit store. A store
@@ -4355,11 +4388,13 @@ def with_credits(w, listed: Targets, source=None) -> Targets:
         states = credits.states({pair: chain for pair, chain in store.read().items() if pair in pairs})
     except (credits.StoreUnavailable, Die) as error:
         raise NoProgress(f"roadmap: cannot read the credit store ({error})") from None
-    credited = overlay_credits(listed, states)
+    credited = overlay_credits(listed, states, _reported_by_this_account(store, states))
     for state, slugs in sorted(targets_credited(credited).items()):
-        what = {"live": "held by a credit awaiting confirmation", "confirmed": "done by a confirmed credit"}.get(
-            state, "held until its credit chain is repaired"
-        )
+        what = {
+            "live": "held by a credit awaiting confirmation",
+            "confirmed": "done by a confirmed credit",
+            "reported": "skipped: this worker's account already reported them complete",
+        }.get(state, "held until its credit chain is repaired")
         log(f"target list: {len(slugs)} item(s) {what}: {', '.join(slugs[:10])}{' …' if len(slugs) > 10 else ''}")
     for pair, state in sorted(states.items()):
         if state.state == "malformed":
@@ -4608,9 +4643,13 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     roadmap_dir_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
     roadmap_sha = roadmap_head(refs / "roadmap")
     core = core_rule(only, refs / "roadmap" / roadmap_dir_name)
+    findings = refs / "credit-finding"
+    shutil.rmtree(findings, ignore_errors=True)
     if item is not None:
+        findings.mkdir(parents=True, exist_ok=True)
+        finding = "/opt/credit-finding/" if bubble else str(findings) + "/"
         # The marker records the checkout this round's agent reads, so it is rendered only now.
-        assignment = render_assignment(live, item, roadmap_sha)
+        assignment = render_assignment(live, item, roadmap_sha, finding + credit_findings.FILE)
         os.environ["TAUCETI_TARGET_MARKER"] = "\n".join(target_markers(item, roadmap_sha))
     # Author from the contributor's OWN fork: push the new branch there and open the PR from it, so the
     # worker never needs write access to canonical (and canonical stays free of WIP branches). The agent
@@ -4685,6 +4724,8 @@ other contributors' claims, or the hard rules of the repo.
             mounts.append(f"{source_dir}:/opt/source:ro")
         if inventory_file is not None:
             mounts.append(f"{inventory_file}:/opt/source-targets.json:ro")
+        if item is not None:
+            mounts.append(f"{findings}:/opt/credit-finding:rw")
         rc = run_in_bubble(
             w,
             TAUCETI,
@@ -4718,7 +4759,13 @@ other contributors' claims, or the hard rules of the repo.
             mounts=mounts,
             allow_push=fork,  # bubble grants git fetch/push to the fork (kim-em/bubble#320)
         )
-        return _agent_never_ran("roadmap", rc)
+        rc = _agent_never_ran("roadmap", rc)
+        if rc == 0 and item is not None:
+            evidence = credit_findings.evidence_checkout(refs / "content-evidence")
+            c.credit_finding = credit_findings.settle(
+                w, item, findings / credit_findings.FILE, roadmap_sha, checkout=evidence
+            )
+        return rc
     if not prepare_checkout(w.cfg, work="roadmap", roadmap=only or None):
         raise Die("checkout failed")
     prompt = fill_prompt(
@@ -4767,7 +4814,10 @@ other contributors' claims, or the hard rules of the repo.
             rc = run_agent_host(
                 w.cfg.checkout, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg
             )
-        return _agent_never_ran("roadmap", rc)
+        rc = _agent_never_ran("roadmap", rc)
+        if rc == 0 and item is not None:
+            c.credit_finding = credit_findings.settle(w, item, findings / credit_findings.FILE, roadmap_sha)
+        return rc
     finally:
         from .self_tested_label import scoped_publications
 

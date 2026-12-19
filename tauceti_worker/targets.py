@@ -321,20 +321,26 @@ CREDIT_NOTES = {
     "live": "credit: awaiting confirmation",
     "confirmed": "credit: confirmed",
     "malformed": "credit: record unreadable, held until repaired",
+    "reported": "credit: this worker's account already reported it complete, awaiting confirmation",
 }
 
 
-def overlay_credits(targets: Targets, states: dict) -> Targets:
+def overlay_credits(targets: Targets, states: dict, reported: Iterable = ()) -> Targets:
     """The list with each item's credit applied (`states` maps a credits.Pair to its PairState). A
     confirmed credit makes the item done; a live one, or a chain that cannot be read, keeps an open
     item from being handed out without making it done, so its dependents wait (`candidates` turns a
     list that offers nothing because of an unreadable chain into a failure). An item is looked up
     by its own fingerprint and rule, so a credit for other text holds nothing, and an item without a
-    fingerprint is unchanged."""
+    fingerprint is unchanged. An open item whose pair is in `reported`, one this worker's account
+    already credited and whose credits hold nothing now, is not handed to this worker again."""
     from .credits import Pair
+
+    reported = set(reported)
 
     def apply(it: TargetItem) -> TargetItem:
         pair = Pair.of(it)
+        if pair in reported and it.status == "open":
+            return replace(it, status="inflight", credit="reported")
         state = states.get(pair) if pair is not None else None
         if state is None or state.state not in CREDIT_NOTES:
             return it
@@ -673,6 +679,9 @@ def candidates(
         why = "no open items"
     if held:
         why += f"; {held} item(s) held by a credit awaiting confirmation"
+    reported = sum(it.credit == "reported" for it in targets.items() if scoped(it.area))
+    if reported:
+        why += f"; {reported} item(s) this worker's account already reported complete"
     named = only not in ("auto", "any", "")
     if broken:
         problems = "; ".join(f"{it.area}/{it.slug}: {it.credit_problem}" for it in broken[:5])
@@ -713,10 +722,18 @@ def target_markers(item: TargetItem, roadmap_sha: str = "") -> tuple[str, str]:
     return f"<!--tauceti-target:v1 {ident}}}-->", f'<!--tauceti-target:v1 {ident},"partial":true}}-->'
 
 
-def render_assignment(targets: Targets, item: TargetItem, roadmap_sha: str = "") -> str:
-    """The bullet that opens the roadmap prompt's "Choose a target" section under a target list."""
+def render_assignment(targets: Targets, item: TargetItem, roadmap_sha: str = "", finding: str = "") -> str:
+    """The bullet that opens the roadmap prompt's "Choose a target" section under a target list.
+    `finding` is the agent's path for a finding that the item is already in the library
+    (credit_findings), offered only for an item with a fingerprint."""
     area, slug = item.area, item.slug
     marker, partial = target_markers(item, roadmap_sha)
+    if finding and item.fp is not None and item.fp_rule is not None:
+        from .credit_findings import prompt_text
+
+        finding = prompt_text(finding, slug)
+    else:
+        finding = ""
     block = [render_item(targets, it) for it in targets.areas.get(area, [])]
     if targets.preamble:
         block = [*targets.preamble.splitlines(), "", *block]
@@ -724,7 +741,7 @@ def render_assignment(targets: Targets, item: TargetItem, roadmap_sha: str = "")
     return f"""\
 - **Your target is assigned: `{slug}` in `{area}`.** This worker authors from an operator's target list: milestones on the path to one goal, with the order they depend on each other. It chose `{slug}` for this round and made the claim `author/{area}/{slug}` before starting you. This replaces your own choice of target in the bullets below; the rest of this prompt applies unchanged.
   - Author `{slug}`, or a prerequisite inside `{area}` that it cannot land without. Do not take another item of the list, and do not switch to another roadmap. If an open or merged PR already covers the target, if it appears among the claimed targets below, or if it waits on work that has not landed, stop without a PR and say which.
-  - Skip the `claim.sh acquire` step below, and use `{slug}` as the `<slug>`. The PR body carries exactly `{marker}` when the PR completes the target, and `{partial}` when it lands only a part or a prerequisite of it: a merged marker without `"partial":true` tells every worker on the list that the target is done.
+{finding}  - Skip the `claim.sh acquire` step below, and use `{slug}` as the `<slug>`. The PR body carries exactly `{marker}` when the PR completes the target, and `{partial}` when it lands only a part or a prerequisite of it: a merged marker without `"partial":true` tells every worker on the list that the target is done.
   - The list's entries for `{area}` follow, with the operator's note on the list above them when there is one. `[ ]` is open, `[~]` in flight and `[x]` landed, as of this round; `needs:` names the items an entry waits on, and one marked `[?]` is not in the list.
   ```
 {listing}

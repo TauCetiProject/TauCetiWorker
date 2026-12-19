@@ -65,6 +65,67 @@ Nothing is deleted: lease clean-up (`claim.sh gc`) removes only
 The state depends only on what the records say (pair, times, accounts), never
 on the order in which they arrived.
 
+## How a round records one
+
+When a round is assigned an item with a fingerprint, its assignment also tells
+the agent that a section already in the library in full gets no pull request:
+the agent writes a finding file instead (`finding.json` in a directory the
+worker gives it, mounted read-write in Bubble) naming the TauCeti `revision` it
+inspected, the `pulls` merged into `main`, the `declarations` with where each
+is (`TauCeti` or `Mathlib`), a `mathlib` note when that is the evidence, and
+`coverage`, which takes the section's requirements one by one. A section that
+is only partly there gets no finding.
+
+After an agent that exits normally, the worker checks the finding:
+
+- `revision` must be the content base or one of its ancestors, as the worker's
+  checkout has the base after fetching it once more from the selected content
+  repository by its URL, never through a remote the agent could have changed
+  (its `origin` is also set back to that repository, as before a round); a revision that is not, or a checkout that
+  cannot fetch the base, refuses the finding. A Bubble
+  round's content clone is the round's own and is gone when it ends, so its
+  finding is checked in a clone the host makes and fetches itself
+  (`refs/content-evidence` in the worker's state, no working tree), never in
+  the host's round checkout, which a Bubble-only worker does not have;
+- `pulls` are pull request numbers (`41` or `#41`); a URL is accepted only when
+  it is the selected content repository's own URL for that pull request, and
+  any other refuses the finding;
+- each pull request must have landed on the content base, by the checks that
+  complete a list item (merged there, or closed by the queue with a verified
+  landing), and its merge commit, when the checkout knows it, must be in
+  `revision`; one that has not landed, cannot be read, or landed after
+  `revision` refuses the finding;
+- a `TauCeti` declaration is recorded `checked: true` only when a scan of the
+  Lean files at `revision` finds a declaration line for its full name, under
+  its enclosing `namespace` blocks (a qualified `end Outer.Inner` closes both).
+  Anything else, including names Lean generates (structure fields, for
+  example), and anything after an `end` the scan cannot match to the scopes
+  open at that point, is recorded `checked: false`.
+  `Mathlib` declarations are recorded unchecked.
+
+It then writes the credit, with the worker's account as author, and reads the
+pair back. A credit that holds the section (the pair's window is open) makes
+the round a completed round with the outcome `credited`. One recorded after the
+pair's window ended holds nothing; the round's text says so, and its outcome is
+`credit-queued`: the credit waits for another account to confirm it. A finding
+that fails a check, or one this worker cannot record (it leases outside the
+shared claims repository, or the store cannot be reached), records nothing: the
+round ends as `no-progress`, and its outcome text, in the log, carries the
+finding (evidence and coverage) and why it was not recorded. Each finding also
+leaves a `credit_finding` activity receipt. A round that also opened a pull
+request keeps the outcome that pull request gives it. Checking costs one fetch
+of the content base, one pull-request read per named pull request, a local
+`git grep` per declaration, and one fetch and two reads of the credit store
+around one push.
+
+A worker does not take again a section its own account has already reported
+complete under the same fingerprint: when the pair's credits hold nothing and
+one of them, not withdrawn, was written by this worker's account, the item is
+skipped for this worker (the listing marks it, and a round that finds nothing
+else eligible says how many). The store's records are this memory; nothing is
+kept locally. Other accounts are still offered the section, and a withdrawn
+credit does not count.
+
 ## Which repository
 
 By default credits live in `TauCetiProject/tauceti-claims` on GitHub
