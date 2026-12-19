@@ -24,12 +24,15 @@ run narrower, so the host's total stays within the same budget:
   more than the cap, an equal share of what the critical one leaves, at least ``MIN_SHARE`` and at
   most the per-build cap, and its lookahead budget shrinks in proportion. A build already capped lower
   (a lookahead helper's share) is never raised.
-- Memory is watched. A boost starts only with ``BOOST_MIN_AVAILABLE`` of host memory available and
-  the cgroups' memory pressure low. While the critical prepare holds a lease, a thread samples memory
-  every ``WATCH_SECONDS``: when memory is tight (``FALLBACK_MIN_AVAILABLE``, ``FALLBACK_PRESSURE``; oomd
-  kills at 80% pressure for 30 s) or the setting is turned off, the running boosted build falls back
-  to the per-build cap at once, through its slot limit (below), and a tight sample writes
-  ``fallback.json``, which keeps every worker's builds at the per-build cap for ``FALLBACK_SECONDS``.
+- Memory is watched. A boost starts only with ``BOOST_MIN_AVAILABLE`` of host memory available, as
+  much left below the cgroups' ``memory.high`` and ``memory.max``, and the cgroups' memory pressure
+  low. While the critical prepare holds a lease, a thread samples memory every ``WATCH_SECONDS``:
+  when memory is tight (below ``FALLBACK_MIN_AVAILABLE`` available or left below a cgroup limit,
+  pressure at ``FALLBACK_SPIKE_PRESSURE``, or at ``FALLBACK_PRESSURE`` in ``FALLBACK_SAMPLES`` samples
+  in a row; oomd kills at 80% pressure for 30 s) or the setting is turned off, the running boosted
+  build falls back to the per-build cap at once, through its slot limit (below), and tight memory
+  writes ``fallback.json``, which keeps the critical prepare's later builds at the per-build cap
+  until ``FALLBACK_SECONDS`` after the last sample its watch saw at ``FALLBACK_PRESSURE`` or tight.
 - A boosted build's own Lean processes stay as today's: each gets the per-build cap as its thread
   count, and the compiler wrapper (``scripts/tauceti-lean``) holds one of the lease's slot files'
   flocks while Lean runs, taking only slots below the number in the slot directory's ``limit``. Lake
@@ -74,11 +77,18 @@ MIN_SHARE = 4
 # worker's cgroups (its unit, the repair slice and their ancestors) below this over the last minute.
 BOOST_MIN_AVAILABLE = 32 * GIB
 BOOST_MAX_PRESSURE = 10.0
-# Memory is tight below this much available, or at this "full" pressure over 10 s in any of the
-# cgroups; systemd-oomd kills a repair unit at 80% for 30 s.
+# Memory is tight below this much available, at ``FALLBACK_SPIKE_PRESSURE`` "full" pressure over 10 s in
+# any of the cgroups, or at ``FALLBACK_PRESSURE`` in ``FALLBACK_SAMPLES`` samples in a row (20 s after
+# the first); systemd-oomd kills a repair unit when the repair slice is above 80% for 30 s. On
+# tauchonki2 (6 to 10 Dec) single samples of 40.2% to 48.4% ended 12 of 39 boosts, most often the
+# task's highest pressure, while every oomd kill came after minutes of climbing pressure (avg60 above
+# 70%). Pressure on its way to 80% crosses the spike threshold, which still acts on one sample.
 FALLBACK_MIN_AVAILABLE = 8 * GIB
 FALLBACK_PRESSURE = 40.0
-FALLBACK_SECONDS = 3 * 3600
+FALLBACK_SPIKE_PRESSURE = 50.0
+FALLBACK_SAMPLES = 3
+# A fallback holds new boosts back this long after the last sample at ``FALLBACK_PRESSURE`` or tight.
+FALLBACK_SECONDS = 30 * 60
 WATCH_SECONDS = 10.0
 
 UNREAD_SAMPLES = 3
@@ -122,19 +132,50 @@ def update_settings(task, value) -> None:
         task.extra[EXTRA_KEY] = dict(value)
 
 
-def memory_sample() -> dict:
-    """Host memory available (``MemAvailable``) and the highest ``full`` memory pressure (avg10 and
-    avg60, percent) among this process's cgroup and its ancestors. A figure that cannot be read is None."""
-    sample: dict = {"available": None, "pressure10": None, "pressure60": None}
+def _limit_headroom(group: Path) -> int | None:
+    """Bytes left in one cgroup before its ``memory.high`` or ``memory.max``, clean file cache counted
+    as free; None without a finite limit or with unreadable figures."""
+    limits = []
+    for name in ("memory.high", "memory.max"):
+        with contextlib.suppress(OSError, ValueError):
+            value = (group / name).read_text().strip()
+            if value != "max":
+                limits.append(int(value))
+    if not limits:
+        return None
+    try:
+        current = int((group / "memory.current").read_text())
+    except (OSError, ValueError):
+        return None
+    reclaimable = 0
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        stats = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
+        reclaimable = max(
+            0,
+            int(stats["file"])
+            - int(stats.get("shmem", 0))
+            - int(stats.get("file_dirty", 0))
+            - int(stats.get("file_writeback", 0)),
+        )
+    return max(0, min(limits) - max(0, current - reclaimable))
+
+
+def memory_sample(proc: Path = Path("/proc"), cgroup_root: Path = Path("/sys/fs/cgroup")) -> dict:
+    """Host memory available (``MemAvailable``), the highest ``full`` memory pressure (avg10 and
+    avg60, percent) among this process's cgroup and its ancestors, and ``headroom``: the least room
+    left before any of their ``memory.high`` or ``memory.max`` (clean file cache counted as free). The
+    controller lowers the repair slice's ``memory.high`` live to what the VMs leave, which host
+    ``MemAvailable`` does not show. A figure that cannot be read, or no finite limit, is None."""
+    sample: dict = {"available": None, "pressure10": None, "pressure60": None, "headroom": None}
     with contextlib.suppress(OSError, ValueError, IndexError):
-        for line in Path("/proc/meminfo").read_text().splitlines():
+        for line in (proc / "meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):
                 sample["available"] = int(line.split()[1]) * 1024
     with contextlib.suppress(OSError, ValueError):
         relative = next(
-            (line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::")), None
+            (line[3:] for line in (proc / "self/cgroup").read_text().splitlines() if line.startswith("0::")), None
         )
-        root = Path("/sys/fs/cgroup")
+        root = cgroup_root
         group = root / (relative or "").lstrip("/") if relative is not None else None
         while group is not None and group.is_relative_to(root) and group != root:
             with contextlib.suppress(OSError, ValueError, IndexError):
@@ -144,15 +185,20 @@ def memory_sample() -> dict:
                         for key, name in (("avg10", "pressure10"), ("avg60", "pressure60")):
                             value = float(fields[key])
                             sample[name] = value if sample[name] is None else max(sample[name], value)
+            left = _limit_headroom(group)
+            if left is not None:
+                sample["headroom"] = left if sample["headroom"] is None else min(sample["headroom"], left)
             group = group.parent
     return sample
 
 
 def boost_allowed(sample: dict) -> bool:
-    """Enough memory to start a boosted build; False when a figure is missing."""
+    """Enough memory to start a boosted build; False when a figure is missing. No cgroup limit
+    (``headroom`` None) is no constraint."""
     return (
         sample.get("available") is not None
         and sample["available"] >= BOOST_MIN_AVAILABLE
+        and (sample.get("headroom") is None or sample["headroom"] >= BOOST_MIN_AVAILABLE)
         and sample.get("pressure60") is not None
         and sample["pressure60"] < BOOST_MAX_PRESSURE
         and sample.get("pressure10") is not None
@@ -161,17 +207,32 @@ def boost_allowed(sample: dict) -> bool:
 
 
 def tight(sample: dict) -> str | None:
-    """Why memory is tight, or None. A missing figure is not evidence of pressure."""
+    """Why this one sample is tight enough to fall back at once, or None. A missing figure is not
+    evidence of pressure; pressure at ``FALLBACK_PRESSURE`` counts only sustained (`pressured`)."""
     if sample.get("available") is not None and sample["available"] < FALLBACK_MIN_AVAILABLE:
         return f"{sample['available'] / GIB:.1f} GiB available (below {FALLBACK_MIN_AVAILABLE / GIB:.0f})"
-    if sample.get("pressure10") is not None and sample["pressure10"] >= FALLBACK_PRESSURE:
-        return f"memory pressure {sample['pressure10']:.1f}% over 10 s (at least {FALLBACK_PRESSURE:.0f})"
+    if sample.get("headroom") is not None and sample["headroom"] < FALLBACK_MIN_AVAILABLE:
+        return (
+            f"{sample['headroom'] / GIB:.1f} GiB left below the cgroup memory limit "
+            f"(below {FALLBACK_MIN_AVAILABLE / GIB:.0f})"
+        )
+    if sample.get("pressure10") is not None and sample["pressure10"] >= FALLBACK_SPIKE_PRESSURE:
+        return f"memory pressure {sample['pressure10']:.1f}% over 10 s (at least {FALLBACK_SPIKE_PRESSURE:.0f})"
     return None
+
+
+def pressured(sample: dict) -> bool:
+    """Pressure at ``FALLBACK_PRESSURE`` or more over 10 s: one of ``FALLBACK_SAMPLES`` in a row falls back."""
+    return sample.get("pressure10") is not None and sample["pressure10"] >= FALLBACK_PRESSURE
 
 
 def _describe(sample: dict) -> str:
     available = "unknown" if sample.get("available") is None else f"{sample['available'] / GIB:.1f} GiB"
-    return f"available {available}, pressure {sample.get('pressure10')}/{sample.get('pressure60')}"
+    headroom = "unlimited" if sample.get("headroom") is None else f"{sample['headroom'] / GIB:.1f} GiB"
+    return (
+        f"available {available}, cgroup headroom {headroom}, "
+        f"pressure {sample.get('pressure10')}/{sample.get('pressure60')}"
+    )
 
 
 def fallback_active(root: Path, now: float | None = None) -> dict | None:
@@ -362,6 +423,10 @@ class Lease:
         self.lowest_available: int | None = None
         self.highest_pressure: float | None = None
         self.unread = 0  # memory samples in a row without any figure
+        self.pressured = 0  # memory samples in a row at FALLBACK_PRESSURE or more
+        self.boosted_at: float | None = None  # when the first boost was granted (monotonic)
+        self.latch: dict | None = None  # a memory fallback's record, kept to retry a failed write
+        self.latch_written = False
         self.active = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -482,6 +547,8 @@ class Lease:
                     self.jobs = max(self.jobs, jobs)
                     try:
                         self._publish()
+                        if jobs > base and self.boosted_at is None:
+                            self.boosted_at = time.monotonic()  # the sustained-pressure window starts here
                     except OSError as error:
                         _say(f"cannot publish this task's reservation: {error}")
                         self.jobs = previous
@@ -565,45 +632,74 @@ class Lease:
         except OSError as error:
             _say(f"cannot narrow the build to {limit} Lean jobs: {error}")
 
+    def _latch(self, reason: str | None = None, sample: dict | None = None) -> None:
+        """Record the memory fallback (``FALLBACK_FILE``) until ``FALLBACK_SECONDS`` from now: the first
+        time for ``reason``, then renewed with the latest pressured ``sample``. Without a sample: write
+        the record as it stands (a retry of a failed write)."""
+        self.fallback["latch"] = True
+        if self.latch is None:
+            self.latch = {
+                "reason": reason,
+                "task_id": str(getattr(self.task, "task_id", "")),
+                "at": time.time(),
+                "until": time.time() + FALLBACK_SECONDS,
+                "sample": sample,
+            }
+        elif sample is not None:
+            self.latch.update(until=time.time() + FALLBACK_SECONDS, sample=sample)
+        try:
+            _write_json(self.root / FALLBACK_FILE, self.latch)
+            self.latch_written = True
+        except OSError as error:
+            self.latch_written = False
+            _say(f"cannot record the memory fallback for the other workers: {error}")
+
     def fall_back(self, reason: str, sample: dict, *, latch: bool = True) -> None:
-        """Narrow this task's running and later builds to the per-build cap, and with ``latch`` every
-        worker's for ``FALLBACK_SECONDS``."""
+        """Narrow this task's running and later builds to the per-build cap, and with ``latch`` the later
+        critical prepares' until ``FALLBACK_SECONDS`` after memory was last pressured (`check`)."""
         with self._lock:
             first = self.fallback is None
-            self.fallback = {"reason": reason, "at": time.time(), **{k: sample.get(k) for k in sample}}
+            self.fallback = {"reason": reason, "at": time.time(), "latch": False, **{k: sample.get(k) for k in sample}}
             self._narrow(self.base)
             if latch:
-                try:
-                    _write_json(
-                        self.root / FALLBACK_FILE,
-                        {
-                            "reason": reason,
-                            "task_id": str(getattr(self.task, "task_id", "")),
-                            "at": time.time(),
-                            "until": time.time() + FALLBACK_SECONDS,
-                            "sample": sample,
-                        },
-                    )
-                except OSError as error:
-                    _say(f"cannot record the memory fallback for the other workers: {error}")
+                self._latch(reason, sample)
         if first:
             _say(f"task {getattr(self.task, 'task_id', '?')}: back to {self.base} Lean jobs a build: {reason}")
 
     def check(self, sample: dict | None = None) -> None:
         """One watch step: fall back when memory is tight or unreadable or the setting is now off, and
         narrow to a lowered setting or budget."""
+        sampled_at = time.monotonic()
         sample = memory_sample() if sample is None else sample
         if sample.get("available") is not None:
             self.lowest_available = min(self.lowest_available or sample["available"], sample["available"])
         if sample.get("pressure10") is not None:
             self.highest_pressure = max(self.highest_pressure or 0.0, sample["pressure10"])
         self.unread = self.unread + 1 if sample.get("available") is None or sample.get("pressure10") is None else 0
+        with self._lock:
+            # Only samples taken since the first boost began count towards a streak.
+            counts = self.boosted_at is not None and sampled_at >= self.boosted_at
+            self.pressured = self.pressured + 1 if counts and pressured(sample) else 0
         if self.limit is None:
             return
-        if self.fallback is not None:
-            self._narrow(self.base)  # again, when the first write failed
-            return
         reason = tight(sample)
+        if reason is None and self.pressured >= FALLBACK_SAMPLES:
+            reason = (
+                f"memory pressure at least {FALLBACK_PRESSURE:.0f}% over 10 s in {self.pressured} samples "
+                f"in a row (now {sample['pressure10']:.1f}%)"
+            )
+        if self.fallback is not None:
+            with self._lock:
+                self._narrow(self.base)  # again, when the first write failed
+                if not self.fallback.get("latch"):
+                    if reason is not None:  # tight memory after another fallback: latch it all the same
+                        self._latch(reason, sample)
+                elif reason is not None or self.pressured:
+                    # Still pressured: the later prepares stay at the cap until it has been low a while.
+                    self._latch(sample=sample)
+                elif not self.latch_written:
+                    self._latch()
+            return
         if reason is not None:
             self.fall_back(reason, sample)
             return
@@ -615,6 +711,8 @@ class Lease:
         if critical_jobs <= base or host_jobs <= 0:
             self.fall_back("critical_lean_jobs is off", sample, latch=False)
             return
+        if self.pressured:
+            return  # a streak to confirm: no wider than now, without the host lock; the next sample decides
         with self._lock:
             try:
                 with allocation(self.root):

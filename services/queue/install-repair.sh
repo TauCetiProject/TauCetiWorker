@@ -32,11 +32,12 @@
 #                    in the controller's claims table (~/TauCetiQueue-data/queue.sqlite3, read-only)
 #                    for the TAUCETI_QUEUE_WORKER the unit's process runs as with released_at unset
 #                    (an expired claim counts until the controller releases it, since a renewal
-#                    waiting for its lock keeps it). It checks every 60s before installing
-#                    anything. Before the restart it then holds new claims (an exclusive flock on
-#                    <task root>/claim-hold.lock for as long as it runs, token in claim-hold.json),
-#                    waits for worker.json to confirm the hold and for the queue to show no claim,
-#                    restarts, and lifts the hold.
+#                    waiting for its lock keeps it). From the start it holds new claims (an
+#                    exclusive flock on <task root>/claim-hold.lock, token in claim-hold.json), so
+#                    the worker finishes its current task and takes no other; it waits for
+#                    worker.json to confirm the hold and for the queue to show no claim before
+#                    installing anything, keeps the hold through the install, checks again,
+#                    restarts, and lifts the hold. The hold ends whenever the installer exits.
 #   --idle-timeout SECONDS  give up waiting after SECONDS (default: wait for as long as it takes).
 #   --wait SECONDS   how long to wait for the restarted worker to report serving (default: 60).
 #
@@ -81,7 +82,7 @@ while [ $# -gt 0 ]; do
     --wait) WAIT="$2"; shift 2 ;;
     --when-idle) WHEN_IDLE=1; shift ;;
     --idle-timeout) IDLE_TIMEOUT="$2"; shift 2 ;;
-    -h|--help) sed -n '2,51p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,53p' "$0"; exit 0 ;;
     *) echo "install-repair.sh: unknown argument $1" >&2; exit 1 ;;
   esac
 done
@@ -136,30 +137,41 @@ if rows:
     print(f"{worker} holds " + "; ".join(f"claim {i} (task {t}, {op}, expires_at {e - now:+.0f}s)" for i, t, op, e in rows))
 PY
 }
-# --when-idle, before the restart: where the unit's running process stands on this installer's hold
-# on new claims (active_claim_hold in tauceti_queue/repair_task.py), given the hold's token. Prints
-# ready when the unit has no running process (one systemd starts meanwhile runs the installed
-# release, which honours the hold), held when the running process's worker.json reports state held
-# with the token, and legacy when that heartbeat has no claim_hold field (the worker predates holds);
-# otherwise fails, printing what the heartbeat shows.
-hold_status() {
-  local pid
-  pid="$(systemctl --user show -p MainPID --value "$UNIT")" && [ -n "$pid" ] || return 1
-  python3 - "$pid" "$1" <<'PY'
-import json, pathlib, sys
-pid, token = sys.argv[1], sys.argv[2]
-if pid == "0":
-    print("ready")
-    sys.exit(0)
+# The task root of the unit's running process, from its own environment as DEFAULT_ROOT in
+# tauceti_queue/repair_task.py computes it, given its pid; fails when it cannot be read.
+TASK_ROOT_PY='
+import pathlib, sys
 env = dict(
     entry.split("=", 1)
-    for entry in pathlib.Path(f"/proc/{pid}/environ").read_text().split("\0")
+    for entry in pathlib.Path(f"/proc/{sys.argv[1]}/environ").read_text().split("\0")
     if "=" in entry
 )
-# the worker's task root, as DEFAULT_ROOT in tauceti_queue/repair_task.py computes it
-root = env.get("TAUCETI_QUEUE_TASK_ROOT") or (
+print(env.get("TAUCETI_QUEUE_TASK_ROOT") or (
     str(pathlib.Path(env["TAUCETI_ACTIVITY_DIR"]) / "queue-repair") if env.get("TAUCETI_ACTIVITY_DIR") else ""
-) or str(pathlib.Path(env.get("HOME", str(pathlib.Path.home()))) / ".local/state/tauceti/queue-repair")
+) or str(pathlib.Path(env.get("HOME", str(pathlib.Path.home()))) / ".local/state/tauceti/queue-repair"))
+'
+# --when-idle, before installing: the task root of the unit's running process, or nothing when the
+# unit has no running process; fails when it cannot tell.
+running_root() {
+  local pid
+  pid="$(systemctl --user show -p MainPID --value "$UNIT")" && [ -n "$pid" ] || return 1
+  [ "$pid" != 0 ] || return 0
+  python3 -c "$TASK_ROOT_PY" "$pid"
+}
+# --when-idle: where the unit's running process stands on this installer's hold on new claims
+# (active_claim_hold in tauceti_queue/repair_task.py), given the hold's token. Prints ready when the
+# unit has no running process (one systemd starts meanwhile runs the installed release, which
+# honours the hold), held when the running process's worker.json reports state held with the
+# token, and legacy when that heartbeat has no claim_hold field (the worker predates holds);
+# otherwise fails, printing what the heartbeat shows.
+hold_status() {
+  local pid root
+  pid="$(systemctl --user show -p MainPID --value "$UNIT")" && [ -n "$pid" ] || return 1
+  if [ "$pid" = 0 ]; then echo ready; return 0; fi
+  root="$(python3 -c "$TASK_ROOT_PY" "$pid")" || { echo "cannot read the running process's environment"; return 1; }
+  python3 - "$pid" "$1" "$root" <<'PY'
+import json, pathlib, sys
+pid, token, root = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
     beat = json.loads((pathlib.Path(root) / "worker.json").read_text())
 except (OSError, ValueError):
@@ -179,15 +191,24 @@ PY
 }
 HOLD_FILE=""
 HOLD_TOKEN=""
+HOLD_ROOT=""
 # The hold is this process's exclusive flock on <task root>/claim-hold.lock (fd 7), with the token in
 # claim-hold.json beside it. The worker holds while the lock is taken, so the hold ends with this
 # process however it ends, and a second installer waits for the first's hold to end before placing its own.
+# The first pass places it and the release's copy, which the first pass execs, inherits fd 7 and
+# adopts it (adopt_hold), so it lasts through the handoff.
 release_hold() {
   if [ -n "$HOLD_FILE" ]; then
     rm -f "$HOLD_FILE"
     exec 7>&-
     HOLD_FILE=""
+    HOLD_ROOT=""
   fi
+}
+hold_traps() {
+  trap release_hold EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 }
 # place_hold ROOT: ask the worker running from ROOT to claim nothing more while this installer holds the lock.
 place_hold() {
@@ -202,32 +223,65 @@ place_hold() {
       exit 3
     fi
   fi
+  HOLD_ROOT="$1"
   HOLD_FILE="$1/claim-hold.json"
   HOLD_TOKEN="install-repair-$$-$(date +%s)-$RANDOM"
-  trap release_hold EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  hold_traps
   printf '{"pid": %d, "token": "%s", "unit": "%s", "at": %d}\n' "$$" "$HOLD_TOKEN" "$UNIT" "$(date +%s)" > "$HOLD_FILE.tmp.$$"
   mv "$HOLD_FILE.tmp.$$" "$HOLD_FILE"
   log "holding new claims for $UNIT ($lock, token $HOLD_TOKEN)"
 }
+# adopt_hold: in the release's copy, take over the hold the first pass placed (passed in
+# TAUCETI_INSTALL_HOLD_ROOT and TAUCETI_INSTALL_HOLD_TOKEN, with the lock on the inherited fd 7).
+adopt_hold() {
+  local root="${TAUCETI_INSTALL_HOLD_ROOT:-}" token="${TAUCETI_INSTALL_HOLD_TOKEN:-}"
+  unset TAUCETI_INSTALL_HOLD_ROOT TAUCETI_INSTALL_HOLD_TOKEN
+  [ -n "$root" ] && [ -n "$token" ] || return 0
+  if ! { true >&7; } 2>/dev/null; then
+    log "the hold on new claims for $UNIT did not survive the handoff; placing it again"
+    return 0
+  fi
+  HOLD_ROOT="$root"
+  HOLD_FILE="$root/claim-hold.json"
+  HOLD_TOKEN="$token"
+  hold_traps
+  log "keeping the hold on new claims for $UNIT (token $HOLD_TOKEN)"
+}
+# log_wait KIND MESSAGE: log MESSAGE while waiting, but no more than once per $IDLE_POLL seconds
+# unless KIND changes, since the wait polls every few seconds and may last hours.
+WAIT_KIND=""
+WAIT_LOGGED=0
+log_wait() {
+  local now
+  now=$(date +%s)
+  if [ "$1" != "$WAIT_KIND" ] || [ $(( now - WAIT_LOGGED )) -ge "$IDLE_POLL" ]; then
+    log "$2"
+    WAIT_KIND="$1"
+    WAIT_LOGGED=$now
+  fi
+}
 # wait_until_idle [ROOT]: return once the queue shows no unreleased claim for the running worker. With
-# ROOT, the task root of the release being installed, it first holds new claims (place_hold) and also
-# waits for the running worker to confirm the hold (worker.json), so no claim can start between the
-# last check and the restart. A worker that predates holds cannot confirm one; it is restarted on the
+# ROOT, the task root of the worker, it first holds new claims there (place_hold, unless this
+# installer already holds them there) and also waits for the running worker to confirm the hold
+# (worker.json), so the worker takes no new claim while it waits and none can start between the last
+# check and the restart. A worker that predates holds cannot confirm one; it is restarted on the
 # queue check alone, with a warning. Never returns early on anything it cannot read; exits 3 after
 # --idle-timeout (the hold ends on exit, and the worker resumes claiming).
 wait_until_idle() {
   local claims deadline="" left ack poll="$IDLE_POLL"
   [ -z "$IDLE_TIMEOUT" ] || deadline=$(( $(date +%s) + IDLE_TIMEOUT ))
   if [ -n "${1:-}" ]; then
-    place_hold "$1"
+    if [ -n "$HOLD_FILE" ] && [ "$HOLD_ROOT" != "$1" ]; then
+      log "$UNIT's task root is now $1, not $HOLD_ROOT; moving the hold"
+      release_hold
+    fi
+    [ -n "$HOLD_FILE" ] || place_hold "$1"
     poll="$HOLD_POLL"  # the worker answers within its own poll interval
   fi
   while :; do
     ack=""
     if [ -n "$HOLD_FILE" ] && ! ack="$(hold_status "$HOLD_TOKEN")"; then
-      log "waiting before restarting $UNIT: it has not confirmed the hold yet (${ack:-cannot read its state})"
+      log_wait ack "waiting before restarting $UNIT: it has not confirmed the hold yet (${ack:-cannot read its state})"
     elif claims="$(live_claims)"; then
       if [ -z "$claims" ]; then
         if [ "$ack" = legacy ]; then
@@ -240,9 +294,9 @@ wait_until_idle() {
         esac
         return 0
       fi
-      log "waiting before restarting $UNIT: $claims"
+      log_wait claims "waiting before restarting $UNIT: $claims"
     else
-      log "cannot read $UNIT's claims from $QUEUE_DB; treating it as busy"
+      log_wait unreadable "cannot read $UNIT's claims from $QUEUE_DB; treating it as busy"
     fi
     if [ -n "$deadline" ]; then
       left=$(( deadline - $(date +%s) ))
@@ -286,12 +340,26 @@ if [ -z "${TAUCETI_QUEUE_RELEASE:-}" ]; then
   command -v uv >/dev/null || die "uv is required (https://docs.astral.sh/uv/)"
   command -v systemctl >/dev/null || die "systemd user services are required"
   # Wait before choosing the revision, so a long wait installs origin/main as it is when it ends.
-  if [ "$WHEN_IDLE" = 1 ]; then wait_until_idle; fi
+  # Hold new claims on the running worker's task root from the start, so that it takes no other
+  # task once the current one ends and the wait cannot miss a gap between two claims. Without a
+  # running process (or when its root cannot be read) there is nothing to hold yet; the release's
+  # copy places the hold before the restart.
+  if [ "$WHEN_IDLE" = 1 ]; then
+    hold_root="$(running_root)" || hold_root=""
+    wait_until_idle "$hold_root"
+    if [ -n "$HOLD_FILE" ]; then
+      # The exec keeps fd 7, and so the lock; the release's copy adopts it.
+      export TAUCETI_INSTALL_HOLD_ROOT="$HOLD_ROOT" TAUCETI_INSTALL_HOLD_TOKEN="$HOLD_TOKEN"
+    fi
+  fi
   RELEASE_UNIT="$UNIT" release_handoff "$CHECKOUT" "$REVISION" "$RELEASE_ARG" "$0" "${ARGS[@]}"
 fi
+if [ "$WHEN_IDLE" = 1 ]; then adopt_hold; fi
 release_enter "$0"
-# TauCetiTools follows its main branch; a new release takes its current commit.
-release_build "$RELEASE" "$target" --upgrade-package tauceti-tools
+# TauCetiTools follows its main branch; a new release takes its current commit. The build, the
+# clone and the host checks run without the hold's lock (fd 7), so nothing they leave running can
+# keep the hold after this installer exits.
+release_build "$RELEASE" "$target" --upgrade-package tauceti-tools 7>&-
 
 # --- configuration --------------------------------------------------------------------------------
 mkdir -p "$CONFIG_DIR" && chmod 0700 "$CONFIG_DIR"
@@ -329,14 +397,14 @@ repository="${TAUCETI_QUEUE_REPOSITORY:-TauCetiProject/TauCeti}"
 if [ ! -e "$TAUCETI_QUEUE_CLONE/.git" ]; then
   log "cloning https://github.com/$repository.git into $TAUCETI_QUEUE_CLONE"
   mkdir -p "$(dirname "$TAUCETI_QUEUE_CLONE")"
-  git clone --quiet "https://github.com/$repository.git" "$TAUCETI_QUEUE_CLONE"
+  git clone --quiet "https://github.com/$repository.git" "$TAUCETI_QUEUE_CLONE" 7>&-
 else
   log "content clone present at $TAUCETI_QUEUE_CLONE"
 fi
 
 # --- host checks ----------------------------------------------------------------------------------
 log "running the worker's host checks"
-if ! uv run python -m tauceti_queue.repair_task --check; then
+if ! uv run python -m tauceti_queue.repair_task --check 7>&-; then
   die "host checks failed; fix the FAIL lines above (docs/queue/operations.md, \"Repair worker\") and rerun"
 fi
 
@@ -354,9 +422,10 @@ fragment="$(systemctl --user show -p FragmentPath --value "$UNIT")"
 systemctl --user reenable --quiet "$UNIT"
 
 if [ "$RESTART" = 1 ]; then
-  # The wait above ended before the build and the host checks. Now hold new claims, wait for the
-  # worker to confirm the hold and for the queue to show it holding no claim, and restart; the hold
-  # is lifted once the new process runs (it reads the same file, so it claims nothing before that).
+  # The wait above ended before the build and the host checks, and its hold lasts until here.
+  # Now check again that the worker confirms the hold (placing it if the first pass could not)
+  # and that the queue shows it holding no claim, and restart; the hold is lifted once the new
+  # process runs (it reads the same file, so it claims nothing before that).
   # The unit file names the release now, so the release lock is not needed to keep it from
   # collection, and is given up so that a long wait does not hold up other installs' collection.
   if [ "$WHEN_IDLE" = 1 ]; then

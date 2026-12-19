@@ -155,6 +155,8 @@ its source (`default`, `file`, `env:VARIABLE`, `hostname`) and the problems that
 | `admission_lean_root` | `TauCeti` | trusted project root, converted to the allowed Lean path prefix |
 | `admission_rubrics` | the ten standard rubrics | required review rubrics, comma separated; trusted service configuration. A rubric the pinned review policy is phasing in (`PHASED_RUBRICS`) is also required, of PRs above its cutoff for their source repository: GitHub and Forgejo number their PRs separately, so each has its own |
 | `admission_extra_files` | empty | extra allowed repository paths, comma separated, beyond the configured root file, Lake pins and bibliography |
+| `admission_signers` | `@TauCetiProject/reviewers since 2026-12-17T17:00:00Z` | whose GitHub scoreboards count: an `@org/team` (the queue App needs organization Members: read) or a comma-separated login list, either optionally followed by `since <instant>` (ISO-8601 with its offset): a scoreboard last edited before that instant counts whoever posted it. The review Apps always sign. Before the instant a failed listing blocks nothing: every board counts whoever posted it, as it would under any listing, so PRs are approved and join batches as without signers, and `/status` alerts `scoreboard signers ... not listed (approvals proceed until the rule begins ...)` with the cause (`signers.fallback` is true in the poll summary). From the instant on a failed listing leaves PRs pending; once the last listing is an hour old, approved PRs that are still waiting join no batch until the team is listed again, and none is withdrawn, and the alert says every PR waits. When the listing changes, every PR is evaluated again, waiting approvals first, and an approval joins no batch until it has been evaluated under the new listing |
+| `forgejo_admission_signers` | `@TauCetiProject/reviewers since 2026-12-17T17:00:00Z` | the same for Forgejo scoreboards, as a Forgejo team (the queue's Forgejo source account must be allowed to list its members, as an owner of the organization or a member of the team, needs no site-administrator rights and is never counted as a signer; its token needs `read:organization`; see [mixed sources](mixed-sources.md)) and with the same optional `since` clause; `forgejo_team_sync --github-team` keeps it equal to the GitHub team |
 | `bump_push_logins` | empty | GitHub logins whose Mathlib bump repairs `POST /bump-push` pushes with the App, comma separated; empty turns the route off ([bump-push.md](bump-push.md)) |
 | `[settings] insertion_age_window` | `16` | initial runtime control (plan, "Runtime controls") |
 | `[settings] repair_concurrency` | `1` | initial runtime control |
@@ -855,21 +857,26 @@ waits while `claims` has a row for the running worker with `released_at` unset. 
 counts until the controller releases it (on its next tick), because a renewal waiting for the
 controller's lock keeps it. The worker's name (for example `repair-2@tauchonki2`) is the `TAUCETI_QUEUE_WORKER` of the
 unit's running process, read from its environment, so an environment file edited since the worker
-started does not misname it; a unit with no running process has nothing to wait for. It prints the
-claims it is waiting for, checks every 60 seconds, and waits for as long as it takes unless
-`--idle-timeout SECONDS` is given, after which it exits 3 without restarting. Anything it cannot read
-counts as busy. It waits before choosing the revision, so a long wait installs origin/main as it is
-when the wait ends. Right before the restart, without holding the releases lock, it holds new
-claims: it takes an exclusive flock on `<task root>/claim-hold.lock` (a second installer for the
-same unit waits for it) and writes a token to `claim-hold.json`. The worker probes that lock in its
-serve loop immediately before every claim; while it is taken the worker claims nothing and
-`worker.json` reports state `held` with the token in `hold`. The installer restarts only once the
-running process's `worker.json` echoes its token and the queue shows no claim, so a claim made just
-before the hold landed is waited for rather than cut off, and none can start after. A unit with no
-running process needs no confirmation: a process systemd starts meanwhile runs the installed
-release and finds the hold. The hold is lifted right after the restart and ends with the
-installer's process however it exits (including `--idle-timeout`), so a killed installer leaves
-none behind. One case stays outside it: a claim request that timed out on the worker's side but
+started does not misname it; a unit with no running process has nothing to wait for. Before
+installing anything it holds new claims on the running worker's task root: it takes an exclusive
+flock on `<task root>/claim-hold.lock` (a second installer for the same unit waits for it) and
+writes a token to `claim-hold.json`. The worker probes that lock in its serve loop immediately
+before every claim; while it is taken the worker claims nothing and `worker.json` reports state
+`held` with the token in `hold`. So a worker busy with a task finishes it and takes no other, and
+the next task goes to another worker; without the hold a worker running back-to-back prepares could
+claim the next one between two checks and never be seen idle. The installer waits until the running
+process's `worker.json` echoes its token and the queue shows no claim, so a claim made just before
+the hold landed is waited for rather than cut off. It prints what it is waiting for (at most once a
+minute while nothing changes) and waits for as long as it takes unless `--idle-timeout SECONDS` is
+given, after which it exits 3 without restarting. Anything it cannot read counts as busy. It waits
+before choosing the revision, so a long wait installs origin/main as it is when the wait ends. The
+hold lasts through the handoff (the release's copy inherits the lock and adopts the token) and the
+build and host checks; right before the restart, without holding the releases lock, it checks the
+confirmation and the queue again, placing the hold there if the first pass had no running process
+to hold (a process systemd starts meanwhile runs the installed release and finds the hold, so a
+unit with no running process needs no confirmation) or moving it if the environment file names
+another task root. The hold is lifted right after the restart and ends with the installer's process
+however it exits (including `--idle-timeout`), so a killed installer leaves none behind. One case stays outside it: a claim request that timed out on the worker's side but
 that the controller commits later is a claim no process is running, so the restart cuts off no
 work; the new process releases it (`release_stale_claims`) or it expires. A worker whose
 `worker.json` has no `claim_hold` field predates holds: the installer warns and falls back to the
@@ -1038,7 +1045,9 @@ repository-admin permission on `TauCetiProject/TauCeti` with the same predicate 
 is persisted in the store, and appears in `status.settings` immediately. Every key of the controller's
 `DEFAULT_SETTINGS` can be set, and the value is parsed by the type of its initial value (below);
 anything else is rejected before the request is sent. `/admin/settings` itself takes one JSON object
-of keys to values, refuses the whole request when any key is unknown, and checks each value's type.
+of keys to values, refuses the whole request when any key is unknown, and checks each value's type;
+a retired key (`base_cache_recheck_seconds`, `base_cache_alert_seconds`) is accepted and ignored,
+by `settings set` too.
 `--url` points the command at the public endpoint when run from another machine. What each setting
 means is in the settings table of [controller.md](controller.md); `insertion_probe_budget_seconds` and
 `outbox_drain_budget_seconds` bound one pass's insertion probes and outbox pushes in wall-clock seconds
@@ -1053,6 +1062,11 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `stall_interval_seconds` | `900` | integer, at least 1 |
 | `critical_lean_jobs` | `32` | integer, at least 0; at most 16 (the per-build cap) turns the host-wide Lean job budget off (Repair workers below) |
 | `repair_lean_job_budget` | `48` | integer, at least 0; 0 turns the host-wide Lean job budget off |
+| `prepare_whole_library_checks` | `false` | `true` or `false`; false: a prepare's worker checks leave the audit's import and axiom scan to CI (decision 395 C); the whole-library lint always runs |
+| `module_time_new_limit_seconds` | `300` | integer, at least 0; a prepare removes a member that adds a module slower than this, alone (decision 395 B); 0 turns the rule off |
+| `module_time_slowdown_percent` | `150` | integer, at least 0; a prepare removes a member that makes a module it changes slower than this percentage of its earlier time and by more than `module_time_slowdown_seconds`; 0 turns the rule off |
+| `module_time_slowdown_seconds` | `60` | integer, at least 0 |
+| `module_time_queue_factor_percent` | `150` | integer, at least 0; how much slower a module builds in a typical prepare than alone (measured 1.54 times, 16 Dec 2026); the prepare's times are divided by it to pick the modules measured alone; 100 or 0 takes them as they are |
 | `publication_enabled` | `false` | `true` or `false` |
 | `claim_ttl_seconds` | `900` | integer, at least 0 |
 | `dispatch_timeout_seconds` | `600` | integer, at least 0 |
@@ -1091,6 +1105,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `early_staging_enabled` | `false` | `true` or `false` |
 | `early_staging_infrastructure_retries` | `1` | non-negative integer |
 | `attested_landing_enabled` | `false` | `true` or `false` |
+| `base_cache_endpoint` | `https://cache.taucetiproject.org/revisions` | text; empty skips the published-base lookup, whose only effect is the `dispatch-unpublished-base` journal entry: a head on a base with no published Lake map is dispatched at once, its staging building what it cannot restore ([controller.md](controller.md), CI section; decision 425) |
 | `withdraw_emptied_at_adoption` | `true` | `true` or `false` ([reject-empty-commits.md](reject-empty-commits.md)) |
 | `infrastructure_failure_limit` | `5` | integer, at least 0; 0 disables the automatic backoff ([escalation.md](escalation.md)) |
 | `automatic_retry_seconds` | `1800` | integer, at least 0; below 60 counts as 60 |
@@ -1464,7 +1479,7 @@ to 15 minutes for the answer, since the controller answers only once it holds it
 recording a large batch's landing can keep for minutes; if the answer is lost anyway, the request
 may still have been applied, so check `status`. Use this, not an admin
 merge: an admin merge supersedes the running head's CI and leaves `main` on a revision only `ci.yml`
-publishes, while the emergency lane lands the PR through the queue, as the next head in a batch of
+publishes (a change to a Lake build input then makes the next head's staging build cold), while the emergency lane lands the PR through the queue, as the next head in a batch of
 its own, on a pass of its own staging run, with its Lake cache published. With `emergency_evict` off
 the emergency batch waits for the running head to land. With it on (`uv run tauceti-queue settings
 set emergency_evict true`), the emergency batch takes the head at once unless the running head is about

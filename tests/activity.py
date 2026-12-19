@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -391,6 +393,146 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(s["interrupted_unfinished"], 1)
         self.assertEqual(s["running"], 0)
 
+    def test_a_target_list_with_no_eligible_item_has_its_own_outcome(self):
+        from tauceti_worker.config import NoEligibleTarget, NoProgress, SourceUnavailable
+
+        rounds = {}
+        for name, exc in (
+            ("none", NoEligibleTarget("the target list offers nothing to author")),
+            ("plain", NoProgress("none of the 8 eligible target(s) tried this round can be taken")),
+            ("read", SourceUnavailable("open pull requests are unavailable")),
+        ):
+            r = a.Round("worker")
+            r.select("roadmap")
+            r.finish(exc)
+            rounds[name] = r.id
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            outcome = {
+                name: db.execute("SELECT outcome FROM rounds WHERE id=?", (rid,)).fetchone()[0]
+                for name, rid in rounds.items()
+            }
+        self.assertEqual(outcome, {"none": "no-eligible-target", "plain": "no-progress", "read": "failed"})
+
+    def test_a_pre_agent_preparation_timeout_is_no_progress(self):
+        # tauchonki, 15 Dec: shared Mathlib's `lake env lean --version` timed out before any agent
+        # started. Other preparation outages (a refused view, a broken checkout) stay failures.
+        from tauceti_worker.agents import BuildCacheUnavailable
+        from tauceti_worker.round_storage import SharedViewMismatch
+
+        rounds = {}
+        for name, exc in (
+            (
+                "timeout",
+                BuildCacheUnavailable(
+                    "shared Mathlib preparation unavailable: Command ['lake', 'env', 'lean', '--version']"
+                    " timed out after 120 seconds",
+                    timed_out=True,
+                ),
+            ),
+            ("refused", BuildCacheUnavailable("shared Mathlib preparation unavailable: Lean toolchain is unavailable")),
+            ("view", SharedViewMismatch("shared Mathlib view changed")),
+            ("crash", RuntimeError("agent session crashed")),
+            ("unrelated", type("Unrelated", (Exception,), {"timed_out": True})("an unrelated timeout")),
+        ):
+            r = a.Round("worker")
+            r.select("fix")
+            r.finish(exc)
+            rounds[name] = r.id
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            outcome = {
+                name: db.execute("SELECT outcome FROM rounds WHERE id=?", (rid,)).fetchone()[0]
+                for name, rid in rounds.items()
+            }
+        self.assertEqual(
+            outcome,
+            {"timeout": "no-progress", "refused": "failed", "view": "failed", "crash": "failed", "unrelated": "failed"},
+        )
+
+    def test_round_metrics_record_phases_from_every_process_and_resources_in_either_order(self):
+        from tauceti_worker import round_phases
+        from tauceti_worker.config import ClaimCollision
+
+        r = a.Round("worker")
+        journal = os.environ[round_phases.ENV]
+        r.select("fix")
+        round_phases.record("cache_preparation", 240.5)
+        round_phases.record("agent", 1800)
+        # A child process of the round (an agent's `gh` against Forgejo) writes to the same journal.
+        child = (
+            "import sys; sys.path.insert(0, sys.argv[1]); from tauceti_worker import round_phases as p;"
+            " p.record('forgejo', 12.25); p.record('forgejo', 0.75); p.record('unknown', 9)"
+        )
+        subprocess.run([sys.executable, "-c", child, str(Path(__file__).resolve().parent.parent)], check=True)
+        with round_phases.timed("verify"):
+            pass
+        # The resource sampler finishes after the round, so its receipt may be ingested first.
+        a.emit(
+            "resource_report",
+            key=r.id + ":resources",
+            round_id=r.id,
+            wall_seconds=2400.0,
+            cpu_seconds=900.5,
+            max_rss_bytes=2**30,
+        )
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+        r.finish()
+        self.assertNotIn(round_phases.ENV, os.environ)
+        self.assertFalse(Path(journal).exists())
+        waited = a.Round("worker")
+        waited.select("review")
+        waited.finish(ClaimCollision("peer owns this PR"))
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            row = dict(db.execute("SELECT * FROM round_metrics WHERE round_id=?", (r.id,)).fetchone())
+            wait = dict(db.execute("SELECT * FROM round_metrics WHERE round_id=?", (waited.id,)).fetchone())
+        self.assertEqual((row["cpu"], row["max_rss"]), (900.5, 2**30))
+        self.assertEqual(
+            (row["cache_preparation"], row["agent"], row["forgejo"], row["review"], row["github"]),
+            (240.5, 1800.0, 13.0, None, None),
+        )
+        self.assertGreaterEqual(row["verify"], 0)
+        self.assertLess(row["wall"], 60)  # The round's own clock wins over the sampler's.
+        self.assertIsNotNone(row["selection"])
+        self.assertEqual(
+            json.loads(row["phase_counts"]), {"agent": 1, "cache_preparation": 1, "forgejo": 2, "verify": 1}
+        )
+        self.assertEqual((wait["cpu"], wait["selection"] is not None), (None, True))
+        with contextlib.closing(a._connect()) as db:
+            outcomes = dict(
+                db.execute(
+                    "SELECT m.round_id, r.kind || ':' || r.outcome FROM round_metrics m JOIN rounds r ON r.id=m.round_id"
+                )
+            )
+        self.assertEqual(outcomes, {r.id: "fix:completed", waited.id: "review:waiting"})
+        # Phase receipts are not round lifecycle receipts.
+        with contextlib.closing(a._connect()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM rounds").fetchone()[0], 2)
+
+    def test_round_phase_recording_never_raises(self):
+        from tauceti_worker import round_phases
+
+        with patch.dict(os.environ, {round_phases.ENV: self.tmp.name + "/missing/dir/round.jsonl"}):
+            round_phases.record("agent", 5)
+            with round_phases.timed("agent"):
+                pass
+        self.assertEqual(round_phases.collect(Path(self.tmp.name) / "absent.jsonl"), dict(seconds={}, counts={}))
+        # A fresh activity root stays private when the round creates it for its journal.
+        with patch.dict(os.environ, {"TAUCETI_ACTIVITY_DIR": self.tmp.name + "/fresh/activity"}):
+            a.Round("worker").finish()
+            self.assertEqual(Path(self.tmp.name + "/fresh/activity").stat().st_mode & 0o777, 0o700)
+        # A killed round never collects its journal; preparation removes it once it is days old.
+        stale, live = a.root() / "phases" / "killed.jsonl", a.root() / "phases" / "running.jsonl"
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        for path in (stale, live):
+            round_phases.record("agent", 1, path)
+        os.utime(stale, (time.time() - 3 * 86400,) * 2)
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+        self.assertEqual((stale.exists(), live.exists()), (False, True))
+
     def test_live_round_kind_follows_its_latest_selection(self):
         def kind(rid):
             with contextlib.closing(a._connect()) as db, db:
@@ -665,6 +807,61 @@ class ActivityTests(unittest.TestCase):
                 self.assertEqual([p for p in requests if p.startswith("/pulls/")], [])
                 self.assertIn("since=", requests[0])
 
+    def test_an_interrupted_forgejo_backfill_resumes_at_its_page(self):
+        from tauceti_worker import activity_forgejo
+
+        machine = "11e2756f00000000"
+        config = Path(self.tmp.name) / "workers.toml"
+        config.write_text('version = 1\n[[workers]]\nid = "w"\nforgejo = true\nnew_pr_forge = "forgejo"\n')
+        pages = {
+            p: [
+                dict(number=10 * p + i, state="open", title="t", closed_at=None, pull_request=dict(merged=False))
+                for i in range(2)
+            ]
+            for p in (1, 2, 3, 4)
+        }
+        requests, failing = [], {3}
+
+        def get(repo, path):
+            requests.append(path)
+            if path.startswith("/issues"):
+                page = int(path.rsplit("page=", 1)[1].split("&")[0])
+                if page in failing:
+                    failing.discard(page)
+                    raise OSError("slow page")
+                return pages.get(page, [])
+            number = int(path.rsplit("/", 1)[1])
+            return dict(
+                number=number, created_at="2026-12-01T00:00:00Z", head=dict(label=f"x-{number}", ref="r", sha="")
+            )
+
+        with (
+            patch.dict(os.environ, {"TAUCETI_FLEET_MACHINE_ID": machine}),
+            patch.object(activity_forgejo, "_get", side_effect=get),
+            patch.object(a, "observe", return_value=None),
+            patch.object(activity_forgejo, "measure"),
+        ):
+            a.prepare(config, now=self.now + 1)
+            listed = [p for p in requests if p.startswith("/issues")]
+            self.assertEqual(len(listed), 3)  # pages 1 and 2, then page 3 fails
+            # A failure on the overlap page (2) does not move the checkpoint back from page 3.
+            requests.clear()
+            failing.add(2)
+            a.prepare(config, now=self.now + 2)
+            self.assertEqual([p for p in requests if p.startswith("/issues")][-1][-6:], "page=2")
+            requests.clear()
+            a.prepare(config, now=self.now + 2)
+            listed = [p for p in requests if p.startswith("/issues")]
+            # Resumed one page before the failed page, not restarted at page 1.
+            self.assertTrue(listed[0].endswith("page=2"), listed)
+            self.assertFalse(any(p.endswith("page=1") for p in listed))
+            requests.clear()
+            a.prepare(config, now=self.now + 3 + activity_forgejo.INTERVAL)
+            listed = [p for p in requests if p.startswith("/issues")]
+            # The backfill completed; incremental passes start from when it began.
+            since = datetime.fromtimestamp(self.now + 1 - activity_forgejo.SLACK, UTC).isoformat()
+            self.assertIn(urllib.parse.urlencode({"since": since}), listed[0])
+
     def test_landed_forgejo_prs_record_lean_loc_and_review_passes_once(self):
         from tauceti_worker import activity_forgejo
 
@@ -917,6 +1114,16 @@ class ActivityTests(unittest.TestCase):
         r = a.Round("worker")
         with patch("tauceti_worker.github_transport.blocking_event_since", return_value={"reset": self.now + 60}):
             r.finish(Die("GitHub quota wait"))
+        a.prepare(now=time.time())
+        self.assertEqual(a.cached()["summary"]["rounds"]["total"], {})
+
+    def test_transport_wait_with_no_eligible_target_is_a_wait(self):
+        from tauceti_worker.config import NoEligibleTarget
+
+        r = a.Round("worker")
+        r.select("roadmap")
+        with patch("tauceti_worker.github_transport.blocking_event_since", return_value={"reset": self.now + 60}):
+            r.finish(NoEligibleTarget("the target list offers nothing to author"))
         a.prepare(now=time.time())
         self.assertEqual(a.cached()["summary"]["rounds"]["total"], {})
 

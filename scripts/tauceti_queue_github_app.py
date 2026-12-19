@@ -34,6 +34,8 @@ PERMISSIONS = {
     "actions": "write",
     "workflows": "write",
     "metadata": "read",
+    # Organization: lists the reviewers team for admission_signers (decision 397).
+    "members": "read",
 }
 EVENTS = [
     "pull_request",

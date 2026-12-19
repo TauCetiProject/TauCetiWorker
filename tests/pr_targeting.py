@@ -305,6 +305,9 @@ gh = FakeGitHub()
 worker = tc.Worker(cfg, gh, None, tc.Counters(cfg), None, None)
 tc.work_units.mirror_creds = lambda _cfg: None
 tc.work_units.spread_candidates = lambda cs: list(cs)  # the shuffle is not what is under test
+# An untargeted round draws an authoring area; the real listing clones the roadmap repository.
+tc.work_units.roadmap_areas = lambda _gh: ["Algebra"]
+tc.work_units.roadmap_core_areas = lambda: frozenset()  # and so does its core lookup; none marked
 
 dispatched = []
 declines = set()

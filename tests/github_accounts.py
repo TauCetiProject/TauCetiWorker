@@ -73,6 +73,8 @@ with tempfile.TemporaryDirectory(prefix="tauceti-github-accounts-") as tmp:
         "TEST_GH_LOG": str(root / "gh.jsonl"),
         "TAUCETI_CONFIG_HOME": str(root / "config"),
         "TAUCETI_GITHUB_SHARED_DIR": str(root / "github-shared"),
+        # This environment replaces the isolated one, whose fixture accounts all review.
+        "TAUCETI_SCOREBOARD_SIGNERS": "*",
     }
     with patch.dict(os.environ, clean, clear=True):
         # An inherited token for Bob must not override a requested stored Alice credential.
