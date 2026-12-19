@@ -106,6 +106,7 @@ class Round:
         self.rc = 0
         self.observation = None
         self.selections = 0
+        self.attempted = None  # the task whose agent ran, when selection then went on
         os.environ["TAUCETI_ACTIVITY_ROUND_ID"] = self.id
         self.started_at = time.time()
         self.selected_at = None
@@ -161,9 +162,11 @@ class Round:
             # NoProgress is intentionally separate from execution failures. A pre-agent preparation
             # command that timed out (BuildCacheUnavailable.timed_out, for example shared Mathlib's
             # `lake env lean --version`) is a deferral: no agent ran, so it is no progress.
-            outcome = {"NoProgress": "no-progress", "NoEligibleTarget": "no-eligible-target"}.get(
-                type(exc).__name__, "no-progress" if _preparation_timeout(exc) else "failed"
-            )
+            outcome = {
+                "NoProgress": "no-progress",
+                "NoEligibleWork": "no-progress",
+                "NoEligibleTarget": "no-eligible-target",
+            }.get(type(exc).__name__, "no-progress" if _preparation_timeout(exc) else "failed")
         else:
             outcome = (
                 "timeout"
@@ -176,7 +179,7 @@ class Round:
                 if code
                 else "completed"
             )
-        if type(exc).__name__ in ("Die", "NoProgress", "NoEligibleTarget"):
+        if type(exc).__name__ in ("Die", "NoProgress", "NoEligibleWork", "NoEligibleTarget"):
             # Match cli_main's conversion of transport/quota failures to a wait.
             # This reads local instrumentation only, never GitHub.
             from .github_transport import blocking_event_since
@@ -206,7 +209,10 @@ class Round:
             key=self.id + ":finish",
             round_id=self.id,
             worker=self.worker,
-            round_type=self.kind,
+            # A selected PR can move, or a peer claim it, before checkout. Selection that then runs
+            # out of candidates launched no agent: that is no work, not an attempt at the last
+            # selected task. A round whose agent ran and landed nothing keeps that agent's task.
+            round_type=(self.attempted or "no-work") if type(exc).__name__ == "NoEligibleWork" else self.kind,
             outcome=self.observation if outcome == "completed" and self.observation else outcome,
         )
         self._report_phases(self.observation if outcome == "completed" and self.observation else outcome)
@@ -244,6 +250,12 @@ def select(kind):
 def observation(outcome):
     if _round is not None:
         _round.observation = outcome
+
+
+def agent_ran(kind):
+    """Record that this round ran an agent for `kind`, even if selection went on to other candidates."""
+    if _round is not None:
+        _round.attempted = kind
 
 
 def current_round_id():

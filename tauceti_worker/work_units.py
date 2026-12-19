@@ -2214,6 +2214,11 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             f"comment or closure). No durable PR outcome was confirmed. Transcript: {w.cfg.logdir}"
         )
         if not bubble and _candidate_checkout_unchanged(w.cfg, c):
+            from .activity import agent_ran
+
+            # Selection goes on, but this round did run an agent: if no other candidate is taken,
+            # activity still records it under this stage rather than as a round with no work.
+            agent_ran(stage)
             log(reason + "; checkout unchanged — selecting another candidate")
             report_runtime(
                 "surveying",
@@ -4124,6 +4129,10 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
     w.counters.write("progress-mechanical-retry-at", 0)
     w.counters.write("progress-attempt-ts", int(time.time()))
     rc = run_agent_host(writing, prompt, opts.work_model, w.cfg.logdir, quota_cfg=w.cfg)
+    from .activity import agent_ran
+
+    # A deferred or parked publication below declines, and selection goes on; this round still ran an agent.
+    agent_ran("progress")
     if rc != 0:
         from .claude_api import blocked_failure
 
