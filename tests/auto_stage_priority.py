@@ -33,7 +33,18 @@ checks = [
     check(
         "single shared auto order",
         tc.AUTO_STAGES,
-        ("rebase", "bump", "lint-repair", "progress", "fix-ci", "fix", "review", "overlap-fix", "overlap-scan"),
+        (
+            "rebase",
+            "bump",
+            "lint-repair",
+            "progress",
+            "audit",
+            "fix-ci",
+            "fix",
+            "review",
+            "overlap-fix",
+            "overlap-scan",
+        ),
     ),
 ]
 if "TAUCETI_PROGRESS_GAP" not in os.environ:

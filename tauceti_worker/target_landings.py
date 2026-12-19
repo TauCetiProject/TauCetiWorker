@@ -37,10 +37,15 @@ def landing_candidates(comments: Iterable[dict], subject: str, branch: str, *, n
     Native candidates are untrusted until their landed commit's identity is read.
     A quoted marker in a queue reply cannot pass the narrative and terminal wrapper.
     """
+    return tuple(sha for sha, _ in _nominations(comments, subject, branch, native=native))
+
+
+def _nominations(comments: Iterable[dict], subject: str, branch: str, *, native: bool) -> list[tuple[str, object]]:
+    """`landing_candidates` with the time of the first comment nominating each commit."""
     if not subject or not branch or any(ch in subject + branch for ch in "\r\n"):
-        return ()
+        return []
     prefix = f"Pull request successfully merged into {branch}."
-    found = []
+    found: dict[str, object] = {}
     for comment in comments:
         if not isinstance(comment, dict) or (not native and not github_queue_comment(comment)):
             continue
@@ -51,8 +56,8 @@ def landing_candidates(comments: Iterable[dict], subject: str, branch: str, *, n
         # Native repository names, origin and numeric repository ID are all part
         # of the caller-supplied subject; never project them to an unqualified #N.
         if record and record["subject"].casefold() == subject.casefold() and record["sha"] not in found:
-            found.append(record["sha"])
-    return tuple(found)
+            found[record["sha"]] = comment.get("created_at") or comment.get("createdAt")
+    return list(found.items())
 
 
 def commit_on_base(read_json: Callable[[str], object], repository: str, branch: str, sha: str, *, native=False) -> bool:
@@ -136,7 +141,12 @@ def native_commit_binds(read_json: Callable[[str], object], repository: str, sha
         return False
 
 
-def queue_landed(
+def queue_landed(repository: str, number: int, branch: str, **reads) -> bool:
+    """Whether `queue_landing` proves a landing."""
+    return queue_landing(repository, number, branch, **reads) is not None
+
+
+def queue_landing(
     repository: str,
     number: int,
     branch: str,
@@ -146,23 +156,25 @@ def queue_landed(
     native: bool = False,
     subject: str | None = None,
     alternate_subjects: tuple[str, ...] = (),
-) -> bool:
-    """Prove a queue landing using source-bound, optionally cached adapter reads.
+) -> dict | None:
+    """Prove a queue landing using source-bound, optionally cached adapter reads: the proven
+    landing commit as `{"revision": sha, "at": time}` (`at` the nominating comment's ISO time, or
+    None), or None when nothing is proven.
 
     GitHub defaults to ``owner/repo#N``. Native callers must supply the queue's
     full ``forgejo:<origin>/owner/repo@repository-id#N`` identity. Real API-native
     merges should be accepted by the adapter before calling this helper.
     """
     if type(number) is not int or number <= 0 or (native and subject is None):
-        return False
+        return None
     subject = subject or f"{repository}#{number}"
     subjects = (subject, *alternate_subjects)
     if any(not isinstance(value, str) or not value.endswith(f"#{number}") for value in subjects):
-        return False
+        return None
     try:
         comments = read_comments()
         if not isinstance(comments, (list, tuple)):
-            return False
+            return None
         observed = {}
 
         def read(path):
@@ -171,11 +183,11 @@ def queue_landed(
             return observed[path]
 
         for expected in subjects:
-            for sha in landing_candidates(comments, expected, branch, native=native):
+            for sha, at in _nominations(comments, expected, branch, native=native):
                 if (not native or native_commit_binds(read, repository, sha, expected)) and commit_on_base(
                     read, repository, branch, sha, native=native
                 ):
-                    return True
+                    return {"revision": sha, "at": at if isinstance(at, str) else None}
     except Exception:
-        return False
-    return False
+        return None
+    return None
