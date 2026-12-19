@@ -275,6 +275,11 @@ SIGNED_BOARD_RECHECK_S = 6 * 3600  # an answer on an unchanged PR is asked again
 # the index does not yet describe. One worker refreshes at a time; a peer waits at most this long for
 # the refresh lock before classifying from the index as it stands.
 REFRESH_LOCK_WAIT_S = 900
+# How long one worker may hold the refresh lock. A read takes 0.7-3 s, so this covers a few hundred
+# reads; every connection the refresher opens ends by then (net_connect.deadline), no read starts
+# after it, and the next survey continues the refresh. Well inside REFRESH_LOCK_WAIT_S, so a waiting
+# peer gets the lock rather than giving up on it.
+REFRESH_DEADLINE_S = 300
 # Consecutive failed reads that end a refresh: the source is unavailable, so stop rather than fail
 # once per PR. The next survey continues.
 REFRESH_FAILURE_LIMIT = 3

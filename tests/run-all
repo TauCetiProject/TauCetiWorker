@@ -316,6 +316,7 @@ RUN_STDLIB=(
   source_argument.py
   source_identity.py
   source_survey.py
+  net_connect.py
   worker_sources.py
   extra_roadmap_prompt.py
   core_roadmaps.py

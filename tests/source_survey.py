@@ -811,6 +811,49 @@ class PriorityRefresh(unittest.TestCase):
         self.assertEqual(reads, 2 + REFRESH_FAILURE_LIMIT)
         self.assertEqual(deferred, len(entries) - reads)
 
+    def test_the_refresher_releases_the_lock_at_its_deadline(self):
+        import contextlib
+
+        from tauceti_worker import net_connect
+        from tauceti_worker.source_survey import REFRESH_DEADLINE_S, refresh_index
+
+        clock = [1000.0]
+        read, held, remaining = [], [], []
+
+        class Index:
+            thread_failures = set()
+
+            def current(self, number, contest=False):
+                return False
+
+            @contextlib.contextmanager
+            def refresh_lock(self, wait):
+                held.append(True)
+                try:
+                    yield True
+                finally:
+                    held.append(False)
+
+            def gh_meta(self, number):
+                read.append(number)
+                remaining.append(net_connect.remaining())
+                clock[0] += REFRESH_DEADLINE_S / 4  # a slow source: every read succeeds, slowly
+                return SimpleNamespace(provenance="fresh")
+
+        entries = [
+            (PRInfo(n, "a" * 40, "b", "o", "r", False, "MERGEABLE", "x", True, False), frozenset({"rebase"}))
+            for n in range(1, 30)
+        ]
+        with patch.object(net_connect, "_now", lambda: clock[0]):
+            reads, deferred = refresh_index(Index(), entries)
+        # No read starts after the deadline, and the lock is released then, not after all 29 reads.
+        self.assertEqual(reads, 4)
+        self.assertEqual(deferred, len(entries) - 4)
+        self.assertEqual(held, [True, False])
+        # Every connection a read opens under the lock is bounded by the time left.
+        self.assertEqual(remaining, [REFRESH_DEADLINE_S * (4 - i) / 4 for i in range(4)])
+        self.assertIsNone(net_connect.remaining(), "the deadline ends with the lock")
+
 
 if __name__ == "__main__":
     unittest.main()
