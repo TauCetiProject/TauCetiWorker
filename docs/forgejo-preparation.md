@@ -307,7 +307,10 @@ reads each PR the index does not describe at its current (updatedAt, head) and
 writes the observation to the index. One worker refreshes at a time under a host
 lock; the others wait, recheck and reuse its reads, so each PR change costs the
 host one read however many workers survey. A run of failed reads ends a refresh
-and the next survey continues it. Ambiguous owned mergeability is a Git fetch, so
+and the next survey continues it, and so does the refresh deadline: a worker holds the
+refresh lock for at most five minutes (`REFRESH_DEADLINE_S`), starts no read after it,
+and every name lookup, connect, response read and shared-cache lock wait under the lock
+ends by then. Ambiguous owned mergeability is a Git fetch, so
 an automatic survey checks at most four such PRs, in random order, stopping at the
 first conflict. Explicit `--pr` targets are read in full. A selected-state refresh
 replaces that PR's row in the shared listing instead of expiring it.
@@ -321,6 +324,15 @@ the creation-ordered listing, a different page each refresh. That page turn catc
 moves no update time, such as mergeability after `main` moves, within one pass over all
 pages (about 26 refreshes); at the end of a pass, PRs the issue index no longer lists as
 open are dropped. A refresh reads about four pages where a full listing reads 27.
+
+Every HTTP connection a worker opens, to Forgejo, GitHub or any other endpoint, connects
+as RFC 8305 describes (`tauceti_worker/net_connect.py`): addresses alternate between IPv6
+and IPv4, the next address is tried 250 ms after the previous attempt started, the first
+to connect wins, and each attempt ends after 10 seconds, whatever the request's read
+timeout, and a name lookup is given up after 20 seconds. A host whose route to one of the forge's addresses is dead (in December 2026,
+IPv6 on three fleet hosts) then loses a quarter of a second per request, not the whole
+read timeout. Git over HTTPS (libcurl) and `gh` (Go) already fall back between address
+families in the same way.
 
 A busy Forgejo can take more than 30 seconds, the client's default, to render one 50-PR page
 of the pull listing, so the open-PR listing's pull requests may take 120 seconds each (its
