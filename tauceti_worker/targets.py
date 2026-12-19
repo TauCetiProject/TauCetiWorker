@@ -451,9 +451,10 @@ REVALIDATE_S = 7 * 86400
 
 def _fingerprint(item: TargetItem) -> str:
     """What a remembered search result depends on besides the source searched (which the record
-    keeps beside it): the item's clauses (a `partial:` clause can excuse the landing) and the
-    content branch."""
-    text = json.dumps([item.area, item.slug, list(item.meta), content_base()], ensure_ascii=False)
+    keeps beside it): the item's clauses (a `partial:` clause can excuse the landing, and its
+    `fp:` and `held:` clauses decide which markers may complete it), the list's fingerprint rule,
+    which those markers must also match (basis_allows), and the content branch."""
+    text = json.dumps([item.area, item.slug, list(item.meta), item.fp_rule, content_base()], ensure_ascii=False)
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 

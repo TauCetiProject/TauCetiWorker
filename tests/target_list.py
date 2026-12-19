@@ -272,6 +272,24 @@ class LiveView(unittest.TestCase):
                 self.assertEqual(status(t.live_targets(listed, gone, memory=memory))["old"], "open")
             self.assertEqual(status(t.live_targets(listed, gone, memory=memory))["old"], "open")
 
+    def test_a_remembered_landing_of_a_held_item_is_invalidated_by_the_lists_fingerprint_rule(self):
+        # A held item is completed only by a marker under the list's own rule (basis_allows); the rule
+        # line is not one of the item's clauses, so a change to it alone must still drop the record.
+        text = (
+            "<!-- tauceti-targets:v1 -->\n<!-- fingerprint-rule: {} -->\n## Algebra\n"
+            "- [ ] `old` — prerequisite (fp: 0123456789ab; held: route)\n- [ ] `next` — result (needs: old)\n"
+        )
+        recent = [(500 + i, marker("Algebra", f"unrelated{i}")) for i in range(200)]
+        found = github(merged=recent, older=[(7, marker("Algebra", "old", fp="0123456789ab", fp_rule=1))])
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = Path(tmp) / t.PREREQUISITES_FILE
+            ruled = t.parse_targets(text.format(1))
+            self.assertEqual(status(t.live_targets(ruled, found, memory=memory))["old"], "done")
+            self.assertEqual(
+                status(t.live_targets(t.parse_targets(text.format(2)), found, memory=memory))["old"], "open"
+            )
+            self.assertEqual(status(t.live_targets(ruled, found, memory=memory))["old"], "done")
+
     def test_an_expired_landing_is_revalidated_after_its_dependents_leave_the_list(self):
         text = "<!-- tauceti-targets:v1 -->\n## Algebra\n- [ ] `old` — prerequisite\n{}"
         recent = [(500 + i, marker("Algebra", f"unrelated{i}")) for i in range(200)]

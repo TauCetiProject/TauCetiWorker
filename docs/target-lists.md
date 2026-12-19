@@ -200,7 +200,7 @@ pending prerequisites is searched through in about P/30 rounds. A recorded
 landing counts only in a round that searches the repository that showed it: one
 found in the GitHub history is set aside while `TAUCETI_ROADMAP_TARGETS_GITHUB=0`
 and counts again when the read is back. It no longer counts once the item's
-clauses or the base branch change, and is
+clauses, the list's `fingerprint-rule` line or the base branch change, and is
 searched again after seven days, whether or not another item still needs it,
 and dropped if the search no longer finds it.
 An unreadable record is ignored. Ticking `[x]` in the
