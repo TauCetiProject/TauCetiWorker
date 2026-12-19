@@ -1787,8 +1787,11 @@ def run_agent_proc(
             quota_reader.note_model_refusal(provider, launch_credential)
         return reason
 
+    from .round_phases import timed
+
     if os.environ.get("TAUCETI_STREAM"):
-        rc = run_rendered(sys.stdout)
+        with timed("agent"):
+            rc = run_rendered(sys.stdout)
         if rc != 0:
             _LAST_AGENT_FAILURE = classify_rendered_failure()
             report_failure(f"{label.removeprefix('agent-')} agent exited with status {rc}", code=rc)
@@ -1796,7 +1799,7 @@ def run_agent_proc(
     logdir.mkdir(parents=True, exist_ok=True)
     logf = logdir / f"{label}-{time.strftime('%Y%m%d-%H%M%S')}.log"
     log(f"{label}: output → {logf}  (run with --stream to watch live)")
-    with open(logf, "a", encoding="utf-8", errors="replace") as f:
+    with open(logf, "a", encoding="utf-8", errors="replace") as f, timed("agent"):
         rc = run_rendered(f)
     if rc != 0:
         log(f"{label}: exited {rc}; last lines of {logf.name}:")
@@ -1846,11 +1849,15 @@ def run_to_logfile(argv: list[str], logf: Path, label: str, *, env_overrides: di
         else:
             environment[name] = value
     env_kwargs = {"env": _without_usage_credentials(environment)}
+    from .round_phases import timed
+
+    phase = timed("review") if label.startswith("review #") else contextlib.nullcontext()
     if os.environ.get("TAUCETI_STREAM"):
-        return run_process(argv, **env_kwargs).returncode
+        with phase:
+            return run_process(argv, **env_kwargs).returncode
     logf.parent.mkdir(parents=True, exist_ok=True)
     log(f"  {label}: engine output → {logf}  (run with --stream to watch live)")
-    with open(logf, "ab") as f:
+    with open(logf, "ab") as f, phase:
         rc = run_process(argv, stdout=f, stderr=subprocess.STDOUT, **env_kwargs).returncode
     if rc != 0 and not (rc in (EX_CLAIM_COLLISION, REVIEW_HEAD_CHANGED_EXIT) and label.startswith("review #")):
         log(f"{label}: exited {rc}; last lines of {logf.name}:")
@@ -2099,6 +2106,14 @@ def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict
 
 def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
     """Fetch and hydrate shared artifacts before either normal work or recovery verification."""
+    from .round_phases import timed
+
+    # Failed preparations count too: their time is as lost as a successful one's.
+    with timed("cache_preparation"):
+        _prepare_host_build_caches(cwd, env, logdir, report=report)
+
+
+def _prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
     from . import expanded_cache
 
     prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))
@@ -4134,7 +4149,10 @@ def _review_in_bubble_with(
         setup_parts.append(f"exec {inner}")
         inner = "sh -c " + shlex.quote("; ".join(setup_parts))
     # target is the PR so bubble checks it out; prompt unused by the engine.
-    return run_in_bubble(w, f"{TAUCETI}/pull/{pr}", "", opts, mounts=mounts, inner_cmd=inner, cred_model=reviewers)
+    from .round_phases import timed
+
+    with timed("review"):
+        return run_in_bubble(w, f"{TAUCETI}/pull/{pr}", "", opts, mounts=mounts, inner_cmd=inner, cred_model=reviewers)
 
 
 def _worker_iso_home(wid: str, _base: Path | None = None) -> Path:
