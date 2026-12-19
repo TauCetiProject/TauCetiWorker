@@ -112,7 +112,8 @@ class Round:
         # Every process of the round adds its measured phases here (round_phases).
         self.phases = root() / "phases" / (self.id + ".jsonl")
         with contextlib.suppress(OSError):
-            self.phases.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            root().mkdir(parents=True, exist_ok=True, mode=0o700)  # mode applies to the leaf only
+            self.phases.parent.mkdir(exist_ok=True, mode=0o700)
         os.environ[round_phases.ENV] = str(self.phases)
         self.deadline = float(os.environ.get("TAUCETI_ROUND_DEADLINE", "inf"))
         _round = self

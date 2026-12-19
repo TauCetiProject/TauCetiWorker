@@ -248,7 +248,7 @@ time went can be read back after the console logs are gone:
 - `cpu`, `max_rss`: the round's CPU seconds and largest process RSS in bytes, the figures of its
   `resources:` log line;
 - `cache_preparation`, `agent`, `review`, `verify`, `forgejo`, `github`: seconds spent preparing the
-  expanded build cache, in agent sessions, in review engine runs, in `tauceti-verify`, in Forgejo
+  host build caches (fetches and expanded cache, failed attempts included), in agent sessions, in review engine runs, in `tauceti-verify`, in Forgejo
   source commands (the agent's `gh` against Forgejo and the worker's own) and in GitHub CLI calls;
   `phase_counts` holds how many intervals each total adds up;
 Kind and outcome are read from `rounds` (join on the round ID), where later publication evidence

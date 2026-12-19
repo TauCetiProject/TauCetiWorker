@@ -2106,6 +2106,14 @@ def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict
 
 def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
     """Fetch and hydrate shared artifacts before either normal work or recovery verification."""
+    from .round_phases import timed
+
+    # Failed preparations count too: their time is as lost as a successful one's.
+    with timed("cache_preparation"):
+        _prepare_host_build_caches(cwd, env, logdir, report=report)
+
+
+def _prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
     from . import expanded_cache
 
     prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))

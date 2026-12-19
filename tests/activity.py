@@ -519,6 +519,10 @@ class ActivityTests(unittest.TestCase):
             with round_phases.timed("agent"):
                 pass
         self.assertEqual(round_phases.collect(Path(self.tmp.name) / "absent.jsonl"), dict(seconds={}, counts={}))
+        # A fresh activity root stays private when the round creates it for its journal.
+        with patch.dict(os.environ, {"TAUCETI_ACTIVITY_DIR": self.tmp.name + "/fresh/activity"}):
+            a.Round("worker").finish()
+            self.assertEqual(Path(self.tmp.name + "/fresh/activity").stat().st_mode & 0o777, 0o700)
         # A killed round never collects its journal; preparation removes it once it is days old.
         stale, live = a.root() / "phases" / "killed.jsonl", a.root() / "phases" / "running.jsonl"
         stale.parent.mkdir(parents=True, exist_ok=True)
