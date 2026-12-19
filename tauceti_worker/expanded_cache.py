@@ -808,8 +808,13 @@ def _expand(
         raise Unavailable(f"expanded {completed} of {len(pending)} selected archives")
 
 
-def transfer(download, private, seeded=(), *, manifest=None, private_mappings=None, guard=None, remembered=None):
-    """Preserve downloads on unsupported toolchains, without linking mutable metadata."""
+def transfer(
+    download, private, seeded=(), *, manifest=None, private_mappings=None, guard=None, remembered=None, virtual=()
+):
+    """Preserve downloads on unsupported toolchains, without linking mutable metadata.
+
+    `virtual` names TauCeti mappings answered from the host (`FetchReuse`): they are in `manifest`
+    but not on disk, and are transferred as if Lake had written them."""
     manifest = mappings(download) if manifest is None else manifest
     known = {} if private_mappings is None else private_mappings
     from .canonical_store import Guard
@@ -820,11 +825,15 @@ def transfer(download, private, seeded=(), *, manifest=None, private_mappings=No
         if isinstance(row.get("data"), dict):
             with contextlib.suppress(ValueError):
                 wanted.update(descriptions(row["data"]))
+    answered = {download / "outputs/TauCeti" / (key + ".json") for key in virtual}
     for directory in ("artifacts", "outputs", "revisions"):
-        for source in (download / directory).rglob("*"):
+        sources = list((download / directory).rglob("*"))
+        if directory == "outputs":
+            sources += sorted(answered.difference(sources))
+        for source in sources:
             if directory == "artifacts" and source.name not in wanted and source.name in seeded:
                 continue
-            if source.is_symlink() or not source.is_file():
+            if source not in answered and (source.is_symlink() or not source.is_file()):
                 continue
             target = private / directory / source.relative_to(download / directory)
             if directory == "artifacts":
@@ -918,6 +927,254 @@ def drop_disagreeing_traces(checkout, ci_outputs, report, *, guard=None):
         )
 
 
+FETCH_REUSE_SECONDS = 12 * 3600  # a recorded fetch is re-proved by a real one at least this often
+_FETCH = contextvars.ContextVar("expanded_cache_fetch", default=None)
+
+
+class FetchReuse:
+    """Answer a round's `lake cache get` from the maps and archives already on the host.
+
+    About 95% of preparations expand nothing, yet each ran Lake twice (the branch, then main), about
+    a minute of CPU each, only to rewrite tens of thousands of mappings this host already has. What a
+    fetch does is fixed by three things: the revision map it picks, the archives that map names and
+    the mapping form Lake writes for each row. Lake picks the first revision on the walk from HEAD
+    whose map is in the download directory or published (with `--rev`, that revision), so a map
+    already there is the one it would use. Published maps are immutable, as the pool's seeded copies
+    already assume. The mapping form is recorded host-wide, per workspace configuration, from a real
+    fetch's own output, and re-proved by a real fetch every `FETCH_REUSE_SECONDS`.
+
+    A fetch is answered here only when the map is already in the download directory (for a walk,
+    HEAD's own map: Lake would ask the service about an unmapped HEAD first), every archive the map
+    names was seeded there, every local-path dependency exists, and a record matches. Otherwise Lake runs exactly as before. The
+    answered mappings stay in memory (`virtual`) and enter the manifest as if Lake had written them;
+    before Lake writes into the directory itself, they are written out first, so later writes win.
+    `TAUCETI_CACHE_FETCH_REUSE=0` turns this off.
+    """
+
+    def __init__(self, download, private, pool):
+        self.download = Path(download)
+        self.private = Path(private)
+        self.pool = Path(pool)
+        self.virtual = {}
+        self.reused = []
+
+    def materialize(self):
+        """Write answered mappings where Lake would have, before Lake itself writes there."""
+        if not self.virtual:
+            return
+        folder = self.download / "outputs/TauCeti"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            for key, row in self.virtual.items():
+                (folder / (key + ".json")).write_text(json.dumps(row))
+        except OSError as error:
+            raise Unavailable(f"expanded cache: writing reused mappings failed: {error}") from error
+        self.virtual.clear()
+
+
+def _fetch_reuse(env):
+    state = _FETCH.get()
+    if state is None or env.get("TAUCETI_CACHE_FETCH_REUSE", "1") == "0":
+        return None
+    if env.get("LAKE_CACHE_DIR") != str(state.download):
+        return None
+    return state
+
+
+def _option(command, name):
+    """The value of `name` in `command` (`--name value` or `--name=value`), or None."""
+    for index, word in enumerate(command):
+        if word == name and index + 1 < len(command):
+            return command[index + 1]
+        if word.startswith(name + "="):
+            return word[len(name) + 1 :]
+    return None
+
+
+def _fetch_key(command, cwd, env):
+    """The workspace configuration a fetch's mapping form and its success depend on (not its revision)."""
+    shape = []
+    skip = False
+    for word in command:
+        if skip:
+            shape.append("<rev>")
+            skip = False
+            continue
+        skip = word == "--rev"
+        shape.append("--rev=<rev>" if word.startswith("--rev=") else word)
+    files = {}
+    for name in (
+        "lakefile.toml",
+        "lakefile.lean",
+        "lake-manifest.json",
+        "lean-toolchain",
+        ".lake/package-overrides.json",
+    ):
+        try:
+            files[name] = hashlib.sha256((Path(cwd) / name).read_bytes()).hexdigest()
+        except FileNotFoundError:
+            files[name] = None
+    config = env.get("LAKE_CONFIG")
+    files["LAKE_CONFIG"] = hashlib.sha256(Path(config).read_bytes()).hexdigest() if config else None
+    lake = shutil.which("lake", path=env.get("PATH"))
+    value = dict(
+        lake=os.path.realpath(lake) if lake else None,
+        elan_toolchain=env.get("ELAN_TOOLCHAIN"),
+        version=1,
+        command=shape,
+        files=files,
+        view=bool(json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))),
+    )
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _record_path(pool, key):
+    return pool / "fetch-reuse" / (key + ".json")
+
+
+def read_revision_map(path):
+    """`{input hash: archive}` from a revision map, or None unless every row is a plain archive.
+
+    Lake skips a line it cannot parse with a warning; a map like that is left to Lake."""
+    rows = {}
+    with open(path, encoding="utf-8", newline="") as stream:
+        text = stream.read()
+    if "\r" in text:
+        return None  # Lake splits at LF only; leave any other framing to Lake.
+    header, *lines = text.split("\n")
+    if not isinstance(json.loads(header or "null"), str):
+        return None
+    for line in lines:
+        if line.strip():
+            row = json.loads(line)
+            if not (
+                isinstance(row, list)
+                and len(row) == 2
+                and isinstance(row[0], str)
+                and HASH.fullmatch(row[0])
+                and isinstance(row[1], str)
+                and ARTIFACT.fullmatch(row[1])
+                and row[1].endswith(".ltar")
+            ):
+                return None
+            rows[row[0]] = row[1]
+    return rows
+
+
+def _fetch_revision(command, cwd, download):
+    """The revision whose map this fetch would use, when Lake would look no further than `download`.
+
+    With `--rev`, that revision's map must be there. Without, HEAD's must: Lake asks the service
+    about each unmapped commit it walks past, and only Lake can answer that exactly as Lake would."""
+    maps = download / "revisions/TauCeti"
+    revision = _option(command, "--rev")
+    if revision is None:
+        max_revs = _option(command, "--max-revs")
+        if max_revs is None or not max_revs.isdigit():
+            return None
+        head = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=60
+        )
+        if head.returncode != 0:
+            return None
+        revision = head.stdout.strip()
+    return revision if REVISION.fullmatch(revision) and (maps / f"{revision}.jsonl").is_file() else None
+
+
+def _path_dependencies_present(cwd):
+    """Whether every local-path package the manifest names exists (Lake loads them before fetching)."""
+    packages = json.loads((Path(cwd) / "lake-manifest.json").read_text()).get("packages", [])
+    if not isinstance(packages, list):
+        return False
+    for package in packages:
+        if not isinstance(package, dict):
+            return False
+        if package.get("type") == "path":
+            folder = package.get("dir")
+            if not isinstance(folder, str) or not (Path(cwd) / folder).is_dir():
+                return False
+    return True
+
+
+def reuse_fetch(command, cwd, env):
+    """Answer `lake cache get` (`command`, no runner prefix) from the host; the revision used, or None."""
+    state = _fetch_reuse(env)
+    if state is None:
+        return None
+    try:
+        record = read_json(_record_path(state.pool, _fetch_key(command, cwd, env)))
+        template = record.get("template")
+        at = record.get("at")
+        if not isinstance(template, dict) or "data" in template or not isinstance(at, (int, float)):
+            return None
+        if not 0 <= time.time() - at < FETCH_REUSE_SECONDS:
+            return None
+        if not _path_dependencies_present(cwd):
+            return None  # Lake would fail to load this workspace: let it say so.
+        revision = _fetch_revision(command, cwd, state.download)
+        if revision is None:
+            return None
+        rows = read_revision_map(state.download / "revisions/TauCeti" / f"{revision}.jsonl")
+        if not rows:
+            return None
+        artifacts = state.download / "artifacts"
+        # Only what seeding already put there, which Lake would also find: nothing is linked late.
+        if not all((artifacts / name).is_file() for name in set(rows.values())):
+            return None  # Lake would download (and check) an archive: let Lake.
+    except Exception as error:
+        log(f"expanded cache: running Lake's fetch ({type(error).__name__}: {error})")
+        return None
+    for key, archive in rows.items():
+        state.virtual[key] = dict(template, data=archive)
+    state.reused.append(revision)
+    return revision
+
+
+def before_fetch(env):
+    """Lake is about to write into the download directory: earlier answered mappings go first."""
+    state = _fetch_reuse(env)
+    if state is not None:
+        state.materialize()
+
+
+def record_fetch(command, cwd, env):
+    """After Lake's own successful fetch, record the mapping form it wrote for this workspace."""
+    state = _fetch_reuse(env)
+    if state is None:
+        return
+    try:
+        revision = _option(command, "--rev")
+        if revision is None:
+            from .build_cache_wait import installed_revision
+
+            revision = installed_revision(Path(cwd), str(state.download), _option(command, "--max-revs") or "0")
+        if revision is None or not REVISION.fullmatch(revision):
+            return
+        rows = read_revision_map(state.download / "revisions/TauCeti" / f"{revision}.jsonl")
+        if not rows:
+            return
+        keys = sorted(rows)
+        template = None
+        for key in keys[:: max(1, len(keys) // 64)]:
+            row = read_json(state.download / "outputs/TauCeti" / (key + ".json"))
+            if row.get("data") != rows[key]:
+                return
+            rest = {name: value for name, value in row.items() if name != "data"}
+            if template is None:
+                template = rest
+            elif rest != template:
+                return
+        path = _record_path(state.pool, _fetch_key(command, cwd, env))
+        known = read_json(path)
+        at = known.get("at")
+        fresh = isinstance(at, (int, float)) and 0 <= time.time() - at < FETCH_REUSE_SECONDS / 12
+        if known.get("template") == template and fresh:
+            return
+        atomic_json(path, dict(template=template, at=time.time(), revision=revision))
+    except Exception as error:
+        log(f"expanded cache: not recording this fetch for reuse ({type(error).__name__}: {error})")
+
+
 @contextlib.contextmanager
 def preparation(cwd, env, *, refetch=None, report=None):
     """Use fresh CI metadata, reusing existing archive bytes without trusting agent mappings.
@@ -991,16 +1248,23 @@ def preparation(cwd, env, *, refetch=None, report=None):
         warm_env = dict(env, LAKE_CACHE_DIR=str(download))
         ready = False
         ci_outputs = {}  # input hash -> CI's output description, as hydration installs it
+        fetches = FetchReuse(download, private, pool)
         try:
-            with measured(report, "native_fetch"):
-                yield warm_env
+            token = _FETCH.set(fetches)
+            try:
+                with measured(report, "native_fetch"):
+                    yield warm_env
+            finally:
+                _FETCH.reset(token)
             ready = True
         finally:
             # Even failed expansion retains the ordinary verified downloads.
             # Copy mutable metadata, never hard-link it to something Lake may rewrite.
             with measured(report, "manifest"):
                 manifest = mappings(download)
+                manifest.update(fetches.virtual)  # answered after Lake's last own write
                 report["mappings"] = len(manifest)
+                report["fetch_reused"] = len(fetches.reused)
             private_mappings = {}
             remembered = Remembered(private)
             try:
@@ -1012,6 +1276,7 @@ def preparation(cwd, env, *, refetch=None, report=None):
                         manifest=manifest,
                         private_mappings=private_mappings,
                         remembered=remembered,
+                        virtual=fetches.virtual,
                     )
             except Exception as error:
                 if ready:
@@ -1056,6 +1321,7 @@ def preparation(cwd, env, *, refetch=None, report=None):
                         if refetch is None:
                             raise
                         with measured(report, "refetch"):
+                            fetches.materialize()
                             refetch(warm_env)
                         with measured(report, "manifest"):
                             manifest = mappings(download)
