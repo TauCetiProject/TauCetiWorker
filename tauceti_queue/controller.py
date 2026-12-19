@@ -374,9 +374,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "critical_lean_jobs": 32,
     "repair_lean_job_budget": 48,
     # Decision 395 C: a `prepare` task hands its batch to CI once the build is green. Its worker checks
-    # leave out the whole-library lint (with its docstring scan) and the audit's import and axiom scan,
-    # which the head's CI runs anyway; the duplicate-declaration check, the changed-module lint, the
-    # module-system check and the source lints still run. On: a prepare runs every check, as before.
+    # leave out the audit's import and axiom scan, which the head's CI runs anyway; the duplicate-declaration
+    # check, the environment lint (ending with the whole library), the module-system check and the source
+    # lints still run. On: a prepare runs every check, as before.
     # Sent in the claim (`extra.whole_library_checks`), so a change reaches the next claimed prepare.
     "prepare_whole_library_checks": False,
     # Decision 395 B, the per-module elaboration limit (`module_times`): after a green build a `prepare`

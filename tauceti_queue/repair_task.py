@@ -1439,10 +1439,10 @@ def parallel_check_task(task: Task) -> bool:
 
 
 def whole_library_checks(task: Task) -> bool:
-    """Whether the worker's checks of this task's green builds include the whole-library lint and the
-    full audit (decision 395 C). A ``prepare`` task hands its batch to CI once the build is green: the
-    head's CI runs both anyway, so they leave the queue's critical path, and the prepare runs only the
-    checks that cost little (`repair_audit.check` without ``full``). The controller's runtime setting
+    """Whether the worker's checks of this task's green builds include the full audit (decision 395 C).
+    A ``prepare`` task hands its batch to CI once the build is green: the head's CI runs the audit's
+    import and axiom scan anyway, so it leaves the queue's critical path (`repair_audit.check` without
+    ``full``). The environment lint ends with the whole library either way. The controller's runtime setting
     ``prepare_whole_library_checks`` (``extra.whole_library_checks``) turns them back on. Every other
     kind runs them, as before."""
     return task.kind != "prepare" or task.extra.get("whole_library_checks") is True
