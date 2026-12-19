@@ -675,33 +675,15 @@ ci="one/project"
         self.assertIn("not found on Forgejo (HTTP 404)", output.getvalue())
         self.assertNotIn("unavailable", output.getvalue())
 
-    def create_cli(self, outcomes, lookups, failures=None, head="worker:roadmap/x-1"):
+    def create_cli(self, outcomes, lookups, head="worker:roadmap/x-1", repo="one/project"):
         """Run `gh pr create` whose Tools creates raise or return `outcomes` in turn, and whose
-        branch lookups answer `lookups` (with `failures` as each lookup's last_failure)."""
+        open-PR lookups return the rows (or raise the errors) in `lookups` in turn."""
         from tauceti_worker.source_cli import main
 
-        failures = list(failures or [None] * len(lookups))
-        answers = iter(lookups)
-
-        def lookup(owner, branch):
-            self.source.last_failure = failures.pop(0)
-            return next(answers)
-
-        self.source.pull_for_head.side_effect = lookup
-        args = [
-            "pr",
-            "create",
-            "--repo",
-            "one/project",
-            "--base",
-            "main",
-            "--head",
-            head,
-            "--title",
-            "t",
-            "--body",
-            "b",
-        ]
+        reader = Mock()
+        reader.pulls.side_effect = lookups
+        self.source._fields_reader.return_value = reader
+        args = ["pr", "create", "--repo", repo, "--base", "main", "--head", head, "--title", "t", "--body", "b"]
         with (
             patch("tauceti_worker.source_cli.load_source", return_value=self.source),
             patch.dict(os.environ, TAUCETI_SOURCE_GH_CONF="/fixture/project.toml"),
@@ -711,74 +693,69 @@ ci="one/project"
             patch("sys.stderr", new_callable=io.StringIO) as errors,
         ):
             status = main(args)
-        return status, output.getvalue(), errors.getvalue(), run, sleep
+        return status, output.getvalue(), errors.getvalue(), run, sleep, reader
+
+    @staticmethod
+    def open_pr(number, owner="worker", branch="roadmap/x-1", base="main"):
+        return dict(number=number, headRefName=branch, headRepositoryOwner=dict(login=owner), baseRefName=base)
 
     def test_ambiguous_create_reports_the_pr_it_made(self):
         from tauceti_tools.forge import AmbiguousWrite
 
-        status, output, errors, run, sleep = self.create_cli([AmbiguousWrite("lost")], [None, 42], [object(), None])
+        lookups = [ForgeError("down"), [self.open_pr(41, base="release"), self.open_pr(42)]]
+        status, output, errors, run, sleep, reader = self.create_cli([AmbiguousWrite("lost")], lookups)
         self.assertEqual((status, output), (0, self.repo.pull_url(42) + "\n"))
-        self.assertIn("PR #42 for worker:roadmap/x-1 is open: it was created. Do not create it again.", errors)
+        self.assertIn("did not confirm this create, but PR #42 from worker:roadmap/x-1 is open.", errors)
         run.assert_called_once()
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 15])
-        self.source.pull_for_head.assert_called_with("worker", "roadmap/x-1")
+        self.assertEqual(reader.pulls.call_args.kwargs, dict(state="open", head="roadmap/x-1"))
 
-    def test_ambiguous_create_that_made_nothing_runs_once_more(self):
+    def test_ambiguous_create_that_made_nothing_is_run_once_more_by_the_agent(self):
         from tauceti_tools.forge import AmbiguousWrite
 
-        status, _, errors, run, _ = self.create_cli([AmbiguousWrite("lost"), 0], [None])
-        self.assertEqual(status, 0)
-        self.assertEqual(run.call_count, 2)
-        self.assertIn("creating it once more", errors)
-
-        # A second ambiguous answer is settled by the same lookup and is then final.
-        status, _, errors, run, _ = self.create_cli([AmbiguousWrite("lost")] * 2, [None, None])
-        self.assertEqual((status, run.call_count), (1, 2))
-        self.assertIn("did not complete and no PR for it is open. Do not run it again", errors)
+        lookups = [[self.open_pr(7, owner="peer")]]
+        status, output, errors, run, _, _ = self.create_cli([AmbiguousWrite("lost")], lookups)
+        self.assertEqual((status, output, run.call_count), (1, "", 1), "the wrapper never repeats a create")
+        self.assertIn("the PR was not created. Run the same command once more; if that fails too", errors)
 
     def test_create_whose_outcome_stays_unknown_is_final(self):
         from tauceti_tools.forge import AmbiguousWrite
 
-        status, output, errors, run, sleep = self.create_cli([AmbiguousWrite("lost")], [None, None], [object()] * 2)
-        self.assertEqual((status, output), (1, ""))
-        run.assert_called_once()
-        self.assertEqual(sleep.call_count, 2)
-        self.assertIn("Forgejo could not say whether its PR is open. Do not run it again or poll for the PR.", errors)
-        self.assertIn("the worker looks the branch's PR up itself", errors)
-        self.assertNotIn("lost", errors)
+        for lookups in ([ForgeError("down")] * 2, [[self.open_pr(1), self.open_pr(2)]]):
+            with self.subTest(lookups=lookups):
+                status, output, errors, run, _, _ = self.create_cli([AmbiguousWrite("lost")], lookups)
+                self.assertEqual((status, output), (1, ""))
+                run.assert_called_once()
+                self.assertIn("could not say whether a PR from worker:roadmap/x-1 is open.", errors)
+                self.assertIn("Do not run it again or poll for the PR.", errors)
+                self.assertNotIn("lost", errors)
 
     def test_refused_create_reports_an_open_pr_or_the_refusal(self):
-        status, output, errors, run, sleep = self.create_cli([ForgeError("dup", status=409)], [17])
+        status, output, errors, _, sleep, _ = self.create_cli([ForgeError("dup", status=409)], [[self.open_pr(17)]])
         self.assertEqual((status, output), (0, self.repo.pull_url(17) + "\n"))
-        self.assertIn("PR #17 for worker:roadmap/x-1 is already open. Do not create it again.", errors)
-        sleep.assert_called_once_with(0)
+        self.assertIn("refused this create because PR #17 from worker:roadmap/x-1 is open.", errors)
 
-        status, output, errors, run, _ = self.create_cli([ForgeError("bad", status=422)], [None])
-        self.assertEqual((status, output, run.call_count), (1, "", 1))
-        self.assertIn("Forgejo refused this create (HTTP 422) and no PR for worker:roadmap/x-1 is open.", errors)
+        status, output, errors, _, _, reader = self.create_cli([ForgeError("bad", status=422)], [])
+        self.assertEqual((status, output), (1, ""))
+        reader.pulls.assert_not_called()
+        self.assertIn("Forgejo refused this request (HTTP 422). Retrying returns the same answer.", errors)
 
     def test_create_on_another_repository_is_not_settled_here(self):
         from tauceti_tools.forge import AmbiguousWrite
 
-        from tauceti_worker.source_cli import main
+        status, _, errors, _, _, reader = self.create_cli([AmbiguousWrite("lost")], [], repo="one/tools")
+        self.assertEqual(status, 1)
+        reader.pulls.assert_not_called()
+        self.assertIn("source operation unconfirmed (AmbiguousWrite). Forgejo did not confirm this write", errors)
 
-        args = ["pr", "create", "--repo", "one/tools", "--head", "worker:x", "--title", "t", "--body", "b"]
-        with (
-            patch("tauceti_worker.source_cli.load_source", return_value=self.source),
-            patch.dict(os.environ, TAUCETI_SOURCE_GH_CONF="/fixture/project.toml"),
-            patch("tauceti_tools.forge_cli.run", side_effect=AmbiguousWrite("lost")),
-            patch("sys.stderr", new_callable=io.StringIO) as errors,
-        ):
-            self.assertEqual(main(args), 1)
-        self.source.pull_for_head.assert_not_called()
-        self.assertIn("source operation unavailable (AmbiguousWrite)", errors.getvalue())
-
-    def test_create_head_without_owner_is_the_workers_own_branch(self):
+    def test_create_head_without_owner_is_a_branch_of_the_base_repository(self):
         from tauceti_tools.forge import AmbiguousWrite
 
-        status, *_ = self.create_cli([AmbiguousWrite("lost")], [5], head="roadmap/x-1")
+        lookups = [[self.open_pr(5, owner="one")]]
+        status, *_ = self.create_cli(
+            [AmbiguousWrite("lost")], lookups, head="roadmap/x-1", repo="GIT.example.org/One/Project"
+        )
         self.assertEqual(status, 0)
-        self.source.pull_for_head.assert_called_with("worker", "roadmap/x-1")
 
     def test_explicit_numeric_target_preserves_github_default(self):
         with patch.dict(os.environ, {}, clear=True):
