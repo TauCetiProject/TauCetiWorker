@@ -154,7 +154,9 @@ class FleetTests(unittest.TestCase):
         context = ClaudeAPIContext("worker", "review")
         context.enabled = False  # funding is not under test, whatever TAUCETI_USE_BUDGET says
         with (
-            patch("tauceti_worker.fleet_capacity.admission_reason", return_value="host memory headroom low") as capacity,
+            patch(
+                "tauceti_worker.fleet_capacity.admission_reason", return_value="host memory headroom low"
+            ) as capacity,
             patch("tauceti_worker.claude_api.report_runtime"),
             patch("tauceti_worker.usage_supervisor.register"),
             patch("tauceti_worker.usage_supervisor.ensure_supervisor"),
