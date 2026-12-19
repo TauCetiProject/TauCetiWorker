@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -169,7 +170,8 @@ def list_command(command, source):
             # claimed must defer, not read it as current.
             print(
                 f"gh: the Forgejo open-PR listing is unavailable (only a {int(fallback['age'])} s old copy); "
-                "it may miss PRs opened since, so try again later",
+                "it may miss PRs opened since. Do not poll it: treat a target you were checking as possibly "
+                "claimed and choose other work",
                 file=sys.stderr,
             )
             raise ForgeError("Forgejo open inventory is a fallback copy")
@@ -270,6 +272,138 @@ def api_command(command, source):
     return 0
 
 
+# Agents read these on stderr. After an unavailable or ambiguous answer they used to loop on `gh`
+# for half a session (ref-441), so each message is final and says what to do instead.
+DO_NOT_RETRY = (
+    "Forgejo did not answer. Do not retry this in a loop or sleep and poll: try it at most once more "
+    "later in the round, and if Forgejo is still unavailable, finish without it and say so in your report."
+)
+CREATE_UNKNOWN = (
+    "Do not run it again or poll for the PR. Finish the round and report the pushed branch and that "
+    "its PR could not be confirmed: after the round the worker looks the branch's PR up itself, and if "
+    "none was opened, a later round takes the target up again."
+)
+# Seconds to wait before each lookup of the branch's PR after an ambiguous create. The first
+# lookup that answers settles it; the whole settlement stays under a minute.
+SETTLE_WAITS = (5, 15)
+
+
+def _flag(args, *names):
+    for index, value in enumerate(args):
+        if value in names and index + 1 < len(args):
+            return args[index + 1]
+        for name in names:
+            if value.startswith(name + "="):
+                return value[len(name) + 1 :]
+    return None
+
+
+def _head(args, source):
+    """The (owner, branch) a `gh pr create` names with --head, or None when it names none.
+
+    A head without an owner is a branch of this worker's own account, as in gh."""
+    head = _flag(args, "--head", "-H")
+    host_repo = urlsplit(source.repository.forge.url).netloc + "/" + source.repo
+    # Only a PR on this source: the lookup reads this repository's PRs, not the one named.
+    if not head or (_flag(args, "--repo", "-R") or os.environ.get("GH_REPO")) not in (
+        source.repo,
+        source.repository.url,
+        host_repo,
+    ):
+        return None
+    owner, separator, branch = head.rpartition(":")
+    if not separator:
+        try:
+            actor = source.authenticated_actor()
+        except (ForgeError, ValueError, OSError):
+            actor = None
+        owner = None if actor is None else actor.login
+    return (owner, branch) if owner and branch else None
+
+
+def _lookup(source, head, waits):
+    """The open PR number heading `head`, 0 when Forgejo answers that none does, None if it never answers."""
+    for wait in waits:
+        time.sleep(wait)
+        number = source.pull_for_head(*head)
+        if number is not None:
+            return number
+        if source.last_failure is None:
+            return 0
+    return None
+
+
+def create_command(args, source, environment):
+    """`gh pr create` that settles its own outcome, so the agent never has to.
+
+    Forgejo can create a PR and lose its answer (AmbiguousWrite). The branch's open PR then says
+    whether it exists: if it does, this reports it as created; if Forgejo answers that none does,
+    the create runs once more (Forgejo refuses a second open PR for the same head and base, so this
+    cannot duplicate one). A create Forgejo refused may also mean the PR is already open, which
+    the same lookup reports. Every outcome is final: created, refused, or unknown with what to do."""
+    from tauceti_tools.forge import AmbiguousWrite
+    from tauceti_tools.forge_cli import run
+
+    head = None
+    for attempt in range(2):
+        try:
+            return run(args, environment=environment)
+        except Unsupported:
+            raise
+        except ForgeError as error:
+            failure = error
+        ambiguous = isinstance(failure, AmbiguousWrite)
+        head = head or _head(args, source)
+        if head is None:
+            raise failure
+        number = _lookup(source, head, SETTLE_WAITS if ambiguous else (0,))
+        name = head[0] + ":" + head[1]
+        if number:
+            if ambiguous:
+                note = f"Forgejo lost its answer to this create, but PR #{number} for {name} is open: it was created."
+            else:
+                note = f"PR #{number} for {name} is already open."
+            print(f"gh: {note} Do not create it again.", file=sys.stderr)
+            print(source.repository.pull_url(number))
+            return 0
+        if number == 0 and ambiguous and attempt == 0:
+            print(
+                f"gh: Forgejo lost its answer to this create and no PR for {name} is open; creating it once more.",
+                file=sys.stderr,
+            )
+            continue
+        if number == 0 and failure.status and failure.status < 500:
+            print(
+                f"gh: Forgejo refused this create (HTTP {failure.status}) and no PR for {name} is open. "
+                "Running the same command again fails the same way.",
+                file=sys.stderr,
+            )
+            return 1
+        state = "no PR for it is open" if number == 0 else "Forgejo could not say whether its PR is open"
+        print(
+            f"gh: source operation unavailable ({type(failure).__name__}): the create of {name} did not "
+            f"complete and {state}. {CREATE_UNKNOWN}",
+            file=sys.stderr,
+        )
+        return 1
+    return 1
+
+
+def explain(error):
+    """The final stderr line for a failed source operation: never raw request context."""
+    status = getattr(error, "status", None)
+    if isinstance(error, ForgeError) and status == 404:
+        return (
+            "gh: not found on Forgejo (HTTP 404). Forgejo PR numbers are not GitHub's: a GitHub PR or issue "
+            "number names nothing here, or another object. Retrying returns the same answer."
+        )
+    if isinstance(error, ForgeError) and status and 400 <= status < 500 and status != 429:
+        return f"gh: Forgejo refused this request (HTTP {status}). Retrying returns the same answer."
+    if isinstance(error, (ForgeError, OSError, subprocess.SubprocessError)):
+        return f"gh: source operation unavailable ({type(error).__name__}). {DO_NOT_RETRY}"
+    return f"gh: source operation unavailable ({type(error).__name__})"
+
+
 def main(argv=None):
     from tauceti_tools.forge_cli import run
     from tauceti_tools.forge_command import parse_command
@@ -303,6 +437,8 @@ def main(argv=None):
         if not configuration:
             raise ValueError("Forgejo gh routing configuration unavailable")
         environment = dict(os.environ, TAUCETI_CONF=configuration)
+        if command.key == ("pr", "create"):
+            return create_command(args, source, environment)
         return run(args, environment=environment)
     except Unsupported as error:
         # Adapter policy diagnostics are safe, local explanations (for example
@@ -311,7 +447,7 @@ def main(argv=None):
         return 1
     except (ForgeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
         # Never print raw Git or HTTP diagnostics carrying request context.
-        print(f"gh: source operation unavailable ({type(error).__name__})", file=sys.stderr)
+        print(explain(error), file=sys.stderr)
         return 1
 
 
