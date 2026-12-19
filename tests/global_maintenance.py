@@ -126,6 +126,7 @@ class GlobalMaintenance(unittest.TestCase):
             ) as query,
             patch.object(work, "dispatch", side_effect=perform),
             patch.object(work, "roadmap_areas", return_value=["NewArea"]) as areas,
+            patch.object(work, "roadmap_core_areas", return_value=frozenset()),
         ):
             result = run_round(self.w, self.opts)
         return result, query, areas
@@ -221,6 +222,7 @@ class GlobalMaintenance(unittest.TestCase):
             ),
             patch.object(work, "dispatch", side_effect=unavailable),
             patch.object(work, "roadmap_areas", return_value=["NewArea"]),
+            patch.object(work, "roadmap_core_areas", return_value=frozenset()),
         ):
             with self.assertRaises(ReviewSourceUnavailable):
                 run_round(self.w, self.opts, use_fleet_focus=False)

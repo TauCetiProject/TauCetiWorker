@@ -1205,12 +1205,14 @@ class Handler(BaseHTTPRequestHandler):
     def _apply_settings(self, login: str, body: dict) -> dict:
         """`POST /admin/settings` with a JSON object `{"<key>": <value>, ...}`: every key of the
         controller's settings (`DEFAULT_SETTINGS`) may be set, each value of the type of its initial
-        value. Unknown keys are refused before any value is applied."""
+        value. Unknown keys are refused before any value is applied; a retired one (`Controller.retired_settings`)
+        is accepted and ignored."""
         controller = self.server.controller
+        retired = getattr(controller, "retired_settings", frozenset())
         if hasattr(controller, "set_setting"):
             if hasattr(controller, "effective_settings"):
                 known = controller.effective_settings()
-                unknown = sorted(key for key in body if key not in known)
+                unknown = sorted(key for key in body if key not in known and key not in retired)
                 if unknown:
                     raise ValueError(f"unknown setting {', '.join(unknown)}; known: {', '.join(sorted(known))}")
             for key, value in body.items():

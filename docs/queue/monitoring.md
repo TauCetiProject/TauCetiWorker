@@ -43,7 +43,10 @@ installs `tauceti-queue-monitoring.service` (the live publisher above),
 `tauceti-queue-monitoring-history.service` with its hourly timer (the history report below), and
 `tauceti-queue-forgejo-team-sync.timer`, `tauceti-queue-claims-access.timer` and
 `tauceti-queue-forgejo-claims-access.timer` (docs/forgejo-worker.md, "Claim access for contributor
-fleets"), seeds `~/TauCetiQueue-data/forgejo-claims-removed.txt` when it is absent,
+fleets"), and `tauceti-queue-forgejo-backup-check.timer`, the hourly freshness check of the
+Forgejo backups urd pushes to this host, with the push key's receiver
+`~/.local/share/tauceti-forgejo-backup/bin/receive.py` (services/forgejo-backup/README.md). It
+seeds `~/TauCetiQueue-data/forgejo-claims-removed.txt` when it is absent,
 then restarts the two long-running units. The last timer keeps the Forgejo `claims-writers` team,
 code write on TauCetiProject/tauceti-claims only, equal to every login-allowed Forgejo account
 plus the fleet accounts, minus that removal file. To see what it would change without changing
