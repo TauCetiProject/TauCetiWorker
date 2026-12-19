@@ -227,7 +227,7 @@ leaves the host's value standing. The merge queue service reads its own
 `admission_signers` setting, so an override has to be made in both.
 
 A team or a login list may end in `since <instant>` (ISO-8601 with its offset); Tau
-Ceti's default is `@TauCetiProject/reviewers since 2026-12-15T17:00:00Z`.
+Ceti's default is `@TauCetiProject/reviewers since 2026-12-17T17:00:00Z`.
 The rule begins at that instant. Until then every worker reviews as before; from
 then on only signers review, and a scoreboard last edited before the instant still
 counts whoever posted it, so the PRs reviewed by then are neither held nor reviewed
@@ -495,9 +495,14 @@ tauceti work --loop --skip roadmap    # everything except authoring new PRs
 Roadmap rounds steer toward one area, a subdirectory of the
 [roadmap](https://github.com/TauCetiProject/TauCetiRoadmap):
 
-- `--roadmap-only <area>` pins it. An empty value means all areas. With nothing
-  set, each round picks a fresh random area, so an unpinned `--loop` roams the
-  whole roadmap over time.
+- `--roadmap-only <area>` pins it. An empty value leaves the area to the agent.
+  With nothing set, each round picks a fresh random area, so an unpinned `--loop`
+  roams the roadmap over time.
+- Both the random pick and the agent's choice keep to the core roadmaps, those
+  whose `metadata.toml` sets `core = true`; `--all-roadmaps` opens them to every
+  roadmap. A pinned area, an umbrella, a target list or a fleet focus is used as
+  given, core or not. A roadmap repository that marks no roadmap core leaves
+  every area eligible.
 - `--roadmap-only <umbrella>` names an [umbrella](docs/umbrellas.md) instead: a
   set of areas, everything one goal needs, defined by `umbrellas/<NAME>.toml` in
   the roadmap repository. Each round authors in one member area, drawn by weight

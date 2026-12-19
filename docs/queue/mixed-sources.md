@@ -342,8 +342,8 @@ every rule below is off.
 - **CI.** A lane head has only GitHub members, so it is dispatched through
   GitHub-native `pr-build.yml`, whose `scope` status checks the admin approval
   for every restricted path. A lane head that changes `lakefile.*` or Lean files
-  under `scripts/` changes Lake build inputs: it gets no cache hit and the next
-  head waits for its base cache to be published.
+  under `scripts/` changes Lake build inputs: it gets no cache hit, and it
+  publishes its tip's Lake map when it lands.
 - **No repair.** A control-file input has `no_repair`, as in ordinary batches.
   Repair agents never edit it: a failing lane head goes to repair like
   any other, and a repair may only empty a member, which the queue then

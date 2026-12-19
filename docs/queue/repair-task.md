@@ -774,7 +774,26 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    module, duplicate declarations, axioms), the module-system check (`ModuleSystem.lean`), `lint-env.sh`
    with the `lint-env-driver`, `lint-style.sh` (Mathlib's text linters and the
    header check) and `lint-dot-notation.py` against its baseline. Every task, head or background, gets
-   the same set; there is no check owner and nothing is deferred to staging. The environment lint
+   the same set, with one exception (decision 395 C): a `prepare` task hands its batch to CI once the
+   build is green, so its audit leaves out the whole-library import and axiom scan, which the head's CI
+   runs anyway (`repair_task.whole_library_checks`, `repair_audit.check` without `full`). The audit
+   driver then runs only its whole-library duplicate-declaration check (`--duplicates-only`); the
+   environment lint, the module-system check and the source lints run as in every other task. A
+   prepare's environment lint ends with the whole library too: with only the changed-module lint, 4 of
+   the 7 first staging failures from 17 to 19 Dec 2026 (batches 1773, 1782, 1790 and 1792) were
+   `simpNF` findings that the prepare had passed, three of them in modules no member changed, where a
+   new simp lemma or instance took an old lemma out of simp normal form, which only the whole-library
+   lint sees. Without `full`, a driver failure of the environment lint naming no module, in the
+   whole-library run or a changed-only run with no whole-library run after it, leaves the lint to CI
+   (`lint.skipped` or `changed_lint.skipped` is `driver_failure`), as does a failure to seal the
+   whole-library lint's inputs (`lint_inputs_unavailable`; the changed-only lint still runs), which
+   leaves the other checks running. The record's `full` is false, so such a pass counts as the
+   prepare's local verification (`local_verification.checks_passed`) but is no attestation. In 770
+   prepares to 16 Dec 2026 the whole-library lint and audit took about 15 minutes of each prepare's
+   critical path, growing with the library (decision 395, ref-395), the lint about 10 of them; a batch
+   that fails the audit now fails in the head's CI, whose repair task then carries the findings. The
+   controller's runtime setting `prepare_whole_library_checks` (default off, sent as
+   `extra.whole_library_checks`) restores the whole audit. The environment lint
    first covers only the TauCeti modules changed since the base (`LINT_ONLY_MODULES` with
    `LINT_CHANGED_ONLY=1`, an ordinary PR's preflight scope), whose time follows the changed
    declarations rather than the whole library's 20 minutes. When that round finds nothing in any
@@ -832,7 +851,9 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    It copies the file to a directory made after the job ended, read-only, and the whole-library lint reads
    that (`LINT_DOCSCAN_RESULT`, validated again against the sealed nonce) instead of scanning again
    (`lint.docscan_reused`; `checks.docscan_not_reused` says why not). When the lint rejects the saved
-   scan, it runs again with its own scan (`checks.docscan_reuse_failed`). The scan adds under 1 GB of anonymous memory to the first round: its
+   scan, it runs again with its own scan (`checks.docscan_reuse_failed`). A scan that fails in its own
+   driver, naming no module, is no finding: the whole-library lint scans again
+   (`checks.docscan_driver_failure`). The scan adds under 1 GB of anonymous memory to the first round: its
    29.5 GB peak RSS is mostly the mapped build outputs. A pin whose `lint-env.sh` lacks `--docscan-only`
    scans in the whole-library lint as before. The sources are the TauCetiTools pin
    that `tauceti.toml` names (`[tools.tools] repo`, `ref`), and its `scripts/` the policy directory,
@@ -1026,6 +1047,85 @@ commits below it are not the agent's to edit. A green build releases the task as
 cases the publisher then publishes the outputs for the tip: the pre-rebased tip, or the submitted
 one. The controller adopts that tip as the batch's pre-rebase, so a head that lands unchanged seals
 with it and CI's fetch for the exact staging head finds these outputs.
+
+## Per-module elaboration limit
+
+Decision 395 B (`tauceti_queue/module_times.py`). Nothing else checks what a module costs to build: in
+the week of 1 Dec 2026 a handful of new modules of 300 to 1,000 s each lengthened the median prepare
+from 35 to 61 minutes. So a `prepare` task judges the modules its members add or change after a green
+build, and removes the member responsible for one over the limit, measured for the module on its own:
+
+- a new module (no file at the batch's base) slower than `module_time_new_limit_seconds` (300 s);
+- a changed module more than `module_time_slowdown_percent` (150 %) of its earlier time and more than
+  `module_time_slowdown_seconds` (60 s) slower than it.
+
+The controller sends the four `module_time_*` runtime settings in the claim (`extra.module_time_limits`);
+a claim without them (an older controller) judges nothing, and so does a worker without its audits or
+with cold artifacts, which would not rebuild the chain after a removal. Modules no member adds or changes
+are never judged, so the library's existing slow modules are grandfathered.
+
+**Attribution.** A module is charged to the member whose commit gives it a new source (a mode change alone
+does not count). It is not judged when several members change it, or any other member changes a file it
+imports, directly or not (a library module or another repository file such as `scripts/DocRoles.lean`),
+since that change may be what slowed it, and nothing is judged when a member changes the build itself
+(`lean-toolchain`, `lake-manifest.json`, the Lakefile). Only library modules (`TauCeti/**.lean`) are
+judged, so only a member changing one can be removed.
+
+**Screening.** Lake prints each module it builds with its time (`✔ [n/m] Built TauCeti.Foo (412s)`, read
+only at the start of a line; a module or job number printed twice in one build is not trusted). The worker
+reads them from the streamed build (only what it printed before an agent started, when it failed early;
+only a green stream is judged) and from each verification build. A prepare builds about 10,000 modules
+with 32 Lean jobs, and a module takes longer there than alone: over the repair workers' logs to 16 Dec 2026, the 76 modules of at least
+60 s built both in prepare-sized builds (over 5,000 modules) and in small ones (under 400) took a median
+1.54 times as long in the large ones (quartiles 1.16 and 1.84), and single builds under memory pressure
+several times as long. So a build's time only estimates the module alone: it is scaled by the build's own
+contention factor (the median ratio of its times to the history's, over the modules of at least 10 s with a
+history, when there are at least 20) and divided by `module_time_queue_factor_percent` (150 %). A small
+build without such references counts as alone. A time counts only for the module's identity: a hash of its
+source and each import's file and identity, with the build inputs, so a module whose import changed is
+timed anew. The import graph starts at the library's modules and follows each import of the package's
+own modules (a buildable module of a `lakefile.toml` library, as Lake's `isBuildableModule` decides) that names a
+repository file, as Lean maps a module name to a path (`A.«B.C»` is `A/B.C.lean`); a file the library
+never reaches is not read. Imports are read with the pinned Lean's identifier rules; an import it cannot
+read, a cycle among the files the library reaches, a symbolic link Lake may read a source through, a `lakefile.lean`, no
+`lakefile.toml` or a `srcDir` judges and records nothing.
+A module without a build's time at its identity takes the history's, scaled the same way.
+
+**Measuring.** A module whose estimate reaches 75 % of its limit, or that has none, is then elaborated on
+its own in the built worktree (`lake lean`, with the package's Lean options, sandboxed like the builds, log
+`module-alone.log`), stopped at one and a half times its limit plus a minute. A run over the limit is
+repeated, and only the faster of the two removes a member. The worker spends at most 30 minutes per task on
+these runs and starts none that might not fit; a module left over, or whose run fails or is cancelled, is
+not judged. A module is measured again only when its identity changes.
+
+**History.** Every green build of at least 1,000 modules, of any task kind, adds its times to
+`tauceti-module-times.sqlite` in the shared clone's Git directory (`repair-clone/.git`): the latest five
+per module identity, dropped after 30 days without a new sample. Keys carry a format version
+(`module_times.KEY_FORMAT`): rows under another one are never compared and the next write drops them.
+A sample older than the ones kept at its key (a backfill after live builds) is left out. A changed module's earlier time is the
+median of its samples at its identity at the base, divided by the queue factor; without one
+it is not judged. `python -m tauceti_queue.module_times backfill --clone <repair-clone> <task root>...`
+seeds the history from the workers' existing streamed builds that completed successfully, each read
+at its task's retained input tip. Everything fails open: an unreadable history or log, or any error, judges nothing and is
+recorded.
+
+**Removal.** The worker empties the member's commit itself and replays the later members onto it
+(`module_times.eject`; authors and dates kept, so a retry gives the same chain), appending an explanation
+that starts "Removed by the merge queue's per-module elaboration limit." and names the module, its time
+alone, and the limit. The result is always verified before anything else: after the streamed build the
+agent waits for that verification's findings, since the stream's may be the removed member's (their
+findings are dropped). The verification-only pass after a removal is no agent attempt, and after the
+stream's removal the first failed verification uses no verification retry. When a
+later member conflicts, the agent is asked to empty the member with that explanation instead; the worker
+appends the explanation to an emptied commit that lacks it, and a chain in which a removed member is not
+empty is not acceptable (a local validation problem). The controller withdraws the emptied member as it
+withdraws one a repair emptied (`withdraw_emptied_at_adoption`, input cancelled `empty-commit`, approval
+withdrawn, the PR's worker handed the comment), at adoption or, for a pre-rebased chain, at the seal; the
+comment says the queue removed it under the per-module elaboration limit and quotes the explanation. A
+`dont-repair-in-queue` member is withdrawn the same way, not as a problem anticipated. With
+`withdraw_emptied_at_adoption` off, an emptied member takes the usual paths. The outcome's `module_times`
+records the limits, each build read (`factor`, `references`, `recorded`), the modules judged (estimate,
+time alone, or why not), the time spent measuring and the members removed.
 
 ## Repair cache publication
 

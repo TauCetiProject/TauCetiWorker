@@ -261,6 +261,53 @@ class InsertionCheckTests(unittest.TestCase):
         self.assertEqual(len(reads), 2)
         self.assertEqual(self.controller.inputs()[0]["state"], "waiting")
 
+    def test_a_failed_listing_blocks_approval_only_once_the_rule_begins(self):
+        """Before the `since` instant a failed listing decides by the `since` entry and approves, and
+        /status says so; from the instant on it defers; a listing that succeeds decides as before."""
+        cases = (
+            ("failed before the rule", 3600, RuntimeError("HTTP 404"), 1, "inserted"),
+            ("failed after the rule", -1, RuntimeError("HTTP 404"), 0, None),
+            ("listed", 3600, ["reviewer"], 1, "inserted"),
+        )
+        for number, (name, start_in, answer, approved, state) in enumerate(cases, start=1):
+            with self.subTest(name):
+                tmp = tempfile.TemporaryDirectory()  # a controller of its own: no PR of another case
+                self.addCleanup(tmp.cleanup)
+                self.controller, self.github, self.repo, self.clock = make_controller(tmp.name)
+                self.addCleanup(self.controller.store.close)
+
+                def fetch(answer=answer):
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+
+                signers = Signers(
+                    fetch, label="test", extra={f"since:{int(self.clock() + start_in)}"}, clock=self.clock
+                )
+                self.config = AdmissionPolicy(
+                    rubrics=["correctness", "reuse"], prefix="TauCeti/", allow_files=[], signers=signers
+                )
+                self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
+                head = self.github.create_pr(number, {f"TauCeti/P{number}.lean": f"-- {number}\n"})
+                self.board(number)
+                self.github.review_comments[number][0]["user"] = {"login": "reviewer"}
+                for context in ("build", "scope"):
+                    self.github.statuses[(head, context)] = Status("success", "", "", self.clock(), None)
+                summary = self.intake.run_once()
+                self.assertEqual(summary["approved"], approved)
+                self.assertEqual(summary["deferred"] > 0, not approved)
+                self.assertEqual(self.intake.is_current(number, head), bool(approved))
+                self.controller.tick()
+                rows = [r for r in self.controller.inputs() if r["number"] == number]
+                self.assertEqual(rows[0]["state"] if rows else None, state)
+                alerts = [a for a in self.controller.status()["alerts"] if "scoreboard signers" in a]
+                if isinstance(answer, Exception):
+                    self.assertEqual(len(alerts), 1)
+                    self.assertIn("HTTP 404", alerts[0])
+                    self.assertIn("approvals proceed" if approved else "every PR waits", alerts[0])
+                else:
+                    self.assertEqual(alerts, [])
+
 
 if __name__ == "__main__":
     unittest.main()

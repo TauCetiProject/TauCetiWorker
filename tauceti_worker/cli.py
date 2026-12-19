@@ -69,6 +69,7 @@ from .config import (
     acquire_slot,
     auto_assign_wid,
     extra_roadmap_prompt,
+    goal,
     is_git_url,
     legacy_project,
     log,
@@ -187,10 +188,13 @@ multiple workers (share a host and coordinate through GitHub; a distinct id name
 environment (each flag overrides its matching variable; full reference linked below):
   TAUCETI_AGENT          default for --agent
   TAUCETI_WORKER_ID      pins the worker id (else `work` auto-assigns worker1, worker2, ...)
-  TAUCETI_ROADMAP_ONLY   single roadmap area or umbrella (unset = a fresh random area each round; "" = all areas)
+  TAUCETI_ROADMAP_ONLY   single roadmap area or umbrella (unset = a fresh random area each round; "" = the agent chooses)
   TAUCETI_ROADMAP_SKIP   comma-separated roadmap areas to exclude from selection
+  TAUCETI_ALL_ROADMAPS=1 same as --all-roadmaps
   TAUCETI_EXTRA_ROADMAP_PROMPT   extra guidance for roadmap rounds; default for --extra-roadmap-prompt
   TAUCETI_ROADMAP_TARGETS        operator target list for roadmap rounds; default for --roadmap-targets
+  TAUCETI_GOAL / TAUCETI_GOAL_ONLY   defaults for --goal and --goal-only
+  TAUCETI_ROADMAP_LISTS_REF      roadmap branch to read instead of the default branch (fresher generated lists)
   TAUCETI_PR             comma-separated PR numbers; default for --pr
   TAUCETI_QUOTA_CMD      default for --quota-cmd
   TAUCETI_PACE           pacing curve "t:b,..." (default = 60:40); see --pace
@@ -411,8 +415,9 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "(docs/umbrellas.md): each round then authors in one member area drawn by weight and "
         "maintains PRs in all of them; an area of the same name wins. A name that is neither "
         "stops the worker at startup. "
-        "Empty string = all areas; omit entirely (and leave $TAUCETI_ROADMAP_ONLY "
-        "unset) to pick a fresh random area each round. Overrides "
+        "Empty string = the agent chooses the area; omit entirely (and leave $TAUCETI_ROADMAP_ONLY "
+        "unset) to pick a fresh random area each round. Both keep to the core roadmaps "
+        "unless --all-roadmaps. Overrides "
         "$TAUCETI_ROADMAP_ONLY for this run",
     )
     p.add_argument(
@@ -436,6 +441,15 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "$TAUCETI_ROADMAP_SKIP for this run",
     )
     p.add_argument(
+        "--all-roadmaps",
+        dest="all_roadmaps",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="for roadmap rounds that choose their own area (no --roadmap-only, or an empty one), choose "
+        "among every roadmap rather than only those whose metadata.toml sets core = true. An area, "
+        "umbrella, target list or fleet focus is used as given either way. Sets $TAUCETI_ALL_ROADMAPS",
+    )
+    p.add_argument(
         "--roadmap-targets",
         dest="roadmap_targets",
         default=None,
@@ -445,6 +459,25 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "item whose needs have landed, claims it, and hands it to the agent; with nothing eligible it "
         "authors nothing. --roadmap-only and --roadmap-skip narrow the areas it draws from. The file "
         "is re-read each round. Empty string = no list. Overrides $TAUCETI_ROADMAP_TARGETS for this run",
+    )
+    p.add_argument(
+        "--goal",
+        dest="goal",
+        default=None,
+        metavar="NAME",
+        help="for roadmap rounds, the target list goals/NAME-items.md of the roadmap repository, read each "
+        "round from the roadmap checkout that round uses, and taken like --roadmap-targets. When no item "
+        "is eligible the round authors as under --roadmap-only in one of the areas the goal's items "
+        "belong to (outside --roadmap-skip), unless --goal-only. A missing or unmarked file stops the "
+        "round. Exclusive with --roadmap-targets. Empty string = no goal. Overrides $TAUCETI_GOAL",
+    )
+    p.add_argument(
+        "--goal-only",
+        dest="goal_only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="with --goal, author only the goal's items: a round with none eligible authors nothing "
+        "(or $TAUCETI_GOAL_ONLY=1)",
     )
     p.add_argument(
         "--self-tested",
@@ -1022,6 +1055,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_workers_parser(sub)
     add_budget_parser(sub)
+    from .credits_cli import add_parser as add_credits_parser
+
+    add_credits_parser(sub)
     sub.add_parser("_fleet-protocol", help=argparse.SUPPRESS)
     target_info = sub.add_parser("_targets-inspect", help=argparse.SUPPRESS)
     target_info.add_argument("--file", type=Path, required=True)
@@ -1120,6 +1156,10 @@ def main(argv: list[str] | None = None) -> int:
         from .purge import cmd_purge
 
         return cmd_purge(args)
+    if cmd == "credits":
+        from .credits_cli import command as credits_command
+
+        return credits_command(args)
 
     from .config import max_open_prs
     from .overlaps import batch_size
@@ -1167,6 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
                     "activity": 1,
                     "roadmap_focus": 1,
                     "roadmap_targets": 1,
+                    "goal": 1,
                     "targets_inspect": 1,
                     "self_tested": 1,
                     "source_selection": 1,
@@ -1493,6 +1534,13 @@ def check_roadmap_scope(gh=None) -> None:
         warn_red(warning)
 
 
+def apply_all_roadmaps(args) -> None:
+    """--all-roadmaps / --no-all-roadmaps override $TAUCETI_ALL_ROADMAPS for this run and its loop
+    children (read live via all_roadmaps()); neither leaves the inherited value."""
+    if getattr(args, "all_roadmaps", None) is not None:
+        os.environ["TAUCETI_ALL_ROADMAPS"] = "1" if args.all_roadmaps else "0"
+
+
 def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[int, ...] = ()) -> int:
     pi_profile = getattr(args, "pi_profile", None) or _pi_work_profile(args, agent, only)
     if "security-audit" in only:
@@ -1559,6 +1607,7 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     # roadmap_skip()).
     if getattr(args, "roadmap_skip", None) is not None:
         os.environ["TAUCETI_ROADMAP_SKIP"] = args.roadmap_skip
+    apply_all_roadmaps(args)
     # Refuse a --roadmap-only (or $TAUCETI_ROADMAP_ONLY) that names no roadmap area or umbrella before
     # anything starts: a misspelling let authoring run past --max-open-prs (issue 1164). The driver
     # checks; its rounds check again in round_scope, since the dashboard can change the value live.
@@ -1574,6 +1623,16 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         from .targets import load_targets
 
         load_targets(roadmap_targets())
+    if getattr(args, "goal", None) is not None:
+        os.environ["TAUCETI_GOAL"] = args.goal.strip()
+    if getattr(args, "goal_only", None) is not None:
+        os.environ["TAUCETI_GOAL_ONLY"] = "1" if args.goal_only else "0"
+    if goal() is not None:
+        from .targets import check_goal_name
+
+        check_goal_name(goal())  # the file is read by each round, from that round's roadmap checkout
+        if roadmap_targets() is not None:
+            raise Die("--goal and --roadmap-targets are exclusive: a goal is a target list")
     # Persist the operator's choice into loop children and recovery rounds.
     if getattr(args, "self_tested", None) is not None:
         os.environ["TAUCETI_SELF_TESTED"] = "1" if args.self_tested else "0"

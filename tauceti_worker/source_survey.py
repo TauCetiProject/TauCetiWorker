@@ -11,8 +11,8 @@ from dataclasses import asdict, dataclass
 
 from tauceti_tools.forge import Incomplete, RepositoryRef
 
-from . import peer_claims
-from .constants import MERGEABILITY_CHECKS, REFRESH_FAILURE_LIMIT, REFRESH_LOCK_WAIT_S
+from . import net_connect, peer_claims
+from .constants import MERGEABILITY_CHECKS, REFRESH_DEADLINE_S, REFRESH_FAILURE_LIMIT, REFRESH_LOCK_WAIT_S
 from .source_identity import SourceActor, maintains_author
 from .survey import PRInfo, Survey, bucket_status_labels, has_priority_label, priority_labels, roadmap_open_count
 
@@ -364,7 +364,9 @@ def refresh_index(rs, entries):
     Every PR whose current (updatedAt, head) has no observation is read, so each change to a PR
     costs the host one read, whichever worker notices it first. One worker refreshes at a time;
     the others wait, recheck, and find the PRs it read already current. A run of failed reads
-    stops the refresh (the source is unavailable) and the next survey continues it.
+    stops the refresh (the source is unavailable) and the next survey continues it. So does
+    REFRESH_DEADLINE_S: the lock is shared by every worker on the host, so no read starts after it
+    and every connection opened under the lock ends by it (net_connect.deadline).
     """
     stale = [(p, stages) for p, stages in entries if _needs_read(rs, p, stages)]
     if not stale:
@@ -378,15 +380,19 @@ def refresh_index(rs, entries):
     labels = priority_labels()
     stale.sort(key=lambda entry: not has_priority_label(entry[0], labels))
     reads = failures = 0
-    with rs.refresh_lock(REFRESH_LOCK_WAIT_S) as held:
+    with rs.refresh_lock(REFRESH_LOCK_WAIT_S) as held, net_connect.deadline(REFRESH_DEADLINE_S):
         if not held:
             return 0, len(stale)
         for index, (p, stages) in enumerate(stale):
+            if net_connect.expired():
+                return reads, len(stale) - index
             failed = False
             if not rs.current(p.number):
                 reads += 1
                 failed = rs.gh_meta(p.number).provenance in ("stale", "fetch_failed")
             if not failed and _wants_thread(rs, p, stages) and not rs.current(p.number, contest=True):
+                if net_connect.expired():
+                    return reads, len(stale) - index
                 reads += 1
                 rs.newest_contest_reply(p.number)
                 failed = p.number in rs.thread_failures

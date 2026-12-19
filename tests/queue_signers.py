@@ -134,6 +134,25 @@ class SignerTests(unittest.TestCase):
             with self.subTest(fetch=fetch), self.assertRaises(RequestDeferred):
                 Signers(fetch, label="t").current()
 
+    def test_a_failed_listing_counts_every_board_until_the_rule_begins_then_defers(self):
+        clock = Clock()
+
+        def down():
+            raise RuntimeError("HTTP 404")
+
+        signers = Signers(down, label="t", extra={"since:2000"}, clock=clock)
+        before = signers.current()
+        comments = [{"body": BOARD, "author": "mallory"}]  # no `updated_at`: counted all the same
+        self.assertEqual(signed_comments(comments, before), comments)
+        name = signers.digest()
+        self.assertTrue(signers.listed() and signers.stands(name))
+        self.assertTrue(signers.status()["fallback"])
+        clock.now = 2000.0  # the rule begins: an approval made under the fallback stands no more
+        self.assertFalse(signers.listed() or signers.stands(name))
+        with self.assertRaises(RequestDeferred):
+            signers.current()
+        self.assertFalse(signers.status()["fallback"])
+
     def test_unchecked_signs_everyone(self):
         self.assertIsNone(Signers.unchecked().current())
         self.assertEqual(Signers.unchecked().digest(), "unchecked")
@@ -269,6 +288,8 @@ class ForgejoRoleTests(unittest.TestCase):
                         "listed": True,
                         "listed_at": self.clock.now,
                         "error": None,
+                        "fallback": False,
+                        "starts_at": None,
                     },
                 )
 

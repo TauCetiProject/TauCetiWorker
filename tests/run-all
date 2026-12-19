@@ -87,6 +87,7 @@ RUN_STDLIB=(
   queue_repair_experiment.py
   queue_repair_task.py
   queue_repair_additive.py
+  queue_module_times.py
   queue_repair_locks.py
   queue_repair_cleanup.py
   queue_install_releases.py
@@ -97,6 +98,7 @@ RUN_STDLIB=(
   queue_repair_stream_publish.py
   queue_claude_stdin.py
   expanded_cache.py
+  fetch_reuse.py
   canonical_store.py
   cache_storage.py
   local_lint.py
@@ -137,6 +139,7 @@ RUN_STDLIB=(
   fork_authoring.py
   fleet_capacity.py
   forge_inventory.py
+  forgejo_backup.py
   forgejo_mirror.py
   forgejo_restore.py
   forge_contracts.py
@@ -315,14 +318,17 @@ RUN_STDLIB=(
   source_argument.py
   source_identity.py
   source_survey.py
+  net_connect.py
   worker_sources.py
   extra_roadmap_prompt.py
+  core_roadmaps.py
   spread_candidates.py
   ssl_cert_file.py
   production_config_check.py
   staging_journal_report.py
   status_labels.py
   target_list.py
+  credits.py
   roadmap_reports.py
   target_landings.py
   target_maintenance.py

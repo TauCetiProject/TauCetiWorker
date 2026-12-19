@@ -285,6 +285,29 @@ class Round(unittest.TestCase):
         )
         self.assertNotIn("issue #", self.prompt)
 
+    def test_a_lists_checkout_reports_the_commit_its_lists_were_built_from(self):
+        roadmap = self.tmp / "refs" / "roadmap"
+        self.round()
+        head = subprocess.run(["git", "-C", roadmap, "rev-parse", "HEAD"], capture_output=True, text=True)
+        head = head.stdout.strip()
+        source = "a" * 40
+        for content, expected in {
+            source + "\n": source,
+            f"  {source}  ": source,
+            "not a commit\n": head,
+            source.upper(): head,
+            source[:39]: head,
+            f"{source}\n{source}\n": head,
+        }.items():
+            with self.subTest(content=content):
+                (roadmap / ".lists-source").write_text(content)
+                self.assertEqual(tc.work_units.roadmap_head(roadmap), expected)
+        (roadmap / ".lists-source").write_text(source)
+        self.assertIn(f'"roadmap_sha":"{source}"', self.round())
+        (roadmap / ".lists-source").unlink()
+        self.assertEqual(tc.work_units.roadmap_head(roadmap), head)
+        self.assertEqual(tc.work_units.roadmap_head(self.tmp / "absent"), "")
+
     def round(self):
         opts = types.SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
         c = types.SimpleNamespace(reason="QuadraticFormInvariants", pr=0, head="", progress=None)

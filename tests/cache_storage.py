@@ -322,8 +322,82 @@ class Storage(unittest.TestCase):
             storage.admit(SimpleNamespace(state=self.root))
         self.assertFalse(marker.exists())
         self.assertEqual(storage.headroom(3500 * gib, storage.CRITICAL), 20 * gib)
-        self.assertEqual(storage.headroom(3500 * gib, storage.LOW), 40 * gib)
-        self.assertEqual(storage.headroom(3500 * gib, storage.TARGET), 60 * gib)
+        self.assertEqual(storage.headroom(3500 * gib, storage.LOW, scaled=False), 40 * gib)
+
+    def test_collection_reserves_grow_on_very_large_disks_but_admission_keeps_its_floor(self):
+        # A 60 GiB host disk alarm must not fire before a large host's collector reclaims
+        # anything (chungus2, decision 411); smaller disks keep the fixed and percentage reserves.
+        gib = 1024**3
+        for total, low, target in ((3500, 87.5, 105), (1000, 40, 60), (1600, 40, 60), (200, 30, 40)):
+            self.assertEqual(storage.headroom(total * gib, storage.LOW), int(low * gib), total)
+            self.assertEqual(storage.headroom(total * gib, storage.TARGET), int(target * gib), total)
+            self.assertEqual(storage.headroom(total * gib, storage.CRITICAL), min(20 * gib, int(total * gib * 0.05)))
+            self.assertEqual(storage.headroom(total * gib, storage.LOW, scaled=False), min(40, low) * gib, total)
+        self.assertGreater(storage.headroom(3500 * gib, storage.LOW), 60 * gib)
+        self.assertLess(storage.headroom(1599 * gib, storage.LOW), 41 * gib)
+
+    def test_large_disk_admits_and_asks_for_collection_between_the_floors(self):
+        gib = 1024**3
+        marker = self.root / "activity" / f"critical-{self.root.stat().st_dev}.json"
+        atomic_json(marker, dict(active=True))
+        usage = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=usage),
+            patch.object(retention, "request_cleanup") as requested,
+        ):
+            storage.admit(SimpleNamespace(state=self.root))  # 70 GiB free: above the 40 GiB recovery
+        requested.assert_called_once_with()  # and below the 87.5 GiB collection reserve
+        self.assertFalse(marker.exists())
+
+    def test_large_disk_collects_below_its_scaled_reserve(self):
+        gib = 1024**3
+        young = self.entry(age=3600)
+        usage = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
+        with patch.object(storage.shutil, "disk_usage", return_value=usage):
+            result = storage.collect([])
+        self.assertFalse(young.exists(), "70 GiB free on 3.5 TiB is pressure: no waiting for age")
+        self.assertTrue(result["pressure"])
+        kept = self.entry("b" * 16, age=3600)
+        usage = shutil._ntuple_diskusage(3500 * gib, 3390 * gib, 110 * gib)
+        with patch.object(storage.shutil, "disk_usage", return_value=usage):
+            result = storage.collect([])
+        self.assertTrue(kept.exists(), "110 GiB free is above the 105 GiB target")
+        self.assertFalse(result["pressure"])
+
+    def test_large_disk_collects_from_the_last_inventory_above_the_fixed_walk_trigger(self):
+        gib = 1024**3
+        usage = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
+        with patch.object(storage.shutil, "disk_usage", return_value=usage):
+            storage.collect([])  # a fresh full inventory
+            young = self.entry(age=3600)
+            with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+                result = storage.collect([])
+        walked.assert_not_called()  # a walk waits for 60 GiB free, as on any fleet disk
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        self.assertFalse(young.exists())
+
+    def test_the_canonical_sweep_is_not_urgent_once_bundle_deletion_restores_the_target(self):
+        from tauceti_worker import canonical_store
+
+        gib = 1024**3
+        self.entry(age=3600)
+        low = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
+        high = shutil._ntuple_diskusage(3500 * gib, 3390 * gib, 110 * gib)
+        state = dict(usage=low)
+        real_remove = retention.remove
+
+        def remove(*args, **kwargs):
+            state["usage"] = high
+            return real_remove(*args, **kwargs)
+
+        with (
+            patch.object(storage.shutil, "disk_usage", side_effect=lambda path: state["usage"]),
+            patch.object(retention, "remove", side_effect=remove),
+            patch.object(canonical_store, "sweep", return_value=0) as sweep,
+        ):
+            storage.collect([])
+        self.assertIs(state["usage"], high)
+        self.assertFalse(sweep.call_args.kwargs["urgent"])
 
     def test_live_checkout_hardlinks_do_not_flush_pool_or_request_recycle(self):
         entry = self.entry()
@@ -450,8 +524,8 @@ class Storage(unittest.TestCase):
     def test_low_free_space_or_growth_past_the_cap_takes_a_full_inventory(self):
         storage.collect([])
         total = shutil.disk_usage(self.root).total
-        near = shutil._ntuple_diskusage(total, total - storage.headroom(total, storage.TARGET) + 1, 0)
-        near = near._replace(free=storage.headroom(total, storage.TARGET) - 1)
+        near = shutil._ntuple_diskusage(total, total - storage.headroom(total, storage.TARGET, scaled=False) + 1, 0)
+        near = near._replace(free=storage.headroom(total, storage.TARGET, scaled=False) - 1)
         with (
             patch.object(storage.shutil, "disk_usage", return_value=near),
             patch.object(storage, "inventory", wraps=storage.inventory) as walked,
@@ -536,7 +610,7 @@ class Storage(unittest.TestCase):
         with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
             storage.collect([], now=time.time() + 2 * storage.INVENTORY_INTERVAL)
         total = shutil.disk_usage(self.root).total
-        low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET) - 1)
+        low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET, scaled=False) - 1)
         with (
             patch.object(storage.shutil, "disk_usage", return_value=low),
             patch.object(storage, "inventory", wraps=storage.inventory) as walked,
@@ -583,7 +657,7 @@ class Storage(unittest.TestCase):
         self.age_inventory(attempted_at=storage.INVENTORY_RETRY)
         old = self.entry(age=4 * 86400)
         total = shutil.disk_usage(self.root).total
-        low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET) - 1)
+        low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET, scaled=False) - 1)
         seen = {}
 
         def walk(*args, abort=None, **kwargs):
@@ -633,7 +707,7 @@ class Storage(unittest.TestCase):
         with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}):
             storage.collect([])
             total = shutil.disk_usage(self.root).total
-            low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET) - 1)
+            low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET, scaled=False) - 1)
             with (
                 patch.object(storage.shutil, "disk_usage", return_value=low),
                 patch.object(storage, "inventory", wraps=storage.inventory) as walked,
