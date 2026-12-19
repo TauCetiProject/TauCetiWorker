@@ -286,7 +286,12 @@ class ClaudeAPIContext:
 
             # A context can launch multiple calls or resume a paid session.
             # Once admitted, finish this work unit even if CI takes capacity.
-            if not self.launched and (reason := fleet_admission_reason(self.worker)):
+            # A review was admitted when its round and this context started (start). Its engine
+            # builds nothing before or between its calls (sources and diffs only; the reviewer has
+            # no shell) and peaks well under 1 GB, so a later memory hold on its first call only
+            # delays, or after two refused holds aborts, a review that is already prepared. The
+            # recheck here is for rounds that build Lean between context start and their first call.
+            if not self.launched and self.phase != "review" and (reason := fleet_admission_reason(self.worker)):
                 self.blocked_reason = reason
                 self.wait_state = "waiting-capacity"
                 report_runtime(self.wait_state, detail=reason)
