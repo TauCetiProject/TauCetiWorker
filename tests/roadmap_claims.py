@@ -150,6 +150,13 @@ def issue(body="", title="[Intention]: t", labels=()):
 gqf, scheme = {"GlobalQuadraticForms"}, {"SchemeAndStackFoundations"}
 rep = {"RepresentationTheory", "CharacterTheory", "RootSystems"}
 check("area label alone places an intention", it.in_area(issue(labels=["roadmap/GlobalQuadraticForms"]), gqf))
+check(
+    "a shortened area label places an intention",
+    it.in_area(
+        issue(labels=["roadmap/PadicHodgeParametersInLocallyAnal-bfc80791"]),
+        {"PadicHodgeParametersInLocallyAnalyticRepresentations"},
+    ),
+)
 check("form answer alone places an intention", it.in_area(issue(form("SchemeAndStackFoundations")), scheme))
 check("form answer for another area does not", not it.in_area(issue(form("AlgebraicCurves")), scheme))
 check(
