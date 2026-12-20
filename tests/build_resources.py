@@ -153,6 +153,41 @@ class Resources(unittest.TestCase):
                 self.assertEqual(v.verify_shared(["verify"]), 1)
             self.assertIsNone(v.wait_reason())
 
+    def test_output_ends_with_summary_exit_status_and_full_log(self):
+        real = subprocess.Popen
+        script = (
+            "print('scope: scoped: against abc'); print('local-sources: PASS');"
+            "print('local-axioms: TauCeti.A: checked 3 compiled declaration(s)');"
+            "print('local-axioms: checked 1 changed module(s), 3 declaration(s); 0 violation(s).');"
+            "[print('header-style: noise') for _ in range(100)];"
+            "print('error: unsolved goals'); raise SystemExit(1)"
+        )
+
+        def start(*args, **kw):
+            return real([sys.executable, "-c", script], **kw)
+
+        with (
+            patch.dict(os.environ, {"TMPDIR": str(self.root)}),
+            patch.object(v.tempfile, "tempdir", None),
+            patch.object(v.subprocess, "Popen", start),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(v.verify_shared(["verify"]), 1)
+        tail = out.getvalue().splitlines()[-4:]
+        self.assertEqual(
+            tail[:3],
+            [
+                "--- local-checks summary ---",
+                "scope: scoped: against abc",
+                "local-axioms: checked 1 changed module(s), 3 declaration(s); 0 violation(s).",
+            ],
+        )
+        self.assertRegex(tail[3], r"^local-checks: exit 1 \(failed\); full output: (.+)$")
+        log = Path(tail[3].split("full output: ")[1])
+        self.assertEqual(log.parent, self.root)
+        self.assertIn("error: unsolved goals", log.read_text())
+        self.assertIn("header-style: noise", log.read_text())
+
     def test_queue_ownership_and_closed_pr_stop_active_work_from_shared_state_only(self):
         for live in [{"state": "OPEN", "labels": [{"name": "bors-staging"}]}, {"state": "CLOSED"}]:
             with self.assertRaises(b.QueueOwned), b.MaintenanceStop(self.worker, self.candidate) as stop:

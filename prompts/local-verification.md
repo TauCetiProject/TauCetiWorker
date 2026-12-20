@@ -14,6 +14,12 @@ required before any push, however small the edit, and targeted builds never repl
 __LOCAL_CHECKS__ verify --policy __SCOPE_POLICY__
 ```
 
+Its last lines are a summary: the `scope:` and `local-axioms:` results and a final
+`local-checks: exit N (...); full output: <path>` line carrying the exit status and the path of a log
+holding the whole output. `2>&1 | tail -40` therefore shows everything you need to report; to see
+earlier output, read or grep that log. Never rerun verification just to recover its output or
+exit status.
+
 This is the worker-compatible entry point for the same checks exposed by `lake test` and
 `lake lint`, including older checkouts whose lakefile does not yet have those drivers. It runs
 cheap source guards, the whole-library `lake build --iofail`, shim checks, changed-module

@@ -72,6 +72,7 @@ _WORKER_KEYS = {
     "progress_strategy",
     "progress_max_open",
     "progress_skip",
+    "reactions",
     "extra_roadmap_prompt",
     "self_tested",
     "full_quality",
@@ -382,6 +383,7 @@ class WorkerSpec:
     progress_strategy: str | None = None
     progress_max_open: int | None = None
     progress_skip: tuple[str, ...] = ()
+    reactions: bool = True
     extra_roadmap_prompt: str | None = None
     self_tested: bool = False
     full_quality: bool = False
@@ -480,6 +482,7 @@ class WorkerSpec:
             progress_strategy=strategy,
             progress_max_open=reports,
             progress_skip=_strings(raw.get("progress_skip", []), f"workers[{index}].progress_skip"),
+            reactions=_boolean(raw.get("reactions", True), f"workers[{index}].reactions"),
             extra_roadmap_prompt=_extra_roadmap_prompt(
                 raw.get("extra_roadmap_prompt"), f"workers[{index}].extra_roadmap_prompt"
             ),
@@ -591,6 +594,8 @@ class WorkerSpec:
             value["progress_max_open"] = self.progress_max_open
         if self.progress_skip:
             value["progress_skip"] = list(self.progress_skip)
+        if not self.reactions:
+            value["reactions"] = False
         for name in (
             "github_account",
             "conf",
@@ -673,6 +678,8 @@ class WorkerSpec:
         if self.progress_skip:
             # One argument: an area list is operator text and must not read as a flag.
             argv.append(f"--progress-skip={','.join(self.progress_skip)}")
+        if not self.reactions:
+            argv.append("--no-reactions")
         for field, flag in (
             (self.github_account, "--github-account"),
             (self.github_state_url, "--github-state-url"),
@@ -1919,6 +1926,8 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
         options.append("isolated home")
     if spec.get("restart") and spec["restart"] != "always":
         options.append(f"restart: {spec['restart']}")
+    if spec.get("reactions", True) is False:
+        options.append("no reactions")
     if options:
         lines.extend(_status_field("options", options, width))
     # Show extra environment: a worker configured differently from its peers is otherwise

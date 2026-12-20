@@ -54,6 +54,7 @@ from .agents import (
 from .budget import BudgetError
 from .budget_cli import add_budget_parser, cmd_budget
 from .claude_api import api_mode, configure_api
+from .cli_flags import add_doctor_flags, add_github_account_flag, add_source_flags
 from .config import (
     EXTRA_ROADMAP_PROMPT_MAX_CHARS,
     PROGRESS_STRATEGIES,
@@ -222,62 +223,6 @@ environment (each flag overrides its matching variable; full reference linked be
 full reference:
   https://github.com/TauCetiProject/TauCetiWorker/blob/main/docs/reference.md
 """
-
-
-def add_github_account_flag(p: argparse.ArgumentParser) -> None:
-    p.add_argument(
-        "--github-state-url",
-        default=argparse.SUPPRESS,
-        help="shared GitHub state service URL (Tau Ceti public mirror by default; empty disables)",
-    )
-    p.add_argument(
-        "--github-state-token-file",
-        default=argparse.SUPPRESS,
-        help="private service client token file (not needed for the public Tau Ceti mirror)",
-    )
-    p.add_argument(
-        "--github-account",
-        default=argparse.SUPPRESS,
-        metavar="LOGIN",
-        help="use this GitHub login without changing gh's active account; defaults to "
-        "$TAUCETI_GITHUB_ACCOUNT, otherwise current gh authentication. Independent of --account (Codex)",
-    )
-
-
-def add_source_flags(parser):
-    parser.add_argument(
-        "--github",
-        action=argparse.BooleanOptionalAction,
-        default=argparse.SUPPRESS,
-        help="discover GitHub PRs (default: enabled)",
-    )
-    parser.add_argument(
-        "--forgejo",
-        action=argparse.BooleanOptionalAction,
-        default=argparse.SUPPRESS,
-        help="discover Forgejo PRs (default: disabled; opt in for supervised trials)",
-    )
-    parser.add_argument(
-        "--forges", choices=("both", "github", "forgejo"), default=argparse.SUPPRESS, help=argparse.SUPPRESS
-    )
-    parser.add_argument(
-        "--new-pr-forge",
-        choices=("github", "forgejo"),
-        default=argparse.SUPPRESS,
-        help="destination for new PRs (default: github)",
-    )
-    parser.add_argument(
-        "--prefer-forge",
-        choices=("github", "forgejo"),
-        default=argparse.SUPPRESS,
-        help="within each landing tier, offer this forge's PR work first (default: no preference)",
-    )
-    parser.add_argument(
-        "--review-first",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="offer re-reviews and first reviews before any other PR work (default: landing order)",
-    )
 
 
 def add_work_flags(p: argparse.ArgumentParser) -> None:
@@ -543,6 +488,15 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="opt OUT of avoiding roadmap targets other contributors have claimed on the "
         "intentions board (claim-respect is on by default). Sets $TAUCETI_RESPECT_CLAIMS=false",
+    )
+    p.add_argument(
+        "--no-reactions",
+        dest="reactions",
+        action="store_false",
+        default=None,
+        help="keep this worker's claim on an author contest off GitHub: instead of a 👀 on the "
+        "contesting reply, the claim is a file that workers sharing this host's GitHub state "
+        "directory honour. Sets $TAUCETI_REACTIONS=0",
     )
     p.add_argument(
         "--auto-refresh",
@@ -1039,27 +993,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="target repository LOC for an integrated projection (repeatable; defaults: 1e6, 1e7, 1e8)",
     )
 
-    doctor = sub.add_parser("doctor", help="check the environment (tools, bubble, quota creds)")
-    add_github_account_flag(doctor)
-    extras = doctor.add_mutually_exclusive_group()
-    extras.add_argument(
-        "--no-extras", dest="extras", action="store_false", help="Report only core project setup checks"
-    )
-    extras.add_argument("--extras", dest="extras", action="store_true", help=argparse.SUPPRESS)
-    doctor.set_defaults(extras=True)
-    doctor.add_argument("--online", action="store_true")
-    doctor.add_argument("--workflow")
-    doctor.add_argument("--field", action="append", default=[])
-    doctor.add_argument("--check", metavar="CHECK_ID", help="Report only this check, with its full repair instructions")
-    doctor.add_argument("--fix")
-    doctor.add_argument("--apply", action="store_true")
-    doctor.add_argument("--json", action="store_true")
+    # cli_flags.py defines the doctor flags: the package reads them for `doctor --host` before it
+    # loads the project configuration.
+    add_doctor_flags(sub.add_parser("doctor", help="check the environment (tools, bubble, quota creds)"))
 
     add_workers_parser(sub)
     add_budget_parser(sub)
     from .credits_cli import add_parser as add_credits_parser
 
     add_credits_parser(sub)
+    from .audits_cli import add_parser as add_audits_parser
+
+    add_audits_parser(sub)
     sub.add_parser("_fleet-protocol", help=argparse.SUPPRESS)
     target_info = sub.add_parser("_targets-inspect", help=argparse.SUPPRESS)
     target_info.add_argument("--file", type=Path, required=True)
@@ -1125,6 +1070,12 @@ def main(argv: list[str] | None = None) -> int:
     selected_conf, remaining = conf_argument(list(sys.argv[1:] if argv is None else argv))
     args = parser.parse_args(remaining)
     cmd = args.cmd
+    from . import HOST_DOCTOR
+
+    if HOST_DOCTOR and not (cmd == "doctor" and args.host):
+        # The package skipped the project bootstrap for `doctor --host` (cli_flags.py); nothing else
+        # may run without it.
+        raise Die("the project configuration was not loaded for this command; this is a bug in cli_flags.py")
     if cmd == "_relink-between-rounds":
         from .background_relink import main as relink_between_rounds
 
@@ -1158,6 +1109,10 @@ def main(argv: list[str] | None = None) -> int:
         from .credits_cli import command as credits_command
 
         return credits_command(args)
+    if cmd == "audits":
+        from .audits_cli import command as audits_command
+
+        return audits_command(args)
 
     from .config import max_open_prs
     from .overlaps import batch_size
@@ -1555,6 +1510,9 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         if problem:
             raise Die(problem)
         require_admin()  # Before quota/model selection, including on the loop-driver path.
+    # Before the outbox drain: replaying retained publications honours the switch.
+    if getattr(args, "reactions", None) is False:
+        os.environ["TAUCETI_REACTIONS"] = "0"
     if one_round and not getattr(args, "dry_run", False):
         from . import review_app
         from .github_outbox import drain
@@ -1903,10 +1861,24 @@ def _have(tool: str) -> bool:
 def cmd_doctor(args) -> int:
     from tauceti_tools.project import checkout_root
 
+    if args.host:
+        project_flags = [f"--{f}" for f in ("online", "apply", "json") if getattr(args, f)]
+        project_flags += [f"--{f}" for f in ("workflow", "check", "fix") if getattr(args, f)]
+        project_flags += ["--field"] * bool(args.field) + ["--no-extras"] * (not args.extras)
+        if project_flags:
+            raise Die(f"tauceti doctor --host checks this host only; {', '.join(project_flags)} is for project setup")
+        return cmd_host_doctor(args)
     root = checkout_root()
-    if os.environ.get("TAUCETI_CONF") or any(
-        (root / file).is_file() for file in ("lean-toolchain", "lakefile.toml", "lakefile.lean")
-    ):
+    conf = os.environ.get("TAUCETI_CONF")
+    if conf or any((root / file).is_file() for file in ("lean-toolchain", "lakefile.toml", "lakefile.lean")):
+        # On stderr so --json output stays parseable. Contributors following the install guide often
+        # run doctor from their Tau Ceti clone and get the project report instead of the host table.
+        subject = os.environ.get("TAUCETI_CONF_SOURCE", conf) if conf else f"the Lean project at {root}"
+        print(
+            f"tauceti doctor: checking the setup of {subject}. "
+            "To check only this host's prerequisites, run `tauceti doctor --host`.",
+            file=sys.stderr,
+        )
         if problem := _virtualenv_data_problem():
             print(f"tauceti doctor: data root: {problem}", file=sys.stderr)
         from tauceti_tools.cli import main as project_doctor

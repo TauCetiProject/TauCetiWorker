@@ -1901,7 +1901,6 @@ KIRO_BUBBLE_MIN_VERSION = "0.7.31"
 # cache miss is non-fatal here. The custom domain is also what TauCeti's own CI publishes and reads
 # through (the LAKE_CACHE_*_PUBLIC repo variables). Keep the two in step.
 TAUCETI_CACHE_DOMAIN = os.environ.get("TAUCETI_CACHE_DOMAIN", "cache.taucetiproject.org")
-CACHE_PROBE_USER_AGENT = "tauceti-worker (+https://github.com/kim-em/TauCetiWorker)"
 TAUCETI_CACHE_SERVICE = os.environ.get("TAUCETI_CACHE_SERVICE", "tauceti-public")
 TAUCETI_CACHE_ARTIFACT_URL = os.environ.get("TAUCETI_CACHE_ARTIFACT_URL", f"https://{TAUCETI_CACHE_DOMAIN}/artifacts")
 TAUCETI_CACHE_REVISION_URL = os.environ.get("TAUCETI_CACHE_REVISION_URL", f"https://{TAUCETI_CACHE_DOMAIN}/revisions")
@@ -2250,7 +2249,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
                 output.seek(offset)
                 detail = output.read().decode(errors="replace")
             if rc == 0:
-                record_fetch(command, cwd, env)
+                record_fetch(command, cwd, env, detail)
                 log(f"host build caches: {label} cache ready")
                 return "ready"
             if attempt == 1 and re.search(r"(?i)no space left on device|disk quota exceeded|\bENOSPC\b", detail):
@@ -2480,17 +2479,16 @@ def tauceti_cache_unreachable_reason() -> str | None:
     where it is one loud line, not 30 minutes into a build the cache existed to avoid.
     """
     import urllib.error
-    import urllib.request
+
+    from . import cache_http
 
     if not TAUCETI_CACHE_REVISION_URL:
         return None
     url = f"{TAUCETI_CACHE_REVISION_URL}/"
     try:
-        # Cloudflare fronts the cache and answers 403 to Python's default `Python-urllib/x.y` user
-        # agent (a bot rule), which this probe would then report as "bucket not publicly readable"
-        # and stop every round. curl and Lake, which identify themselves, get the healthy 404.
-        req = urllib.request.Request(url, headers={"User-Agent": CACHE_PROBE_USER_AGENT})
-        with urllib.request.urlopen(req, timeout=30):
+        # cache_http identifies the client: the CDN answers urllib's default User-Agent 403, which
+        # this probe would report as "bucket not publicly readable" and stop every round.
+        with cache_http.urlopen(url, timeout=30):
             return None
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):

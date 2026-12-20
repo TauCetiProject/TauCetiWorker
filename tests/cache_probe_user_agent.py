@@ -15,6 +15,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import tauceti_worker as tc  # noqa: E402
+from tauceti_worker import cache_http  # noqa: E402
 
 failures = []
 
@@ -53,11 +54,36 @@ check(
 )
 check(
     "probe carries the worker User-Agent",
-    isinstance(req, ur.Request) and req.get_header("User-agent") == tc.agents.CACHE_PROBE_USER_AGENT,
+    isinstance(req, ur.Request) and req.get_header("User-agent") == cache_http.USER_AGENT,
 )
 check("probe is a GET", isinstance(req, ur.Request) and req.get_method() == "GET")
 check("probe uses a 30 s timeout", seen.get("timeout") == 30)
 check("a 404 means the host is serving us: no unreachable reason", reason is None)
+
+# Every other Python read of the cache identifies itself the same way: a request with urllib's
+# default User-Agent is refused 403 whether or not the map is published.
+from tauceti_queue import controller  # noqa: E402
+from tauceti_worker import build_cache_wait  # noqa: E402
+
+for name, call in (
+    ("build_cache_wait.published", lambda: build_cache_wait.published("0" * 40, "leanprover/lean4:v4.37.0")),
+    (
+        "controller.revision_map_published",
+        lambda: controller.revision_map_published(tc.agents.TAUCETI_CACHE_REVISION_URL + "/x.jsonl"),
+    ),
+):
+    seen.clear()
+    ur.urlopen = fake_urlopen
+    try:
+        answer = call()
+    finally:
+        ur.urlopen = real
+    req = seen.get("req")
+    check(
+        f"{name} carries the worker User-Agent",
+        isinstance(req, ur.Request) and req.get_header("User-agent") == cache_http.USER_AGENT,
+    )
+    check(f"{name} reads a 404 as unpublished", answer is False)
 
 if failures:
     print("cache_probe_user_agent: FAILED", failures)

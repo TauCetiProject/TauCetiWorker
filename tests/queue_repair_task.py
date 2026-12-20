@@ -187,7 +187,7 @@ if args[:2] == ["cache", "get"]:
     print("downloaded artifact 0011")
     sys.exit(0)
 if args[:3] == ["exe", "cache", "get"]:
-    sys.exit(0)
+    sys.exit(1 if os.environ.get("STUB_LAKE_MATHLIB_FAIL") == "1" else 0)
 if args[:1] == ["build"]:
     import json
     skip = {args[args.index("-o") + 1]} if "-o" in args else set()
@@ -1385,6 +1385,7 @@ class Fixture(unittest.TestCase):
         status.start()
         self.addCleanup(status.stop)
         os.environ.pop("STUB_LAKE_CACHE_FAIL", None)
+        os.environ.pop("STUB_LAKE_MATHLIB_FAIL", None)
         os.environ.pop(repair_sandbox.BACKGROUND_VARIABLE, None)
         os.environ.pop("STUB_LAKE_CACHE_FAIL_REVS", None)
         os.environ.pop("STUB_LAKE_REPAIR_REVS", None)
@@ -2638,11 +2639,61 @@ class ToolchainBumpWithoutArtifacts(Fixture):
         self.assertEqual(outcome["status"], "adopted", outcome)
         self.assertNotIn("parallel", outcome)
 
-    def test_a_preparation_is_still_released(self):
-        os.environ["STUB_LAKE_CACHE_FAIL"] = "1"
+    def prepare_task(self) -> dict:
         raw = self.content.task(kind="prepare")
         raw["diagnostics"] = []
+        raw["extra"] = {**raw["extra"], "renew_after": 0.2}
         self.service.tasks = {1: raw}
+        return raw
+
+    def script(self, text: str) -> None:
+        path = self.root / "build-script.txt"
+        path.write_text(text)
+        os.environ["STUB_LAKE_BUILD_SCRIPT"] = str(path)
+        (BIN / "sandbox-env.json").write_text(
+            json.dumps({"STUB_DIR": str(self.stub_dir), "STUB_LAKE_BUILD_SCRIPT": str(path)})
+        )
+
+    def test_a_preparation_streams_its_build_cold_and_repairs_what_fails(self):
+        """Batch 1800's toolchain bump (2026-12-20): its preparation was released on every claim."""
+        os.environ["STUB_LAKE_CACHE_FAIL"] = "1"
+        self.prepare_task()
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertEqual(self.service.releases, [], "a toolchain bump's preparation is not released")
+        self.assertTrue(self.state()["artifacts"]["cold"])
+        self.assertIn("stream_build", outcome, "the cold build is how the preparation finds what fails")
+        self.assertTrue(any("exe cache get" in c for c in self.lake_calls()), "Mathlib comes from its own cache")
+        self.assertEqual(len(self.agent_calls()), 1)
+        prompt = self.agent_calls()[0]["prompt"]
+        self.assertIn("has finished: exit 1, 1 error", prompt, "the streamed error goes to the agent")
+        self.assertNotIn("The build is cold", prompt, "the stream has built the tree the agent works in")
+        self.assertEqual((outcome["artifacts"]["cold"], outcome["artifacts"]["built_cold"]), (False, True))
+
+    def test_a_preparation_whose_cold_build_is_clean_is_prepared(self):
+        os.environ["STUB_LAKE_CACHE_FAIL"] = "1"
+        self.prepare_task()
+        self.script("✔ [1/3] Built TauCeti.One (0.1s)\n✔ [2/3] Built TauCeti.Two (0.1s)\nexit 0\n")
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual((outcome["status"], outcome["reason"]), ("released", "prepared_clean"), outcome)
+        self.assertEqual(self.agent_calls(), [])
+
+    def test_a_cold_preparation_that_runs_out_of_time_fails_instead_of_retrying(self):
+        os.environ["STUB_LAKE_CACHE_FAIL"] = "1"
+        self.prepare_task()
+        self.script("✔ [1/3] Built TauCeti.One (0.1s)\nsleep 30\nexit 0\n")
+        cfg = self.config(build_timeout=1)
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual((outcome["status"], outcome["reason"]), ("released", "agent_failed"), outcome)
+        self.assertIn("cold build did not finish", outcome["detail"])
+        self.assertEqual(self.agent_calls(), [])
+
+    def test_a_preparation_without_mathlib_s_cache_is_still_released(self):
+        os.environ["STUB_LAKE_CACHE_FAIL"] = "1"
+        self.prepare_task()
+        os.environ["STUB_LAKE_MATHLIB_FAIL"] = "1"
         cfg = self.config()
         outcome = repair_task.claim_and_run(cfg, self.client(cfg))
         self.assertEqual(outcome["status"], "released", outcome)

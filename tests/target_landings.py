@@ -20,6 +20,10 @@ SUBJECT = f"{REPO}#7"
 NATIVE = f"forgejo:https://forge.example/prefix/{REPO}@91#7"
 
 
+def unreached(sha, tip=TIP):
+    return f"repos/team/Math/commits?sha={sha}&not={tip}&limit=1&stat=false&verification=false&files=false"
+
+
 def comment(subject=SUBJECT, *, sha=SHA, branch="release/next", login="tauceti-queue[bot]"):
     marker = f"<!-- tauceti-queue landed:{subject}:41:{sha} -->"
     return {
@@ -48,10 +52,7 @@ class Proof(unittest.TestCase):
                 "total_commits": 0,
                 "commits": [],
             },
-            f"repos/team/Math/compare/{sha}...{TIP}?files=false&verification=false": {
-                "total_commits": 2,
-                "commits": [{"sha": TIP}],
-            },
+            unreached(sha): [],
             f"repos/team/Math/git/commits/{sha}": {
                 "sha": sha,
                 "message": f"A real queue squash (#7)\n\nSource-PR: {subject}\nAccepted-Head: {'d' * 40}\n\nExplanation.",
@@ -191,12 +192,18 @@ class Proof(unittest.TestCase):
         self.comments = [comment(NATIVE)]
         self.assertFalse(self.check(native=True))  # no native identity supplied
 
-    def test_native_zero_forward_without_common_history_is_not_ancestry(self):
+    def test_native_zero_forward_off_the_branch_is_not_ancestry(self):
         check = self.native()
-        key = f"repos/team/Math/compare/{SHA}...{TIP}?files=false&verification=false"
-        for value in [{"total_commits": 0, "commits": []}, None, OSError("offline")]:
-            self.responses[key] = value
+        # A zero forward comparison also answers a commit with no history in common with the tip.
+        for value in [[{"sha": SHA}], None, {}, OSError("offline")]:
+            self.responses[unreached(SHA)] = value
             self.assertFalse(check())
+
+    def test_native_ancestry_reads_one_commit_whatever_landed_since(self):
+        check = self.native()
+        self.assertTrue(check())
+        self.assertIn(unreached(SHA), self.calls)
+        self.assertNotIn(f"repos/team/Math/compare/{SHA}...{TIP}?files=false&verification=false", self.calls)
 
     def test_native_forward_commits_or_malformed_comparison_fail(self):
         check = self.native()
@@ -246,7 +253,7 @@ class Proof(unittest.TestCase):
 
 
 class NativeAdapter(unittest.TestCase):
-    def source(self, comments, *, branch_error=None, compare_error=None):
+    def source(self, comments, *, branch_error=None, compare_error=None, listing_error=None):
         from tauceti_tools.ci_candidate import RepositoryIdentity
         from tauceti_tools.forge import Forge, ForgeError, RepositoryRef
 
@@ -269,8 +276,10 @@ class NativeAdapter(unittest.TestCase):
                 raise compare_error
             if f"{TIP}...{SHA}" in path:
                 return {"total_commits": 0, "commits": []}
-            if f"{SHA}...{TIP}" in path:
-                return {"total_commits": 2, "commits": [{"sha": TIP}]}
+            if path == unreached(SHA):
+                if listing_error is not None:
+                    raise listing_error
+                return []
             raise AssertionError(path)
 
         api.request.side_effect = read
@@ -293,6 +302,17 @@ class NativeAdapter(unittest.TestCase):
         )
         with patch.object(proof, "native_commit_binds", return_value=True):
             self.assertFalse(source.target_queue_landed(7, "release/next"))
+
+    def test_missing_listed_commit_fails_candidate_without_stalling_source(self):
+        from tauceti_tools.forge import ForgeError
+
+        subject = f"forgejo:https://forge.example/{REPO}@91#7"
+        source = self.source(
+            [comment(subject)], listing_error=ForgeError("nominated object does not exist", status=404)
+        )
+        with patch.object(proof, "native_commit_binds", return_value=True):
+            self.assertFalse(source.target_queue_landed(7, "release/next"))
+            self.assertTrue(self.source([comment(subject)]).target_queue_landed(7, "release/next"))
 
     def test_missing_branch_or_comments_report_source_unavailable(self):
         from tauceti_tools.forge import ForgeError
