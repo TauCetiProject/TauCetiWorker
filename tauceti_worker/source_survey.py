@@ -11,8 +11,8 @@ from dataclasses import asdict, dataclass
 
 from tauceti_tools.forge import Incomplete, RepositoryRef
 
-from . import peer_claims
-from .constants import MERGEABILITY_CHECKS, REFRESH_FAILURE_LIMIT, REFRESH_LOCK_WAIT_S
+from . import net_connect, peer_claims
+from .constants import MERGEABILITY_CHECKS, REFRESH_DEADLINE_S, REFRESH_FAILURE_LIMIT, REFRESH_LOCK_WAIT_S
 from .source_identity import SourceActor, maintains_author
 from .survey import (
     PRInfo,
@@ -152,25 +152,39 @@ def discovery_key(source):
 # How long a host's workers share one open-PR listing. Each refresh pages the server's
 # update-ordered listing, which a loaded Forgejo answers in tens of seconds a page.
 DISCOVERY_TTL = 120
-# After a refresh fails, how long the host waits before another worker tries one.
-DISCOVERY_FAILURE_BACKOFF = 60
-# How old a last good listing may be and still answer while refreshes fail. Discovery and the
-# account's open-PR count tolerate a few minutes' staleness; an unknown count stops authoring.
-DISCOVERY_STALE_LIMIT = 600
+# After a refresh fails, how long the host waits before another worker or agent tries one: at
+# least DISCOVERY_FAILURE_BACKOFF seconds, and up to DISCOVERY_FAILURE_JITTER times that again,
+# chosen at random by the failing refresh so hosts drift apart. A failing refresh costs the server
+# a minute or more a page (10 Dec 2026: Forgejo at load 33 cut most pages at nginx's 60 s), so a
+# one-minute backoff kept a listing running about three quarters of the time on every host.
+DISCOVERY_FAILURE_BACKOFF = 150
+DISCOVERY_FAILURE_JITTER = 1.0
+DISCOVERY_FAILURE_BACKOFF_MAX = DISCOVERY_FAILURE_BACKOFF * (1 + DISCOVERY_FAILURE_JITTER)
+# How old a last good listing may be and still answer while refreshes fail. Longer than one full
+# listing without a stored base (about 20 minutes at 1,091 open PRs on 14 Dec 2026, though
+# forgejo_reads.LISTING_BUDGET allows more), so a failing refresh keeps serving discovery while
+# a full one runs. Safe: such a listing serves
+# discovery only, and the account's open-PR count from it is unknown, which stops authoring.
+DISCOVERY_STALE_LIMIT = 1800
+# How long a survey waits for another worker's refresh before taking the last good listing, or
+# waiting a round for one. A refresh may take minutes (forgejo_reads.LISTING_BUDGET); a typical
+# one, two or three slow pages, ends within this and still answers its waiters.
+DISCOVERY_LOCK_WAIT = 60
 
 
 def discovery_inventory(source, *, numbers=None, fallback=None):
     """Share advisory discovery, leaving explicit targets and fresh reads direct.
 
     A shared list can lag writes for DISCOVERY_TTL seconds after its completed fetch. When a
-    refresh fails, no worker on the host lists again for DISCOVERY_FAILURE_BACKOFF seconds, and
-    until then the last good listing answers if it is at most DISCOVERY_STALE_LIMIT seconds old
-    and no write has invalidated it since; `fallback`, a dict, then receives its `age`. Such a
-    listing serves discovery only: the account's open-PR count from it is unknown. It never
-    supplies a claim, review verdict or permission to publish; dispatch still validates the
-    selected PR through its source. Selected-state corrections invalidate the qualified discovery
-    generation. A source with `inventory` refreshes the last stored listing, whatever its age or
-    generation, instead of listing again.
+    refresh fails or its process dies, no worker on the host lists again for between
+    DISCOVERY_FAILURE_BACKOFF and DISCOVERY_FAILURE_BACKOFF_MAX seconds, and until then the last
+    good listing answers if it is at most DISCOVERY_STALE_LIMIT seconds old and no write has
+    invalidated it since; `fallback`, a dict, then receives its `age`. Such a listing serves
+    discovery only: the account's open-PR count from it is unknown. It never supplies a claim,
+    review verdict or permission to publish; dispatch still validates the selected PR through its
+    source. Selected-state corrections invalidate the qualified discovery generation. A source
+    with `inventory` refreshes the last stored listing, whatever its age or generation, instead of
+    listing again.
     """
     if getattr(source, "shared_inventory", False) is not True or numbers:
         return source.open_prs()
@@ -192,12 +206,13 @@ def discovery_inventory(source, *, numbers=None, fallback=None):
         fetch,
         identity=identity,
         ttl=DISCOVERY_TTL,
-        lock_timeout=300,
+        lock_timeout=DISCOVERY_LOCK_WAIT,
         generation_scope=discovery_scope(source),
         coalesce_failures=True,
         # A full listing outlasts many writes; once stored, a refresh brings it up to date.
         keep_base=True,
         failure_backoff=DISCOVERY_FAILURE_BACKOFF,
+        failure_jitter=DISCOVERY_FAILURE_JITTER,
         stale_for=DISCOVERY_STALE_LIMIT,
         fallback=observed,
     )
@@ -357,7 +372,9 @@ def refresh_index(rs, entries):
     Every PR whose current (updatedAt, head) has no observation is read, so each change to a PR
     costs the host one read, whichever worker notices it first. One worker refreshes at a time;
     the others wait, recheck, and find the PRs it read already current. A run of failed reads
-    stops the refresh (the source is unavailable) and the next survey continues it.
+    stops the refresh (the source is unavailable) and the next survey continues it. So does
+    REFRESH_DEADLINE_S: the lock is shared by every worker on the host, so no read starts after it
+    and every connection opened under the lock ends by it (net_connect.deadline).
     """
     stale = [(p, stages) for p, stages in entries if _needs_read(rs, p, stages)]
     if not stale:
@@ -371,15 +388,19 @@ def refresh_index(rs, entries):
     labels = priority_labels()
     stale.sort(key=lambda entry: not has_priority_label(entry[0], labels))
     reads = failures = 0
-    with rs.refresh_lock(REFRESH_LOCK_WAIT_S) as held:
+    with rs.refresh_lock(REFRESH_LOCK_WAIT_S) as held, net_connect.deadline(REFRESH_DEADLINE_S):
         if not held:
             return 0, len(stale)
         for index, (p, stages) in enumerate(stale):
+            if net_connect.expired():
+                return reads, len(stale) - index
             failed = False
             if not rs.current(p.number):
                 reads += 1
                 failed = rs.gh_meta(p.number).provenance in ("stale", "fetch_failed")
             if not failed and _wants_thread(rs, p, stages) and not rs.current(p.number, contest=True):
+                if net_connect.expired():
+                    return reads, len(stale) - index
                 reads += 1
                 rs.newest_contest_reply(p.number)
                 failed = p.number in rs.thread_failures

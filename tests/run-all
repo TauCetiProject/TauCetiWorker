@@ -87,6 +87,7 @@ RUN_STDLIB=(
   queue_repair_experiment.py
   queue_repair_task.py
   queue_repair_additive.py
+  queue_module_times.py
   queue_repair_locks.py
   queue_repair_cleanup.py
   queue_install_releases.py
@@ -97,6 +98,7 @@ RUN_STDLIB=(
   queue_repair_stream_publish.py
   queue_claude_stdin.py
   expanded_cache.py
+  fetch_reuse.py
   canonical_store.py
   cache_storage.py
   local_lint.py
@@ -136,6 +138,7 @@ RUN_STDLIB=(
   fork_authoring.py
   fleet_capacity.py
   forge_inventory.py
+  forgejo_backup.py
   forgejo_mirror.py
   forgejo_restore.py
   forge_contracts.py
@@ -187,6 +190,7 @@ RUN_STDLIB=(
   pr_targeting.py
   preflight_review_lake.py
   gh_min_version.py
+  doctor_mode.py
   workflow_scope.py
   prices.py
   progress_tool_failure_log.py
@@ -256,6 +260,7 @@ RUN_STDLIB=(
   queue_statistics.py
   queue_admission_state.py
   queue_admission.py
+  queue_signers.py
   queue_admission_evidence.py
   queue_insertion_check.py
   queue_admission_adapter.py
@@ -303,6 +308,7 @@ RUN_STDLIB=(
   rubric_bundle.py
   safe_exists.py
   scoreboard_trust.py
+  review_signers.py
   security_audit.py
   security_audit_pool.py
   security_audit_watchdog.py
@@ -313,14 +319,18 @@ RUN_STDLIB=(
   source_argument.py
   source_identity.py
   source_survey.py
+  net_connect.py
   worker_sources.py
   extra_roadmap_prompt.py
+  core_roadmaps.py
   spread_candidates.py
   ssl_cert_file.py
   production_config_check.py
   staging_journal_report.py
   status_labels.py
   target_list.py
+  credits.py
+  audit_queue.py
   roadmap_reports.py
   target_landings.py
   target_maintenance.py

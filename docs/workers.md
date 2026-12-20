@@ -32,7 +32,10 @@ account's existing manager. Its `TAUCETI_FLEET_ADMISSION_FILE` names a private,
 controller-owned version-1 JSON policy with `expires_at` and an allowed `workers`
 list. The controller refreshes it while running. Missing, malformed, expired, or
 clock-inconsistent policies prevent new rounds and paid Claude API admissions;
-an already-started agent session runs to completion. Workers report
+an already-started agent session runs to completion. A review round is checked
+before its engine starts; its engine builds nothing and its reviewers have no
+shell, so its paid Claude API calls are admitted without a further fleet check
+(funding checks still apply to each call). Workers report
 `waiting-capacity` while draining instead of being terminated. Workers without
 the environment variable behave as before.
 
@@ -61,7 +64,8 @@ and `fractional_percent` for a fractional slot. Designated workers select an
 area before their survey from the intersection of that list and their eligible
 live areas, then run the normal maintenance, review, and authoring cascade within
 that area. The fractional slot takes that draw with the supplied integer
-percentage each round. Other workers retain the full random draw, and a worker with a
+percentage each round. A focus area is drawn whether or not it is core. Other workers retain
+the ordinary random draw among the core roadmaps, and a worker with a
 [target list](target-lists.md) draws from its list instead. Explicit `--roadmap-only` and
 `--roadmap-skip` settings retain precedence; the usual maintenance and review
 priorities apply within the chosen area. Stale/malformed focus or no remaining
@@ -131,7 +135,7 @@ rest) when no review is claimable. A few review-first workers keep approvals flo
 the queue while the rest of the pool works through long conflict rebases.
 
 Set `TAUCETI_PRIORITY_LABELS` in a worker's environment to a comma-separated list of labels
-(case-insensitive, for example `grh`) to have every worker review PRs carrying one of them before
+(case-insensitive, for example `grh`) to have every reviewer's worker review PRs carrying one of them before
 any other PR work, on either forge. On a fleet host, `tauceti-fleet workers HOST --env
 TAUCETI_PRIORITY_LABELS=grh` sets it for every worker and `--unset-env TAUCETI_PRIORITY_LABELS`
 switches it off; empty means off. Label names may contain spaces. Those reviews share the
@@ -365,13 +369,17 @@ other top-level key is an error, as is any unrecognized field inside a
 | `sandbox` | string | `"host"` | `host` or `bubble`. Progress-report rounds always run on the host |
 | `ignore_quota` | bool | `false` | Skip soft pacing. Provider hard limits still apply; an `auto` worker cannot launch with this enabled |
 | `auto_refresh` | bool | `false` | Renew this worker's Claude access token when it expires, instead of parking until a human runs `claude`. Only safe when nothing else uses the same credential file — the refresh token is single-use. See [quota and pacing](quota.md) |
-| `roadmap_only` | string | unset | The single roadmap area for roadmap rounds. `""` means all areas; unset means a fresh random area each round |
+| `roadmap_only` | string | unset | The single roadmap area for roadmap rounds. `""` leaves the area to the agent; unset means a fresh random area each round |
 | `roadmap_skip` | string list | `[]` | Roadmap areas to exclude. `roadmap_only` wins on overlap |
+| `all_roadmaps` | bool | unset | `true`: rounds that choose their own area choose among every roadmap, not only the core ones. `false`: only the core ones, even when the manager's environment sets `TAUCETI_ALL_ROADMAPS=1`. Unset: as that environment says |
 | `roadmap_targets` | string | unset | Absolute path of an operator [target list](target-lists.md). Roadmap rounds author only its open items whose prerequisites have landed, one claimed item per round. Owned marked pull requests also take priority within each existing maintenance/review stage. Several workers may name the same file |
+| `goal` | string | unset | Name of a [goal](target-lists.md#goals): roadmap rounds author from `goals/NAME-items.md` of the roadmap repository, as `--goal NAME`. Letters, digits, `_` and `-`. Blank means none, overriding a `TAUCETI_GOAL` the manager inherited; unset leaves both goal variables to the worker's environment. Exclusive with `roadmap_targets` |
+| `goal_only` | bool | `false` | `--goal-only`: a round with no eligible goal item authors nothing instead of drawing one of the goal's areas. Requires `goal`. Whenever `goal` is set, even blank, the worker is launched with `--goal-only` or `--no-goal-only`, so `TAUCETI_GOAL_ONLY` from the manager's environment does not apply |
 | `roadmap_extra_identities` | string list | `[]` | Extra GitHub logins whose claimed intentions count as this worker's own |
 | `extra_roadmap_prompt` | string | unset | Operator guidance rendered into the roadmap prompt, steering target choice within the designated roadmap. Not blank, at most 4096 characters; other phases ignore it |
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
 | `own_branches` | string | unset | Regular expression searched in a pull request's head branch name. When set, `rebase`, `fix`, `fix-ci`, `bump`, and `lint-repair` take only matching pull requests, and `max_open_prs` counts only this account's matching ones; reviews are unaffected, but automatic closure takes only matching pull requests. For an account that several operators share: roadmap branches end in `-<worker id>`, so `-(alpha\|beta)$` selects the work of the workers `alpha` and `beta`. Rejected by `apply --check` if malformed |
+| `reactions` | bool | `true` | Whether a contest re-review is claimed with a 👀 on GitHub as well as in the shared GitHub state directory; `false` keeps the claim only in that directory (`--no-reactions`); no effect on a Forgejo source, which coordinates with Git leases |
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
 | `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, or Kiro. Requires an explicit `agent` |
@@ -522,6 +530,29 @@ restores CI's outputs by hard link. Modules CI has not published are the agent's
 are left alone. The receipt counts `ci_disagreeing_traces`, `ci_disagreeing_removed` and
 `ci_disagreeing_skipped` (deferred because a file was busy).
 
+Most preparations have nothing to expand, yet each ran `lake cache get` twice (the branch, then
+main) at about a minute of CPU each, only to rewrite mappings the host already had. A fetch's
+effect is fixed by the revision map it picks, the archives that map names and the mapping form
+Lake writes for a row. So when the map Lake would pick is already in the round's download
+directory (with `--rev`, that revision; without, the first commit on `git rev-list HEAD -n
+<max-revs>` with a map there), every archive it names was seeded there, every local-path dependency
+exists, and a real fetch for the same workspace configuration (lakefile, `lake-manifest.json`,
+`lean-toolchain`, `.lake/package-overrides.json`, Lake executable, `ELAN_TOOLCHAIN`, Lake
+configuration and command shape) recorded its mapping form under the pool's
+`fetch-reuse/` in the last 12 hours, preparation answers the fetch itself and Lake does not run.
+Without `--rev`, Lake asks the service about each commit above that first map, so a fix branch,
+whose own commits CI has usually not published, would always run Lake. Preparation instead asks
+the service the same question, last and only once everything local qualifies: the same `curl`
+command Lake runs, in the checkout with the fetch's environment, at the revision-map URL Lake
+logged for this configuration (kept in the record, and used only while its toolchain scope names
+the toolchain elan selects for the checkout). Only when each of those commits (at most 32, within
+60 seconds in all) gets a 404, which Lake reads as "no map", is the walk answered from the nearest
+mapped ancestor. Any other answer, including a published map or an error, runs Lake. These
+answers are not remembered between rounds.
+Anything else, including any error, runs Lake as before, and a real fetch re-records. Answered
+mappings enter the manifest exactly as Lake's would; a later real fetch in the same round still
+writes after them. The receipt counts `fetch_reused`; `TAUCETI_CACHE_FETCH_REUSE=0` turns it off.
+
 Agents do not fetch TauCeti's cache themselves. Run with the worker's private `LAKE_CACHE_DIR`,
 `lake cache get` would rewrite every mapping preparation expanded back to its archive, Lake would
 unpack a private copy of each module it then builds, and the next preparation would rewrite the
@@ -644,11 +675,15 @@ before.
 The collector measures allocated bytes across shared and worker-private caches, counting
 hard-linked inodes once. Its eviction target defaults to 25% of filesystem capacity;
 `TAUCETI_CACHE_MAX_GIB` sets an explicit target instead. Pressure collection begins when
-that target is exceeded or free space falls below 15%, and aims to restore 20% free space.
+that target is exceeded or free space falls below 15%, and aims to restore 20% free space. On large
+disks these reserves are capped at 40 and 60 GiB free, but never below 2.5% and 3% of the disk: on
+a 3.5 TiB host collection starts below about 89 GiB free and stops at about 107 GiB, above a 60 GiB
+host disk alarm (decision 411). The start reserve grows only on disks over 1600 GiB, the stop
+reserve over 2000 GiB.
 The full measurement walks every name in the shared pool and in every worker's build trees, which
 keeps their filesystem metadata cached, so collections in between reuse the last one, grown by the
 device's growth since. A full measurement runs every 12 hours (`TAUCETI_CACHE_INVENTORY_HOURS`),
-at once when free space nears 20% or growth may have crossed the target, and, once one has found
+at once when free space nears 20% (at most 60 GiB, on every disk size) or growth may have crossed the target, and, once one has found
 the target exceeded, again for the target alone only every 6 hours
 (`TAUCETI_CACHE_CAP_INVENTORY_HOURS`): where workers' own build trees hold most of the bytes,
 deletion cannot meet the target, and walking again every run only confirms it. The cleanup report's
@@ -724,9 +759,9 @@ so these policy files are never listed as workers. An operator-supplied `LAKE_CA
 measured or deleted. The cap bounds the store between rounds, not within one: a cold worker's first
 round can still write several GiB before the next boundary.
 
-Below 5% free space, new rounds enter `waiting-storage`, without consuming repair attempts
-or escalating failure backoff. Existing rounds continue; admission resumes automatically above
-15% free. The existing cleanup service is requested asynchronously under pressure, with a
+Below 5% free space (at most 20 GiB), new rounds enter `waiting-storage`, without consuming repair
+attempts or escalating failure backoff. Existing rounds continue; admission resumes automatically
+above 15% free (at most 40 GiB, on every disk size). The existing cleanup service is requested asynchronously under pressure, with a
 five-minute request cooldown, in addition to its hourly schedule. No root, GitHub requests,
 whole-fleet drain, or human-resume action is needed.
 
@@ -805,7 +840,10 @@ entry with `enabled = true`.
 | `--auto-refresh` | `auto_refresh` |
 | `--roadmap-only AREA` | `roadmap_only` |
 | `--roadmap-skip AREAS` | `roadmap_skip`, as a comma-separated list |
+| `--all-roadmaps`, `--no-all-roadmaps` | `all_roadmaps` (`true`, `false`); neither leaves it unset |
 | `--roadmap-targets FILE` | `roadmap_targets`, made absolute |
+| `--goal NAME` | `goal` |
+| `--goal-only` | `goal_only` |
 | `--extra-roadmap-prompt TEXT` | `extra_roadmap_prompt` |
 | `--source PATH_OR_URL` | `source`; also requires `roadmap` in `--only` and a non-empty `--roadmap-only` |
 | `--author-model MODEL` | `author_model` |
@@ -815,8 +853,9 @@ entry with `enabled = true`.
 | `--stream` | `stream` |
 | `--isolate-home` | `isolate_home`; useful when the id is `default` |
 
-`add` cannot set `roadmap_extra_identities`, `respect_claims`, `own_branches`, or `restart`, and
-always writes `enabled = true`. Use `workers edit` for those.
+`add` cannot set `roadmap_extra_identities`, `respect_claims`, `own_branches`,
+`reactions`, or `restart`, and always writes `enabled = true`. Use `workers edit`
+for those.
 
 ## Actions
 
@@ -897,6 +936,18 @@ To deploy new worker code without losing work:
 A runner still executing the previous release does not understand the
 graceful request; the manager then waits until that worker reports that it is
 sleeping between rounds, and stops it then.
+
+Workers of the old and new release share the host's records while a rolling
+deploy runs, so a change to a shared record format can take full effect only
+once every old round has ended. The Forgejo lease back-off is one: since
+reviews and branch leases (fix, rebase and other branch writes) got separate
+pauses, an old worker's branch lease timeout or success still writes the review
+pause, so it can pause or end the new workers' reviews, and old workers' branch
+work still waits out review pauses and ignores branch pauses. This is intended
+and lasts only until the old rounds exit. The lease slots and each kind's probe
+stay shared and intact throughout, and the slot limit holds with one exception:
+an old worker admits a review probe before counting the slots, so its probe
+can be one attempt over the limit when the slots are full.
 
 ## The manager, and running past logout
 

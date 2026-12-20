@@ -7,6 +7,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 import dataclasses
 import importlib
 import json
+import os
 import random
 import sys
 import tempfile
@@ -31,6 +32,14 @@ class SourceSurveys(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        # Each test's host-shared answers (the Forgejo actor among them) start empty.
+        environment = patch.dict(
+            os.environ,
+            TAUCETI_GITHUB_SHARED_DIR=str(Path(self.temporary.name) / "shared"),
+            TAUCETI_GITHUB_CACHE_BYPASS="0",
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
         self.cfg = SimpleNamespace(wid="test", state=Path(self.temporary.name))
         self.forge = Forge("forgejo", "https://git.example.org")
         self.repo = RepositoryRef(self.forge, "one/project")
@@ -210,7 +219,7 @@ class SourceSurveys(unittest.TestCase):
         self.run_survey()
         self.run_survey()
         self.assertEqual(self.api.pulls.call_count, 1)
-        self.assertEqual(self.api.request.call_count, 2, "actor must be fresh on each survey")
+        self.assertEqual(self.api.request.call_count, 1, "the credential's actor is shared across surveys")
         self.source.invalidate(1)
         self.run_survey()
         self.assertEqual(self.api.pulls.call_count, 2)
@@ -801,6 +810,83 @@ class PriorityRefresh(unittest.TestCase):
         self.assertEqual(sorted(read[:2]), [17, 23])
         self.assertEqual(reads, 2 + REFRESH_FAILURE_LIMIT)
         self.assertEqual(deferred, len(entries) - reads)
+
+    def test_the_refresher_releases_the_lock_at_its_deadline(self):
+        import contextlib
+
+        from tauceti_worker import net_connect
+        from tauceti_worker.source_survey import REFRESH_DEADLINE_S, refresh_index
+
+        clock = [1000.0]
+        read, held, remaining = [], [], []
+
+        class Index:
+            thread_failures = set()
+
+            def current(self, number, contest=False):
+                return False
+
+            @contextlib.contextmanager
+            def refresh_lock(self, wait):
+                held.append(True)
+                try:
+                    yield True
+                finally:
+                    held.append(False)
+
+            def gh_meta(self, number):
+                read.append(number)
+                remaining.append(net_connect.remaining())
+                clock[0] += REFRESH_DEADLINE_S / 4  # a slow source: every read succeeds, slowly
+                return SimpleNamespace(provenance="fresh")
+
+        entries = [
+            (PRInfo(n, "a" * 40, "b", "o", "r", False, "MERGEABLE", "x", True, False), frozenset({"rebase"}))
+            for n in range(1, 30)
+        ]
+        with patch.object(net_connect, "_now", lambda: clock[0]):
+            reads, deferred = refresh_index(Index(), entries)
+        # No read starts after the deadline, and the lock is released then, not after all 29 reads.
+        self.assertEqual(reads, 4)
+        self.assertEqual(deferred, len(entries) - 4)
+        self.assertEqual(held, [True, False])
+        # Every connection a read opens under the lock is bounded by the time left.
+        self.assertEqual(remaining, [REFRESH_DEADLINE_S * (4 - i) / 4 for i in range(4)])
+        self.assertIsNone(net_connect.remaining(), "the deadline ends with the lock")
+
+    def test_no_thread_read_starts_after_the_deadline(self):
+        import contextlib
+
+        from tauceti_worker import net_connect
+        from tauceti_worker.source_survey import REFRESH_DEADLINE_S, refresh_index
+
+        clock = [1000.0]
+        threads = []
+
+        class Index:
+            thread_failures = set()
+
+            def current(self, number, contest=False):
+                return False
+
+            def refresh_lock(self, wait):
+                return contextlib.nullcontext(True)
+
+            def gh_meta(self, number):
+                clock[0] += REFRESH_DEADLINE_S  # this read uses the whole budget
+                return SimpleNamespace(provenance="fresh")
+
+            def newest_contest_reply(self, number):
+                threads.append(number)
+
+        entries = [
+            (PRInfo(n, "a" * 40, "b", "o", "r", False, "MERGEABLE", "x", True, False), frozenset({"contest"}))
+            for n in range(1, 4)
+        ]
+        with patch.object(net_connect, "_now", lambda: clock[0]):
+            reads, deferred = refresh_index(Index(), entries)
+        self.assertEqual(threads, [])
+        self.assertEqual((reads, deferred), (1, 3), "the PR whose thread was not read is deferred too")
 
 
 if __name__ == "__main__":

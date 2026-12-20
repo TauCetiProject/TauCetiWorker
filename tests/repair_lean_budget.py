@@ -122,7 +122,69 @@ class Grant(unittest.TestCase):
         self.assertIsNone(budget.tight(ROOMY))
         self.assertIsNone(budget.tight({"available": None, "pressure10": None, "pressure60": None}))
         self.assertIn("GiB available", budget.tight(TIGHT))
-        self.assertIn("pressure", budget.tight({**ROOMY, "pressure10": 45.0}))
+        self.assertIsNone(budget.tight({**ROOMY, "pressure10": 45.0}), "40% counts only sustained")
+        self.assertTrue(budget.pressured({**ROOMY, "pressure10": 45.0}))
+        self.assertFalse(budget.pressured({**ROOMY, "pressure10": None}))
+        self.assertIn("pressure", budget.tight({**ROOMY, "pressure10": 65.0}))
+
+    def test_a_cgroup_limit_close_to_use_stops_a_boost_and_falls_back(self):
+        # The repair slice's memory.high, lowered live by the fleet controller, while the host has room.
+        self.assertTrue(budget.boost_allowed({**ROOMY, "headroom": None}), "no finite limit")
+        self.assertTrue(budget.boost_allowed({**ROOMY, "headroom": 40 * GIB}))
+        self.assertFalse(budget.boost_allowed({**ROOMY, "headroom": 20 * GIB}))
+        self.assertIsNone(budget.tight({**ROOMY, "headroom": 20 * GIB}))
+        self.assertIn("cgroup memory limit", budget.tight({**ROOMY, "headroom": 2 * GIB}))
+
+    def test_the_memory_sample_reads_the_nearest_cgroup_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc, cg = Path(directory) / "proc", Path(directory) / "cgroup"
+            (proc / "self").mkdir(parents=True)
+            (proc / "meminfo").write_text("MemTotal: 134217728 kB\nMemAvailable: 100663296 kB\n")
+            (proc / "self/cgroup").write_text("0::/tauceti.slice/repair.slice/worker.service\n")
+            for name, high, current, file in (
+                ("tauceti.slice", "max", 90, 10),
+                ("tauceti.slice/repair.slice", 6, 5, 2),
+                ("tauceti.slice/repair.slice/worker.service", "max", 2, 0),
+            ):
+                group = cg / name
+                group.mkdir(parents=True)
+                (group / "memory.high").write_text(f"{high if high == 'max' else high * GIB}\n")
+                (group / "memory.max").write_text("max\n")
+                (group / "memory.current").write_text(f"{current * GIB}\n")
+                (group / "memory.stat").write_text(f"file {file * GIB}\nshmem 0\nfile_dirty {GIB // 2}\n")
+            (cg / "tauceti.slice/repair.slice/worker.service/memory.pressure").write_text(
+                "some avg10=1.00 avg60=1.00 avg300=1.00 total=1\nfull avg10=2.00 avg60=1.50 avg300=1.00 total=1\n"
+            )
+
+            def sample():
+                return budget.memory_sample(proc=proc, cgroup_root=cg)
+
+            # 6 GiB high, 5 GiB charged, 1.5 GiB of it clean cache: 2.5 GiB left.
+            self.assertEqual(
+                sample(), {"available": 96 * GIB, "pressure10": 2.0, "pressure60": 1.5, "headroom": int(2.5 * GIB)}
+            )
+            self.assertIn("cgroup memory limit", budget.tight(sample()))
+            # A hard memory.max lower than memory.high is the nearer limit.
+            (cg / "tauceti.slice/repair.slice/memory.max").write_text(f"{5 * GIB}\n")
+            self.assertEqual(sample()["headroom"], int(1.5 * GIB))
+            # Use far below the limit: the limit does not constrain.
+            (cg / "tauceti.slice/repair.slice/memory.max").write_text("max\n")
+            (cg / "tauceti.slice/repair.slice/memory.high").write_text(f"{80 * GIB}\n")
+            self.assertEqual(sample()["headroom"], int(76.5 * GIB))
+            self.assertTrue(budget.boost_allowed(sample()))
+            # Unreadable memory.stat: charged memory counts in full. Missing memory.current: no figure.
+            (cg / "tauceti.slice/repair.slice/memory.stat").unlink()
+            self.assertEqual(sample()["headroom"], 75 * GIB)
+            (cg / "tauceti.slice/repair.slice/memory.current").unlink()
+            self.assertIsNone(sample()["headroom"])
+            # Every limit `max`, or no limit files at all: no headroom figure, and that is no constraint.
+            (cg / "tauceti.slice/repair.slice/memory.high").write_text("max\n")
+            self.assertIsNone(sample()["headroom"])
+            # cgroup v1: no unified hierarchy line.
+            (proc / "self/cgroup").write_text("4:memory:/legacy\n")
+            self.assertEqual(
+                sample(), {"available": 96 * GIB, "pressure10": None, "pressure60": None, "headroom": None}
+            )
 
     def test_the_memory_sample_reads_this_host(self):
         sample = budget.memory_sample()
@@ -264,6 +326,154 @@ class Leases(unittest.TestCase):
         (self.root / budget.FALLBACK_FILE).write_text(json.dumps({"until": time.time() - 1}))
         with self.lease(critical=True):
             self.assertEqual(budget.build_env(16)["LEAN_NUM_THREADS"], "32", "until it lapses")
+
+    def test_one_pressure_spike_keeps_the_boost_and_sustained_pressure_ends_it(self):
+        self.idle_others()
+        pressured = {**ROOMY, "available": 22 * GIB, "pressure10": 41.2, "pressure60": 22.9}
+        with self.lease(critical=True) as lease:
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+            for _ in range(3):
+                for _ in range(budget.FALLBACK_SAMPLES - 1):
+                    lease.check(dict(pressured))
+                lease.check(dict(ROOMY))
+            self.assertEqual(limit.read_text().strip(), "32", "brief pressure, broken by a low sample")
+            self.assertFalse((self.root / budget.FALLBACK_FILE).exists())
+            for _ in range(budget.FALLBACK_SAMPLES):
+                lease.check(dict(pressured))
+            self.assertEqual(limit.read_text().strip(), "16")
+            record = json.loads((self.root / budget.FALLBACK_FILE).read_text())
+            self.assertIn(f"{budget.FALLBACK_SAMPLES} samples in a row", record["reason"])
+            self.assertLess(record["until"], time.time() + budget.FALLBACK_SECONDS + 60)
+        with self.lease(critical=True):
+            self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "16"}, "the next prepare too")
+
+    def test_a_pressure_spike_toward_the_oomd_limit_ends_the_boost_at_once(self):
+        self.idle_others()
+        with self.lease(critical=True) as lease:
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+            lease.check({**ROOMY, "pressure10": budget.FALLBACK_SPIKE_PRESSURE})
+            self.assertEqual(limit.read_text().strip(), "16")
+            self.assertTrue((self.root / budget.FALLBACK_FILE).exists())
+
+    def test_the_fallback_lasts_until_pressure_has_stayed_low(self):
+        self.idle_others()
+        path = self.root / budget.FALLBACK_FILE
+        with self.lease(critical=True) as lease:
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+            lease.check(dict(TIGHT))
+            first = json.loads(path.read_text())
+            now = time.time()
+            with patch.object(budget.time, "time", return_value=now + 600):
+                lease.check({**ROOMY, "pressure10": 45.0})
+            renewed = json.loads(path.read_text())
+            self.assertGreater(renewed["until"], first["until"] + 500, "pressure persists: held back")
+            self.assertEqual((renewed["at"], renewed["reason"]), (first["at"], first["reason"]))
+            self.assertEqual(renewed["sample"]["pressure10"], 45.0)
+            for later, sample in ((700, dict(ROOMY)), (800, {**ROOMY, "pressure10": 30.0})):
+                with patch.object(budget.time, "time", return_value=now + later):
+                    lease.check(sample)
+            self.assertEqual(json.loads(path.read_text())["until"], renewed["until"], "low pressure: lapses")
+            self.assertEqual(limit.read_text().strip(), "16", "the fallen-back task stays at the cap")
+        self.assertIsNotNone(budget.fallback_active(self.root, renewed["until"] - 1))
+        self.assertIsNone(budget.fallback_active(self.root, renewed["until"] + 1))
+
+    def test_after_another_fallback_only_tight_memory_latches(self):
+        self.idle_others()
+        unread = {"available": None, "pressure10": None, "pressure60": None}
+        with self.lease(critical=True) as lease:
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+            self.assertEqual(limit.read_text().strip(), "32")
+            for _ in range(budget.UNREAD_SAMPLES):
+                lease.check(dict(unread))
+            self.assertEqual(limit.read_text().strip(), "16")
+            lease.check({**ROOMY, "pressure10": 45.0})
+            self.assertFalse((self.root / budget.FALLBACK_FILE).exists(), "one sample at 40% is not tight")
+            for _ in range(budget.FALLBACK_SAMPLES - 1):
+                lease.check({**ROOMY, "pressure10": 45.0})
+            record = json.loads((self.root / budget.FALLBACK_FILE).read_text())
+            self.assertIn("samples in a row", record["reason"])
+
+    def test_a_failed_latch_write_is_retried_with_its_deadline(self):
+        self.idle_others()
+        path = self.root / budget.FALLBACK_FILE
+        with self.lease(critical=True) as lease:
+            budget.build_env(16)
+            with patch.object(budget, "_write_json", side_effect=OSError("read-only")):
+                lease.check(dict(TIGHT))
+            self.assertFalse(path.exists())
+            deadline = lease.latch["until"]
+            lease.check(dict(ROOMY))
+            record = json.loads(path.read_text())
+            self.assertEqual(record["until"], deadline)
+            self.assertEqual(record["sample"], TIGHT, "the evidence that latched it")
+
+    def test_a_sample_taken_before_the_boost_never_counts(self):
+        self.idle_others()
+        moderate = {**ROOMY, "pressure10": 45.0}
+        with self.lease(critical=True) as lease:
+            slots = []
+
+            def boost_meanwhile():
+                # The watch's sample is taken, then the build starts (its grant samples ROOMY).
+                if slots:
+                    return dict(ROOMY)
+                slots.append(None)
+                slots[0] = Path(budget.build_env(16)[budget.SLOTS_VARIABLE])
+                return dict(moderate)
+
+            with patch.object(budget, "memory_sample", side_effect=boost_meanwhile):
+                lease.check()
+            for _ in range(budget.FALLBACK_SAMPLES - 1):
+                lease.check(dict(moderate))
+            self.assertEqual((slots[0] / budget.LIMIT_FILE).read_text().strip(), "32")
+            lease.check(dict(moderate))
+            self.assertEqual((slots[0] / budget.LIMIT_FILE).read_text().strip(), "16")
+
+    def test_a_streak_skips_the_host_lock_and_the_next_sample_decides(self):
+        self.idle_others()
+        with self.lease(critical=True) as lease:
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+            with patch.object(budget, "allocation", side_effect=AssertionError("blocked on the host lock")):
+                for _ in range(budget.FALLBACK_SAMPLES - 1):
+                    lease.check({**ROOMY, "pressure10": 45.0})
+                self.assertEqual(limit.read_text().strip(), "32")
+                lease.check({**ROOMY, "pressure10": 45.0})
+            self.assertEqual(limit.read_text().strip(), "16")
+
+    def test_a_streak_still_honours_the_off_switch_and_unreadable_figures(self):
+        self.idle_others()
+        current = task()
+        with self.lease(current, critical=True) as lease:
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+            budget.update_settings(current, {"critical_jobs": 0, "host_jobs": 48})
+            lease.check({**ROOMY, "pressure10": 45.0})
+            self.assertEqual(limit.read_text().strip(), "16")
+        with self.lease(critical=True) as lease:
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+            lease.check({**ROOMY, "pressure10": None})
+            for _ in range(budget.UNREAD_SAMPLES - 1):
+                lease.check({**ROOMY, "available": None, "pressure10": 45.0})
+            self.assertLess(lease.pressured, budget.FALLBACK_SAMPLES)
+            self.assertEqual(limit.read_text().strip(), "16")
+            self.assertEqual(lease.fallback["reason"], "memory figures unreadable")
+
+    def test_no_streak_without_a_granted_boost(self):
+        self.idle_others()
+        with self.lease(critical=True) as lease:
+            with patch.object(lease, "_publish", side_effect=OSError("disk full")):
+                self.assertEqual(budget.build_env(16)["LEAN_NUM_THREADS"], "16")
+            for _ in range(budget.FALLBACK_SAMPLES):
+                lease.check({**ROOMY, "pressure10": 45.0})
+            self.assertFalse((self.root / budget.FALLBACK_FILE).exists())
+
+    def test_the_pressure_window_starts_with_the_boost(self):
+        self.idle_others()
+        with self.lease(critical=True) as lease:
+            for _ in range(budget.FALLBACK_SAMPLES - 1):
+                lease.check({**ROOMY, "pressure10": 45.0})
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+            lease.check({**ROOMY, "pressure10": 45.0})
+            self.assertEqual(limit.read_text().strip(), "32")
 
     def test_turning_the_setting_off_narrows_the_running_build_without_holding_others(self):
         self.idle_others()

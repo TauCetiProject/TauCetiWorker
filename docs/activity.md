@@ -132,7 +132,9 @@ Cost preparation runs in the existing background collector;
 
 The raw authored-LOC figures remain visible. `Attributed landed Lean LOC` also credits
 review and fix work on other contributors' landed PRs, and reduces our credit when other
-contributors review ours. There is no fixed author/reviewer split. For each landed PR:
+contributors review ours. Only members of `@TauCetiProject/reviewers` review (README, "Who
+reviews"), so review credit goes to their fleets; fix credit is open to every contributor. For each
+landed PR:
 
 ```text
 outside review cost = outside review passes × our measured cost per review pass
@@ -236,6 +238,29 @@ Existing local CI receipts are imported read-only and incrementally when a fleet
 controller is present; this adds no GitHub requests. Non-fleet consumers can set
 `TAUCETI_ACTIVITY_CI_DB` to a compatible receipt database or omit this optional
 source.
+
+## Round phases and resources
+
+Each round, waits included, also gets a `round_metrics` row keyed by its round ID, so how its
+time went can be read back after the console logs are gone:
+
+- `wall`, `selection`: seconds from the round's start to its end and to its last work selection;
+- `cpu`, `max_rss`: the round's CPU seconds and largest process RSS in bytes, the figures of its
+  `resources:` log line;
+- `cache_preparation`, `agent`, `review`, `verify`, `forgejo`, `github`: seconds spent preparing the
+  host build caches (fetches and expanded cache, failed attempts included), in agent sessions, in review engine runs, in `tauceti-verify`, in Forgejo
+  source commands (the agent's `gh` against Forgejo and the worker's own) and in GitHub CLI calls;
+  `phase_counts` holds how many intervals each total adds up;
+Kind and outcome are read from `rounds` (join on the round ID), where later publication evidence
+can still change an outcome.
+
+Phases nest (verify and Forgejo calls mostly run inside an agent session), so they do not add up
+to `wall`. Every process of a round, agent sessions and the `gh` wrappers included, appends its
+intervals to `phases/<round>.jsonl` in this directory (named by `TAUCETI_ROUND_PHASES`), and the
+round turns them into one receipt when it ends. Forgejo reads the worker makes in process, without a
+source command, are not counted, nor is `tauceti-verify` inside a Bubble sandbox, which cannot reach
+the journal. Per-rubric review times belong to TauCetiReview's engine, which runs
+as one `review` interval here.
 
 ## Preparation and freshness
 

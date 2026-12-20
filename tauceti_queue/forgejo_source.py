@@ -1,9 +1,10 @@
 """Direct Forgejo source operations for the queue.
 
 Primary admission uses the installed shared review policy exactly as on GitHub:
-the newest completed scoreboard for the current head and merge base counts,
-whoever posted it. GitHub execution and App check-run approvals are separate
-capabilities and never inferred here.
+the newest completed scoreboard for the current head and merge base counts, if
+a member of the Forgejo signers team posted it (tauceti_queue.signers). GitHub
+execution and App check-run approvals are separate capabilities and never
+inferred here.
 """
 
 from __future__ import annotations
@@ -71,7 +72,7 @@ class NativeAdmissionPolicy(AdmissionPolicy):
         kwargs.setdefault("repository", publishers.source.repository.key)
         super().__init__(**kwargs)
         self.publishers = publishers
-        self.revision = digest({"review_policy": self.revision, "publishers": publishers.record()})
+        self._revision = digest({"review_policy": self._revision, "publishers": publishers.record()})
 
     def evaluate(self, snapshot):
         result, authorization, evidence, comment, meta = super().evaluate(snapshot)
@@ -383,10 +384,12 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         self._bound(repo)
         result = []
         seen = set()
-        from tauceti_worker.forgejo_reads import without_listing_stat
+        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE, without_listing_stat
 
         # `_pull` reads no diff stat, so the listing need not compute one.
-        for row in without_listing_stat(self.client).pulls(self.repository, state="open"):
+        client = without_listing_stat(self.client)
+        listing = client.pulls(self.repository, state="open", page_size=LISTING_PAGE_SIZE)
+        for row in listing:
             if not isinstance(row, dict):
                 raise Incomplete("native pull listing is malformed")
             number = self._positive(row.get("number"))
@@ -416,13 +419,19 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         }
         return ports.OpenPullRequest(pull.number, pull.head_sha, pull.base_ref, pull.draft, (), details)
 
-    def list_recent_pull_requests(self, repo, *, since, page_size=50, max_pages=4):
+    def list_recent_pull_requests(self, repo, *, since, page_size=None, max_pages=None):
         """Open PRs updated at or after `since` (the forge's own clock), newest first.
 
         Returns (items, newest update time seen, complete). Pages are read until a PR older than
         `since` appears; `complete` is False when `max_pages` ran out first, and the caller then
-        needs a full listing. Closed PRs are not listed: the full listing finds them absent.
+        needs a full listing. Closed PRs are not listed: the full listing finds them absent. By
+        default pages are forgejo_reads.LISTING_PAGE_SIZE PRs (Forgejo renders each listed PR with
+        git work) and up to 200 PRs are read.
         """
+        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE
+
+        page_size = LISTING_PAGE_SIZE if page_size is None else page_size
+        max_pages = -(-200 // page_size) if max_pages is None else max_pages
         self._bound(repo)
         items, newest = [], 0.0
         for page in range(1, max_pages + 1):

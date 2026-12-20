@@ -8,7 +8,7 @@ import time
 from tauceti_tools.claims import forgejo_lease
 
 from . import forge_lease_backoff, peer_claims
-from .config import SourceUnavailable, log
+from .config import BranchLeaseUnavailable, SourceUnavailable, log
 from .constants import CLAIM_TTL_S
 from .round import Claims
 
@@ -66,15 +66,15 @@ class SourceClaims(Claims):
         if current["head"]["repo"]["full_name"].casefold() != repository.name.casefold():
             return False
         forge = _forge_host(self.source)
-        ticket, why = forge_lease_backoff.admit(forge) if forge else (None, "")
+        ticket, why = forge_lease_backoff.admit(forge, forge_lease_backoff.BRANCH) if forge else (None, "")
         if why:
-            # The host's lease slots on this forge are busy, a peer is probing it, or its pause began
-            # since selection: no lease attempt now, and the round selects other work.
+            # The host's lease slots on this forge are busy, a peer is probing it, or its branch lease
+            # pause began since selection: no lease attempt now, and the round selects other work.
             log(f"branch #{pr}: {why}; selecting other work")
             self.lease_deferrals += 1
             return False
         if ticket and ticket.probe:
-            log(f"branch #{pr}: probing {forge} leases after a host-wide pause")
+            log(f"branch #{pr}: probing {forge} branch leases after a host-wide pause")
         result = None
         try:
             self.lease = lease(self.source, self.cfg, f"branch/{pr}")
@@ -85,7 +85,7 @@ class SourceClaims(Claims):
                 # An exception (a lease that could not even be built or run) says nothing about the
                 # forge: it frees the slot and hands any probe on without pausing.
                 outcome = "leased" if result == 0 else "none" if result in (1, None) else "failed"
-                # A settlement whose write failed keeps the slot until HOLD_S or process exit, and
+                # A slot release whose write failed keeps the slot until HOLD_S or process exit, and
                 # this process goes on to run the agent: retry now, and again when the round ends.
                 ticket.settle(outcome)
                 if not ticket.settled:
@@ -103,7 +103,7 @@ class SourceClaims(Claims):
             why = getattr(self.lease, "last_error", None)
             if why:
                 log(f"branch #{pr}: {why}")
-            raise SourceUnavailable("Forgejo branch claim unavailable before starting repair")
+            raise BranchLeaseUnavailable("Forgejo branch claim unavailable before starting repair")
         self.held = (f"branch/{pr}", self.source.repository.key)
         self.start_heartbeat(f"branch/{pr}", self.source.repo)
         self.ctx.add_cleanup(self.release)

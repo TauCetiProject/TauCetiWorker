@@ -1455,6 +1455,23 @@ class WithdrawnAtAdoption(QueueFixture):
         self.assertEqual((counters["prs_landed"], counters.get("prs_rejected", 0)), (1, 0))
         self.assertEqual(self.controller.input_for(PROJECT, 102)["reason"], "empty-commit")
 
+    def test_a_member_removed_under_the_module_time_limit_gets_the_queues_explanation(self):
+        """Decision 395 B: the worker's explanation names the module, its time and the limit."""
+        from tauceti_queue import module_times
+
+        note = module_times.MARKER + " `TauCeti.F102` took 900 s to elaborate; a new module may take at most 300 s."
+        self.emptied(explanation=note)
+        row = self.controller.input_for(PROJECT, 102)
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "empty-commit"))
+        self.tick()
+        [comment] = self.github.comments_for(102)
+        body = comment["body"]
+        self.assertIn("beyond the queue's per-module elaboration limit", body)
+        self.assertNotIn("the repair agent could not make this contribution pass", body)
+        self.assertNotIn("What failed", body)
+        self.assertIn("> " + note, body)
+        self.assertIn("make the module faster", body)
+
     def test_a_later_repair_cannot_restore_a_withdrawn_member(self):
         self.emptied()
         self.github.ci_policy = verdicts("fail")
@@ -3369,6 +3386,23 @@ class RepairOrReject(QueueFixture):
         self.assertEqual(adoption.provenance[f"{PROJECT}#102"], "withdrawn")
         return head
 
+    def test_a_labelled_member_removed_under_the_module_time_limit_is_withdrawn_not_anticipated(self):
+        from tauceti_queue import module_times
+
+        self.NOTE = module_times.MARKER + " `TauCeti.Other` took 900 s; a new module may take at most 300 s."
+        self.withdrawn_head()
+        row = {i["number"]: i for i in self.controller.inputs()}[102]
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "empty-commit"))
+        self.assertEqual(self.controller.store.journal_entries("problem-anticipated"), [])
+
+    def test_without_withdrawal_at_adoption_a_labelled_member_removed_under_the_limit_is_anticipated(self):
+        from tauceti_queue import module_times
+
+        self.controller.set_setting("withdraw_emptied_at_adoption", False, "t")
+        self.NOTE = module_times.MARKER + " `TauCeti.Other` took 900 s; a new module may take at most 300 s."
+        self.withdrawn_head()
+        self.assertEqual(len(self.controller.store.journal_entries("problem-anticipated")), 1)
+
     def test_a_labelled_member_the_agent_empties_is_withdrawn_and_not_closed_as_merged(self):
         head = self.withdrawn_head()
         row = {i["number"]: i for i in self.controller.inputs()}[102]
@@ -4024,7 +4058,8 @@ class PreRebase(QueueFixture):
 
 
 class PublishedBaseCache(QueueFixture):
-    """Staging is dispatched only on a base whose Lake cache is published (`_base_cache_ready`)."""
+    """A head on a base with no published Lake cache is dispatched at once, cold, and the dispatch is
+    journaled `dispatch-unpublished-base` with its reason (`_base_cache_ready`, decision 425)."""
 
     TOOLCHAIN = "leanprover/lean4:v4.36.0-rc2"
     MAPS = "https://cache.taucetiproject.org/revisions/TauCetiProject/TauCeti/tc/leanprover--lean4---v4.36.0-rc2/"
@@ -4057,36 +4092,59 @@ class PublishedBaseCache(QueueFixture):
         self.tick()
         self.assertEqual(len(self.github.dispatches), 1)
         self.assertEqual(self.probed, [self.MAPS + base + ".jsonl"])
-        self.assertEqual(self.journal("base-cache-wait"), [])
-        self.assertIsNone(self.controller.status()["head"]["base_cache_wait"])
+        self.assertEqual(self.journal("dispatch-unpublished-base"), [])
 
-    def test_unpublished_base_waits_then_dispatches_once_published(self):
+    def test_unpublished_base_dispatches_at_once_and_journals_the_reason(self):
         base = self.repo.main_sha()
         self.approve(101, {"TauCeti/A.lean": "a\n"})
         reasons = self.tick()
-        self.assertEqual(self.github.dispatches, [])
-        self.assertIn(f"head 1 waiting for base {base} cache to be published", " ".join(reasons))
-        status = self.controller.status()
-        self.assertEqual(status["head"]["stage"], "dispatch")
-        self.assertEqual(status["head"]["base_cache_wait"]["base"], base)
-        # A miss is remembered for `base_cache_recheck_seconds`: further passes neither probe nor journal.
-        self.clock.advance(60)
-        self.tick(3)
-        self.assertEqual(len(self.probed), 1)
-        self.assertEqual(self.github.dispatches, [])
-        self.assertEqual([e["detail"]["base"] for e in self.journal("base-cache-wait")], [base])
-        self.published.add(base)
-        self.clock.advance(60)
-        self.tick()
         self.assertEqual(len(self.github.dispatches), 1)
         self.assertEqual(self.github.dispatches[0]["client_payload"]["base_sha"], base)
-        [published] = self.journal("base-cache-published")
-        self.assertEqual(published["detail"]["revision"], base)
-        self.assertEqual(published["detail"]["waited_seconds"], 120)
-        self.assertIsNone(self.controller.status()["head"]["base_cache_wait"])
+        self.assertIn(f"head 1 dispatching on base {base} with no published Lake cache", " ".join(reasons))
+        [entry] = self.journal("dispatch-unpublished-base")
+        self.assertEqual(entry["batch_id"], 1)
+        self.assertEqual(entry["detail"]["base"], base)
+        self.assertIn("no published Lake map for the base itself", entry["detail"]["detail"])
+        self.assertIn("no wait for a published base", entry["detail"]["reason"])
+        self.assertNotIn("base_cache_wait", self.controller.status()["head"])
+        self.assertEqual(self.journal("base-cache-wait"), [])
+        self.assertEqual(self.notifier.messages, [])
         self.run_ci()
         self.tick(2)
         self.assertEqual(self.repo.main_sha(), self.controller.store.row("batches", {"id": 1})["tip"])
+
+    def test_a_miss_is_remembered_for_a_while_and_a_covering_map_for_good(self):
+        base = self.repo.main_sha()
+        self.approve(101, {"TauCeti/A.lean": "a\n"})
+        self.tick()
+        self.assertEqual(len(self.probed), 1)
+        head = self.head()
+        self.published.add(base)
+        # A retried dispatch on the same base within `BASE_CACHE_MISS_SECONDS` does not probe again.
+        self.assertTrue(self.controller._base_cache_ready(head, self.clock()))
+        self.assertEqual(len(self.probed), 1)
+        self.assertEqual(len(self.journal("dispatch-unpublished-base")), 2)
+        self.clock.advance(600)
+        self.assertTrue(self.controller._base_cache_ready(head, self.clock()))
+        self.clock.advance(600)
+        self.assertTrue(self.controller._base_cache_ready(head, self.clock()))
+        self.assertEqual(len(self.probed), 2, "a covered base is probed once")
+        self.assertEqual(len(self.journal("dispatch-unpublished-base")), 2)
+
+    def test_publication_turned_off_during_the_probe_holds_the_dispatch(self):
+        self.controller.set_setting("publication_enabled", False, "t")
+        self.approve(101, {"TauCeti/A.lean": "a\n"})
+        self.tick()
+        self.controller.set_setting("publication_enabled", True, "t")
+        head = self.head()
+
+        def probe(url):
+            self.controller.store.set_setting("publication_enabled", False, "t", self.clock())
+            return False
+
+        self.controller.revision_map_probe = probe
+        self.assertFalse(self.controller._base_cache_ready(head, self.clock()))
+        self.assertEqual(self.journal("dispatch-unpublished-base"), [])
 
     def test_base_differing_from_a_published_ancestor_outside_build_inputs_is_covered(self):
         published = self.repo.main_sha()
@@ -4100,17 +4158,18 @@ class PublishedBaseCache(QueueFixture):
         self.assertEqual(self.probed[-1], self.MAPS + published + ".jsonl")
         self.assertEqual(len(self.probed), 3)
 
-    def test_build_input_change_after_the_published_ancestor_waits(self):
+    def test_build_input_change_after_the_published_ancestor_dispatches_cold(self):
         published = self.repo.main_sha()
         self.published.add(published)
         lakefile = self.repo.advance_main({"lakefile.toml": 'name = "TauCeti"\n'}, "lakefile change")
         base = self.repo.advance_main({"README.md": "new\n"}, "harness change")
         self.approve(101, {"TauCeti/A.lean": "a\n"})
-        reasons = self.tick()
-        self.assertEqual(self.github.dispatches, [])
+        self.tick()
+        self.assertEqual(len(self.github.dispatches), 1)
         # The lakefile commit has the base's build inputs; the walk stops before the published commit.
         self.assertEqual(self.probed, [self.MAPS + base + ".jsonl", self.MAPS + lakefile + ".jsonl"])
-        self.assertIn("itself or its 1 first-parent ancestors with the same build inputs", " ".join(reasons))
+        [entry] = self.journal("dispatch-unpublished-base")
+        self.assertIn("itself or its 1 first-parent ancestors with the same build inputs", entry["detail"]["detail"])
 
     def test_lake_build_inputs(self):
         from tauceti_queue.controller import lake_build_input
@@ -4124,35 +4183,33 @@ class PublishedBaseCache(QueueFixture):
 
     def test_emergency_batch_dispatches_on_an_unpublished_base(self):
         base = self.repo.main_sha()
+        self.controller.set_setting("publication_enabled", False, "t")
         self.approve(101, {"TauCeti/A.lean": "a\n"})
         self.tick()
         self.assertEqual(self.github.dispatches, [])
         self.controller.store.update("batches", {"id": self.head()["id"]}, urgent=2)
+        self.controller.set_setting("publication_enabled", True, "t")
         self.tick()
         self.assertEqual(len(self.github.dispatches), 1)
         [exempt] = self.journal("dispatch-unpublished-base")
         self.assertEqual(exempt["detail"]["base"], base)
+        self.assertEqual(exempt["detail"]["reason"], "emergency batch")
 
-    def test_long_wait_alerts_once_and_a_new_base_is_journaled_again(self):
-        base = self.repo.main_sha()
-        self.approve(101, {"TauCeti/A.lean": "a\n"})
-        self.tick()
-        self.clock.advance(7200)
-        self.tick()
-        alerts = self.controller.status()["alerts"]
-        self.assertTrue(any(f"for base {base} cache to be published" in alert for alert in alerts), alerts)
-        self.clock.advance(600)
-        self.tick(2)
-        self.assertEqual(len(self.journal("base-cache-alert")), 1)
-        self.assertEqual(len(self.notifier.messages), 1)
-        self.assertIn(base, self.notifier.messages[0])
-        # Main advances while the head waits: the head is rebased and waits for the new base, journaled once.
-        moved = self.repo.advance_main({"TauCeti/Other.lean": "o\n"})
-        self.tick(2)
-        self.assertEqual(self.head()["base"], moved)
-        self.assertEqual([e["detail"]["base"] for e in self.journal("base-cache-wait")], [base, moved])
-        self.assertEqual(self.github.dispatches, [])
-        self.assertEqual(self.controller.status()["head"]["base_cache_wait"]["base"], moved)
+    def test_retired_wait_settings_are_accepted_and_ignored(self):
+        from tauceti_queue.controller import DEFAULT_SETTINGS
+
+        # A value stored before the settings were retired is never read and does not block an update.
+        self.controller.store.set_setting("base_cache_alert_seconds", 7200, "kim-em", self.clock())
+        self.controller.set_setting("lost_run_seconds", 7200, "t")
+        self.assertEqual(self.controller.effective_settings()["lost_run_seconds"], 7200)
+        self.assertNotIn("base_cache_alert_seconds", self.controller.status()["settings"])
+        self.controller.store.execute("DELETE FROM settings WHERE key=?", ("base_cache_alert_seconds",))
+        for key in ("base_cache_recheck_seconds", "base_cache_alert_seconds"):
+            self.assertNotIn(key, DEFAULT_SETTINGS)
+            self.assertNotIn(key, self.controller.set_setting(key, 7200, "t"))
+            self.assertFalse(self.controller.seed_setting(key, 120))
+            self.assertIsNone(self.controller.store.setting_record(key))
+        self.assertEqual([e for e in self.journal("setting") if e["detail"]["key"].startswith("base_cache")], [])
 
 
 class EmergencyLane(QueueFixture):
@@ -4659,7 +4716,8 @@ class EmergencyLane(QueueFixture):
         self.tick()
         self.assertEqual(self.head()["urgent"], 2)
         self.assertEqual(len(self.github.dispatches), 1)
-        self.assertEqual(len(self.journal("dispatch-unpublished-base")), 1)
+        [entry] = self.journal("dispatch-unpublished-base")
+        self.assertEqual(entry["reason"], "emergency batch")
 
     def test_admin_reapproval_is_recorded_beside_the_original_evidence(self):
         head = self.github.create_pr(101, {"A.lean": "a\n"})
