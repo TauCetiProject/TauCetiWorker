@@ -310,6 +310,10 @@ class PairState:
     withdrawn   every credit was withdrawn: holds nothing
     malformed   a record of the chain cannot be read: hand the item to nobody, and do not count it
                 as done, until the chain is repaired
+
+    `window_spent` is whether some credit has ever been `expired` or `unconfirmed`, including one
+    confirmed or withdrawn since; None only when a credit dated after `now` makes the credits'
+    states disagree about whether the window has ended.
     """
 
     pair: Pair
@@ -317,6 +321,7 @@ class PairState:
     credits: tuple[CreditState, ...] = ()
     window_end: int | None = None
     problem: str = ""
+    window_spent: bool | None = False
 
     @property
     def holds(self) -> bool:
@@ -378,7 +383,22 @@ def pair_state(pair: Pair, records: Iterable[Record], now: float) -> PairState:
         (name for state, name in (("confirmed", "confirmed"), ("live", "live")) if state in found),
         "expired" if found & {"expired", "unconfirmed"} else "withdrawn",
     )
-    return PairState(pair, overall, tuple(states), window_end)
+    return PairState(pair, overall, tuple(states), window_end, window_spent=_window_spent(states, window_end, now))
+
+
+def _window_spent(states: list[CreditState], window_end: int, now: float) -> bool | None:
+    """Whether some credit was ever `expired` or `unconfirmed`: past the window, it had no
+    withdrawal or counting confirmation dated by the window's end or by its own creation if later."""
+    found = {s.state for s in states}
+    if found & {"expired", "unconfirmed"}:
+        return None if "live" in found else True
+    if now < window_end:
+        return False
+    for s in states:
+        settled = [r.data["at"] for r in (*s.withdrawn_by, *s.confirmed_by)]
+        if not settled or min(settled) > max(window_end, s.record.data["created_at"]):
+            return True
+    return False
 
 
 def states(ledger: dict[Pair, Chain], now: float | None = None) -> dict[Pair, PairState]:
@@ -469,40 +489,7 @@ class Store:
 
     def _read(self) -> dict[Pair, Chain]:
         self._git("fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", self.url, f"+{NS}/*:{NS}/*")
-        listing = self._git("for-each-ref", "--format=%(objectname) %(refname)", NS + "/").stdout.split("\n")
-        tips: dict[Pair, str] = {}
-        for line in filter(None, listing):
-            oid, ref = line.split(" ", 1)
-            pair = Pair.from_ref(ref)
-            if pair is not None:
-                tips[pair] = oid
-        if not tips:
-            return {}
-        log = self._git("log", "--format=%H %P%x00%B%x00", "--stdin", data="\n".join(tips.values()) + "\n").stdout
-        commits: dict[str, tuple[list[str], str]] = {}
-        fields = log.split("\x00")
-        for head, body in zip(fields[0::2], fields[1::2], strict=False):
-            ids = head.strip().split()
-            if ids:
-                commits[ids[0]] = (ids[1:], body)
-        ledger = {}
-        for pair, tip in tips.items():
-            records, oid, seen = [], tip, set()
-            while oid:
-                if oid in seen or oid not in commits:
-                    raise StoreUnavailable(f"credits: the chain of {pair.key} cannot be walked")
-                seen.add(oid)
-                parents, body = commits[oid]
-                try:
-                    data = json.loads(body)
-                except ValueError:
-                    data = None
-                if len(parents) > 1 or not isinstance(data, dict):
-                    data = {"unreadable": "a merge commit" if len(parents) > 1 else body[:200]}
-                records.append(Record(oid, data))
-                oid = parents[0] if parents else ""
-            ledger[pair] = Chain(tip, tuple(reversed(records)))
-        return ledger
+        return _walk(self._git)
 
     def _remote_tip(self, ref: str) -> str:
         out = self._git("ls-remote", self.url, ref).stdout.split()
@@ -550,6 +537,64 @@ class Store:
             if observed != expected:
                 raise StoreConflict(f"credits: {pair.key} changed since it was read")
             raise StoreUnavailable(f"credits: push to {self.name} failed: {pushed.stderr.strip()[-300:]}")
+
+
+def _walk(git) -> dict[Pair, Chain]:
+    """Every pair's chain from the credit refs a repository already holds; `git(*args, data=)` runs Git
+    in it."""
+    listing = git("for-each-ref", "--format=%(objectname) %(refname)", NS + "/").stdout.split("\n")
+    tips: dict[Pair, str] = {}
+    for line in filter(None, listing):
+        oid, ref = line.split(" ", 1)
+        pair = Pair.from_ref(ref)
+        if pair is not None:
+            tips[pair] = oid
+    if not tips:
+        return {}
+    log = git("log", "--format=%H %P%x00%B%x00", "--stdin", data="\n".join(tips.values()) + "\n").stdout
+    commits: dict[str, tuple[list[str], str]] = {}
+    fields = log.split("\x00")
+    for head, body in zip(fields[0::2], fields[1::2], strict=False):
+        ids = head.strip().split()
+        if ids:
+            commits[ids[0]] = (ids[1:], body)
+    ledger = {}
+    for pair, tip in tips.items():
+        records, oid, seen = [], tip, set()
+        while oid:
+            if oid in seen or oid not in commits:
+                raise StoreUnavailable(f"credits: the chain of {pair.key} cannot be walked")
+            seen.add(oid)
+            parents, body = commits[oid]
+            try:
+                data = json.loads(body)
+            except ValueError:
+                data = None
+            if len(parents) > 1 or not isinstance(data, dict):
+                data = {"unreadable": "a merge commit" if len(parents) > 1 else body[:200]}
+            records.append(Record(oid, data))
+            oid = parents[0] if parents else ""
+        ledger[pair] = Chain(tip, tuple(reversed(records)))
+    return ledger
+
+
+def local_ledger(repository: Path) -> dict[Pair, Chain]:
+    """Every pair's chain in a local clone of the claims repository, as of the credit refs it holds
+    (`git fetch <url> '+refs/tauceti-credits/v1/*:refs/tauceti-credits/v1/*'` brings them). Reads
+    nothing else; StoreUnavailable when the clone cannot be read."""
+
+    def git(*args, data=None):
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(repository), *args], input=data, capture_output=True, text=True, timeout=120
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise StoreUnavailable(f"credits: git {args[0]} failed ({type(error).__name__})") from None
+        if result.returncode:
+            raise StoreUnavailable(f"credits: git {args[0]} in {repository} failed: {result.stderr.strip()[-300:]}")
+        return result
+
+    return _walk(git)
 
 
 def chain_of(ledger: dict[Pair, Chain], pair: Pair) -> Chain:
