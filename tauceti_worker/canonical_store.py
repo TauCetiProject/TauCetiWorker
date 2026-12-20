@@ -1112,7 +1112,11 @@ def _relink(work, build, sweep_private, delete_setup, limit):
     order = items[split:] + items[:split]
     # Files whose sha256 outlasted an earlier pass: skipped then, retried one per pass, first.
     slow = set(cursor.get("slow") or ()) & {raw for _, raw, _ in items}
-    retry = next((item for item in order if item[1] in slow), None)
+    # Slow files whose long retry timed out too: deferring them again leaves a pass complete.
+    exhausted = set(cursor.get("exhausted") or ()) & slow
+    retry = next((item for item in order if item[1] in slow - exhausted), None) or next(
+        (item for item in order if item[1] in slow), None
+    )
     if retry is not None:
         order = [retry] + [item for item in order if item is not retry]
     done = 0
@@ -1186,19 +1190,20 @@ def _relink(work, build, sweep_private, delete_setup, limit):
                             raise TimeoutError("relink budget reached")
                         skipped = False
                         before = sum(report.get(key, 0) for key in DEFERRALS)
+                        retried = retry is not None and (name, raw) == retry[:2]
                         try:
                             work.decide(Path(raw), name, is_private)
                             slow.discard(raw)
+                            exhausted.discard(raw)
                         except TimeoutError:
                             # Its sha256 did not fit: skip it, retry it first next pass.
                             slow.add(raw)
+                            if retried:
+                                exhausted.add(raw)
                             work.count("deferred_slow")
                             skipped = True
                         done += 1
-                        retried = retry is not None and (name, raw) == retry[:2]
-                        # A retried slow file had its long allowance: it stays in `slow`
-                        # without holding every later pass incomplete.
-                        if not retried and sum(report.get(key, 0) for key in DEFERRALS) > before:
+                        if sum(report.get(key, 0) for key in DEFERRALS) > before and not (skipped and raw in exhausted):
                             deferred += 1
                         if not retried:
                             last = (name, raw)
@@ -1245,6 +1250,8 @@ def _relink(work, build, sweep_private, delete_setup, limit):
         state["after"] = list(last) if last is not None else list(after)
     if slow:
         state["slow"] = sorted(slow)
+    if exhausted & slow:
+        state["exhausted"] = sorted(exhausted & slow)
     if suspects:
         state["suspect"] = suspects
     if state:
