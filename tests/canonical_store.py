@@ -855,6 +855,25 @@ class Canonical(unittest.TestCase):
             report = self.relink(checkout, budget=0)
         self.assertEqual(rebuilt.stat().st_ino, (objects / rebuilt_name).stat().st_ino, report)
 
+    def test_a_suspect_private_alias_with_an_unknown_verdict_stays_pending(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "A.olean")
+        olean.write_bytes(b"x" * olean.stat().st_size)  # Fails its Lake hash: the name turns suspect.
+        store = self.root / "w-store"
+        (store / "artifacts").mkdir(parents=True)
+        alias = store / "artifacts" / name
+        shutil.copyfile(olean, alias)  # The same bad bytes in Lake's private store.
+
+        def unknown(program, paths, directory):
+            return {k: v for k, v in fake_hashes(program, paths, directory).items() if k != str(alias)}
+
+        with patch.object(cache, "hashes", unknown):
+            first = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertTrue(first.get("incomplete"), first)
+        self.assertTrue(alias.exists())
+        second = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertFalse(alias.exists(), second)
+
     def test_a_busy_private_alias_of_a_published_name_keeps_the_pass_incomplete(self):
         checkout = self.checkout("w", "TauCeti.A")
         objects = canonical.store(self.pool) / "objects"

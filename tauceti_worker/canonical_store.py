@@ -950,8 +950,11 @@ class Pass:
         elif private and name not in self.suspect and fingerprint(info) not in self.rejected:
             return None  # Private-store-only names are Lake's metadata; not hashed.
         elif private:
-            if self.lake(path, name, info) is False:
+            verdict = self.lake(path, name, info)
+            if verdict is False:
                 self.invalidate(path, name, info, private)  # A corrupt alias Lake could restore.
+            elif verdict is None:
+                self.count("deferred")  # A suspect stays pending until its verdict is known.
             return None
         if verdict is None:
             verdict = self.lake(path, name, info)
