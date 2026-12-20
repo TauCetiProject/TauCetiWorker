@@ -341,6 +341,15 @@ class IdentityHaltTests(unittest.TestCase):
         self.assertIn("belongs to bob", str(raised.exception))
         self.assertFalse(self.halt.exists())
 
+    def test_the_credits_command_fails_as_before_and_records_nothing(self):
+        os.environ.update(TAUCETI_WORKER_ID="w1", TAUCETI_GITHUB_ACCOUNT="alice")
+        for mode in ("bob", SUSPENDED, BAD_CREDENTIALS):
+            self.answer(mode)
+            with self.assertRaises(Die) as raised:
+                cli.main(["credits", "list"])
+            self.assertNotIsInstance(raised.exception, (Halted, AuthenticationWait), mode)
+            self.assertFalse(self.halt.exists())
+
     def test_workers_clear_halt_uses_the_workers_own_data_root(self):
         config, data = self.root / "workers.toml", self.root / "worker-data"
         record = data / "state" / "w1" / "halt.json"

@@ -137,9 +137,15 @@ def command(args) -> int:
         # The account is the reviewer or withdrawer a record names, so it is selected as for `work`.
         account = getattr(args, "github_account", os.environ.get("TAUCETI_GITHUB_ACCOUNT"))
         if account is not None:
+            from .config import AuthenticationWait, Halted
             from .github import pin_github_account
 
-            args.github_account = pin_github_account(account)
+            try:
+                args.github_account = pin_github_account(account)
+            except (Halted, AuthenticationWait) as refusal:
+                # Only `work` and its rounds halt or wait (cli.main); here a refused identity is an
+                # ordinary failure that records nothing.
+                raise Die(str(refusal)) from None
     state_dir = Config.resolve(os.environ.get("TAUCETI_WORKER_ID")).state
     store = cr.store_for(state_dir)
     try:
