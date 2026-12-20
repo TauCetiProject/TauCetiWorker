@@ -1655,6 +1655,13 @@ def toolchain_changed(worktree: Path, base: str, tip: str) -> bool:
     return bool(git(worktree, "diff", "--name-only", base, tip, "--", "lean-toolchain", check=False).strip())
 
 
+def cold_toolchain_build(task: Task, artifacts: dict) -> bool:
+    """Whether a toolchain change's task may run cold (``toolchain_changed``): a preparation builds the
+    whole batch, so only on Mathlib's own cache. Without it the stream would compile Mathlib and run
+    into the time limit; such a preparation is released as before."""
+    return task.kind != "prepare" or (artifacts.get("mathlib_cache") or {}).get("rc", 0) == 0
+
+
 def warm_tree(worktree: Path, task: Task, parked_at: str | None, start_tip: str) -> bool:
     """Whether an adopted batch tree (parked at ``parked_at``) is warm for this task: its build and
     dependencies hold for every revision the task builds, i.e. ``lean-toolchain`` and
@@ -1801,8 +1808,8 @@ def describe_cache_revision(task: Task, artifacts: dict) -> str:
 
 def artifacts_cold(task: Task, artifacts: dict | None) -> bool:
     """Whether the agent builds without warm artifacts: a rebase conflict whose preparation found no
-    cache, or a repair of a chain that changes the toolchain (``toolchain_changed``); any other repair
-    without artifacts is released instead, so it never gets this far."""
+    cache, or a repair or preparation of a chain that changes the toolchain (``toolchain_changed``); any
+    other repair without artifacts is released instead, so it never gets this far."""
     if not artifacts:
         return False
     return bool(artifacts.get("cold")) or (task.kind in repair.REBASE_KINDS and not artifacts.get("available", True))
@@ -3634,10 +3641,15 @@ def _run_task(
                 )
             if not artifacts["available"] and (
                 task.kind in repair.REBASE_KINDS
-                # A build-failure repair only: a preparation discovers its failures with the warm build
-                # (a repair works from the task's diagnostics, without the stream), and audit/lint
-                # findings are verified by the worker, which a cold tree cannot do.
-                or (task.kind == "repair" and not known_checks and toolchain_changed(worktree, revisions[0], start_tip))
+                # A build-failure repair, or a preparation, which then discovers its failures with a cold
+                # streaming build (batch 1800's toolchain bump, 2026-12-20). Not a repair of audit/lint
+                # findings: the worker verifies those, which a cold tree cannot do.
+                or (
+                    task.kind in ("repair", "prepare")
+                    and not known_checks
+                    and cold_toolchain_build(task, artifacts)
+                    and toolchain_changed(worktree, revisions[0], start_tip)
+                )
             ):
                 artifacts["cold"] = True
             outcome["artifacts"] = {k: v for k, v in artifacts.items() if k != "incremental_build"} | {
@@ -3664,10 +3676,14 @@ def _run_task(
                     )
                 # The rebase itself needs no build; its validation build runs cold here or in the
                 # service's CI. A chain that changes `lean-toolchain` can never be warmed from main
-                # (`toolchain_changed`). Either way the agent is run rather than the task released.
+                # (`toolchain_changed`): a repair runs the agent, a preparation its streaming build, cold.
+                # Either way the task is run rather than released.
+                doing = {"prepare": "preparation"}.get(
+                    task.kind, "rebase" if task.kind in repair.REBASE_KINDS else "repair"
+                )
                 log(
                     f"task {task.task_id}: no warm artifacts ({artifacts['unavailable_reason']}); "
-                    f"running the {'rebase' if task.kind in repair.REBASE_KINDS else 'repair'} without them"
+                    f"running the {doing} without them"
                 )
         elif not worktree.is_dir():
             return release_task(
@@ -3764,7 +3780,9 @@ def _run_task(
                 git(worktree, "checkout", "--quiet", "--force", "--detach", ejected)
             return ejected
 
-        if streaming and (outcome.get("artifacts") or {}).get("available"):
+        artifact_record = outcome.get("artifacts") or {}
+        # A cold preparation (`toolchain_changed`) streams too: its build is how it finds what fails.
+        if streaming and (artifact_record.get("available") or (task.kind == "prepare" and artifact_record.get("cold"))):
             stream = repair_stream.start_build(
                 worktree,
                 repair.listings_path(worktree).parent,
@@ -3804,6 +3822,24 @@ def _run_task(
             if not stream.wait_for_agent(cancel):
                 return cancelled("cancelled while the build streamed")
             outcome["stream_build"] = stream.summary()
+            if artifact_record.get("cold") and stream.timed_out and not stream.errors:
+                # A cold build that ran out of time found nothing to repair, and another claim would only
+                # spend the same hours: the preparation fails, so the controller does not offer it again
+                # at this version, and the batch is built and repaired once it is the head.
+                return release_task(
+                    cfg,
+                    client,
+                    task,
+                    state,
+                    "agent_failed",
+                    f"the cold build did not finish within {cfg.build_timeout:.0f}s",
+                    outcome,
+                    lease,
+                )
+            if artifact_record.get("cold"):
+                # The stream compiles the batch on Mathlib's cache: the agent works in that tree, waiting for
+                # the build's lock as in a warm preparation, and the worker verifies the result incrementally.
+                outcome["artifacts"] = {**artifact_record, "cold": False, "built_cold": True}
             streamed = stream.finished.is_set()
             try:
                 # When the build failed early the agent starts now, while it goes on: only what Lake printed
