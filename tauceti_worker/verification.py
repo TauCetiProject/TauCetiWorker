@@ -1201,7 +1201,10 @@ def command(args):
             lint_modules=getattr(args, "lint_modules", None),
             lazy_build=lazy.requested(getattr(args, "lazy_build", False)),
         )
-        result = verification.run()
+        from .round_phases import timed
+
+        with timed("verify"):
+            result = verification.run()
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         result = dict(schema=SCHEMA, status="incomplete", error=str(error))
     if args.json:

@@ -232,7 +232,15 @@ reviews and publication authority stay bound to its source.
 
 An unavailable forge is reported independently. Verified PR work on the other
 source can continue. Authoring new roadmap work requires the selected inventories
-to be available so the worker can check existing targets. Open-PR pressure is
+to be available so the worker can check existing targets. The compact GitHub
+survey omits PR bodies, so the worker reads their target markers from the cached
+GitHub open-PR inventory. A PR pushed between the two snapshots is listed there
+at its other head; when that body's markers name every roadmap area the survey
+saw in the PR's current markers, authoring goes ahead and treats the targets the
+body names as held, while duplicate detection waits for the exact head. Listed
+PRs the survey did not see, such as one opened since, also hold their targets.
+A survey PR the inventory does not list, or lists with fewer marker areas, may
+hold any target, so authoring waits. Open-PR pressure is
 counted across both sources.
 
 Both sources use the same scheduling policy and review coordinator. The review

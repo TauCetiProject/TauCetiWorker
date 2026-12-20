@@ -192,13 +192,16 @@ def write_settings(
     logdir: Path | None = None,
     policy_commit: str | None = None,
     priority: bool = False,
+    full: bool = True,
 ) -> Path:
     """``.tauceti-repair/audit.json``: the base the lint scope is taken against, where the TauCetiTools
     checkouts live and the Lake command, for ``.tauceti-repair/build``; and the ``policy_commit``
     (the queue's canonical commit when the task was claimed) whose ``tauceti.toml`` and ``scripts/``
     the checks take their TauCetiTools pin and policy files from, as staging takes them from ``main``;
     and ``priority``, the task's for the heavy-check lock (`heavy_lock`). The agent can edit the file, so
-    at worst it moves its own checks ahead in the lock's queue: the lock still runs one at a time."""
+    at worst it moves its own checks ahead in the lock's queue: the lock still runs one at a time.
+    ``full`` false (a ``prepare`` task) makes the helper's checks leave the audit's whole-library steps to
+    CI, as the worker's own do (`check`)."""
     path = worktree / repair_tools.TOOLS_DIR / SETTINGS_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     settings = {"base": base, "tools_root": str(tools_root), "lake": list(lake)}
@@ -208,6 +211,8 @@ def write_settings(
         settings["policy_commit"] = policy_commit
     if priority:
         settings["priority"] = True
+    if not full:
+        settings["full"] = False
     path.write_text(json.dumps(settings))
     return path
 
@@ -1258,12 +1263,23 @@ def check(
     timeout: float | None = None,
     cancel=None,
     priority: bool = False,
+    full: bool = True,
 ) -> dict:
     """Staging's checks over the environment already built in ``worktree``, all at once; the caller
     holds the build lock. These are the audit driver (import, duplicates, axioms), the module-system
     check, the environment lint, the style lint and the dot-notation lint. The environment lint covers
     the modules changed since ``base`` first and the whole library once nothing else is found, so
-    ``lint.scope`` is ``changed`` only on a failed round. ``status`` is ``passed``, ``failed``
+    ``lint.scope`` is ``changed`` only on a failed round. Without ``full`` (a ``prepare`` task, decision
+    395 C) the audit's whole-library steps are left to the head's CI: the audit driver runs only its
+    whole-library duplicate-declaration check (``--duplicates-only``), and the record's ``full`` is false.
+    The environment lint is the same either way: the whole-library lint is the only one that sees a new
+    simp lemma or instance break an unchanged declaration's ``simpNF``, which failed 4 of 7 first staging
+    runs from prepares that had only the changed-module lint (batches 1773, 1782, 1790 and 1792). With
+    more changed modules than the changed-only driver takes (`CHANGED_LINT_MODULE_LIMIT`), the
+    whole-library lint runs in its place (decision 410 A) and ``lint.scope`` is ``full``. Without
+    ``full``, a lint that fails in its own driver naming no module, or whose whole-library inputs cannot
+    be sealed, leaves the lint to CI rather than the other checks unavailable. ``status`` is ``passed``,
+    ``failed``
     (``diagnostics`` lists every check's findings in the controller's shape) or ``unavailable``
     (``reason``). ``cancel``, an event, ends a wait for the host-wide heavy-check lock (`heavy_lock`),
     or stops the running checks, with ``unavailable`` and ``cancelled`` set: the task is stopped or its
@@ -1284,6 +1300,7 @@ def check(
             verifier=verifier,
             cancel=cancel,
             priority=priority,
+            full=full,
         )
     finally:
         remove_tree(verifier)
@@ -1301,10 +1318,11 @@ def _check(
     verifier: Path,
     cancel=None,
     priority: bool = False,
+    full: bool = True,
 ) -> dict:
     """`check`, with ``verifier`` the host-only directory for this check's scripts and scope files."""
     started = time.monotonic()
-    record: dict = {"status": "passed", "diagnostics": []}
+    record: dict = {"status": "passed", "diagnostics": [], "full": full}
     work = worktree / WORK_DIR
     # The phase markers (and, without shared packages, the drivers) stay under `.lake`, which candidate code
     # can write. A link it left in place of the directory is removed rather than followed.
@@ -1321,23 +1339,42 @@ def _check(
             modules = changed_modules(worktree, base)
         except (Unavailable, OSError, subprocess.SubprocessError):
             modules = None
-        if modules is not None and len(modules) > CHANGED_LINT_MODULE_LIMIT:
-            # Too many for the changed-only driver: the whole-library lint (CI's own scope) covers them.
+        module_limit_hit = modules is not None and len(modules) > CHANGED_LINT_MODULE_LIMIT
+        if module_limit_hit:
+            # Too many for the changed-only driver: the whole-library lint (CI's own scope) covers them,
+            # in a prepare too (decision 410 A), which otherwise would run no environment lint at all.
             record["changed_lint"] = {"skipped": "module_limit", "modules": len(modules)}
             modules = None
+        # The environment lint ends with the whole library in every task, a prepare's too, as staging's
+        # does; only the audit's scope follows ``full``.
+        lint_full = True
+        lint_skipped = None
         scope_file = None
         if modules is not None:
             scope_file = verifier / "lint-modules.txt"
             scope_file.write_text("".join(m + "\n" for m in modules))
         # Sealed before any of this check's sandboxed commands run (TauCetiTools #377, as pr-build does).
         sealing_started = time.monotonic()
-        full_inputs = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-full", None)
+        # Without the whole-library lint only the changed-only lint's inputs are needed.
+        full_inputs = None
+        if lint_full:
+            try:
+                full_inputs = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-full", None)
+            except Unavailable as error:
+                if full:
+                    raise
+                # Without the whole-library checks: keep the other checks, with the changed-only lint when
+                # there is one, and leave the whole-library lint to CI rather than make every check unavailable.
+                record["lint_inputs_unavailable"] = str(error)
+                lint_full = False
+                lint_skipped = "lint_inputs_unavailable"
+        environment_lint = lint_full or modules is not None
         changed_inputs = (
             seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-changed", scope_file)
-            if scope_file is not None and full_inputs is not None
+            if scope_file is not None and (full_inputs is not None or not lint_full)
             else None
         )
-        record["lint_inputs_sealed"] = full_inputs is not None
+        record["lint_inputs_sealed"] = (full_inputs if lint_full else changed_inputs) is not None
         record["lint_inputs_seconds"] = round(time.monotonic() - sealing_started, 3)
         drivers_started = time.monotonic()
         pristine = pristine_driver_root(worktree, tools_root, ref, env)
@@ -1402,12 +1439,18 @@ def _check(
         (
             "audit",
             "audit",
-            [*audit_argv, drivers / "audit-driver"],
+            # Without the whole-library checks only the duplicate-declaration check, which two members
+            # declaring one name in different modules fails although each compiles (batch 1514).
+            [*audit_argv, drivers / "audit-driver", *([] if full else ["--duplicates-only"])],
             {"AUDIT_PHASES_FILE": phases_path},
             "audit.log",
             True,
         ),
-        ("lint", "lint", ["bash", scripts / "lint-env.sh"], lint_env, "lint-env.log", True),
+        *(
+            [("lint", "lint", ["bash", scripts / "lint-env.sh"], lint_env, "lint-env.log", True)]
+            if environment_lint
+            else []
+        ),
         (
             "module_system",
             "audit",
@@ -1426,13 +1469,15 @@ def _check(
     # whole-library lint's peak.
     docscan_dir = None
     if (
-        scope_file is not None
+        lint_full
+        and scope_file is not None
         and full_inputs is not None
         and DOCSCAN_OPTION in (scripts / "lint-env.sh").read_text(errors="replace")
     ):
         docscan_dir = verifier / DOCSCAN_DIR
         docscan_dir.mkdir()
     docscan_reused = False
+    lint_driver_failed = False
     # The audit and the lints together, then the whole-library lint: one worker on the host at a time.
     try:
         with heavy_lock(env, record, logdir, cancel, priority=priority) as held:
@@ -1482,8 +1527,27 @@ def _check(
             found = {name: findings_of(kind, log.removesuffix(".log"), runs[name]) for name, kind, _, _, log, _ in jobs}
             if "docscan" in runs:
                 found["docscan"] = findings_of("lint", "lint-env", runs["docscan"])
-            scope = "full"
-            if modules is not None:
+                if driver_failure(runs["docscan"], found["docscan"]):
+                    # The scan's own driver failed, naming no module: nothing for a repair to fix, and the
+                    # whole-library lint that follows scans again rather than reuse it.
+                    found["docscan"] = []
+                    record["docscan_driver_failure"] = True
+            scope = "full" if lint_full else "changed" if environment_lint else "none"
+            # The whole-library lint follows a changed-only first stage, and replaces it after a driver failure.
+            followed = modules is not None and lint_full
+            if not full and environment_lint and not followed and driver_failure(runs["lint"], found["lint"]):
+                # Without the whole-library checks, a lint run that failed in its own driver, naming no
+                # module, leaves the lint to CI: nothing here for a repair to fix.
+                if modules is None:
+                    lint_driver_failed = True
+                else:
+                    record["changed_lint"] = {k: v for k, v in runs["lint"].items() if k != "output"} | {
+                        "modules": len(modules),
+                        "skipped": "driver_failure",
+                    }
+                found["lint"] = []
+                scope = "none"
+            if followed:
                 scope = "changed"
                 # A changed-only run that failed in its own driver, naming no module, gives the repair
                 # nothing to fix; the whole-library lint replaces it whatever the other checks found.
@@ -1534,6 +1598,11 @@ def _check(
                         found["lint"] = findings_of("lint", "lint-env", runs["lint"])
                         docscan_reused = False
                     scope = "full"
+                    if not full and driver_failure(runs["lint"], found["lint"]):
+                        # As over the limit: a prepare leaves a whole-library driver failure to CI.
+                        found["lint"] = []
+                        lint_driver_failed = True
+                        scope = "none"
     except Cancelled as error:  # while waiting for the lock, or once a running check was stopped
         record.update(
             status="unavailable", reason=str(error), cancelled=True, seconds=round(time.monotonic() - started, 1)
@@ -1548,7 +1617,11 @@ def _check(
     for name in [job[0] for job in jobs] + (["docscan"] if "docscan" in runs else []):
         record[name] = {k: v for k, v in runs[name].items() if k != "output"} | {"findings": len(found[name])}
         record["diagnostics"] += found[name]
+    if not environment_lint:
+        record["lint"] = {"findings": 0, "skipped": lint_skipped}
     record["lint"]["scope"] = scope
+    if lint_driver_failed:
+        record["lint"]["skipped"] = "driver_failure"
     if "docscan" in runs:
         record["lint"]["docscan_reused"] = docscan_reused
     # The scripts, scope files, sealed lint inputs and drivers lived outside the worktree and were mounted
@@ -1848,6 +1921,7 @@ def verify(
     early: bool = False,
     cancel=None,
     priority: bool = False,
+    full: bool = True,
 ) -> dict:
     """The worker's verification: hold the build lock, run the whole-library ``lake build --iofail`` in
     the sandbox and, when it is green and ``audits``, ``check``. ``ok`` is false when the build failed or a
@@ -1859,7 +1933,8 @@ def verify(
     ``ok`` false, those findings as ``diagnostics`` and ``stopped`` set to ``early_lint``, so the caller
     can hand them to the agent at once; when ``cancel`` was set meanwhile it stops with ``stopped`` set to
     ``cancelled``. Otherwise ``check`` runs exactly as without it. ``priority`` (a task on the queue's
-    critical path, ``repair_task.heavy_check_priority``) goes to both: see `heavy_lock`."""
+    critical path, ``repair_task.heavy_check_priority``) goes to both: see `heavy_lock`. ``full`` is
+    `check`'s."""
     started = time.monotonic()
     record: dict = {"ok": True, "diagnostics": []}
     lock = lock or worktree / repair_tools.TOOLS_DIR / repair_tools.LOCK_DIR
@@ -1920,6 +1995,7 @@ def verify(
                     timeout=timeout,
                     cancel=cancel,
                     priority=priority,
+                    full=full,
                 )
                 record["checks"] = {k: v for k, v in checks.items() if k != "diagnostics"}
                 record["diagnostics"] = checks["diagnostics"]
@@ -1962,6 +2038,7 @@ def helper_checks(root: Path) -> int:
         logdir=logdir,
         lake=tuple(settings.get("lake") or ("lake",)),
         priority=settings.get("priority") is True,
+        full=settings.get("full") is not False,
     )
     if result["status"] == "unavailable":
         print(f"audits: could not run ({result['reason']})", flush=True)

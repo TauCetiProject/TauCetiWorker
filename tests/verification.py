@@ -106,7 +106,7 @@ Path(sys.argv[sys.argv.index('-o') + 1]).chmod(0o755)
         local_lint_checker = (
             "#!"
             + sys.executable
-            + "\nimport sys,json\nfrom pathlib import Path\nmods=Path(sys.argv[1]).read_text().splitlines()\nprint(Path(sys.argv[2]).read_text() + ' ' + json.dumps(dict(modules=len(mods),declarations=0,doc_scanned=0,linters=1,nolints=[],findings=[])))\n"
+            + "\nimport sys,json\nfrom pathlib import Path\nmods=Path(sys.argv[1]).read_text().splitlines()\nprint(Path(sys.argv[2]).read_text() + ' ' + json.dumps(dict(modules=len(mods),declarations=0,doc_scanned=0,doc_terms=0,doc_term_failures=[],linters=1,nolints=[],findings=[])))\n"
         )
         fake = write(
             self.bin,

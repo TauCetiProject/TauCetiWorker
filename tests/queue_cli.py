@@ -535,6 +535,16 @@ class SettingsCommand(Base):
         with captured(), self.assertRaises(SystemExit):
             parser.parse_args(["settings", "set", "batch_cap", "4"])
 
+    def test_retired_settings_are_accepted_and_ignored(self):
+        parser = cli.build_parser()
+        for key in ("base_cache_recheck_seconds", "base_cache_alert_seconds"):
+            fetch = mock.Mock()
+            with self.subTest(key=key), captured() as (_out, err):
+                args = parser.parse_args(["settings", "--url", "http://q", "set", key, "120", "--token", "t"])
+                self.assertEqual(cli.cmd_settings(args, fetch=fetch), 0)
+                fetch.assert_not_called()
+                self.assertIn("retired", err.getvalue())
+
     def test_accepts_every_controller_setting(self):
         from tauceti_queue.controller import DEFAULT_SETTINGS
 

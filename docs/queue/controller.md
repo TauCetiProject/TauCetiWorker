@@ -655,24 +655,28 @@ same rule, after the cheaper landed-batch check and with at most one `git merge-
 `onto`. Every task kind but `pre_rebase` names them in `warm_revs` after the batch's previous
 tips, by the same rule against the task's tip.
 
-Staging never builds on a `main` revision whose Lake cache is not published. Before any dispatch
-(after a live run is re-adopted, which needs none) the controller asks the public revision endpoint
-(`base_cache_endpoint`) for the map `pr-build.yml`'s cache lookup reads: the URL is TauCetiTools'
-`lake_cache_probe.exact_map_url` for the toolchain in `lean-toolchain` at the base. The base is
-covered by its own map, or by that of a first-parent ancestor at most `BASE_CACHE_ANCESTORS` (20)
-commits back whose tree differs from the base's only outside the Lake build inputs (every `.lean`
-file, `lakefile.toml`, `lakefile.lean`, `lake-manifest.json`, `lean-toolchain`; `lake_build_input`),
-since the walk of staging's lookup finds that map and every input hash matches. The probe runs
-without the controller lock, and the head is re-read after it. A covering revision is remembered
-for the process; a miss is remembered for `base_cache_recheck_seconds`. While no map covers the
-base the head is not dispatched: the reason line says `head N waiting for base SHA cache to be
-published`, the head's status carries `base_cache_wait` (`batch_id`, `base`, `since`, `detail`,
-`alerted_at`), `base-cache-wait` is journaled once per base, and after `base_cache_alert_seconds`
-the status raises an alert and one direct message is sent (`base-cache-alert`). The dispatch that
-follows journals `base-cache-published`. An emergency batch (`batches.urgent == 2`) is exempt, being
-how `main` is published again after an out-of-queue push, and journals `dispatch-unpublished-base`.
+Staging does not wait for a `main` revision's Lake cache to be published (decision 425). Before any
+dispatch (after a live run is re-adopted, which needs none) the controller asks the public revision
+endpoint (`base_cache_endpoint`) for the map `pr-build.yml`'s cache lookup reads: the URL is
+TauCetiTools' `lake_cache_probe.exact_map_url` for the toolchain in `lean-toolchain` at the base. The
+base is covered by its own map, or by that of a first-parent ancestor at most `BASE_CACHE_ANCESTORS`
+(20) commits back whose tree differs from the base's only outside the Lake build inputs (every
+`.lean` file, `lakefile.toml`, `lakefile.lean`, `lake-manifest.json`, `lean-toolchain`;
+`lake_build_input`), since the walk of staging's lookup finds that map and every input hash matches.
+The probe runs without the controller lock; the head and `publication_enabled` are re-read after it
+(a head that moved, or publication turned off, is left to the next pass). A covering revision is
+remembered for the process; a miss for `BASE_CACHE_MISS_SECONDS` (600), so a retried dispatch does
+not probe again. When no map covers the base, typically after an out-of-queue push that changed a
+build input, the head is dispatched at once anyway: staging builds what it cannot restore (all of
+it, cold, after a `leanOptions` change) on the self-hosted fleet, which has no hosted-runner time
+limit, and a passing run publishes its tip's map before promotion. Waiting for
+`main`'s push CI instead cost more than the cold build (that CI's successful runs take 80 minutes to
+over 5 hours, and one that fails or times out publishes nothing). The dispatch journals
+`dispatch-unpublished-base` (`base`, `version`, `detail`, the probe's finding, and `reason`:
+`emergency batch` for an emergency batch, `batches.urgent == 2`, otherwise that the head does not
+wait for a published base) and the reason line says `head N dispatching on base SHA with no published Lake cache`.
 Source-candidate CI, which reads its own cache scope, and a controller built without
-`revision_map_probe` (the fixtures, native sources) skip the requirement.
+`revision_map_probe` (the fixtures, native sources) skip the probe.
 
 A run GitHub reports `queued` or `in_progress` is never re-dispatched over. It is lost only when it
 can no longer be found (neither in the listing nor by a direct read of the run), or when it is
@@ -956,7 +960,7 @@ same checks (`_seal_blocked`: inference hold, external head, claims) and transit
 As E becomes head, the claimed `pre_rebase` tasks and claimed pre-rebased `prepare` tasks of ordinary
 open batches are recorded (`state:emergency_preserved`): while claimed they stay current on their
 recorded `onto` and their batch's pre-rebase is not rewritten, so they submit as usual and the next
-`_pre_rebase` carries the result onto E's tip. E dispatches on an unpublished base (published base
+`_pre_rebase` carries the result onto E's tip. E dispatches on an unpublished base like any head (published base
 cache, above) and lands only on a pass of its own run through the normal promotion.
 
 A displaced slot in B never acts for the input (`_displaced`): its withdrawal, anticipation or
@@ -1041,6 +1045,11 @@ and reported in status:
 | `background_start_limit` | 2 | a non-head task may start only while the total live claim count is below this limit; with repair concurrency 3, only a head task can increase the total from two to three |
 | `critical_lean_jobs` | 32 | Lean jobs of the next head's pre-rebased preparation's builds within the repair workers' host-wide budget ([repair-task.md](repair-task.md), "Host-wide Lean job budget"); at most the per-build cap (16) turns the budget off. Sent in every claim's `extra.lean_budget` and renewal, so it reaches running tasks |
 | `repair_lean_job_budget` | 48 | the host's Lean jobs the critical preparation and the other repair workers' builds share; 0 turns the budget off |
+| `prepare_whole_library_checks` | false | whether a `prepare` task's worker checks include the audit's import and axiom scan; off (decision 395 C), the prepare hands its batch to CI once the build is green and the other checks, the whole-library lint among them, pass, and the head's CI runs the scan. Sent in the claim's `extra.whole_library_checks` |
+| `module_time_new_limit_seconds` | 300 | the per-module elaboration limit of a `prepare` (decision 395 B, [repair-task.md](repair-task.md), "Per-module elaboration limit"): a member adding a module slower than this, alone, is emptied and withdrawn; 0 turns the rule off |
+| `module_time_slowdown_percent` | 150 | a member making a module it changes slower than this percentage of its earlier time, and by more than `module_time_slowdown_seconds`, is emptied and withdrawn; 0 turns the rule off |
+| `module_time_slowdown_seconds` | 60 | the least slowdown, in seconds alone, the rule above counts |
+| `module_time_queue_factor_percent` | 150 | how much slower a module builds in a typical prepare than alone; the prepare's times are divided by it to pick the modules measured alone, whose time the limits apply to. All four are sent in a prepare's claim, `extra.module_time_limits` |
 | `stall_interval_seconds` | 900 | build silence after which status raises a stall |
 | `publication_enabled` | false | shadow mode when false: no dispatch, promotion, comment, label, close or ref push; status says what would happen |
 | `claim_ttl_seconds` | 900 | claim lifetime between renewals |
@@ -1076,9 +1085,7 @@ and reported in status:
 | `early_staging_enabled` | false | send the next batch's verified prepared tip to its trusted run while the head is staging, and adopt that run when it seals as that tip (`_early_staging`) |
 | `early_staging_infrastructure_retries` | 1 | re-sends of an early run that failed on infrastructure before the batch waits to be staged as the head |
 | `attested_landing_enabled` | false | send a tip whose accepted worker attestation counts as an attested landing, which pr-build lands without rebuilding; a failed one falls back to full staging (`_dispatch_kind`) |
-| `base_cache_endpoint` | `https://cache.taucetiproject.org/revisions` | public Lake revision endpoint a head's base must be published at before staging is dispatched (CI section above); empty disables the requirement |
-| `base_cache_recheck_seconds` | 120 | how long a base found unpublished is remembered before it is probed again |
-| `base_cache_alert_seconds` | 7200 | a wait for a published base this long raises a status alert and one direct message; 0 never |
+| `base_cache_endpoint` | `https://cache.taucetiproject.org/revisions` | public Lake revision endpoint a head's base is looked up at before staging is dispatched; a base with no map is dispatched cold and journaled `dispatch-unpublished-base` (CI section above); empty skips the lookup |
 | `emergency_enabled` | false | accept emergency requests (`bors emergency`, `POST /admin/emergency`); off refuses them `disabled`, and a request already accepted keeps running |
 | `emergency_evict` | false | the emergency batch takes the head from a running ordinary head unless it is about to land or publishing its final oleans (`_evict`); off, it waits for the running head to land |
 | `control_lane_enabled` | false | with mixed sources admitted under GitHub primary, stage GitHub PRs whose own diff leaves the native path policy in the control-file lane batch, sealed next after the emergency batch and never repaired ([mixed-sources.md](mixed-sources.md), "The control-file lane"); off stages a live lane batch as an ordinary one, and a control-file PR joins ordinary batches with a repository admin's grant of its head (decision 344, "Admin scope grants in ordinary batches") |
@@ -1100,6 +1107,11 @@ and reported in status:
 | `forgejo_pr_build_retry_seconds` | 600 | the wait before a head whose build gave no verdict (an error, a deferral, a timeout) is asked again |
 | `forgejo_pr_build_status_creators` | `["tauceti-live-ci"]` | the GitHub accounts whose `main-integration` status is a verdict |
 | `forgejo_admission_requires_build` | false | admit an unlabelled Forgejo head only once its PR build (below) is green, as GitHub admission waits for `build`; a `self-tested` head needs none |
+
+Retired settings (`RETIRED_SETTINGS`) are accepted and ignored by `set_setting`, `seed_setting`,
+`POST /admin/settings` and `tauceti-queue settings set`, so an older client or script that still sends one gets no error; a value
+left in the store is never read. `base_cache_recheck_seconds` and `base_cache_alert_seconds` were
+retired with the wait for a published base (decision 425).
 
 ## Main-integration backfill
 
@@ -1272,8 +1284,7 @@ prepares, `own_base` or `pre_rebased`) and `waiting` (null, or the other `kind` 
 and `sealed_at`, and retain the successor for compatibility); `sealed_successor` (null or the first sealed
 non-head batch summary; `open_batches` includes every sealed non-head batch); `head` (the same plus `sealed_at`,
 `expected_parent`, `based_on_canonical`, `tip_verified` (whether the tip is known-good, `_head_tip_verified`), `stage` in `rebase`, `rebase_conflict`, `dispatch`, `ci`,
-`repair`, `infrastructure`, `promote`, the open `task`, `base_cache_wait` (null, or the wait for a
-published base described in the CI section), and `ci` with dispatch id, run id and
+`repair`, `infrastructure`, `promote`, the open `task`, and `ci` with dispatch id, run id and
 attempt, status, conclusion, timestamps, runner, labels, host, phases with timestamps, last progress,
 outcome and detail, plus `stall` with `since`, `silence_seconds` and the phase when the build has
 been silent for `stall_interval_seconds`, and `cancelled_runs`, the batch's attempts whose runs the

@@ -172,6 +172,7 @@ class Releases(unittest.TestCase):
         self.origin = self.root / "origin"
         (self.origin / "services").mkdir(parents=True)
         shutil.copytree(REPO / "services/queue", self.origin / "services/queue")
+        shutil.copytree(REPO / "services/forgejo-backup", self.origin / "services/forgejo-backup")
         (self.origin / "tauceti_queue").mkdir()
         (self.origin / "tauceti_queue/__init__.py").write_text("")
         (self.origin / ".gitignore").write_text("/tauceti_queue/_revision.py\n/.venv/\n")

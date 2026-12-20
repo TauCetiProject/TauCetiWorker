@@ -18,6 +18,8 @@ Across 126 observed preparations, cache-warming start to agent launch had a 51-s
 
    An absent, stale, malformed, or incomplete hint merely seeds fewer files. Treat an archive disappearing between lookup and link as a cache miss for that file; continue seeding the others and let Lake download it. Keep existing partial downloads private. A bad hint must neither select the wrong outputs nor abandon sharing for the entire round.
 
+   Superseded in part (December 2026): a fetch whose map, archives and mapping form are already on the host is now answered without running Lake (`FetchReuse`, docs/workers.md).
+
    Measure the hint-parsing cost and any extra downloads against the saved filesystem work before adopting this change. Do not add a mappings-only prepass, another workspace load, custom revision selection, or a persistent scoped store. Preserve existing CLI arguments, compatibility, and classification of workspace errors, cache misses, and transport failures. [Pinned native fetch implementation](https://github.com/leanprover/lean4/blob/v4.36.0-rc1/src/lake/Lake/CLI/Main.lean#L502-L632).
 
 4. **Keep Mathlib cache identity and inventory stable.** Leave `inventory()`, its serialized format, comparison, and validation frequency unchanged in this work. Existing ready markers must remain valid after deployment. An inventory-format mismatch currently reaches an integrity-failure path that disables sharing across the pool, so this is not an appropriate place for a speculative traversal rewrite or cached validation result.

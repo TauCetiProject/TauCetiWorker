@@ -82,7 +82,7 @@ Install it as a tool, no clone needed:
 ```bash
 uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
 
-tauceti doctor                     # report the tools and credentials this host can use
+tauceti doctor --host              # report the tools and credentials this host can use
 tauceti                            # the dashboard: see the available work, launch it
 tauceti status                     # the same survey, non-interactive (--json for scripts)
 tauceti verify --json              # synchronous local verification receipts, from a TauCeti checkout
@@ -92,6 +92,9 @@ tauceti work --only roadmap        # one round of a specific kind of work, then 
 tauceti work --loop --only fix     # a focused worker: keep fixing (or fix-ci / roadmap / ...)
 tauceti work --loop                # fully automatic: keep picking the most useful job
 ```
+
+Without `--host`, `tauceti doctor` run inside a Lean checkout (your TauCeti clone, say)
+checks that project's setup instead, which is a long report contributors do not need.
 
 Ctrl-C stops the current round and exits. From a clone you can run `./tauceti`
 instead, a small PEP 723 `uv` shim that runs the same package; every command
@@ -227,7 +230,7 @@ leaves the host's value standing. The merge queue service reads its own
 `admission_signers` setting, so an override has to be made in both.
 
 A team or a login list may end in `since <instant>` (ISO-8601 with its offset); Tau
-Ceti's default is `@TauCetiProject/reviewers since 2026-12-15T17:00:00Z`.
+Ceti's default is `@TauCetiProject/reviewers since 2026-12-17T17:00:00Z`.
 The rule begins at that instant. Until then every worker reviews as before; from
 then on only signers review, and a scoreboard last edited before the instant still
 counts whoever posted it, so the PRs reviewed by then are neither held nor reviewed
@@ -495,9 +498,14 @@ tauceti work --loop --skip roadmap    # everything except authoring new PRs
 Roadmap rounds steer toward one area, a subdirectory of the
 [roadmap](https://github.com/TauCetiProject/TauCetiRoadmap):
 
-- `--roadmap-only <area>` pins it. An empty value means all areas. With nothing
-  set, each round picks a fresh random area, so an unpinned `--loop` roams the
-  whole roadmap over time.
+- `--roadmap-only <area>` pins it. An empty value leaves the area to the agent.
+  With nothing set, each round picks a fresh random area, so an unpinned `--loop`
+  roams the roadmap over time.
+- Both the random pick and the agent's choice keep to the core roadmaps, those
+  whose `metadata.toml` sets `core = true`; `--all-roadmaps` opens them to every
+  roadmap. A pinned area, an umbrella, a target list or a fleet focus is used as
+  given, core or not. A roadmap repository that marks no roadmap core leaves
+  every area eligible.
 - `--roadmap-only <umbrella>` names an [umbrella](docs/umbrellas.md) instead: a
   set of areas, everything one goal needs, defined by `umbrellas/<NAME>.toml` in
   the roadmap repository. Each round authors in one member area, drawn by weight

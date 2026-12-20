@@ -641,19 +641,121 @@ ci="one/project"
     def test_cli_explains_unsupported_operations_without_leaking_transport_errors(self):
         from tauceti_tools.forge import ForgeError, Unsupported
 
-        from tauceti_worker.source_cli import main
+        from tauceti_worker.source_cli import DO_NOT_RETRY, main
 
         for error, expected in [
             (Unsupported("unsupported JSON fields: commits"), "unsupported JSON fields: commits"),
-            (ForgeError("secret transport context"), "source operation unavailable (ForgeError)"),
+            (ForgeError("secret transport context"), "source operation unavailable (ForgeError). " + DO_NOT_RETRY),
+            (ForgeError("secret", status=502), "source operation unavailable (ForgeError). " + DO_NOT_RETRY),
+            (
+                ForgeError("secret", status=403),
+                "Forgejo refused this request (HTTP 403). Retrying returns the same answer.",
+            ),
+            (ValueError("secret local context"), "source operation unavailable (ValueError)"),
         ]:
             with (
-                self.subTest(error=type(error).__name__),
+                self.subTest(error=type(error).__name__, status=getattr(error, "status", None)),
                 patch("tauceti_worker.source_cli.load_source", side_effect=error),
                 patch("sys.stderr", new_callable=io.StringIO) as output,
             ):
                 self.assertEqual(main(["api", "user"]), 1)
                 self.assertEqual(output.getvalue(), "gh: " + expected + "\n")
+                self.assertNotIn("secret", output.getvalue())
+
+    def test_cli_says_a_missing_object_is_not_an_outage(self):
+        from tauceti_worker.source_cli import main
+
+        with (
+            patch("tauceti_worker.source_cli.load_source", return_value=self.source),
+            patch.dict(os.environ, TAUCETI_SOURCE_GH_CONF="/fixture/project.toml"),
+            patch("tauceti_tools.forge_cli.run", side_effect=ForgeError("secret", status=404)),
+            patch("sys.stderr", new_callable=io.StringIO) as output,
+        ):
+            self.assertEqual(main(["pr", "view", "61212", "--repo", "one/project", "--json", "title"]), 1)
+        self.assertIn("not found on Forgejo (HTTP 404)", output.getvalue())
+        self.assertNotIn("unavailable", output.getvalue())
+
+    def create_cli(self, outcomes, lookups, head="worker:roadmap/x-1", repo="one/project"):
+        """Run `gh pr create` whose Tools creates raise or return `outcomes` in turn, and whose
+        open-PR lookups return the rows (or raise the errors) in `lookups` in turn."""
+        from tauceti_worker.source_cli import main
+
+        reader = Mock()
+        reader.pulls.side_effect = lookups
+        self.source._fields_reader.return_value = reader
+        args = ["pr", "create", "--repo", repo, "--base", "main", "--head", head, "--title", "t", "--body", "b"]
+        with (
+            patch("tauceti_worker.source_cli.load_source", return_value=self.source),
+            patch.dict(os.environ, TAUCETI_SOURCE_GH_CONF="/fixture/project.toml"),
+            patch("tauceti_tools.forge_cli.run", side_effect=outcomes) as run,
+            patch("tauceti_worker.source_cli.time.sleep") as sleep,
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+            patch("sys.stderr", new_callable=io.StringIO) as errors,
+        ):
+            status = main(args)
+        return status, output.getvalue(), errors.getvalue(), run, sleep, reader
+
+    @staticmethod
+    def open_pr(number, owner="worker", branch="roadmap/x-1", base="main"):
+        return dict(number=number, headRefName=branch, headRepositoryOwner=dict(login=owner), baseRefName=base)
+
+    def test_ambiguous_create_reports_the_pr_it_made(self):
+        from tauceti_tools.forge import AmbiguousWrite
+
+        lookups = [ForgeError("down"), [self.open_pr(41, base="release"), self.open_pr(42)]]
+        status, output, errors, run, sleep, reader = self.create_cli([AmbiguousWrite("lost")], lookups)
+        self.assertEqual((status, output), (0, self.repo.pull_url(42) + "\n"))
+        self.assertIn("did not confirm this create, but PR #42 from worker:roadmap/x-1 is open.", errors)
+        run.assert_called_once()
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 15])
+        self.assertEqual(reader.pulls.call_args.kwargs, dict(state="open", head="roadmap/x-1"))
+
+    def test_ambiguous_create_that_made_nothing_is_run_once_more_by_the_agent(self):
+        from tauceti_tools.forge import AmbiguousWrite
+
+        lookups = [[self.open_pr(7, owner="peer")]]
+        status, output, errors, run, _, _ = self.create_cli([AmbiguousWrite("lost")], lookups)
+        self.assertEqual((status, output, run.call_count), (1, "", 1), "the wrapper never repeats a create")
+        self.assertIn("the PR was not created. Run the same command once more; if that fails too", errors)
+
+    def test_create_whose_outcome_stays_unknown_is_final(self):
+        from tauceti_tools.forge import AmbiguousWrite
+
+        for lookups in ([ForgeError("down")] * 2, [[self.open_pr(1), self.open_pr(2)]]):
+            with self.subTest(lookups=lookups):
+                status, output, errors, run, _, _ = self.create_cli([AmbiguousWrite("lost")], lookups)
+                self.assertEqual((status, output), (1, ""))
+                run.assert_called_once()
+                self.assertIn("could not say whether a PR from worker:roadmap/x-1 is open.", errors)
+                self.assertIn("Do not run it again or poll for the PR.", errors)
+                self.assertNotIn("lost", errors)
+
+    def test_refused_create_reports_an_open_pr_or_the_refusal(self):
+        status, output, errors, _, sleep, _ = self.create_cli([ForgeError("dup", status=409)], [[self.open_pr(17)]])
+        self.assertEqual((status, output), (0, self.repo.pull_url(17) + "\n"))
+        self.assertIn("refused this create because PR #17 from worker:roadmap/x-1 is open.", errors)
+
+        status, output, errors, _, _, reader = self.create_cli([ForgeError("bad", status=422)], [])
+        self.assertEqual((status, output), (1, ""))
+        reader.pulls.assert_not_called()
+        self.assertIn("Forgejo refused this request (HTTP 422). Retrying returns the same answer.", errors)
+
+    def test_create_on_another_repository_is_not_settled_here(self):
+        from tauceti_tools.forge import AmbiguousWrite
+
+        status, _, errors, _, _, reader = self.create_cli([AmbiguousWrite("lost")], [], repo="one/tools")
+        self.assertEqual(status, 1)
+        reader.pulls.assert_not_called()
+        self.assertIn("source operation unconfirmed (AmbiguousWrite). Forgejo did not confirm this write", errors)
+
+    def test_create_head_without_owner_is_a_branch_of_the_base_repository(self):
+        from tauceti_tools.forge import AmbiguousWrite
+
+        lookups = [[self.open_pr(5, owner="one")]]
+        status, *_ = self.create_cli(
+            [AmbiguousWrite("lost")], lookups, head="roadmap/x-1", repo="GIT.example.org/One/Project"
+        )
+        self.assertEqual(status, 0)
 
     def test_explicit_numeric_target_preserves_github_default(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -1013,6 +1115,23 @@ ci="one/project"
         self.assertEqual(command[command.index("--expect-head") + 1], "a" * 40)
         self.assertIn("--post", command)
         self.assertIn("--no-sync", command)
+
+    def test_contest_claims_on_forgejo(self):
+        from tauceti_worker.forgejo_worker import ForgejoWorkerSource
+
+        source = ForgejoWorkerSource(
+            self.identity, Mock(forge=self.repo.forge, _token="t"), token_file=self.root / "token"
+        )
+        # Leases coordinate contests here: no reaction and no local claim with either setting.
+        for value in ("1", "0"):
+            with (
+                tempfile.TemporaryDirectory() as shared,
+                patch.dict(os.environ, {"TAUCETI_REACTIONS": value, "TAUCETI_GITHUB_SHARED_DIR": shared}),
+            ):
+                self.assertIs(source.add_reaction(5), False)
+                self.assertIsNone(source.fresh_claim_age(5))
+                self.assertEqual(list(Path(shared).rglob("*")), [])
+        source.api.request.assert_not_called()
 
     def test_numeric_target_with_inherited_both_still_defaults_to_github(self):
         with patch.dict(os.environ, {"TAUCETI_WORKER_FORGES": "both"}, clear=True):
@@ -1991,10 +2110,9 @@ ci="one/project"
             patch("tauceti_worker.account_pressure.github_open", return_value=589) as github,
             patch("tauceti_worker.runtime_status.report_runtime") as report,
             patch("tauceti_worker.work_units.run_round", side_effect=AssertionError("authored")) as ordinary,
-            self.assertRaises(Exception) as raised,
+            self.assertRaisesRegex(NoEligibleWork, r"^roadmap: 1505 open PRs in selected scope \(>= 1024\)"),
         ):
             run_round(worker, options)
-        self.assertNotIsInstance(raised.exception, AssertionError)
         ordinary.assert_not_called()
         github.assert_called_once()
         authoring = report.call_args.kwargs["authoring"]
@@ -2011,7 +2129,7 @@ ci="one/project"
             patch("tauceti_worker.runtime_status.report_runtime") as report,
             patch("tauceti_worker.work_units.run_round", side_effect=AssertionError("authored")) as ordinary,
             patch("tauceti_worker.multi_source.log") as logged,
-            self.assertRaises(NoEligibleWork),
+            self.assertRaisesRegex(NoEligibleWork, r"open PR count incomplete .*\(10 known, limit 1024\)"),
         ):
             run_round(worker, options)
         ordinary.assert_not_called()
@@ -2019,6 +2137,18 @@ ci="one/project"
         authoring = report.call_args.kwargs["authoring"]
         self.assertEqual((authoring["count"], authoring["blocked"], authoring["complete"]), (10, True, False))
         self.assertTrue(observations[0][2].roadmap_backpressure)
+
+        worker, observations = self.forgejo_only(2000)  # GitHub is unknown, but the limit is reached
+        with (
+            patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": "forgejo"}),
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.account_pressure.github_open", return_value=None),
+            patch("tauceti_worker.runtime_status.report_runtime"),
+            patch("tauceti_worker.work_units.run_round", side_effect=AssertionError("authored")) as ordinary,
+            self.assertRaisesRegex(NoEligibleWork, r"at least 2000 open PRs in selected scope \(>= 1024\)"),
+        ):
+            run_round(worker, options)
+        ordinary.assert_not_called()
 
     def test_a_fallback_forgejo_listing_never_admits_authoring(self):
         import time
@@ -2611,6 +2741,137 @@ ci="one/project"
             enrich_targets(observations[0][1], observations[0][2])
         self.assertFalse(observations[0][2].target_inventory_available)
         self.assertFalse(observations[0][2].open_prs[0].origin_pr)
+
+    def test_a_body_listed_at_another_head_holds_its_targets_for_authoring(self):
+        # The survey and the cached inventory are two snapshots; a push between them must not stop
+        # every round's authoring, but the lagging PR's listed targets stay held.
+        from tauceti_worker.multi_source import enrich_targets
+
+        body = '<!--tauceti-target:v1 {"focus":"Algebra","id":"one-target"}-->\nOrigin-PR: https://git.example.org/one/project/pulls/2'
+        observations = self.observations(
+            [
+                PRInfo.from_json({"number": 1, "headRefOid": "a" * 40}),
+                PRInfo.from_json({"number": 3, "headRefOid": "c" * 40}),
+            ],
+            [],
+        )
+        with patch(
+            "tauceti_worker.github_state.read",
+            return_value=(
+                True,
+                [
+                    {"number": 1, "headRefOid": "b" * 40, "body": body},
+                    {"number": 3, "headRefOid": "c" * 40, "body": ""},
+                    {"number": 5, "headRefOid": "e" * 40, "body": body.replace("one-target", "opened-since")},
+                ],
+            ),
+        ):
+            enrich_targets(observations[0][1], observations[0][2])
+        github = observations[0][2]
+        self.assertFalse(github.target_inventory_available, "exact-head coverage is still incomplete")
+        self.assertTrue(github.target_authoring_available)
+        # A PR opened after the survey's snapshot holds its targets too.
+        self.assertEqual(
+            github.lagging_targets,
+            [(1, "b" * 40, ('["Algebra","one-target"]',)), (5, "e" * 40, ('["Algebra","opened-since"]',))],
+        )
+        self.assertEqual(github.errors, [])
+        self.assertIn("#1 at another head", github.target_inventory_note)
+        # Dedup still needs the exact head: the other head's body names neither targets nor origin.
+        self.assertEqual(github.open_prs[0].work_targets, ())
+        self.assertFalse(github.open_prs[0].origin_pr)
+
+    def test_a_pr_missing_from_the_marker_inventory_still_stops_authoring(self):
+        from tauceti_worker.multi_source import enrich_targets
+
+        observations = self.observations(
+            [
+                PRInfo.from_json({"number": 1, "headRefOid": "a" * 40}),
+                PRInfo.from_json({"number": 4, "headRefOid": "d" * 40}),
+            ],
+            [],
+        )
+        with patch(
+            "tauceti_worker.github_state.read",
+            return_value=(True, [{"number": 1, "headRefOid": "b" * 40, "body": ""}]),
+        ):
+            enrich_targets(observations[0][1], observations[0][2])
+        github = observations[0][2]
+        self.assertFalse(github.target_authoring_available)
+        self.assertEqual(github.lagging_targets, [])
+        self.assertEqual(
+            github.errors,
+            [
+                "GitHub target-marker inventory lacks the current markers of #4; new authoring waits for complete target coverage"
+            ],
+        )
+        # A listed body whose markers name fewer areas than the survey saw at the current head, or a
+        # row without a head, is no account of the PR's targets.
+        moved = '<!--tauceti-target:v1 {"focus":"Algebra","id":"one-target"}-->'
+        for row in (
+            {"number": 1, "headRefOid": "b" * 40, "body": moved},
+            {"number": 1, "body": moved},
+        ):
+            observations = self.observations(
+                [PRInfo.from_json({"number": 1, "headRefOid": "a" * 40, "target_focuses": ["Algebra", "Geometry"]})],
+                [],
+            )
+            if "headRefOid" not in row:
+                observations[0][2].open_prs[0] = PRInfo.from_json({"number": 1, "headRefOid": "a" * 40})
+            with patch("tauceti_worker.github_state.read", return_value=(True, [row])):
+                enrich_targets(observations[0][1], observations[0][2])
+            self.assertFalse(observations[0][2].target_authoring_available, row)
+        observations = self.observations(
+            [PRInfo.from_json({"number": 1, "headRefOid": "a" * 40, "target_focuses": ["Algebra"]})], []
+        )
+        with patch(
+            "tauceti_worker.github_state.read",
+            return_value=(True, [{"number": 1, "headRefOid": "b" * 40, "body": moved}]),
+        ):
+            enrich_targets(observations[0][1], observations[0][2])
+        self.assertTrue(observations[0][2].target_authoring_available)
+        observations = self.observations([PRInfo.from_json({"number": 1, "headRefOid": "a" * 40})], [])
+        with patch("tauceti_worker.github_state.read", return_value=(False, None)):
+            enrich_targets(observations[0][1], observations[0][2])
+        self.assertFalse(observations[0][2].target_authoring_available)
+        self.assertIn("inventory unavailable", observations[0][2].errors[0])
+
+    def test_authoring_proceeds_past_a_lagging_head_and_avoids_its_targets(self):
+        from tauceti_worker.config import ClaimCollision
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import NoEligibleWork, RoundOpts
+
+        target = '["Algebra","one-target"]'
+        worker = SimpleNamespace(cfg=self.cfg, gh=self.source)
+        options = RoundOpts(only=["roadmap"], agent="auto", work_model="auto", sandbox_host=True, dry_run=False)
+        for authoring in (True, False):
+            github = Survey("test")
+            github.open_prs = [PRInfo.from_json({"number": 1, "headRefOid": "a" * 40})]
+            github.target_inventory_available = False
+            github.target_authoring_available = authoring
+            github.lagging_targets = [(1, "a" * 40, (target,))] if authoring else []
+            observations = [
+                ("github", SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project")), github),
+                ("forgejo", worker, Survey("test")),
+            ]
+            with (
+                patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": "forgejo"}),
+                patch("tauceti_worker.multi_source.collect", return_value=observations),
+                patch("tauceti_worker.account_pressure.count_account", return_value={"github": 0, "forgejo": 0}),
+                patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
+                patch("tauceti_worker.work_units.run_round", return_value=0) as execute,
+            ):
+                if authoring:
+                    self.assertEqual(run_round(None, options, use_fleet_focus=False), 0)
+                    self.assertEqual(execute.call_args.args[1].only, ["roadmap"])
+                    self.assertEqual(
+                        worker.cross_source_targets,
+                        [{"source": "github", "pr": 1, "head": "a" * 40, "targets": (target,)}],
+                    )
+                else:
+                    with self.assertRaises((ClaimCollision, NoEligibleWork)):
+                        run_round(None, options, use_fleet_focus=False)
+                    execute.assert_not_called()
 
 
 if __name__ == "__main__":

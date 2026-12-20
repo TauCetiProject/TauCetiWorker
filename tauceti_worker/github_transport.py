@@ -541,7 +541,14 @@ def shared_read(
             atomic(attempt, {"finished_at": time.time(), "revision": _revision.get(), "outcome": outcome})
 
     try:
-        cm = locked(path.with_suffix(".lock"), timeout=lock_timeout)
+        # A caller under a network deadline (the review-index refresher, which holds the host's
+        # refresh lock) waits for this one no longer than its time left. This module also runs as
+        # the standalone `gh` proxy script, where net_connect is not loaded and no deadline is set.
+        net_connect = sys.modules.get("tauceti_worker.net_connect")
+        left = None if net_connect is None else net_connect.remaining()
+        cm = locked(
+            path.with_suffix(".lock"), timeout=lock_timeout if left is None else max(0.0, min(lock_timeout, left))
+        )
         cm.__enter__()
     except LockWaitExpired:
         if coalesce_failures:
@@ -1253,8 +1260,16 @@ def cached_metadata(args, fetch, *, env=None):
 
 
 def execute(argv, *, env=None, wait: bool = False, **kwargs):
-    effective = dict(os.environ if env is None else env)
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from tauceti_worker.round_phases import timed
+
+    # Every GitHub CLI call, the agent's through the proxy included, counts toward its round.
+    with timed("github"):
+        return _execute_accounted(argv, env=env, wait=wait, **kwargs)
+
+
+def _execute_accounted(argv, *, env=None, wait: bool = False, **kwargs):
+    effective = dict(os.environ if env is None else env)
     from tauceti_worker import github_outbox
 
     args = argv[1:]

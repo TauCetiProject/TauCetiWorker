@@ -15,6 +15,8 @@ from .config import (
     _only_label,
     _skip_label,
     extra_roadmap_prompt,
+    goal,
+    goal_only,
     roadmap_areas,
     roadmap_only,
     roadmap_skip,
@@ -205,6 +207,8 @@ def launch_cmd(
     extra_roadmap_prompt: str | None = None,
     roadmap_targets: Path | None = None,
     roadmap_targets_fallback: bool = False,
+    goal: str | None = None,
+    goal_only: bool = False,
 ) -> list[str]:
     """Build the exact `tauceti work` command a TUI action runs/spawns (also shown via 'copy command').
     `roadmap_only`/`roadmap_skip` (the raw env values for the current roadmap dials) are embedded as
@@ -234,6 +238,10 @@ def launch_cmd(
         cmd += ["--roadmap-targets", str(Path(roadmap_targets).expanduser().resolve())]
         if roadmap_targets_fallback:
             cmd.append("--roadmap-targets-fallback")
+    if goal is not None:
+        cmd += ["--goal", goal]
+        if goal_only:
+            cmd.append("--goal-only")
     return cmd
 
 
@@ -871,6 +879,8 @@ def _dashboard_app(cfg, loader=None):
                     extra_roadmap_prompt=guidance,
                     roadmap_targets=roadmap_targets(),
                     roadmap_targets_fallback=roadmap_targets_fallback(),
+                    goal=goal(),
+                    goal_only=goal_only(),
                 )
             )
             loop = " ".join(
@@ -885,6 +895,8 @@ def _dashboard_app(cfg, loader=None):
                     extra_roadmap_prompt=guidance,
                     roadmap_targets=roadmap_targets(),
                     roadmap_targets_fallback=roadmap_targets_fallback(),
+                    goal=goal(),
+                    goal_only=goal_only(),
                 )
             )
             copied = True
@@ -914,6 +926,8 @@ def _dashboard_app(cfg, loader=None):
                         extra_roadmap_prompt=guidance,
                         roadmap_targets=str(targets) if (targets := roadmap_targets()) is not None else None,
                         roadmap_targets_fallback=roadmap_targets_fallback(),
+                        goal=goal(),
+                        goal_only=goal_only(),
                     )
                     self.notify(
                         f"saved {spec.id} in {self.workers_config}\nmanager will keep it running",

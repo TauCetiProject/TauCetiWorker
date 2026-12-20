@@ -1979,6 +1979,40 @@ class PreRebase(ControllerCase):
         with self.assertRaises(ControllerError):
             self.controller.set_setting("repair_lean_job_budget", -1, "kim")
 
+    def test_prepare_claims_carry_the_whole_library_checks_setting(self):
+        """Decision 395 C: a prepare leaves the audit's import and axiom scan to CI unless the setting is on;
+        only a prepare's claim carries it."""
+        self.assertIs(DEFAULT_SETTINGS["prepare_whole_library_checks"], False)
+        self.controller.set_setting("prepare_min_members", 1, "kim")
+        self.controller.set_setting("prepare_quiet_seconds", 0, "kim")
+        self.controller.set_setting("pre_rebase_enabled", False, "kim")
+        self.conflicting_batch()
+        task = self.controller.claim_task("w", "admin-worker")
+        self.assertEqual(task.kind, "prepare")
+        self.assertIs(task.extra["whole_library_checks"], False)
+        self.controller.release_task(task.task_id, task.claim_token, "worker-stopped", "")
+        self.controller.set_setting("prepare_whole_library_checks", True, "kim")
+        again = self.controller.claim_task("w", "admin-worker")
+        self.assertEqual(again.kind, "prepare")
+        self.assertIs(again.extra["whole_library_checks"], True)
+
+    def test_prepare_claims_carry_the_module_time_limits(self):
+        """Decision 395 B: the per-module elaboration limit's runtime settings reach a prepare's worker."""
+        self.controller.set_setting("prepare_min_members", 1, "kim")
+        self.controller.set_setting("prepare_quiet_seconds", 0, "kim")
+        self.controller.set_setting("pre_rebase_enabled", False, "kim")
+        self.conflicting_batch()
+        task = self.controller.claim_task("w", "admin-worker")
+        self.assertEqual(task.kind, "prepare")
+        self.assertEqual(
+            task.extra["module_time_limits"],
+            {"new_seconds": 300, "slowdown_percent": 150, "slowdown_seconds": 60, "queue_factor_percent": 150},
+        )
+        self.controller.release_task(task.task_id, task.claim_token, "worker-stopped", "")
+        self.controller.set_setting("module_time_new_limit_seconds", 0, "kim")
+        again = self.controller.claim_task("w", "admin-worker")
+        self.assertEqual(again.extra["module_time_limits"]["new_seconds"], 0)
+
     def test_background_checks_yield_when_the_predecessor_lands(self):
         self.conflicting_batch()
         task = self.controller.claim_task("w", "admin-worker")
@@ -3613,6 +3647,33 @@ class PreRebasedPreparation(PreRebasedCase):
         self.assertEqual((members[202]["provenance"], members[201]["provenance"]), ("edited", "clean"))
         self.assertIn("Fixed P202.", members[202]["explanation"])
         self.assertEqual(self.github.runs[-1].head_sha, tip)
+
+    def test_a_member_the_prepare_removed_under_the_module_time_limit_is_withdrawn_at_the_seal(self):
+        """Decision 395 B: the seal that adopts a prepared pre-rebased chain withdraws the member its prepare
+        emptied under the module-time limit, as adoption withdraws one a repair emptied."""
+        from tauceti_queue import module_times
+
+        batch = self.open_batch()
+        note = module_times.MARKER + " `TauCeti.P202` took 900 s; a new module may take at most 300 s."
+        agent = ScriptedAgent(
+            "preparer",
+            "admin-worker",
+            self.repo,
+            self.root / "preparer",
+            lambda task: {f"{PROJECT}#202": Resolution(empty=True, explanation=note)},
+        )
+        task = agent.claim(self.controller)
+        tip = agent.produce(task)
+        result = self.controller.submit_task(task.task_id, task.claim_token, tip, worker_notes="{}")
+        self.assertTrue(result.accepted, result)
+        self.land_head()
+        members = {m["number"]: m for m in self.controller.members(batch["id"])}
+        self.assertEqual(members[202]["withdrawn"], 1)
+        row = self.controller.input_for(PROJECT, 202)
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "empty-commit"))
+        self.assertEqual(members[201]["withdrawn"], 0)
+        [entry] = self.controller.store.journal_entries("member-withdrawn-empty")
+        self.assertEqual(entry["detail"]["number"], 202)
 
     def main_moves_after_preparation(self, prepare):
         """Batch 1525 (5 December): its pre-rebased chain was prepared and published on the head's tip,

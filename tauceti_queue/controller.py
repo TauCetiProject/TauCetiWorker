@@ -130,12 +130,15 @@ UNAUDITED_SEED_SERVICE = "tauceti-unaudited"
 REPAIR_OUTPUTS_PREVIOUS_TIPS = 4
 # How many of the most recently landed heads lend their published tips as fetch candidates.
 REPAIR_OUTPUTS_LANDED_HEADS = 2
-# Staging is dispatched only on a base with a published Lake cache (`Controller._base_cache_ready`).
-# The base is covered by the revision map of itself or of a first-parent ancestor at most this many
-# commits back whose difference from the base touches no Lake build input (`lake_build_input`).
+# Staging on a base with no published Lake cache journals `dispatch-unpublished-base`
+# (`Controller._base_cache_ready`). The base is covered by the revision map of itself or of a
+# first-parent ancestor at most this many commits back whose difference from the base touches no
+# Lake build input (`lake_build_input`).
 BASE_CACHE_ANCESTORS = 20
-# `batches.urgent` of an emergency batch, which dispatches without waiting for a published base: it
-# is the means of publishing `main` again after an out-of-queue push.
+# How long a base found unpublished is remembered before it is probed again: a dispatch retried on
+# the same base does not repeat the probe, which can take minutes when the endpoint is slow.
+BASE_CACHE_MISS_SECONDS = 600
+# `batches.urgent` of an emergency batch.
 URGENT_EMERGENCY = 2
 # An emergency request whose allocation ends empty without a refusal (`_build_emergency`) is retried on
 # the next pass once; each further consecutive empty allocation for the same accepted head waits
@@ -370,6 +373,24 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # budget of 0: every build at the per-build cap, as before.
     "critical_lean_jobs": 32,
     "repair_lean_job_budget": 48,
+    # Decision 395 C: a `prepare` task hands its batch to CI once the build is green. Its worker checks
+    # leave out the audit's import and axiom scan, which the head's CI runs anyway; the duplicate-declaration
+    # check, the environment lint (ending with the whole library), the module-system check and the source
+    # lints still run. On: a prepare runs every check, as before.
+    # Sent in the claim (`extra.whole_library_checks`), so a change reaches the next claimed prepare.
+    "prepare_whole_library_checks": False,
+    # Decision 395 B, the per-module elaboration limit (`module_times`): after a green build a `prepare`
+    # task removes a member that adds a module taking over `module_time_new_limit_seconds`, or makes a
+    # module it changes more than `module_time_slowdown_percent` of its earlier time and more than
+    # `module_time_slowdown_seconds` slower, measured alone. The build's times, divided by
+    # `module_time_queue_factor_percent` (measured 1.54 times, 16 Dec 2026), pick the modules to measure.
+    # The member is emptied with an explanation naming the module, its time and the limit, and withdrawn
+    # like a member a repair emptied. Sent in a prepare's claim (`extra.module_time_limits`); 0 turns a
+    # rule off.
+    "module_time_new_limit_seconds": 300,
+    "module_time_slowdown_percent": 150,
+    "module_time_slowdown_seconds": 60,
+    "module_time_queue_factor_percent": 150,
     # A head whose version, tip, base, CI attempt and open task have all stayed the same this long has
     # made no progress: one alert, and one message when it moves again. 0: off.
     "head_progress_alert_seconds": 10800,
@@ -387,14 +408,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # the attribution follow-ups in https://github.com/TauCetiProject/TauCetiWorker/issues/1250 are
     # addressed: ordinary heads are then only reported, and `gerat eject` pulls their blocking PR by hand.
     "stalled_head_eject_ordinary": False,
-    # Staging is dispatched only on a base whose exact Lake revision map (or that of an ancestor with
-    # the same build inputs) is published at this public endpoint, the one `pr-build.yml` reads
-    # (`LAKE_CACHE_REVISION_ENDPOINT_PUBLIC`). Empty disables the requirement. A base found
-    # unpublished is probed again after `base_cache_recheck_seconds`; a wait of
-    # `base_cache_alert_seconds` raises a status alert and one direct message (0: never).
+    # Before staging, a head's base is looked up at this public endpoint, the one `pr-build.yml`
+    # reads (`LAKE_CACHE_REVISION_ENDPOINT_PUBLIC`): with no exact Lake revision map for it (or for
+    # an ancestor with the same build inputs) the head is still dispatched, cold, and the dispatch
+    # journals `dispatch-unpublished-base` (decision 425). Empty skips the lookup.
     "base_cache_endpoint": "https://cache.taucetiproject.org/revisions",
-    "base_cache_recheck_seconds": 120,
-    "base_cache_alert_seconds": 7200,
     # The emergency lane (`bors emergency`, `POST /admin/emergency`): a repository admin's request that
     # an approved PR become the next head as a single-member batch (`_emergency`). Off: every request
     # is refused `disabled`; a request already accepted keeps running.
@@ -438,6 +456,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Empty: normal batching.
     "sprint_label": "",
 }
+
+# Settings that no longer exist. Setting or seeding one is accepted and ignored, so an older client,
+# script or stored value keeps working; a value still in the store is never read.
+# `base_cache_recheck_seconds`, `base_cache_alert_seconds`: the wait for a published base (decision 425).
+RETIRED_SETTINGS = frozenset({"base_cache_recheck_seconds", "base_cache_alert_seconds"})
 
 # The actor of the values `seed_setting` writes from the configuration file's `[settings]`.
 SEED_ACTOR = "configuration"
@@ -651,15 +674,15 @@ def revision_map_published(url: str, *, timeout: float = 30.0) -> bool:
     """Whether `url` serves a Lake revision map: an anonymous GET, validated like `lake_cache_probe.probe`.
     A 404 is False; any other failure raises, which the caller treats as unpublished."""
     import urllib.error
-    import urllib.request
 
     from tauceti_tools.assets.scripts.lake_cache_probe import parse_map
 
+    from tauceti_worker import cache_http
+
     from .github_app import ssl_context
 
-    request = urllib.request.Request(url, headers={"User-Agent": "tauceti-queue"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=ssl_context()) as response:
+        with cache_http.urlopen(url, timeout=timeout, context=ssl_context()) as response:
             raw = response.read()
     except urllib.error.HTTPError as error:
         if error.code == 404:
@@ -1062,9 +1085,10 @@ class Controller:
         # The CI recovery pass's stuck-head report (configuration `ci_recovery_report`), read for the
         # status and its one direct message per stuck period (`stuck_heads`). None: not reported.
         self.stuck_heads_report: str | None = None
-        # Reads a Lake revision-map URL for the published-base requirement (`_base_cache_ready`). None
-        # (the fixtures, native sources) leaves the requirement off; the service passes
-        # `revision_map_published`. Per base: (covering revision or None, checked at, detail).
+        # Reads a Lake revision-map URL for the published-base check (`_base_cache_ready`). None (the
+        # fixtures, native sources) leaves the check off; the service passes `revision_map_published`.
+        # Per base: (covering revision or None, checked at, detail); a miss is probed again after
+        # `BASE_CACHE_MISS_SECONDS`.
         self.revision_map_probe = revision_map_probe
         self._base_cache: dict[str, tuple[str | None, float, str]] = {}
 
@@ -1083,6 +1107,8 @@ class Controller:
             "host_jobs": int(self.setting("repair_lean_job_budget")),
         }
 
+    retired_settings = RETIRED_SETTINGS
+
     def effective_settings(self) -> dict[str, Any]:
         return {key: self.setting(key) for key in DEFAULT_SETTINGS}
 
@@ -1093,6 +1119,9 @@ class Controller:
         store then only records the actor, when it held no value for the key or the value was a
         configuration seed, so an operator's explicit choice is not replaced by a later seed."""
         with self._lock:
+            if key in RETIRED_SETTINGS:
+                self.log.info("ignoring retired setting %s", key)
+                return self.effective_settings()
             if key not in DEFAULT_SETTINGS:
                 raise ControllerError("unknown-setting", key)
             expected = DEFAULT_SETTINGS[key]
@@ -1151,6 +1180,8 @@ class Controller:
         for the key, or when the stored value was itself written by `actor` and differs; a value an
         operator set (any other actor) is kept. Returns whether the seed was written."""
         with self._lock:
+            if key in RETIRED_SETTINGS:
+                return False
             if key not in DEFAULT_SETTINGS:
                 raise ControllerError("unknown-setting", key)
             record = self.store.setting_record(key)
@@ -3233,6 +3264,10 @@ class Controller:
                             member["no_repair"]
                             and not member["withdrawn"]
                             and not chain.landed_commit(landed, member["source_pr"])
+                            # Removed under the module-time limit: withdrawn below, not a problem anticipated.
+                            and not (
+                                self._module_limit(outcome.explanation) and self.setting("withdraw_emptied_at_adoption")
+                            )
                         ):
                             self.store.update("members", {"id": member["id"]}, **values)
                             self._anticipate(batch, dict(member, **values), outcome.explanation.strip(), now)
@@ -3618,6 +3653,14 @@ class Controller:
                 refs.append(checkpoint["retained_ref"])
                 warm_revs = list(dict.fromkeys([tip, *warm_revs]))
         extra["lean_budget"] = self.lean_budget()
+        if task["kind"] == TASK_PREPARE:
+            extra["whole_library_checks"] = bool(self.setting("prepare_whole_library_checks"))
+            extra["module_time_limits"] = {
+                "new_seconds": int(self.setting("module_time_new_limit_seconds")),
+                "slowdown_percent": int(self.setting("module_time_slowdown_percent")),
+                "slowdown_seconds": int(self.setting("module_time_slowdown_seconds")),
+                "queue_factor_percent": int(self.setting("module_time_queue_factor_percent")),
+            }
         if task["kind"] in BACKGROUND_TASKS or batch["state"] == BATCH_OPEN:
             extra["renew_after"] = HANDOFF_RENEW_SECONDS
             extra["background"] = True  # work for a later batch: its builds yield the CPU to the head's
@@ -9382,14 +9425,42 @@ class Controller:
                         task_id=edit.get("task_id"),
                         commit=sha,
                     )
+                # Removed under the module-time limit: withdrawn now, as `_adopt` withdraws it (with the
+                # setting off, it is anticipated or rejected at landing like any emptied member).
+                limit = (
+                    bool(edit)
+                    and self._module_limit(edit.get("explanation", ""))
+                    and bool(self.setting("withdraw_emptied_at_adoption"))
+                )
                 if (
                     edit
                     and member["no_repair"]
                     and not member["withdrawn"]
                     and self._commit_empty(sha)
                     and not chain.landed_commit(landed, member["source_pr"])
+                    and not limit
                 ):
                     self._anticipate(head, dict(member, **values), edit.get("explanation", ""), now)
+                elif (
+                    limit
+                    and not member["withdrawn"]
+                    and self._commit_empty(sha)
+                    and not chain.landed_commit(landed, member["source_pr"])
+                ):
+                    # A prepare of the pre-rebased chain removed it under the module-time limit: withdraw it
+                    # now, as `_adopt` withdraws a member a repair emptied, rather than reject it at landing.
+                    emptied = dict(member, **values)
+                    task_row = self.store.row("tasks", {"id": edit["task_id"]}) if edit.get("task_id") else None
+                    self._withdraw_member(
+                        head,
+                        emptied,
+                        reason=EMPTY_COMMIT,
+                        comment=self._emptied_comment(head, emptied, task_row, edit.get("explanation", "").strip()),
+                        journal_kind="member-withdrawn-empty",
+                        now=now,
+                        task_id=edit.get("task_id"),
+                    )
+                    self._count("prs_withdrawn_empty")
             self.store.update(
                 "batches",
                 {"id": head["id"]},
@@ -10885,9 +10956,11 @@ class Controller:
         return None, f"no published Lake map for the base {searched}{last_error}"
 
     def _base_cache_ready(self, head: dict[str, Any], now: float) -> bool:
-        """Whether the head may be dispatched on its base: the staging build must never start from a
-        `main` revision whose Lake cache is not published. False records the wait (a reason, one
-        `base-cache-wait` journal entry per base and, after `base_cache_alert_seconds`, one alert)."""
+        """Whether the head may be dispatched on its base now. A base with no published Lake map does
+        not hold the head (decision 425, A0): staging may build cold, and a passing staging run
+        publishes its tip's map before promotion, so the dispatch goes ahead and journals
+        `dispatch-unpublished-base` with the reason. False only when the head moved or publication
+        was turned off during the unlocked probe; the next pass decides."""
         endpoint = self.setting("base_cache_endpoint")
         if self.revision_map_probe is None or not endpoint:
             return True
@@ -10895,65 +10968,37 @@ class Controller:
             return True  # source-candidate CI reads its own cache scope
         base = head["base"]
         known = self._base_cache.get(base)
-        recheck = int(self.setting("base_cache_recheck_seconds"))
-        if known is None or (known[0] is None and now - known[1] >= recheck):
+        if known is None or (known[0] is None and now - known[1] >= BASE_CACHE_MISS_SECONDS):
             with self._lock.unlocked():
                 covering, detail = self._covering_revision(base, endpoint)
-            if len(self._base_cache) > 256:
-                self._base_cache.clear()
-            known = self._base_cache[base] = (covering, now, detail)
             current = self.store.row("batches", {"id": head["id"]})
             if current is None or any(current[key] != head[key] for key in ("state", "version", "tip", "base")):
                 return False  # the head moved during the probe; the next pass decides
+            if not self.setting("publication_enabled"):
+                return False  # turned off during the probe; `_dispatch` reports it on the next pass
+            if len(self._base_cache) > 256:
+                self._base_cache.clear()
+            known = self._base_cache[base] = (covering, now, detail)
         covering, _, detail = known
-        wait = self._state("base_cache_wait")
         if covering is not None:
-            if wait:
-                with self.store.transaction():
-                    self._set_state("base_cache_wait", None)
-                    if wait["base"] == base:
-                        self.store.journal(
-                            now,
-                            "base-cache-published",
-                            head["id"],
-                            base=base,
-                            revision=covering,
-                            waited_seconds=now - wait["since"],
-                        )
             return True
-        if head["urgent"] == URGENT_EMERGENCY:
-            with self.store.transaction():
-                self.store.journal(
-                    now, "dispatch-unpublished-base", head["id"], version=head["version"], base=base, detail=detail
-                )
-            return True
-        if not wait or wait["base"] != base or wait["batch_id"] != head["id"]:
-            wait = {"batch_id": head["id"], "base": base, "since": now, "detail": detail, "alerted_at": None}
-            with self.store.transaction():
-                self._set_state("base_cache_wait", wait)
-                self.store.journal(
-                    now, "base-cache-wait", head["id"], version=head["version"], base=base, detail=detail
-                )
-        elif wait["detail"] != detail:
-            wait["detail"] = detail
-            with self.store.transaction():
-                self._set_state("base_cache_wait", wait)
-        alert_after = int(self.setting("base_cache_alert_seconds"))
-        if alert_after and wait["alerted_at"] is None and now - wait["since"] >= alert_after:
-            wait["alerted_at"] = now
-            record = {
-                "action": "waiting for a published base cache",
-                "batch_id": head["id"],
-                "version": head["version"],
-                "cause": f"no Lake cache is published for base {base} after {now - wait['since']:.0f}s: {detail}",
-                "detail": "staging is not dispatched until it is; publish the base's cache (main push CI or by hand)",
-            }
-            with self.store.transaction():
-                self._set_state("base_cache_wait", wait)
-                self.store.journal(now, "base-cache-alert", head["id"], base=base, waited_seconds=now - wait["since"])
-                self._notify(f"base-cache-wait:{head['id']}:{base}", record)
-        self._reasons.append(f"head {head['id']} waiting for base {base} cache to be published ({detail})")
-        return False
+        reason = (
+            "emergency batch"
+            if head["urgent"] == URGENT_EMERGENCY
+            else "no wait for a published base (decision 425); staging may build cold and publishes the tip's map"
+        )
+        with self.store.transaction():
+            self.store.journal(
+                now,
+                "dispatch-unpublished-base",
+                head["id"],
+                version=head["version"],
+                base=base,
+                detail=detail,
+                reason=reason,
+            )
+        self._reasons.append(f"head {head['id']} dispatching on base {base} with no published Lake cache ({detail})")
+        return True
 
     def _dispatch(self, head: dict[str, Any], now: float, retry: int) -> None:
         candidate_ci = self._candidate_coordinator(batch_id=head["id"])
@@ -13266,6 +13311,31 @@ class Controller:
         attempt = self._current_attempt(head)
         return "dispatch" if attempt is None else f"ci ({attempt['outcome']})"
 
+    def _signer_alerts(self) -> list[str]:
+        """A status alert for each forge whose scoreboard signers the last poll could not list: before
+        the rule's `since` instant approvals proceed without the listing, from it on every PR waits."""
+        alerts = []
+        for forge, poll in (
+            ("GitHub", self._state("approval_poll")),
+            ("Forgejo", self.store.get_setting("state:forgejo_observation")),
+        ):
+            signers = (poll or {}).get("signers") if isinstance(poll, dict) else None
+            if not isinstance(signers, dict) or not signers.get("error"):
+                continue
+            if signers.get("fallback"):
+                effect = (
+                    "approvals proceed until the rule begins at "
+                    f"{signers.get('starts_at')}, then every PR waits unless the listing succeeds"
+                )
+            elif signers.get("listed"):
+                effect = "deciding by the last listing until it is an hour old"
+            else:
+                effect = "every PR waits for admission"
+            alerts.append(
+                f"{forge} scoreboard signers {signers.get('label')} not listed ({effect}): {signers['error']}"
+            )
+        return alerts
+
     def _progress_alerts(self, now: float) -> list[str]:
         """The status alerts of stalled repairs and of a head without progress, with times in AEDT."""
         alerts = []
@@ -13753,10 +13823,36 @@ class Controller:
             lines.append("- no findings were recorded")
         return lines
 
+    @staticmethod
+    def _module_limit(explanation: str) -> bool:
+        """The member was emptied by a prepare under the per-module elaboration limit (decision 395 B):
+        a line of its explanation starts with `module_times.MARKER`."""
+        from .module_times import MARKER
+
+        return any(line.startswith(MARKER) for line in (explanation or "").splitlines())
+
     def _emptied_comment(
-        self, batch: dict[str, Any], member: dict[str, Any], task: dict[str, Any], explanation: str
+        self, batch: dict[str, Any], member: dict[str, Any], task: dict[str, Any] | None, explanation: str
     ) -> str:
         """The withdrawal notice of a member an adopted repair reduced to an empty commit."""
+        if self._module_limit(explanation):
+            lines = [
+                f"The merge queue withdrew this PR from batch {batch['id']}: the batch's build showed that it adds or "
+                "slows down a module beyond the queue's per-module elaboration limit, so the queue reduced it to an "
+                "empty commit. The PR was not merged and stays open; its approval was withdrawn.",
+                "",
+                f"Accepted revision: `{member['accepted_head']}`.",
+                "",
+                "The queue's explanation:",
+                "",
+            ]
+            lines += [f"> {line}" if line else ">" for line in explanation.splitlines()]
+            lines += [
+                "",
+                f"What to do next: rebase onto `{self.canonical_branch}`, make the module faster, push, and approve "
+                "the PR again. A new approval brings it back into the queue.",
+            ]
+            return "\n".join(lines)
         lines = [
             f"The merge queue withdrew this PR from batch {batch['id']}: while repairing the batch, the repair agent "
             "could not make this contribution pass and reduced it to an empty commit. The PR was not merged and "
@@ -15005,6 +15101,7 @@ class Controller:
             stuck = stuck_heads.read(self.stuck_heads_report, now, self.repository)
             if (stuck_alert := stuck_heads.alert(stuck, now)) is not None:
                 alerts.append(stuck_alert)
+            alerts.extend(self._signer_alerts())
             tasks = self.store.rows("tasks", {"state": TASK_OPEN}, order="id")
             return {
                 "schema": STATUS_SCHEMA,
@@ -15371,16 +15468,6 @@ class Controller:
         else:
             stage = attempt["outcome"]
         info["stage"] = stage
-        wait = self._state("base_cache_wait")
-        info["base_cache_wait"] = None
-        if wait and wait["batch_id"] == head["id"] and wait["base"] == head["base"]:
-            info["base_cache_wait"] = wait
-            alert_after = int(settings["base_cache_alert_seconds"])
-            if alert_after and now - wait["since"] >= alert_after:
-                alerts.append(
-                    f"head {head['id']} has waited {now - wait['since']:.0f}s for base {head['base']} cache to be "
-                    f"published: {wait['detail']}"
-                )
         if candidate_ci is not None:
             failure = self.store.get_setting(f"source-ci:freeze-error:{head['id']}")
             if failure and failure["binding"] == [head["version"], head["tip"], head["base"]] and failure["count"] >= 3:
