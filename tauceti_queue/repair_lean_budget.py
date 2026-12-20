@@ -27,7 +27,8 @@ run narrower, so the host's total stays within the same budget:
 - A critical prepare's build refused its boost (memory, the others' reservations, a fallback record)
   starts widenable: its Lake pool is ``critical_lean_jobs`` behind a slot limit at the cap, and its
   lease says ``widen``, so the others' new builds narrow as beside a boost. The watch (below) raises
-  the limit when a boost could start now and the others' reservations leave room. Before that
+  the limit when a boost could start now and the others' reservations leave room; a boost granted
+  narrower gets the same pool and widens too. Before that
   nothing is boosted, so tight memory only keeps it at the cap. A task that fell back never widens
   again (the prepares of 21 Dec 2026, ref-498: the boost started on few builds and a refused one
   stayed at 16 for its whole 46 to 94 min stream build).
@@ -369,6 +370,19 @@ def others(root: Path, own_pid: int | None = None) -> list[dict]:
     return leases
 
 
+def committed(lease: dict, base: int, critical_jobs: int, host_jobs: int) -> int:
+    """The Lean jobs another worker's lease counts for in the budget: its reservation, or, while
+    boosting is on, ``critical_jobs`` for a lease that has not said yet (None) and at least that for a
+    critical prepare whose running build may still widen (``widen``)."""
+    pending = critical_jobs if critical_jobs > base and host_jobs > 0 else base
+    jobs = lease.get("jobs")
+    if jobs is None:
+        return pending
+    if lease.get("critical") and lease.get("widen") is True:
+        return max(jobs, pending)
+    return jobs
+
+
 def grant(base: int, critical: bool, critical_jobs: int, host_jobs: int, leases: list[dict], memory_ok: bool) -> int:
     """The Lean jobs of a new build at the per-build cap ``base``, given the other workers' ``leases``.
 
@@ -394,27 +408,12 @@ def grant(base: int, critical: bool, critical_jobs: int, host_jobs: int, leases:
     # A boost already granted is honoured while its compilers run, whether boosting is still on or not:
     # the budget then is today's three builds at the cap. A critical lease that has not built yet
     # (None) counts as a boost to come only while boosting is on.
-    pending = critical_jobs if critical_jobs > base and host_jobs > 0 else base
+    counted = [committed(lease, base, critical_jobs, host_jobs) for lease in leases]
     host_jobs = host_jobs if host_jobs > 0 else base * (OTHER_WORKERS + 1)
-
-    def boost(lease: dict) -> int | None:
-        """The Lean jobs a critical lease holds or is still to take beyond ``base``, else None."""
-        jobs = lease.get("jobs")
-        if not lease.get("critical"):
-            return None
-        if jobs is None:
-            return pending if pending > base else None
-        if lease.get("widen") is True and pending > base:
-            return max(jobs, pending)
-        return jobs if jobs > base else None
-
-    boosts = [jobs for jobs in map(boost, leases) if jobs is not None]
+    boosts = [jobs for lease, jobs in zip(leases, counted) if lease.get("critical") and jobs > base]
     if not boosts:
         return base
-    left = host_jobs - sum(
-        boost(lease) if boost(lease) is not None else pending if lease.get("jobs") is None else lease["jobs"]
-        for lease in leases
-    )
+    left = host_jobs - sum(counted)
     share = min((host_jobs - max(boosts)) // OTHER_WORKERS, left)
     return max(1, min(base, max(MIN_SHARE, share)))
 
@@ -566,9 +565,10 @@ class Lease:
             try:
                 with allocation(self.root):
                     jobs = self._decide()
-                    if jobs > base and not self._slots(jobs):
+                    previous, previous_limit = self.jobs, self.limit
+                    # Slots for the whole pool (`build_env`), so a boost granted narrower can still widen.
+                    if jobs > base and not self._slots(max(jobs, settings(self.task)[0]), jobs):
                         jobs = base
-                    previous = self.jobs
                     self.jobs = max(self.jobs, jobs)
                     try:
                         self._publish()
@@ -577,6 +577,8 @@ class Lease:
                     except OSError as error:
                         _say(f"cannot publish this task's reservation: {error}")
                         self.jobs = previous
+                        if jobs > base:
+                            self._narrow(base if previous_limit is None else previous_limit)
                         jobs = min(jobs, base)
             except OSError as error:
                 # Only serial capacity already reserved is reused. Without any, this build is unseen: give
@@ -600,10 +602,12 @@ class Lease:
                     if granted < per_build:
                         # Beside a boost: the serial build and the helpers together within what the
                         # others' reservations leave (at least the serial grant and one helper job).
-                        _, host_jobs = settings(self.task)
+                        critical_jobs, host_jobs = settings(self.task)
+                        leases = others(self.root, self.pid)
+                        held = [committed(lease, per_build, critical_jobs, host_jobs) for lease in leases]
                         host_jobs = host_jobs if host_jobs > 0 else per_build * (OTHER_WORKERS + 1)
-                        held = [lease.get("jobs") for lease in others(self.root, self.pid)]
-                        left = 0 if any(j is None for j in held) else host_jobs - sum(held)
+                        unknown = any(lease.get("jobs") is None for lease in leases)
+                        left = 0 if unknown else host_jobs - sum(held)
                         budget = max(granted + 1, min(budget * granted // per_build, left))
                     helpers, jobs = split(granted, budget)
                     previous = self.jobs, self.helpers
@@ -640,7 +644,7 @@ class Lease:
             # Capped below the per-build cap already (a lookahead helper's share): never raised.
             return {"LEAN_NUM_THREADS": str(jobs if self.critical else min(jobs, self.grant()))}
         granted = self.grant()
-        pool = granted if granted > jobs else self._widenable()
+        pool = max(granted, settings(self.task)[0]) if granted > jobs else self._widenable()
         if not pool:
             return {"LEAN_NUM_THREADS": str(granted)}
         self.pool = max(self.pool, pool)
@@ -655,8 +659,8 @@ class Lease:
         fallback record): a Lake pool of ``critical_jobs`` behind a slot limit at the cap, so the watch
         can widen it while it runs once memory and the budget allow (`check`) rather than leave the
         whole build at the cap. 0, a plain build at the cap, when boosting is off, this task fell
-        back, a boosted build's limit is above the cap (its slots are shared) or the slots cannot be
-        made."""
+        back, its reservation could not be published, a boosted build's limit is above the cap (its
+        slots are shared) or the slots cannot be made."""
         base = self.base or 0
         critical_jobs, host_jobs = settings(self.task)
         if (
@@ -664,6 +668,7 @@ class Lease:
             or critical_jobs <= base
             or host_jobs <= 0
             or self.fallback is not None
+            or self.jobs < base  # its reservation at the cap is not published
             or (self.limit or 0) > base
         ):
             return 0
@@ -731,7 +736,7 @@ class Lease:
         if self.limit is None:
             return
         base = self.base or 0
-        if self.jobs <= base:
+        if self.jobs <= base and self.limit <= base:
             # A widenable build not widened yet (`build_env`): no boost to fall back from. It widens
             # once a boost could start (`boost_allowed`, no fallback record) and the budget has room.
             critical_jobs, host_jobs = settings(self.task)
@@ -784,6 +789,10 @@ class Lease:
         with self._lock:
             try:
                 with allocation(self.root):
+                    # A renewal may have changed the settings while the lock was awaited.
+                    critical_jobs, host_jobs = settings(self.task)
+                    if critical_jobs <= base or host_jobs <= 0:
+                        return
                     leases = others(self.root, self.pid)
                     held = [lease.get("jobs") for lease in leases]
                     if any(jobs is None for jobs in held) or len(held) < OTHER_WORKERS:
@@ -799,10 +808,13 @@ class Lease:
                     if (
                         target <= self.limit
                         or self.fallback is not None
-                        or not boost_allowed(sample)
                         or fallback_active(self.root) is not None
                         or any(lease.get("critical") and lease["jobs"] > base for lease in leases)
                     ):
+                        return
+                    # Memory as it is now, not as it was before the lock was awaited.
+                    sample = memory_sample()
+                    if tight(sample) is not None or not boost_allowed(sample):
                         return
                     previous = self.jobs
                     self.jobs = max(self.jobs, target)
@@ -813,6 +825,10 @@ class Lease:
                         _say(f"cannot publish this task's reservation: {error}")
                         return
                     if not self._slots(target):
+                        # Nothing ran at the wider limit, so the reservation can shrink back.
+                        self.jobs = previous
+                        with contextlib.suppress(OSError):
+                            self._publish()
                         return
                     if self.boosted_at is None:
                         self.boosted_at = time.monotonic()  # the sustained-pressure window starts here

@@ -591,7 +591,10 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      `limit` to what the others' reservations leave, within the pool, as soon as a boost could start
      (the memory figures above, no `fallback.json`, no other boost), and from then on the build is
      watched and falls back as a boosted one. Before it widens tight memory only keeps it at the cap.
-     A preparation that fell back builds at the cap for the rest of its task. Before this the boost
+     A boost granted narrower than `critical_lean_jobs` (the others' reservations) gets the same
+     pool and widens the same way; the watch samples memory again and rereads the settings under
+     the allocation lock before it widens. A preparation that fell back builds at the cap for the
+     rest of its task. Before this the boost
      was decided only as each build started, and the others narrowed only beside a boost already
      held, so a stream build refused at its start stayed at 16 throughout (prepares 2656 to 2666, 21
      Dec 2026, decision 501 and ref-498).

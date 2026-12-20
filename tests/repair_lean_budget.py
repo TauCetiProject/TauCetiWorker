@@ -283,6 +283,9 @@ class Leases(unittest.TestCase):
             lease.check(dict(short))
             self.assertEqual(limit.read_text().strip(), "16", "no boost could start on this memory")
             lease.check(dict(ROOMY))
+            self.assertEqual(limit.read_text().strip(), "16", "memory sampled again under the lock")
+            budget.memory_sample.return_value = dict(ROOMY)
+            lease.check(dict(ROOMY))
             self.assertEqual(limit.read_text().strip(), "32")
             self.assertEqual(self.own()["jobs"], 32, "the widened reservation is published")
             lease.check(dict(TIGHT))
@@ -309,6 +312,49 @@ class Leases(unittest.TestCase):
             self.assertIsNone(lease.fallback)
             lease.check(dict(ROOMY))
             self.assertEqual(limit.read_text().strip(), "32", "once the record lapses and memory allows")
+
+    def test_a_boost_granted_narrower_widens_to_the_full_boost_later(self):
+        self.other(101, critical=False, jobs=24)
+        self.other(102, critical=False, jobs=0)
+        with self.lease(critical=True) as lease:
+            env = budget.build_env(16)
+            self.assertEqual((env["LEAN_NUM_THREADS"], self.capped(env)), ("32", 24))
+            (self.root / "worker-101.json").write_text(json.dumps({"critical": False, "jobs": 0}))
+            lease.check(dict(ROOMY))
+            self.assertEqual(self.capped(env), 32)
+
+    def test_a_reservation_that_cannot_be_published_takes_back_the_boosts_limit(self):
+        self.idle_others()
+        with self.lease(critical=True) as lease:
+            budget.memory_sample.return_value = {**ROOMY, "available": 20 * GIB}
+            env = budget.build_env(16)
+            self.assertEqual(self.capped(env), 16, "widenable")
+            budget.memory_sample.return_value = dict(ROOMY)
+            with patch.object(lease, "_publish", side_effect=OSError("disk full")):
+                self.assertEqual(self.capped(budget.build_env(16)), 16)
+            self.assertEqual(self.capped(env), 16, "the running build is not widened unreserved")
+            self.assertEqual(self.own()["jobs"], 16)
+
+    def test_a_widened_reservation_whose_slots_fail_is_taken_back(self):
+        self.idle_others()
+        with self.lease(critical=True) as lease:
+            self.memory.stop()
+            with patch.object(budget, "memory_sample", return_value={**ROOMY, "available": 20 * GIB}):
+                env = budget.build_env(16)
+            self.memory.start()
+            with patch.object(lease, "_slots", return_value=False):
+                lease.check(dict(ROOMY))
+            self.assertEqual((self.capped(env), self.own()["jobs"], lease.jobs), (16, 16, 16))
+            lease.check(dict(TIGHT))
+            self.assertFalse((self.root / budget.FALLBACK_FILE).exists(), "nothing was boosted")
+
+    def test_a_lookahead_beside_a_critical_build_that_may_widen_leaves_it_room(self):
+        self.other(101, critical=True, jobs=16)
+        (self.root / "worker-101.json").write_text(json.dumps({"critical": True, "jobs": 16, "widen": True}))
+        self.other(102, critical=False, jobs=8)
+        with self.lease(critical=False):
+            helpers, jobs = budget.plan_lookahead(16, 24, lambda per_build, budget: (budget - per_build, 1))
+            self.assertLessEqual(self.own()["jobs"], 48 - 32 - 8 + budget.MIN_SHARE)
 
     def test_others_narrow_beside_a_critical_build_that_may_widen(self):
         self.other(101, critical=True, jobs=16)
