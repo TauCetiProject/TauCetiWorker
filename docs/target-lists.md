@@ -189,7 +189,21 @@ prerequisite, so it continues to unlock dependent items after leaving this recen
 window. Candidate items are also checked before assignment. These reads preserve
 partial-marker, explicit `partial:` and base-branch checks. Complete recent
 listings avoid these per-item reads, and completed/in-flight items do not trigger
-searches for their own prerequisites. Ticking `[x]` in the
+searches for their own prerequisites. A round searches at most 40 unresolved
+prerequisites, the least recently searched in the round's repositories first
+(one never searched in one of them counts as unsearched), keeping 10 of the 40 for
+those that still wait on others; the log says when the limit applies. The
+worker records each search and each landing it finds, with the repository
+searched, in `target-prerequisites.json` in its state directory, so a landing
+found in one round counts in the next without another search, and a list with P
+pending prerequisites is searched through in about P/30 rounds. A recorded
+landing counts only in a round that searches the repository that showed it: one
+found in the GitHub history is set aside while `TAUCETI_ROADMAP_TARGETS_GITHUB=0`
+and counts again when the read is back. It no longer counts once the item's
+clauses, the list's `fingerprint-rule` line or the base branch change, and is
+searched again after seven days, whether or not another item still needs it,
+and dropped if the search no longer finds it.
+An unreadable record is ignored. Ticking `[x]` in the
 file records an operator completion and avoids repeated historical lookups.
 
 ## Selection
@@ -226,7 +240,7 @@ review are unaffected by the list.
 A roadmap round under a list costs, on each forge it reads, one listing of
 open pull requests, one search for recent landings, and one search per candidate
 tried, plus one item search per unresolved prerequisite missing from the recent
-landings, and one claim push per candidate. The GitHub searches are shared
+landings (at most 40), and one claim push per candidate. The GitHub searches are shared
 between workers of one account on a host for two minutes.
 
 ## What the agent sees
@@ -239,6 +253,9 @@ and the area's items with their live statuses under the file's preamble.
 For an item with a fingerprint the bullet also says how to
 report the section as [already in the library](credits.md#how-a-round-records-one)
 instead of opening a pull request.
+When the area's entries exceed 32 kB, the prompt carries the assigned entry and
+the entries it needs instead, or the assigned entry alone when those are also
+too large.
 `gh-safe-pr-create` refuses a body that does not carry the assigned item's
 marker; in a Forgejo round its `gh pr create` goes through the source-bound
 `gh`, so the check is the same on both forges.
