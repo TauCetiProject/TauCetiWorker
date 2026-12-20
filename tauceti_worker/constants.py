@@ -62,7 +62,7 @@ REVIEW_PROVIDER_DOWN_EXIT = 3
 # not recognise and every report wedges. Bump this together with the two pins in
 # TauCetiRoadmap/.github/workflows/progress-*.yml.
 PROGRESS = os.environ.get("TAUCETI_PROGRESS_REPO", "TauCetiProject/TauCetiProgress")
-PROGRESS_REF = os.environ.get("TAUCETI_PROGRESS_REF", "07b1a6ba97fc8d6b21094c6f9e21d654b6b5cd9c")
+PROGRESS_REF = os.environ.get("TAUCETI_PROGRESS_REF", "ca96df8f0651b9bfe96f88ce845e517cf16646e0")
 # A repaired tool gets a fresh error budget. Failures of an older pinned release must not
 # permanently suppress progress after an upgrade; the attempt gap still limits retries.
 # Keep the usual immutable SHA readable, and hash other refs so a branch name containing
@@ -188,6 +188,10 @@ EX_ADMISSION_WAIT = 76  # Fleet capacity/API funding/queue/throughput wait, outs
 EX_GITHUB_WAIT = 77  # GitHub quota/publication recovery pause, without failed-round backoff
 CLAIM_UNAVAILABLE_RETRY_S = 60  # pause after a claim namespace could not be read or written
 EX_CLAIM_COLLISION = 81  # Peer owns the candidate; skip or briefly reselect, never failure backoff
+EX_HALTED = 84  # Forge identity refused (wrong account, or a suspended or locked GitHub account); never retried
+EX_AUTH_WAIT = 85  # Forge rejected the credential (401, or an ambiguous Forgejo 403); recheck with backoff
+AUTH_WAIT_BASE = 60  # first recheck of a rejected credential, doubling per unanswered recheck
+AUTH_WAIT_MAX = 900  # a fixed credential is picked up within this many seconds
 REVIEW_HEAD_CHANGED_EXIT = 82  # Review command refused a superseded selection before inference
 REVIEW_PREPARATION_WAIT_EXIT = 83  # Transport/host preparation failed before any paid review
 REVIEW_PUBLICATION_SUPERSEDED_EXIT = 87  # Saved paid review superseded by a newer publication

@@ -68,6 +68,7 @@ from .config import (
     NoProgress,
     ReviewSourceUnavailable,
     SharedStateUnavailable,
+    TargetsPassedOver,
     all_roadmaps,
     core_areas,
     environment,
@@ -87,6 +88,7 @@ from .config import (
     roadmap_report_label,
     roadmap_skip,
     roadmap_targets,
+    roadmap_targets_fallback,
     warn_red,
 )
 from .constants import (
@@ -147,7 +149,7 @@ from .review_diagnostics import (
 )
 from .review_state import ReviewState
 from .round import RENEW_TIMEOUT_S, Claims, RoundContext
-from .runtime_status import report_failure, report_runtime, runtime_snapshot
+from .runtime_status import atomic_json, report_failure, report_runtime, runtime_snapshot
 from .survey import (
     TARGET_MARKER_RE,
     Candidate,
@@ -173,6 +175,7 @@ from .survey import (
     survey,
 )
 from .targets import (
+    PREREQUISITES_FILE,
     GitHubMarkerReads,
     TargetItem,
     Targets,
@@ -1207,15 +1210,22 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     destination = os.environ.get("TAUCETI_NEW_PR_FORGE", "github")
     if want(opts.only, "roadmap") and not getattr(opts, "prs", ()) and destination == selected_source:
         if sv.roadmap_backpressure:
+            # An unknown count on some forge also holds authoring; say so rather than compare the
+            # known part with the limit, unless that part already reaches it.
+            def at_limit():
+                return sv.n_mine_open >= sv.max_open_prs
+
             if focused_round:
-                log("Fleet roadmap focus: account authoring limit reached; selecting global maintenance")
+                reason = "account authoring limit reached" if at_limit() else "open PR count incomplete"
+                log(f"Fleet roadmap focus: {reason}; selecting global maintenance")
                 return run_round(w, opts, use_fleet_focus=False)
             if claim_collision or w.selection_changed:
-                raise ClaimCollision("authoring paused at the PR limit; available maintenance is claimed by peers")
-            raise NoProgress(
-                f"roadmap: {sv.n_mine_open} open PRs in selected scope "
-                f"(>= {sv.max_open_prs}) — backpressure, not authoring"
-            )
+                reason = "at the PR limit" if at_limit() else "while the open PR count is incomplete"
+                raise ClaimCollision(f"authoring paused {reason}; available maintenance is claimed by peers")
+            from .account_pressure import authoring_wait
+
+            complete = getattr(sv, "open_count_complete", True)
+            raise NoProgress(authoring_wait(sv.n_mine_open, sv.max_open_prs, complete=complete))
         if global_pick:
             log("No available maintenance or reviews; proceeding to roadmap authoring")
             if scope in (None, "auto") and not opts.dry_run and roadmap_targets() is None and goal() is None:
@@ -4619,6 +4629,32 @@ def random_roadmap_area(w, *, focus=None, fallback=True) -> str | None:
 
 
 MAX_TARGET_TRIES = 8  # per round; each one is a search and a push to the claim repository
+TARGET_SCAN = "target-scan.json"  # in the worker's state directory: where the next round's tries start
+
+
+def _scan_start(state: Path, path: Path) -> tuple[str, str] | None:
+    """The item, as (area, slug), that the previous round under the list at `path` left for this one
+    to try first; None when it left none."""
+    try:
+        record = json.loads((Path(state) / TARGET_SCAN).read_text())
+        if record["list"] == str(path):
+            return record["area"], record["slug"]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def _leave_scan(state: Path, path: Path, item: TargetItem | None) -> None:
+    """Leave `item` for the next round to try first, or, given None, nothing (it starts at the head).
+    Losing the record costs only that start, so a write that fails is logged and ignored."""
+    record = Path(state) / TARGET_SCAN
+    try:
+        if item is None:
+            record.unlink(missing_ok=True)
+        else:
+            atomic_json(record, {"list": str(path), "area": item.area, "slug": item.slug})
+    except OSError as error:
+        log(f"target list: cannot record where the next round starts ({error}); it starts at the head")
 
 
 class _SharedGitHubReads:
@@ -4627,6 +4663,11 @@ class _SharedGitHubReads:
 
     def __init__(self, gh):
         self.gh = gh
+
+    @property
+    def repo(self):
+        """The GitHub repository read, which names this source in the prerequisite record."""
+        return getattr(self.gh, "repo", None)
 
     def open_prs(self):
         from .worker_sources import shared_github_environment
@@ -4725,9 +4766,17 @@ def assign_target(
     w, path: Path, only: str, skip: list[str], within=None, listed: Targets | None = None
 ) -> tuple[Targets, TargetItem]:
     """Choose and claim this round's item of the operator's target list (docs/target-lists.md).
-    Returns the list under its live statuses and the item; NoProgress when there is none to take.
+    Returns the list under its live statuses and the item. NoEligibleTarget when the list has no item
+    this round may take; TargetsPassedOver when every candidate it tried is claimed or has landed;
+    plain NoProgress when pull requests or credits cannot be read; Die when the file cannot be.
     `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates).
-    `listed` is the list already read from `path`."""
+    `listed` is the list already read from `path`.
+
+    A round tries at most MAX_TARGET_TRIES candidates, so one that runs out of tries with candidates
+    left leaves the next untried one (TARGET_SCAN) for the next round to start at, and a round that
+    started there leaves the one after its item: the scan goes on round the candidates until it is
+    back at the head, and the ones past the first eight get their turn. A round that starts at the
+    head and takes an item, or tries every candidate, leaves none."""
     from .config import SourceUnavailable
     from .worker_sources import current
 
@@ -4739,11 +4788,18 @@ def assign_target(
     if all(getattr(source, "direct_source", False) for source in seen) and github_history_enabled():
         sources.append(GitHubMarkerReads())
     try:
-        live = live_targets(listed, sources[0], sources[1:])
+        state = getattr(getattr(w, "cfg", None), "state", None)
+        memory = Path(state) / PREREQUISITES_FILE if state is not None else None
+        live = live_targets(listed, sources[0], sources[1:], memory)
         # A multi-source round's inventory also names the other forge's open pull requests.
         live = overlay_live(live, inventory_keys(getattr(w, "cross_source_targets", None) or ()), set())
         offered = candidates(live, only, skip, within)
-        for item in offered[:MAX_TARGET_TRIES]:
+        resume = _scan_start(w.cfg.state, path)
+        start = next((i for i, it in enumerate(offered) if (it.area, it.slug) == resume), 0)
+        order = offered[start:] + offered[:start]
+        if start:
+            log(f"target list: starting at {order[0].area}/{order[0].slug}, where the last round's tries left off")
+        for tried, item in enumerate(order[:MAX_TARGET_TRIES], 1):
             name = f"{item.area}/{item.slug}"
             merged = next((link for source in sources if (link := _landed_link(item, source)) is not None), None)
             if merged is not None:
@@ -4768,12 +4824,16 @@ def assign_target(
                 if retry_at is not None:
                     raise GitHubUnavailable(f"roadmap: claim namespace {repo} unavailable", retry_at=retry_at)
             log(f"→ ROADMAP target: {name} ({len(offered)} eligible in {path.name})")
+            _leave_scan(w.cfg.state, path, order[tried] if start and tried < len(order) else None)
             return live, item
     except (GitHubError, SourceUnavailable) as e:
         raise NoProgress(f"roadmap: cannot read pull requests for the target list ({e})") from None
-    raise NoProgress(
+    following = order[MAX_TARGET_TRIES] if len(order) > MAX_TARGET_TRIES else None
+    _leave_scan(w.cfg.state, path, following)
+    raise TargetsPassedOver(
         f"roadmap: none of the {min(len(offered), MAX_TARGET_TRIES)} eligible target(s) of {path.name} tried this "
-        f"round can be taken ({len(offered)} eligible; each is claimed by another worker or has landed)"
+        f"round can be taken ({len(offered)} eligible; each is claimed by another worker or has landed"
+        + (f"; the next round starts at {following.area}/{following.slug})" if following else ")")
     )
 
 
@@ -4936,6 +4996,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     # An umbrella round (docs/umbrellas.md) brings the member it drew as `c.reason`; a target list
     # chooses among the umbrella's areas instead. Either way the area is then treated as pinned.
     umbrella = getattr(sv, "umbrella", None)
+    open_work = False
     if goal_name is not None and targets_path is None:
         log(f"roadmap: goal {goal_name}: {unavailable}; no item is assigned")
         within = None
@@ -4949,21 +5010,29 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
             within = umbrella.current or frozenset(m.area for m in umbrella_members_now(w, umbrella))
         try:
             live, item = assign_target(w, targets_path, only, skip, within, listed)
-        except NoEligibleTarget as nothing:
-            if listed is None or goal_only():
+        except (NoEligibleTarget, TargetsPassedOver) as nothing:
+            if goal_name is None and roadmap_targets_fallback():
+                why = str(nothing).removeprefix("roadmap: ")
+                log(f"→ ROADMAP open work (--roadmap-targets-fallback): {why}")
+                report_runtime(target=f"new PR (open work: {why})", roadmap_target=None)
+                os.environ.pop("TAUCETI_TARGET_MARKER", None)
+                open_work = True
+            elif listed is None or goal_only() or isinstance(nothing, TargetsPassedOver):
                 raise
-            log(str(nothing))
-            only = goal_fallback_area(w, goal_name, listed, only, skip, within)
+            else:
+                log(str(nothing))
+                only = goal_fallback_area(w, goal_name, listed, only, skip, within)
         if item is not None:
             only = item.area
             report_runtime(target=f"new PR (target: {only}/{item.slug})", roadmap_target=f"{only}/{item.slug}")
-    elif umbrella is not None:
-        only = umbrella.area or random_umbrella_area(w, umbrella)
-    elif only == "auto":  # no area pinned: pick a fresh random area this round (per-round, in-child)
-        only = random_roadmap_area(w, focus=[])
-        log(f"→ ROADMAP area: {only} (auto-picked, skipping {len(skip)})")
-    elif only not in ("any", "") and only in skip:  # --roadmap-only wins over an overlapping skip
-        log(f"→ ROADMAP area: {only} (--roadmap-only overrides --roadmap-skip)")
+    if open_work or (goal_name is None and targets_path is None):
+        if umbrella is not None:
+            only = umbrella.area or random_umbrella_area(w, umbrella)
+        elif only == "auto":  # no area pinned: pick a fresh random area this round (per-round, in-child)
+            only = random_roadmap_area(w, focus=[])
+            log(f"→ ROADMAP area: {only} (auto-picked, skipping {len(skip)})")
+        elif only not in ("any", "") and only in skip:  # --roadmap-only wins over an overlapping skip
+            log(f"→ ROADMAP area: {only} (--roadmap-only overrides --roadmap-skip)")
     # Never tell the agent to avoid the very area it's pinned to (a contradiction); the pinned area is
     # already excluded from the auto pick above, so this only matters for an explicit --roadmap-only.
     skip_str = ", ".join(a for a in skip if a != only) or "none"

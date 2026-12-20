@@ -158,6 +158,13 @@ def roadmap_targets() -> Path | None:
     return Path(raw) if raw else None
 
 
+def roadmap_targets_fallback() -> bool:
+    """Whether a roadmap round that the target list offers nothing authors as a worker without a
+    list would (see docs/target-lists.md), read live from TAUCETI_ROADMAP_TARGETS_FALLBACK so
+    --roadmap-targets-fallback is inherited by loop children. Off unless it is 1."""
+    return os.environ.get("TAUCETI_ROADMAP_TARGETS_FALLBACK", "0").strip() == "1"
+
+
 def goal() -> str | None:
     """The goal roadmap rounds author from (`--goal NAME`, docs/target-lists.md), read live from
     TAUCETI_GOAL so loop children inherit it. None when unset or blank."""
@@ -575,6 +582,31 @@ class Die(Exception):
     """Fatal error → exit 1."""
 
 
+class Halted(Die):
+    """Forge identity no retry can fix → exit EX_HALTED (84) from `work`; the loop and manager stay stopped.
+
+    `reason` is `<forge>:<verdict>`, e.g. `forgejo:identity-mismatch`; a refusal re-raises a recorded one.
+    """
+
+    def __init__(self, reason: str, message: str, *, forge: str | None = None):
+        super().__init__(message)
+        self.forge = forge or reason.partition(":")[0]
+        self.reason = f"{forge}:{reason}" if forge else reason
+
+
+class AuthenticationWait(Die):
+    """A forge rejected the credential in a way a person can fix without clearing anything → exit
+    EX_AUTH_WAIT (85) from a round; the loop rechecks with backoff and resumes once it is accepted.
+
+    `reason` is `<forge>:<verdict>`, e.g. `github:invalid-credentials`.
+    """
+
+    def __init__(self, reason: str, message: str, *, forge: str):
+        super().__init__(message)
+        self.forge = forge
+        self.reason = f"{forge}:{reason}"
+
+
 class NoProgress(Exception):
     """Round did no productive work → exit EX_NOPROGRESS (75)."""
 
@@ -587,6 +619,12 @@ class NoEligibleTarget(NoProgress):
     """A target list, read under its live statuses, has no item this worker may take: every open
     item waits on needs or lies outside the round's areas, or none is open. Not raised for a failed
     pull-request read or for candidates passed over within the bounded scan."""
+
+
+class TargetsPassedOver(NoProgress):
+    """Every candidate a target-list round tried within its bounded scan is claimed by another worker
+    or has landed. Not NoEligibleTarget: the list may still hold items past the tries, and a landing
+    can unlock dependents the scan never saw. Its message names where the next round's scan starts."""
 
 
 class ReviewSourceUnavailable(NoProgress):

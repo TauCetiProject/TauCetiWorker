@@ -24,6 +24,7 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--roadmap-skip AREA[,AREA...]` | Roadmap areas to exclude from selection (`--roadmap-only` wins on overlap; an umbrella loses the skipped members). An entry that names no area draws a warning at startup. |
 | `--all-roadmaps` | Let rounds that choose their own area (no `--roadmap-only`, or an empty one) choose among every roadmap. Without it they choose among the core roadmaps, those whose `metadata.toml` sets `core = true`, or among every roadmap when the repository marks none. A pinned area, umbrella, target list or fleet focus is used as given either way. `--no-all-roadmaps` overrides `TAUCETI_ALL_ROADMAPS=1`. |
 | `--roadmap-targets FILE` | Author only from an operator [target list](target-lists.md): each roadmap round takes one open item whose prerequisites have landed, claims it, and assigns it to the agent; with nothing eligible the round authors nothing. `--roadmap-only` and `--roadmap-skip` narrow the areas it draws from (an umbrella to its members that are roadmap areas now). Re-read every round; an empty value means no list. |
+| `--roadmap-targets-fallback` | With `--roadmap-targets`: a round the list offers nothing [authors open work](target-lists.md#open-work-when-the-list-offers-nothing), as a worker without a list would, under `--max-open-prs`. An unreadable list or pull request listing still authors nothing. |
 | `--goal NAME` | Author from the [goal](target-lists.md#goals) `goals/NAME-items.md` of the roadmap repository, read each round from that round's roadmap checkout and taken like `--roadmap-targets`. With no eligible item the round authors as under `--roadmap-only` in one of the goal's areas outside `--roadmap-skip`. A missing or unmarked file stops the round. Exclusive with `--roadmap-targets`. |
 | `--goal-only` | With `--goal`, a round with no eligible item authors nothing. |
 | `--extra-roadmap-prompt TEXT` | Operator guidance rendered into the roadmap prompt as its own section, steering the choice of target within the designated roadmap (and of area under `--roadmap-only ""`; an unpinned worker still draws its area at random first). It cannot override `--roadmap-skip`, others' claims, or the repository's rules; other phases ignore it. At most 4096 characters, not blank. |
@@ -42,6 +43,7 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--worker-id ID` | Run an independent worker under this name; any id but `default` also isolates its credential directories (`$HOME` on Linux; provider-specific Claude, Codex, and Kiro directories on macOS). |
 | `--isolate-home` | Force that per-worker isolation even for the `default` id (a distinct id already implies it). |
 | `--dry-run` | Survey and print the picker's decision; act on nothing. |
+| `--clear-halt` | Print and remove this worker's `halt.json`, then exit. Needs `--worker-id` or `TAUCETI_WORKER_ID`. See [identity halt](workers.md#identity-halt). |
 
 ## Roadmap backpressure
 
@@ -204,6 +206,14 @@ removed, then verifies the resulting credential against GitHub's `/user` API.
 When no named credential is stored, an inherited `GH_TOKEN` or `GITHUB_TOKEN`
 may be used, with the same identity check. Missing, rejected, or mismatched
 credentials stop the command; TauCeti never switches to another account.
+`work` repeats the check at the start of every round, and a mismatched login
+or a suspended account stops the worker until
+`tauceti work --worker-id ID --clear-halt` (`tauceti workers clear-halt ID`
+for a managed worker), while an HTTP 401 makes it wait and recheck with
+backoff until the credential is fixed; see
+[identity halt](workers.md#identity-halt). A worker with `--forgejo` and
+`TAUCETI_FORGEJO_USER_ID` is checked the same way on its Forgejo
+source.
 
 The selected token lives in the worker's environment and is inherited by loop
 rounds, review tools, host agents, and Git's `gh auth git-credential` helper.
@@ -444,6 +454,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_ROADMAP_SKIP` | _(unset)_ | Comma-separated roadmap areas to exclude, for `--roadmap-skip`. |
 | `TAUCETI_ALL_ROADMAPS` | `0` | `1` for `--all-roadmaps`. |
 | `TAUCETI_ROADMAP_TARGETS` | _(unset)_ | Path of the operator target list, for `--roadmap-targets`; blank means no list. |
+| `TAUCETI_ROADMAP_TARGETS_FALLBACK` | `0` | `1` is the same as `--roadmap-targets-fallback`. |
 | `TAUCETI_GOAL` | _(unset)_ | The goal name, for `--goal`; blank means no goal. |
 | `TAUCETI_GOAL_ONLY` | _(unset)_ | `1` for `--goal-only`. |
 | `TAUCETI_ROADMAP_LISTS_REF` | _(unset)_ | Branch of the roadmap repository to read the roadmap checkout from instead of its default branch, typically `lists` (see [goals](target-lists.md#goals)). A plain branch name; unset, blank or anything else means the default branch. A remote that does not list the branch means the default branch; a failed refresh keeps the last snapshot, and with none kept, goal rounds assign nothing until one is fetched. |

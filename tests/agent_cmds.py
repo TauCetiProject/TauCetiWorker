@@ -17,6 +17,8 @@ sys.path.insert(0, str(REPO))
 import tauceti_worker as tc
 
 P = "DO THE WORK"
+# Every host Claude round's Bash starts from the worker's startup file, which closes stdin.
+CLAUDE_SETTINGS = ["--settings", json.dumps({"env": {"CLAUDE_ENV_FILE": str(tc.agents.AGENT_BASH_ENV)}})]
 fails = 0
 
 
@@ -70,6 +72,7 @@ check(
         "--effort",
         "high",
         "--dangerously-skip-permissions",
+        *CLAUDE_SETTINGS,
     ],
 )
 assert "ANTHROPIC_API_KEY" not in env, "claude env must drop ANTHROPIC_API_KEY (bills the Max plan)"
@@ -99,6 +102,7 @@ check(
             "--effort",
             "high",
             "--dangerously-skip-permissions",
+            *CLAUDE_SETTINGS,
         ],
         True,
     ),
@@ -460,6 +464,7 @@ check(
         "--effort",
         "high",
         "--dangerously-skip-permissions",
+        *CLAUDE_SETTINGS,
     ],
 )
 tc.agents.CLAUDE_CMD = "   "
@@ -479,6 +484,7 @@ check(
         "--effort",
         "high",
         "--dangerously-skip-permissions",
+        *CLAUDE_SETTINGS,
     ],
 )
 tc.agents.CLAUDE_CMD = _saved

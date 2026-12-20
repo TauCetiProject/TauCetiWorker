@@ -346,7 +346,7 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
         if waits:
             raise waits[0]
         raise NoProgress("all selected source surveys are unavailable")
-    from .account_pressure import count_account, report
+    from .account_pressure import authoring_wait, count_account, report
 
     # Every healthy survey judges authoring against the account's open PRs on all project forges;
     # a forge this worker does not survey is read, and a failed survey's forge counts as unknown.
@@ -515,16 +515,18 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
             "Roadmap authoring waits: "
             + ", ".join(f"{name} open-PR count unavailable" for name, n in sorted(account.items()) if n is None)
         )
+    blocked = None
     for name, worker, result in executable:
         if (
             name == destination
             and name not in execution_failed
             and complete
-            and counts_known
-            and authored < result.max_open_prs
             and want(opts.only, "roadmap")
             and not opts.prs
         ):
+            if not counts_known or authored >= result.max_open_prs:
+                blocked = authoring_wait(authored, result.max_open_prs, complete=counts_known)
+                continue
             worker.cross_source_targets = inventory
             worker.target_sources = [other.gh for _, other, _ in healthy if other is not worker]
             selected = dataclasses.replace(opts, only=["roadmap"])
@@ -550,6 +552,8 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
         return run_round(w, opts, use_fleet_focus=False)
     if waits:
         raise waits[0]
+    if blocked and not collisions:
+        raise NoEligibleWork(blocked)
     error = ClaimCollision if collisions else NoEligibleWork
     raise error("no eligible PR work on the selected forges")
 
