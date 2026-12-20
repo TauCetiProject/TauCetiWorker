@@ -262,10 +262,55 @@ def persistent_rounds(root, origin, seed):
     check("round end keeps the worktree", rw.owns(one.checkout))
     check(".lake stays in place", (one.checkout / ".lake/build/A.olean").is_file())
     check("nothing is parked", not rw.parked_lake(one).exists())
+    # The round's agent added a tree of its own beside the checkout. Another worker has its checkout,
+    # a side tree of its own and a tree under the temporary directory, all registered long ago.
+    clone = rw.host_clone()
+    other = worker(root, "p3")
+    with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+        check("another worker prepares", agents.prepare_checkout(other, work="fix", pr=3))
+    (other.checkout / "Unsaved.lean").write_text("work of a round in flight\n")
+    (other.checkout / ".lake/build").mkdir(parents=True)
+    beside, theirs, elsewhere = one.checkout.parent / "47534-main-audit", other.checkout.parent / "audit", root / "side"
+    for side in (beside, theirs, elsewhere):
+        git(clone, "worktree", "add", "-q", "--detach", str(side), main_oid)
+        (side / ".lake/build").mkdir(parents=True)
+        (side / ".lake/build/A.olean").write_text("a second build of main")
+    then = time.time() - 30 * 24 * 3600
+    for tree in (other.checkout, theirs, elsewhere):
+        os.utime(rw._admin(tree) / "gitdir", (then, then))
+    # That worker's round holds its lock from outside its checkout, between two commands of its agent.
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import fcntl,sys,time; f=open(sys.argv[1],'a+'); fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); time.sleep(600)",
+         str(other.state / "round.lock")],
+        cwd=root, stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    holder.stdout.readline()
     log = io.StringIO()
     with contextlib.redirect_stderr(log), contextlib.redirect_stdout(log):
         check("the next round resets it", agents.prepare_checkout(one, work="fix", pr=1))
     check("reset, not re-added", "worktrees: reset checkout at" in log.getvalue())
+    check("an agent's tree beside the checkout is removed at the worker's next round", not beside.exists())
+    check("the removal is logged", log.getvalue().count("worktrees: removed an agent's side tree") == 1)
+    check("the checkout is not one of them", rw.owns(one.checkout))
+
+    def theirs_intact():
+        return (
+            (other.checkout / "Unsaved.lean").is_file()
+            and (other.checkout / ".lake/build").is_dir()
+            and (theirs / ".lake/build/A.olean").is_file()
+            and (elsewhere / ".lake/build/A.olean").is_file()
+        )
+
+    check("a live round's checkout and its trees are another worker's, however old", theirs_intact())
+    holder.kill()
+    holder.wait()
+    settled(one.checkout)
+    rw.release(one)
+    with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+        check("and again", agents.prepare_checkout(one, work="fix", pr=1))
+    check("an idle worker's too", theirs_intact())
+    for tree in (theirs, elsewhere, other.checkout):
+        rw._remove(tree)
     check("detached at origin/main", git(one.checkout, "rev-parse", "HEAD").strip() == main_oid)
     check("no branch is checked out", not git(one.checkout, "symbolic-ref", "-q", "HEAD", check_rc=False).strip())
     check("tracked files are main's", (one.checkout / "A.lean").read_text() == "theorem a : True := trivial\n")
