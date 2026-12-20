@@ -439,8 +439,8 @@ conflicted again (1805 waited 23 minutes for task 2645, then needed task 2646), 
 nothing. An older claim runs to the end and is carried as before. And when a pre-rebase onto the
 head's tip becomes a `pre_rebase` task, `_seal_for_handoff` seals the batch (journal
 `successor-sealed`, reason `handoff-pre-rebase`, counter `successors_sealed_for_handoff`) if it has
-`prepare_min_members` members, the seal its preparation's verification snapshot would make minutes
-later. PRs approved while the conflict is resolved go to the following batch; otherwise each extends
+`prepare_min_members` members and the head's tip is one it may be prepared on (`_head_tip_preparable`),
+the seal its preparation's verification snapshot would make minutes later. PRs approved while the conflict is resolved go to the following batch; otherwise each extends
 the chain, and when that replay onto the resolution conflicts the batch is resolved a second time
 (1809's task 2665, 18 minutes, after 8 insertions during task 2664). Off: both as before.
 

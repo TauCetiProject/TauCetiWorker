@@ -5130,6 +5130,9 @@ class PreRebaseBehindNext(PreRebasedCase):
         self.assertEqual((entry["batch_id"], entry["detail"]["claimed"]), (behind["id"], True))
         [task] = self.open_tasks_of(behind)
         self.assertEqual((task["kind"], task["onto"]), ("pre_rebase", self.head()["tip"]), "resolved on the head")
+        late = self.resolver("worker-2").produce(resolving)
+        self.assertFalse(self.controller.submit_task(resolving.task_id, resolving.claim_token, late).accepted)
+        self.assertEqual(self.open_tasks_of(behind), [task], "the late result is not adopted")
 
     def test_a_handoff_pre_rebase_task_seals_its_batch_so_insertions_cannot_force_a_second_one(self):
         behind, _ = self.handoff_with_a_resolution_onto_the_old_chain()
@@ -5143,7 +5146,45 @@ class PreRebaseBehindNext(PreRebasedCase):
         self.assertEqual(entry["detail"]["reason"], "handoff-pre-rebase")
         self.approve(303, {"P303.lean": "303\n"})
         self.controller.tick()
-        self.assertEqual(len(self.controller._members(behind["id"])), 2, "303 goes to the following batch")
+        self.assertEqual(len(self.controller._members(behind["id"])), 2)
+        [later] = [
+            b
+            for b in self.controller.store.rows("batches", {"state": "open"}, order="id")
+            if b["id"] > behind["id"]
+        ]
+        self.assertEqual([m["number"] for m in self.controller._members(later["id"])], [303], "the following batch")
+
+    def test_no_handoff_seal_during_an_inference_hold(self):
+        _, behind = self.next_and_behind({"P301.lean": "301\n"})
+        now = self.clock()
+        self.controller._set_state(
+            "inference_hold",
+            {
+                "since": now,
+                "last_error": "t",
+                "last_report_at": now,
+                "reports": 3,
+                "attempts": 0,
+                "next_retry_at": now + 10**6,
+                "reporter": "worker-3",
+            },
+        )
+        self.controller._seal_for_handoff(self.row(behind), self.head(), now)
+        self.assertFalse(self.row(behind)["sealed"])
+        self.controller._set_state("inference_hold", None)
+        self.controller._seal_for_handoff(self.row(behind), self.head(), now)
+        self.assertTrue(self.row(behind)["sealed"])
+
+    def test_a_resolution_onto_an_earlier_tip_of_the_head_is_left_to_the_head_round_rule(self):
+        _, resolving = self.handoff_with_a_resolution_onto_the_old_chain()
+        head = self.head()
+        earlier = [r["tip"] for r in self.controller.store.rows("batch_tips", {"batch_id": head["id"]})]
+        earlier = [tip for tip in earlier if tip != head["tip"]]
+        self.assertTrue(earlier, "the head has an earlier recorded tip")
+        task = dict(self.controller.store.row("tasks", {"id": resolving.task_id}), onto=earlier[0])
+        self.assertFalse(self.controller._handoff_supersedes([task], head, self.clock()))
+        moved = dict(task, onto="f" * 40)
+        self.assertTrue(self.controller._handoff_supersedes([moved], head, self.clock()))
 
     def test_an_older_resolution_onto_the_old_chain_is_still_waited_for(self):
         self.controller.set_setting("pre_rebase_takeover_seconds", 0, "t")  # every claim counts as old

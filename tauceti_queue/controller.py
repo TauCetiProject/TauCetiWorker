@@ -8773,16 +8773,18 @@ class Controller:
             # The worker fetches `onto` from GitHub; the next batch's preparation published only the tip it
             # was created for, and an adopted preparation's tip only under its submission ref.
             self._retain(self.pre_rebased_ref(ahead["id"], onto), onto)
-        self._create_task(batch, TASK_PRE_REBASE, onto, diagnostics, now)
-        if not behind_next:
-            self._seal_for_handoff(batch, now)
+        with self.store.transaction():  # the task and its seal together, as `_prepare_pre_rebased`'s
+            self._create_task(batch, TASK_PRE_REBASE, onto, diagnostics, now)
+            if not behind_next:
+                self._seal_for_handoff(batch, ahead, now)
         target = f"next batch {ahead['id']}'s pre-rebased chain" if behind_next else "the head"
         self._reasons.append(f"open batch {batch['id']} needs an agent to resolve its pre-rebase onto {target}")
 
-    def _seal_for_handoff(self, batch: dict[str, Any], now: float) -> None:
+    def _seal_for_handoff(self, batch: dict[str, Any], head: dict[str, Any], now: float) -> None:
         """Seal the next batch's membership when its pre-rebase onto the head's tip becomes a `pre_rebase`
-        task (`pre_rebase_handoff_enabled`, and at least `prepare_min_members` members, so the batch
-        would be prepared as it stands). The preparation that follows seals it anyway (its
+        task (`pre_rebase_handoff_enabled`, at least `prepare_min_members` members and a head tip the
+        batch may be prepared on, `_head_tip_preparable`, so the batch would be prepared as it stands
+        once the conflict is resolved). The preparation that follows seals it anyway (its
         verification snapshot); sealing now sends the PRs approved while the conflict is resolved to
         the following batch. Otherwise each of them extends the chain, and when that replay onto the
         resolution conflicts the batch is replayed afresh and resolved a second time: 1809's task 2665
@@ -8790,7 +8792,9 @@ class Controller:
         if (
             batch["sealed"]
             or not self.setting("pre_rebase_handoff_enabled")
+            or self._state("inference_hold")
             or len(self._members(batch["id"])) < max(1, int(self.setting("prepare_min_members")))
+            or not self._head_tip_preparable(head)
         ):
             return
         self.store.update("batches", {"id": batch["id"]}, sealed=1, sealed_at=now)
@@ -8955,17 +8959,24 @@ class Controller:
         for: `pre_rebase_handoff_enabled` is on, every task is onto a tip that is no longer the head's
         (the head's preparation changed it), and every live claim is younger than
         `pre_rebase_takeover_seconds`, as `_take_over_rebase` judges a conflict phase barely started.
+        Only once the batch may be replayed onto the head's tip (`_pre_rebase_blocked`), and never for a
+        task onto one of the head's own recorded tips (a head round, `_preserve_across_head_round`).
 
         Waiting gains nothing then: the result is onto a tip that will not land, and carrying it onto
         the head's tip conflicted again in both measured cases (1805 waited 23 minutes for task 2645,
         whose carry then conflicted on the same member; 1809's carry of 2663 likewise), so a fresh
         replay onto the head's tip, and its own task when it conflicts, starts the resolution that
         counts at once. An older claim runs to the end and is carried as before."""
-        if not self.setting("pre_rebase_handoff_enabled"):
-            return False
+        if not self.setting("pre_rebase_handoff_enabled") or self._pre_rebase_blocked(head) is not None:
+            return False  # nothing could replace the work yet (the head is not dispatched, say)
         limit = int(self.setting("pre_rebase_takeover_seconds"))
+        now = max(now, self.clock())  # the claim's age when it is taken, not at the start of the pass
         for task in tasks:
-            if task["onto"] == head["tip"]:
+            if task["onto"] == head["tip"] or self.store.row(
+                "batch_tips", {"batch_id": head["id"], "tip": task["onto"]}
+            ):
+                # Current, or onto an earlier tip of the head itself: a head round moved it, and
+                # `_preserve_across_head_round`'s rule applies, not the handoff's.
                 return False
             claims = self._active_claims(task["batch_id"], task_id=task["id"])
             if claims and now - min(claim["created_at"] for claim in claims) >= limit:
