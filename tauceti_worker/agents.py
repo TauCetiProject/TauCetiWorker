@@ -2250,7 +2250,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
                 output.seek(offset)
                 detail = output.read().decode(errors="replace")
             if rc == 0:
-                record_fetch(command, cwd, env)
+                record_fetch(command, cwd, env, detail)
                 log(f"host build caches: {label} cache ready")
                 return "ready"
             if attempt == 1 and re.search(r"(?i)no space left on device|disk quota exceeded|\bENOSPC\b", detail):

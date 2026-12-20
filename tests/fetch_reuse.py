@@ -1,7 +1,8 @@
 """A preparation answers `lake cache get` from the host's maps and archives when Lake would add nothing.
 
 A fake `lake cache get` behaves like Lake: it walks `git rev-list HEAD -n <max-revs>` (or takes
-`--rev`), uses a revision map already in LAKE_CACHE_DIR or downloads a "published" one, writes one
+`--rev`), uses a revision map already in LAKE_CACHE_DIR or downloads a "published" one (logging the
+lookup as Lake does), writes one
 mapping per row and downloads the archives it lacks. Every round's private mappings must be the same
 whether Lake ran or the host answered.
 """
@@ -35,6 +36,9 @@ maps = cache / "revisions/TauCeti"
 def use(rev):
     path = maps / (rev + ".jsonl")
     if not path.is_file():
+        print(f"info: TauCeti: downloading build outputs for revision {rev}")
+        print(f"  local path: {path}")
+        print(f"  remote URL: {os.environ['FAKE_PREFIX']}/{rev}.jsonl")
         if not (service / (rev + ".jsonl")).is_file():
             return None
         maps.mkdir(parents=True, exist_ok=True)
@@ -61,6 +65,7 @@ for line in found.read_text().splitlines()[1:]:
         shutil.copyfile(service / "artifacts" / archive, art)
 """
 
+PREFIX = "https://cache.example/revisions/TauCetiProject/TauCeti/tc/leanprover--lean4---v4.37.0"
 SHARED, BRANCH_ONLY, MAIN_ONLY = "a" * 16, "b" * 16, "c" * 16
 ARCHIVES = {name: name[0] * 16 + ".ltar" for name in ("1", "2", "3", "4")}
 
@@ -154,6 +159,7 @@ class FetchReuse(unittest.TestCase):
             "LAKE_CACHE_DIR": str(private),
             "FAKE_LAKE_LOG": str(self.lake_log),
             "FAKE_SERVICE": str(self.service),
+            "FAKE_PREFIX": PREFIX,
             **extra,
         }
         report = {}
@@ -201,16 +207,152 @@ class FetchReuse(unittest.TestCase):
         _, report = self.round("changed-workspace")
         self.assertEqual(report["fetch_reused"], 0)
 
-    def test_only_a_map_lake_would_take_without_asking_the_service_is_answered(self):
+    def test_only_a_map_lake_would_take_is_answered_and_what_lake_would_ask_first_is_named(self):
         download = self.root / "download"
         (download / "revisions/TauCeti").mkdir(parents=True)
         shutil.copyfile(self.service / f"{self.main}.jsonl", download / "revisions/TauCeti" / f"{self.main}.jsonl")
         # HEAD (the branch) has no map here: Lake would ask the service about it first.
-        self.assertIsNone(cache._fetch_revision(["--max-revs=100"], self.repo, download))
-        self.assertEqual(cache._fetch_revision(["--rev", self.main], self.repo, download), self.main)
+        walk = ["--max-revs=100"]
+        self.assertEqual(cache._fetch_revision(walk, self.repo, download), (self.main, [self.branch]))
+        self.assertEqual(cache._fetch_revision(["--max-revs=00"], self.repo, download), (self.main, [self.branch]))
+        self.assertIsNone(cache._fetch_revision(["--max-revs=1"], self.repo, download))  # Lake: no outputs
+        self.assertEqual(cache._fetch_revision(["--rev", self.main], self.repo, download), (self.main, []))
         self.assertIsNone(cache._fetch_revision(["--rev", self.branch], self.repo, download))
+        with patch.object(cache, "FETCH_REUSE_PROBES", 0):
+            self.assertIsNone(cache._fetch_revision(walk, self.repo, download))
         shutil.copyfile(self.service / f"{self.branch}.jsonl", download / "revisions/TauCeti" / f"{self.branch}.jsonl")
-        self.assertEqual(cache._fetch_revision(["--max-revs=100"], self.repo, download), self.branch)
+        self.assertEqual(cache._fetch_revision(walk, self.repo, download), (self.branch, []))
+
+    def test_a_merge_walk_names_every_unmapped_commit_in_lakes_order(self):
+        self.git("switch", "-q", "-c", "side", self.main)
+        (self.repo / "Side.lean").write_text("side")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "side")
+        side = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "branch")
+        self.git("merge", "-q", "--no-edit", "-m", "merge", side)
+        merge = self.git("rev-parse", "HEAD")
+        download = self.root / "download"
+        (download / "revisions/TauCeti").mkdir(parents=True)
+        shutil.copyfile(self.service / f"{self.main}.jsonl", download / "revisions/TauCeti" / f"{self.main}.jsonl")
+        order = self.git("rev-list", "HEAD").split()
+        revision, above = cache._fetch_revision(["--max-revs=100"], self.repo, download)
+        self.assertEqual(revision, self.main)
+        self.assertEqual(above, order[: order.index(self.main)])
+        self.assertEqual(set(above), {merge, side, self.branch})
+
+    def service_answer(self, prefix, revision, cwd, env, *, timeout):
+        """The fake service's answer to Lake's lookup: True for a 404, as `_unpublished`."""
+        self.lookups.append((prefix, revision))
+        return not (self.service / f"{revision}.jsonl").is_file()
+
+    def fake_service(self):
+        self.lookups = []
+        for name, value in (("_unpublished", dict(side_effect=self.service_answer)), ("_toolchain_scope", {})):
+            fake = patch.object(cache, name, **value)
+            mock = fake.start()
+            self.addCleanup(fake.stop)
+        mock.return_value = "leanprover--lean4---v4.37.0"
+        return mock
+
+    def test_a_fix_branch_walk_resolves_to_its_nearest_mapped_ancestor(self):
+        fix = self.commit("fix")  # an agent's commit on the PR branch: CI has published no map for it
+        self.fake_service()
+        first, report = self.round("first")
+        self.assertEqual(report["fetch_reused"], 0)
+        records = [json.loads(p.read_text()) for p in (self.pool / "fetch-reuse").glob("*.json")]
+        walk = [r for r in records if r["revision"] == self.branch]
+        self.assertEqual([r.get("revision_url") for r in walk], [PREFIX])  # the URL Lake logged
+
+        second, report = self.round("second")
+        self.assertEqual(len(self.lake_runs()), 2, "Lake ran although the service has no map above the branch's")
+        self.assertEqual(report["fetch_reused"], 2)
+        self.assertEqual(self.lookups, [(PREFIX, fix)])
+        self.assertEqual(second, first)
+        self.assertTrue(any(self.branch[:12] in line and "Lake not run" in line for line in self.logs))
+
+        # CI publishes the fix commit's map: Lake would take it, so Lake must run.
+        self.publish(fix, {SHARED: ARCHIVES["2"], BRANCH_ONLY: ARCHIVES["1"]})
+        third, report = self.round("third")
+        self.assertEqual(report["fetch_reused"], 1)  # main's fetch only
+        self.assertEqual(self.lake_runs()[-1].split()[-1], "--max-revs=100")
+        self.assertEqual(third[BRANCH_ONLY]["data"], ARCHIVES["1"])
+
+    def test_a_walk_is_left_to_lake_without_lakes_url_for_this_toolchain_or_a_404_for_each_commit(self):
+        self.commit("fix")
+        scope = self.fake_service()
+        self.round("first")
+        self.assertEqual(len(self.lake_runs()), 2)
+        scope.return_value = "leanprover--lean4---v4.38.0"  # an elan override picked another toolchain
+        _, report = self.round("other-toolchain")
+        self.assertEqual(report["fetch_reused"], 1)
+        self.assertEqual(self.lookups, [])
+        scope.return_value = "leanprover--lean4---v4.37.0"
+        with patch.object(cache, "FETCH_REUSE_PROBE_SECONDS", 0):
+            _, report = self.round("out-of-time")
+        self.assertEqual(report["fetch_reused"], 1)
+        self.assertEqual(self.lookups, [])
+        for record in (self.pool / "fetch-reuse").glob("*.json"):
+            value = json.loads(record.read_text())
+            value.pop("revision_url", None)
+            record.write_text(json.dumps(value))
+        _, report = self.round("no-url")
+        self.assertEqual(report["fetch_reused"], 1)
+        self.assertEqual(self.lookups, [])
+        self.assertFalse(cache._confirm_unpublished(PREFIX, ["1" * 40], self.repo, {}, probe=lambda *_, **__: False))
+
+    def test_only_a_clean_404_from_lakes_curl_counts_as_unpublished(self):
+        curl = self.root / "curl"
+        cases = (
+            ('{"response_code":404}', 0, True),
+            ('{"http_code":404}', 0, True),
+            ('{"response_code":200}', 0, False),
+            ('{"response_code":403}', 0, False),
+            ('{"response_code":404}', 7, False),  # Lake fails on curl's exit status
+            ('* Trying 1.2.3.4\n{"response_code":404}', 0, False),  # Lake cannot parse a verbose trace
+        )
+        for stderr, status, expected in cases:
+            curl.write_text(
+                f"#!/bin/sh\necho \"$@\" > '{self.root}/curl.args'\nprintf '%s\\n' '{stderr}' >&2\nexit {status}\n"
+            )
+            curl.chmod(0o755)
+            env = dict(os.environ, CURL=str(curl))
+            self.assertIs(cache._unpublished(PREFIX, "1" * 40, self.repo, env, timeout=30), expected, stderr)
+        args = (self.root / "curl.args").read_text().split()
+        self.assertEqual(args[0], "-s")
+        self.assertEqual(args[-1], f"{PREFIX}/{'1' * 40}.jsonl")
+        self.assertEqual(args[1:-1], ["-L", "-w", "%{stderr}%{json}", "--retry", "3"])
+        absent = dict(os.environ, CURL=str(self.root / "absent"))
+        self.assertFalse(cache._unpublished(PREFIX, "1" * 40, self.repo, absent, timeout=30))
+        curl.write_text("#!/bin/sh\nsleep 5\n")
+        self.assertFalse(cache._unpublished(PREFIX, "1" * 40, self.repo, env, timeout=0.5))
+
+    def test_lakes_lookup_url_is_read_from_its_log(self):
+        rev, other = "1" * 40, "2" * 40
+
+        def lookup(revision, url):
+            return f"info: TauCeti: downloading build outputs for revision {revision}\n  local path: /x\n  remote URL: {url}\n"
+
+        self.assertEqual(cache.lookup_prefix(lookup(rev, f"{PREFIX}/{rev}.jsonl")), PREFIX)
+        both = lookup(rev, f"{PREFIX}/{rev}.jsonl") + lookup(other, f"{PREFIX}/{other}.jsonl")
+        self.assertEqual(cache.lookup_prefix(both), PREFIX)
+        conflicting = lookup(rev, f"{PREFIX}/{rev}.jsonl") + lookup(other, f"{PREFIX}x/{other}.jsonl")
+        self.assertEqual(cache.lookup_prefix(conflicting), cache.CONFLICTING)
+        self.assertEqual(cache.lookup_prefix(lookup(rev, f"{PREFIX}/{other}.jsonl")), cache.CONFLICTING)
+        self.assertEqual(cache.lookup_prefix(lookup(rev, f"file:///tmp/{rev}.jsonl")), cache.CONFLICTING)
+        self.assertIsNone(cache.lookup_prefix("no lookups"))
+        self.assertIsNone(cache.lookup_prefix(None))
+
+    def test_an_unclear_lake_log_drops_the_recorded_url(self):
+        self.commit("fix")
+        self.fake_service()
+        self.round("first")
+        with patch.object(cache, "lookup_prefix", return_value=cache.CONFLICTING):
+            for record in (self.pool / "fetch-reuse").glob("*.json"):
+                record.unlink()  # so the next real fetches record again
+            self.round("unclear")
+        urls = [json.loads(p.read_text()).get("revision_url") for p in (self.pool / "fetch-reuse").glob("*.json")]
+        self.assertEqual(urls, [None, None])
 
     def test_a_missing_path_dependency_is_left_to_lake(self):
         self.round("first")
