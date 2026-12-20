@@ -2909,7 +2909,10 @@ def _do_fixlike(
     if label == "bump" and not getattr(c, "bump_integration_failure", False):
         # Merging main into a bump only restarts its hours-long PR build (TauCeti PR 61090).
         prompt += (
-            "\nDo not merge or rebase origin/main into this branch unless it conflicts with main. "
+            "\nDo not merge or rebase origin/main into this branch unless it conflicts with main, "
+            "or bump-guard or config-attestation fails because lakefile.toml or lakefile.lean differs "
+            "from base or from the PR merge base: then merge origin/main, keep the bump's "
+            "lake-manifest.json and lean-toolchain, take main's lakefiles exactly and push the merge. "
             "This overrides the build-cache note below: on a cache miss, build this head as it "
             "is instead of merging main or stopping (main's cached outputs are built against "
             "the old Mathlib and do not help a bump build). Every push cancels the running full "
