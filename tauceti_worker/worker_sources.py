@@ -26,10 +26,28 @@ from .config import Die, SourceUnavailable
 from .constants import TAUCETI
 
 _selected = contextvars.ContextVar("worker_source", default=None)
+_deferred = contextvars.ContextVar("deferred_worker_source", default=None)
 
 
 def current():
     return _selected.get()
+
+
+def bound():
+    """The source the round is bound to: the active one, else a native source whose activation
+    multi_source has deferred (deferred_activation), which is the round's all the same."""
+    source = current()
+    return _deferred.get() if source is None else source
+
+
+@contextlib.contextmanager
+def deferring(source):
+    """Name `source` as the round's while its activation is deferred."""
+    marker = _deferred.set(source)
+    try:
+        yield
+    finally:
+        _deferred.reset(marker)
 
 
 def repository_url(name=TAUCETI):
@@ -238,9 +256,19 @@ def activate(source, cfg):
         )
         claim_wrapper.chmod(0o700)
         env = scoped_git_environment(source.repository.forge, token_file=source.token_file, purpose="workspace")
+        from tauceti_tools.forge import Incomplete
+
+        from .source_identity import SourceActor
+
         profile = source.api.request("GET", "user")
-        if profile.get("id") != int(actor.principal.native_id):
+        # Commits carry the live profile's login; the shared actor answer may predate a rename.
+        try:
+            current = SourceActor.from_native(source.repository.forge, profile)
+        except (Incomplete, ValueError, TypeError, AttributeError):
+            raise SourceUnavailable("the Forgejo worker identity is unavailable") from None
+        if current.principal.native_id != actor.principal.native_id:
             raise SourceUnavailable("native commit author changed")
+        actor = current
         email = profile.get("email") or ""
         if profile.get("hide_email") or "@" not in email or any(character.isspace() for character in email):
             email = actor.login + "@noreply." + urlsplit(source.repository.forge.url).hostname

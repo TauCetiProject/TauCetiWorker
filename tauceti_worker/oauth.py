@@ -299,6 +299,21 @@ def _post_json(url: str, payload: dict[str, Any], timeout: int = 15) -> tuple[in
         return status, None
 
 
+def _lock(stream, timeout: float | None) -> None:
+    if timeout is None:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        return
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("another refresh of this credential is still running") from None
+            time.sleep(0.1)
+
+
 def refresh_if_due(
     prov: Provider,
     skew_seconds: int,
@@ -306,6 +321,7 @@ def refresh_if_due(
     force: bool = False,
     minimum_interval_seconds: int = 600,
     attempt_interval_seconds: int = 0,
+    lock_timeout_seconds: float | None = None,
 ) -> str:
     """Rotate the credential if it is at or near expiry. Returns one of "refreshed", "current",
     "cooldown" (a rotation was due but is rate-limited) or "waiting" (no credential file yet).
@@ -313,14 +329,17 @@ def refresh_if_due(
     `attempt_interval_seconds` bounds how often the token endpoint may be CONTACTED, successfully or
     not. `minimum_interval_seconds` bounds how often a rotation may SUCCEED. A caller that polls on its
     own schedule (the standalone refresher) leaves the attempt bound at 0; a caller invoked at the whim
-    of a UI refresh must set it, or a permanently broken credential becomes a request flood."""
+    of a UI refresh must set it, or a permanently broken credential becomes a request flood.
+
+    `lock_timeout_seconds` bounds the wait for another process's refresh of the same file; past it the
+    call raises RuntimeError without contacting the endpoint. None waits as long as it takes."""
     prov.credentials.parent.mkdir(parents=True, exist_ok=True)
     credential_name = prov.credentials.name.lstrip(".")
     lock_path = prov.credentials.with_name(f".{credential_name}.refresh.lock")
     success_path = prov.credentials.with_name(f".{credential_name}.refresh.last-success")
     attempt_path = prov.credentials.with_name(f".{credential_name}.refresh.last-attempt")
     with lock_path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _lock(lock, lock_timeout_seconds)
         try:
             credentials = json.loads(prov.credentials.read_text())
         except FileNotFoundError:

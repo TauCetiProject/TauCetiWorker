@@ -35,6 +35,8 @@ PLAN = {
     "progress_path": "Area/PROGRESS.md",
 }
 FACTS = {"docs_sha": NEW, "to_sha": NEW, "declarations": [{"name": "A.t"}]}
+TREE = "facts.json.tree.tsv"
+TREED = {**FACTS, "tree": {"file": TREE, "source_commit": NEW, "modules": 1, "declarations": 1}}
 LEGACY = f"facts: the documentation changed from planned commit {OLD[:7]} to {NEW[:7]} before facts were collected; replan the window"
 
 
@@ -59,6 +61,7 @@ class GenerationRetryTests(unittest.TestCase):
             ),
         )
         self.calls, self.caches, self.timeouts = [], [], []
+        self.facts, self.seen = FACTS, None
 
         def fetched(argv):
             self.assertEqual(argv, ["git", "-C", str(self.roadmap), "fetch", "-q", "origin"])
@@ -77,7 +80,11 @@ class GenerationRetryTests(unittest.TestCase):
             self.assertEqual(args[args.index("--roadmap-ref") + 1], "origin/main")
             Path(args[args.index("--out") + 1]).write_text(json.dumps(PLAN))
         else:
-            Path(args[args.index("--out") + 1]).write_text(json.dumps(FACTS))
+            out = Path(args[args.index("--out") + 1])
+            out.write_text(json.dumps(self.facts))
+            if "tree" in self.facts:
+                # As `facts --out FILE` does: FILE.tree.tsv, named in the facts by its basename.
+                out.with_name(out.name + ".tree.tsv").write_text(f"A.t\ttheorem\thttps://docs/A.t\t{NEW}\n")
         return subprocess.CompletedProcess([], 0, f"{stage} stdout", f"{stage} stderr")
 
     def assert_uncharged(self):
@@ -566,6 +573,7 @@ class GenerationRetryTests(unittest.TestCase):
             self.assertEqual(json.loads((self.work / "plan.json").read_text())["to_sha"], NEW)
             self.assertEqual(json.loads((self.work / "facts.json").read_text())["docs_sha"], NEW)
             writer_dir = Path(_args[0])
+            self.seen = {p.name: p.read_text() for p in self.work.iterdir() if p.is_file()}
             self.assertFalse((writer_dir / "status-body.md").exists())
             self.assertFalse((writer_dir / "section-body.md").exists())
             if write_bodies:
@@ -765,6 +773,79 @@ class GenerationRetryTests(unittest.TestCase):
         self.assertEqual(len(list(archive.parent.parent.glob("attempt-*"))), 21)
         self.assertEqual((archive / "status-body.md").read_text(), "prepared prose")
         self.assert_uncharged()
+
+    def test_tree_index_follows_the_facts_to_the_writer_and_is_kept_once(self):
+        # A previous window's index and an interrupted write of one are replaced, never archived.
+        (self.work / "plan.json").write_text(json.dumps({**PLAN, "to_sha": OLD}))
+        (self.work / "facts.json").write_text(json.dumps(TREED))
+        (self.work / TREE).write_text("old tree")
+        (self.work / "other.json.tree.tsv.tmp").write_text("interrupted")
+        (self.work / "status-body.md").write_text("prior prose")
+        self.facts = TREED
+        self.assertEqual(self.drive_inner(), 0)
+        self.assertEqual(json.loads(self.seen["facts.json"])["tree"]["file"], TREE)
+        self.assertIn(NEW, self.seen[TREE])
+        self.assertNotIn("other.json.tree.tsv.tmp", self.seen)
+        self.assertEqual(sorted(p.name for p in self.work.glob("*.tree.tsv*")), [TREE])
+        mechanical = self.root / "progress/mechanical"
+        self.assertEqual(list(mechanical.rglob("*.tree.tsv*")), [])
+        self.assertEqual(
+            json.loads(next(mechanical.glob("attempt-*/previous/facts.json")).read_text())["tree"], TREED["tree"]
+        )
+        # Facts written without an index leave none for the writer to mistake for theirs.
+        self.facts = FACTS
+        self.assertEqual(self.drive_inner(), 0)
+        self.assertNotIn(TREE, self.seen)
+        self.assertEqual(list(self.work.glob("*.tree.tsv*")), [])
+
+    def test_unchanged_facts_with_tree_index_keep_prose(self):
+        self.facts = TREED
+        (self.work / "plan.json").write_text(json.dumps(PLAN))
+        (self.work / "facts.json").write_text(json.dumps(TREED))
+        (self.work / TREE).write_text("same window, same tree")
+        (self.work / "status-body.md").write_text("prior prose")
+        self.assertEqual(self.drive_inner(), 0)
+        self.assertEqual(list((self.root / "progress/mechanical").glob("attempt-*/previous")), [])
+        self.assertIn(NEW, (self.work / TREE).read_text())
+
+    def test_facts_naming_a_missing_or_unsafe_tree_index_are_invalid(self):
+        for tree in ({"file": TREE}, {"file": "../facts.json"}, {"file": ""}, "facts.json.tree.tsv"):
+            self.calls.clear()
+
+            def no_index(stage, *args, tree=tree, **kw):
+                proc = self.run_tool(stage, *args, **kw)
+                if stage == "facts":
+                    Path(args[args.index("--out") + 1]).write_text(json.dumps({**FACTS, "tree": tree}))
+                return proc
+
+            with self.assertRaisesRegex(Die, "invalid facts artifact"):
+                wu._prepare_progress(self.worker, no_index, self.roadmap, self.work)
+            self.assert_uncharged()
+
+    def test_replanned_and_archived_attempts_drop_their_tree_indexes(self):
+        prepared = self.root / "progress/mechanical/attempt-prepared"
+        for name in ("1", "previous"):
+            (prepared / name).mkdir(parents=True)
+            (prepared / name / "facts.json").write_text("{}")
+            (prepared / name / TREE).write_text("tree")
+            (prepared / name / (TREE + ".tmp")).write_text("partial")
+        self.facts = TREED
+        remaining = 1
+
+        def incoherent(stage, *args, **kw):
+            nonlocal remaining
+            proc = self.run_tool(stage, *args, **kw)
+            if stage == "facts" and remaining:
+                remaining -= 1
+                Path(args[args.index("--out") + 1]).write_text(json.dumps({**TREED, "docs_sha": OLD}))
+            return proc
+
+        _plan, facts = wu._prepare_progress(self.worker, incoherent, self.roadmap, self.work)
+        self.assertEqual(self.calls, ["plan", "facts"] * 2)
+        self.assertEqual([p.name for p in facts.parent.glob("*.tree.tsv")], [TREE])
+        self.assertEqual(list(facts.parent.parent.glob("1/*.tree.tsv*")), [])
+        self.assertEqual(list(prepared.rglob("*.tree.tsv*")), [])
+        self.assertEqual((prepared / "previous/facts.json").read_text(), "{}")
 
     def test_cli_and_loop_keep_documentation_wait_out_of_failure_backoff(self):
         with (

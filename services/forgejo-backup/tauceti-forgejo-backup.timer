@@ -1,0 +1,13 @@
+# Nightly run of tauceti-forgejo-backup.service on urd (services/forgejo-backup/README.md).
+# 16:40 UTC is 03:40 in Sydney; Forgejo's weekly git gc starts at 17:00 UTC on Saturdays.
+
+[Unit]
+Description=Back up the Forgejo database to tauchonki2 nightly
+
+[Timer]
+OnCalendar=*-*-* 16:40:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

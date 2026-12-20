@@ -100,6 +100,9 @@ class Pool:
         self.started = time.time()
         self.advanced_commits = 0
         self.planning_blocked: str | None = None
+        self.planning_failure: dict | None = None  # The block `planning_blocked` recorded.
+        self.planning_held: str | None = None  # Cursor of a planning block reported there, logged once.
+        self.probed: str | None = None  # Cursor whose next commit was checked below the threshold.
         self.fetched: tuple[str, str] | None = None
         self.holding: str | None = None  # Cursor of a block awaiting human review, logged once.
         # The latest (cursor, pending) a pass observed, or the error that prevented it: the watchdog's input.
@@ -262,8 +265,11 @@ class Pool:
         frm = self.slots[-1].target if self.slots else cursor
         if frm == self.planning_blocked:
             return
-        if not self.slots and len(sa.validate_history(self.repo, cursor, main)) < self.min_commits:
-            return
+        if not self.slots:
+            pending = sa.validate_history(self.repo, cursor, main)
+            if len(pending) < self.min_commits:
+                self.probe(cursor, pending)
+                return
         while len(self.slots) < self.window:
             try:
                 batch = sa.plan_batch(self.repo, frm, main)
@@ -278,18 +284,39 @@ class Pool:
             self.persist()
             frm = slot.target
 
+    def probe(self, cursor: str, pending: list[str]) -> None:
+        """Below the admission threshold no batch is planned, but a next commit no input can be built
+        for is a hold, not work that waits: report it at once. Checked once per cursor, so a
+        planning block found ahead and lost with a restart is still reported when the cursor reaches it."""
+        if not pending or self.probed == cursor:
+            return
+        self.probed = cursor
+        try:
+            sa.commit_input(self.repo, pending[0])
+        except sa.Uninspectable as exc:
+            self.planning_blocked = cursor
+            self.block_planning(cursor, exc, head=True)
+        except (Die, ValueError, OSError, subprocess.TimeoutExpired):
+            self.probed = None  # Not a verdict about the commit: planning reports it once admitted.
+
     def block_planning(self, frm: str, exc: BaseException, *, head: bool) -> None:
+        """No batch can be planned from `frm`. A commit no input can be built for (`Uninspectable`)
+        holds for a human attestation; any other failure is an operational pause for the watchdog.
+        Found while planning ahead, the block is mirrored and alerted once the cursor reaches it
+        (`mirror`), since only then can it be attested."""
         failure = {
             "from_sha": frm,
             "reason": str(exc),
             "manual_inspection_required": True,
             "input_policy": "compacting-session-v1",
         }
+        if isinstance(exc, sa.Uninspectable) and exc.sha:
+            failure.update(to_sha=exc.sha, commits=[exc.sha], outcome="uninspectable")
+        self.planning_failure = failure
         sa.record(self.work / "ledger.jsonl", failure)
-        if head:
-            (self.work / "blocked.json").write_text(sa.serialize(failure))
-        notify_block(self.work, failure)
         log(f"security-audit pool: cannot plan a batch from {frm[:12]}: {exc}")
+        if head:
+            self.mirror(frm)
 
     # Inspection ------------------------------------------------------------
     def refused(self, slot: Slot) -> bool:
@@ -529,11 +556,35 @@ class Pool:
             cursor = landed = result
         if landed is not None:
             sa.dispatch_advanced(self.work, landed)
-        if self.slots and self.slots[0].status == "blocked" and self.slots[0].batch["from_sha"] == cursor:
-            failure = self.slots[0].failure
-            if failure and not (self.work / "blocked.json").exists():
-                (self.work / "blocked.json").write_text(sa.serialize(failure))
+        self.mirror(cursor)
         return cursor
+
+    def mirror(self, cursor: str) -> None:
+        """Make `blocked.json` describe the block at the cursor, and never a block the cursor has left.
+
+        The block is the first range's, or, with no range planned, a planning block at the cursor,
+        which is also alerted here: one found while planning ahead is reported as soon as the cursor
+        reaches it. Delivery is idempotent, so it is offered again on every pass. A block file from
+        another cursor is removed; one at this cursor with no block known here (a restart before
+        replanning) is kept."""
+        path = self.work / "blocked.json"
+        failure = None
+        if self.slots and self.slots[0].status == "blocked" and self.slots[0].batch["from_sha"] == cursor:
+            # After an attestation inside the range, the block holds its remaining commits from here.
+            failure = self.slots[0].failure and {**self.slots[0].failure, "from_sha": cursor}
+        elif not self.slots and self.planning_failure and self.planning_failure["from_sha"] == cursor:
+            failure = self.planning_failure
+            notify_block(self.work, failure)
+            if self.planning_held != cursor:
+                self.planning_held = cursor
+                log(f"security-audit pool: cursor {cursor[:12]} held; human review required: {failure['reason']}")
+        if failure:
+            text = sa.serialize(failure)
+            if not path.exists() or path.read_text() != text:
+                path.write_text(text)
+            return
+        if path.exists() and audit_watchdog.load(path).get("from_sha") != cursor:
+            path.unlink(missing_ok=True)
 
     def snapshots(self, cursor: str) -> None:
         """Tag nightly-verified commits the cursor now covers (`snapshot_tags`).
@@ -586,6 +637,7 @@ class Pool:
         self.observation = (cursor, len(sa.validate_history(self.repo, cursor, main)))
         self.snapshots(cursor)
         self.refill(cursor, main)
+        self.mirror(cursor)
         if self.slots:
             pending = len(sa.validate_history(self.repo, cursor, main))
             states = ",".join(s.status[0] for s in self.slots)

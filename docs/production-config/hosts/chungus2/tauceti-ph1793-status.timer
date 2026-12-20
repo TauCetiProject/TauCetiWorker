@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh PH1793 STATUS.md every three hours
+
+[Timer]
+OnCalendar=*-*-* 00/3:00:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit=tauceti-ph1793-status.service
+
+[Install]
+WantedBy=timers.target

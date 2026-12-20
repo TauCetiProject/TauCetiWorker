@@ -129,7 +129,10 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
 
             rotate_console_log()
             if reason := fleet_admission_reason(cfg.wid):
-                report_runtime("waiting-capacity", detail=reason, next_action_at=time.time() + 5)
+                # Between rounds: no prepared launch is held, even if a killed round left the mark.
+                report_runtime(
+                    "waiting-capacity", detail=reason, next_action_at=time.time() + 5, launch_held_since=None
+                )
                 time.sleep(5)
                 continue
             if api_mode() and os.environ.get("TAUCETI_USE_BUDGET") == "1":
@@ -304,6 +307,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                 "surveying",
                 detail="selecting the next work unit",
                 next_action_at=None,
+                launch_held_since=None,
                 wait_dependency=None,
                 wait_reason=None,
                 wait_detail=None,
@@ -364,6 +368,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                     state,
                     detail=reason or (paused.get("detail") if waiting else None) or "rechecking local API admission",
                     next_action_at=time.time() + nap,
+                    launch_held_since=None,
                     failure_reason=None,
                     failure_code=None,
                     failure_log=None,
@@ -483,8 +488,8 @@ def choose_model(
 
     This is a pure READ: choosing a model never spends quota. In particular an `auto` selection that
     inspects Claude and then picks codex makes no Claude request. `renew` is separate from that promise
-    and off by default — it lets a caller that is about to run something rotate an expiring Claude
-    access token, which spends no quota but does consume the operator's single-use refresh token."""
+    and off by default — it lets a caller that is about to run something rotate an expiring Claude or
+    Codex access token, which spends no quota but does consume the operator's single-use refresh token."""
     if quota_cmd:
         import shlex
 
@@ -523,7 +528,10 @@ def _credential_hint(agent: str, prov: Provider | None) -> str:
     if "usage HTTP 401" not in error and "token expired; refresh left to the operator" not in error:
         return ""
     if agent != "claude":
-        return ". Run `codex login` to renew the credential"
+        return (
+            ". Run `codex login` to renew the credential, or set $TAUCETI_CODEX_AUTO_REFRESH=1 to let an"
+            " unattended worker rotate it (see docs/quota.md)"
+        )
     usage = claude_usage_credentials()
     if usage is not None:
         return (

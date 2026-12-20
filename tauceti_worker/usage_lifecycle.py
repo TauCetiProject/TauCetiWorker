@@ -39,6 +39,7 @@ def durable(path, value):
 def darwin_boot():
     import subprocess
 
+    # sysctl lives in /usr/sbin, which cron, or any parent that passes a short PATH, may leave off it.
     return subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True).strip()
 
 

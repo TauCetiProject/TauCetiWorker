@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -70,6 +71,20 @@ def max_open_prs() -> int:
     return positive_integer(os.environ.get("TAUCETI_MAX_OPEN_PRS", MAX_OPEN_PRS))
 
 
+AUDITS_PER_DAY = 30
+
+
+def audits_per_day() -> int:
+    """TAUCETI_AUDITS_PER_DAY: section audits one auditor account may record in a day
+    (docs/audit-queue.md); 0 turns audits off. Die on anything but a non-negative integer."""
+    raw = os.environ.get("TAUCETI_AUDITS_PER_DAY", "").strip()
+    if not raw:
+        return AUDITS_PER_DAY
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise Die(f"TAUCETI_AUDITS_PER_DAY must be a non-negative integer, not {raw!r}")
+    return int(raw)
+
+
 def is_git_url(value: str) -> bool:
     """Whether value has a URL shape accepted by `git clone` (including scp-style SSH URLs)."""
     try:
@@ -99,12 +114,41 @@ def roadmap_skip() -> list[str]:
     return sorted({tok for tok in (t.strip() for t in raw.split(",")) if tok})
 
 
+def all_roadmaps() -> bool:
+    """Whether a roadmap round that chooses its own area chooses among every roadmap rather than only
+    the core ones (`--all-roadmaps`), read live from TAUCETI_ALL_ROADMAPS so loop children inherit it."""
+    return os.environ.get("TAUCETI_ALL_ROADMAPS", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def roadmap_targets() -> Path | None:
     """The operator's target list for roadmap rounds (see docs/target-lists.md), read live from
     TAUCETI_ROADMAP_TARGETS so --roadmap-targets is inherited by loop children. None when unset or
     blank: roadmap rounds choose their own target. The file itself is read once per round."""
     raw = os.environ.get("TAUCETI_ROADMAP_TARGETS", "").strip()
     return Path(raw) if raw else None
+
+
+def goal() -> str | None:
+    """The goal roadmap rounds author from (`--goal NAME`, docs/target-lists.md), read live from
+    TAUCETI_GOAL so loop children inherit it. None when unset or blank."""
+    return os.environ.get("TAUCETI_GOAL", "").strip() or None
+
+
+def goal_only() -> bool:
+    """TAUCETI_GOAL_ONLY (`--goal-only`): a goal round with no eligible item authors nothing instead of
+    an ordinary round in one of the goal's areas."""
+    return os.environ.get("TAUCETI_GOAL_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def roadmap_lists_ref() -> str | None:
+    """The roadmap repository branch whose tree the shared roadmap snapshot is taken from instead of
+    the default branch: TAUCETI_ROADMAP_LISTS_REF (docs/target-lists.md). Only a plain branch name is
+    used; unset, blank or anything else means the default branch."""
+    raw = os.environ.get("TAUCETI_ROADMAP_LISTS_REF", "").strip()
+    plain = re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}", raw, re.ASCII)
+    if not plain or ".." in raw or "//" in raw or raw.endswith(("/", ".", ".lock")):
+        return None
+    return raw
 
 
 EXTRA_ROADMAP_PROMPT_MAX_CHARS = 4096
@@ -154,6 +198,26 @@ def respect_claims() -> bool:
     return os.environ.get("TAUCETI_RESPECT_CLAIMS", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
+def _switch(name: str, env=None) -> bool:
+    return (os.environ if env is None else env).get(name, "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+def reactions_enabled(env=None) -> bool:
+    """Whether a contest claim is posted as a reaction on GitHub; off keeps it in a file under the
+    shared GitHub state directory. On by default; read live from TAUCETI_REACTIONS so --no-reactions
+    (which sets it to 0) is inherited by loop children."""
+    return _switch("TAUCETI_REACTIONS", env)
+
+
+def roadmap_report_label() -> str | None:
+    """The label marking the library's open issue that collects roadmap reports from authoring rounds
+    that open no PR (docs/roadmap-reports.md): TAUCETI_ROADMAP_REPORT_LABEL. Only a short plain name
+    (letters, digits, `.`, `_`, `:`, `-`; at most 50 characters) is used, since it is rendered into a
+    shell command; unset, empty or anything else means none, and the prompt does not mention it."""
+    raw = os.environ.get("TAUCETI_ROADMAP_REPORT_LABEL", "").strip()
+    return raw if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,49}", raw, re.ASCII) else None
+
+
 def _only_label(sv=None) -> str:
     """Friendly render of the roadmap-only area for the status bar. Prefers the survey's sanitized
     value ("auto"/"any"/area); falls back to the raw env tri-state before the first survey lands."""
@@ -185,6 +249,34 @@ def roadmap_areas(gh) -> list[str]:
         pass
     out = gh.api_jq(f"repos/{ROADMAP}/contents/{ROADMAP_DIR}", '.[] | select(.type=="dir") | .name')
     return sorted(out.splitlines()) if out else []
+
+
+def core_areas(root: Path) -> frozenset[str]:
+    """The roadmaps in `root`, a roadmap repository's `TauCetiRoadmap/` directory, whose `metadata.toml`
+    sets `core = true`. A roadmap without the key is not core; an unreadable file counts as without it,
+    since the roadmap repository's CI checks every one."""
+    found = set()
+    for metadata in root.glob("*/metadata.toml"):
+        try:
+            if tomllib.loads(metadata.read_text(encoding="utf-8")).get("core") is True:
+                found.add(metadata.parent.name)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+    return frozenset(found)
+
+
+def roadmap_core_areas() -> frozenset[str] | None:
+    """core_areas of the roadmap repository's default branch, read from the shared snapshot that
+    roadmap_areas lists; None when the snapshot is unavailable."""
+    from .shared_repositories import borrowed_snapshot
+
+    try:
+        with borrowed_snapshot(ROADMAP, ttl=3600) as tree:
+            if tree:
+                return core_areas(tree / ROADMAP_DIR)
+    except (OSError, TimeoutError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def roadmap_subareas(gh, area: str) -> list[str]:
@@ -461,6 +553,12 @@ class ClaimCollision(NoProgress):
     """Available candidates were claimed by peers; reselect without failure backoff."""
 
 
+class NoEligibleTarget(NoProgress):
+    """A target list, read under its live statuses, has no item this worker may take: every open
+    item waits on needs or lies outside the round's areas, or none is open. Not raised for a failed
+    pull-request read or for candidates passed over within the bounded scan."""
+
+
 class ReviewSourceUnavailable(NoProgress):
     """A selected review's source could not be prepared before inference; other PRs may still be workable."""
 
@@ -491,6 +589,12 @@ class AdmissionUnavailable(NoProgress):
 
 class SourceUnavailable(NoProgress):
     """A source dependency failed before a paid unit could start."""
+
+
+class BranchLeaseUnavailable(SourceUnavailable):
+    """A Forgejo branch lease timed out or could not be placed. It pauses the host's branch leases
+    on that forge (forge_lease_backoff) but says nothing about the source as a whole: the round goes
+    on to the forge's other work, such as reviews, rather than giving the source up."""
 
 
 class GitHubUnavailable(NoProgress):

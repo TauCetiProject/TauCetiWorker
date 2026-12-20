@@ -99,7 +99,8 @@ def save(path: Path, value: dict) -> None:
 def report(work: Path, block: dict) -> dict:
     """The alert for a block, from the outcome its writer classified; never a second reading of evidence.
 
-    `outcome` is `finding` (with its bound `verdict`), `unreadable` or `not-judged`. Blocks written
+    `outcome` is `finding` (with its bound `verdict`), `unreadable`, `uninspectable` (no inspection
+    input can be built for the commit, for example an executable library file) or `not-judged`. Blocks written
     before blocks carried their outcome fall back to the latest ledger verdict for the same range."""
     outcome, verdict = block.get("outcome"), block.get("verdict")
     if outcome is None:
@@ -121,6 +122,8 @@ def report(work: Path, block: dict) -> dict:
         details = verdict.get("findings") or [block.get("reason", "Unexplained finding")]
     elif outcome == "unreadable":
         kind, details = "Unreadable evidence", [block.get("reason", "Unreadable audit evidence")]
+    elif outcome == "uninspectable":
+        kind, details = "Uninspectable commit", [block.get("reason", "No inspection input can be built")]
     else:
         kind, details = "Operational stall", [block.get("reason", "Unknown audit failure")]
     return {"kind": kind, "from_sha": block.get("from_sha"), "to_sha": block.get("to_sha"), "details": details}
@@ -135,13 +138,22 @@ def content(value: dict, work: Path, marker: str) -> str:
         if old and target
         else f"https://github.com/{TAUCETI}/commits/main"
     )
-    attention = (
-        "**Human review required:** the inspection's evidence cannot be read, so it does not establish "
-        "that no source concern was recorded. The range will not be inspected again automatically."
-        if value["kind"] == "Unreadable evidence"
-        else "**Human review required:** the inspection recorded a source concern or unresolved "
-        "code-safety uncertainty. Automatic recovery will not discard this judgment."
-    )
+    if value["kind"] == "Unreadable evidence":
+        attention = (
+            "**Human review required:** the inspection's evidence cannot be read, so it does not establish "
+            "that no source concern was recorded. The range will not be inspected again automatically."
+        )
+    elif value["kind"] == "Uninspectable commit":
+        attention = (
+            "**Human review required:** the audit cannot build an inspection input for this commit "
+            "(reason below), so no reviewer can judge it. The cursor stays at its parent until a human "
+            "attests it."
+        )
+    else:
+        attention = (
+            "**Human review required:** the inspection recorded a source concern or unresolved "
+            "code-safety uncertainty. Automatic recovery will not discard this judgment."
+        )
     return (
         f"**Tau Ceti security audit — {value['kind']}**\n\n"
         f"{attention}\n\nInspection: {location}\n\n```text\n{detail}\n```\n\n"

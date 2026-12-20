@@ -234,6 +234,7 @@ class Service:
         if poll_module is not None and hasattr(self.github, "list_open_pull_requests"):
             if self.config.admission_source == "policy":
                 from .admission import AdmissionPolicy, AdmissionPoller, policy
+                from .signers import github_signers
 
                 root = self.config.admission_lean_root
                 self.poller = AdmissionPoller(
@@ -246,6 +247,9 @@ class Service:
                         prefix=root.replace(".", "/") + "/",
                         allow_files=policy.default_allow_files(root)
                         + [s for s in self.config.admission_extra_files.split(",") if s],
+                        signers=github_signers(
+                            self.config.admission_signers, getattr(self.github, "client", self.github)
+                        ),
                     ),
                 )
             else:
@@ -631,6 +635,15 @@ def settable_settings() -> dict[str, Any]:
     return dict(DEFAULT_SETTINGS)
 
 
+def retired_settings() -> frozenset[str]:
+    """Settings that no longer exist (`RETIRED_SETTINGS`): `settings set` accepts and ignores them."""
+    try:
+        from .controller import RETIRED_SETTINGS
+    except ImportError:
+        return frozenset()
+    return RETIRED_SETTINGS
+
+
 _TRUE = ("true", "yes", "on", "1")
 _FALSE = ("false", "no", "off", "0")
 
@@ -662,6 +675,9 @@ def cmd_settings(args: argparse.Namespace, fetch: Callable[..., dict[str, Any]] 
         if args.action == "show":
             document = fetch(base + "/settings")
             print(json.dumps(document, indent=2, sort_keys=True))
+            return 0
+        if args.key in retired_settings():
+            _log(f"setting {args.key!r} is retired and ignored; nothing to change")
             return 0
         known = settable_settings()
         if args.key not in known:
@@ -884,7 +900,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Post {KEY: VALUE} to /admin/settings. KEY is any controller setting; VALUE is parsed "
         "by the type of its initial value (integer, true/false, or text).",
     )
-    setter.add_argument("key", choices=sorted(settable_settings()), metavar="KEY", help="the setting to change")
+    setter.add_argument(
+        "key", choices=sorted({*settable_settings(), *retired_settings()}), metavar="KEY", help="the setting to change"
+    )
     setter.add_argument("value", metavar="VALUE", help="the new value")
     setter_token = setter.add_mutually_exclusive_group()
     setter_token.add_argument("--token", help="operator GitHub token (default: GITHUB_TOKEN, then gh auth token)")

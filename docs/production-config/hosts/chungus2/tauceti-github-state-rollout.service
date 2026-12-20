@@ -1,0 +1,8 @@
+[Unit]
+Description=Staged GitHub state client rollout for existing TauCeti workers
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/kim/TauCetiWorker
+ExecStart=/run/current-system/sw/bin/python3 /home/kim/TauCetiWorker/services/github-state/scripts/rollout.py --apply
+UMask=0077

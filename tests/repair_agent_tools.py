@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -239,6 +240,139 @@ class Shims(Fixture):
         self.assertEqual(self.bwrap_calls(), [])
 
 
+SLOW_BWRAP_STUB = """#!{python}
+import json, sys, time
+with open({log!r}, "a") as out:
+    out.write(json.dumps({{"argv": sys.argv[1:]}}) + "\\n")
+command = sys.argv[sys.argv.index("--") + 1 :]
+if any(a.endswith("slow.lean") for a in command):
+    time.sleep(60)
+if any(a.endswith("stubborn.lean") for a in command):
+    # A descendant that ignores SIGTERM outlives this leader, which exits on it.
+    import subprocess
+    marker = command[-1] + ".alive"
+    subprocess.Popen([sys.executable, "-c", (
+        "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "open(sys.argv[1], 'w').close(); time.sleep(60)"), marker])
+    time.sleep(60)
+if any(a.endswith("killed.lean") for a in command):
+    import os, signal
+    os.kill(os.getpid(), signal.SIGTERM)
+sys.exit(3 if "fails.lean" in command else 0)
+"""
+
+
+class LeanLimit(Fixture):
+    """In a fix turn after the build passed, an agent-run Lean elaboration is stopped at the limit."""
+
+    def setUp(self):
+        super().setUp()
+        (self.bin / "bwrap").write_text(SLOW_BWRAP_STUB.format(python=sys.executable, log=str(self.calls)))
+
+    def test_only_lean_and_lake_env_and_lake_lean_are_elaborations(self):
+        elaboration = repair_agent_tools.elaboration
+        self.assertTrue(elaboration("lean", ["T.lean"]))
+        self.assertTrue(elaboration("lake", ["env", "lean", "T.lean"]))
+        self.assertTrue(elaboration("lake", ["-d", "build", "env", "lean", "T.lean"]), "an option's value")
+        self.assertTrue(elaboration("lake", ["--quiet", "lean", "T.lean"]))
+        self.assertTrue(elaboration("lake", ["+leanprover/lean4:v4.34.0", "env", "lean", "T.lean"]))
+        self.assertTrue(elaboration("lean", ["+leanprover/lean4:v4.34.0", "T.lean"]))
+        self.assertFalse(elaboration("lake", ["+leanprover/lean4:v4.34.0", "build"]))
+        for option in (["--log-level", "warning"], ["--fail-level", "error"], ["--packages", "o.json"], ["-o", "x"]):
+            self.assertTrue(elaboration("lake", [*option, "env", "lean", "T.lean"]), option)
+        self.assertTrue(elaboration("lake", ["--config", "build", "env", "lean", "T.lean"]), "a newer Lake's option")
+        self.assertFalse(elaboration("lake", ["--log-level", "info", "build", "Env.lean", "TauCeti.Lean"]))
+        self.assertFalse(elaboration("lake", ["build", "TauCeti.A"]))
+        self.assertFalse(elaboration("lake", ["-R", "build"]))
+        self.assertFalse(elaboration("lake", []))
+        self.assertFalse(elaboration("elan", ["run", "v4", "lean"]))
+        self.assertFalse(elaboration("leanchecker", ["X"]))
+
+    def test_the_limit_is_read_fail_open(self):
+        limit = repair_agent_tools.lean_limit
+        variable = repair_agent_tools.LEAN_LIMIT_VARIABLE
+        self.assertEqual(limit("lean", ["T.lean"], {variable: "600"}), 600.0)
+        self.assertIsNone(limit("lake", ["build"], {variable: "600"}), "builds are never limited")
+        for value in (None, "", " ", "ten", "0", "-5", "inf", "nan"):
+            env = {} if value is None else {variable: value}
+            self.assertIsNone(limit("lean", ["T.lean"], env), value)
+
+    def test_a_long_elaboration_is_stopped_with_a_pointer_to_check_findings(self):
+        started = time.monotonic()
+        run = self.run_agent(
+            "lake env lean .lake/tmp/slow.lean", self.worktree, **{repair_agent_tools.LEAN_LIMIT_VARIABLE: "1"}
+        )
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(run.returncode, repair_agent_tools.LIMIT_EXIT, run.stderr)
+        self.assertIn("stopped `lake env lean .lake/tmp/slow.lean` after", run.stderr)
+        self.assertIn(".tauceti-repair/check-findings", run.stderr)
+        self.assertIn("maxHeartbeats 0", run.stderr)
+
+    def test_a_command_within_the_limit_keeps_its_exit_status(self):
+        variable = {repair_agent_tools.LEAN_LIMIT_VARIABLE: "30"}
+        self.assertEqual(self.run_agent("lean fails.lean", self.worktree, **variable).returncode, 3)
+        run = self.run_agent("lean ok.lean", self.worktree, **variable)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("stopped", run.stderr)
+
+    def test_a_descendant_that_ignores_sigterm_is_killed_too(self):
+        marker = self.worktree / "stubborn.lean.alive"
+        run = self.run_agent("lean stubborn.lean", self.worktree, **{repair_agent_tools.LEAN_LIMIT_VARIABLE: "2"})
+        self.assertEqual(run.returncode, repair_agent_tools.LIMIT_EXIT, run.stderr)
+        self.assertTrue(marker.exists(), "the descendant started")
+        alive = subprocess.run(["pgrep", "-f", str(marker)], capture_output=True, text=True).stdout.split()
+        self.assertEqual(alive, [], "the whole group is gone")
+
+    @unittest.skipUnless(real_bwrap_works(), "needs bwrap with unprivileged user namespaces")
+    def test_the_limit_tears_down_a_real_sandbox(self):
+        marker = f"sleep {os.getpid() % 1000 + 5000}"
+        wrapped = [
+            shutil.which("bwrap"),
+            *("--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-user", "--unshare-pid"),
+            *("--die-with-parent", "--new-session", "sh", "-c", f"{marker} & wait"),
+        ]
+        with patch("sys.stderr"):
+            rc = repair_agent_tools.run_limited(wrapped, dict(os.environ), 1, "lean", ["slow.lean"])
+        self.assertEqual(rc, repair_agent_tools.LIMIT_EXIT)
+        alive = subprocess.run(["pgrep", "-fx", marker], capture_output=True, text=True).stdout.split()
+        self.assertEqual(alive, [], "nothing of the sandbox is left")
+
+    def test_a_command_killed_by_a_signal_exits_as_a_shell_reports_it(self):
+        run = self.run_agent("lean killed.lean", self.worktree, **{repair_agent_tools.LEAN_LIMIT_VARIABLE: "30"})
+        self.assertEqual(run.returncode, 128 + 15)
+
+    def test_builds_and_turns_without_the_limit_run_unlimited(self):
+        with patch.object(repair_agent_tools, "run_limited", side_effect=AssertionError("limited")):
+            for argv, extra in (
+                (["lake", "build", "slow.lean"], {repair_agent_tools.LEAN_LIMIT_VARIABLE: "1"}),
+                (["lean", "slow.lean"], {}),
+            ):
+                self.assertEqual(self.shim(argv, extra), [argv[0], *argv[1:]])
+
+    def test_a_limit_that_cannot_be_set_up_runs_the_command_as_before(self):
+        with patch.object(repair_agent_tools, "lean_limit", side_effect=RuntimeError("broken")):
+            argv = ["lean", "slow.lean"]
+            self.assertEqual(self.shim(argv, {repair_agent_tools.LEAN_LIMIT_VARIABLE: "1"}), argv)
+
+    def shim(self, argv: list[str], extra: dict) -> list[str]:
+        """The sandboxed command the shim execs for ``argv``, without running it."""
+        cwd = os.getcwd()
+        os.chdir(self.worktree)
+        self.addCleanup(os.chdir, cwd)
+        ran = []
+
+        def execvpe(_file, wrapped, _env):
+            ran.append(wrapped[wrapped.index("--") + 1 :])
+            return 0
+
+        with (
+            patch.dict(os.environ, {**self.agent_env, **extra}, clear=True),
+            patch.object(repair_agent_tools.os, "execvpe", side_effect=execvpe),
+        ):
+            repair_agent_tools.shim_main([str(self.tools / argv[0]), *argv[1:]])
+        return ran[0]
+
+
 class LeanJobs(Fixture):
     """Decision 219, option B: every repair build runs with ``LEAN_NUM_THREADS`` capped."""
 
@@ -323,7 +457,7 @@ class LeanJobs(Fixture):
                 text = ast.unparse(node)
                 off = any(k.arg == "cap_jobs" and ast.unparse(k.value) == "False" for k in node.keywords)
                 (opted_out if off else builds).append(text)
-        self.assertEqual(len(opted_out), 6, opted_out)
+        self.assertEqual(len(opted_out), 7, opted_out)
         self.assertFalse([t for t in opted_out if "'build'" in t], opted_out)
         self.assertTrue([t for t in builds if "'build'" in t and "verify-build.log" in t], builds)
         self.assertTrue([t for t in builds if "'build'" in t and "'build.log'" in t], builds)
@@ -334,6 +468,173 @@ class LeanJobs(Fixture):
             env = {**self.env, **({variable: value} if value is not None else {})}
             with patch.dict(os.environ, env, clear=True):
                 self.assertEqual(repair.isolation_env(self.root, {}, "claude")[variable], expected)
+
+
+class CommandLimit(Fixture):
+    """Any command the agent runs, whatever the program, is stopped at the command limit; builds are not."""
+
+    variable = repair_agent_tools.COMMAND_LIMIT_VARIABLE
+    STUBBORN = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+
+    def setUp(self):
+        super().setUp()
+        for name, where in (("sleep", shutil.which("sleep")), ("python3", sys.executable)):
+            (self.tmp / "system" / name).symlink_to(where)
+
+    def run_command(self, command: str, limit: str | None = "1", timeout: float = 30) -> subprocess.CompletedProcess:
+        """``command`` as an agent harness runs it: its own session, output captured in pipes. The
+        timeout fails a test whose descendant kept a pipe open past the limit."""
+        return subprocess.run(
+            [shutil.which("bash"), "-c", command],
+            cwd=self.worktree,
+            env={**self.agent_env, **({self.variable: limit} if limit is not None else {})},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            start_new_session=True,
+            timeout=timeout,
+        )
+
+    def alive(self, marker: str) -> list[str]:
+        return subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()
+
+    def test_only_builds_are_unlimited(self):
+        unlimited = repair_agent_tools.unlimited
+        for command in (
+            "lake build",
+            "cd w; lake build TauCeti.A 2>&1 | tail",
+            "lake build>build.log",
+            "'lake' build",
+            'lake "build" X',
+            "timeout 3000 lake --quiet build --iofail",
+            "lake +leanprover/lean4:v4.37.0 build X",
+            "lake -d sub build",
+            "lake --dir sub build",
+            "lake --log-level info build",
+            'lake --dir "$(pwd)" build TauCeti.A',
+            "lake 2>&1 build TauCeti.A",
+            "lake build X &> .lake/b.log",
+            'lake -d "/tmp/review worktree" build',
+            "lake \\\n  build TauCeti.A",
+            "cd /w && /home/u/.elan/bin/lake build X",
+            "nice lake -R build",
+            ".tauceti-repair/build TauCeti.A --dependents",
+            ".tauceti-repair/build",
+            "./.tauceti-repair/check-findings; echo $?",
+            ".tauceti-repair/check",
+            "python3 /root/tools/build TauCeti.A",
+            "'eval' 'cd /w && .tauceti-repair/build TauCeti.A'",
+            "while [ -e .tauceti-repair/build.lock ]; do sleep 60; done; cat .tauceti-repair/errors.jsonl",
+            "sleep 600; tail -1 .tauceti-repair/build.log",
+        ):
+            self.assertTrue(unlimited(command), command)
+        for command in (
+            "python3 .lake/scratch/scan.py TauCeti.A",
+            "lake env lean .lake/scratch/T.lean",
+            "lake env lean T.lean >/tmp/build",
+            "lake lean T.lean",
+            "lean T.lean",
+            "ls .lake/build/lib/lean",
+            "grep -r foo .lake/build/ir",
+            "sleep 600; tail .lake/b2.log",
+            "make-lake build",
+            "lake builder",
+            "lake env lean build.lean; echo build",
+            "lake env lean -o .lake/build/x.olean T.lean",
+            "echo lake; build",
+            "find TauCeti -name '*.lean' | xargs grep -l x",
+            "git log -S name",
+        ):
+            self.assertFalse(unlimited(command), command)
+
+    def test_classification_is_linear(self):
+        started = time.monotonic()
+        self.assertFalse(repair_agent_tools.unlimited("lake " + "-d " * 40000 + "env lean T.lean"))
+        self.assertFalse(repair_agent_tools.unlimited("lake -d " * 20000 + "x"))
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_the_limit_is_read_fail_open(self):
+        limit = repair_agent_tools.command_limit
+        self.assertEqual(limit("600"), 600.0)
+        self.assertEqual(limit(" 0.5 "), 0.5)
+        for value in (None, "", " ", "ten", "0", "-5", "inf", "nan"):
+            self.assertIsNone(limit(value), value)
+
+    def test_a_long_command_is_stopped_with_a_message(self):
+        started = time.monotonic()
+        run = self.run_command("echo begun; python3 -c 'import time; time.sleep(60)'; echo never")
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(run.stdout.split(), ["begun"], run.stderr)
+        self.assertIn(run.returncode, (-9, 128 + 9), run.stderr)
+        self.assertTrue(run.stderr.startswith("tauceti repair: stopped this command after 1 s"), run.stderr)
+        self.assertIn("Do not run it again as it is", run.stderr)
+        self.assertIn("lake query +Module.Name:transImports", run.stderr)
+
+    def test_the_message_is_the_last_thing_written(self):
+        """Even a descendant with a SIGTERM handler that writes cannot bury the message: nothing runs a
+        handler, and the message comes after everything else."""
+        handler = (
+            "import os, signal, time; signal.signal(signal.SIGTERM, lambda *_: os.write(2, b'cleanup')); time.sleep(60)"
+        )
+        run = self.run_command(f'echo early >&2; python3 -c "{handler}" & wait')
+        self.assertTrue(run.stderr.startswith("early\ntauceti repair: stopped"), run.stderr)
+        self.assertNotIn("cleanup", run.stderr)
+
+    def test_descendants_are_killed_even_when_orphaned_or_stubborn(self):
+        marker = f"descendant-{os.getpid()}-{time.monotonic_ns()}"
+        # The middle shell exits at once, so the stubborn grandchild is an orphan of the command.
+        run = self.run_command(f"""sh -c 'python3 -c "{self.STUBBORN}" {marker} &'; sleep 60""")
+        self.assertIn(run.returncode, (-9, 128 + 9), run.stderr)
+        self.assertEqual(self.alive(marker), [], "nothing of the command is left")
+
+    def test_a_background_job_left_behind_is_stopped_at_the_limit(self):
+        marker = f"background-{os.getpid()}-{time.monotonic_ns()}"
+        started = time.monotonic()
+        run = self.run_command(f'python3 -c "{self.STUBBORN}" {marker} >/dev/null 2>&1 & echo left', limit="2")
+        self.assertEqual((run.returncode, run.stdout), (0, "left\n"), run.stderr)
+        self.assertLess(time.monotonic() - started, 2, "the shell's own exit is not delayed")
+        deadline = time.monotonic() + 15
+        while self.alive(marker) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(self.alive(marker), [], "the job is stopped at the command's limit")
+
+    def test_a_quick_command_is_not_delayed_and_keeps_its_status(self):
+        started = time.monotonic()
+        run = self.run_command("echo out; echo err >&2; exit 3", limit="30")
+        self.assertLess(time.monotonic() - started, 5, "the watch holds none of the command's output")
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (3, "out\n", "err\n"))
+
+    def test_builds_and_an_unset_limit_run_unlimited(self):
+        for command, limit in (
+            ("lake build >/dev/null; sleep 3; echo done", "1"),
+            (".tauceti-repair/build X 2>/dev/null; sleep 3; echo done", "1"),
+            ("sleep 3; echo done", None),
+            ("sleep 3; echo done", "ten"),
+        ):
+            with self.subTest(command=command, limit=limit):
+                run = self.run_command(command, limit)
+                self.assertEqual(run.stdout.split(), ["done"], run.stderr)
+                self.assertNotIn("stopped this command", run.stderr)
+
+    def test_one_watch_per_command_whatever_shells_it_starts(self):
+        """A nested bash finds its owner alive and adds no watch of its own; the outer one stops it all."""
+        run = self.run_command("bash -c 'echo $__TAUCETI_WATCHED; sleep 60'; echo never")
+        self.assertEqual(run.stderr.count("stopped this command"), 1, run.stderr)
+        self.assertNotIn("never", run.stdout)
+        self.assertTrue(run.stdout.strip().isdigit(), run.stdout)
+
+    def test_the_watch_never_stops_a_shell_it_did_not_start(self):
+        sleeper = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(sleeper.kill)
+        watch = subprocess.run(
+            [str(self.tools / repair_agent_tools.WATCH), str(sleeper.pid), "1"],
+            input="sleep 30",
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(watch.returncode, 0)
+        self.assertIsNone(sleeper.poll(), "not its parent: left alone")
 
 
 class ShellGuard(Fixture):

@@ -99,6 +99,61 @@ class ParseLog(unittest.TestCase):
         self.assertEqual(findings[0]["declaration"], "TauCeti.IsQuotientCoveringMap.foo")
         self.assertEqual((findings[1]["path"], findings[1]["line_number"]), ("TauCeti/Algebra/Basic.lean", 12))
 
+    def test_forbidden_source_tokens_name_the_module(self):
+        # Run 47647586509 (batch 1560): the sandboxed build's `check_source_options.py` step on `pr/`.
+        tail = (
+            "; move tooling to scripts/ (only local macros and the whole-line `set_option doc.verso true` "
+            "are allowed). Strings, quoted names, and comments containing double quotes are checked conservatively."
+        )
+        lines = [
+            "2026-12-06T12:10:01.1Z pr/TauCeti/Algebra/Category/Grp/FunctorTensor.lean:166: "
+            "forbidden library source token(s): macro" + tail,
+            "2026-12-06T12:10:01.2Z pr/TauCeti/Algebra/Category/Grp/FunctorTensor.lean:175: "
+            "forbidden library source token(s): macro" + tail,
+            "pr/TauCeti/Algebra/Category/Grp/FunctorTensor.lean:175: forbidden library source token(s): macro" + tail,
+            "TauCeti/Topology/Basic.lean:3: forbidden library source token(s): elab, set_option" + tail,
+            "pr/TauCeti.lean:9: forbidden library source token(s): run_cmd" + tail,
+            "../pr/TauCeti/A.lean:1: forbidden library source token(s): macro",
+            "pr/TauCeti/A.lean:" + "9" * 20 + ": forbidden library source token(s): macro",
+        ]
+        findings = d.parse_log(lines)
+        self.assertEqual(
+            [(f["kind"], f["module"], f.get("linter"), f.get("line_number")) for f in findings],
+            [
+                ("lint", "TauCeti.Algebra.Category.Grp.FunctorTensor", "source-options", 166),
+                ("lint", "TauCeti.Algebra.Category.Grp.FunctorTensor", "source-options", 175),
+                ("lint", "TauCeti.Topology.Basic", "source-options", 3),
+            ],
+        )
+        self.assertEqual(findings[0]["path"], "TauCeti/Algebra/Category/Grp/FunctorTensor.lean")
+        self.assertTrue(findings[0]["declaration"].startswith("line 166: forbidden library source token(s): macro;"))
+        self.assertTrue(findings[0]["message"].startswith("pr/TauCeti/Algebra/Category/Grp/FunctorTensor.lean:166:"))
+        self.assertIn("elab, set_option", findings[2]["declaration"])
+
+    def test_import_boundary_guard_hits_name_the_module(self):
+        lines = [
+            "pr/TauCeti/Algebra/Basic.lean:5:import TauCetiReview.Foo",
+            "pr/TauCeti/Order/Basic.lean:12:  import TauCetiRoadmap.Bar",
+            "::error::TauCeti/ must not import TauCetiRoadmap or TauCetiReview",
+        ]
+        findings = d.parse_log(lines)
+        self.assertEqual(
+            [(f["kind"], f["module"], f.get("linter"), f.get("line_number")) for f in findings],
+            [
+                ("lint", "TauCeti.Algebra.Basic", "import-boundary", 5),
+                ("lint", "TauCeti.Order.Basic", "import-boundary", 12),
+            ],
+        )
+        # Only the guard's packages: an ordinary import in that shape must not hide the failed targets.
+        fallback = d.parse_log(
+            ["pr/TauCeti/A.lean:5:import Mathlib.Data.Nat.Basic", d.FAILED_TARGETS_HEADER, "- TauCeti.B"]
+        )
+        self.assertEqual(kinds(fallback), [("compiler", "TauCeti.B")])
+        self.assertEqual(
+            findings[0]["declaration"],
+            "line 5: import TauCetiReview.Foo: the library must not import the roadmap or TauCetiReview",
+        )
+
     def test_audits(self):
         lines = [
             "audit-driver: import TauCeti.A.B failed, environment already contains 'Foo.bar' from TauCeti.C.D",
@@ -158,6 +213,115 @@ class ParseLog(unittest.TestCase):
         located = d.parse_log(["TauCeti/A/B.lean:1:1: error: x", *targets])
         self.assertEqual(kinds(located), [("compiler", "TauCeti.A.B")])
         self.assertNotIn("located", located[0])
+
+    def test_fail_fast_canceled_imports_are_no_findings(self):
+        # Batch 1786's staging log (candidate run 50350652997): one type mismatch, then the importers of
+        # Mathlib modules whose jobs `--fail-fast` canceled. Both modules exist at the pin.
+        stamp = "2026-12-18T18:30:38.1602521Z "
+        commutator = "TauCeti/Algebra/Lie/UniversalEnveloping/Commutator/Basic.lean"
+        log = [
+            "✖ [131427/134078] Building TauCeti.Algebra.Lie.UniversalEnveloping.Commutator.Basic (3.9s)",
+            f"error: {commutator}:79:64: Application type mismatch: The argument",
+            stamp + "⊘ [131437/134082] Canceled TauCeti.Geometry.Symplectic.Hamiltonian.MomentMap.EquivariantFormality",
+            "✖ [132704/134160] Running TauCeti.RingTheory.Idempotented.Center",
+            "error: TauCeti/RingTheory/Idempotented/Center.lean: bad import 'Mathlib.Algebra.Ring.CentroidHom'",
+            "✖ [132879/134337] Running TauCeti.RingTheory.Perfectoid.BDeRham.Valuation",
+            "error: TauCeti/RingTheory/Perfectoid/BDeRham/Valuation.lean: bad import 'Mathlib.RingTheory.Perfectoid.BDeRham'",
+            # A project importer of a module that failed only by a canceled import is canceled too.
+            "✖ [132881/134337] Running TauCeti.RingTheory.Perfectoid.BDeRham.CompletionEquiv",
+            "error: TauCeti/RingTheory/Perfectoid/BDeRham/CompletionEquiv.lean: "
+            "bad import 'TauCeti.RingTheory.Perfectoid.BDeRham.Valuation'",
+            "Some required targets logged failures:",
+            "- TauCeti.Algebra.Lie.UniversalEnveloping.Commutator.Basic",
+            "- TauCeti.RingTheory.Idempotented.Center",
+            "error: build failed",
+        ]
+        findings = d.parse_log(log)
+        self.assertEqual(kinds(findings), [("compiler", "TauCeti.Algebra.Lie.UniversalEnveloping.Commutator.Basic")])
+        self.assertEqual(findings[0]["line_number"], 79)
+        # Lake's cancellation trace marks the build as cancelled just as a `⊘` job line does.
+        traced = [line for line in log if "⊘" not in line]
+        traced.insert(2, "trace: canceled after earlier build failure")
+        self.assertEqual(kinds(d.parse_log(traced)), kinds(findings))
+        # Without the located error, only the failed target that broke on its own is left.
+        unlocated = [line for line in log if not line.startswith("error: TauCeti/Algebra")]
+        self.assertEqual(
+            kinds(d.parse_log(unlocated)), [("compiler", "TauCeti.Algebra.Lie.UniversalEnveloping.Commutator.Basic")]
+        )
+        # A build that canceled nothing keeps every bad import.
+        complete = d.parse_log([line for line in log if "⊘" not in line])
+        self.assertEqual(
+            [(f["module"], f.get("reason")) for f in complete],
+            [
+                ("TauCeti.Algebra.Lie.UniversalEnveloping.Commutator.Basic", None),
+                ("TauCeti.RingTheory.Idempotented.Center", "bad_import"),
+                ("TauCeti.RingTheory.Perfectoid.BDeRham.Valuation", "bad_import"),
+                ("TauCeti.RingTheory.Perfectoid.BDeRham.CompletionEquiv", "bad_import"),
+            ],
+        )
+
+    def test_fail_fast_keeps_imports_of_modules_that_failed(self):
+        # Under `--fail-fast`, a bad import of a module that failed (missing, broken, or broken by its
+        # own import of such a module) is still a finding; one of a canceled module is not.
+        log = [
+            "⊘ [1/90] Canceled TauCeti.Other",
+            "✖ [10/90] Running TauCeti.Old",
+            "error: no such file or directory (error code: 2)",
+            "  file: /w/TauCeti/Old.lean",
+            "✖ [11/90] Running TauCeti.Imp",
+            "error: TauCeti/Imp.lean: bad import 'TauCeti.Old'",
+            "✖ [12/90] Running TauCeti.Imp.Two",
+            "error: TauCeti/Imp/Two.lean: bad import 'TauCeti.Imp'",
+            "✖ [13/90] Building TauCeti.Broken (2s)",
+            "error: TauCeti/Broken.lean:3:4: unknown identifier 'x'",
+            "✖ [14/90] Running TauCeti.UsesBroken",
+            "error: TauCeti/UsesBroken.lean: bad import 'TauCeti.Broken'",
+            "error: TauCeti/UsesBroken.lean: bad import 'Mathlib.Canceled'",
+            "✖ [15/90] Running TauCeti.Mixed",
+            "error: TauCeti/Mixed.lean: bad import 'Mathlib.Canceled'",
+            "error: TauCeti/Mixed.lean: bad import 'TauCeti.Imp.Two'",
+        ]
+        self.assertEqual(
+            [(f["module"], f["message"]) for f in d.parse_log(log)],
+            [
+                ("TauCeti.Old", d.MISSING_MESSAGE),
+                ("TauCeti.Imp", "bad import 'TauCeti.Old'"),
+                ("TauCeti.Imp.Two", "bad import 'TauCeti.Imp'"),
+                ("TauCeti.Broken", "error: TauCeti/Broken.lean:3:4: unknown identifier 'x'"),
+                ("TauCeti.UsesBroken", "bad import 'TauCeti.Broken'"),
+                ("TauCeti.Mixed", "bad import 'TauCeti.Imp.Two'"),
+            ],
+        )
+
+    def test_fail_fast_canceled_jobs_prove_no_failure(self):
+        # A failed job line that Lake's cancellation trace follows (116 of them in batch 1786's log) is a
+        # canceled job: an import of it is no finding.
+        log = [
+            "✖ [10/99] Building TauCeti.Root (2s)",
+            "error: TauCeti/Root.lean:1:1: unknown identifier 'x'",
+            "✖ [28298/29633] Running TauCeti.Analysis.ODE.Linear",
+            "trace: canceled after earlier build failure",
+            "✖ [28299/29633] Running TauCeti.A",
+            "error: TauCeti/A.lean: bad import 'TauCeti.Analysis.ODE.Linear'",
+        ]
+        self.assertEqual(kinds(d.parse_log(log)), [("compiler", "TauCeti.Root")])
+        # A sampled log (TauCetiTools `ci_log_filter.py` keeps the first five bad imports) can name a
+        # failed target whose bad import it dropped. Beside a runner's out-of-memory kill, such a
+        # target is no source finding.
+        killed = "error: Lean process for /w/TauCeti/Root.lean was killed by signal 9 after 90s, likely out of memory"
+        sampled = [
+            "✖ [10/99] Building TauCeti.Root",
+            killed,
+            "⊘ [11/99] Canceled Mathlib.X",
+            "✖ [12/99] Running TauCeti.A",
+            *[f"error: TauCeti/A.lean: bad import 'Mathlib.Cancel{i}'" for i in range(5)],
+            "Some required targets logged failures:",
+            "- TauCeti.Root",
+            "- TauCeti.A",
+            "- TauCeti.B",
+            "error: build failed",
+        ]
+        self.assertEqual([(f["kind"], f["module"]) for f in d.parse_log(sampled)], [("infrastructure", "TauCeti.Root")])
 
     def test_lean_killed_by_signal_9_is_infrastructure(self):
         module = "TauCeti.GroupTheory.SpecificGroups.Sporadic.Fischer.TwentyTwo.Presentation"
@@ -222,6 +386,14 @@ class ParseLog(unittest.TestCase):
         self.assertIn("+3400 added lines", finding["message"])
         # Without the record (older TauCetiTools) nothing is invented.
         self.assertEqual(d.parse_log(lines[-1:]), [])
+        # The same number and head on both forges stay two findings, in either order.
+        github = dict(record, source_forge="", source=None)
+        both = [
+            "MEMBER-POLICY-REJECTED " + json.dumps(github, sort_keys=True),
+            "MEMBER-POLICY-REJECTED " + json.dumps(record, sort_keys=True),
+        ]
+        for order in (both, both[::-1]):
+            self.assertEqual(sorted(f["source_forge"] for f in d.parse_log(order)), ["", record["source_forge"]])
 
     def test_message_bound(self):
         finding = d.parse_log(["TauCeti/A/B.lean:1:1: error: " + "x" * 5000])[0]

@@ -500,6 +500,66 @@ class SignatureTests(Fixture):
                 s.signature(self.cwd, self.env, closure)
 
 
+class PreparationTimeoutTests(Fixture):
+    """A Lean probe timeout under the real view() reaches activity as no progress (tauchonki, 15 Dec)."""
+
+    def outcome(self, probe, logdir):
+        from tauceti_worker import activity, agents
+
+        fixture_run = s.run_process.side_effect
+
+        def run(command, *args, **kwargs):
+            if command[:3] == ["lake", "env", "lean"]:
+                return probe(command)
+            return fixture_run(command, *args, **kwargs)
+
+        r = activity.Round("worker")
+        r.select("fix")
+        error = None
+        with (
+            patch.object(s, "capability", return_value=(True, "works")),
+            patch.object(s, "run_process", side_effect=run),
+        ):
+            try:
+                with agents._host_build_cache_context(
+                    self.cwd, self.env, logdir, lambda: s.view(self.cwd, self.env, logdir, self.extract)
+                ):
+                    self.fail("round started without shared Mathlib")
+            except agents.BuildCacheUnavailable as raised:
+                error = raised
+        self.assertIsNotNone(error)
+        r.finish(error)
+        with contextlib.closing(activity._connect()) as db, db:
+            activity._consume(db, [])
+            return error, db.execute("SELECT outcome FROM rounds WHERE id=?", (r.id,)).fetchone()[0]
+
+    def test_a_lean_probe_timeout_is_no_progress_and_a_refusal_stays_failed(self):
+        def timeout(command):
+            raise subprocess.TimeoutExpired(command, 120, output=b"", stderr=b"lake stalled")
+
+        error, outcome = self.outcome(timeout, self.root / "logs")
+        self.assertEqual(outcome, "no-progress")
+        self.assertTrue(error.timed_out)
+        detail = error.log_file.read_text()
+        self.assertIn("'lake', 'env', 'lean', '--version'", detail)
+        self.assertIn("lake stalled", detail)
+
+        # The log cannot be written (its directory is a file): still a no-progress deferral.
+        blocked = self.root / "not-a-directory"
+        blocked.write_text("")
+        error, outcome = self.outcome(timeout, blocked)
+        self.assertEqual(outcome, "no-progress")
+        self.assertIsNone(error.log_file)
+
+        # A genuine refusal: the toolchain probe exits nonzero.
+        def refused(command):
+            return subprocess.CompletedProcess(command, 1, "", "no elan")
+
+        error, outcome = self.outcome(refused, self.root / "logs")
+        self.assertEqual(outcome, "failed")
+        self.assertFalse(error.timed_out)
+
+
 class PublishTests(Fixture):
     def test_publish_the_whole_closure_from_the_canonical_source(self):
         poison = self.root / "agent-output"
@@ -778,6 +838,41 @@ class PolicyTests(Fixture):
         with patch.object(s, "capability", return_value=(False, "enable user namespaces")):
             self.assert_blocked("enable user namespaces")
         self.assertEqual(self.downloads, 0)
+
+    def test_doctor_probes_the_pool_not_the_default_temporary_directory(self):
+        # In a container the default temporary directory is the container's own overlay, which
+        # cannot hold an overlay's upper, while the pool is on a volume that can (and conversely).
+        pool = self.root / "elsewhere" / "pool"
+        env = {"TAUCETI_SHARED_MATHLIB_ROOT": str(pool)}
+        with (
+            patch.object(s.platform, "system", return_value="Linux"),
+            patch.object(s.shutil, "which", return_value="/usr/bin/bwrap"),
+            patch.object(s, "capability", return_value=(True, "works")) as probe,
+        ):
+            self.assertEqual(s.pool_capability(env), (True, "works"))
+        probe.assert_called_once_with(pool)
+        self.assertTrue(pool.is_dir())
+        blocker = self.root / "file"
+        blocker.write_text("")
+        with (
+            patch.object(s.platform, "system", return_value="Linux"),
+            patch.object(s.shutil, "which", return_value="/usr/bin/bwrap"),
+            patch.object(s, "capability", side_effect=AssertionError("probed without a pool")),
+        ):
+            ok, reason = s.pool_capability({"TAUCETI_SHARED_MATHLIB_ROOT": str(blocker / "pool")})
+        self.assertFalse(ok)
+        self.assertIn("cannot create the shared Mathlib pool", reason)
+        # Without bubblewrap, or off Linux, the existing reason is reported and nothing is created.
+        missing = self.root / "untouched"
+        with (
+            patch.object(s.shutil, "which", return_value=None),
+            patch.object(s, "capability", return_value=(False, "install bubblewrap")) as probe,
+        ):
+            self.assertEqual(
+                s.pool_capability({"TAUCETI_SHARED_MATHLIB_ROOT": str(missing)}), (False, "install bubblewrap")
+            )
+        probe.assert_called_once_with()
+        self.assertFalse(missing.exists())
 
 
 class ViewTests(Fixture):
@@ -1471,6 +1566,24 @@ class VersionCapTests(unittest.TestCase):
             self.assertEqual((other / "lake-manifest.json").read_bytes(), branch_manifest)
         s.set_round_purpose(repo)
         self.assertEqual(s._purpose(repo), {})
+
+    def test_rebase_round_on_an_automatic_bump_keeps_the_bumps_mathlib(self):
+        # Merging main into a bump keeps the bump's pin, so main's Mathlib would leave lake-guard
+        # refusing every build of the merged tree.
+        repo = self.repo_with_main("c" * 40)
+        self.manifest(repo, "b" * 40)  # the bump's newer pin, not in main's history
+        branch_manifest = (repo / "lake-manifest.json").read_bytes()
+        self.addCleanup(s.set_round_purpose, None)
+        s.set_round_purpose(repo, rebase=True, bump=True)
+        with s.rebase_target(repo, {"TAUCETI_SHARED_MATHLIB_ROOT": str(self.pool)}) as restore:
+            self.assertEqual((repo / "lake-manifest.json").read_bytes(), branch_manifest)
+            self.assertEqual((repo / "lean-toolchain").read_text(), "old-toolchain\n")
+            self.assertFalse((repo / "lakefile.toml").exists())
+            restore()
+        s.set_round_purpose(repo, rebase=True)
+        with s.rebase_target(repo, {"TAUCETI_SHARED_MATHLIB_ROOT": str(self.pool)}):
+            self.assertEqual(s._manifest_pin((repo / "lake-manifest.json").read_text()), "c" * 40)
+        self.assertEqual((repo / "lake-manifest.json").read_bytes(), branch_manifest)
 
     def test_repair_round_moves_to_mains_mathlib_only_when_its_pin_is_refused(self):
         main_pin = "c" * 40

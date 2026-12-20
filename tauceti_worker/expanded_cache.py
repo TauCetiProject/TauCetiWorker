@@ -9,6 +9,7 @@ read-only artifact hard links keep hydrated files alive independently of pool GC
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import json
@@ -135,13 +136,22 @@ def link(source, target, guard=None):
     It only creates a new name (an existing target is kept). Build-output payloads pass a
     `canonical_store.Guard`, so a source open for writing, or changed since inspected, is never
     spread (`LinkDeferred`); seeded downloads and revision maps (metadata) pass none.
+
+    A guard scans `/proc` once and an expansion keeps it for minutes, while other rounds finish
+    writing and publish the very entries this round then hydrates. So a source refused as busy
+    is checked once more against a fresh scan, still against the fingerprint first inspected:
+    a source that changed is refused at once.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         if guard is not None:
             before = source.lstat()
             if not guard.link(source, before, target, recent_ok=True):
-                raise LinkDeferred(f"{source} is in use or changed; not linking it into {target}")
+                if not guard.busy(before):
+                    raise LinkDeferred(f"{source} is in use or changed; not linking it into {target}")
+                guard.rescan()
+                if not guard.link(source, before, target, recent_ok=True):
+                    raise LinkDeferred(f"{source} is in use or changed; not linking it into {target}")
             return
         os.link(source, target)
     except (FileExistsError, FileNotFoundError) as error:
@@ -151,12 +161,43 @@ def link(source, target, guard=None):
         raise SharedLinkUnavailable(f"cannot hard-link {source} -> {target}: {error}") from error
 
 
+TOOL_ATTEMPTS = 3
+RETRY_TOOLS = contextvars.ContextVar("expanded_cache_retry_tools", default=False)
+
+
+def run_tool(run, command, *, timeout, reset=None, **options):
+    """Run one short toolchain helper; during `expand`, retry an expired deadline with a doubled one.
+
+    These helpers (`lean --print-prefix`, the hash helper, `leantar`) normally finish within seconds.
+    A host that was paused or is paging (a VM snapshot, a ballooned guest) can run past a deadline
+    with nothing wrong, and failing expansion then throws away the hydration already done.
+    `subprocess.run` kills the expired child, so a retry is safe; `reset` clears partial output
+    first. Only expansion opts in (see `expand`): the canonical store's relinking budgets its own
+    time. A helper that keeps expiring still fails, after the sum of the doubled deadlines.
+    """
+    attempts = TOOL_ATTEMPTS if RETRY_TOOLS.get() else 1
+    for attempt in range(attempts):
+        deadline = timeout * 2**attempt
+        try:
+            return run(command, timeout=deadline, **options)
+        except subprocess.TimeoutExpired:
+            if attempt + 1 == attempts:
+                raise
+            log(f"expanded cache: {Path(command[0]).name} exceeded {deadline:g}s; retrying with {deadline * 2:g}s")
+            if reset is not None:
+                reset()
+
+
+def lean_prefix(cwd, env):
+    return Path(
+        run_tool(subprocess.check_output, ["lean", "--print-prefix"], timeout=10, cwd=cwd, env=env, text=True).strip()
+    )
+
+
 def native(cwd, env, pool):
     clean = dict(env, LEAN_PATH="")
     clean.pop("LEAN_SYSROOT", None)
-    prefix = Path(
-        subprocess.check_output(["lean", "--print-prefix"], cwd=cwd, env=clean, text=True, timeout=10).strip()
-    )
+    prefix = lean_prefix(cwd, clean)
     driver = HERE / "scripts/CacheHash.lean"
     info = (prefix / "bin/lean").stat()
     libraries = [
@@ -184,7 +225,10 @@ def native(cwd, env, pool):
                 work = Path(tmp)
                 leases.enter_context(locked(pool, "helperstage-" + work.name))
                 shutil.copyfile(driver, work / "Main.lean")
-                subprocess.run(
+                # A host busy with many rounds' expansions can run `lean -c` past its deadline.
+                # It is one process that writes `Main.c` by rename, so `run_tool` may retry it.
+                run_tool(
+                    subprocess.run,
                     [str(prefix / "bin/lean"), "-c", "Main.c", "Main.lean"],
                     cwd=work,
                     env=clean,
@@ -192,6 +236,7 @@ def native(cwd, env, pool):
                     capture_output=True,
                     timeout=30,
                 )
+                # Not retried: `leanc` runs a C compiler that a timeout leaves running.
                 subprocess.run(
                     [
                         str(prefix / "bin/leanc"),
@@ -209,6 +254,8 @@ def native(cwd, env, pool):
                     timeout=30,
                 )
                 os.replace(work / "hash", target)  # Our helper binary; no build output.
+        except subprocess.TimeoutExpired:
+            raise  # A slow host, not a broken toolchain: the next round tries again.
         except (OSError, subprocess.SubprocessError):
             atomic_json(failed, dict(until=time.time() + 3600))
             raise
@@ -218,7 +265,7 @@ def native(cwd, env, pool):
 def hashes(program, paths, directory):
     request = directory / "hash-request.json"
     request.write_text(json.dumps([str(p) for p in paths]))
-    result = subprocess.check_output([str(program), str(request)], text=True, timeout=45)
+    result = run_tool(subprocess.check_output, [str(program), str(request)], timeout=45, text=True)
     return {path: f"{value:016x}" for path, value in map(json.loads, result.splitlines())}
 
 
@@ -465,6 +512,64 @@ SEED_RECENT = 4  # newest pool maps, for a revision CI published after this host
 NAMED_ARCHIVE = re.compile(r'"([0-9a-f]{16}\.ltar)"')
 
 
+def likely_revisions(pool, cwd, env, *, recent=SEED_RECENT, timeout=60, strict=False, run=subprocess.run):
+    """The pool revision maps a fetch from `cwd` can pick, or None when no walk finds one.
+
+    A walk that cannot run gives None too, or raises with `strict`. `run` stands in for
+    `subprocess.run` (a caller that must stop promptly passes an interruptible one).
+
+    The nearest `SEED_PER_WALK` published revisions walking back from HEAD and from the base
+    branch, then the `recent` newest maps (a revision CI published after this host last fetched).
+    """
+    revisions = pool / "revisions/TauCeti"
+    maps = {p.stem: p for p in revisions.glob("*.jsonl") if REVISION.fullmatch(p.stem)}
+    if not maps:
+        return None
+    max_revs = env.get("LAKE_CACHE_MAX_REVS", "100")
+    count = [] if max_revs == "0" or not max_revs.isdigit() else [f"--max-count={max_revs}"]
+    chosen = []
+    for ref in ("HEAD", "origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")):
+        try:
+            walk = run(["git", "rev-list", *count, ref], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            if strict:
+                raise
+            return None
+        if walk.returncode != 0:
+            if strict and (ref == "HEAD" or _ref_exists(cwd, ref, timeout, run)):
+                # Only an absent base branch is an ordinary miss; a broken walk proves nothing.
+                raise subprocess.CalledProcessError(walk.returncode, walk.args, walk.stdout, walk.stderr)
+            continue
+        hits = [maps[revision] for revision in walk.stdout.split() if revision in maps]
+        chosen.extend(hits[:SEED_PER_WALK])
+    if not chosen:
+        return None
+    chosen.extend(sorted(maps.values(), key=revision_mtime, reverse=True)[:recent])
+    return list(dict.fromkeys(chosen))
+
+
+def _ref_exists(cwd, ref, timeout, run=subprocess.run):
+    """False only when Git says the ref is absent (exit 1); a ref to a missing object, or any Git
+    error, counts as present, so a strict walk treats it as broken rather than as no branch."""
+    found = run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=cwd, capture_output=True, timeout=timeout)
+    return found.returncode != 1
+
+
+def revision_inputs(path):
+    """The input hashes a pool revision map lists (`[input hash, archive]` rows after a header)."""
+    keys = set()
+    try:
+        lines = path.read_text().splitlines()[1:]
+    except FileNotFoundError:
+        return keys  # Another preparation trimmed this revision hint.
+    for line in lines:
+        with contextlib.suppress(ValueError, TypeError, IndexError):
+            key = json.loads(line)[0]
+            if isinstance(key, str) and HASH.fullmatch(key):
+                keys.add(key)
+    return keys
+
+
 def named_archives(pool, cwd, env):
     """The archive names this round's `lake cache get` can want, or None to seed every archive.
 
@@ -477,27 +582,11 @@ def named_archives(pool, cwd, env):
     this host last fetched. An archive this misses is a download Lake makes, never a wrong result.
     None (no git history, or no pool map on either walk) keeps the old seed of everything.
     """
-    revisions = pool / "revisions/TauCeti"
-    maps = {p.stem: p for p in revisions.glob("*.jsonl") if REVISION.fullmatch(p.stem)}
-    if not maps:
-        return None
-    max_revs = env.get("LAKE_CACHE_MAX_REVS", "100")
-    count = [] if max_revs == "0" or not max_revs.isdigit() else [f"--max-count={max_revs}"]
-    chosen = []
-    for ref in ("HEAD", "origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")):
-        try:
-            walk = subprocess.run(["git", "rev-list", *count, ref], cwd=cwd, capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if walk.returncode != 0:
-            continue
-        hits = [maps[revision] for revision in walk.stdout.split() if revision in maps]
-        chosen.extend(hits[:SEED_PER_WALK])
+    chosen = likely_revisions(pool, cwd, env)
     if not chosen:
         return None
-    chosen.extend(sorted(maps.values(), key=revision_mtime, reverse=True)[:SEED_RECENT])
     names = set()
-    for path in dict.fromkeys(chosen):
+    for path in chosen:
         try:
             names.update(NAMED_ARCHIVE.findall(path.read_text()))
         except FileNotFoundError:
@@ -505,7 +594,16 @@ def named_archives(pool, cwd, env):
     return names
 
 
-def expand(
+def expand(*args, **options):
+    """Expand and hydrate every selected archive (see `_expand`), retrying helpers that run past a deadline."""
+    token = RETRY_TOOLS.set(True)
+    try:
+        return _expand(*args, **options)
+    finally:
+        RETRY_TOOLS.reset(token)
+
+
+def _expand(
     download,
     private,
     cwd,
@@ -535,6 +633,7 @@ def expand(
         return
     deadline = math.inf if deadline is None else deadline
     program = None
+    prefix = None
     completed = 0
     from .canonical_store import Guard, fingerprint, reconcile, rejected
 
@@ -634,16 +733,24 @@ def expand(
                             base=[str(base / "lib"), str(base / "ir")],
                         )
                     )
-                prefix = Path(
-                    subprocess.check_output(["lean", "--print-prefix"], cwd=cwd, env=env, text=True, timeout=10).strip()
-                )
-                subprocess.run(
+                if prefix is None:
+                    prefix = lean_prefix(cwd, env)  # once per expansion, not once per batch
+
+                def clear_partial_output(jobs=jobs):
+                    for job in jobs:
+                        for directory in job["base"]:
+                            shutil.rmtree(directory)
+                            os.mkdir(directory)
+
+                run_tool(
+                    subprocess.run,
                     [str(prefix / "bin/leantar"), "--jobs", "4", "-x", "-j", "-"],
+                    timeout=60,
+                    reset=clear_partial_output,
                     input=json.dumps(jobs),
                     text=True,
                     check=True,
                     capture_output=True,
-                    timeout=60,
                 )
                 files = [p for p in work.rglob("*") if p.is_file() and p.suffix not in (".trace", ".hash", ".json")]
                 computed = hashes(program, files, work)
@@ -701,8 +808,13 @@ def expand(
         raise Unavailable(f"expanded {completed} of {len(pending)} selected archives")
 
 
-def transfer(download, private, seeded=(), *, manifest=None, private_mappings=None, guard=None, remembered=None):
-    """Preserve downloads on unsupported toolchains, without linking mutable metadata."""
+def transfer(
+    download, private, seeded=(), *, manifest=None, private_mappings=None, guard=None, remembered=None, virtual=()
+):
+    """Preserve downloads on unsupported toolchains, without linking mutable metadata.
+
+    `virtual` names TauCeti mappings answered from the host (`FetchReuse`): they are in `manifest`
+    but not on disk, and are transferred as if Lake had written them."""
     manifest = mappings(download) if manifest is None else manifest
     known = {} if private_mappings is None else private_mappings
     from .canonical_store import Guard
@@ -713,11 +825,15 @@ def transfer(download, private, seeded=(), *, manifest=None, private_mappings=No
         if isinstance(row.get("data"), dict):
             with contextlib.suppress(ValueError):
                 wanted.update(descriptions(row["data"]))
+    answered = {download / "outputs/TauCeti" / (key + ".json") for key in virtual}
     for directory in ("artifacts", "outputs", "revisions"):
-        for source in (download / directory).rglob("*"):
+        sources = list((download / directory).rglob("*"))
+        if directory == "outputs":
+            sources += sorted(answered.difference(sources))
+        for source in sources:
             if directory == "artifacts" and source.name not in wanted and source.name in seeded:
                 continue
-            if source.is_symlink() or not source.is_file():
+            if source not in answered and (source.is_symlink() or not source.is_file()):
                 continue
             target = private / directory / source.relative_to(download / directory)
             if directory == "artifacts":
@@ -811,6 +927,397 @@ def drop_disagreeing_traces(checkout, ci_outputs, report, *, guard=None):
         )
 
 
+FETCH_REUSE_SECONDS = 12 * 3600  # a recorded fetch is re-proved by a real one at least this often
+FETCH_REUSE_PROBES = 32  # unmapped revisions above the map a reused walk may confirm unpublished
+FETCH_REUSE_PROBE_SECONDS = 60  # for all of them together; past it, Lake runs
+_FETCH = contextvars.ContextVar("expanded_cache_fetch", default=None)
+
+
+class FetchReuse:
+    """Answer a round's `lake cache get` from the maps and archives already on the host.
+
+    About 95% of preparations expand nothing, yet each ran Lake twice (the branch, then main), about
+    a minute of CPU each, only to rewrite tens of thousands of mappings this host already has. What a
+    fetch does is fixed by three things: the revision map it picks, the archives that map names and
+    the mapping form Lake writes for each row. Lake picks the first revision on the walk from HEAD
+    whose map is in the download directory or published (with `--rev`, that revision), so a map
+    already there is the one it would use. Published maps are immutable, as the pool's seeded copies
+    already assume. The mapping form is recorded host-wide, per workspace configuration, from a real
+    fetch's own output, and re-proved by a real fetch every `FETCH_REUSE_SECONDS`.
+
+    A fetch is answered here only when the map is already in the download directory, every archive
+    the map names was seeded there, every local-path dependency exists, and a record matches. For a
+    walk (no `--rev`), Lake asks the service about each commit above the first map it has; so
+    unless that map is HEAD's own, each of those commits must get the answer Lake would treat as
+    "not published" (HTTP 404) from the URL Lake itself requested for this configuration
+    (`_unpublished`). Otherwise Lake runs exactly as before. The
+    answered mappings stay in memory (`virtual`) and enter the manifest as if Lake had written them;
+    before Lake writes into the directory itself, they are written out first, so later writes win.
+    `TAUCETI_CACHE_FETCH_REUSE=0` turns this off.
+    """
+
+    def __init__(self, download, private, pool):
+        self.download = Path(download)
+        self.private = Path(private)
+        self.pool = Path(pool)
+        self.virtual = {}
+        self.reused = []
+
+    def materialize(self):
+        """Write answered mappings where Lake would have, before Lake itself writes there."""
+        if not self.virtual:
+            return
+        folder = self.download / "outputs/TauCeti"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            for key, row in self.virtual.items():
+                (folder / (key + ".json")).write_text(json.dumps(row))
+        except OSError as error:
+            raise Unavailable(f"expanded cache: writing reused mappings failed: {error}") from error
+        self.virtual.clear()
+
+
+def _fetch_reuse(env):
+    state = _FETCH.get()
+    if state is None or env.get("TAUCETI_CACHE_FETCH_REUSE", "1") == "0":
+        return None
+    if env.get("LAKE_CACHE_DIR") != str(state.download):
+        return None
+    return state
+
+
+def _option(command, name):
+    """The value of `name` in `command` (`--name value` or `--name=value`), or None."""
+    for index, word in enumerate(command):
+        if word == name and index + 1 < len(command):
+            return command[index + 1]
+        if word.startswith(name + "="):
+            return word[len(name) + 1 :]
+    return None
+
+
+def _fetch_key(command, cwd, env):
+    """The workspace configuration a fetch's mapping form and its success depend on (not its revision)."""
+    shape = []
+    skip = False
+    for word in command:
+        if skip:
+            shape.append("<rev>")
+            skip = False
+            continue
+        skip = word == "--rev"
+        shape.append("--rev=<rev>" if word.startswith("--rev=") else word)
+    files = {}
+    for name in (
+        "lakefile.toml",
+        "lakefile.lean",
+        "lake-manifest.json",
+        "lean-toolchain",
+        ".lake/package-overrides.json",
+    ):
+        try:
+            files[name] = hashlib.sha256((Path(cwd) / name).read_bytes()).hexdigest()
+        except FileNotFoundError:
+            files[name] = None
+    config = env.get("LAKE_CONFIG")
+    files["LAKE_CONFIG"] = hashlib.sha256(Path(config).read_bytes()).hexdigest() if config else None
+    lake = shutil.which("lake", path=env.get("PATH"))
+    value = dict(
+        lake=os.path.realpath(lake) if lake else None,
+        elan_toolchain=env.get("ELAN_TOOLCHAIN"),
+        version=1,
+        command=shape,
+        files=files,
+        view=bool(json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))),
+    )
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _record_path(pool, key):
+    return pool / "fetch-reuse" / (key + ".json")
+
+
+def read_revision_map(path):
+    """`{input hash: archive}` from a revision map, or None unless every row is a plain archive.
+
+    Lake skips a line it cannot parse with a warning; a map like that is left to Lake."""
+    rows = {}
+    with open(path, encoding="utf-8", newline="") as stream:
+        text = stream.read()
+    if "\r" in text:
+        return None  # Lake splits at LF only; leave any other framing to Lake.
+    header, *lines = text.split("\n")
+    if not isinstance(json.loads(header or "null"), str):
+        return None
+    for line in lines:
+        if line.strip():
+            row = json.loads(line)
+            if not (
+                isinstance(row, list)
+                and len(row) == 2
+                and isinstance(row[0], str)
+                and HASH.fullmatch(row[0])
+                and isinstance(row[1], str)
+                and ARTIFACT.fullmatch(row[1])
+                and row[1].endswith(".ltar")
+            ):
+                return None
+            rows[row[0]] = row[1]
+    return rows
+
+
+LAKE_LOOKUP = re.compile(r"revision ([0-9a-f]{40})[ \t]*\n[ \t]*local path: [^\n]*\n[ \t]*remote URL: (\S+)")
+CONFLICTING = ""  # `lookup_prefix`: Lake's log names lookups, but no single usable prefix
+
+
+def lookup_prefix(output):
+    """The revision-map URL prefix Lake requested in `output` (its own log), None if it asked nothing.
+
+    Lake logs each service lookup as the revision, its local path and its remote URL,
+    `<prefix>/<revision>.jsonl`. The prefix (service endpoint, repository, platform and toolchain
+    scopes) is fixed by the workspace configuration a fetch record is keyed on. Lookups that
+    disagree, or a URL of another shape, give `CONFLICTING`."""
+    prefixes = set()
+    for revision, url in LAKE_LOOKUP.findall(output or ""):
+        suffix = f"/{revision}.jsonl"
+        if not url.endswith(suffix) or not url.startswith(("https://", "http://")):
+            return CONFLICTING
+        prefixes.add(url[: -len(suffix)])
+    if not prefixes:
+        return None
+    return prefixes.pop() if len(prefixes) == 1 else CONFLICTING
+
+
+def _unpublished(prefix, revision, cwd, env, *, timeout):
+    """True only when Lake's own lookup of this revision's map would read "none" (HTTP 404).
+
+    Run exactly as Lake's `getUrl?` runs it (`$CURL` or `curl`, `-s -L -w "%{stderr}%{json}\n"
+    --retry 3`, in the checkout with the fetch's environment): curl must exit 0 and its whole stderr
+    must be the one JSON object whose response code is 404. 200 is a map Lake would use, and
+    anything else fails Lake's fetch; so any other outcome, or `timeout` passing, is False here and
+    Lake runs. The service need not answer other clients alike (it refuses Python's with 403)."""
+    try:
+        result = subprocess.run(
+            [env.get("CURL") or "curl", "-s", "-L", "-w", "%{stderr}%{json}\n", "--retry", "3"]
+            + [f"{prefix}/{revision}.jsonl"],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            timeout=timeout,
+        )
+        if result.returncode != 0:
+            return False
+        data = json.loads(result.stderr.decode())
+        code = data["response_code"] if "response_code" in data else data.get("http_code")
+        return type(code) is int and code == 404
+    except Exception:
+        return False
+
+
+ELAN_ACTIVE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:[A-Za-z0-9_.+-]+) \(overridden by '([^']+)'\)$", re.M)
+
+
+def _toolchain_scope(cwd, env):
+    """The `/tc/` segment Lake puts in revision URLs for this checkout, or None if unsure.
+
+    Lake's segment is `toolchain2Dir` of its `ELAN_TOOLCHAIN`, which elan sets to the toolchain it
+    resolves when it launches Lake. So this answers only when the fetch's `lake` is elan's proxy
+    (the first `lake` on PATH past the worker's own wrapper), the environment names no toolchain
+    itself, and `elan show` says the checkout's own `lean-toolchain` selects a named release, the
+    name that file holds. Not `lean --print-prefix`: a round's `lean` is the worker's admission
+    wrapper, whose prefix is a private directory, and a path toolchain names its directory
+    differently in Lake's URL."""
+    if env.get("ELAN_TOOLCHAIN"):
+        return None
+    elan = shutil.which("elan", path=env.get("PATH"))
+    if not elan:
+        return None
+    wrapper = (HERE / "scripts").resolve()
+    lake = None
+    for folder in (env.get("PATH") or "").split(os.pathsep):
+        candidate = Path(folder or ".") / "lake"
+        if candidate.is_file() and os.access(candidate, os.X_OK) and candidate.resolve().parent != wrapper:
+            lake = candidate
+            break
+    if lake is None or os.path.realpath(lake) != os.path.realpath(elan):
+        return None  # a standalone Lake takes its toolchain name from elsewhere
+    shown = subprocess.run([elan, "show"], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
+    if shown.returncode != 0:
+        return None
+    active = shown.stdout.split("active toolchain", 1)[-1]
+    found = ELAN_ACTIVE.search(active)
+    file = Path(cwd).resolve() / "lean-toolchain"
+    if found is None or Path(found.group(2)).resolve() != file:
+        return None  # another override, or a format this does not know
+    name = found.group(1)
+    if file.read_text().strip() != name:
+        return None
+    return name.replace("/", "--").replace(":", "---")
+
+
+def _fetch_revision(command, cwd, download, env=None):
+    """`(revision, above)`: the map this fetch would use if `above` are all unpublished; or None.
+
+    With `--rev`, that revision's map must be in `download`, and `above` is empty. Without, Lake
+    walks `git rev-list HEAD -n <max-revs>`, takes the first commit whose map is in `download`, and
+    asks the service about each commit before it (`above`, at most `FETCH_REUSE_PROBES`). A fix
+    branch's own commits are usually unpublished, so its fetch resolves to the nearest mapped
+    ancestor once `_confirm_unpublished` has asked about them as Lake would."""
+    maps = download / "revisions/TauCeti"
+    revision = _option(command, "--rev")
+    if revision is not None:
+        found = REVISION.fullmatch(revision) and (maps / f"{revision}.jsonl").is_file()
+        return (revision, []) if found else None
+    max_revs = _option(command, "--max-revs")
+    if max_revs is None or not max_revs.isdigit():
+        return None
+    count = int(max_revs)  # Lake reads `--max-revs=00` as 0 (the whole history) too
+    walk = subprocess.run(
+        ["git", "rev-list", "HEAD", *(["-n", str(count)] if count else [])],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if walk.returncode != 0:
+        return None
+    revisions = walk.stdout.split()
+    if not revisions or not all(REVISION.fullmatch(r) for r in revisions):
+        return None
+    index = next((i for i, r in enumerate(revisions) if (maps / f"{r}.jsonl").is_file()), None)
+    if index is None or index > FETCH_REUSE_PROBES:
+        return None  # no map within the walk (Lake reports the miss), or too many lookups to confirm
+    return revisions[index], revisions[:index]
+
+
+def _confirm_unpublished(prefix, above, cwd, env, *, probe=None):
+    """Whether Lake's lookup of every revision in `above` at `prefix` would answer 404 right now."""
+    if not above:
+        return True
+    if not isinstance(prefix, str) or not prefix:
+        return False  # no lookup URL recorded from Lake for this configuration
+    import urllib.parse
+
+    scope = _toolchain_scope(cwd, env)
+    if scope is None or urllib.parse.unquote(prefix.rsplit("/tc/", 1)[-1]) != scope or "/tc/" not in prefix:
+        return False  # the recorded URL is for another toolchain than this checkout's
+    probe = _unpublished if probe is None else probe
+    deadline = time.monotonic() + FETCH_REUSE_PROBE_SECONDS
+    for revision in above:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not probe(prefix, revision, cwd, env, timeout=remaining):
+            return False
+    return True
+
+
+def _path_dependencies_present(cwd):
+    """Whether every local-path package the manifest names exists (Lake loads them before fetching)."""
+    packages = json.loads((Path(cwd) / "lake-manifest.json").read_text()).get("packages", [])
+    if not isinstance(packages, list):
+        return False
+    for package in packages:
+        if not isinstance(package, dict):
+            return False
+        if package.get("type") == "path":
+            folder = package.get("dir")
+            if not isinstance(folder, str) or not (Path(cwd) / folder).is_dir():
+                return False
+    return True
+
+
+def reuse_fetch(command, cwd, env):
+    """Answer `lake cache get` (`command`, no runner prefix) from the host; the revision used, or None."""
+    state = _fetch_reuse(env)
+    if state is None:
+        return None
+    try:
+        record = read_json(_record_path(state.pool, _fetch_key(command, cwd, env)))
+        template = record.get("template")
+        at = record.get("at")
+        if not isinstance(template, dict) or "data" in template or not isinstance(at, (int, float)):
+            return None
+        if not 0 <= time.time() - at < FETCH_REUSE_SECONDS:
+            return None
+        if not _path_dependencies_present(cwd):
+            return None  # Lake would fail to load this workspace: let it say so.
+        found = _fetch_revision(command, cwd, state.download, env)
+        if found is None:
+            return None
+        revision, above = found
+        rows = read_revision_map(state.download / "revisions/TauCeti" / f"{revision}.jsonl")
+        if not rows:
+            return None
+        artifacts = state.download / "artifacts"
+        # Only what seeding already put there, which Lake would also find: nothing is linked late.
+        if not all((artifacts / name).is_file() for name in set(rows.values())):
+            return None  # Lake would download (and check) an archive: let Lake.
+        # Last, as the only network step: Lake would take a map CI published for any of these.
+        if not _confirm_unpublished(record.get("revision_url"), above, cwd, env):
+            return None
+    except Exception as error:
+        log(f"expanded cache: running Lake's fetch ({type(error).__name__}: {error})")
+        return None
+    for key, archive in rows.items():
+        state.virtual[key] = dict(template, data=archive)
+    state.reused.append(revision)
+    return revision
+
+
+def before_fetch(env):
+    """Lake is about to write into the download directory: earlier answered mappings go first."""
+    state = _fetch_reuse(env)
+    if state is not None:
+        state.materialize()
+
+
+def record_fetch(command, cwd, env, output=None):
+    """After Lake's own successful fetch, record the mapping form it wrote for this workspace.
+
+    `output` is that fetch's log: the revision-map URL prefix Lake requested there is kept with the
+    record (`lookup_prefix`), so a later walk can ask the service exactly what Lake asked."""
+    state = _fetch_reuse(env)
+    if state is None:
+        return
+    try:
+        revision = _option(command, "--rev")
+        if revision is None:
+            from .build_cache_wait import installed_revision
+
+            revision = installed_revision(Path(cwd), str(state.download), _option(command, "--max-revs") or "0")
+        if revision is None or not REVISION.fullmatch(revision):
+            return
+        rows = read_revision_map(state.download / "revisions/TauCeti" / f"{revision}.jsonl")
+        if not rows:
+            return
+        keys = sorted(rows)
+        template = None
+        for key in keys[:: max(1, len(keys) // 64)]:
+            row = read_json(state.download / "outputs/TauCeti" / (key + ".json"))
+            if row.get("data") != rows[key]:
+                return
+            rest = {name: value for name, value in row.items() if name != "data"}
+            if template is None:
+                template = rest
+            elif rest != template:
+                return
+        path = _record_path(state.pool, _fetch_key(command, cwd, env))
+        known = read_json(path)
+        at = known.get("at")
+        fresh = isinstance(at, (int, float)) and 0 <= time.time() - at < FETCH_REUSE_SECONDS / 12
+        prefix = lookup_prefix(output)
+        if prefix is None and known.get("template") == template and isinstance(known.get("revision_url"), str):
+            prefix = known["revision_url"]  # this fetch asked the service nothing; keep the last URL Lake used
+        if known.get("template") == template and fresh and known.get("revision_url") == (prefix or None):
+            return
+        value = dict(template=template, at=time.time(), revision=revision)
+        if prefix:  # an unclear log (`CONFLICTING`) drops the URL: walks above a map then run Lake
+            value["revision_url"] = prefix
+        atomic_json(path, value)
+    except Exception as error:
+        log(f"expanded cache: not recording this fetch for reuse ({type(error).__name__}: {error})")
+
+
 @contextlib.contextmanager
 def preparation(cwd, env, *, refetch=None, report=None):
     """Use fresh CI metadata, reusing existing archive bytes without trusting agent mappings.
@@ -884,16 +1391,23 @@ def preparation(cwd, env, *, refetch=None, report=None):
         warm_env = dict(env, LAKE_CACHE_DIR=str(download))
         ready = False
         ci_outputs = {}  # input hash -> CI's output description, as hydration installs it
+        fetches = FetchReuse(download, private, pool)
         try:
-            with measured(report, "native_fetch"):
-                yield warm_env
+            token = _FETCH.set(fetches)
+            try:
+                with measured(report, "native_fetch"):
+                    yield warm_env
+            finally:
+                _FETCH.reset(token)
             ready = True
         finally:
             # Even failed expansion retains the ordinary verified downloads.
             # Copy mutable metadata, never hard-link it to something Lake may rewrite.
             with measured(report, "manifest"):
                 manifest = mappings(download)
+                manifest.update(fetches.virtual)  # answered after Lake's last own write
                 report["mappings"] = len(manifest)
+                report["fetch_reused"] = len(fetches.reused)
             private_mappings = {}
             remembered = Remembered(private)
             try:
@@ -905,6 +1419,7 @@ def preparation(cwd, env, *, refetch=None, report=None):
                         manifest=manifest,
                         private_mappings=private_mappings,
                         remembered=remembered,
+                        virtual=fetches.virtual,
                     )
             except Exception as error:
                 if ready:
@@ -949,6 +1464,7 @@ def preparation(cwd, env, *, refetch=None, report=None):
                         if refetch is None:
                             raise
                         with measured(report, "refetch"):
+                            fetches.materialize()
                             refetch(warm_env)
                         with measured(report, "manifest"):
                             manifest = mappings(download)

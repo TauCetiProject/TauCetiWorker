@@ -1,0 +1,15 @@
+[Unit]
+Description=Read-only TauCeti queue and monitoring rollout watch
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/run/current-system/sw/bin/python3 /home/kim/.local/share/tauceti-monitoring/watch.py
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+Nice=10
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target

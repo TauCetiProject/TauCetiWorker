@@ -63,9 +63,13 @@ _WORKER_KEYS = {
     "auto_refresh",
     "roadmap_only",
     "roadmap_skip",
+    "all_roadmaps",
     "roadmap_targets",
+    "goal",
+    "goal_only",
     "roadmap_extra_identities",
     "respect_claims",
+    "reactions",
     "extra_roadmap_prompt",
     "self_tested",
     "full_quality",
@@ -246,6 +250,21 @@ def _roadmap_targets(value, where: str) -> str | None:
     return path
 
 
+def _goal(value, where: str) -> str | None:
+    """A goal name, "" for an explicit none, or None when unset: a worker launched with either of the
+    first two overrides the TAUCETI_GOAL and TAUCETI_GOAL_ONLY its manager inherited."""
+    name = _string(value, where, optional=True)
+    if name is None or not name.strip():
+        return None if name is None else ""
+    from .config import Die
+    from .targets import check_goal_name
+
+    try:
+        return check_goal_name(name.strip())
+    except Die as error:
+        raise WorkersError(f"{where}: {error}") from None
+
+
 def _extra_roadmap_prompt(value, where: str) -> str | None:
     """Operator guidance for roadmap rounds, checked at the configuration boundary like `pace`: a blank
     or oversized value is a bad line in workers.toml, not a worker that dies on launch."""
@@ -351,9 +370,14 @@ class WorkerSpec:
     anthropic_api_key_file: str | None = None
     roadmap_only: str | None = None
     roadmap_skip: tuple[str, ...] = ()
+    # None leaves TAUCETI_ALL_ROADMAPS as the runner inherits it; False and True override it.
+    all_roadmaps: bool | None = None
     roadmap_targets: str | None = None
+    goal: str | None = None
+    goal_only: bool = False
     roadmap_extra_identities: tuple[str, ...] = ()
     respect_claims: bool = True
+    reactions: bool = True
     extra_roadmap_prompt: str | None = None
     self_tested: bool = False
     full_quality: bool = False
@@ -431,13 +455,19 @@ class WorkerSpec:
             ),
             roadmap_only=_string(raw.get("roadmap_only"), f"workers[{index}].roadmap_only", optional=True),
             roadmap_skip=_strings(raw.get("roadmap_skip", []), f"workers[{index}].roadmap_skip"),
+            all_roadmaps=None
+            if raw.get("all_roadmaps") is None
+            else _boolean(raw["all_roadmaps"], f"workers[{index}].all_roadmaps"),
             roadmap_targets=_roadmap_targets(raw.get("roadmap_targets"), f"workers[{index}].roadmap_targets"),
+            goal=_goal(raw.get("goal"), f"workers[{index}].goal"),
+            goal_only=_boolean(raw.get("goal_only", False), f"workers[{index}].goal_only"),
             roadmap_extra_identities=_strings(
                 raw.get("roadmap_extra_identities", []), f"workers[{index}].roadmap_extra_identities"
             ),
             self_tested=_boolean(raw.get("self_tested", False), f"workers[{index}].self_tested"),
             full_quality=_boolean(raw.get("full_quality", False), f"workers[{index}].full_quality"),
             respect_claims=_boolean(raw.get("respect_claims", True), f"workers[{index}].respect_claims"),
+            reactions=_boolean(raw.get("reactions", True), f"workers[{index}].reactions"),
             extra_roadmap_prompt=_extra_roadmap_prompt(
                 raw.get("extra_roadmap_prompt"), f"workers[{index}].extra_roadmap_prompt"
             ),
@@ -468,6 +498,10 @@ class WorkerSpec:
                 raise WorkersError(f"workers[{index}].github_account: {e}") from None
         if spec.source is not None and ("roadmap" not in spec.only or not spec.roadmap_only):
             raise WorkersError(f"workers[{index}].source requires only to include roadmap and a non-empty roadmap_only")
+        if spec.goal and spec.roadmap_targets is not None:
+            raise WorkersError(f"workers[{index}] goal and roadmap_targets are exclusive: a goal is a target list")
+        if spec.goal_only and not spec.goal:
+            raise WorkersError(f"workers[{index}].goal_only requires goal")
         if (spec.author_model or spec.author_effort) and spec.agent == "auto":
             raise WorkersError(f"workers[{index}] author_model/author_effort require an explicit agent")
         if spec.claude_billing not in ("subscription", "api"):
@@ -529,14 +563,20 @@ class WorkerSpec:
             value["roadmap_only"] = self.roadmap_only
         if self.roadmap_skip:
             value["roadmap_skip"] = list(self.roadmap_skip)
+        if self.all_roadmaps is not None:
+            value["all_roadmaps"] = self.all_roadmaps
         if self.roadmap_extra_identities:
             value["roadmap_extra_identities"] = list(self.roadmap_extra_identities)
+        if self.goal_only:
+            value["goal_only"] = True
         if self.self_tested:
             value["self_tested"] = True
         if self.full_quality:
             value["full_quality"] = True
         if not self.respect_claims:
             value["respect_claims"] = False
+        if not self.reactions:
+            value["reactions"] = False
         for name in (
             "github_account",
             "conf",
@@ -545,6 +585,7 @@ class WorkerSpec:
             "extra_roadmap_prompt",
             "source",
             "roadmap_targets",
+            "goal",
             "author_model",
             "author_effort",
             "pace",
@@ -604,15 +645,20 @@ class WorkerSpec:
             argv += ["--roadmap-only", self.roadmap_only]
         if self.roadmap_skip:
             argv += ["--roadmap-skip", ",".join(self.roadmap_skip)]
+        if self.all_roadmaps is not None:
+            argv.append("--all-roadmaps" if self.all_roadmaps else "--no-all-roadmaps")
         if self.roadmap_extra_identities:
             argv += ["--roadmap-extra-identities", ",".join(self.roadmap_extra_identities)]
         if not self.respect_claims:
             argv.append("--ignore-claims")
+        if not self.reactions:
+            argv.append("--no-reactions")
         for field, flag in (
             (self.github_account, "--github-account"),
             (self.github_state_url, "--github-state-url"),
             (self.github_state_token_file, "--github-state-token-file"),
             (self.roadmap_targets, "--roadmap-targets"),
+            (self.goal, "--goal"),
             (self.source, "--source"),
             (self.author_model, "--author-model"),
             (self.author_effort, "--author-effort"),
@@ -623,6 +669,8 @@ class WorkerSpec:
         ):
             if field is not None:
                 argv += [flag, field]
+        if self.goal is not None:
+            argv.append("--goal-only" if self.goal_only else "--no-goal-only")
         if self.self_tested:
             argv.append("--self-tested")
         if self.full_quality:
@@ -1160,6 +1208,7 @@ def _defer_read_policy_reload(spec: WorkerSpec, live: dict) -> bool:
         "github_state_token_file",
         "self_tested",
         "full_quality",
+        "all_roadmaps",
         "github",
         "forgejo",
         "new_pr_forge",
@@ -1269,6 +1318,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     "review_first": 1,
                     "graceful_restart": 1,
                     "roadmap_targets": 1,
+                    "goal": 1,
                     "targets_inspect": 1,
                 }
             if action == "restart":
@@ -1788,9 +1838,15 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
         pacing += f" · {label} curves: " + ", ".join(f"{provider} {curves[provider]}" for provider in PACE_PROVIDERS)
     lines.extend(_status_field("pacing", [pacing], width))
 
-    # Worth stating rather than leaving implicit: this worker rotates the operator's Claude credential.
-    if spec.get("auto_refresh"):
-        lines.extend(_status_field("credential", ["renews its own Claude access token (--auto-refresh)"], width))
+    # Worth stating rather than leaving implicit: this worker rotates the operator's credentials.
+    renews = []
+    if spec.get("auto_refresh") and agent in ("auto", "claude"):
+        renews.append("renews its own Claude access token (--auto-refresh)")
+    env = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+    if env.get("TAUCETI_CODEX_AUTO_REFRESH") == "1" and agent in ("auto", "codex"):
+        renews.append("renews its own Codex access token (TAUCETI_CODEX_AUTO_REFRESH)")
+    if renews:
+        lines.extend(_status_field("credential", renews, width))
 
     if "roadmap" in phases:
         focus = spec.get("roadmap_only")
@@ -1801,6 +1857,8 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
             roadmap_values.append("skip: " + ", ".join(map(str, skips)))
         if spec.get("roadmap_targets"):
             roadmap_values.append("targets: " + str(spec["roadmap_targets"]))
+        if spec.get("goal"):
+            roadmap_values.append("goal: " + str(spec["goal"]) + (" (only)" if spec.get("goal_only") else ""))
         identities = spec.get("roadmap_extra_identities")
         if isinstance(identities, list) and identities:
             roadmap_values.append("also treat as self: " + ", ".join(map(str, identities)))
@@ -1831,6 +1889,8 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
         options.append("isolated home")
     if spec.get("restart") and spec["restart"] != "always":
         options.append(f"restart: {spec['restart']}")
+    if spec.get("reactions", True) is False:
+        options.append("no reactions")
     if options:
         lines.extend(_status_field("options", options, width))
     # Show extra environment: a worker configured differently from its peers is otherwise
@@ -2031,6 +2091,8 @@ def add_dashboard_worker(
     github_account: str | None = None,
     extra_roadmap_prompt: str | None = None,
     roadmap_targets: str | None = None,
+    goal: str | None = None,
+    goal_only: bool = False,
 ) -> WorkerSpec:
     with _config_lock(config):
         try:
@@ -2051,7 +2113,11 @@ def add_dashboard_worker(
             roadmap_targets=_roadmap_targets(
                 str(Path(roadmap_targets).expanduser().resolve()) if roadmap_targets else None, "roadmap_targets"
             ),
+            goal=_goal(goal, "goal"),
+            goal_only=goal_only and bool(goal),
         )
+        if spec.goal and spec.roadmap_targets is not None:
+            raise WorkersError("goal and roadmap_targets are exclusive: a goal is a target list")
         _write_worker_specs(config, [*specs, spec])
     ensure_manager(config)
     return spec
@@ -2448,6 +2514,7 @@ def parse_legacy_config(path: Path) -> list[WorkerSpec]:
                 "--bubble",
                 "--self-tested",
                 "--full-quality",
+                "--all-roadmaps",
             ):
                 values[
                     {
@@ -2458,11 +2525,15 @@ def parse_legacy_config(path: Path) -> list[WorkerSpec]:
                         "--bubble": "bubble",
                         "--self-tested": "self_tested",
                         "--full-quality": "full_quality",
+                        "--all-roadmaps": "all_roadmaps",
                     }[token]
                 ] = True
                 continue
             if token == "--ignore-claims":
                 values["respect_claims"] = False
+                continue
+            if token == "--no-all-roadmaps":
+                values["all_roadmaps"] = False
                 continue
             if token.startswith("--") and "=" in token:
                 token, value = token.split("=", 1)
@@ -2584,7 +2655,18 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument("--full-quality", action="store_true", help="run all five quality-pass checks, not Q1, Q2, Q5")
     add.add_argument("--roadmap-only", help="pin roadmap rounds to one area or umbrella")
     add.add_argument("--roadmap-skip", default="", help="comma-separated roadmap areas to exclude")
+    add.add_argument(
+        "--all-roadmaps",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="draw roadmap areas from every roadmap, not only the core ones (--no-all-roadmaps: only the core "
+        "ones, whatever $TAUCETI_ALL_ROADMAPS the runner inherits; neither: as it inherits)",
+    )
     add.add_argument("--roadmap-targets", metavar="FILE", help="operator target list that roadmap rounds author from")
+    add.add_argument("--goal", metavar="NAME", help="goal of the roadmap repository that roadmap rounds author from")
+    add.add_argument(
+        "--goal-only", action="store_true", help="with --goal, author nothing when no goal item is eligible"
+    )
     add.add_argument("--extra-roadmap-prompt", help="extra guidance for roadmap rounds, appended to the agent's prompt")
     add.add_argument("--source", help="source repository; requires roadmap in --only and one pinned roadmap area")
     add.add_argument("--author-model", help="exact authoring model; needs an explicit --agent")
@@ -2682,9 +2764,12 @@ def cmd_workers(args) -> int:
                     "self_tested": args.self_tested,
                     "full_quality": args.full_quality,
                     "roadmap_skip": [item for item in args.roadmap_skip.split(",") if item],
+                    "all_roadmaps": args.all_roadmaps,
                     "roadmap_targets": str(Path(args.roadmap_targets).expanduser().resolve())
                     if args.roadmap_targets
                     else None,
+                    "goal": args.goal,
+                    "goal_only": args.goal_only,
                     "stream": args.stream,
                     "isolate_home": args.isolate_home,
                     "claude_billing": args.claude_billing,

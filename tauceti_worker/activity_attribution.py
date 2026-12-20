@@ -1,12 +1,17 @@
 """Local cost shares, using existing receipts and already-synced review records.
 
-No network, subprocesses, transcript scans, or new collector. Archive work has
-both a per-pass record budget and a wall-clock budget; warm records are cached.
+No network, transcript scans, or new collector. Archive work has both a per-pass
+record budget and a wall-clock budget; warm records are cached. A TauCetiData
+clone is read from its local Git objects (archive sync no longer checks a tree
+out) by one read-only `git cat-file --batch`; nothing is ever fetched.
 """
 
+import contextlib
 import hashlib
 import json
 import os
+import select
+import subprocess
 import time
 from datetime import datetime
 from decimal import Decimal
@@ -68,46 +73,184 @@ def register_worker_paths(db, worker):
 
 def archive_fetch(root):
     """Read existing Git metadata, without fetching or starting Git."""
+    state = archive_state(root)
+    return None if state is None else state[0]
+
+
+def git_dir(root):
+    """The repository directory of a clone or linked worktree (`.git` may be a `gitdir:` file)."""
+    git = root / ".git"
+    if git.is_file():
+        git = (root / git.read_text().strip().removeprefix("gitdir: ")).resolve()
+    return git
+
+
+def archive_state(root):
+    """(fetch time, the commit HEAD names) once HEAD matches what was fetched or pushed, or None."""
     try:
-        git = root / ".git"
-        if git.is_file():
-            git = (root / git.read_text().strip().removeprefix("gitdir: ")).resolve()
+        git = git_dir(root)
+        # A linked worktree keeps HEAD and FETCH_HEAD in its own directory, refs in the common one.
+        common = (git / (git / "commondir").read_text().strip()).resolve() if (git / "commondir").is_file() else git
         fetch = git / "FETCH_HEAD"
         fetched = fetch.read_text().split()[0]
         head = (git / "HEAD").read_text().strip()
         if head.startswith("ref: "):
             ref = head[5:]
-            path = git / ref
+            path = common / ref
             if path.is_file():
                 head = path.read_text().strip()
             else:
                 head = next(
                     line.split()[0]
-                    for line in (git / "packed-refs").read_text().splitlines()
+                    for line in (common / "packed-refs").read_text().splitlines()
                     if line.endswith(" " + ref)
                 )
-        remote = git / "refs" / "remotes" / "origin" / "main"
+        remote = common / "refs" / "remotes" / "origin" / "main"
         remote_head = (
             remote.read_text().strip()
             if remote.is_file()
             else next(
                 (
                     line.split()[0]
-                    for line in (git / "packed-refs").read_text().splitlines()
+                    for line in (common / "packed-refs").read_text().splitlines()
                     if line.endswith(" refs/remotes/origin/main")
                 ),
                 None,
             )
-            if (git / "packed-refs").is_file()
+            if (common / "packed-refs").is_file()
             else None
         )
         if len(fetched) not in (40, 64) or any(c not in "0123456789abcdef" for c in fetched):
             return None
         if head != fetched and head != remote_head:
             return None  # A fetch/reset/push is still in progress.
-        return fetch.stat().st_mtime
+        return fetch.stat().st_mtime, head
     except (OSError, ValueError, IndexError, StopIteration):
         return None
+
+
+class GitObjects:
+    """Read-only object reads from one local clone through one `git cat-file --batch`.
+
+    Every read is bounded by a monotonic deadline; past it the process is killed and the read
+    raises `TimeoutError`, which leaves the scan incomplete like any other interrupted read.
+    """
+
+    def __init__(self, clone, commit):
+        self.clone = clone
+        self.commit = commit  # the commit `archive_state` validated: never a later, unpushed tip
+        self.process = None
+        self.trees = {}  # object id -> parsed tree: an object never changes, so parse each once
+
+    def _start(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        # Offline on every Git version (an older one lazily fetches despite GIT_NO_LAZY_FETCH, but
+        # not with no protocol allowed), and object ids mean what they say (no replace refs).
+        env.update(
+            GIT_NO_LAZY_FETCH="1",
+            GIT_ALLOW_PROTOCOL="",
+            GIT_NO_REPLACE_OBJECTS="1",
+            GIT_TERMINAL_PROMPT="0",
+            GIT_OPTIONAL_LOCKS="0",
+        )
+        self.process = subprocess.Popen(
+            ["git", "--no-replace-objects", "-C", str(self.clone), "cat-file", "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        self.buffer = b""
+
+    def _fill(self, deadline):
+        out = self.process.stdout
+        wait = deadline - time.monotonic()
+        if wait <= 0 or not select.select([out], [], [], wait)[0]:
+            self.close()
+            raise TimeoutError("git cat-file read timed out")
+        chunk = os.read(out.fileno(), 1 << 16)
+        if not chunk:
+            self.close()
+            raise OSError("git cat-file ended")
+        self.buffer += chunk
+
+    def _read(self, size, deadline):
+        while len(self.buffer) < size:
+            self._fill(deadline)
+        data, self.buffer = self.buffer[:size], self.buffer[size:]
+        return data
+
+    def _line(self, deadline):
+        while b"\n" not in self.buffer:
+            self._fill(deadline)
+        line, _, self.buffer = self.buffer.partition(b"\n")
+        return line.decode()
+
+    def get(self, spec, deadline, limit=None):
+        """`(object id, type, bytes)` for `spec`, or None when missing. Bytes are None past `limit`."""
+        if self.process is None:
+            self._start()
+        try:
+            self.process.stdin.write(spec.encode() + b"\n")
+            self.process.stdin.flush()
+        except OSError:
+            self.close()
+            raise
+        header = self._line(deadline).split()
+        if len(header) != 3:
+            return None  # "<spec> missing" (or ambiguous)
+        oid, kind, size = header[0], header[1], int(header[2])
+        if limit is not None and size > limit:
+            self.close()  # never buffer it: the next read starts a fresh process
+            return oid, kind, None
+        data = self._read(size + 1, deadline)[:-1]
+        return oid, kind, data
+
+    def tree(self, spec, deadline):
+        """`(tree id, {name: (mode, object id)})` for a tree, or None when missing or not a tree."""
+        if spec in self.trees:
+            return self.trees[spec]
+        found = self.get(spec, deadline)
+        if found is None or found[1] != "tree":
+            return None
+        oid, _, data = found
+        width = len(oid) // 2
+        entries, index = {}, 0
+        while index < len(data):
+            space = data.index(b" ", index)
+            nul = data.index(b"\0", space)
+            mode, name = data[index:space].decode(), data[space + 1 : nul].decode(errors="replace")
+            entries[name] = (mode, data[nul + 1 : nul + 1 + width].hex())
+            index = nul + 1 + width
+        self.trees[spec] = self.trees[oid] = (oid, entries)
+        return oid, entries
+
+    def close(self):
+        if self.process is not None:
+            with contextlib.suppress(OSError):
+                self.process.kill()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                # Never past the pass's budget: a Git stuck in I/O is reaped by a later pass's
+                # interpreter cleanup instead of holding this one.
+                self.process.wait(timeout=0.05)
+            for stream in (self.process.stdin, self.process.stdout):
+                with contextlib.suppress(OSError):
+                    stream.close()
+            self.process = None
+
+
+def git_backed(clone):
+    """Whether to read this TauCetiData clone from its Git objects rather than its files.
+
+    Always for a real repository: archive sync no longer checks a tree out, and the cleanup command
+    removes old trees while attribution may be reading, so files are never authoritative there."""
+    # A repository's config or object store marks it, so a clone missing its objects is read from
+    # Git, and comes out incomplete, never from its leftover files. A linked worktree's `.git` file
+    # counts too: its files are as mutable as any checkout's.
+    if (clone / ".git").is_file():
+        return True
+    git = clone / ".git"
+    return git.is_dir() and ((git / "config").is_file() or (git / "objects").is_dir())
 
 
 def epoch(value):
@@ -120,6 +263,15 @@ def read_record(path):
     if len(raw) > MAX_RECORD_BYTES:
         raise ValueError("review round record too large")
     return json.loads(raw)
+
+
+def read_blob(reader, oid, deadline):
+    found = reader.get(oid, deadline, limit=MAX_RECORD_BYTES)
+    if found is None or found[1] != "blob":
+        raise ValueError("review round record missing")
+    if found[2] is None:
+        raise ValueError("review round record too large")
+    return json.loads(found[2])
 
 
 def round_work(row, repo, number):
@@ -170,6 +322,10 @@ def install(db):
     install_adapters(db)
     if db.execute("INSERT OR IGNORE INTO meta VALUES ('attribution-review-counts-v1','1')").rowcount:
         db.execute("UPDATE report_pr_refresh SET next_at=0 WHERE next_at IS NULL")
+    if db.execute("INSERT OR IGNORE INTO meta VALUES ('attribution-review-archive-git-v1','1')").rowcount:
+        # Checks made from working-tree files, settled ones included, are verified once against the
+        # clone's Git objects; their cached records count meanwhile.
+        db.execute("UPDATE review_archive_checks SET checked=0,fingerprint=''")
 
 
 def ingest(db, event):
@@ -249,25 +405,138 @@ def prepare_reviews(db, now, priority=()):
     if explicit := os.environ.get("TAUCETI_ACTIVITY_REVIEW_ARCHIVES"):
         roots = {root: full for root, full in roots.items() if not full}
         roots.update((Path(p).expanduser(), True) for p in explicit.split(os.pathsep) if p)
-    fetched, snapshots = 0, []
+    states = {root: archive_state(root) for root, full in roots.items() if full}
+    # One savepoint for the whole pass, source times included: a pass during which any archive
+    # moved decides nothing, since a record pushed through any clone and drained from its outbox
+    # meanwhile is in nothing that was read.
+    db.execute("SAVEPOINT review_scan")
+    try:
+        decided = _select_and_scan(db, now, priority, roots)
+    except BaseException:
+        db.execute("ROLLBACK TO review_scan")
+        db.execute("RELEASE review_scan")
+        raise
+    if not decided or any(archive_state(root) != state for root, state in states.items()):
+        db.execute("ROLLBACK TO review_scan")
+    db.execute("RELEASE review_scan")
+
+
+MID_SYNC = 3600  # a clone between states for longer than this is stuck, not mid-sync
+
+
+def _select_and_scan(db, now, priority, roots):
+    """One pass; False when it decided nothing, so its source times are rolled back too."""
+    deadline = time.monotonic() + MAX_SECONDS
+    fetched, snapshots, heads, syncing = 0, [], {}, False
     for root, full in roots.items():
         stamp = archive_fetch(root) if full else None
+        if full and stamp is None and (root / ".git").exists():
+            # Between states. A clone mid-sync may already have pushed a record no other clone has
+            # yet: while it is, nothing read is verified. One stuck far longer than a sync is not.
+            with contextlib.suppress(OSError):
+                git = git_dir(root)
+                touched = [(git / name).stat().st_mtime for name in ("HEAD", "FETCH_HEAD") if (git / name).exists()]
+                syncing = syncing or (bool(touched) and time.time() - max(touched) < MID_SYNC)
         if stamp is not None:
+            state = archive_state(root)
+            heads[root] = state[1] if state is not None and state[0] == stamp else None
             snapshots.append((stamp, root))
             fetched = max(fetched, stamp)
             prior = db.execute("SELECT fetched FROM review_archive_sources WHERE path=?", (str(root),)).fetchone()
             if not prior or prior[0] != stamp:
                 db.execute("INSERT OR REPLACE INTO review_archive_sources VALUES (?,?)", (str(root), stamp))
-        elif full:
+        elif full and not (root / ".git").exists():
+            # Gone, not mid-sync: a clone briefly between states keeps its last verified fetch.
             db.execute("DELETE FROM review_archive_sources WHERE path=?", (str(root),))
-    # Every normal data clone contains the canonical history. Read the freshest
-    # consistent clone and union local outboxes, rather than reading N copies.
+    if not snapshots and any(full and (root / ".git").exists() for root, full in roots.items()):
+        return False  # The clone is mid-sync: an outbox alone must never stand for the whole archive.
+    due = db.execute("SELECT 1 FROM review_archive_checks WHERE checked<=? LIMIT 1", (now - 300,)).fetchone()
+    # Every normal data clone contains the canonical history. Read one consistent clone whose
+    # history holds every other clone's commit (fetch order is not commit order: a clone that
+    # fetched earlier can hold a newer commit of its own push), the freshest such, and union local
+    # outboxes, rather than reading N copies.
+    fresh = None
+    for _, root in sorted(snapshots, reverse=True):
+        if time.monotonic() >= deadline:
+            return False  # Out of budget before a clone could be chosen.
+        if not (due or priority) or behind(root, heads, deadline):
+            fresh = root
+            break
+    if snapshots and fresh is None:
+        return False  # The clones' histories diverge: decide nothing until they agree.
     selected = {root for root, full in roots.items() if not full}
-    if snapshots:
-        selected.add(max(snapshots)[1])
-    roots = sorted(p / "records" / "rounds" for p in selected if (p / "records" / "rounds").is_dir())
+    objects = {}  # records root -> GitObjects, for a clone read from its Git objects
+    if fresh is not None:
+        selected.add(fresh)
+        if git_backed(fresh) and heads.get(fresh):
+            objects[fresh / "records" / "rounds"] = GitObjects(fresh, heads[fresh])
+        elif git_backed(fresh):
+            return False  # HEAD moved since it was validated: read it on a later pass, never its files.
+    roots = sorted({p / "records" / "rounds" for p in selected if (p / "records" / "rounds").is_dir()} | set(objects))
     if not roots:
-        return
+        return False
+    try:
+        _prepare_reviews(db, now, priority, roots, objects, fresh, fetched, deadline, syncing)
+        return True
+    finally:
+        for reader in objects.values():
+            reader.close()
+
+
+def behind(fresh, heads, deadline):
+    """Whether every other clone's validated commit is in the history of `fresh`'s."""
+    head = heads.get(fresh)
+    others = {h for root, h in heads.items() if h and root != fresh and h != head}
+    if not head:
+        return not others
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    for other in others:
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            result = subprocess.run(
+                ["git", "--no-replace-objects", "-C", str(fresh), "merge-base", "--is-ancestor", other, head],
+                capture_output=True,
+                timeout=deadline - time.monotonic(),
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if result.returncode:
+            return False
+    return True
+
+
+def _listing(root, number, objects, commits, deadline):
+    """`(tree id, {name: object id})` of the PR's records in a Git-backed root, or None if absent.
+
+    Walks the trees from HEAD by object id, so an entry that is absent means no records, while an
+    object that cannot be read raises and decides nothing."""
+    reader = objects[root]
+    if root not in commits:
+        head = reader.get(f"{reader.commit}^{{commit}}", deadline)
+        if head is None or head[1] != "commit" or not head[2].startswith(b"tree "):
+            raise ValueError("the clone's HEAD is not a commit")  # never read as an empty archive
+        commits[root] = head[2].split(b"\n", 1)[0].split()[1].decode()
+    oid = commits[root]
+    for part in ("records", "rounds", str(number)):
+        found = reader.tree(oid, deadline)
+        if found is None:
+            raise ValueError(f"tree {oid} is unavailable")
+        entry = found[1].get(part)
+        if entry is None or entry[0] != "40000":
+            return None  # absent (or not a directory): no records
+        oid = entry[1]
+    found = reader.tree(oid, deadline)
+    if found is None:
+        raise ValueError(f"tree {oid} is unavailable")
+    return found[0], {
+        name: oid for name, (mode, oid) in found[1].items() if name.endswith(".json") and mode.startswith("100")
+    }
+
+
+def _prepare_reviews(db, now, priority, roots, objects, fresh, fetched, deadline, provisional=False):
     pending = [
         tuple(key)
         for key in priority
@@ -283,7 +552,8 @@ def prepare_reviews(db, now, priority=()):
         )
     ]
     pending = list(dict.fromkeys(pending))[:MAX_PRS]
-    deadline, remaining = time.monotonic() + MAX_SECONDS, MAX_RECORDS
+    remaining = MAX_RECORDS
+    commits = {}
     for repo, number in pending:
         counts = db.execute(
             "SELECT head,count,observed FROM pr_review_counts WHERE repo=? AND number=?", (repo, number)
@@ -306,14 +576,30 @@ def prepare_reviews(db, now, priority=()):
         ):
             db.execute("UPDATE review_archive_checks SET checked=1e99 WHERE repo=? AND number=?", (repo, number))
             continue
-        fingerprints = []
-        for root in roots:
-            try:
-                stat = (root / str(number)).stat()
-                stamp = [stat.st_ino, stat.st_mtime_ns]
-            except FileNotFoundError:
-                stamp = None
-            fingerprints.append([str(root), stamp])
+        fingerprints, listings = [], {}
+        try:
+            for root in roots:
+                if root in objects:
+                    listing = listings[root] = _listing(root, number, objects, commits, deadline)
+                    stamp = ["git", listing[0]] if listing else None
+                else:
+                    try:
+                        stat = (root / str(number)).stat()
+                        stamp = [stat.st_ino, stat.st_mtime_ns]
+                    except FileNotFoundError:
+                        stamp = None
+                fingerprints.append([str(root), stamp])
+        except (OSError, TimeoutError, ValueError) as error:
+            # This PR's records could not be read: its cached records stay, but no longer count as
+            # verified against the newer fetch, and it goes to the back of the queue. An unreadable
+            # object stops only this PR; a failed or slow reader stops the pass.
+            db.execute(
+                "UPDATE review_archive_checks SET checked=?, complete=0 WHERE repo=? AND number=?", (now, repo, number)
+            )
+            db.execute("INSERT OR IGNORE INTO review_archive_checks VALUES (?,?,?,0,'')", (repo, number, now))
+            if isinstance(error, ValueError):
+                continue
+            break
         fingerprint = json.dumps(fingerprints)
         prior = db.execute(
             "SELECT complete,fingerprint,checked FROM review_archive_checks WHERE repo=? AND number=?", (repo, number)
@@ -332,8 +618,8 @@ def prepare_reviews(db, now, priority=()):
                 or (landed[0] is None and landed[1] == "CLOSED")
             )
         )
-        checked_at = 1e99 if settled else now
-        if prior and prior[0] and prior[1] == fingerprint:
+        checked_at = 1e99 if settled and not provisional else now
+        if prior and prior[0] and prior[1] == fingerprint and not provisional:
             # Archive records are write-if-absent. Unchanged directory entries
             # require no enumeration, per-file stats, or JSON parsing.
             db.execute(
@@ -346,15 +632,24 @@ def prepare_reviews(db, now, priority=()):
             continue
         complete, found = True, set()
         for root in roots:
-            for path in sorted((root / str(number)).glob("*.json")):
+            if root in objects:
+                listing = listings.get(root)
+                paths = [root / str(number) / name for name in sorted(listing[1])] if listing else []
+            else:
+                paths = sorted((root / str(number)).glob("*.json"))
+            for path in paths:
                 if time.monotonic() >= deadline:
                     complete = False
                     break
                 key = str(path)
                 found.add(key)
                 try:
-                    stat = path.stat()
-                    stamp = json.dumps([stat.st_ino, stat.st_size, stat.st_mtime_ns])
+                    if root in objects:
+                        oid = listings[root][1][path.name]
+                        stamp = json.dumps(["git", oid])
+                    else:
+                        stat = path.stat()
+                        stamp = json.dumps([stat.st_ino, stat.st_size, stat.st_mtime_ns])
                     previous = db.execute(
                         "SELECT signature FROM review_archive_records WHERE path=? AND repo=? AND number=?",
                         (key, repo, number),
@@ -365,7 +660,8 @@ def prepare_reviews(db, now, priority=()):
                         complete = False
                         break
                     remaining -= 1
-                    row = round_work(read_record(path), repo, number)
+                    record = read_record(path) if root not in objects else read_blob(objects[root], oid, deadline)
+                    row = round_work(record, repo, number)
                     db.execute(
                         "INSERT OR REPLACE INTO review_archive_records VALUES (?,?,?,?,?)",
                         (key, stamp, repo, number, json.dumps(row)),
@@ -374,6 +670,8 @@ def prepare_reviews(db, now, priority=()):
                     complete = False
             if not complete:
                 break
+        if provisional:
+            complete = False  # A clone is mid-sync: what was read is kept, never verified or pruned.
         if complete:
             # A locally removed/corrected archive record must not survive in a
             # derived count. Never delete on an interrupted/incomplete scan.
@@ -384,7 +682,7 @@ def prepare_reviews(db, now, priority=()):
                 and not any(
                     Path(r[0]).is_relative_to(root)
                     for root in roots
-                    if not snapshots or root != max(snapshots)[1] / "records" / "rounds"
+                    if fresh is None or root != fresh / "records" / "rounds"
                 )
             ]
             db.executemany(
