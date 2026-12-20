@@ -45,7 +45,11 @@ instruction about a Bors integration failure asks for it (then push the merge on
 even if it needed no further edit). The rebase stage owns conflicts with main,
 and the queue rebases the bump onto main when it lands. Every push cancels the PR's running CI,
 and a full build against a new Mathlib takes hours, so push only commits that repair a failure you
-reproduced (or the empty re-trigger commit above). Outside those two cases, a merge of main is
+reproduced (or the empty re-trigger commit above). One more case needs a merge: when `bump-guard`
+or `config-attestation` fails because `lakefile.toml` or `lakefile.lean` differs from base or from
+the PR merge base, main changed its Lake configuration under the bump. Then `git merge origin/main`,
+keep the bump's `lake-manifest.json` and `lean-toolchain`, take main's lakefiles exactly, and push
+the merge. Never restore the branch's older lakefile. Outside those cases, a merge of main is
 not a repair: it restarts CI
 and pulls in hundreds of modules this session then has to rebuild.
 

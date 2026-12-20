@@ -15,7 +15,8 @@ access reaches only this one narrow update (docs/queue/bump-push.md):
   `MAX_FETCH_BYTES`, is exactly `tip`, `expected` is its ancestor (a
   fast-forward, never a rewrite), and it adds at most `MAX_NEW_COMMITS` commits;
 * the new tree changes only `TauCeti/` (no symlinks or submodules there), keeps the pins of
-  `expected`, and leaves every other path, `.github/` included, as on `expected` or current main;
+  `expected`, leaves the Lake configuration as on `expected` or on the merge base of `tip` and
+  current main, and every other path, `.github/` included, as on `expected` or current main;
 * the PR is read again right before the push, and the push itself is `fast_forward_leased`: descent and the live ref are checked again and the push
   carries the expected old value, so it can only advance the exact head the worker started from.
 
@@ -44,7 +45,12 @@ BUMP_PREFIX = "bump-mathlib/"
 BUMP_AUTHORS = frozenset({"tauceti-review-bot[bot]"})
 PAUSE_LABELS = frozenset({"keep", "hold", "wip", "human", "on-hold", "do-not-close", "bors-staging"})
 # The bot's pins are the point of a bump PR: a repair must keep them exactly as the branch has them.
-PINNED = frozenset({"lake-manifest.json", "lean-toolchain", "lakefile.toml", "lakefile.lean"})
+PINNED = frozenset({"lake-manifest.json", "lean-toolchain"})
+# The Lake configuration is not a pin: the bump never changes it, and CI (bump-guard and the config
+# attestation) refuses a lakefile that differs from main or from the PR's merge base, so merging main
+# must bring main's version along. A changed lakefile must be the one at the merge base of the new
+# tip and main: what a merge of main brings, and not a copy of main's file without its history.
+LAKE_CONFIG = frozenset({"lakefile.toml", "lakefile.lean"})
 REPAIRABLE = "TauCeti/"
 MAX_NEW_COMMITS = 200
 MAX_FETCH_BYTES = 256 << 20  # the largest pack accepted from a caller's fork
@@ -305,6 +311,7 @@ class BumpPushService:
 
     def _check_tree(self, repo: str, expected: str, tip: str, main: str) -> None:
         before, after, upstream = self._entries(repo, expected), self._entries(repo, tip), self._entries(repo, main)
+        merged = None
         problems = []
         for path in sorted(set(before) | set(after)):
             new = after.get(path)
@@ -315,6 +322,11 @@ class BumpPushService:
                     problems.append(f"{path}: only regular files may be added under {REPAIRABLE}")
             elif path in PINNED:
                 problems.append(f"{path}: the bump's pins must stay as the branch has them")
+            elif path in LAKE_CONFIG:
+                if merged is None:
+                    merged = self._entries(repo, chain.git(repo, "merge-base", tip, main).strip())
+                if new != merged.get(path):
+                    problems.append(f"{path}: the Lake configuration must match the branch or merged main")
             elif new != upstream.get(path):
                 problems.append(f"{path}: outside {REPAIRABLE}, a file must match the branch or current main")
         if problems:

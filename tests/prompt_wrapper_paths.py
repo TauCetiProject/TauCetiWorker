@@ -211,6 +211,16 @@ def main():
         "automatic bump appendix: overrides the cache-miss merge",
         "Do not merge or rebase origin/main into this branch" in work_units_source,
     )
+    # Main changing its lakefile under an open bump fails bump-guard and the config attestation
+    # until the bump merges main and takes main's lakefile (TauCeti PR 63449, Dec 2026).
+    check(
+        "bump.md: merges main when main changed the Lake configuration",
+        "take main's lakefiles exactly" in (PROMPTS / "bump.md").read_text(),
+    )
+    check(
+        "automatic bump appendix: merges main when main changed the Lake configuration",
+        "take main's lakefiles exactly" in work_units_source,
+    )
 
     # 5) Substituted VALUES are not templates and are not validated. `__CLAIMED__` carries text
     # copied from other contributors' intention issues, which is untrusted and documented as
