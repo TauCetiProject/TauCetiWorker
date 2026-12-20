@@ -1188,15 +1188,22 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     destination = os.environ.get("TAUCETI_NEW_PR_FORGE", "github")
     if want(opts.only, "roadmap") and not getattr(opts, "prs", ()) and destination == selected_source:
         if sv.roadmap_backpressure:
+            # An unknown count on some forge also holds authoring; say so rather than compare the
+            # known part with the limit, unless that part already reaches it.
+            def at_limit():
+                return sv.n_mine_open >= sv.max_open_prs
+
             if focused_round:
-                log("Fleet roadmap focus: account authoring limit reached; selecting global maintenance")
+                reason = "account authoring limit reached" if at_limit() else "open PR count incomplete"
+                log(f"Fleet roadmap focus: {reason}; selecting global maintenance")
                 return run_round(w, opts, use_fleet_focus=False)
             if claim_collision or w.selection_changed:
-                raise ClaimCollision("authoring paused at the PR limit; available maintenance is claimed by peers")
-            raise NoProgress(
-                f"roadmap: {sv.n_mine_open} open PRs in selected scope "
-                f"(>= {sv.max_open_prs}) — backpressure, not authoring"
-            )
+                reason = "at the PR limit" if at_limit() else "while the open PR count is incomplete"
+                raise ClaimCollision(f"authoring paused {reason}; available maintenance is claimed by peers")
+            from .account_pressure import authoring_wait
+
+            complete = getattr(sv, "open_count_complete", True)
+            raise NoProgress(authoring_wait(sv.n_mine_open, sv.max_open_prs, complete=complete))
         if global_pick:
             log("No available maintenance or reviews; proceeding to roadmap authoring")
             if scope in (None, "auto") and not opts.dry_run and roadmap_targets() is None and goal() is None:
@@ -2266,7 +2273,11 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
         # before the new scoreboard lands skips it (cross-fleet dedup). The engine auto-detects the
         # contest from the thread reply (no extra flag); a contest-only round is recorded as a reply
         # round, so it does not consume the review-round budget.
-        if reaction_claim and not w.gh.add_reaction(c.contest_reply_id):
+        claimed = w.gh.add_reaction(c.contest_reply_id) if reaction_claim else True
+        if claimed is None:
+            log(f"  review #{pr}: a peer on this host claimed this contest — selecting other work")
+            return None
+        if not claimed:
             log(f"  review #{pr}: contest claim (👀) failed to post — a peer may double-review")
         log(f"  review #{pr}: author contest on {c.contest} @ {head[:12]}, reviewers={reviewers}")
     else:

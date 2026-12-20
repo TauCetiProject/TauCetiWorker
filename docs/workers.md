@@ -32,7 +32,10 @@ account's existing manager. Its `TAUCETI_FLEET_ADMISSION_FILE` names a private,
 controller-owned version-1 JSON policy with `expires_at` and an allowed `workers`
 list. The controller refreshes it while running. Missing, malformed, expired, or
 clock-inconsistent policies prevent new rounds and paid Claude API admissions;
-an already-started agent session runs to completion. Workers report
+an already-started agent session runs to completion. A review round is checked
+before its engine starts; its engine builds nothing and its reviewers have no
+shell, so its paid Claude API calls are admitted without a further fleet check
+(funding checks still apply to each call). Workers report
 `waiting-capacity` while draining instead of being terminated. Workers without
 the environment variable behave as before.
 
@@ -375,6 +378,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | `roadmap_extra_identities` | string list | `[]` | Extra GitHub logins whose claimed intentions count as this worker's own |
 | `extra_roadmap_prompt` | string | unset | Operator guidance rendered into the roadmap prompt, steering target choice within the designated roadmap. Not blank, at most 4096 characters; other phases ignore it |
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
+| `reactions` | bool | `true` | Whether a contest re-review is claimed with a 👀 on GitHub as well as in the shared GitHub state directory; `false` keeps the claim only in that directory (`--no-reactions`); no effect on a Forgejo source, which coordinates with Git leases |
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
 | `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, or Kiro. Requires an explicit `agent` |
@@ -529,12 +533,21 @@ Most preparations have nothing to expand, yet each ran `lake cache get` twice (t
 main) at about a minute of CPU each, only to rewrite mappings the host already had. A fetch's
 effect is fixed by the revision map it picks, the archives that map names and the mapping form
 Lake writes for a row. So when the map Lake would pick is already in the round's download
-directory (with `--rev`, that revision; without, HEAD, since Lake asks the service about any
-unmapped commit first), every archive it names was seeded there, every local-path dependency
+directory (with `--rev`, that revision; without, the first commit on `git rev-list HEAD -n
+<max-revs>` with a map there), every archive it names was seeded there, every local-path dependency
 exists, and a real fetch for the same workspace configuration (lakefile, `lake-manifest.json`,
 `lean-toolchain`, `.lake/package-overrides.json`, Lake executable, `ELAN_TOOLCHAIN`, Lake
 configuration and command shape) recorded its mapping form under the pool's
 `fetch-reuse/` in the last 12 hours, preparation answers the fetch itself and Lake does not run.
+Without `--rev`, Lake asks the service about each commit above that first map, so a fix branch,
+whose own commits CI has usually not published, would always run Lake. Preparation instead asks
+the service the same question, last and only once everything local qualifies: the same `curl`
+command Lake runs, in the checkout with the fetch's environment, at the revision-map URL Lake
+logged for this configuration (kept in the record, and used only while its toolchain scope names
+the toolchain elan selects for the checkout). Only when each of those commits (at most 32, within
+60 seconds in all) gets a 404, which Lake reads as "no map", is the walk answered from the nearest
+mapped ancestor. Any other answer, including a published map or an error, runs Lake. These
+answers are not remembered between rounds.
 Anything else, including any error, runs Lake as before, and a real fetch re-records. Answered
 mappings enter the manifest exactly as Lake's would; a later real fetch in the same round still
 writes after them. The receipt counts `fetch_reused`; `TAUCETI_CACHE_FETCH_REUSE=0` turns it off.
@@ -839,8 +852,9 @@ entry with `enabled = true`.
 | `--stream` | `stream` |
 | `--isolate-home` | `isolate_home`; useful when the id is `default` |
 
-`add` cannot set `roadmap_extra_identities`, `respect_claims`, or `restart`, and
-always writes `enabled = true`. Use `workers edit` for those.
+`add` cannot set `roadmap_extra_identities`, `respect_claims`, `reactions`,
+or `restart`, and always writes `enabled = true`. Use `workers edit` for
+those.
 
 ## Actions
 

@@ -414,9 +414,15 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    `cache_attempts` and `cache_skipped`. The build is expected to fail on the failing modules;
    artifacts are unavailable only when no tried revision has a published mapping, a fetch fails or the
    build does not complete. Unavailable artifacts release a
-   repair task (`artifacts_unavailable`; its agent never runs cold), while a rebase conflict, whose
+   repair task (`artifacts_unavailable`), while a rebase conflict, whose
    rebase needs no build, runs its agent without warm artifacts and leaves the validation build to run
-   cold or to the service's CI. When the workers' repair namespace is configured, the fetches start
+   cold or to the service's CI. A chain that changes `lean-toolchain` (a Lean or Mathlib bump) is never
+   warm, since Lake scopes each published mapping by the checkout's toolchain: its repair (without
+   known audit/lint findings) runs the agent cold, and its preparation, when Mathlib's own cache was
+   fetched, runs the streaming build cold and then goes on as a warm preparation in the tree that
+   build made (`built_cold`). A cold preparation whose build hits `--build-timeout` without an error
+   is released as `agent_failed`, so the controller settles it as failed rather than offering the
+   same hours of building again. When the workers' repair namespace is configured, the fetches start
    there (`lake cache get --service tauceti-repair`) for the task's `tip`, `onto` and `base` before
    any public revision; `cache_service` records which service the restored mapping came from.
    Checkpoint `artifacts_ready`.

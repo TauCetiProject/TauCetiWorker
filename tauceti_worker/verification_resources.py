@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -49,10 +50,20 @@ def clear_wait():
             Path(path).unlink(missing_ok=True)
 
 
+SUMMARY = re.compile(r"^(?:scope: |local-axioms: checked |local-checks: )")
+
+
 def verify_shared(args):
-    """Stream the unchanged shared checks, recording resource failure before an agent can retry it."""
+    """Stream the unchanged shared checks, recording resource failure before an agent can retry it.
+
+    Agents usually pipe this through `tail`, which hides both the exit status and the `scope:` and
+    `local-axioms:` lines the prompts ask them to quote: those print early and the lint phases push
+    them out of the tail. Most rounds then ran the whole verification a second time just to see
+    them. So the full output also goes to a log file, and the last lines repeat the summary, the
+    exit status and the log's path."""
     if reason := wait_reason():
         print(f"Verification deferred: {reason}; preserve work for the next round.", flush=True)
+        print("local-checks: exit 75 (deferred; do not retry this round)", flush=True)
         return 75
     defaults(os.environ)
     command = [
@@ -61,15 +72,27 @@ def verify_shared(args):
         "import sys; from tauceti_tools.templates import run_script; raise SystemExit(run_script('local_checks.py', sys.argv[1:]))",
         *args,
     ]
-    with subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1
-    ) as child:
+    descriptor, log_path = tempfile.mkstemp(prefix="tauceti-local-checks-", suffix=".log")
+    summary = []
+    with (
+        os.fdopen(descriptor, "w", errors="replace") as log,
+        subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1
+        ) as child,
+    ):
         for line in child.stdout:
             print(line, end="", flush=True)
+            log.write(line)
+            if SUMMARY.match(line):
+                summary.append(line.rstrip("\n"))
             if RESOURCE_ERROR.search(line):
                 record_wait("build tool could not create threads; host resource exhaustion")
         rc = child.wait()
     if rc == 0:
         clear_wait()
-        return 0
-    return 75 if wait_reason() else rc
+    elif wait_reason():
+        rc = 75
+    outcome = "passed" if rc == 0 else "deferred; do not retry this round" if rc == 75 else "failed"
+    print("--- local-checks summary ---", *summary, sep="\n", flush=True)
+    print(f"local-checks: exit {rc} ({outcome}); full output: {log_path}", flush=True)
+    return rc
