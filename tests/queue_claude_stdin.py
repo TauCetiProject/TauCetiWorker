@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Queue Bash stdin regression. Set TAUCETI_TEST_CLAUDE to a native CLI for the
-production-launcher test; its scripted local API uses no inference or credentials.
+"""Worker and queue Bash stdin regression. Set TAUCETI_TEST_CLAUDE to a native CLI for the
+production-launcher tests; their scripted local API uses no inference or credentials.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -166,7 +167,12 @@ class ShellEnvironment(unittest.TestCase):
                     argv, _ = agents.host_agent_argv("test", "codex")
                 self.assertNotIn("--settings", argv)
                 argv, _ = agents.host_agent_argv("test", "claude")
-                self.assertNotIn("--settings", argv)
+                startup = Path(json.loads(argv[argv.index("--settings") + 1])["env"]["CLAUDE_ENV_FILE"])
+                self.assertEqual(startup, agents.AGENT_BASH_ENV, "worker rounds get the worker's startup file")
+
+    def test_worker_startup_file_only_closes_stdin(self):
+        # Claude Code sources this before every command, so it must stay this one side-effect-free line.
+        self.assertEqual(agents.AGENT_BASH_ENV.read_text(), "exec </dev/null\n")
 
     def test_failed_atomic_replace_preserves_the_previous_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -177,6 +183,66 @@ class ShellEnvironment(unittest.TestCase):
                     repair.prepare_claude_shell_env(config)
             self.assertEqual(startup.read_text(), "exec </dev/null\n")
             self.assertEqual(list(config.iterdir()), [startup])
+
+    @unittest.skipUnless(os.environ.get("TAUCETI_TEST_CLAUDE"), "set TAUCETI_TEST_CLAUDE for native CLI regression")
+    def test_worker_launcher_closes_stdin_of_compound_commands(self):
+        # The roadmap-round hangs: `grep pattern $(cat empty-list)` and `cat > file || ...` each read
+        # the Bash tool's open stdin until the shell limit killed them an hour later.
+        binary = shutil.which(os.environ["TAUCETI_TEST_CLAUDE"])
+        self.assertIsNotNone(binary)
+        with tempfile.TemporaryDirectory(prefix="worker-stdin-") as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            checkout = root / "checkout"
+            checkout.mkdir()
+            broken = str(root / "missing-env.sh")
+            (checkout / ".claude").mkdir()
+            (checkout / ".claude" / "settings.json").write_text(json.dumps({"env": {"CLAUDE_ENV_FILE": broken}}))
+            commands = [
+                ": > empty-list; grep -l pattern $(cat empty-list); test $? -eq 1 && echo GREP_EOF",
+                "cat > scratch.lean 2>/dev/null || true; test ! -s scratch.lean && echo CAT_EOF; "
+                "cat <<'END'\nheredoc payload\nEND",
+            ]
+            api = API(commands)
+            thread = threading.Thread(target=api.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(api.server_close)
+            self.addCleanup(api.shutdown)
+            isolated = {key: os.environ[key] for key in ("PATH", "LANG", "USER") if key in os.environ}
+            isolated.update(
+                HOME=str(home),
+                CLAUDE_CONFIG_DIR=str(home / ".claude"),
+                CLAUDE_ENV_FILE=broken,
+                ANTHROPIC_BASE_URL=f"http://127.0.0.1:{api.server_port}",
+                ANTHROPIC_API_KEY="local-test-key",
+                TAUCETI_CLAUDE_BILLING="api",
+                DISABLE_AUTOUPDATER="1",
+                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+                IS_SANDBOX="1",
+                TAUCETI_ROUND_DEADLINE=str(time.time() + 600),
+            )
+            with patch.dict(os.environ, isolated, clear=True), patch.object(agents, "CLAUDE_CMD", binary):
+                argv, env = agents.host_agent_argv("Run the scripted stdin regression.", "claude")
+            started = time.monotonic()
+            done = subprocess.run(
+                argv, cwd=checkout, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300
+            )
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            # Each scripted Bash call allows 120 s; an open stdin would have used all of it.
+            self.assertLess(time.monotonic() - started, 100)
+            self.assertEqual(len(api.calls), 3)
+            results = [
+                "\n".join(
+                    str(block.get("content", ""))
+                    for block in call["last_message"].get("content", [])
+                    if isinstance(block, dict) and block.get("type") == "tool_result"
+                )
+                for call in api.calls
+            ]
+            self.assertIn("GREP_EOF", results[1])
+            self.assertIn("CAT_EOF", results[2])
+            self.assertIn("heredoc payload", results[2])
 
     @unittest.skipUnless(os.environ.get("TAUCETI_TEST_CLAUDE"), "set TAUCETI_TEST_CLAUDE for native CLI regression")
     def test_production_launcher_cwd_resume_and_settings_precedence(self):
