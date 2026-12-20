@@ -1657,9 +1657,10 @@ def toolchain_changed(worktree: Path, base: str, tip: str) -> bool:
 
 def cold_toolchain_build(task: Task, artifacts: dict) -> bool:
     """Whether a toolchain change's task may run cold (``toolchain_changed``): a preparation builds the
-    whole batch, so only on Mathlib's own cache. Without it the stream would compile Mathlib and run
-    into the time limit; such a preparation is released as before."""
-    return task.kind != "prepare" or (artifacts.get("mathlib_cache") or {}).get("rc", 0) == 0
+    whole batch, so only on Mathlib's own cache, fetched for the new toolchain. Without it (a failed
+    fetch, or seed packages made for another toolchain) the stream would compile Mathlib or build on
+    the wrong one; such a preparation is released as before."""
+    return task.kind != "prepare" or (artifacts.get("mathlib_cache") or {}).get("rc") == 0
 
 
 def warm_tree(worktree: Path, task: Task, parked_at: str | None, start_tip: str) -> bool:
@@ -3745,16 +3746,13 @@ def _run_task(
             )
         # Decision 395 B: green whole-library builds feed the module-time history, and a prepare judges its
         # members' new and changed modules after a green build, measuring the suspects alone. Only where the
-        # worker verifies what it submits (its audits on, artifacts warm): a removal is always rebuilt.
+        # worker verifies what it submits (its audits on): a removal is always rebuilt. A cold preparation
+        # judges too, since its streaming build compiles the batch before anything is judged.
         module_limit = module_times.Tracker(
             cfg.clone,
             task.validation_base,
             module_times.Limits.from_extra(task.extra),
-            judging=(
-                task.kind == "prepare"
-                and cfg.worker_audits
-                and not (outcome.get("artifacts") or state.record.get("artifacts") or {}).get("cold")
-            ),
+            judging=task.kind == "prepare" and cfg.worker_audits,
             timer=lambda module, timeout: module_times.time_alone(
                 worktree, env_lake, tuple(cfg.lake), module, timeout, logdir / "module-alone.log", cancel
             ),
@@ -3822,6 +3820,13 @@ def _run_task(
             if not stream.wait_for_agent(cancel):
                 return cancelled("cancelled while the build streamed")
             outcome["stream_build"] = stream.summary()
+            if artifact_record.get("cold"):
+                # A source-lint finding wakes the agent before Lake has reported anything; a cold build may
+                # still run out of time without a compiler error, so wait for one or for the build's end.
+                while not stream.finished.wait(0.5) and not stream.errors:
+                    if cancel.is_set():
+                        return cancelled("cancelled while the cold build streamed")
+                outcome["stream_build"] = stream.summary()
             if artifact_record.get("cold") and stream.timed_out and not stream.errors:
                 # A cold build that ran out of time found nothing to repair, and another claim would only
                 # spend the same hours: the preparation fails, so the controller does not offer it again
