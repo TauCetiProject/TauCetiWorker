@@ -573,7 +573,7 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      and memory allows (at least 32 GiB available and every enclosing cgroup's `full` memory
      pressure under 10% over a minute), less what the others' reservations take beyond the budget,
      never below the cap. Any other task, while a critical lease holds more than the cap (or has
-     not built yet), gets half of what that leaves of the budget, no more than the budget has left,
+     not built yet, or may still widen, below), gets half of what that leaves of the budget, no more than the budget has left,
      at least 4 and at most the cap: 32 + 8 + 8 with the defaults, and its lookahead budget shrinks
      in proportion and to what the others' reservations leave (with the defaults 4 helpers at 1 job
      beside a boost alone). A worker that was already building at 16
@@ -585,6 +585,19 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      lookahead plan whose reservation cannot be written gets one helper at one job. Boosting off, a
      fallback or unreadable memory stop new boosts only: another task still narrows beside a boost
      whose compilers may be running.
+   - A critical preparation's build refused its boost starts widenable instead: its Lake pool is
+     `critical_lean_jobs` behind a slot `limit` at the cap, and its lease says `widen`, so the others'
+     new builds take the share beside a boost while it runs at 16. The memory watch (below) raises
+     `limit` to what the others' reservations leave, within the pool, as soon as a boost could start
+     (the memory figures above, no `fallback.json`, no other boost), and from then on the build is
+     watched and falls back as a boosted one. Before it widens tight memory only keeps it at the cap.
+     A boost granted narrower than `critical_lean_jobs` (the others' reservations) gets the same
+     pool and widens the same way; the watch samples memory again and rereads the settings under
+     the allocation lock before it widens. A preparation that fell back builds at the cap for the
+     rest of its task. Before this the boost
+     was decided only as each build started, and the others narrowed only beside a boost already
+     held, so a stream build refused at its start stayed at 16 throughout (prepares 2656 to 2666, 21
+     Dec 2026, decision 501 and ref-498).
    - A boosted build's Lake pool is wider, but each of its Lean processes is as today's: the compiler
      wrapper (`scripts/tauceti-lean`) gives it the per-build cap as its thread count and holds one of
      the lease's `slots-<pid>/slot-<n>` flocks while it runs, taking only `n` below the number in
