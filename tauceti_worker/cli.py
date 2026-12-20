@@ -195,6 +195,7 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_ALL_ROADMAPS=1 same as --all-roadmaps
   TAUCETI_EXTRA_ROADMAP_PROMPT   extra guidance for roadmap rounds; default for --extra-roadmap-prompt
   TAUCETI_ROADMAP_TARGETS        operator target list for roadmap rounds; default for --roadmap-targets
+  TAUCETI_ROADMAP_TARGETS_FALLBACK=1   same as --roadmap-targets-fallback
   TAUCETI_GOAL / TAUCETI_GOAL_ONLY   defaults for --goal and --goal-only
   TAUCETI_ROADMAP_LISTS_REF      roadmap branch to read instead of the default branch (fresher generated lists)
   TAUCETI_PR             comma-separated PR numbers; default for --pr
@@ -396,6 +397,16 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "item whose needs have landed, claims it, and hands it to the agent; with nothing eligible it "
         "authors nothing. --roadmap-only and --roadmap-skip narrow the areas it draws from. The file "
         "is re-read each round. Empty string = no list. Overrides $TAUCETI_ROADMAP_TARGETS for this run",
+    )
+    p.add_argument(
+        "--roadmap-targets-fallback",
+        dest="roadmap_targets_fallback",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="with --roadmap-targets: a roadmap round the list offers nothing (every open item done, in "
+        "flight, claimed or waiting on its needs) authors as a worker without a list would, under "
+        "--max-open-prs; the next round asks the list again. A list or pull requests that cannot be "
+        "read still author nothing. Overrides $TAUCETI_ROADMAP_TARGETS_FALLBACK for this run",
     )
     p.add_argument(
         "--goal",
@@ -1128,6 +1139,7 @@ def main(argv: list[str] | None = None) -> int:
                     "activity": 1,
                     "roadmap_focus": 1,
                     "roadmap_targets": 1,
+                    "roadmap_targets_fallback": 1,
                     "goal": 1,
                     "targets_inspect": 1,
                     "self_tested": 1,
@@ -1551,6 +1563,8 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         from .targets import load_targets
 
         load_targets(roadmap_targets())
+    if getattr(args, "roadmap_targets_fallback", None) is not None:
+        os.environ["TAUCETI_ROADMAP_TARGETS_FALLBACK"] = "1" if args.roadmap_targets_fallback else "0"
     if getattr(args, "goal", None) is not None:
         os.environ["TAUCETI_GOAL"] = args.goal.strip()
     if getattr(args, "goal_only", None) is not None:

@@ -65,6 +65,7 @@ _WORKER_KEYS = {
     "roadmap_skip",
     "all_roadmaps",
     "roadmap_targets",
+    "roadmap_targets_fallback",
     "goal",
     "goal_only",
     "roadmap_extra_identities",
@@ -373,6 +374,7 @@ class WorkerSpec:
     # None leaves TAUCETI_ALL_ROADMAPS as the runner inherits it; False and True override it.
     all_roadmaps: bool | None = None
     roadmap_targets: str | None = None
+    roadmap_targets_fallback: bool = False
     goal: str | None = None
     goal_only: bool = False
     roadmap_extra_identities: tuple[str, ...] = ()
@@ -459,6 +461,9 @@ class WorkerSpec:
             if raw.get("all_roadmaps") is None
             else _boolean(raw["all_roadmaps"], f"workers[{index}].all_roadmaps"),
             roadmap_targets=_roadmap_targets(raw.get("roadmap_targets"), f"workers[{index}].roadmap_targets"),
+            roadmap_targets_fallback=_boolean(
+                raw.get("roadmap_targets_fallback", False), f"workers[{index}].roadmap_targets_fallback"
+            ),
             goal=_goal(raw.get("goal"), f"workers[{index}].goal"),
             goal_only=_boolean(raw.get("goal_only", False), f"workers[{index}].goal_only"),
             roadmap_extra_identities=_strings(
@@ -563,6 +568,8 @@ class WorkerSpec:
             value["roadmap_only"] = self.roadmap_only
         if self.roadmap_skip:
             value["roadmap_skip"] = list(self.roadmap_skip)
+        if self.roadmap_targets_fallback:
+            value["roadmap_targets_fallback"] = True
         if self.all_roadmaps is not None:
             value["all_roadmaps"] = self.all_roadmaps
         if self.roadmap_extra_identities:
@@ -669,6 +676,8 @@ class WorkerSpec:
         ):
             if field is not None:
                 argv += [flag, field]
+        if self.roadmap_targets_fallback:
+            argv.append("--roadmap-targets-fallback")
         if self.goal is not None:
             argv.append("--goal-only" if self.goal_only else "--no-goal-only")
         if self.self_tested:
@@ -1318,6 +1327,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     "review_first": 1,
                     "graceful_restart": 1,
                     "roadmap_targets": 1,
+                    "roadmap_targets_fallback": 1,
                     "goal": 1,
                     "targets_inspect": 1,
                 }
@@ -1857,6 +1867,8 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
             roadmap_values.append("skip: " + ", ".join(map(str, skips)))
         if spec.get("roadmap_targets"):
             roadmap_values.append("targets: " + str(spec["roadmap_targets"]))
+            if spec.get("roadmap_targets_fallback"):
+                roadmap_values.append("open work when the list offers none")
         if spec.get("goal"):
             roadmap_values.append("goal: " + str(spec["goal"]) + (" (only)" if spec.get("goal_only") else ""))
         identities = spec.get("roadmap_extra_identities")
@@ -2091,6 +2103,7 @@ def add_dashboard_worker(
     github_account: str | None = None,
     extra_roadmap_prompt: str | None = None,
     roadmap_targets: str | None = None,
+    roadmap_targets_fallback: bool = False,
     goal: str | None = None,
     goal_only: bool = False,
 ) -> WorkerSpec:
@@ -2113,6 +2126,7 @@ def add_dashboard_worker(
             roadmap_targets=_roadmap_targets(
                 str(Path(roadmap_targets).expanduser().resolve()) if roadmap_targets else None, "roadmap_targets"
             ),
+            roadmap_targets_fallback=roadmap_targets_fallback,
             goal=_goal(goal, "goal"),
             goal_only=goal_only and bool(goal),
         )
@@ -2663,6 +2677,11 @@ def add_workers_parser(subparsers) -> None:
         "ones, whatever $TAUCETI_ALL_ROADMAPS the runner inherits; neither: as it inherits)",
     )
     add.add_argument("--roadmap-targets", metavar="FILE", help="operator target list that roadmap rounds author from")
+    add.add_argument(
+        "--roadmap-targets-fallback",
+        action="store_true",
+        help="author open work in a roadmap round the target list offers nothing",
+    )
     add.add_argument("--goal", metavar="NAME", help="goal of the roadmap repository that roadmap rounds author from")
     add.add_argument(
         "--goal-only", action="store_true", help="with --goal, author nothing when no goal item is eligible"
@@ -2768,6 +2787,7 @@ def cmd_workers(args) -> int:
                     "roadmap_targets": str(Path(args.roadmap_targets).expanduser().resolve())
                     if args.roadmap_targets
                     else None,
+                    "roadmap_targets_fallback": args.roadmap_targets_fallback,
                     "goal": args.goal,
                     "goal_only": args.goal_only,
                     "stream": args.stream,
