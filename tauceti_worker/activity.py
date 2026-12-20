@@ -31,6 +31,7 @@ from . import (
     activity_git,
     activity_summary,
     github_state,
+    round_phases,
 )
 from .constants import WORK_TASKS
 from .runtime_status import atomic_json, read_json
@@ -86,6 +87,15 @@ def process_identity(pid):
         return None
 
 
+def _preparation_timeout(exc):
+    """A BuildCacheUnavailable whose preparation command timed out, and nothing else."""
+    if getattr(exc, "timed_out", False) is not True:
+        return False
+    from .agents import BuildCacheUnavailable
+
+    return isinstance(exc, BuildCacheUnavailable)
+
+
 class Round:
     def __init__(self, worker):
         global _round
@@ -98,6 +108,13 @@ class Round:
         self.selections = 0
         os.environ["TAUCETI_ACTIVITY_ROUND_ID"] = self.id
         self.started_at = time.time()
+        self.selected_at = None
+        # Every process of the round adds its measured phases here (round_phases).
+        self.phases = root() / "phases" / (self.id + ".jsonl")
+        with contextlib.suppress(OSError):
+            root().mkdir(parents=True, exist_ok=True, mode=0o700)  # mode applies to the leaf only
+            self.phases.parent.mkdir(exist_ok=True, mode=0o700)
+        os.environ[round_phases.ENV] = str(self.phases)
         self.deadline = float(os.environ.get("TAUCETI_ROUND_DEADLINE", "inf"))
         _round = self
         emit(
@@ -113,6 +130,7 @@ class Round:
     def select(self, kind):
         self.kind = kind
         self.observation = None
+        self.selected_at = time.time()
         # A round that finds nothing to do in one stage selects another, for
         # example a review that a peer owns followed by roadmap authoring. Each
         # selection is its own receipt so the live kind follows the latest one.
@@ -136,11 +154,15 @@ class Round:
         self.done = True
         if os.environ.get("TAUCETI_ACTIVITY_ROUND_ID") == self.id:
             os.environ.pop("TAUCETI_ACTIVITY_ROUND_ID", None)
+        if os.environ.get(round_phases.ENV) == str(self.phases):
+            os.environ.pop(round_phases.ENV, None)
         code = getattr(exc, "code", None) if exc is not None else self.rc
         if exc is not None and code is None:
-            # NoProgress is intentionally separate from execution failures.
+            # NoProgress is intentionally separate from execution failures. A pre-agent preparation
+            # command that timed out (BuildCacheUnavailable.timed_out, for example shared Mathlib's
+            # `lake env lean --version`) is a deferral: no agent ran, so it is no progress.
             outcome = {"NoProgress": "no-progress", "NoEligibleTarget": "no-eligible-target"}.get(
-                type(exc).__name__, "failed"
+                type(exc).__name__, "no-progress" if _preparation_timeout(exc) else "failed"
             )
         else:
             outcome = (
@@ -175,6 +197,7 @@ class Round:
             failure = getattr(exc, "failure", None) or {}
             dependency = {k: failure[k] for k in ("dependency", "reason") if failure.get(k)}
             emit("round_waited", key=self.id + ":wait", round_id=self.id, worker=self.worker, **dependency)
+            self._report_phases("waiting")
             if _round is self:
                 _round = None
             return
@@ -186,8 +209,31 @@ class Round:
             round_type=self.kind,
             outcome=self.observation if outcome == "completed" and self.observation else outcome,
         )
+        self._report_phases(self.observation if outcome == "completed" and self.observation else outcome)
         if _round is self:
             _round = None
+
+    def _report_phases(self, outcome):
+        """One phase record per round, waits included (ref-441: phase times lived only in console logs).
+
+        Kind and outcome stay in the receipt for readers of the journal; the database keeps them only
+        in `rounds`, where later publication evidence can still change the outcome."""
+        try:
+            phases = round_phases.collect(self.phases)
+            emit(
+                "phase_report",
+                key=self.id + ":phases",
+                round_id=self.id,
+                worker=self.worker,
+                round_type=self.kind,
+                outcome=outcome,
+                wall_seconds=round(time.time() - self.started_at, 3),
+                selection_seconds=round(self.selected_at - self.started_at, 3) if self.selected_at else None,
+                phases=phases["seconds"],
+                phase_counts=phases["counts"],
+            )
+        except Exception:
+            pass  # Instrumentation must not change how a round ends.
 
 
 def select(kind):
@@ -250,6 +296,8 @@ def _connect():
       CREATE TABLE IF NOT EXISTS ci_activity(id TEXT PRIMARY KEY,scope TEXT,at REAL,
         conclusion TEXT,wait_seconds REAL,run_seconds REAL);
       CREATE INDEX IF NOT EXISTS ci_activity_scope ON ci_activity(scope,at);
+      CREATE TABLE IF NOT EXISTS round_metrics(round_id TEXT PRIMARY KEY,worker TEXT,scope TEXT,wall REAL,cpu REAL,max_rss INTEGER,selection REAL,cache_preparation REAL,agent REAL,
+        review REAL,verify REAL,forgejo REAL,github REAL,phase_counts TEXT);
     """)
     if db.execute("INSERT OR IGNORE INTO meta VALUES ('contribution_schema','1')").rowcount:
         # Earlier collectors advanced these journals without storing contribution
@@ -368,6 +416,41 @@ def _ingest(db, e):
             )
         elif kind == "round_waited":
             db.execute("UPDATE rounds SET outcome='waiting' WHERE id=?", (rid,))
+    elif kind == "phase_report":
+        phases = e.get("phases") if isinstance(e.get("phases"), dict) else {}
+        values = [_seconds(phases.get(name)) for name in round_phases.PHASES]
+        db.execute(
+            f"""INSERT INTO round_metrics(round_id,worker,scope,wall,selection,
+                  {",".join(round_phases.PHASES)},phase_counts) VALUES (?,?,?,?,?,{",".join("?" * len(values))},?)
+                ON CONFLICT(round_id) DO UPDATE SET worker=excluded.worker,scope=excluded.scope,
+                  wall=excluded.wall,selection=excluded.selection,
+                  {",".join(f"{name}=excluded.{name}" for name in round_phases.PHASES)},
+                  phase_counts=excluded.phase_counts""",
+            (
+                e["round_id"],
+                worker,
+                scope,
+                _seconds(e.get("wall_seconds")),
+                _seconds(e.get("selection_seconds")),
+                *values,
+                json.dumps(e.get("phase_counts") or {}, sort_keys=True),
+            ),
+        )
+    elif kind == "resource_report":
+        # The resource sampler finishes after the round's own receipts; either may arrive first.
+        db.execute(
+            """INSERT INTO round_metrics(round_id,worker,scope,wall,cpu,max_rss) VALUES (?,?,?,?,?,?)
+               ON CONFLICT(round_id) DO UPDATE SET wall=COALESCE(round_metrics.wall,excluded.wall),
+                 cpu=excluded.cpu,max_rss=excluded.max_rss""",
+            (
+                e["round_id"],
+                worker,
+                scope,
+                _seconds(e.get("wall_seconds")),
+                _seconds(e.get("cpu_seconds")),
+                e.get("max_rss_bytes") if type(e.get("max_rss_bytes")) is int else None,
+            ),
+        )
     elif kind == "ci_result":
         db.execute(
             "INSERT OR IGNORE INTO ci_activity VALUES (?,?,?,?,?,?)",
@@ -375,6 +458,10 @@ def _ingest(db, e):
         )
 
     _reconcile_publication(db, e, worker, scope)
+
+
+def _seconds(value):
+    return float(value) if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
 
 
 def _consume(db, errors):
@@ -401,6 +488,11 @@ def _consume(db, errors):
             alive = False
         if not alive:
             db.execute("UPDATE rounds SET outcome='interrupted-unfinished' WHERE id=?", (row["id"],))
+    # Phase journals of rounds killed before they could report them (rounds last at most hours).
+    for path in (root() / "phases").glob("*.jsonl"):
+        with contextlib.suppress(OSError):
+            if path.stat().st_mtime < time.time() - 2 * 86400:
+                path.unlink()
 
 
 def backfill_file(db, path, convert):

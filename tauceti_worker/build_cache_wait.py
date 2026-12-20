@@ -26,7 +26,6 @@ import subprocess
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from .config import log
@@ -123,9 +122,10 @@ def published(rev: str, toolchain: str, *, timeout: float = 5) -> bool:
     """Whether CI has published this revision's map; any error answers False."""
     if not toolchain:
         return False
-    request = urllib.request.Request(revision_url(rev, toolchain), method="HEAD")
+    from . import cache_http
+
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with cache_http.urlopen(revision_url(rev, toolchain), method="HEAD", timeout=timeout) as response:
             return response.status == 200
     except urllib.error.HTTPError as error:
         error.close()

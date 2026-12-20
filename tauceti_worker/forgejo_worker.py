@@ -139,6 +139,7 @@ class ForgejoWorkerSource(ForgejoReadSource):
         import urllib.parse
 
         from .config import SourceUnavailable
+        from .forgejo_reads import LISTING_PAGE_SIZE
         from .github import BORS_MERGED_PREFIX
         from .targets import MARKER_TAG, MergedPRs, body_matches, content_base, search_id, search_phrases
 
@@ -171,7 +172,9 @@ class ForgejoWorkerSource(ForgejoReadSource):
             rows = []
             complete = True
             # Stop at the client's page bound, where `pages` would raise, rather than fail the read.
-            for n, batch in enumerate(self.api.pages(path), 1):
+            # A closed pull listing renders each PR with git work, so it reads short pages.
+            short = {"page_size": LISTING_PAGE_SIZE} if keyword is None else {}
+            for n, batch in enumerate(self.api.pages(path, **short), 1):
                 # The base is checked before counting, so landings on other branches never fill `limit`.
                 rows += [r for r in batch if merged(r) and body_matches(r.get("body") or "", phrases) and on_base(r)]
                 if len(rows) >= limit or n >= self.api.max_pages:
@@ -216,7 +219,7 @@ class ForgejoWorkerSource(ForgejoReadSource):
                     return self.api.request("GET", path)
                 except ForgeError as error:
                     suffix = path.split("/", 3)[-1]
-                    candidate_read = suffix.startswith(("compare/", "git/commits/"))
+                    candidate_read = suffix.startswith(("compare/", "git/commits/", "commits?"))
                     oversized_compare = (
                         suffix.startswith("compare/")
                         and isinstance(error, Incomplete)

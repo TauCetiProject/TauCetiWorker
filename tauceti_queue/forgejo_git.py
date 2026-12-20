@@ -10,7 +10,6 @@ not decide review authority or CI success.
 from __future__ import annotations
 
 import base64
-import copy
 import os
 import re
 import shutil
@@ -19,10 +18,9 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
 
 from tauceti_tools.ci_candidate import RepositoryIdentity
-from tauceti_tools.forge import AmbiguousWrite, ForgeError, Forgejo, Incomplete, RepositoryRef
+from tauceti_tools.forge import AmbiguousWrite, ForgeError, Incomplete, RepositoryRef
 
 from .ci_requests import FrozenRequest
 from .ports import FastForwardResult
@@ -32,19 +30,42 @@ SHA = re.compile(r"[0-9a-f]{40}")
 # Refs per retention push. Forgejo runs its hooks for each new ref inside the request, at about
 # 2 to 4 s per ref when slow, so one push of a 100-member candidate's refs outlived the front
 # proxy (HTTP 504) and was never applied. Each group is atomic; a retry pushes only what is absent.
+# Candidates frozen since decision 391 retain only two refs (candidate and member manifest); the
+# groups still serve requests frozen with one ref per member and the queue's other retained refs.
 RETAIN_PUSH_REFS = 10
 # Candidate retention (`retain_candidate`) pushes past a group whose outcome is unknown. The front proxy
 # cuts a request at 60 s, and on 10 Dec 2026 (Forgejo load about 34 on 8 cores) a ten-ref push took 18 to
 # over 60 s; the cut pushes were applied anyway. Stopping at the first cut pushed one or two groups per
-# dispatch attempt, so a 76-ref candidate took five failed dispatches and 51 minutes. The continuation
-# stops after `RETAIN_PUSH_FAILURES` consecutive unknown outcomes, at a definitive refusal, or once
-# `RETAIN_CONTINUE_SECONDS` have passed since the first failure; the dispatch retry does the rest.
-RETAIN_PUSH_FAILURES = 2
-RETAIN_CONTINUE_SECONDS = 240
+# dispatch attempt, so a 76-ref candidate took five failed dispatches and 51 minutes. Stopping after two
+# consecutive cuts still left 40 to 50 PR candidates (5 or 6 groups) needing three dispatch tries and 16 to 25
+# minutes on 15 Dec 2026, because two cuts in a row are the normal case while the proxy cuts most
+# pushes. So no count of unknown outcomes stops the continuation: it stops at a definitive refusal, a
+# connection that never opened, or once `RETAIN_CONTINUE_SECONDS` have passed since the first failure, which bounds a try against a Forgejo
+# that is truly down whatever the number of groups (a push cut at 60 s fits ten groups in the budget);
+# the dispatch retry pushes whatever is still absent.
+RETAIN_CONTINUE_SECONDS = 600
 # Candidate retention reads the complete target set up to this many times after the pushes, within the
-# same budget. The namespace listing took 25 to over 60 s that day; one cut listing must not discard a
+# same budget. The ref listing took 25 to over 60 s that day; one cut listing must not discard a
 # retention whose pushes all succeeded.
 RETAIN_OBSERVATIONS = 2
+# The kind of failure behind a push whose outcome is unknown, read from Git's stderr. Only these
+# fixed labels reach the journal, never Git's own text, which can quote the repository URL.
+PUSH_CAUSES = (
+    (re.compile(rb"HTTP (\d{3})"), None),
+    (re.compile(rb"timed? ?out", re.I), "timeout"),
+    (re.compile(rb"early EOF|unexpected disconnect|the remote end hung up", re.I), "disconnect"),
+    (re.compile(rb"Could not resolve host|Connection refused|Failed to connect", re.I), "connect failed"),
+)
+
+
+def push_cause(result):
+    """A short fixed label for why a push did not report acceptance: "HTTP 504", "timeout",
+    "disconnect", "connect failed", or "git exit N"."""
+    stderr = result.stderr or b""
+    for pattern, label in PUSH_CAUSES:
+        if match := pattern.search(stderr):
+            return label or "HTTP " + match.group(1).decode("ascii")
+    return f"git exit {result.returncode}"
 
 
 class ForgejoGitSource:
@@ -202,71 +223,42 @@ class ForgejoGitSource:
             return native_retained_ref(ref)
         return ref
 
-    def _listing_client(self):
-        """The API client for a CI request namespace listing, with the Git transport timeout.
-
-        Forgejo answers `git/refs/heads/tauceti-ci/<binding>/<request>` slowly on a repository
-        with many branches: 20 to 46 s on 10 Dec 2026 (about 21,000 branches, Forgejo busy).
-        The client's 30 s default then failed every candidate retention check and stalled the
-        queue head. Only this listing gets the longer timeout; every other request, including
-        those made under the controller lock, keeps the client's own."""
-        client = self.client
-        if isinstance(client, Forgejo) and client.timeout < self.timeout:
-            client = copy.copy(client)
-            client.timeout = self.timeout
-        return client
-
     def ref_sha(self, repo, ref):
         ref = self._ref(ref if ref.startswith("refs/") else "refs/" + ref)
         return self._remote_refs(repo, [ref])[ref]
 
     def _remote_refs(self, repo, refs):
+        """Observe the remote tips of exact refs with one `git ls-remote`, `None` for an absent ref.
+
+        On 11 Dec 2026 the Forgejo refs API took 22 to 59 s (typically about 35 s) to list
+        TauCeti's refs, and `git ls-remote` 15 to 31 s whatever the number of refs (40.7k refs, about
+        13,200 of them `tauceti-ci/` branches). Both scale with the repository, not the request, so
+        one read serves every ref. `--heads` asks the server for `refs/heads/` only when every
+        target is a branch (CI and retained refs always are); the patterns are matched by Git on the
+        client against the tail of each name, so only exact names are kept. The read runs with the
+        Git transport timeout and the source bearer, and outside the source lock: it touches only
+        the remote, and a fetch made under the controller lock must not wait behind it."""
         refs = tuple(self._ref(ref if ref.startswith("refs/") else "refs/" + ref) for ref in refs)
         remote = {self._remote_ref(ref): ref for ref in refs}
         if not refs or len(refs) > 4096 or len(remote) != len(refs):
             raise ValueError("source ref lookup needs bounded distinct refs")
-        groups = {}
-        for ref in remote:
-            # Only a single immutable CI request has a bounded shared namespace.
-            # Queue outbox batches can span years of input/batch refs; read those
-            # by their exact names instead of listing a growing queue prefix.
-            prefix = ref
-            if re.fullmatch(
-                r"refs/heads/tauceti-ci/[0-9a-f]{32}/[0-9a-f]{32}/(?:candidate|members|member-(?:[1-9][0-9]*|[0-9a-f]{64}))",
-                ref,
-            ):
-                prefix = ref.rsplit("/", 1)[0]
-            groups.setdefault(prefix, []).append(ref)
-        with self._lock:
-            self._bound(repo)
-            found = dict.fromkeys(refs)
-            for prefix, targets in groups.items():
-                client = self.client if prefix in targets else self._listing_client()
-                try:
-                    rows = client.request(
-                        "GET", f"repos/{self.repository.name}/git/refs/" + quote(prefix.removeprefix("refs/"), safe="/")
-                    )
-                except ForgeError as error:
-                    if error.status != 404:
-                        raise
-                    rows = []
-                if isinstance(rows, dict):
-                    if rows.get("ref") not in targets:
-                        raise Incomplete("source ref response identifies a different ref")
-                    rows = [rows]
-                if not isinstance(rows, list):
-                    raise Incomplete("source ref listing is unavailable")
-                for row in rows:
-                    if not isinstance(row, dict) or not isinstance(row.get("ref"), str):
-                        raise Incomplete("source ref listing is malformed")
-                    if row["ref"] not in targets:
-                        continue
-                    logical = remote[row["ref"]]
-                    if found[logical] is not None or not isinstance(row.get("object"), dict):
-                        raise Incomplete("source ref listing is ambiguous")
-                    found[logical] = self._sha(row["object"].get("sha"))
-            self._bound(repo)
-            return found
+        heads = ["--heads"] if all(ref.startswith("refs/heads/") for ref in remote) else []
+        self._bound(repo)
+        listing = self._git("ls-remote", *heads, self.repository.clone_url, *remote).stdout
+        found = dict.fromkeys(refs)
+        for line in listing.splitlines():
+            try:
+                sha, ref = line.decode("utf-8").split("\t")
+            except (UnicodeError, ValueError):
+                raise Incomplete("source ref listing is malformed") from None
+            if ref not in remote:
+                continue
+            logical = remote[ref]
+            if found[logical] is not None:
+                raise Incomplete("source ref listing is ambiguous")
+            found[logical] = self._sha(sha)
+        self._bound(repo)
+        return found
 
     def fetch_refs(self, repo, refspecs):
         refspecs = tuple(refspecs)
@@ -338,9 +330,10 @@ class ForgejoGitSource:
         return self._sha(self._git("rev-parse", "--verify", ref + "^{commit}").stdout.decode("ascii").strip())
 
     def _push_group(self, group):
-        """Push one atomic group of absent-leased refs: "accepted", "rejected" when the porcelain
-        output reports a definitive refusal of the group, or "unknown" (a transport error, an HTTP
-        5xx such as the proxy's 504, a timeout or an early disconnect)."""
+        """Push one atomic group of absent-leased refs. Returns the outcome, "accepted", "rejected"
+        when the porcelain output reports a definitive refusal of the group, or "unknown" (a
+        transport error, an HTTP 5xx such as the proxy's 504, a timeout or an early disconnect),
+        and a short fixed label for a failure's cause (`push_cause`), None on acceptance."""
         try:
             with self._lock:
                 result = self._git(
@@ -354,9 +347,9 @@ class ForgejoGitSource:
                     check=False,
                 )
         except AmbiguousWrite:
-            return "unknown"
+            return "unknown", "transport failure or timeout"
         if result.returncode == 0:
-            return "accepted"
+            return "accepted", None
         refs = {ref.encode("utf-8") for ref, _ in group}
         for line in result.stdout.splitlines():
             fields = line.split(b"\t")
@@ -366,16 +359,16 @@ class ForgejoGitSource:
                 and fields[1].split(b":", 1)[-1] in refs
                 and fields[2].startswith((b"[rejected]", b"[remote rejected]"))
             ):
-                return "rejected"
-        return "unknown"
+                return "rejected", "rejected"
+        return "unknown", push_cause(result)
 
     def update_refs(self, repo, updates, *, continue_past_unknown=False):
         """Create immutable retained refs in atomic groups of `RETAIN_PUSH_REFS`; an existing
         different tip is refused. A failed group leaves earlier groups in place, and a retry
-        pushes only the refs still absent. A definitive refusal always stops the pushes; with
-        `continue_past_unknown` (candidate retention) a group whose outcome is unknown does not,
-        within `RETAIN_PUSH_FAILURES` and `RETAIN_CONTINUE_SECONDS`. Success always requires the
-        complete expected ref-to-commit map."""
+        pushes only the refs still absent. A definitive refusal or a failed connection always
+        stops the pushes; with `continue_past_unknown` (candidate retention) a group whose outcome
+        is unknown does not, within `RETAIN_CONTINUE_SECONDS` of the first failure. Success always
+        requires the complete expected ref-to-commit map."""
         updates = tuple(updates)
         if not updates or len(updates) > 4096:
             raise ValueError("source retention needs bounded updates")
@@ -388,18 +381,20 @@ class ForgejoGitSource:
             normalized.append((self._remote_ref(ref), sha))
         if len({ref for ref, _ in normalized}) != len(normalized):
             raise ValueError("duplicate retained ref")
-        with self._lock:
-            pending = []
-            observed = self._remote_refs(repo, [ref for ref, _ in normalized])
-            for ref, sha in normalized:
-                current = observed[ref]
-                if current not in (None, sha):
-                    raise ForgeError("retained source ref already names another commit")
-                if current is None:
-                    pending.append((ref, sha))
+        # Observed outside the source lock (see `_remote_refs`); each push below takes it, and the
+        # absent-ref leases refuse a ref created between this read and its push.
+        pending = []
+        observed = self._remote_refs(repo, [ref for ref, _ in normalized])
+        for ref, sha in normalized:
+            current = observed[ref]
+            if current not in (None, sha):
+                raise ForgeError("retained source ref already names another commit")
+            if current is None:
+                pending.append((ref, sha))
         if not pending:
             return  # every ref already names its expected commit; nothing to push or re-read
-        failed, failures, since = False, 0, None
+        failed, since = False, None
+        causes = []
 
         def within_budget():
             return since is None or time.monotonic() - since < RETAIN_CONTINUE_SECONDS
@@ -409,17 +404,18 @@ class ForgejoGitSource:
             # other source reads are not held up for the whole retention. The refs are unique to
             # their request and leased as absent, so pushing past a group whose outcome is unknown
             # is what a retry would do; the final observation settles the full set either way.
-            if since is not None and not (
-                continue_past_unknown and failures < RETAIN_PUSH_FAILURES and within_budget()
-            ):
+            if since is not None and not (continue_past_unknown and within_budget()):
                 break
-            outcome = self._push_group(pending[start : start + RETAIN_PUSH_REFS])
+            outcome, cause = self._push_group(pending[start : start + RETAIN_PUSH_REFS])
+            if cause:
+                causes.append(cause)
             if outcome == "accepted":
-                failures = 0
                 continue
-            failed, failures = True, failures + 1
+            failed = True
             since = time.monotonic() if since is None else since
-            if outcome == "rejected":
+            # A refusal is definitive, and a connection that never opened sent nothing, so later
+            # groups would meet the same unreachable server.
+            if outcome == "rejected" or cause == "connect failed":
                 break
         # A lost acknowledgement or another controller creating identical refs is settled
         # only by observing the exact complete target set.
@@ -433,7 +429,10 @@ class ForgejoGitSource:
             except (ForgeError, ValueError):
                 since = time.monotonic() if since is None else since
         if failed:
-            raise AmbiguousWrite("source Git publication was refused or its outcome is uncertain")
+            causes = ", ".join(dict.fromkeys(causes))
+            raise AmbiguousWrite(
+                "source Git publication was refused or its outcome is uncertain" + (f" ({causes})" if causes else "")
+            )
         raise AmbiguousWrite("retained source refs could not be reconciled to their expected commits")
 
     def retain_candidate(self, frozen):

@@ -1,4 +1,4 @@
-"""Host-wide back-off of reviews on a native forge whose review leases time out.
+"""Host-wide back-off of review and branch leases on a native forge whose leases time out.
 
 Before every review of a Forgejo PR the review engine takes a Git lease on the PR's repository: a
 `git ls-remote` of the claim ref and a `--force-with-lease` push, under TauCetiTools' time limit for
@@ -35,15 +35,33 @@ and the pause went straight back to its cap):
 A slot or probe whose holding process has exited, or that is older than HOLD_S, is free again, so
 neither can outlive its holder.
 
-Branch leases share all of this (decision 317, 4 Dec 2026). Forgejo fix, rebase and other
+Branch leases take part too (decision 317, 4 Dec 2026). Forgejo fix, rebase and other
 branch-writing rounds each take a branch lease on the same repository (source_claims), and the
 three worker hosts started about 300 fix and 40 to 80 rebase attempts per 10 minutes against a
 tauceti.git whose single ref read took up to 40 s. Before trying a branch lease a worker takes a slot
-here, after the same pause and probe checks, and frees it as soon as the lease command returns. A
-branch lease that times out or is unavailable starts or doubles the same pause as a review lease
-timeout, and a branch lease taken by an attempt launched after the pause began ends it. Both kinds
-of lease cross the same overloaded repository, so one record governs both; GitHub leases never take
-a slot.
+here, after its pause and probe checks, and frees it as soon as the lease command returns. GitHub
+leases never take a slot.
+
+Reviews and branch leases share the slots but each kind has its own pause and its own probe
+(decision 378, 13 Dec 2026). With one shared pause, about 200 review lease timeouts a day per host
+on a saturated Forgejo held every fix and rebase for 76 to 85% of the day, and 983 PRs waited for a
+fix round. Now a review lease timeout pauses only reviews, and a branch lease that times out or is
+unavailable pauses only branch leases; a lease of either kind taken by an attempt launched after
+its kind's pause began ends that pause. A branch lease timeout does not pause reviews either: a
+slow forge soon times out a review lease too, which pauses reviews by itself, and the shared slots
+already bound the host's concurrent lease attempts of both kinds; a probe of either kind needs a
+free slot like any other attempt. The review record keeps its old file name and format, and the
+review probe its `probe` key in the slots file, so a record written before this split still holds
+reviews. Branch records live in a `branch/` subdirectory, and a branch probe is marked on its slot
+holder entry (`"probe": "branch"`), which writers from before the split carry over untouched.
+
+While a host runs workers from before and after the split side by side (a live update, until the
+old workers' rounds end), the kinds stay partly coupled, as intended and only for that while: an old
+worker's branch lease timeout or success writes the review record, so it can pause or end the new
+workers' review pause, and old workers' branch work still honours review pauses and ignores branch
+pauses. Every worker still shares the slots and the slot limit, except that an old worker admits a
+review probe before counting the slots, so its probe can be one attempt over the limit; neither
+version erases the other's probe.
 
 The record lives in the host's API accounting directory (budget_dir), which every worker of the host
 shares. Its failures never stop work: an unreadable or unwritable record reads as "not paused".
@@ -89,18 +107,28 @@ LEASE_HELD_BY_PEER = "Git claim held by another reviewer"
 _TAIL_BYTES = 64 * 1024
 
 
-def _path(forge: str) -> Path:
+# The kinds of lease attempt, each with its own pause record and probe.
+REVIEW = "review"
+BRANCH = "branch"
+
+
+def _path(forge: str, kind: str = REVIEW) -> Path:
+    """The pause record of `kind`'s leases on `forge`: `<forge>.json` for reviews (its name before
+    the kinds split, beside the forge's lock and slots files), `branch/<forge>.json` for branch
+    leases, so no forge's name can make it collide with another forge's files."""
     name = re.sub(r"[^A-Za-z0-9.-]", "_", forge) or "forge"
-    return budget_dir() / "forge-lease-backoff" / f"{name}.json"
+    directory = budget_dir() / "forge-lease-backoff"
+    return (directory if kind == REVIEW else directory / kind) / f"{name}.json"
 
 
 @contextlib.contextmanager
-def _locked(forge: str):
-    path = _path(forge)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path.with_suffix(".lock"), "a+") as lock:
+def _locked(forge: str, kind: str = REVIEW):
+    """Hold the forge's one lock (both kinds and the slots) and yield `kind`'s record path."""
+    lock_path = _path(forge).with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield path
+        yield _path(forge, kind)
 
 
 def _read(path: Path, now: float) -> dict | None:
@@ -121,11 +149,12 @@ def _read(path: Path, now: float) -> dict | None:
     return value
 
 
-def remaining(forge: str, *, now: float | None = None) -> float:
-    """Seconds left in `forge`'s review pause, 0 when its reviews may run. Lock-free and read-only."""
+def remaining(forge: str, kind: str = REVIEW, *, now: float | None = None) -> float:
+    """Seconds left in the pause of `kind`'s leases on `forge`, 0 when they may run. Lock-free and
+    read-only."""
     now = time.time() if now is None else now
     try:
-        record = _read(_path(forge), now)
+        record = _read(_path(forge, kind), now)
     except OSError:
         return 0.0
     return max(record["until"] - now, 0.0) if record else 0.0
@@ -150,26 +179,27 @@ def _succeed(path: Path, record: dict | None, launched: float, now: float) -> No
         atomic_json(path, {"since": record["since"], "until": min(record["until"], now), "interval": 0}, durable=False)
 
 
-def failed(forge: str, launched: float, *, now: float | None = None) -> float:
-    """Record that a review launched at `launched` could not take its lease on `forge`. Returns the
-    seconds the host now pauses that forge's reviews (0 when the record could not be written)."""
-    now = time.time() if now is None else now
+def failed(forge: str, launched: float, kind: str = REVIEW, *, now: float | None = None) -> float:
+    """Record that a `kind` lease attempt launched at `launched` could not take its lease on `forge`.
+    Returns the seconds the host now pauses that kind's leases on the forge (0 when the record could
+    not be written)."""
     try:
-        with _locked(forge) as path:
+        with _locked(forge, kind) as path:
+            now = time.time() if now is None else now  # sampled under the lock
             return _fail(path, _read(path, now), launched, now)
     except OSError:
         return 0.0
 
 
-def succeeded(forge: str, launched: float, *, now: float | None = None) -> None:
+def succeeded(forge: str, launched: float, kind: str = REVIEW, *, now: float | None = None) -> None:
     """A review launched at `launched` took its lease on `forge`. A review launched after the latest
     pause began proves leases work again, so the pause ends now and the next one starts at the base.
     The record stays, with the pause ending now, so a timeout from a review launched before then
     still changes nothing. A review that was already running when the pause began proves nothing
-    about now."""
-    now = time.time() if now is None else now
+    about now. Only `kind`'s pause is affected."""
     try:
-        with _locked(forge) as path:
+        with _locked(forge, kind) as path:
+            now = time.time() if now is None else now  # sampled under the lock
             _succeed(path, _read(path, now), launched, now)
     except OSError:
         pass
@@ -217,7 +247,9 @@ def _slots_path(forge: str) -> Path:
 
 
 def _slots(forge: str, now: float) -> tuple[list[dict], dict | None]:
-    """The live slot holders and the live probe. Both live in one file, so admission writes once."""
+    """The live slot holders and the live review probe (the file's `probe`, as before the kinds
+    split). All live in one file, so admission writes once. A branch probe is the holder entry
+    marked as one (`_probe`)."""
     try:
         value = json.loads(_slots_path(forge).read_text())
     except (OSError, ValueError):
@@ -230,6 +262,20 @@ def _slots(forge: str, now: float) -> tuple[list[dict], dict | None]:
     return holders, probe if _live(probe, now) else None
 
 
+def _probe(kind: str, holders: list[dict], review_probe: dict | None) -> dict | None:
+    """`kind`'s live probe: the review probe, or the live holder marked as the branch probe."""
+    if kind == REVIEW:
+        return review_probe
+    return next((entry for entry in holders if entry.get("probe") == kind), None)
+
+
+def _write_slots(forge: str, holders: list[dict], review_probe: dict | None) -> None:
+    value: dict = {"holders": holders}
+    if review_probe:
+        value["probe"] = review_probe
+    atomic_json(_slots_path(forge), value, durable=False)
+
+
 def _holders(forge: str, now: float) -> list[dict]:
     return _slots(forge, now)[0]
 
@@ -239,25 +285,27 @@ def _pending(record: dict | None, now: float) -> bool:
     return bool(record) and record["interval"] > 0 and record["until"] <= now
 
 
-def _refusal(forge: str, record: dict | None, holders: list[dict], probe: dict | None, now: float) -> str:
+def _refusal(forge: str, kind: str, record: dict | None, holders: list[dict], probe: dict | None, now: float) -> str:
     if record and record["until"] > now:
-        return f"{forge} leases backing off host-wide, {record['until'] - now:.0f}s left"
-    if _pending(record, now):
-        if probe:
-            return f"{forge} leases backing off host-wide; a peer is probing the forge"
-        return ""
+        return f"{forge} {kind} leases backing off host-wide, {record['until'] - now:.0f}s left"
+    if _pending(record, now) and probe:
+        return f"{forge} {kind} leases backing off host-wide; a peer is probing the forge"
+    # Every attempt, a probe included, needs a free slot: the other kind may hold them all.
     limit = slot_limit()
     if len(holders) >= limit:
         return f"{forge} leases: {len(holders)} attempts in flight on this host (limit {limit})"
     return ""
 
 
-def blocked(forge: str, *, now: float | None = None) -> str:
-    """Why `admit` would refuse a review on `forge` now, or "" when it might admit it. Lock-free and
-    read-only, so candidate selection can skip a held review before any request to the forge."""
+def blocked(forge: str, kind: str = REVIEW, *, now: float | None = None) -> str:
+    """Why `admit` would refuse a `kind` lease attempt on `forge` now, or "" when it might admit it.
+    Lock-free and read-only, so candidate selection can skip held work before any request to the
+    forge."""
     now = time.time() if now is None else now
     try:
-        return _refusal(forge, _read(_path(forge), now), *_slots(forge, now), now)
+        holders, review_probe = _slots(forge, now)
+        record = _read(_path(forge, kind), now)
+        return _refusal(forge, kind, record, holders, _probe(kind, holders, review_probe), now)
     except OSError:
         return ""
 
@@ -270,63 +318,90 @@ class Ticket:
     token: str
     launched: float
     probe: bool
+    kind: str = REVIEW
     _settled: bool = False
+    _recorded: bool = False  # the outcome's pause update was tried (once)
+    _freed: bool = False  # the slot (and any probe) is freed
+    _outcome: str | None = None  # the outcome the first settlement was given
     _guard: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False)
 
     @property
     def settled(self) -> bool:
-        """Whether the outcome is recorded and the slot (and any probe) freed."""
+        """Whether the slot (and any probe) is freed; the outcome was recorded, or dropped, before."""
         return self._settled
+
+    @property
+    def outcome(self) -> str | None:
+        """The outcome the ticket was first settled with (its pause update tried), else None."""
+        return self._outcome
 
     def settle(self, outcome: str, *, now: float | None = None) -> float:
         """`outcome` is "leased", "failed" (the lease was unavailable) or "none" (no lease outcome:
         a peer held it, the engine stopped first, or the outcome is unknown). Records the outcome,
         then frees the slot and, for a probe, hands the probe on. Returns the pause a failure set.
 
-        The ticket counts as settled only once both writes succeeded, so a later call (the watcher's
-        exit) retries after a transient error; the outcome's own write is idempotent."""
-        now = time.time() if now is None else now
+        The two writes are apart: the outcome's pause update is tried once, under the lock, and one
+        that cannot be written is dropped, as an unwritable record reads as "not paused" (the next
+        lease outcome writes the record afresh, and a probe whose success was lost is simply followed
+        by another probe). Freeing the slot is tried even then, so a finished attempt never keeps
+        it, and a later call (the watcher's exit, the round's cleanup) retries it after a transient
+        error. The ticket counts as settled once the slot is freed."""
         with self._guard:
             if self._settled:
                 return 0.0
             pause = 0.0
+            # Only the first call records the outcome: a retry would date it later than it was seen.
+            record_outcome, self._recorded = not self._recorded, True
+            if record_outcome:
+                self._outcome = outcome
             try:
-                with _locked(self.forge) as path:
-                    record = _read(path, now)
-                    if outcome == "leased":
-                        _succeed(path, record, self.launched, now)
-                    elif outcome == "failed":
-                        pause = _fail(path, record, self.launched, now)
-                    holders, probe = _slots(self.forge, now)
-                    value = {"holders": [entry for entry in holders if entry["token"] != self.token]}
-                    if probe and probe["token"] != self.token:
-                        value["probe"] = probe
-                    atomic_json(_slots_path(self.forge), value, durable=False)
+                with _locked(self.forge, self.kind) as path:
+                    now = time.time() if now is None else now  # sampled under the lock
+                    if record_outcome:
+                        try:
+                            record = _read(path, now)
+                            if outcome == "leased":
+                                _succeed(path, record, self.launched, now)
+                            elif outcome == "failed":
+                                pause = _fail(path, record, self.launched, now)
+                        except OSError:
+                            pass
+                    if not self._freed:
+                        holders, review_probe = _slots(self.forge, now)
+                        _write_slots(
+                            self.forge,
+                            [entry for entry in holders if entry["token"] != self.token],
+                            review_probe if review_probe and review_probe["token"] != self.token else None,
+                        )
+                        self._freed = True
             except OSError:
                 return pause
-            self._settled = True
+            self._settled = self._freed
             return pause
 
 
-def admit(forge: str, *, now: float | None = None) -> tuple[Ticket | None, str]:
-    """May this process start a lease attempt on `forge` now? Returns (ticket, "") when admitted,
-    with ticket.probe set when this attempt probes the forge after a pause; (None, why) when
-    refused; and (None, "") when the records cannot be used, which never stops work."""
-    now = time.time() if now is None else now
+def admit(forge: str, kind: str = REVIEW, *, now: float | None = None) -> tuple[Ticket | None, str]:
+    """May this process start a `kind` lease attempt on `forge` now? Returns (ticket, "") when
+    admitted, with ticket.probe set when this attempt probes the forge after its kind's pause;
+    (None, why) when refused; and (None, "") when the records cannot be used, which never stops
+    work."""
     try:
-        with _locked(forge) as path:
+        with _locked(forge, kind) as path:
+            now = time.time() if now is None else now  # sampled under the lock
             record = _read(path, now)
-            holders, probe = _slots(forge, now)
-            why = _refusal(forge, record, holders, probe, now)
+            holders, review_probe = _slots(forge, now)
+            why = _refusal(forge, kind, record, holders, _probe(kind, holders, review_probe), now)
             if why:
                 return None, why
             entry = {"token": uuid.uuid4().hex, "pid": os.getpid(), "at": now}
-            value = {"holders": [*holders, entry]}
             probing = _pending(record, now)
-            if probing:
-                value["probe"] = entry
-            atomic_json(_slots_path(forge), value, durable=False)
-            return Ticket(forge, entry["token"], now, probing), ""
+            if probing and kind == REVIEW:
+                review_probe = entry
+            elif probing:
+                # Marked on the holder entry, which writers from before the split keep as it is.
+                entry["probe"] = kind
+            _write_slots(forge, [*holders, entry], review_probe)
+            return Ticket(forge, entry["token"], now, probing, kind), ""
     except OSError:
         return None, ""
 
