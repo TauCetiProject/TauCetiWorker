@@ -213,10 +213,11 @@ def main():
     )
     # Main changing its lakefile under an open bump fails bump-guard and the config attestation
     # until the bump merges main and takes main's lakefile (TauCeti PR 63449, Dec 2026).
-    check(
-        "bump.md: merges main when main changed the Lake configuration",
-        "take main's lakefiles exactly" in (PROMPTS / "bump.md").read_text(),
-    )
+    for name in ("bump.md", "v0/bump.md"):
+        check(
+            f"{name}: merges main when main changed the Lake configuration",
+            "take main's lakefiles exactly" in (PROMPTS / name).read_text(),
+        )
     check(
         "automatic bump appendix: merges main when main changed the Lake configuration",
         "take main's lakefiles exactly" in work_units_source,

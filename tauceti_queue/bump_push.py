@@ -324,7 +324,7 @@ class BumpPushService:
                 problems.append(f"{path}: the bump's pins must stay as the branch has them")
             elif path in LAKE_CONFIG:
                 if merged is None:
-                    merged = self._entries(repo, chain.git(repo, "merge-base", tip, main).strip())
+                    merged = self._merged_main(repo, tip, main)
                 if new != merged.get(path):
                     problems.append(f"{path}: the Lake configuration must match the branch or merged main")
             elif new != upstream.get(path):
@@ -332,6 +332,18 @@ class BumpPushService:
         if problems:
             shown = "; ".join(problems[:10]) + (f"; and {len(problems) - 10} more" if len(problems) > 10 else "")
             raise refused(shown)
+
+    def _merged_main(self, repo: str, tip: str, main: str) -> dict[str, tuple[str, str]]:
+        """The tree entries of the one merge base of `tip` and main, the base CI attests against."""
+        result = chain._git(repo, "merge-base", "--all", tip, main)
+        if result.returncode not in (0, 1):
+            raise chain.ChainError(f"git merge-base failed ({result.returncode}): {result.stderr.strip()}")
+        bases = result.stdout.split()
+        if len(bases) != 1:
+            raise refused(
+                f"the tip has {len(bases)} merge bases with main, so its Lake configuration cannot be checked"
+            )
+        return self._entries(repo, bases[0])
 
     def _drop(self, namespace: str) -> None:
         for name in ("source", "branch", "main"):
