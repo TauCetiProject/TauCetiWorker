@@ -653,6 +653,8 @@ def replace(canonical, path):
 
 # Files hashed and then converged together; small enough that one batch fits any budget.
 BATCH = 16
+# Report counters for a file a pass left for a later one; it keeps the pass incomplete.
+DEFERRALS = ("deferred", "deferred_slow", "deferred_busy", "deferred_changed")
 GRACE = 30
 
 
@@ -1114,6 +1116,7 @@ def _relink(work, build, sweep_private, delete_setup, limit):
     if retry is not None:
         order = [retry] + [item for item in order if item is not retry]
     done = 0
+    deferred = 0
     last = None
     regranted = False
     deadline = work.deadline
@@ -1182,6 +1185,7 @@ def _relink(work, build, sweep_private, delete_setup, limit):
                         if work.expired():
                             raise TimeoutError("relink budget reached")
                         skipped = False
+                        before = sum(report.get(key, 0) for key in DEFERRALS)
                         try:
                             work.decide(Path(raw), name, is_private)
                             slow.discard(raw)
@@ -1191,7 +1195,12 @@ def _relink(work, build, sweep_private, delete_setup, limit):
                             work.count("deferred_slow")
                             skipped = True
                         done += 1
-                        if retry is None or (name, raw) != retry[:2]:
+                        retried = retry is not None and (name, raw) == retry[:2]
+                        # A retried slow file had its long allowance: it stays in `slow`
+                        # without holding every later pass incomplete.
+                        if not retried and sum(report.get(key, 0) for key in DEFERRALS) > before:
+                            deferred += 1
+                        if not retried:
                             last = (name, raw)
                             work.deadline = deadline  # The first file's grace is over.
                             if skipped and not regranted:
@@ -1224,8 +1233,10 @@ def _relink(work, build, sweep_private, delete_setup, limit):
             )
     work.deadline = deadline
     suspects = sorted(work.suspect - work.suspects_checked)
-    complete = done >= len(order) and not suspects
+    complete = done >= len(order) and not suspects and not deferred
     report["remaining"] = len(order) - done
+    if deferred:
+        report["deferred_items"] = deferred
     if suspects:
         report["suspects_pending"] = len(suspects)
     state = {}

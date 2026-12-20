@@ -780,6 +780,25 @@ class Canonical(unittest.TestCase):
         cursor = next((canonical.store(self.pool) / "cursors").glob("*.json"))
         self.assertIn(str(stuck), json.loads(cursor.read_text())["slow"])
 
+    def test_a_deferred_last_file_leaves_the_pass_incomplete(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        objects = canonical.store(self.pool) / "objects"
+        held, held_name = max(paths(checkout), key=lambda pair: (pair[1], str(pair[0])))
+        setup = checkout / ".lake/build/ir/TauCeti/A.setup.json"
+
+        def unknown(program, paths, directory):
+            return {k: v for k, v in fake_hashes(program, paths, directory).items() if k != str(held)}
+
+        with patch.object(cache, "hashes", unknown):
+            first = self.relink(checkout)
+        self.assertTrue(first.get("incomplete"), first)
+        self.assertFalse((objects / held_name).exists())
+        self.assertTrue(setup.exists())
+        second = self.relink(checkout)
+        self.assertNotIn("incomplete", second)
+        self.assertEqual(held.stat().st_ino, (objects / held_name).stat().st_ino)
+        self.assertFalse(setup.exists())
+
     def test_retried_slow_file_keeps_its_longer_allowance(self):
         good = self.checkout("good", "TauCeti.A")
         self.relink(good)
