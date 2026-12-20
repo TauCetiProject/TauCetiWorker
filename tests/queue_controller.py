@@ -5087,6 +5087,78 @@ class PreRebaseBehindNext(PreRebasedCase):
         self.assertEqual(self.clone_file(behind["pre_rebase_tip"], "P201.lean"), "201 and 301\n")
         self.assertEqual(self.clone_file(behind["pre_rebase_tip"], "P202.lean"), "202 fixed\n")
 
+    def handoff_with_a_resolution_onto_the_old_chain(self):
+        """The next batch's preparation is adopted with an edit while a worker resolves the batch behind
+        onto its old pre-rebased tip, and the head lands: the next batch is the head, on the new tip,
+        and the resolution is still claimed. Returns the batch behind and the resolution's claim."""
+        ahead, behind = self.next_and_behind({"P201.lean": "301's version\n"})
+        preparing = ScriptedAgent(
+            "worker-1",
+            "admin-worker",
+            self.repo,
+            self.root / "worker-1",
+            lambda _: {f"{PROJECT}#202": Resolution({"P202.lean": "202 fixed\n"}, explanation="Fixed.")},
+            verified=True,
+        )
+        prepare = preparing.claim(self.controller)
+        resolving = self.resolver("worker-2").claim(self.controller)
+        self.assertEqual(resolving.onto, ahead["pre_rebase_tip"])
+        prepared = preparing.produce(prepare)
+        self.assertTrue(
+            self.controller.submit_task(
+                prepare.task_id, prepare.claim_token, prepared, worker_notes=preparing.notes(prepared)
+            ).accepted
+        )
+        self.land_head()
+        head = self.head()
+        self.assertEqual(head["id"], ahead["id"])
+        self.assertNotEqual(head["tip"], ahead["pre_rebase_tip"], "the preparation changed the tip")
+        return behind, resolving
+
+    def test_at_the_handoff_a_young_resolution_onto_the_old_chain_is_superseded_and_redone_on_the_head(self):
+        behind, resolving = self.handoff_with_a_resolution_onto_the_old_chain()
+        self.controller.tick()
+        old = self.controller.store.row("tasks", {"id": resolving.task_id})
+        self.assertEqual((old["state"], old["resolution"]), ("superseded", "handoff-onto-moved"))
+        self.assertNotIn(str(resolving.task_id), self.controller._state("emergency_preserved") or {})
+        self.assertIsNone(self.controller._state(f"behind_next:{behind['id']}"))
+        [entry] = [
+            e
+            for e in self.controller.store.journal_entries("pre-rebase-superseded")
+            if e["detail"].get("reason") == "handoff-onto-moved"
+        ]
+        self.assertEqual((entry["batch_id"], entry["detail"]["claimed"]), (behind["id"], True))
+        [task] = self.open_tasks_of(behind)
+        self.assertEqual((task["kind"], task["onto"]), ("pre_rebase", self.head()["tip"]), "resolved on the head")
+
+    def test_a_handoff_pre_rebase_task_seals_its_batch_so_insertions_cannot_force_a_second_one(self):
+        behind, _ = self.handoff_with_a_resolution_onto_the_old_chain()
+        self.controller.tick()
+        self.assertTrue(self.row(behind)["sealed"])
+        [entry] = [
+            e
+            for e in self.controller.store.journal_entries("successor-sealed")
+            if e["batch_id"] == behind["id"]
+        ]
+        self.assertEqual(entry["detail"]["reason"], "handoff-pre-rebase")
+        self.approve(303, {"P303.lean": "303\n"})
+        self.controller.tick()
+        self.assertEqual(len(self.controller._members(behind["id"])), 2, "303 goes to the following batch")
+
+    def test_an_older_resolution_onto_the_old_chain_is_still_waited_for(self):
+        self.controller.set_setting("pre_rebase_takeover_seconds", 0, "t")  # every claim counts as old
+        behind, resolving = self.handoff_with_a_resolution_onto_the_old_chain()
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("tasks", {"id": resolving.task_id})["state"], "open")
+        self.assertIn(str(resolving.task_id), self.controller._state("emergency_preserved"))
+
+    def test_off_the_handoff_waits_for_the_resolution_and_takes_insertions(self):
+        self.controller.set_setting("pre_rebase_handoff_enabled", False, "t")
+        behind, resolving = self.handoff_with_a_resolution_onto_the_old_chain()
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("tasks", {"id": resolving.task_id})["state"], "open")
+        self.assertFalse(self.row(behind)["sealed"])
+
     def assert_retired(self, behind, task_id):
         task = self.controller.store.row("tasks", {"id": task_id})
         self.assertEqual((task["state"], task["resolution"]), ("superseded", "behind-next-gone"))
