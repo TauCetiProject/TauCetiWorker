@@ -301,6 +301,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # resolved off the critical path and its own preparation starts as soon as the next batch seals.
     # Off: the batch behind waits until the next batch is the head, as before.
     "pre_rebase_overlap_enabled": True,
+    # Shorten the handoff to the next batch (ref-498 lever 2): when the batch ahead becomes the head
+    # with a tip its preparation changed, a claimed `pre_rebase` task of the batch behind made onto
+    # its old pre-rebased tip, claimed for less than `pre_rebase_takeover_seconds`, is superseded
+    # rather than waited for (`_retire_behind_next`); and a `pre_rebase` task onto the head's tip
+    # seals its batch's membership (`_replay_pre_rebase`), so insertions while it runs cannot force a
+    # second resolution. Off: the batch behind waits for that work and takes insertions, as before.
+    "pre_rebase_handoff_enabled": True,
     # A claimed `rebase_conflict` task onto `main` of the next batch younger than this is superseded
     # when its pre-rebase onto the head's tip can start (`_take_over_rebase`); an unclaimed one always
     # is. An older claim runs to the end. 0: only an unclaimed one is taken over.
@@ -8766,9 +8773,40 @@ class Controller:
             # The worker fetches `onto` from GitHub; the next batch's preparation published only the tip it
             # was created for, and an adopted preparation's tip only under its submission ref.
             self._retain(self.pre_rebased_ref(ahead["id"], onto), onto)
-        self._create_task(batch, TASK_PRE_REBASE, onto, diagnostics, now)
+        with self.store.transaction():  # the task and its seal together, as `_prepare_pre_rebased`'s
+            self._create_task(batch, TASK_PRE_REBASE, onto, diagnostics, now)
+            if not behind_next:
+                self._seal_for_handoff(batch, ahead, now)
         target = f"next batch {ahead['id']}'s pre-rebased chain" if behind_next else "the head"
         self._reasons.append(f"open batch {batch['id']} needs an agent to resolve its pre-rebase onto {target}")
+
+    def _seal_for_handoff(self, batch: dict[str, Any], head: dict[str, Any], now: float) -> None:
+        """Seal the next batch's membership when its pre-rebase onto the head's tip becomes a `pre_rebase`
+        task (`pre_rebase_handoff_enabled`, at least `prepare_min_members` members and a head tip the
+        batch may be prepared on, `_head_tip_preparable`, so the batch would be prepared as it stands
+        once the conflict is resolved). The preparation that follows seals it anyway (its
+        verification snapshot); sealing now sends the PRs approved while the conflict is resolved to
+        the following batch. Otherwise each of them extends the chain, and when that replay onto the
+        resolution conflicts the batch is replayed afresh and resolved a second time: 1809's task 2665
+        (18 minutes) redid 2664's resolution after 8 insertions."""
+        if (
+            batch["sealed"]
+            or not self.setting("pre_rebase_handoff_enabled")
+            or self._state("inference_hold")
+            or len(self._members(batch["id"])) < max(1, int(self.setting("prepare_min_members")))
+            or not self._head_tip_preparable(head)
+        ):
+            return
+        self.store.update("batches", {"id": batch["id"]}, sealed=1, sealed_at=now)
+        self._count("successors_sealed_for_handoff")
+        self.store.journal(
+            now,
+            "successor-sealed",
+            batch["id"],
+            version=batch["version"],
+            size=len(self._members(batch["id"])),
+            reason="handoff-pre-rebase",
+        )
 
     def _pre_rebase_overlap(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
         """`(next, behind)`: the next batch and the batch behind it, when the batch behind is pre-rebased
@@ -8882,6 +8920,9 @@ class Controller:
             if overlap is not None and overlap[0]["id"] == ahead_id and overlap[1]["id"] == batch_id:
                 continue  # still behind the next batch
             if head is not None and head["id"] == ahead_id and (self._open_batch() or {}).get("id") == batch_id:
+                if tasks and self._handoff_supersedes(tasks, head, now):
+                    self._supersede_stale_handoff(batch, tasks, head, now)
+                    tasks = []
                 if not tasks:
                     self._clear_state(f"behind_next:{batch_id}")
                 continue  # the batch ahead sealed: `_pre_rebase_next` carries it onto the head's tip
@@ -8911,6 +8952,65 @@ class Controller:
                     behind_next=ahead_id,
                     tasks_superseded=len(tasks),
                 )
+
+    def _handoff_supersedes(self, tasks: list[dict[str, Any]], head: dict[str, Any], now: float) -> bool:
+        """At the handoff (the batch ahead is now the head), whether the open `pre_rebase` tasks the batch
+        behind it had made onto the batch ahead's pre-rebased chain are superseded rather than waited
+        for: `pre_rebase_handoff_enabled` is on, every task is onto a tip that is no longer the head's
+        (the head's preparation changed it), and every live claim is younger than
+        `pre_rebase_takeover_seconds`, as `_take_over_rebase` judges a conflict phase barely started.
+        Only once the batch may be replayed onto the head's tip (`_pre_rebase_blocked`), and never for a
+        task onto one of the head's own recorded tips (a head round, `_preserve_across_head_round`).
+
+        Waiting gains nothing then: the result is onto a tip that will not land, and carrying it onto
+        the head's tip conflicted again in both measured cases (1805 waited 23 minutes for task 2645,
+        whose carry then conflicted on the same member; 1809's carry of 2663 likewise), so a fresh
+        replay onto the head's tip, and its own task when it conflicts, starts the resolution that
+        counts at once. An older claim runs to the end and is carried as before."""
+        if not self.setting("pre_rebase_handoff_enabled") or self._pre_rebase_blocked(head) is not None:
+            return False  # nothing could replace the work yet (the head is not dispatched, say)
+        limit = int(self.setting("pre_rebase_takeover_seconds"))
+        now = max(now, self.clock())  # the claim's age when it is taken, not at the start of the pass
+        for task in tasks:
+            if task["onto"] == head["tip"] or self.store.row(
+                "batch_tips", {"batch_id": head["id"], "tip": task["onto"]}
+            ):
+                # Current, or onto an earlier tip of the head itself: a head round moved it, and
+                # `_preserve_across_head_round`'s rule applies, not the handoff's.
+                return False
+            claims = self._active_claims(task["batch_id"], task_id=task["id"])
+            if claims and now - min(claim["created_at"] for claim in claims) >= limit:
+                return False
+        return True
+
+    def _supersede_stale_handoff(
+        self, batch: dict[str, Any], tasks: list[dict[str, Any]], head: dict[str, Any], now: float
+    ) -> None:
+        """Supersede `tasks` (`_handoff_supersedes`), releasing their claims and preservation; the batch's
+        pre-rebase record is left for `_pre_rebase_next`, which replays the batch onto the head's tip."""
+        with self.store.transaction():
+            preserved = self._state("emergency_preserved") or {}
+            for task in tasks:
+                claims = self._active_claims(batch["id"], task_id=task["id"])
+                self.store.update(
+                    "tasks", {"id": task["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution="handoff-onto-moved"
+                )
+                for claim in claims:
+                    self._release_claim(claim, "superseded", now)
+                preserved.pop(str(task["id"]), None)
+                self.store.journal(
+                    now,
+                    "pre-rebase-superseded",
+                    batch["id"],
+                    task_id=task["id"],
+                    onto=task["onto"],
+                    head_tip=head["tip"],
+                    reason="handoff-onto-moved",
+                    claimed=bool(claims),
+                    claim_age_seconds=round(now - min(c["created_at"] for c in claims)) if claims else None,
+                )
+            self._set_state("emergency_preserved", preserved)
+            self._count("pre_rebase_handoff_superseded", len(tasks))
 
     def _preserve_behind_next(self, task: dict[str, Any], batch: dict[str, Any], now: float) -> bool:
         """Keep a claimed `pre_rebase` task made onto the pre-rebased chain of the batch ahead
