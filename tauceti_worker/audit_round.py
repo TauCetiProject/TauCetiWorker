@@ -367,15 +367,16 @@ _MARKER_FIELDS = ("focus", "id", "fp", "fp_rule", "roadmap_sha", "partial")
 _VIEW_FIELDS = ["number", "state", "baseRefName", "title", "body", "url", "author", "mergedAt", "mergeCommit"]
 
 
-def cited_markers(assessments, sections) -> set[int]:
-    """The pull requests the assessments of `sections` cite as marker evidence."""
+def cited_markers(assessments, sections) -> set[str]:
+    """The marker refs the assessments of `sections` cite: numbers of the content repository and
+    qualified keys of pull requests elsewhere (`audit_queue.marker_ref`)."""
     keys = {(s.area, s.key) for s in sections}
     return {
-        int(e["ref"])
+        str(e["ref"])
         for r in assessments
         if (r["section"].get("focus"), r["section"].get("id")) in keys
         for e in r["evidence"]
-        if isinstance(e, dict) and e.get("kind") == "marker" and str(e.get("ref", "")).isdigit()
+        if isinstance(e, dict) and e.get("kind") == "marker" and isinstance(e.get("ref"), (str, int))
     }
 
 
@@ -414,13 +415,13 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
     `memory` is `{"kept": {"<source>#<number>": row}, "resolved": {...: {revision, merged_at?,
     queue?}}, "tried": {...: time}, "seen": {...: time}}`. Reads by `pr_view` share one budget of
     MAX_ENRICHED a round, the least recently asked first and on a tie a rebuild first: rebuilding
-    each pull request of `cited` (numbers) that is neither listed nor kept, and the merge commit and
+    each pull request of `cited` that is neither listed nor kept, and the merge commit and
     time of a merged row whose marker names one of `sections`. Reads left over re-read kept rows the
     listing no longer shows, cited or naming one of `sections`, neither observed nor asked for
     REREAD_S, the least recently observed or asked first. A listed row replaces a kept one for the round; a kept row is dropped
     once its pull request is seen open again, and kept when a later queue proof fails, which cannot
-    be told from a failed read. Every row names the repository the source reads (`source`); `cited`
-    are GitHub numbers of the content repository, so another source reads none of them."""
+    be told from a failed read. Every row names the repository the source reads (`source`); of
+    `cited` (marker refs) the source reads only those that name its own pull requests."""
     from .config import SourceUnavailable
     from .github import _parse_iso8601
     from .targets import MERGED_LIMIT, MERGED_SEARCH, _markers, content_base
@@ -435,8 +436,7 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
     )
     prefix = _source_key(source) + "#"
     origin = aq.source_of(source)
-    if (origin or aq.CONTENT_SOURCE) != aq.CONTENT_SOURCE:
-        cited = ()
+    cited = {n for ref in cited if (n := aq.ref_number(origin or aq.CONTENT_SOURCE, ref)) is not None}
 
     def key(fact):
         return prefix + str(fact["number"])
@@ -624,7 +624,8 @@ def evidence_file(entry: dict, ctx: Context, source) -> dict:
             out.append({"kind": "credit", "ref": e["ref"], "record": ctx.credits[e["ref"]][1].data})
             continue
         item = {"kind": "marker", "ref": e["ref"]}
-        view = source.pr_view(int(e["ref"]), ["author", "title", "body"]) or {}
+        number = aq.ref_number(aq.source_of(source) or aq.CONTENT_SOURCE, e["ref"])
+        view = {} if number is None else source.pr_view(number, ["author", "title", "body"]) or {}
         author = (view.get("author") or {}).get("login")
         if isinstance(author, str) and author:
             item["author"] = author

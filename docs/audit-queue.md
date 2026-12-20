@@ -104,19 +104,23 @@ checkout.
 `landing_facts` writes the repository its source reads. A row without it
 belongs to the repository of its `url`, and a row without either to the GitHub
 content repository, as GitHub's listings give it. A target marker is evidence
-only from a landing of the GitHub content repository: an assessment record
-cites a marker by pull request number there, the only form its gate reads, so
-a landing anywhere else, a native Forgejo pull request included, is left out
-of the state and the queue, and its number never stands for the GitHub pull
-request that has it. The command names how many such landings with a marker
-for a queued section it left out on standard error:
+from a landing of the GitHub content repository, cited by its pull request
+number, or of a repository whose merges land on the same mainline, cited by
+the qualified key Progress's facts give it
+(`forgejo:https://git.taucetiproject.org/taucetiproject/tauceti@1#7`). Those
+repositories are Progress's `TAUCETI_PROGRESS_COMMIT_SOURCES`, read with the
+same default (the Forgejo queue), so the Worker offers no ref the assessments
+gate refuses. A landing anywhere else is left out of the state and the queue,
+and its number never stands for another repository's pull request. The command
+names how many such landings with a marker for a queued section it left out on
+standard error:
 
 ```
-audits queue: 1 landing(s) outside the GitHub content repository left out of the marker evidence (an assessment record cites a target marker only by its pull request number in the GitHub content repository)
+audits queue: 1 landing(s) outside the repositories an assessment can cite left out of the marker evidence (an assessment record cites a target marker only in the GitHub content repository or a repository in TAUCETI_PROGRESS_COMMIT_SOURCES)
 ```
 
-`audit_queue.marker_ref` is where a landing's ref is made, so a record format
-that names a forge as well is one change there.
+`audit_queue.marker_ref` makes a landing's ref and `audit_queue.ref_number`
+reads one back for a source.
 
 A pull request's `partial:` clause in the goal's item makes its landing
 partial, as it does for the target list: `#N`, the list's form for a GitHub
@@ -252,10 +256,12 @@ gates.
    round; its queue log line says which happened.
 5. Build the queue over the goals (`TAUCETI_AUDIT_GOALS`, default every goal).
    Each landing row names the repository the round's source reads, so a round
-   whose source is not the GitHub content repository (a Forgejo round) puts no
-   target marker in the queue (see Target landings). Its queue log line ends
-   with the count left out, in the command's words: `; 1 landing(s) outside
-   the GitHub content repository left out of the marker evidence (...)`.
+   whose source is neither the GitHub content repository nor a commit source
+   (see Target landings) puts no target marker in the queue. A Forgejo-queue
+   round cites its own landings by qualified key and rebuilds only the cited
+   markers of its own repository. The queue log line ends with the count left
+   out, in the command's words: `; 1 landing(s) outside the repositories an
+   assessment can cite left out of the marker evidence (...)`.
 6. Take the first entry that can be audited now. The exclusions below that
    need no further read run over the whole queue first, so entries that can
    never be audited do not hold back the ones behind them; the lease is then

@@ -167,6 +167,15 @@ class NativeSource(Source):
     repository = SimpleNamespace(url="https://forge.invalid/org/lib", key="forgejo:https://forge.invalid/org/lib")
 
 
+class ForgejoQueueSource(Source):
+    """A source on the Forgejo queue, which lands on the content repository's mainline."""
+
+    repository = SimpleNamespace(
+        url="https://git.taucetiproject.org/TauCetiProject/TauCeti",
+        key="forgejo:https://git.taucetiproject.org/taucetiproject/tauceti",
+    )
+
+
 class Roadmap:
     """The roadmap repository: who publishes, its open assessment pull requests, and publication."""
 
@@ -809,7 +818,7 @@ class QueueLandings(unittest.TestCase):
         from tauceti_worker.targets import MergedPRs
 
         cited = ar.cited_markers([self.confirms(42, "1" * 64)], self.chosen)
-        self.assertEqual(cited, {42})
+        self.assertEqual(cited, {"42"})
         source = Source(merged_rows=MergedPRs([], complete=False), views={42: self.view(42)})
         facts = ar.landings(source, self.chosen, self.memory, cited)
         self.assertEqual(source.viewed, [(42, tuple(ar._VIEW_FIELDS))])
@@ -827,7 +836,7 @@ class QueueLandings(unittest.TestCase):
         from tauceti_worker.targets import MergedPRs
 
         native = NativeSource(merged_rows=[self.merged(42)], views={42: self.view(42)})
-        facts = ar.landings(native, self.chosen, self.memory, {43})
+        facts = ar.landings(native, self.chosen, self.memory, {"43"})
         self.assertNotIn(43, [n for n, _ in native.viewed])
         self.assertEqual({f["source"] for f in facts}, {"forge.invalid/org/lib"})
         # Rebuilt out of the listing, a kept landing still names its forge.
@@ -838,6 +847,44 @@ class QueueLandings(unittest.TestCase):
         inputs = aq.Inputs(now=time.time(), landings=[kept], revisions=self.positions, base="main")
         self.assertEqual(aq.gather(section, inputs).records["markers"], [])
         self.assertEqual(aq.left_out(self.chosen, [kept]), 1)
+
+    def test_the_forgejo_queues_landings_are_cited_by_qualified_key(self):
+        """The Forgejo queue lands on the content repository's mainline, so its pull requests are
+        cited as Progress's facts name them; a cited one out of the listing is read by its number."""
+        from tauceti_worker.targets import MergedPRs
+
+        ref = "forgejo:https://git.taucetiproject.org/taucetiproject/tauceti@1#42"
+        forgejo = ForgejoQueueSource(merged_rows=[self.merged(42)], views={42: self.view(42)})
+        facts = ar.landings(forgejo, self.chosen, self.memory)
+        section = next(s for s in self.chosen if s.key == "Alg.1.1")
+        inputs = aq.Inputs(now=time.time(), landings=facts, revisions=self.positions, base="main")
+        self.assertEqual([m["ref"] for m in aq.gather(section, inputs).records["markers"]], [ref])
+        self.assertEqual(aq.left_out(self.chosen, facts), 0)
+        self.assertEqual(aq.ref_number(aq.source_of(forgejo), ref), 42)
+        self.assertIsNone(aq.ref_number(aq.CONTENT_SOURCE, ref))
+        self.assertIsNone(aq.ref_number(aq.source_of(forgejo), "42"))
+        # A record citing it brings it back by a targeted read on the Forgejo source only.
+        self.memory.unlink(missing_ok=True)
+        cited = ar.cited_markers(
+            [dict(self.confirms(42, "1" * 64), evidence=[{"kind": "marker", "ref": ref}])], self.chosen
+        )
+        self.assertEqual(cited, {ref})
+        github = Source(merged_rows=MergedPRs([], complete=False), views={42: self.view(42)})
+        ar.landings(github, self.chosen, self.memory, cited)
+        self.assertEqual(github.viewed, [])
+        self.memory.unlink(missing_ok=True)
+        again = ForgejoQueueSource(merged_rows=MergedPRs([], complete=False), views={42: self.view(42)})
+        ar.landings(again, self.chosen, self.memory, cited)
+        self.assertEqual(again.viewed, [(42, tuple(ar._VIEW_FIELDS))])
+
+    def test_commit_sources_follow_progress_variable(self):
+        with patch.dict(os.environ, {aq.COMMIT_SOURCES_ENV: ""}):
+            self.assertIsNone(aq.marker_ref("git.taucetiproject.org/taucetiproject/tauceti", 7))
+        with patch.dict(os.environ, {aq.COMMIT_SOURCES_ENV: "forgejo:https://forge.invalid/Org/Lib@3"}):
+            self.assertEqual(aq.marker_ref("forge.invalid/org/lib", 7), "forgejo:https://forge.invalid/org/lib@3#7")
+        with patch.dict(os.environ, {aq.COMMIT_SOURCES_ENV: "forgejo:https://forge.invalid/Org/Lib"}):
+            with self.assertRaises(aq.AuditQueueError):
+                aq.marker_ref("forge.invalid/org/lib", 7)
 
     def test_a_kept_landing_seen_open_again_is_forgotten(self):
         from tauceti_worker.targets import MergedPRs

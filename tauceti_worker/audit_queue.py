@@ -33,6 +33,7 @@ and a content checkout. Fetching them is the caller's.
     StatementsValidity(statements)             declaration validity from a statements export
     landing_facts(rows, source)                pull request rows as `tauceti-target-landings/v1` rows
     marker_ref(source, number)                 the evidence ref of a landing, or None
+    ref_number(source, ref)                    the inverse: the number of `source`'s pull request, or None
     left_out(sections, landings)               landings with a marker no assessment can cite
     audits_used(records, auditor, now)         this auditor's assessments in the last day
 """
@@ -66,6 +67,12 @@ FP_SHOWN = 12
 GITHUB_HOST = "github.com"
 # A landing's source is `host/owner/name` (with any path the forge is served under), casefolded.
 CONTENT_SOURCE = f"{GITHUB_HOST}/{TAUCETI}".casefold()
+# Repositories whose merges land on the content repository's mainline, whose pull requests an
+# assessment cites by qualified key: Progress's variable and default, so the Worker never offers a
+# ref the assessments gate would refuse.
+COMMIT_SOURCES_ENV = "TAUCETI_PROGRESS_COMMIT_SOURCES"
+DEFAULT_COMMIT_SOURCES = "forgejo:https://git.taucetiproject.org/TauCetiProject/TauCeti@1"
+_COMMIT_SOURCE = re.compile(r"(forgejo|github):(https?://[^/\s?#@]+)/([^/\s?#@]+)/([^/\s?#@]+)@([1-9][0-9]*)")
 # One assessment record lists at most this much evidence.
 MAX_EVIDENCE = 20
 DAY_S = 86400
@@ -307,16 +314,43 @@ def landing_source(row: dict) -> str:
     return CONTENT_SOURCE
 
 
+def commit_sources(value: str | None = None) -> dict[str, str]:
+    """`{source: qualified repository}` for the repositories in TAUCETI_PROGRESS_COMMIT_SOURCES, each
+    `forgejo:<origin>/<owner>/<name>@<native id>`, keyed by `landing_source`'s form and mapped to
+    the canonical prefix of Progress's `PullSource.key` (owner and name in lower case)."""
+    raw = os.environ.get(COMMIT_SOURCES_ENV, DEFAULT_COMMIT_SOURCES) if value is None else value
+    out = {}
+    for item in raw.split():
+        m = _COMMIT_SOURCE.fullmatch(item)
+        if m is None:
+            raise AuditQueueError(f"{COMMIT_SOURCES_ENV}: {item!r} is not a qualified repository with its native ID")
+        kind, origin, owner, name, native_id = m.groups()
+        out[_source_at(f"{origin}/{owner}/{name}")] = f"{kind}:{origin}/{owner.lower()}/{name.lower()}@{native_id}"
+    return out
+
+
 def marker_ref(source: str, number: int) -> str | None:
     """The ref an assessment record cites the target marker of pull request `number` of `source` by,
-    or None when no record can cite it. A marker ref is a pull request number of the GitHub content
-    repository, the only repository the assessments gate reads markers from, so a landing anywhere
-    else gives no marker evidence; a forge-qualified ref for it would be made here."""
-    return str(number) if source == CONTENT_SOURCE else None
+    or None when no record can cite it: the number itself in the GitHub content repository, the
+    qualified key (`forgejo:https://<origin>/<owner>/<name>@<id>#<n>`) in a repository that lands on
+    its mainline (`commit_sources`), and nothing anywhere else, which the gate would not read."""
+    if source == CONTENT_SOURCE:
+        return str(number)
+    prefix = commit_sources().get(source)
+    return None if prefix is None else f"{prefix}#{number}"
+
+
+def ref_number(source: str, ref: str) -> int | None:
+    """The number of the pull request of `source` that marker ref `ref` names, or None when it names
+    another repository's."""
+    ref = str(ref)
+    number = ref.rpartition("#")[2]
+    return int(number) if number.isdigit() and marker_ref(source, int(number)) == ref else None
 
 
 UNCITABLE = (
-    "an assessment record cites a target marker only by its pull request number in the GitHub content repository"
+    "an assessment record cites a target marker only in the GitHub content repository or a repository "
+    f"in {COMMIT_SOURCES_ENV}"
 )
 
 
@@ -333,7 +367,7 @@ def left_out(sections: Iterable[Section], landings: Iterable[dict]) -> int:
 
 
 def left_out_note(count: int) -> str:
-    return f"{count} landing(s) outside the GitHub content repository left out of the marker evidence ({UNCITABLE})"
+    return f"{count} landing(s) outside the repositories an assessment can cite left out of the marker evidence ({UNCITABLE})"
 
 
 def landing_facts(rows: Iterable[dict], source, known: dict | None = None) -> list[dict]:
@@ -647,7 +681,9 @@ def gather(section: Section, inputs: Inputs) -> Gathered:
 
 def _ref_order(e: dict):
     ref = str(e["ref"])
-    return (int(ref), "") if e["kind"] == "marker" and ref.isdigit() else (0, ref)
+    if e["kind"] != "marker":
+        return (0, 0, ref)
+    return (0, int(ref), "") if ref.isdigit() else (1, 0, ref)
 
 
 def _ordered(evidence: list[dict], times: dict) -> list[dict]:

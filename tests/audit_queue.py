@@ -562,9 +562,9 @@ class Credits(Fixture):
         (entry,) = json.loads(out.read_text())["entries"]
         self.assertEqual(entry["evidence"], [{"kind": "marker", "ref": "42"}])
         self.assertIn(
-            "audits queue: 1 landing(s) outside the GitHub content repository left out of the marker evidence"
-            " (an assessment record cites a target marker only by its pull request number in the GitHub content"
-            " repository)\n",
+            "audits queue: 1 landing(s) outside the repositories an assessment can cite left out of the marker"
+            " evidence (an assessment record cites a target marker only in the GitHub content repository or a"
+            " repository in TAUCETI_PROGRESS_COMMIT_SOURCES)\n",
             err.getvalue(),
         )
 
