@@ -170,9 +170,29 @@ class ShellEnvironment(unittest.TestCase):
                 startup = Path(json.loads(argv[argv.index("--settings") + 1])["env"]["CLAUDE_ENV_FILE"])
                 self.assertEqual(startup, agents.AGENT_BASH_ENV, "worker rounds get the worker's startup file")
 
-    def test_worker_startup_file_only_closes_stdin(self):
-        # Claude Code sources this before every command, so it must stay this one side-effect-free line.
-        self.assertEqual(agents.AGENT_BASH_ENV.read_text(), "exec </dev/null\n")
+    def test_worker_startup_file_closes_stdin_and_keeps_an_inherited_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inherited = Path(tmp) / "operator-env.sh"
+            inherited.write_text("export OPERATOR_MARK=kept\n")
+            with patch.dict(os.environ, {"CLAUDE_ENV_FILE": str(inherited)}):
+                argv, env = agents.host_agent_argv("test", "claude")
+            startup = json.loads(argv[argv.index("--settings") + 1])["env"]["CLAUDE_ENV_FILE"]
+            self.assertEqual(env["TAUCETI_INHERITED_CLAUDE_ENV_FILE"], str(inherited))
+            # Claude Code sources the startup file in the command's shell, as here.
+            script = f'. {shlex.quote(startup)}; cat; echo "mark=$OPERATOR_MARK"'
+            for shell in ("bash", "zsh", "sh"):
+                if not shutil.which(shell):
+                    continue
+                with self.subTest(shell=shell):
+                    done = subprocess.run(
+                        [shell, "-c", script], env=env, input="stdin text\n", capture_output=True, text=True, timeout=30
+                    )
+                    self.assertEqual(done.stdout, "mark=kept\n", done.stderr)
+            missing = {**env, "TAUCETI_INHERITED_CLAUDE_ENV_FILE": str(Path(tmp) / "missing.sh")}
+            done = subprocess.run(
+                ["bash", "-c", f". {shlex.quote(startup)}; echo ok"], env=missing, capture_output=True, text=True
+            )
+            self.assertEqual((done.stdout, done.stderr), ("ok\n", ""))
 
     def test_failed_atomic_replace_preserves_the_previous_file(self):
         with tempfile.TemporaryDirectory() as tmp:

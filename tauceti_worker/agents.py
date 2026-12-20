@@ -1170,7 +1170,8 @@ def _foreground_shell_env(deadline: float, limit_seconds: float | None = None) -
 # stdin at EOF, so a command that reads stdin by mistake (``grep pattern $(cat empty-list)``,
 # ``cat > file`` with no heredoc) ends at once instead of waiting out the shell limit. Claude's own
 # redirect misses compound commands (anthropics/claude-code#84424); explicit redirections and heredocs
-# still win. The queue's repair agents supply their own file (``repair.prepare_claude_shell_env``),
+# still win. A CLAUDE_ENV_FILE the worker inherited is still sourced after it
+# (``TAUCETI_INHERITED_CLAUDE_ENV_FILE``). The queue's repair agents supply their own file (``repair.prepare_claude_shell_env``),
 # which does the same and also sources their shell guard.
 AGENT_BASH_ENV = Path(__file__).with_name("agent-bash-env.sh")
 
@@ -1284,7 +1285,11 @@ def host_agent_argv(
         argv += ["--dangerously-skip-permissions"]
         # The worker's startup file must beat project/user env settings and an inherited
         # CLAUDE_ENV_FILE, so it goes in --settings (AGENT_BASH_ENV).
-        shell_env = env.get("TAUCETI_REPAIR_CLAUDE_ENV_FILE") or str(AGENT_BASH_ENV)
+        shell_env = env.get("TAUCETI_REPAIR_CLAUDE_ENV_FILE")
+        if not shell_env:
+            shell_env = str(AGENT_BASH_ENV)
+            if inherited := env.get("CLAUDE_ENV_FILE"):
+                env["TAUCETI_INHERITED_CLAUDE_ENV_FILE"] = inherited
         argv += ["--settings", json.dumps({"env": {"CLAUDE_ENV_FILE": shell_env}})]
     return argv, env
 
