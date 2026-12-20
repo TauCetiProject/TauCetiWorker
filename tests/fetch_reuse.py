@@ -327,6 +327,22 @@ class FetchReuse(unittest.TestCase):
         curl.write_text("#!/bin/sh\nsleep 5\n")
         self.assertFalse(cache._unpublished(PREFIX, "1" * 40, self.repo, env, timeout=0.5))
 
+    def test_the_toolchain_scope_is_elans_not_the_lean_wrappers(self):
+        bin_dir = self.root / "scope-bin"
+        bin_dir.mkdir()
+        toolchain = self.root / "elan/toolchains/leanprover--lean4---v4.37.0"
+        (bin_dir / "elan").write_text(f"#!/bin/sh\n[ \"$1 $2\" = 'which lean' ] && echo {toolchain}/bin/lean\n")
+        (bin_dir / "lean").write_text(f"#!/bin/sh\necho {self.root}/lean-pressure/abc\n")  # the admission wrapper
+        for name in ("elan", "lean"):
+            (bin_dir / name).chmod(0o755)
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+        self.assertEqual(cache._toolchain_scope(self.repo, env), "leanprover--lean4---v4.37.0")
+        (bin_dir / "elan").write_text(f"#!/bin/sh\necho {self.root}/elsewhere/bin/lean\n")
+        self.assertIsNone(cache._toolchain_scope(self.repo, env))
+        (bin_dir / "elan").write_text("#!/bin/sh\nexit 1\n")
+        self.assertIsNone(cache._toolchain_scope(self.repo, env))
+        self.assertIsNone(cache._toolchain_scope(self.repo, dict(os.environ, PATH=str(self.root / "empty"))))
+
     def test_lakes_lookup_url_is_read_from_its_log(self):
         rev, other = "1" * 40, "2" * 40
 

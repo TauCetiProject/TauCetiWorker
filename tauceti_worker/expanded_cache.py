@@ -1117,12 +1117,20 @@ def _unpublished(prefix, revision, cwd, env, *, timeout):
 def _toolchain_scope(cwd, env):
     """The `/tc/` segment Lake puts in revision URLs for this checkout, or None if unsure.
 
-    Lake uses `ELAN_TOOLCHAIN`, which elan sets to the toolchain it resolved (override or
-    `lean-toolchain`); elan's toolchain directory is named by the same mangling (`toolchain2Dir`).
-    So the directory of the `lean` elan picks here, in the fetch's environment, names it."""
-    toolchain = lean_prefix(cwd, env)
+    Lake uses `ELAN_TOOLCHAIN`, which elan sets to the toolchain it resolves for the checkout
+    (override or `lean-toolchain`); elan's toolchain directory is named by the same mangling
+    (`toolchain2Dir`). So ask elan which `lean` it resolves here, in the fetch's environment. Not
+    `lean --print-prefix`: a round's `lean` is the worker's admission wrapper, whose prefix is a
+    private directory, not the toolchain's."""
+    elan = shutil.which("elan", path=env.get("PATH"))
+    if not elan:
+        return None
+    found = subprocess.run([elan, "which", "lean"], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
+    if found.returncode != 0:
+        return None
+    toolchain = Path(found.stdout.strip()).parent.parent
     if toolchain.parent.name != "toolchains":
-        return None  # not an elan toolchain: Lake's built-in name need not match
+        return None  # not an elan toolchain directory: Lake's name for it is unknown here
     return toolchain.name
 
 
