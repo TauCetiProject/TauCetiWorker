@@ -367,9 +367,10 @@ def _drop_canceled_imports(located: dict[tuple, dict], fallback: dict[tuple, dic
         del fallback[key]
 
 
-def header_style_findings(lines: Iterable[str]) -> list[dict]:
+def header_style_findings(lines: Iterable[str], failed: bool = True) -> list[dict]:
     """The style lint's located copyright-header, line-length and Verso docstring findings, from that
-    script's output only."""
+    script's output only. The `path:line: message` shape is read only when the run ``failed``: Lake and
+    Lean print other lines of that shape, and the checks that print it exit nonzero."""
     findings = []
     for line in lines:
         text = line.rstrip("\r\n")
@@ -378,7 +379,7 @@ def header_style_findings(lines: Iterable[str]) -> list[dict]:
             findings.append(
                 _finding("lint", module_of(path), line, path=path, linter="style", declaration=header.group(2))
             )
-        elif (style := TEXT_STYLE.match(text)) and len(style.group(1)) <= 512:
+        elif failed and (style := TEXT_STYLE.match(text)) and len(style.group(1)) <= 512:
             path = style.group(1)
             findings.append(
                 _finding(

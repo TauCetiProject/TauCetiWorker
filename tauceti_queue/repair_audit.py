@@ -1218,7 +1218,7 @@ def findings_of(kind: str, name: str, run: dict) -> list[dict]:
     lines = run["output"].splitlines()
     found = [d for d in diagnostics.parse_log(lines) if d["kind"] == kind]
     if name == "lint-style":
-        found += diagnostics.header_style_findings(lines)
+        found += diagnostics.header_style_findings(lines, failed=run["rc"] != 0)
     if run["rc"] != 0 and not found:
         found = [{"kind": kind, "module": "", "message": f"{name} exited {run['rc']}:\n{_tail(run['output'])}"}]
     return found
@@ -1680,10 +1680,10 @@ def _start_early_source_lints(
     scope_file.write_text("".join(m + "\n" for m in modules))
     jobs = source_lint_jobs(worktree, scripts, scope_file)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="early-source-lint")
-    futures = [
-        (
-            job,
-            pool.submit(
+    futures = []
+    try:
+        for job in jobs:
+            future = pool.submit(
                 _sandboxed,
                 job[2],
                 worktree,
@@ -1695,14 +1695,15 @@ def _start_early_source_lints(
                 ro_binds=(verifier,),
                 cap_jobs=True,
                 cancel=cancel,
-            ),
-        )
-        for job in jobs
-    ]
+            )
+            futures.append((job, future))
+    except BaseException:
+        pool.shutdown(wait=True)  # a lint already started still reads the verifier the caller removes
+        raise
     return pool, futures
 
 
-def _finish_early_source_lints(started, record: dict) -> tuple[list[dict], list[str]]:
+def _finish_early_source_lints(started, record: dict, cancel=None) -> tuple[list[dict], list[str]]:
     """Wait for `_start_early_source_lints`'s lints and add their records (``style_lint``, ``dot_notation``)
     to ``record``: their located findings and the reasons of those that gave no verdict."""
     pool, futures = started
@@ -1712,14 +1713,17 @@ def _finish_early_source_lints(started, record: dict) -> tuple[list[dict], list[
         for (name, kind, _, _, log, _), future in futures:
             try:
                 run = future.result()
+                found = findings_of(kind, log.removesuffix(".log"), run)
             except Exception as error:  # fail open, as the early checks do
                 record[name] = {"status": "unavailable", "reason": f"{type(error).__name__}: {error}"}
                 reasons.append(f"{name}: {record[name]['reason']}")
                 continue
-            found = findings_of(kind, log.removesuffix(".log"), run)
             mine = [f for f in found if f.get("module")]
             part = {k: v for k, v in run.items() if k != "output"} | {"status": "passed", "findings": len(mine)}
-            if run["rc"] == 124:
+            if cancel is not None and cancel.is_set():
+                part.update(status="unavailable", reason="cancelled", findings=0)
+                mine = []
+            elif run["rc"] == 124:
                 part.update(status="unavailable", reason=f"did not finish within {EARLY_SOURCE_LINT_TIMEOUT_SECONDS}s")
             elif mine:
                 part["status"] = "failed"
@@ -1795,8 +1799,9 @@ def early_lint(
         try:
             modules = changed_modules(worktree, base)
             record["modules"] = len(modules)
-            if modules:
-                sources = _start_early_source_lints(worktree, env, scripts, verifier, modules, logdir, cancel)
+            # Also with no changed module: a deletion can change which namespaces the dot-notation lint
+            # takes as the project's (the style lint then reads no file).
+            sources = _start_early_source_lints(worktree, env, scripts, verifier, modules, logdir, cancel)
             if not modules:
                 raise Unavailable("no changed TauCeti modules")
             if len(modules) > CHANGED_LINT_MODULE_LIMIT:
@@ -1895,7 +1900,7 @@ def early_lint(
     finally:
         try:
             if sources is not None:  # before the verifier holding their scripts goes
-                source_located, source_reasons = _finish_early_source_lints(sources, record)
+                source_located, source_reasons = _finish_early_source_lints(sources, record, cancel)
                 reasons += source_reasons
         finally:
             if verifier is not None:
@@ -2070,12 +2075,12 @@ def verify(
                     priority=priority,
                 )
                 record["early_lint"] = {k: v for k, v in found.items() if k != "diagnostics"}
-                if found["status"] == "failed":
+                if cancel is not None and cancel.is_set():
+                    # Stopped or the claim lost during the early lint: no verdict, and none of the checks.
+                    record.update(ok=False, stopped="cancelled")
+                elif found["status"] == "failed":
                     # Back to the agent before the audit runs; the caller verifies again afterwards.
                     record.update(ok=False, stopped="early_lint", diagnostics=found["diagnostics"])
-                elif cancel is not None and cancel.is_set():
-                    # Stopped or the claim lost during the early lint: start none of the checks.
-                    record.update(ok=False, stopped="cancelled")
             if record.get("stopped") is None:
                 checks = check(
                     worktree,

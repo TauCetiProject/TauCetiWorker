@@ -2602,8 +2602,8 @@ def early_lint_prompt(
     lines = [
         "The worker built the whole library from your chain, and it builds. Before its full verification, it ran "
         "quick checks: staging's environment lint (`#lint`) on the modules this chain changes and the "
-        f"unchanged modules with simp lemmas that those adding simp lemmas import{imported} the audit's "
-        "duplicate-declaration check over the whole library, and the style and dot-notation lints on the files "
+        f"unchanged modules with simp lemmas that those adding simp lemmas import{imported} and the audit's "
+        "duplicate-declaration check over the whole library, and also the style and dot-notation lints on the files "
         "this chain changes, including your own edits since the session started. They report these findings:",
         "",
     ]
@@ -2615,7 +2615,8 @@ def early_lint_prompt(
     lines += audit
     lines += [
         "They compile, so no build showed them. A style finding (such as a line over 100 characters) or a "
-        "dot-notation finding is usually in a line just edited; fix it where it is. The environment lint and "
+        "dot-notation finding is usually in a line just edited; fix it at the reported line (`check-findings` "
+        "does not rerun those two lints, the full verification does). The environment lint and "
         "duplicate findings usually come from two members together: a "
         "`simpNF` finding often means one member's new `@[simp]` lemma now rewrites another simp lemma (its "
         "left-hand side is no longer in simp normal form, or `simp` proves it from the other lemma), and a "

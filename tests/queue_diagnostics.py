@@ -120,6 +120,10 @@ class ParseLog(unittest.TestCase):
                 ("TauCeti.A", "TauCeti/A.lean", "style", "Copyright too short!", None),
             ],
         )
+        # Lake and Lean print lines of that shape too; the checks that print findings exit nonzero.
+        self.assertEqual(
+            [f["declaration"] for f in d.header_style_findings(lines, failed=False)], ["Copyright too short!"]
+        )
 
     def test_forbidden_source_tokens_name_the_module(self):
         # Run 47647586509 (batch 1560): the sandboxed build's `check_source_options.py` step on `pr/`.
