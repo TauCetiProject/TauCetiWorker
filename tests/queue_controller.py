@@ -262,7 +262,7 @@ class Verdicts(ControllerCase):
         self.assertEqual(attempt["outcome"], "pending")
         self.assertIn("awaits delivery of bump-guard, scope", " ".join(self.controller.status()["reasons"]))
         self.assertEqual(len(self.github.dispatches), 1)
-        for _ in range(7):
+        for _ in range(9):
             self.clock.advance(LOG_GRACE_SECONDS + 1)
             self.controller.tick()
         current = self.attempt(head)
@@ -286,7 +286,7 @@ class Verdicts(ControllerCase):
     def test_reporting_dispatch_failure_remains_pending_in_the_existing_outbox(self):
         self.github.fail_next["retry_status_delivery"] = 6
         head, attempt = self.observe("build-only")
-        for _ in range(7):
+        for _ in range(9):
             self.clock.advance(3601)
             self.controller.tick()
         entry = self.controller.store.row("outbox", {"kind": "retry_status_delivery"})
@@ -7339,6 +7339,66 @@ class OutboxBatching(ControllerCase):
             self.assertEqual(len(performed), length, "the one-operation drain budget is preserved")
         self.assertEqual(performed, [*control, "comment", "labels"])
         self.assertEqual(self.controller.store.count("outbox", {"state": "pending"}), 0)
+
+    def drained_keys(self, drains):
+        """The outbox keys performed by `drains` drains, in order (`_perform` stubbed)."""
+        self.controller._perform = lambda kind, payload, now: "done"
+        keys = []
+        for _ in range(drains):
+            before = {e["id"]: e["key"] for e in self.controller.store.rows("outbox", {"state": "pending"})}
+            self.controller._drain_outbox(self.clock())
+            after = {e["id"] for e in self.controller.store.rows("outbox", {"state": "pending"})}
+            keys += [key for id_, key in sorted(before.items()) if id_ not in after]
+        return keys
+
+    def test_a_membership_label_overtakes_a_landing_and_sweep_burst(self):
+        # Issue 1320: a landing enqueues each member's comment and close and the sweep one refresh per
+        # followed input; `bors-staging` for a PR inserted just after waited behind all of them.
+        self.controller.set_setting("outbox_drain_budget_seconds", 0, "t")  # one entry per drain
+        for input_id in (1, 2, 3):
+            self.controller._enqueue("status_notice", f"status-notice:{input_id}:sweep:d", {"input_id": input_id})
+        self.controller._enqueue("comment", "landed-comment:7:101", {"number": 101})
+        self.controller._enqueue("close_pr", "landed-close:7:101", {"number": 101})
+        self.controller._enqueue("status_notice", "status-notice:4:inserted:8", {"input_id": 4})
+        self.controller._enqueue("labels", "member-label:8:104:4", {"number": 104, "add": ["bors-staging"]})
+        self.controller._enqueue("promote", "promote:7", {})
+        self.assertEqual(
+            self.drained_keys(8),
+            [
+                "promote:7",
+                "member-label:8:104:4",
+                "landed-comment:7:101",
+                "status-notice:1:sweep:d",  # one refresh in OUTBOX_SWEEP_SHARE, across drains
+                "landed-close:7:101",
+                "status-notice:4:inserted:8",
+                "status-notice:2:sweep:d",
+                "status-notice:3:sweep:d",
+            ],
+        )
+
+    def test_a_membership_label_keeps_its_place_behind_its_own_prs_older_entries(self):
+        # An older removal (here backing off after a failure, so not due) or comment for the same PR
+        # must still run first, or a re-inserted PR would lose `bors-staging`.
+        self.controller.set_setting("outbox_drain_budget_seconds", 0, "t")
+        self.controller._enqueue("comment", "other:200", {"number": 200})
+        self.controller._enqueue("labels", "withdrawn-labels:3", {"number": 104, "remove": ["bors-staging"]})
+        removal = self.controller.store.row("outbox", {"key": "withdrawn-labels:3"})
+        self.controller.store.update("outbox", {"id": removal["id"]}, next_attempt_at=self.clock() + 600)
+        self.controller._enqueue("labels", "member-label:9:104:4", {"number": 104, "add": ["bors-staging"]})
+        self.controller._enqueue("labels", "member-label:9:105:5", {"number": 105, "add": ["bors-staging"]})
+        self.assertEqual(self.drained_keys(3), ["member-label:9:105:5", "other:200", "member-label:9:104:4"])
+        self.assertEqual(
+            [e["key"] for e in self.controller.store.rows("outbox", {"state": "pending"})], ["withdrawn-labels:3"]
+        )
+
+    def test_sweep_refreshes_are_not_starved_by_a_steady_stream_of_other_entries(self):
+        self.controller.set_setting("outbox_drain_budget_seconds", 0, "t")
+        self.controller._enqueue("status_notice", "status-notice:1:sweep:d", {"input_id": 1})
+        keys = []
+        for number in range(8):
+            self.controller._enqueue("comment", f"comment:{number}", {"number": 300 + number})
+            keys += self.drained_keys(1)
+        self.assertEqual(keys.index("status-notice:1:sweep:d"), 3, "the fourth slot goes to the refresh")
 
     def retains(self, state):
         return self.controller.store.rows("outbox", {"kind": "retain_ref", "state": state}, order="id")
