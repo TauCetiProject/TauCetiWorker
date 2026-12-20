@@ -674,15 +674,15 @@ def revision_map_published(url: str, *, timeout: float = 30.0) -> bool:
     """Whether `url` serves a Lake revision map: an anonymous GET, validated like `lake_cache_probe.probe`.
     A 404 is False; any other failure raises, which the caller treats as unpublished."""
     import urllib.error
-    import urllib.request
 
     from tauceti_tools.assets.scripts.lake_cache_probe import parse_map
 
+    from tauceti_worker import cache_http
+
     from .github_app import ssl_context
 
-    request = urllib.request.Request(url, headers={"User-Agent": "tauceti-queue"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=ssl_context()) as response:
+        with cache_http.urlopen(url, timeout=timeout, context=ssl_context()) as response:
             raw = response.read()
     except urllib.error.HTTPError as error:
         if error.code == 404:
