@@ -327,6 +327,46 @@ class FetchReuse(unittest.TestCase):
         curl.write_text("#!/bin/sh\nsleep 5\n")
         self.assertFalse(cache._unpublished(PREFIX, "1" * 40, self.repo, env, timeout=0.5))
 
+    def test_the_toolchain_scope_is_the_named_release_elan_selects_from_lean_toolchain(self):
+        bin_dir = self.root / "scope-bin"
+        bin_dir.mkdir()
+        elan = bin_dir / "elan"
+
+        def show(line):
+            elan.write_text(
+                f"#!/bin/sh\nprintf 'installed toolchains\\n\\nactive toolchain\\n----------------\\n\\n%s\\n' \"{line}\"\n"
+            )
+            elan.chmod(0o755)
+
+        (bin_dir / "lake").symlink_to(elan)  # elan's proxy
+        (bin_dir / "lean").write_text(f"#!/bin/sh\necho {self.root}/lean-pressure/abc\n")  # the admission wrapper
+        (bin_dir / "lean").chmod(0o755)
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+        env.pop("ELAN_TOOLCHAIN", None)
+        here = f"(overridden by '{self.repo}/lean-toolchain')"
+        show(f"leanprover/lean4:v4.37.0 {here}")
+        self.assertEqual(cache._toolchain_scope(self.repo, env), "leanprover--lean4---v4.37.0")
+        self.assertIsNone(cache._toolchain_scope(self.repo, dict(env, ELAN_TOOLCHAIN="v4.37.0")))
+        show(f"leanprover/lean4:v4.38.0 {here}")  # not what lean-toolchain says
+        self.assertIsNone(cache._toolchain_scope(self.repo, env))
+        show("leanprover/lean4:v4.37.0 (overridden by '/elsewhere/lean-toolchain')")  # a directory override
+        self.assertIsNone(cache._toolchain_scope(self.repo, env))
+        show(f"/home/x/.elan/toolchains/leanprover--lean4---v4.37.0 {here}")  # a path toolchain
+        self.assertIsNone(cache._toolchain_scope(self.repo, env))
+        show("leanprover/lean4:v4.37.0 (default)")
+        self.assertIsNone(cache._toolchain_scope(self.repo, env))
+        show(f"leanprover/lean4:v4.37.0 {here}")
+        standalone = self.root / "standalone"
+        standalone.mkdir()
+        (standalone / "lake").write_text("#!/bin/sh\n")
+        (standalone / "lake").chmod(0o755)
+        self.assertIsNone(cache._toolchain_scope(self.repo, dict(env, PATH=f"{standalone}:{env['PATH']}")))
+        wrapper = str(Path(cache.HERE) / "scripts")
+        self.assertEqual(
+            cache._toolchain_scope(self.repo, dict(env, PATH=f"{wrapper}:{env['PATH']}")), "leanprover--lean4---v4.37.0"
+        )
+        self.assertIsNone(cache._toolchain_scope(self.repo, dict(os.environ, PATH=str(self.root / "empty"))))
+
     def test_lakes_lookup_url_is_read_from_its_log(self):
         rev, other = "1" * 40, "2" * 40
 
