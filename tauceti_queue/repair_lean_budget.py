@@ -410,7 +410,7 @@ def grant(base: int, critical: bool, critical_jobs: int, host_jobs: int, leases:
     # (None) counts as a boost to come only while boosting is on.
     counted = [committed(lease, base, critical_jobs, host_jobs) for lease in leases]
     host_jobs = host_jobs if host_jobs > 0 else base * (OTHER_WORKERS + 1)
-    boosts = [jobs for lease, jobs in zip(leases, counted) if lease.get("critical") and jobs > base]
+    boosts = [jobs for lease, jobs in zip(leases, counted, strict=True) if lease.get("critical") and jobs > base]
     if not boosts:
         return base
     left = host_jobs - sum(counted)
@@ -837,7 +837,9 @@ class Lease:
                 _say(f"no allocation lock for the watch: {error}")
                 self._narrow(base)
                 return
-        _say(f"task {getattr(self.task, 'task_id', '?')}: running build widened to {target} Lean jobs: {_describe(sample)}")
+        _say(
+            f"task {getattr(self.task, 'task_id', '?')}: running build widened to {target} Lean jobs: {_describe(sample)}"
+        )
 
     def _watch(self) -> None:
         while not self._stop.wait(WATCH_SECONDS):
