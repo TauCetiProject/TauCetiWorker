@@ -1,14 +1,16 @@
 """Standalone verification resource signalling, also staged into Bubble."""
 
+import codecs
 import contextlib
+import io
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -62,51 +64,58 @@ DEADLINE_MARGIN_S = 120.0
 INCOMPLETE = 124
 # At the deadline the checks' process group gets SIGINT (Lake and Python clean up), then SIGKILL.
 STOP_GRACE_S = 30.0
+POLL_S = 0.25
 
 
-def own_deadline(environ=None, now=None):
-    """The monotonic time the shared checks stop by, or None without a known budget."""
+def stop_plan(environ=None, now=None):
+    """`(deadline, grace)`: the monotonic time the checks are interrupted and how long they then get
+    before their group is killed, both inside the shell's budget; None without a known budget."""
     environ = os.environ if environ is None else environ
     now = time.monotonic() if now is None else now
     try:
         if environ.get("TAUCETI_VERIFY_DEADLINE_S"):
-            return now + float(environ["TAUCETI_VERIFY_DEADLINE_S"])
+            return now + float(environ["TAUCETI_VERIFY_DEADLINE_S"]), STOP_GRACE_S
         if environ.get("BASH_MAX_TIMEOUT_MS"):
-            return now + max(60.0, float(environ["BASH_MAX_TIMEOUT_MS"]) / 1000 - DEADLINE_MARGIN_S)
+            budget = float(environ["BASH_MAX_TIMEOUT_MS"]) / 1000
+            spare = min(DEADLINE_MARGIN_S, budget / 2)
+            return now + budget - spare, min(STOP_GRACE_S, spare / 3)
     except ValueError:
         pass
     return None
 
 
 def _signal_group(child, sig):
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(child.pid, sig)
+    # Only while the leader is unreaped: its pid, and so the group id, cannot be reused until then.
+    if child.returncode is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(child.pid, sig)
 
 
-def _stop_group(child):
-    """Interrupt the checks' process group, then kill whatever is left of it."""
-    _signal_group(child, signal.SIGINT)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        child.wait(timeout=STOP_GRACE_S)
-    _signal_group(child, signal.SIGKILL)
+def _exited(child):
+    """Whether the leader has exited, without reaping it."""
+    if not hasattr(os, "waitid"):
+        return child.poll() is not None
+    try:
+        return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
 
 
 @contextlib.contextmanager
-def _forward_termination(child):
+def _forward_termination(running):
     """The checks run in their own process group so the deadline can stop all of it; a shell that
-    kills this wrapper (SIGTERM, SIGHUP) must still take the group with it."""
+    terminates this wrapper (SIGTERM, SIGHUP) must still take the group with it."""
     previous = {}
 
     def forward(sig, frame):
-        _signal_group(child, signal.SIGKILL)
+        for child in running:
+            _signal_group(child, signal.SIGKILL)
         signal.signal(sig, previous.get(sig, signal.SIG_DFL))
         os.kill(os.getpid(), sig)
 
-    try:
+    with contextlib.suppress(ValueError):  # Not the main thread: nothing to forward from.
         for sig in (signal.SIGTERM, signal.SIGHUP):
             previous[sig] = signal.signal(sig, forward)
-    except ValueError:  # Not the main thread: nothing to forward from.
-        pass
     try:
         yield
     finally:
@@ -133,52 +142,64 @@ def verify_shared(args):
         "import sys; from tauceti_tools.templates import run_script; raise SystemExit(run_script('local_checks.py', sys.argv[1:]))",
         *args,
     ]
-    deadline = own_deadline()
+    plan = stop_plan()
+    stop_at, grace = plan or (None, None)
     descriptor, log_path = tempfile.mkstemp(prefix="tauceti-local-checks-", suffix=".log")
     summary = []
-    lock = threading.Lock()
-    copying = True
     stopped = False
+    running = []
+
+    def copy(line):
+        print(line, end="", flush=True)
+        log.write(line)
+        if SUMMARY.match(line):
+            summary.append(line.rstrip("\n"))
+        if RESOURCE_ERROR.search(line):
+            record_wait("build tool could not create threads; host resource exhaustion")
+
     with (
         os.fdopen(descriptor, "w", errors="replace") as log,
+        _forward_termination(running) if plan else contextlib.nullcontext(),
         subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            bufsize=1,
-            start_new_session=deadline is not None,
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=bool(plan)
         ) as child,
-        _forward_termination(child) if deadline is not None else contextlib.nullcontext(),
     ):
-
-        def copy():
-            with contextlib.suppress(OSError, ValueError):
-                for line in child.stdout:
-                    with lock:
-                        if not copying:
-                            return
-                        print(line, end="", flush=True)
-                        log.write(line)
-                        if SUMMARY.match(line):
-                            summary.append(line.rstrip("\n"))
-                        if RESOURCE_ERROR.search(line):
-                            record_wait("build tool could not create threads; host resource exhaustion")
-
-        # Copy output on a thread so the deadline holds while the checks print nothing.
-        reader = threading.Thread(target=copy, daemon=True)
-        reader.start()
+        running.append(child)
+        decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")("replace"), translate=True)
+        pending = ""
+        eof = False
         try:
-            rc = child.wait(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            stopped = True
-            _stop_group(child)
-            rc = child.wait()
-        # A descendant that left the group could hold the pipe open: do not wait on it for long.
-        reader.join(timeout=10 if stopped else None)
-        with lock:
-            copying = False
+            # Read in this thread with select, so the deadline holds while the checks print nothing
+            # and a descendant holding the pipe cannot keep the wrapper past it.
+            while not (eof and (stop_at is None or _exited(child))):
+                now = time.monotonic()
+                if stop_at is not None and now >= stop_at:
+                    if stopped:
+                        break
+                    stopped = True
+                    _signal_group(child, signal.SIGINT)
+                    stop_at = now + grace
+                    continue
+                wait = None if stop_at is None else stop_at - now
+                if eof:
+                    time.sleep(min(POLL_S, wait))
+                    continue
+                if not select.select([child.stdout], [], [], wait)[0]:
+                    continue
+                chunk = os.read(child.stdout.fileno(), 65536)
+                eof = not chunk
+                *lines, pending = (pending + decoder.decode(chunk, final=eof)).split("\n")
+                for line in lines:
+                    copy(line + "\n")
+            if pending:
+                copy(pending + "\n")
+            if stopped:
+                _signal_group(child, signal.SIGKILL)
+        except BaseException:
+            if plan:
+                _signal_group(child, signal.SIGKILL)
+            raise
+        rc = child.wait()
     if stopped:
         rc = INCOMPLETE
         print(

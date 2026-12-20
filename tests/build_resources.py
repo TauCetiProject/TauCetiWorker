@@ -189,25 +189,26 @@ class Resources(unittest.TestCase):
         self.assertIn("header-style: noise", log.read_text())
 
     def test_shared_checks_stop_themselves_before_the_shell_budget(self):
-        self.assertEqual(v.own_deadline({"BASH_MAX_TIMEOUT_MS": "3600000"}, now=0), 3480)
-        self.assertEqual(v.own_deadline({"TAUCETI_VERIFY_DEADLINE_S": "30"}, now=5), 35)
-        self.assertEqual(v.own_deadline({"BASH_MAX_TIMEOUT_MS": "1000"}, now=0), 60)
-        self.assertIsNone(v.own_deadline({"BASH_MAX_TIMEOUT_MS": "soon"}, now=0))
-        self.assertIsNone(v.own_deadline({}, now=0))
+        self.assertEqual(v.stop_plan({"BASH_MAX_TIMEOUT_MS": "3600000"}, now=0), (3480, 30))
+        self.assertEqual(v.stop_plan({"TAUCETI_VERIFY_DEADLINE_S": "30"}, now=5), (35, v.STOP_GRACE_S))
+        # A budget near the round's end still leaves the interrupt and the grace inside it.
+        deadline, grace = v.stop_plan({"BASH_MAX_TIMEOUT_MS": "30000"}, now=0)
+        self.assertEqual((deadline, grace), (15, 5))
+        self.assertIsNone(v.stop_plan({"BASH_MAX_TIMEOUT_MS": "soon"}, now=0))
+        self.assertIsNone(v.stop_plan({}, now=0))
         real = subprocess.Popen
-        marker = self.root / "grandchild.pid"
-        # The checks print their scope, start a silent build in a child of their own and wait on it.
+        # The checks print their scope and their build's pid, then wait on the silent build.
         script = (
-            "import subprocess, sys, time; print('scope: scoped: against abc', flush=True);"
+            "import subprocess, sys; print('scope: scoped: against abc', flush=True);"
             "build = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
-            f"open({str(marker)!r}, 'w').write(str(build.pid)); build.wait()"
+            "print('build pid', build.pid, flush=True); build.wait()"
         )
 
         def start(*args, **kw):
             return real([sys.executable, "-c", script], **kw)
 
         with (
-            patch.dict(os.environ, {"TMPDIR": str(self.root), "TAUCETI_VERIFY_DEADLINE_S": "2"}),
+            patch.dict(os.environ, {"TMPDIR": str(self.root), "TAUCETI_VERIFY_DEADLINE_S": "5"}),
             patch.object(v.tempfile, "tempdir", None),
             patch.object(v, "STOP_GRACE_S", 5.0),
             patch.object(v.subprocess, "Popen", start),
@@ -215,21 +216,46 @@ class Resources(unittest.TestCase):
         ):
             started = time.monotonic()
             self.assertEqual(v.verify_shared(["verify"]), v.INCOMPLETE)
-            self.assertLess(time.monotonic() - started, 20)
-        tail = out.getvalue().splitlines()[-3:]
-        self.assertEqual(tail[:2], ["--- local-checks summary ---", "scope: scoped: against abc"])
-        self.assertRegex(tail[2], r"^local-checks: exit 124 \(incomplete; rerun to continue\); full output: ")
+            self.assertLess(time.monotonic() - started, 30)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[-3:-1], ["--- local-checks summary ---", "scope: scoped: against abc"])
+        self.assertRegex(lines[-1], r"^local-checks: exit 124 \(incomplete; rerun to continue\); full output: ")
         self.assertIn("stopped before the agent's command limit", out.getvalue())
         self.assertIsNone(v.wait_reason())
-        grandchild = int(marker.read_text())
-        for _ in range(50):  # The group's SIGKILL is asynchronous.
+        build = int(next(line.split()[-1] for line in lines if line.startswith("build pid ")))
+        for _ in range(50):  # The group's SIGKILL is asynchronous; an orphan may linger as a zombie.
             try:
-                os.kill(grandchild, 0)
-            except ProcessLookupError:
+                state = Path(f"/proc/{build}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except OSError:
+                break
+            if state in ("Z", "X"):
                 break
             time.sleep(0.1)
         else:
             self.fail("the build the checks started outlived the deadline")
+
+    def test_a_descendant_holding_the_pipe_cannot_outlast_the_deadline(self):
+        real = subprocess.Popen
+        # The checks exit at once, leaving a silent child that keeps their output pipe open.
+        script = (
+            "import subprocess, sys; print('scope: scoped: against abc', flush=True);"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])"
+        )
+
+        def start(*args, **kw):
+            return real([sys.executable, "-c", script], **kw)
+
+        with (
+            patch.dict(os.environ, {"TMPDIR": str(self.root), "TAUCETI_VERIFY_DEADLINE_S": "3"}),
+            patch.object(v.tempfile, "tempdir", None),
+            patch.object(v, "STOP_GRACE_S", 2.0),
+            patch.object(v.subprocess, "Popen", start),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            started = time.monotonic()
+            self.assertEqual(v.verify_shared(["verify"]), v.INCOMPLETE)
+            self.assertLess(time.monotonic() - started, 20)
+        self.assertIn("scope: scoped: against abc", out.getvalue())
 
     def test_shared_checks_finishing_before_the_deadline_keep_their_exit(self):
         real = subprocess.Popen
