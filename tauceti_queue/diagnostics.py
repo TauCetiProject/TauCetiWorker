@@ -15,6 +15,7 @@ defining module path):
 | `LINT-ENV-LOCATIONS {...}` (the environment linter's JSON findings) | `lint` on the defining path, `unknown` kept when the linter could not locate it |
 | `TauCeti/A/B.lean:12:0: error: dot-notation namespace lint: D puts ...` | `lint` (`dot-notation`) on `TauCeti.A.B`, declaration `D` |
 | `error: TauCeti/A/B.lean:12: ...` (the style lint's text linters, which give no column) | `lint` (`style`) on `TauCeti.A.B` |
+| `TauCeti/A/B.lean: ...` and `TauCeti/A/B.lean:12: ...` in the style lint's own output (its header, line-length and Verso docstring checks) | `lint` (`style`) on `TauCeti.A.B` (`header_style_findings`) |
 | `error: TauCeti/A.lean: bad import 'TauCeti.B'` | `compiler` (`bad_import`, no line) on `TauCeti.A`, with Lake's message, unless `--fail-fast` canceled `TauCeti.B` (below) |
 | `✖ [N/M] Running TauCeti.B` then `error: no such file or directory (error code: 2)` and `  file: .../TauCeti/B.lean` | `compiler` (`missing_source`, no line) on `TauCeti.B` |
 | `Some required targets logged failures:` followed by `- TauCeti.A.B` lines | `compiler` on each target, only when no located finding exists |
@@ -71,6 +72,10 @@ IMPORT_BOUNDARY_MESSAGE = "the library must not import the roadmap or TauCetiRev
 # The style lint's header check (TauCetiTools `HeaderStyle.lean`) prints `path: message`. Other
 # scripts use that shape too (`check-imports.py`), so only the style lint's own output is read for it.
 HEADER_STYLE = re.compile(r"^(" + PATH + r"): (.+)$")
+# Its line-length and Verso docstring checks (TauCetiTools `long_lines.py`, `verso_docstrings.py`) print
+# `path:line: message`, with no `error:` and no column (`TauCeti/A.lean:48: line has 104 characters, more
+# than 100`). Read, like the header check, only in the style lint's own output.
+TEXT_STYLE = re.compile(r"^(" + PATH + r"):(\d{1,9}): (.+)$")
 ANY_MODULE = r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*"
 # The second module is the earlier definition: a project module, or a dependency's (a Mathlib bump can
 # add a declaration a project module already defines). Findings name only the project modules.
@@ -362,14 +367,30 @@ def _drop_canceled_imports(located: dict[tuple, dict], fallback: dict[tuple, dic
         del fallback[key]
 
 
-def header_style_findings(lines: Iterable[str]) -> list[dict]:
-    """The style lint's located copyright-header findings, from that script's output only."""
+def header_style_findings(lines: Iterable[str], failed: bool = True) -> list[dict]:
+    """The style lint's located copyright-header, line-length and Verso docstring findings, from that
+    script's output only. The `path:line: message` shape is read only when the run ``failed``: Lake and
+    Lean print other lines of that shape, and the checks that print it exit nonzero."""
     findings = []
     for line in lines:
-        if (header := HEADER_STYLE.match(line.rstrip("\r\n"))) and len(header.group(1)) <= 512:
+        text = line.rstrip("\r\n")
+        if (header := HEADER_STYLE.match(text)) and len(header.group(1)) <= 512:
             path = header.group(1)
             findings.append(
                 _finding("lint", module_of(path), line, path=path, linter="style", declaration=header.group(2))
+            )
+        elif failed and (style := TEXT_STYLE.match(text)) and len(style.group(1)) <= 512:
+            path = style.group(1)
+            findings.append(
+                _finding(
+                    "lint",
+                    module_of(path),
+                    line,
+                    path=path,
+                    linter="style",
+                    declaration=f"line {style.group(2)}: {style.group(3)}"[:MAX_MESSAGE],
+                    line_number=int(style.group(2)),
+                )
             )
     return findings
 

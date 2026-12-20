@@ -655,9 +655,18 @@ for name, text in (
 # it printed any (with ``--duplicates-only`` it logs to ``duplicates-runs.log`` instead of ``audit-runs.log``); ``lint-env.sh`` records its scope (also appended to ``lint-runs.log``) and does the same with ``lint-findings``,
 # printing ``lint-driver-failure`` and failing on every changed-only run while that file exists (and
 # ``lint-driver-failure-always`` on every run), and ``lint-findings-whole`` once on a whole-library run. ``lint-style.sh``
-# and ``lint-dot-notation.py`` print ``$STUB_DIR/style-findings`` and ``$STUB_DIR/dot-notation-findings``.
+# and ``lint-dot-notation.py`` print ``$STUB_DIR/style-findings`` and ``$STUB_DIR/dot-notation-findings``;
+# ``lint-style.sh`` logs ``LINT_CHANGED_ONLY`` and its scope to ``style-scope.log`` and prints
+# ``$STUB_DIR/style-findings-scoped`` once, on a changed-only run.
 # ``lint-env.sh`` also logs ``LINT_CHANGED_ONLY LINT_IMPORT_ALL`` to ``lint-import-all.log`` and, given
 # ``LINT_IMPORT_ALL=1``, prints the line the real script prints when it imports the whole library.
+
+# What the style lint's line-length check and the dot-notation lint print (TauCetiTools `long_lines.py`,
+# `lean_source.py`).
+LONG_LINE = "TauCeti/Two.lean:1: line has 104 characters, more than 100"
+DOT_NOTATION_LINE = (
+    "TauCeti/Three.lean:2:0: error: dot-notation namespace lint: TauCeti.Nat.z puts a Mathlib type's namespace"
+)
 
 TOOLS_MAIN = r"""
 import shutil, sys
@@ -757,6 +766,10 @@ TOOLS_SCRIPTS = {
     "ModuleSystem.lean": "-- stand-in\n",
     "lint-style.sh": (
         'echo "$PWD" >> "$STUB_DIR/style-runs.log"\n'
+        'echo "${LINT_CHANGED_ONLY:-0}" $(cat "${LINT_ONLY_MODULES:-/dev/null}") >> "$STUB_DIR/style-scope.log"\n'
+        'if [ "${LINT_CHANGED_ONLY:-0}" = 1 ] && [ -f "$STUB_DIR/style-findings-scoped" ]; then '
+        'cat "$STUB_DIR/style-findings-scoped"; mv "$STUB_DIR/style-findings-scoped" '
+        '"$STUB_DIR/style-findings-scoped.reported"; exit 1; fi\n'
         'if [ -f "$STUB_DIR/style-findings" ]; then cat "$STUB_DIR/style-findings"; exit 1; fi\n'
     ),
     "lint-dot-notation.py": (
@@ -8119,6 +8132,74 @@ class WorkerAudits(Fixture):
         checks = verification["checks"]
         self.assertEqual((checks["lint"]["scope"], checks["lint"]["findings"], checks["lint"]["rc"]), ("full", 0, 0))
         self.assertEqual(checks["changed_lint"]["skipped"], "driver_failure")
+
+    def test_a_prepare_hands_the_agents_own_style_slip_to_the_same_session(self):
+        """Ref 499: the session-start style lint runs before the agent edits anything, so a line the agent
+        made too long was first seen by the full verification (4 of 8 prepares on 20 and 21 Dec 2026). The
+        early checks run the style lint on the changed modules, and its finding goes back to the session."""
+        if type(self) is not WorkerAudits:
+            self.skipTest("a clean streamed prepare is released without verification")
+        self.service.tasks[1]["kind"] = "prepare"
+        self.service.tasks[1]["extra"]["whole_library_checks"] = True
+        self.findings("style-findings-scoped", LONG_LINE)
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        early, again = outcome["early_lint"]
+        self.assertEqual((early["status"], early["findings"]), ("failed", 1), early)
+        self.assertEqual(
+            [early[name]["status"] for name in ("style_lint", "dot_notation", "lint", "duplicates")],
+            ["failed", "passed", "passed", "passed"],
+        )
+        self.assertEqual((again["status"], again["style_lint"]["status"]), ("passed", "passed"))
+        # Not a failed verification: the only one recorded is the complete pass.
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        calls = self.agent_calls()
+        self.assertEqual([c["resume"] for c in calls], [None, "sess-1"])
+        prompt = calls[1]["prompt"]
+        self.assertIn("the style and dot-notation lints on the files this chain changes", prompt)
+        self.assertIn(
+            "- linter `style`: `line 1: line has 104 characters, more than 100` in `TauCeti/Two.lean` (PR #2's commit",
+            prompt,
+        )
+        scoped = [line for line in (self.stub_dir / "style-scope.log").read_text().splitlines() if line[0] == "1"]
+        self.assertEqual(
+            scoped, ["1 TauCeti.One TauCeti.Three TauCeti.Two"] * 2, "the early runs, on the changed modules"
+        )
+
+    def test_the_early_style_and_dot_notation_lints_need_no_host_lock(self):
+        lock = self.root / "shared" / "heavy-checks.lock"
+        lock.parent.mkdir(parents=True)
+        env = {**repair.lake_env(self.config().root), repair_audit.HEAVY_LOCK_VARIABLE: str(lock)}
+        holder = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        self.addCleanup(fcntl.flock, holder, fcntl.LOCK_UN)
+        self.findings("style-findings-scoped", LONG_LINE)
+        self.findings("dot-notation-findings", DOT_NOTATION_LINE)
+        worktree = self.root / "wt"
+        repair.create_worktree(self.content.clone, self.content.tip, worktree)
+        logdir = self.root / "logs"
+        with (
+            patch.object(repair_audit, "HEAVY_LOCK_POLL_SECONDS", 0.05),
+            patch.object(repair_audit, "EARLY_LINT_LOCK_WAIT_SECONDS", 0.3),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            record = repair_audit.early_lint(
+                worktree, env, base=self.content.base, tools_root=self.root / "tools", logdir=logdir
+            )
+        self.assertEqual((record["status"], record["findings"]), ("failed", 2), record)
+        self.assertIn("LockBusy", record["reason"])
+        self.assertEqual((record["style_lint"]["findings"], record["dot_notation"]["findings"]), (1, 1))
+        self.assertEqual(
+            [(d["linter"], d["path"], d.get("line_number")) for d in record["diagnostics"]],
+            [("style", "TauCeti/Two.lean", 1), ("dot-notation", "TauCeti/Three.lean", 2)],
+        )
+        self.assertFalse((self.stub_dir / "lint-runs.log").exists(), "the environment lint never ran")
+        self.assertTrue((logdir / "early-lint-style.log").exists())
+        self.assertTrue((logdir / "early-lint-dot-notation.log").exists())
+        self.assertEqual(list((self.root / "tools" / repair_audit.VERIFIER_DIR).iterdir()), [], "verifier removed")
 
     def test_a_repair_verifies_without_the_early_lint(self):
         self.simp_nf_finding()

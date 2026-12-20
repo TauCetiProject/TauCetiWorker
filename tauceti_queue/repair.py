@@ -2592,17 +2592,19 @@ def early_lint_prompt(
 ) -> str:
     """The follow-up turn, in the agent's own session, with the early checks' findings
     (`repair_audit.early_lint`): the chain builds, but the environment lint over the changed modules and
-    their neighbours (with the whole library imported when ``whole_library``), or the whole-library
-    duplicate-declaration check, reports these, so the worker's full verification would fail on them.
+    their neighbours (with the whole library imported when ``whole_library``), the whole-library
+    duplicate-declaration check, or the style and dot-notation lints on the changed files, reports these,
+    so the worker's full verification would fail on them.
     ``lean_limit`` adds ``fix_lean_limit_note``: the turn's limit on each Lean command the agent runs."""
     lint = findings["lint"]["findings"] or findings["lint"]["report"]
     audit = audit_finding_lines(findings, chain, clone)
     imported = ", with the whole library imported as in staging's lint," if whole_library else ","
     lines = [
         "The worker built the whole library from your chain, and it builds. Before its full verification, it ran "
-        "two quick checks: staging's environment lint (`#lint`) on the modules this chain changes and the "
+        "quick checks: staging's environment lint (`#lint`) on the modules this chain changes and the "
         f"unchanged modules with simp lemmas that those adding simp lemmas import{imported} and the audit's "
-        "duplicate-declaration check over the whole library. They report these findings:",
+        "duplicate-declaration check over the whole library, and also the style and dot-notation lints on the files "
+        "this chain changes, including your own edits since the session started. They report these findings:",
         "",
     ]
     if lint:
@@ -2612,7 +2614,10 @@ def early_lint_prompt(
         lines.append("")
     lines += audit
     lines += [
-        "They compile, so no build showed them. In a batch they usually come from two members together: a "
+        "They compile, so no build showed them. A style finding (such as a line over 100 characters) or a "
+        "dot-notation finding is usually in a line just edited; fix it at the reported line (`check-findings` "
+        "does not rerun those two lints, the full verification does). The environment lint and "
+        "duplicate findings usually come from two members together: a "
         "`simpNF` finding often means one member's new `@[simp]` lemma now rewrites another simp lemma (its "
         "left-hand side is no longer in simp normal form, or `simp` proves it from the other lemma), and a "
         "duplicate declaration means two members declare the same name in different modules, which only "
