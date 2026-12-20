@@ -82,7 +82,7 @@ Install it as a tool, no clone needed:
 ```bash
 uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
 
-tauceti doctor                     # report the tools and credentials this host can use
+tauceti doctor --host              # report the tools and credentials this host can use
 tauceti                            # the dashboard: see the available work, launch it
 tauceti status                     # the same survey, non-interactive (--json for scripts)
 tauceti verify --json              # synchronous local verification receipts, from a TauCeti checkout
@@ -92,6 +92,9 @@ tauceti work --only roadmap        # one round of a specific kind of work, then 
 tauceti work --loop --only fix     # a focused worker: keep fixing (or fix-ci / roadmap / ...)
 tauceti work --loop                # fully automatic: keep picking the most useful job
 ```
+
+Without `--host`, `tauceti doctor` run inside a Lean checkout (your TauCeti clone, say)
+checks that project's setup instead, which is a long report contributors do not need.
 
 Ctrl-C stops the current round and exits. From a clone you can run `./tauceti`
 instead, a small PEP 723 `uv` shim that runs the same package; every command

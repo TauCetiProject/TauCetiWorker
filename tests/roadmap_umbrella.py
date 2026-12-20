@@ -442,10 +442,37 @@ class Rounds(RoundHarness):
         self.opts.only = ["roadmap"]
         rows = [row(10, ANT, blocking=False), row(20, RH, blocking=False), row(30, "Other", blocking=False)]
         with patch.dict(os.environ, {"TAUCETI_MAX_OPEN_PRS": "2"}):
-            with self.assertRaisesRegex(NoProgress, "2 open PRs in selected scope"):
+            with self.assertRaisesRegex(NoProgress, r"^roadmap: 2 open PRs in selected scope \(>= 2\)"):
                 self.run_round(rows)
             self.run_round(rows[1:])
         self.assertEqual(self.calls[0][:3], ("roadmap", 0, ANT))
+
+    def test_missing_account_count_blocks_authoring_without_claiming_the_limit(self):
+        self.opts.only = ["roadmap"]
+        with (
+            patch.dict(os.environ, {"TAUCETI_MAX_OPEN_PRS": "1"}),
+            patch("tauceti_worker.account_pressure.project_forges", return_value=["github", "forgejo"]),
+            patch("tauceti_worker.account_pressure.read_other", return_value=None) as other,
+        ):
+            with self.assertRaisesRegex(NoProgress, r"open PR count incomplete .*\(0 known, limit 1\)") as missing:
+                self.run_round([])
+            self.assertNotIn(">=", str(missing.exception))
+            self.assertEqual(self.calls, [])
+            # A partial count that already reaches the limit proves it reached.
+            with self.assertRaisesRegex(NoProgress, r"at least 1 open PRs in selected scope \(>= 1\)"):
+                self.run_round([row(10, ANT, blocking=False)])
+            self.assertEqual(self.calls, [])
+            other.return_value = 0
+            self.run_round([])
+            self.assertEqual(self.calls[0][0], "roadmap")
+
+    def test_missing_count_still_allows_maintenance(self):
+        with (
+            patch("tauceti_worker.account_pressure.project_forges", return_value=["github", "forgejo"]),
+            patch("tauceti_worker.account_pressure.read_other", return_value=None),
+        ):
+            self.run_round([row(20, RH)])
+            self.assertEqual(self.calls[0][:2], ("fix", 20))
 
     def test_explicit_pull_requests_override_the_umbrella(self):
         self.opts.prs = (40,)
@@ -679,6 +706,17 @@ class Prompt(unittest.TestCase):
             self.author("GRH", grh_round(current=(ANT, RH)))
         self.claims.begin_target_work.assert_not_called()
         self.assertEqual(self.prompts, [], "no model started")
+
+    def test_with_the_fallback_a_list_with_nothing_in_the_umbrella_draws_a_member(self):
+        with (
+            self.target_list((LATER, "future"), ("Other", "outside")),
+            patch.dict(os.environ, {"TAUCETI_ROADMAP_TARGETS_FALLBACK": "1"}),
+        ):
+            prompt = self.author("GRH", grh_round(ANT, current=(ANT, RH)))
+        self.claims.begin_target_work.assert_not_called()
+        self.assertNotIn("Your target is assigned", prompt)
+        self.assertIn(f"Start with `{ANT}`, the roadmap you were assigned. It was drawn from the umbrella", prompt)
+        self.assertIn(f"Within `{ANT}`, prefer the targets of §1.6, §3.2", prompt)
 
 
 class Visibility(unittest.TestCase):

@@ -146,6 +146,7 @@ RUN_STDLIB=(
   forgejo_reads.py
   github_accounts.py
   github_failure_reason.py
+  identity_halt.py
   github_ratelimit.py
   github_shared_transport.py
   github_fallback_pacing.py
@@ -190,6 +191,7 @@ RUN_STDLIB=(
   pr_targeting.py
   preflight_review_lake.py
   gh_min_version.py
+  doctor_mode.py
   workflow_scope.py
   prices.py
   progress_tool_failure_log.py
@@ -329,6 +331,7 @@ RUN_STDLIB=(
   status_labels.py
   target_list.py
   credits.py
+  audit_queue.py
   roadmap_reports.py
   target_landings.py
   target_maintenance.py

@@ -674,15 +674,15 @@ def revision_map_published(url: str, *, timeout: float = 30.0) -> bool:
     """Whether `url` serves a Lake revision map: an anonymous GET, validated like `lake_cache_probe.probe`.
     A 404 is False; any other failure raises, which the caller treats as unpublished."""
     import urllib.error
-    import urllib.request
 
     from tauceti_tools.assets.scripts.lake_cache_probe import parse_map
 
+    from tauceti_worker import cache_http
+
     from .github_app import ssl_context
 
-    request = urllib.request.Request(url, headers={"User-Agent": "tauceti-queue"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=ssl_context()) as response:
+        with cache_http.urlopen(url, timeout=timeout, context=ssl_context()) as response:
             raw = response.read()
     except urllib.error.HTTPError as error:
         if error.code == 404:
@@ -769,6 +769,63 @@ def publishing(phases: list[dict[str, Any]]) -> bool:
             return False
         started = started or phase.get("started_at") is not None
     return built and started
+
+
+# Outbox kinds that steer the queue itself (promotion, mixed-source sync, run cancellation, status
+# redelivery): the drain performs them before anything else.
+OUTBOX_CONTROL_KINDS = frozenset({"promote", "mixed-sync", "cancel_run", "retry_status_delivery"})
+# While the status sweep's refreshes wait behind other entries, one in this many drained entries is
+# a refresh, so a steady stream of other work cannot starve them.
+OUTBOX_SWEEP_SHARE = 4
+
+
+def _is_sweep_refresh(entry: dict[str, Any]) -> bool:
+    return entry["kind"] == "status_notice" and ":sweep:" in entry["key"]
+
+
+def _outbox_order(
+    pending: list[dict[str, Any]], due: list[dict[str, Any]], since_sweep: int = 0
+) -> list[dict[str, Any]]:
+    """The order in which the drain performs the `due` entries (`pending` is every pending entry, by id;
+    `since_sweep` counts the entries performed since the last sweep refresh, across drains).
+
+    First the control operations and the retained refs (as the batched push already does). Then each
+    membership label (`member-label:`, the `bors-staging` the review bots and the survey read to learn
+    that the queue holds a PR) unless an older pending entry, due or backing off, concerns the same PR:
+    it overtakes only other PRs' entries, so every PR's comments, closes and label changes keep their
+    order. Then the other entries, oldest first. The status sweep's refreshes (`_sweep_status_notices`)
+    come last: one per followed input whenever its batch or a batch ahead changes, so a landing or a
+    seal enqueues hundreds at once, and they held the labels enqueued after them for half an hour or
+    more (issue 1320). A status notice renders the input as it is when performed, so running a
+    refresh after later entries never shows an older state; one in `OUTBOX_SWEEP_SHARE` drained
+    entries is a refresh while both wait. Status notices carry no PR number and never hold a label."""
+    early: set[int] = set()
+    touched: set[str] = set()
+    for entry in pending:
+        number = loads(entry["payload"], {}).get("number") if entry["kind"] != "status_notice" else None
+        key = dumps(number) if number is not None else None
+        if entry["kind"] == "labels" and entry["key"].startswith("member-label:") and key not in touched:
+            early.add(entry["id"])
+        if key is not None:
+            touched.add(key)
+
+    def tier(entry: dict[str, Any]) -> int:
+        if entry["kind"] in OUTBOX_CONTROL_KINDS or entry["kind"] == "retain_ref":
+            return 0
+        return 1 if entry["id"] in early else 2
+
+    sweep = [e for e in due if _is_sweep_refresh(e)]
+    rest = sorted((e for e in due if not _is_sweep_refresh(e)), key=lambda e: (tier(e), e["id"]))
+    order: list[dict[str, Any]] = []
+    taken = 0
+    for entry in rest:
+        if taken < len(sweep) and since_sweep >= OUTBOX_SWEEP_SHARE - 1:
+            order.append(sweep[taken])
+            taken += 1
+            since_sweep = 0
+        order.append(entry)
+        since_sweep += 1
+    return order + sweep[taken:]
 
 
 def _finalizer_finding(finding: dict[str, Any]) -> bool:
@@ -1041,6 +1098,7 @@ class Controller:
         self._renewing_guard = threading.Lock()
         self._wake = threading.Event()
         self._reasons: list[str] = []
+        self._outbox_since_sweep = 0  # entries the drain performed since its last status sweep refresh
         # The last status document and the monotonic time it was taken, served by `status()` when the
         # lock is held by a long tick.
         self._status_snapshot: tuple[float, dict[str, Any]] | None = None
@@ -14498,7 +14556,7 @@ class Controller:
     def _drain_outbox(self, now: float) -> None:
         """Perform the due entries: several retained refs go in one push, the rest one by one, until
         `outbox_drain_budget_seconds` of wall time is spent; what remains waits for the next tick,
-        which the loop is woken to run at once.
+        which the loop is woken to run at once, in the order of `_outbox_order`.
 
         The GitHub calls run without the controller lock: each entry is re-read under the lock, its
         call made with the lock let go (`ControllerLock.unlocked`), and the outcome recorded under the
@@ -14507,11 +14565,8 @@ class Controller:
         with self._lock:
             started = time.monotonic()
             budget = float(self.setting("outbox_drain_budget_seconds"))
-            due = [
-                e for e in self.store.rows("outbox", {"state": "pending"}, order="id") if e["next_attempt_at"] <= now
-            ]
-            control = {"promote", "mixed-sync", "cancel_run", "retry_status_delivery"}
-            due.sort(key=lambda entry: (entry["kind"] not in control, entry["id"]))
+            pending = self.store.rows("outbox", {"state": "pending"}, order="id")
+            due = _outbox_order(pending, [e for e in pending if e["next_attempt_at"] <= now], self._outbox_since_sweep)
         performed = 0
         retains = [e for e in due if e["kind"] == "retain_ref"]
         if len(retains) > 1 and hasattr(self.source, "update_refs"):
@@ -14525,6 +14580,7 @@ class Controller:
                 self._wake.set()
                 return
             performed += 1
+            self._outbox_since_sweep = 0 if _is_sweep_refresh(entry) else self._outbox_since_sweep + 1
             self._drain_entry(entry, now)
 
     def _pending_entry(self, entry: dict[str, Any]) -> dict[str, Any] | None:

@@ -928,6 +928,8 @@ def drop_disagreeing_traces(checkout, ci_outputs, report, *, guard=None):
 
 
 FETCH_REUSE_SECONDS = 12 * 3600  # a recorded fetch is re-proved by a real one at least this often
+FETCH_REUSE_PROBES = 32  # unmapped revisions above the map a reused walk may confirm unpublished
+FETCH_REUSE_PROBE_SECONDS = 60  # for all of them together; past it, Lake runs
 _FETCH = contextvars.ContextVar("expanded_cache_fetch", default=None)
 
 
@@ -943,9 +945,12 @@ class FetchReuse:
     already assume. The mapping form is recorded host-wide, per workspace configuration, from a real
     fetch's own output, and re-proved by a real fetch every `FETCH_REUSE_SECONDS`.
 
-    A fetch is answered here only when the map is already in the download directory (for a walk,
-    HEAD's own map: Lake would ask the service about an unmapped HEAD first), every archive the map
-    names was seeded there, every local-path dependency exists, and a record matches. Otherwise Lake runs exactly as before. The
+    A fetch is answered here only when the map is already in the download directory, every archive
+    the map names was seeded there, every local-path dependency exists, and a record matches. For a
+    walk (no `--rev`), Lake asks the service about each commit above the first map it has; so
+    unless that map is HEAD's own, each of those commits must get the answer Lake would treat as
+    "not published" (HTTP 404) from the URL Lake itself requested for this configuration
+    (`_unpublished`). Otherwise Lake runs exactly as before. The
     answered mappings stay in memory (`virtual`) and enter the manifest as if Lake had written them;
     before Lake writes into the directory itself, they are written out first, so later writes win.
     `TAUCETI_CACHE_FETCH_REUSE=0` turns this off.
@@ -1061,24 +1066,149 @@ def read_revision_map(path):
     return rows
 
 
-def _fetch_revision(command, cwd, download):
-    """The revision whose map this fetch would use, when Lake would look no further than `download`.
+LAKE_LOOKUP = re.compile(r"revision ([0-9a-f]{40})[ \t]*\n[ \t]*local path: [^\n]*\n[ \t]*remote URL: (\S+)")
+CONFLICTING = ""  # `lookup_prefix`: Lake's log names lookups, but no single usable prefix
 
-    With `--rev`, that revision's map must be there. Without, HEAD's must: Lake asks the service
-    about each unmapped commit it walks past, and only Lake can answer that exactly as Lake would."""
+
+def lookup_prefix(output):
+    """The revision-map URL prefix Lake requested in `output` (its own log), None if it asked nothing.
+
+    Lake logs each service lookup as the revision, its local path and its remote URL,
+    `<prefix>/<revision>.jsonl`. The prefix (service endpoint, repository, platform and toolchain
+    scopes) is fixed by the workspace configuration a fetch record is keyed on. Lookups that
+    disagree, or a URL of another shape, give `CONFLICTING`."""
+    prefixes = set()
+    for revision, url in LAKE_LOOKUP.findall(output or ""):
+        suffix = f"/{revision}.jsonl"
+        if not url.endswith(suffix) or not url.startswith(("https://", "http://")):
+            return CONFLICTING
+        prefixes.add(url[: -len(suffix)])
+    if not prefixes:
+        return None
+    return prefixes.pop() if len(prefixes) == 1 else CONFLICTING
+
+
+def _unpublished(prefix, revision, cwd, env, *, timeout):
+    """True only when Lake's own lookup of this revision's map would read "none" (HTTP 404).
+
+    Run exactly as Lake's `getUrl?` runs it (`$CURL` or `curl`, `-s -L -w "%{stderr}%{json}\n"
+    --retry 3`, in the checkout with the fetch's environment): curl must exit 0 and its whole stderr
+    must be the one JSON object whose response code is 404. 200 is a map Lake would use, and
+    anything else fails Lake's fetch; so any other outcome, or `timeout` passing, is False here and
+    Lake runs. The service need not answer other clients alike (it refuses Python's with 403)."""
+    try:
+        result = subprocess.run(
+            [env.get("CURL") or "curl", "-s", "-L", "-w", "%{stderr}%{json}\n", "--retry", "3"]
+            + [f"{prefix}/{revision}.jsonl"],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            timeout=timeout,
+        )
+        if result.returncode != 0:
+            return False
+        data = json.loads(result.stderr.decode())
+        code = data["response_code"] if "response_code" in data else data.get("http_code")
+        return type(code) is int and code == 404
+    except Exception:
+        return False
+
+
+ELAN_ACTIVE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:[A-Za-z0-9_.+-]+) \(overridden by '([^']+)'\)$", re.M)
+
+
+def _toolchain_scope(cwd, env):
+    """The `/tc/` segment Lake puts in revision URLs for this checkout, or None if unsure.
+
+    Lake's segment is `toolchain2Dir` of its `ELAN_TOOLCHAIN`, which elan sets to the toolchain it
+    resolves when it launches Lake. So this answers only when the fetch's `lake` is elan's proxy
+    (the first `lake` on PATH past the worker's own wrapper), the environment names no toolchain
+    itself, and `elan show` says the checkout's own `lean-toolchain` selects a named release, the
+    name that file holds. Not `lean --print-prefix`: a round's `lean` is the worker's admission
+    wrapper, whose prefix is a private directory, and a path toolchain names its directory
+    differently in Lake's URL."""
+    if env.get("ELAN_TOOLCHAIN"):
+        return None
+    elan = shutil.which("elan", path=env.get("PATH"))
+    if not elan:
+        return None
+    wrapper = (HERE / "scripts").resolve()
+    lake = None
+    for folder in (env.get("PATH") or "").split(os.pathsep):
+        candidate = Path(folder or ".") / "lake"
+        if candidate.is_file() and os.access(candidate, os.X_OK) and candidate.resolve().parent != wrapper:
+            lake = candidate
+            break
+    if lake is None or os.path.realpath(lake) != os.path.realpath(elan):
+        return None  # a standalone Lake takes its toolchain name from elsewhere
+    shown = subprocess.run([elan, "show"], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
+    if shown.returncode != 0:
+        return None
+    active = shown.stdout.split("active toolchain", 1)[-1]
+    found = ELAN_ACTIVE.search(active)
+    file = Path(cwd).resolve() / "lean-toolchain"
+    if found is None or Path(found.group(2)).resolve() != file:
+        return None  # another override, or a format this does not know
+    name = found.group(1)
+    if file.read_text().strip() != name:
+        return None
+    return name.replace("/", "--").replace(":", "---")
+
+
+def _fetch_revision(command, cwd, download, env=None):
+    """`(revision, above)`: the map this fetch would use if `above` are all unpublished; or None.
+
+    With `--rev`, that revision's map must be in `download`, and `above` is empty. Without, Lake
+    walks `git rev-list HEAD -n <max-revs>`, takes the first commit whose map is in `download`, and
+    asks the service about each commit before it (`above`, at most `FETCH_REUSE_PROBES`). A fix
+    branch's own commits are usually unpublished, so its fetch resolves to the nearest mapped
+    ancestor once `_confirm_unpublished` has asked about them as Lake would."""
     maps = download / "revisions/TauCeti"
     revision = _option(command, "--rev")
-    if revision is None:
-        max_revs = _option(command, "--max-revs")
-        if max_revs is None or not max_revs.isdigit():
-            return None
-        head = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=60
-        )
-        if head.returncode != 0:
-            return None
-        revision = head.stdout.strip()
-    return revision if REVISION.fullmatch(revision) and (maps / f"{revision}.jsonl").is_file() else None
+    if revision is not None:
+        found = REVISION.fullmatch(revision) and (maps / f"{revision}.jsonl").is_file()
+        return (revision, []) if found else None
+    max_revs = _option(command, "--max-revs")
+    if max_revs is None or not max_revs.isdigit():
+        return None
+    count = int(max_revs)  # Lake reads `--max-revs=00` as 0 (the whole history) too
+    walk = subprocess.run(
+        ["git", "rev-list", "HEAD", *(["-n", str(count)] if count else [])],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if walk.returncode != 0:
+        return None
+    revisions = walk.stdout.split()
+    if not revisions or not all(REVISION.fullmatch(r) for r in revisions):
+        return None
+    index = next((i for i, r in enumerate(revisions) if (maps / f"{r}.jsonl").is_file()), None)
+    if index is None or index > FETCH_REUSE_PROBES:
+        return None  # no map within the walk (Lake reports the miss), or too many lookups to confirm
+    return revisions[index], revisions[:index]
+
+
+def _confirm_unpublished(prefix, above, cwd, env, *, probe=None):
+    """Whether Lake's lookup of every revision in `above` at `prefix` would answer 404 right now."""
+    if not above:
+        return True
+    if not isinstance(prefix, str) or not prefix:
+        return False  # no lookup URL recorded from Lake for this configuration
+    import urllib.parse
+
+    scope = _toolchain_scope(cwd, env)
+    if scope is None or urllib.parse.unquote(prefix.rsplit("/tc/", 1)[-1]) != scope or "/tc/" not in prefix:
+        return False  # the recorded URL is for another toolchain than this checkout's
+    probe = _unpublished if probe is None else probe
+    deadline = time.monotonic() + FETCH_REUSE_PROBE_SECONDS
+    for revision in above:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not probe(prefix, revision, cwd, env, timeout=remaining):
+            return False
+    return True
 
 
 def _path_dependencies_present(cwd):
@@ -1111,9 +1241,10 @@ def reuse_fetch(command, cwd, env):
             return None
         if not _path_dependencies_present(cwd):
             return None  # Lake would fail to load this workspace: let it say so.
-        revision = _fetch_revision(command, cwd, state.download)
-        if revision is None:
+        found = _fetch_revision(command, cwd, state.download, env)
+        if found is None:
             return None
+        revision, above = found
         rows = read_revision_map(state.download / "revisions/TauCeti" / f"{revision}.jsonl")
         if not rows:
             return None
@@ -1121,6 +1252,9 @@ def reuse_fetch(command, cwd, env):
         # Only what seeding already put there, which Lake would also find: nothing is linked late.
         if not all((artifacts / name).is_file() for name in set(rows.values())):
             return None  # Lake would download (and check) an archive: let Lake.
+        # Last, as the only network step: Lake would take a map CI published for any of these.
+        if not _confirm_unpublished(record.get("revision_url"), above, cwd, env):
+            return None
     except Exception as error:
         log(f"expanded cache: running Lake's fetch ({type(error).__name__}: {error})")
         return None
@@ -1137,8 +1271,11 @@ def before_fetch(env):
         state.materialize()
 
 
-def record_fetch(command, cwd, env):
-    """After Lake's own successful fetch, record the mapping form it wrote for this workspace."""
+def record_fetch(command, cwd, env, output=None):
+    """After Lake's own successful fetch, record the mapping form it wrote for this workspace.
+
+    `output` is that fetch's log: the revision-map URL prefix Lake requested there is kept with the
+    record (`lookup_prefix`), so a later walk can ask the service exactly what Lake asked."""
     state = _fetch_reuse(env)
     if state is None:
         return
@@ -1168,9 +1305,15 @@ def record_fetch(command, cwd, env):
         known = read_json(path)
         at = known.get("at")
         fresh = isinstance(at, (int, float)) and 0 <= time.time() - at < FETCH_REUSE_SECONDS / 12
-        if known.get("template") == template and fresh:
+        prefix = lookup_prefix(output)
+        if prefix is None and known.get("template") == template and isinstance(known.get("revision_url"), str):
+            prefix = known["revision_url"]  # this fetch asked the service nothing; keep the last URL Lake used
+        if known.get("template") == template and fresh and known.get("revision_url") == (prefix or None):
             return
-        atomic_json(path, dict(template=template, at=time.time(), revision=revision))
+        value = dict(template=template, at=time.time(), revision=revision)
+        if prefix:  # an unclear log (`CONFLICTING`) drops the URL: walks above a map then run Lake
+            value["revision_url"] = prefix
+        atomic_json(path, value)
     except Exception as error:
         log(f"expanded cache: not recording this fetch for reuse ({type(error).__name__}: {error})")
 

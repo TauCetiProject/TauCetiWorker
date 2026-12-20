@@ -32,7 +32,10 @@ account's existing manager. Its `TAUCETI_FLEET_ADMISSION_FILE` names a private,
 controller-owned version-1 JSON policy with `expires_at` and an allowed `workers`
 list. The controller refreshes it while running. Missing, malformed, expired, or
 clock-inconsistent policies prevent new rounds and paid Claude API admissions;
-an already-started agent session runs to completion. Workers report
+an already-started agent session runs to completion. A review round is checked
+before its engine starts; its engine builds nothing and its reviewers have no
+shell, so its paid Claude API calls are admitted without a further fleet check
+(funding checks still apply to each call). Workers report
 `waiting-capacity` while draining instead of being terminated. Workers without
 the environment variable behave as before.
 
@@ -279,6 +282,7 @@ tauceti workers disable reviewer   # persist desired stopped state
 tauceti workers enable reviewer    # and start it again
 tauceti workers restart reviewer   # after its current round, without changing desired state
 tauceti workers remove reviewer    # drop the definition and stop it
+tauceti workers clear-halt reviewer  # after an identity halt; see below
 ```
 
 ## Editing the file directly
@@ -355,7 +359,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | `id` | string | required | `[a-z0-9-]+`, at most 40 characters; namespaces the worker's state, checkout, review store, and logs |
 | `enabled` | bool | `true` | Desired running state. `false` stops the worker without forgetting it |
 | `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax` |
-| `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token |
+| `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token. A wrong login or a suspended account is an [identity halt](#identity-halt); a rejected credential is a wait that ends once it is fixed |
 | `max_open_prs` | positive integer | `32` | Open-PR cutoff for roadmap authoring. CLI `--max-open-prs` and `TAUCETI_MAX_OPEN_PRS` also configure it. Science-account workers use `128`. |
 | `github_state_url` | string | public Tau Ceti mirror | Shared GitHub state service. Clients use its newest available data, with direct fallback on unavailable coverage or transport. See [service operations](../services/github-state/README.md). |
 | `github_state_token_file` | string | unset | Private client-token file for the service; installation credentials stay on the server. |
@@ -370,11 +374,13 @@ other top-level key is an error, as is any unrecognized field inside a
 | `roadmap_skip` | string list | `[]` | Roadmap areas to exclude. `roadmap_only` wins on overlap |
 | `all_roadmaps` | bool | unset | `true`: rounds that choose their own area choose among every roadmap, not only the core ones. `false`: only the core ones, even when the manager's environment sets `TAUCETI_ALL_ROADMAPS=1`. Unset: as that environment says |
 | `roadmap_targets` | string | unset | Absolute path of an operator [target list](target-lists.md). Roadmap rounds author only its open items whose prerequisites have landed, one claimed item per round. Owned marked pull requests also take priority within each existing maintenance/review stage. Several workers may name the same file |
+| `roadmap_targets_fallback` | bool | `false` | With `roadmap_targets`, a round the list offers nothing [authors open work](target-lists.md#open-work-when-the-list-offers-nothing) under `max_open_prs` |
 | `goal` | string | unset | Name of a [goal](target-lists.md#goals): roadmap rounds author from `goals/NAME-items.md` of the roadmap repository, as `--goal NAME`. Letters, digits, `_` and `-`. Blank means none, overriding a `TAUCETI_GOAL` the manager inherited; unset leaves both goal variables to the worker's environment. Exclusive with `roadmap_targets` |
 | `goal_only` | bool | `false` | `--goal-only`: a round with no eligible goal item authors nothing instead of drawing one of the goal's areas. Requires `goal`. Whenever `goal` is set, even blank, the worker is launched with `--goal-only` or `--no-goal-only`, so `TAUCETI_GOAL_ONLY` from the manager's environment does not apply |
 | `roadmap_extra_identities` | string list | `[]` | Extra GitHub logins whose claimed intentions count as this worker's own |
 | `extra_roadmap_prompt` | string | unset | Operator guidance rendered into the roadmap prompt, steering target choice within the designated roadmap. Not blank, at most 4096 characters; other phases ignore it |
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
+| `reactions` | bool | `true` | Whether a contest re-review is claimed with a 👀 on GitHub as well as in the shared GitHub state directory; `false` keeps the claim only in that directory (`--no-reactions`); no effect on a Forgejo source, which coordinates with Git leases |
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
 | `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, or Kiro. Requires an explicit `agent` |
@@ -400,6 +406,92 @@ becomes false and restarts an enabled worker when any other field changes,
 without disturbing unchanged workers. Like `workers restart`, a changed
 definition takes effect after the worker's current round finishes, never by
 killing it; disabling or removing a worker stops it at once.
+
+### Identity halt
+
+Each selected source with a configured identity is asked which account its
+credential belongs to before the loop starts and once at the start of every
+round, one request each time: GitHub's `GET /user` for a worker with
+`github_account`, and the Forgejo source's `GET /api/v1/user` for a worker with
+`--forgejo` and `TAUCETI_FORGEJO_USER_ID` in its environment. `workers.toml`
+has no source selection yet, so a managed worker is checked on GitHub only.
+Two answers stop the worker until a person intervenes:
+
+| Reason | GitHub's answer | Forgejo's answer |
+| --- | --- | --- |
+| `<forge>:identity-mismatch` | A login other than `github_account` | A native user ID other than `TAUCETI_FORGEJO_USER_ID` |
+| `github:account-halt` | HTTP 403 stating that the account is suspended or locked | (none) |
+
+`<forge>` is `github` or `forgejo`. The worker writes the reason, the forge, a
+description naming the forge, and the time to `state/<worker-id>/halt.json`:
+
+```json
+{"reason": "forgejo:identity-mismatch", "forge": "forgejo", "detail": "Forgejo https://git.example.org: expected user 3, but the credential belongs to other (user 4); point TAUCETI_FORGEJO_TOKEN_FILE at a token for user 3", "at": "2026-11-11T03:09:11Z"}
+```
+
+It exits with status 84. Its loop ends without backoff or another round, and
+the manager leaves it stopped under every `restart` policy. A round also
+reports its halt to the loop over a pipe of its own, so the loop stops even
+when the file could not be written (a full disk, say); a later start then
+checks the forge again. A round that exits 84 without reporting a halt or
+leaving that file (an agent or the review engine can use the status too) is an
+ordinary failed round. The status record
+carries `state = "halted"`, `halt_reason` (the reason above) and
+`failure_reason` (the description); `workers status` shows the worker as
+`halted` with that reason. While the file exists, `tauceti work` for that
+worker id exits 84 again before it reads a credential or contacts either forge.
+Once the account is in order, read and remove the record, then start the
+worker:
+
+```bash
+tauceti workers clear-halt reviewer
+tauceti workers restart reviewer
+```
+
+`workers clear-halt` removes the record the worker reported in its status when
+it halted, provided that status came from a manager running the same
+configuration file; the record may lie under a data root inherited from the
+manager's launch environment; otherwise it runs `tauceti work --worker-id reviewer --clear-halt`
+with the worker's own `conf` and `env`. For a worker the manager does not run, use
+that `work` command directly.
+
+Rate limits, other GitHub 403 responses such as a missing scope or SSO
+enforcement, server errors, and network failures are not halts. On GitHub,
+before the loop they are retried or waited out, and one that persists is an
+ordinary failure; at the start of a round the round proceeds on the loop's
+earlier verification. On Forgejo the round proceeds and discovery reports the
+source unavailable, but no Forgejo work runs as anyone else: binding the source
+for execution compares its actor with `TAUCETI_FORGEJO_USER_ID` again and halts
+on a different user, and the round's Git credential helper and `gh` and claim
+wrappers use a private copy of the token it verified, so a token file replaced
+during the round is not used until the next round checks it. A halt belongs to a worker id, so a start that fails before
+`work` has auto-assigned one exits 84 without writing a file. A source without
+a configured identity is never checked or halted.
+
+A rejected credential is not a halt, since logging in again or replacing the
+token fixes it without anything to clear: an HTTP 401 from either forge
+(`<forge>:invalid-credentials`), or an HTTP 403 from Forgejo
+(`forgejo:forbidden`). Forgejo answers `GET /user` with 403 for a suspended, login-prohibited or
+unactivated account and also for a token without the `read:user` scope, and
+the worker cannot tell these apart, so a Forgejo 403 waits rather than halts.
+A round that gets one of these answers exits 85 with `state = "waiting-auth"`,
+`auth_reason` (the reason above) and `detail` (the description) in its status;
+`workers status` shows the worker waiting for a forge to accept its
+credential. The loop then rechecks without starting a round, after 60 seconds
+and doubling to at most 15 minutes, each recheck one request per configured
+forge. GitHub's credential is looked up afresh on each recheck (the account's
+stored `gh` login, or the token the worker was launched with), and Forgejo's
+token file is read again, so a fixed credential resumes the worker within 15
+minutes. A `work --loop` that gets one of these answers before its first round
+waits the same way instead of exiting. A wrong account or a suspended GitHub
+account found while waiting is a halt as above.
+
+A worker with `--no-github --forgejo` still uses GitHub for shared coordination
+(author target leases, the review archive, roadmap issues), so with
+`github_account` it is checked and halted on GitHub as well; that coordination
+then uses only the verified `github_account` credential, never `gh`'s active
+login. Without `github_account` it uses `gh`'s active login, unchecked, as
+before.
 
 `env` exists for running one worker differently from its peers when the
 difference has no flag: an A/B of a build setting, for instance. It is part of
@@ -529,12 +621,21 @@ Most preparations have nothing to expand, yet each ran `lake cache get` twice (t
 main) at about a minute of CPU each, only to rewrite mappings the host already had. A fetch's
 effect is fixed by the revision map it picks, the archives that map names and the mapping form
 Lake writes for a row. So when the map Lake would pick is already in the round's download
-directory (with `--rev`, that revision; without, HEAD, since Lake asks the service about any
-unmapped commit first), every archive it names was seeded there, every local-path dependency
+directory (with `--rev`, that revision; without, the first commit on `git rev-list HEAD -n
+<max-revs>` with a map there), every archive it names was seeded there, every local-path dependency
 exists, and a real fetch for the same workspace configuration (lakefile, `lake-manifest.json`,
 `lean-toolchain`, `.lake/package-overrides.json`, Lake executable, `ELAN_TOOLCHAIN`, Lake
 configuration and command shape) recorded its mapping form under the pool's
 `fetch-reuse/` in the last 12 hours, preparation answers the fetch itself and Lake does not run.
+Without `--rev`, Lake asks the service about each commit above that first map, so a fix branch,
+whose own commits CI has usually not published, would always run Lake. Preparation instead asks
+the service the same question, last and only once everything local qualifies: the same `curl`
+command Lake runs, in the checkout with the fetch's environment, at the revision-map URL Lake
+logged for this configuration (kept in the record, and used only while its toolchain scope names
+the toolchain elan selects for the checkout). Only when each of those commits (at most 32, within
+60 seconds in all) gets a 404, which Lake reads as "no map", is the walk answered from the nearest
+mapped ancestor. Any other answer, including a published map or an error, runs Lake. These
+answers are not remembered between rounds.
 Anything else, including any error, runs Lake as before, and a real fetch re-records. Answered
 mappings enter the manifest exactly as Lake's would; a later real fetch in the same round still
 writes after them. The receipt counts `fetch_reused`; `TAUCETI_CACHE_FETCH_REUSE=0` turns it off.
@@ -828,6 +929,7 @@ entry with `enabled = true`.
 | `--roadmap-skip AREAS` | `roadmap_skip`, as a comma-separated list |
 | `--all-roadmaps`, `--no-all-roadmaps` | `all_roadmaps` (`true`, `false`); neither leaves it unset |
 | `--roadmap-targets FILE` | `roadmap_targets`, made absolute |
+| `--roadmap-targets-fallback` | `roadmap_targets_fallback` |
 | `--goal NAME` | `goal` |
 | `--goal-only` | `goal_only` |
 | `--extra-roadmap-prompt TEXT` | `extra_roadmap_prompt` |
@@ -839,8 +941,9 @@ entry with `enabled = true`.
 | `--stream` | `stream` |
 | `--isolate-home` | `isolate_home`; useful when the id is `default` |
 
-`add` cannot set `roadmap_extra_identities`, `respect_claims`, or `restart`, and
-always writes `enabled = true`. Use `workers edit` for those.
+`add` cannot set `roadmap_extra_identities`, `respect_claims`, `reactions`,
+or `restart`, and always writes `enabled = true`. Use `workers edit` for
+those.
 
 ## Actions
 

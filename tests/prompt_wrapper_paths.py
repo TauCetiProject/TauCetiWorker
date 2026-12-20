@@ -263,6 +263,23 @@ def main():
         ]
         check(f"{name}: both variants say the same about the quality pass", lines[0] and lines[0] == lines[1])
 
+    # Authoring agents never keep a round open waiting for another PR to land, in either variant.
+    no_wait = (
+        "never wait for a landing",
+        "do not poll the merge queue",
+        "do not `sleep` waiting for a PR to land",
+        "name that PR in your final report",
+        "unless you retreat without a PR as below",
+        "builds on current `main` and still makes genuine progress",
+    )
+    for helper in ("0", "1"):
+        environment = {k: v for k, v in os.environ.items() if k != "TAUCETI_VERIFY_HELPER"}
+        environment["TAUCETI_VERIFY_HELPER"] = helper
+        with patch.dict(os.environ, environment, clear=True):
+            text = fill_prompt(PROMPTS / "roadmap.md", **CALL_SITES["roadmap.md"])
+        missing = [phrase for phrase in no_wait if phrase not in text]
+        check(f"roadmap.md: never waits in-round for a landing (TAUCETI_VERIFY_HELPER={helper})", not missing)
+
     # 8) Agents run the duplicate and proof-length checks and decline the others unless the operator
     # chose --full-quality (TAUCETI_FULL_QUALITY=1), in every quality-pass prompt of either variant.
     for full in (None, "0", "1"):

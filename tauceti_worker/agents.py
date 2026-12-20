@@ -1187,6 +1187,16 @@ def _foreground_shell_env(deadline: float, limit_seconds: float | None = None) -
     }
 
 
+# Claude Code's Bash startup file (``CLAUDE_ENV_FILE``) for unattended agents: it keeps every command's
+# stdin at EOF, so a command that reads stdin by mistake (``grep pattern $(cat empty-list)``,
+# ``cat > file`` with no heredoc) ends at once instead of waiting out the shell limit. Claude's own
+# redirect misses compound commands (anthropics/claude-code#84424); explicit redirections and heredocs
+# still win. A CLAUDE_ENV_FILE the worker inherited is still sourced after it
+# (``TAUCETI_INHERITED_CLAUDE_ENV_FILE``). The queue's repair agents supply their own file (``repair.prepare_claude_shell_env``),
+# which does the same and also sources their shell guard.
+AGENT_BASH_ENV = Path(__file__).with_name("agent-bash-env.sh")
+
+
 # Linux rejects any single argv string above MAX_ARG_STRLEN (128 KiB) with E2BIG, so a prompt longer
 # than this many UTF-8 bytes leaves argv and is written to the agent's stdin instead. Half the kernel
 # limit keeps a wide margin for multi-byte text and for wrapper commands that re-quote their arguments.
@@ -1336,10 +1346,14 @@ def host_agent_argv(
         if profile.effort:
             argv += ["--effort", profile.effort]
         argv += ["--dangerously-skip-permissions"]
-        if shell_env := env.get("TAUCETI_REPAIR_CLAUDE_ENV_FILE"):
-            # Queue-owned startup configuration must beat project/user env settings.
-            # Explicit command redirections still override this default Bash stdin.
-            argv += ["--settings", json.dumps({"env": {"CLAUDE_ENV_FILE": shell_env}})]
+        # The worker's startup file must beat project/user env settings and an inherited
+        # CLAUDE_ENV_FILE, so it goes in --settings (AGENT_BASH_ENV).
+        shell_env = env.get("TAUCETI_REPAIR_CLAUDE_ENV_FILE")
+        if not shell_env:
+            shell_env = str(AGENT_BASH_ENV)
+            if inherited := env.get("CLAUDE_ENV_FILE"):
+                env["TAUCETI_INHERITED_CLAUDE_ENV_FILE"] = inherited
+        argv += ["--settings", json.dumps({"env": {"CLAUDE_ENV_FILE": shell_env}})]
     return argv, env
 
 
@@ -1991,7 +2005,6 @@ KIRO_BUBBLE_MIN_VERSION = "0.7.31"
 # cache miss is non-fatal here. The custom domain is also what TauCeti's own CI publishes and reads
 # through (the LAKE_CACHE_*_PUBLIC repo variables). Keep the two in step.
 TAUCETI_CACHE_DOMAIN = os.environ.get("TAUCETI_CACHE_DOMAIN", "cache.taucetiproject.org")
-CACHE_PROBE_USER_AGENT = "tauceti-worker (+https://github.com/kim-em/TauCetiWorker)"
 TAUCETI_CACHE_SERVICE = os.environ.get("TAUCETI_CACHE_SERVICE", "tauceti-public")
 TAUCETI_CACHE_ARTIFACT_URL = os.environ.get("TAUCETI_CACHE_ARTIFACT_URL", f"https://{TAUCETI_CACHE_DOMAIN}/artifacts")
 TAUCETI_CACHE_REVISION_URL = os.environ.get("TAUCETI_CACHE_REVISION_URL", f"https://{TAUCETI_CACHE_DOMAIN}/revisions")
@@ -2340,7 +2353,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
                 output.seek(offset)
                 detail = output.read().decode(errors="replace")
             if rc == 0:
-                record_fetch(command, cwd, env)
+                record_fetch(command, cwd, env, detail)
                 log(f"host build caches: {label} cache ready")
                 return "ready"
             if attempt == 1 and re.search(r"(?i)no space left on device|disk quota exceeded|\bENOSPC\b", detail):
@@ -2570,17 +2583,16 @@ def tauceti_cache_unreachable_reason() -> str | None:
     where it is one loud line, not 30 minutes into a build the cache existed to avoid.
     """
     import urllib.error
-    import urllib.request
+
+    from . import cache_http
 
     if not TAUCETI_CACHE_REVISION_URL:
         return None
     url = f"{TAUCETI_CACHE_REVISION_URL}/"
     try:
-        # Cloudflare fronts the cache and answers 403 to Python's default `Python-urllib/x.y` user
-        # agent (a bot rule), which this probe would then report as "bucket not publicly readable"
-        # and stop every round. curl and Lake, which identify themselves, get the healthy 404.
-        req = urllib.request.Request(url, headers={"User-Agent": CACHE_PROBE_USER_AGENT})
-        with urllib.request.urlopen(req, timeout=30):
+        # cache_http identifies the client: the CDN answers urllib's default User-Agent 403, which
+        # this probe would report as "bucket not publicly readable" and stop every round.
+        with cache_http.urlopen(url, timeout=30):
             return None
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):

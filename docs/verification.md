@@ -26,6 +26,9 @@ A verification stops itself two minutes before the agent's shell budget (`BASH_M
 one hour by default) would kill it, or after `TAUCETI_VERIFY_DEADLINE_S` seconds when that is set.
 It records the phase it reached as incomplete with reason `deadline` instead of being killed with
 nothing recorded. Outputs already built are kept, so rerunning the verify continues the build.
+The default prompts' shared checks (`tauceti-local-checks verify`, `verification_resources.verify_shared`)
+stop at the same deadline: they interrupt the checks' process group, print the summary and exit 124
+with `local-checks: exit 124 (incomplete; rerun to continue)`. A rerun continues Lake's build.
 
 All stages run the whole-library `lake build --iofail` (or the lazy build below), fast changed-file axiom diagnostics,
 module-system, source style lint, changed-module environment/documentation lint, and the shim ratchet.

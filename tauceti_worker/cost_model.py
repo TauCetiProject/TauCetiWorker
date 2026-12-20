@@ -1285,6 +1285,37 @@ def infrastructure_model(
     }
 
 
+def current_ci_model(infrastructure: dict, *, reference_repo_loc: float, current_repo_loc: float) -> dict:
+    """Scale the per-merged-PR CI estimate from the reference size to the current repository size.
+
+    Only the repository-wide component scales with existing LOC. This needs no AI-cost figure, so
+    the CI headline is available even when the local sample cannot price an AI scenario.
+    """
+    decomposition = infrastructure["ci"]["decomposition"]
+    current_scale = current_repo_loc / reference_repo_loc
+    current_ci = {
+        "reference_repo_loc": reference_repo_loc,
+        "current_repo_loc": current_repo_loc,
+    }
+    for key in (
+        "runner_minutes_per_merged_pr",
+        "vcpu_hours_per_merged_pr",
+        "equivalent_usd_per_merged_pr",
+    ):
+        current_ci[key] = sum(
+            component[key] * (current_scale if name == "repository" else 1) for name, component in decomposition.items()
+        )
+    current_ci["decomposition"] = {
+        name: {
+            key: value * (current_scale if name == "repository" else 1)
+            for key, value in component.items()
+            if key.endswith("per_merged_pr")
+        }
+        for name, component in decomposition.items()
+    }
+    return current_ci
+
+
 def loc_cost_model(
     infrastructure: dict,
     *,
@@ -1319,24 +1350,9 @@ def loc_cost_model(
     all_infra_at_reference = sum(per_changed.values()) + cache_per_changed
     upper_slope = all_infra_at_reference / reference_repo_loc
     current_scale = current_repo_loc / reference_repo_loc
-    current_ci = {
-        key: sum(
-            component[key] * (current_scale if name == "repository" else 1) for name, component in decomposition.items()
-        )
-        for key in (
-            "runner_minutes_per_merged_pr",
-            "vcpu_hours_per_merged_pr",
-            "equivalent_usd_per_merged_pr",
-        )
-    }
-    current_ci["decomposition"] = {
-        name: {
-            key: value * (current_scale if name == "repository" else 1)
-            for key, value in component.items()
-            if key.endswith("per_merged_pr")
-        }
-        for name, component in decomposition.items()
-    }
+    current_ci = current_ci_model(
+        infrastructure, reference_repo_loc=reference_repo_loc, current_repo_loc=current_repo_loc
+    )
 
     projections = []
     for loc in projection_locs:
@@ -1506,10 +1522,10 @@ def format_report(report: dict) -> str:
             f"  prior local sessions in area vs claim time: Spearman rho={corr['rho']:.2f} (n={corr['n']}; exploratory)"
         )
     infra = report["infrastructure"]
-    current_ci = report["loc_cost"]["current_ci"]
+    current_ci = report["current_ci"]
     lines.append("")
     lines.append(
-        f"CI model at current N={report['loc_cost']['current_repo_loc']:.3e}: "
+        f"CI model at current N={current_ci['current_repo_loc']:.3e}: "
         f"{current_ci['runner_minutes_per_merged_pr']:.1f} runner-min/merged PR, "
         f"{current_ci['vcpu_hours_per_merged_pr']:.2f} vCPU-h, "
         f"${current_ci['equivalent_usd_per_merged_pr']:.2f} equivalent compute"
@@ -1583,4 +1599,10 @@ def format_report(report: dict) -> str:
             f"${upper['marginal_slope_usd_per_existing_loc']:.3e} N"
         )
         lines.append(f"  caveat: {loc['caveat']}")
+    else:
+        lines.append("")
+        lines.append(
+            "LOC cost: omitted; the local sample prices no AI scenario "
+            "(use the full transcript history or pass --ai-usd-per-changed-loc)"
+        )
     return "\n".join(lines)
