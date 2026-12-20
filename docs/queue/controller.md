@@ -1075,7 +1075,7 @@ and reported in status:
 | `membership_label` | `bors-staging` | label added to member PRs at insertion |
 | `repaired_label` | `repaired-in-queue` | label added to a landed member whose commit the queue modified (one with an edit summary), created in the repository on first use; empty disables it |
 | `insertion_probe_budget_seconds` | 20 | wall-clock budget of one tick's insertion probes; the rest wait for the next tick, which follows at once |
-| `outbox_drain_budget_seconds` | 20 | wall-clock budget of one tick's outbox drain; the rest wait for the next tick, which follows at once |
+| `outbox_drain_budget_seconds` | 20 | wall-clock budget of one tick's outbox drain; the rest wait for the next tick, which follows at once. The drain performs control operations (`promote`, `mixed-sync`, `cancel_run`, `retry_status_delivery`) and retained refs first, then membership labels (`member-label:`) that no older pending entry for the same PR precedes, then everything else oldest first; the status sweep's refreshes come last, one in four drained entries while other work waits (`_outbox_order`), so the burst of refreshes after a landing or seal does not hold back `bors-staging` |
 | `prepare_open_batches` | true | create `prepare` tasks for quiet open batches, and pre-rebase such a batch with an agent only once it is prepared |
 | `prepare_min_members` | 20 | members an open batch needs before it is prepared |
 | `prepare_quiet_seconds` | 600 | time since the last insertion before an open batch is prepared |
