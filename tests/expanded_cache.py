@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -730,6 +732,27 @@ class Cache(unittest.TestCase):
         self.assertEqual(helper.read_text(), "int main;\n")
         self.assertFalse(refused.exists(), "the helper compile went through the lean-pressure wrapper")
         self.assertEqual(list((self.pool / "helpers").glob("*.failed.json")), [])
+        # Another round building the same helper: the canonical store fails at once, expansion waits.
+        helper.unlink()
+        held, release = threading.Event(), threading.Event()
+
+        def other_round():
+            with cache.locked(self.pool, "helper-" + helper.name):
+                held.set()
+                release.wait(10)
+                helper.write_text("theirs")
+
+        builder = threading.Thread(target=other_round)
+        builder.start()
+        self.addCleanup(builder.join)
+        self.addCleanup(release.set)
+        held.wait(10)
+        with patch.object(cache, "lean_prefix", return_value=overlay):
+            with self.assertRaises(BlockingIOError):
+                cache.native(self.root, dict(os.environ), self.pool)
+            threading.Timer(0.3, release.set).start()
+            waited = cache.native(self.root, dict(os.environ), self.pool, deadline=time.monotonic() + 10)
+        self.assertEqual(waited.read_text(), "theirs")
         # A bare toolchain (no wrapper) is its own compiler; a wrapper naming no compiler is an error.
         self.assertEqual(cache.unwrapped_lean(toolchain / "bin/lean"), (toolchain / "bin/lean").resolve())
         (overlay / cache.PRESSURE_MARKER).unlink()
@@ -746,7 +769,7 @@ class Cache(unittest.TestCase):
             atomic_json(download / "outputs/TauCeti" / (key * 16 + ".json"), dict(data=archive))
         probes = []
 
-        def slow_helper(cwd, env, pool):
+        def slow_helper(cwd, env, pool, *, deadline=None):
             # Another round wanting the same entries must get their locks while this build runs.
             with cache.locked_all(pool, [a[:-5] for a in archives], deadline=None):
                 probes.append("free")

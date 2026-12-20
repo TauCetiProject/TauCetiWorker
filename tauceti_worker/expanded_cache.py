@@ -224,7 +224,16 @@ def unwrapped_lean(binary):
             raise OSError(f"lean-pressure wrapper {binary} names no compiler: {error}") from error
 
 
-def native(cwd, env, pool):
+# Long enough for another round's helper build (lean -c with its retries, then leanc) to finish.
+HELPER_WAIT_SECONDS = 300
+
+
+def native(cwd, env, pool, *, deadline=None):
+    """This toolchain's shared-cache hash helper, built once and kept in the pool.
+
+    With a monotonic `deadline`, wait (until then) for another round building the same helper,
+    instead of failing at once; expansion waits, the canonical store does not.
+    """
     clean = dict(env, LEAN_PATH="")
     clean.pop("LEAN_SYSROOT", None)
     prefix = lean_prefix(cwd, clean)
@@ -243,9 +252,21 @@ def native(cwd, env, pool):
     failed = target.with_suffix(".failed.json")
     if read_json(failed).get("until", 0) > time.time():
         raise OSError("shared-cache helper unavailable for this toolchain (retried hourly)")
-    with locked(pool, "helper-" + key):
+    # The toolchain's own `lean`, not the lean-pressure wrapper: this compile takes about a second
+    # and 430 MB, while the wrapper waits as long as host memory use is above its limit for a 9 GB
+    # TauCeti file, and timed out every round's helper build on a host busy with CI VMs. A watchdog
+    # toolchain (TauCetiTools perf) keeps the compiler it wraps at `bin/lean-real`. Resolved before
+    # the failure marker can be written: a damaged overlay is not a broken toolchain.
+    launcher = prefix / "bin/lean-real"
+    compiler = unwrapped_lean(launcher if launcher.exists() else prefix / "bin/lean")
+    arguments = ["-c", "Main.c", "Main.lean"]
+    if clean.get("TAUCETI_LEAN_SERIAL_ELAB") == "1":
+        arguments.insert(0, "-DElab.async=false")  # as the wrapper's `compiler_arguments` would
+    with locked(pool, "helper-" + key, deadline=deadline):
         if target.is_file():
             return target
+        if read_json(failed).get("until", 0) > time.time():
+            raise OSError("shared-cache helper unavailable for this toolchain (retried hourly)")
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             with (
@@ -255,15 +276,11 @@ def native(cwd, env, pool):
                 work = Path(tmp)
                 leases.enter_context(locked(pool, "helperstage-" + work.name))
                 shutil.copyfile(driver, work / "Main.lean")
-                # The toolchain's own `lean`, not the lean-pressure wrapper: this compile takes
-                # about a second and 430 MB, while the wrapper waits as long as host memory use is
-                # above its limit for a 9 GB TauCeti file, and timed out every round's helper build
-                # on a host busy with CI VMs. A host busy with many rounds' expansions can still run
-                # `lean -c` past its deadline. It is one process that writes `Main.c` by rename, so
-                # `run_tool` may retry it.
+                # A host busy with many rounds' expansions can run `lean -c` past its deadline.
+                # It is one process that writes `Main.c` by rename, so `run_tool` may retry it.
                 run_tool(
                     subprocess.run,
-                    [str(unwrapped_lean(prefix / "bin/lean")), "-c", "Main.c", "Main.lean"],
+                    [str(compiler), *arguments],
                     cwd=work,
                     env=clean,
                     check=True,
@@ -715,8 +732,12 @@ def _expand(
             if program is None:
                 # Before the exclusive entry locks, which every other round needing these entries
                 # waits on with no deadline: a slow or failing helper build then holds up only
-                # this round. After the first build it is a cached file lookup.
-                program = native(cwd, env, pool)
+                # this round. After the first build it is a cached file lookup. Another round
+                # building the same helper is waited for, but not for ever.
+                try:
+                    program = native(cwd, env, pool, deadline=min(deadline, time.monotonic() + HELPER_WAIT_SECONDS))
+                except BlockingIOError:
+                    raise Unavailable("hash helper still being built by another round") from None
             try:
                 # Another publisher is useful work: wait for it, then hydrate its entry.
                 keys = [archive[:-5] for _, archive, *_ in missing + unusable]
