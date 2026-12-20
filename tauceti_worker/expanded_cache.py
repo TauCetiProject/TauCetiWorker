@@ -1114,24 +1114,45 @@ def _unpublished(prefix, revision, cwd, env, *, timeout):
         return False
 
 
+ELAN_ACTIVE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:[A-Za-z0-9_.+-]+) \(overridden by '([^']+)'\)$", re.M)
+
+
 def _toolchain_scope(cwd, env):
     """The `/tc/` segment Lake puts in revision URLs for this checkout, or None if unsure.
 
-    Lake uses `ELAN_TOOLCHAIN`, which elan sets to the toolchain it resolves for the checkout
-    (override or `lean-toolchain`); elan's toolchain directory is named by the same mangling
-    (`toolchain2Dir`). So ask elan which `lean` it resolves here, in the fetch's environment. Not
-    `lean --print-prefix`: a round's `lean` is the worker's admission wrapper, whose prefix is a
-    private directory, not the toolchain's."""
+    Lake's segment is `toolchain2Dir` of its `ELAN_TOOLCHAIN`, which elan sets to the toolchain it
+    resolves when it launches Lake. So this answers only when the fetch's `lake` is elan's proxy
+    (the first `lake` on PATH past the worker's own wrapper), the environment names no toolchain
+    itself, and `elan show` says the checkout's own `lean-toolchain` selects a named release, the
+    name that file holds. Not `lean --print-prefix`: a round's `lean` is the worker's admission
+    wrapper, whose prefix is a private directory, and a path toolchain names its directory
+    differently in Lake's URL."""
+    if env.get("ELAN_TOOLCHAIN"):
+        return None
     elan = shutil.which("elan", path=env.get("PATH"))
     if not elan:
         return None
-    found = subprocess.run([elan, "which", "lean"], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
-    if found.returncode != 0:
+    wrapper = (HERE / "scripts").resolve()
+    lake = None
+    for folder in (env.get("PATH") or "").split(os.pathsep):
+        candidate = Path(folder or ".") / "lake"
+        if candidate.is_file() and os.access(candidate, os.X_OK) and candidate.resolve().parent != wrapper:
+            lake = candidate
+            break
+    if lake is None or os.path.realpath(lake) != os.path.realpath(elan):
+        return None  # a standalone Lake takes its toolchain name from elsewhere
+    shown = subprocess.run([elan, "show"], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
+    if shown.returncode != 0:
         return None
-    toolchain = Path(found.stdout.strip()).parent.parent
-    if toolchain.parent.name != "toolchains":
-        return None  # not an elan toolchain directory: Lake's name for it is unknown here
-    return toolchain.name
+    active = shown.stdout.split("active toolchain", 1)[-1]
+    found = ELAN_ACTIVE.search(active)
+    file = Path(cwd).resolve() / "lean-toolchain"
+    if found is None or Path(found.group(2)).resolve() != file:
+        return None  # another override, or a format this does not know
+    name = found.group(1)
+    if file.read_text().strip() != name:
+        return None
+    return name.replace("/", "--").replace(":", "---")
 
 
 def _fetch_revision(command, cwd, download, env=None):
