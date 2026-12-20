@@ -374,9 +374,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "critical_lean_jobs": 32,
     "repair_lean_job_budget": 48,
     # Decision 395 C: a `prepare` task hands its batch to CI once the build is green. Its worker checks
-    # leave out the whole-library lint (with its docstring scan) and the audit's import and axiom scan,
-    # which the head's CI runs anyway; the duplicate-declaration check, the changed-module lint, the
-    # module-system check and the source lints still run. On: a prepare runs every check, as before.
+    # leave out the audit's import and axiom scan, which the head's CI runs anyway; the duplicate-declaration
+    # check, the environment lint (ending with the whole library), the module-system check and the source
+    # lints still run. On: a prepare runs every check, as before.
     # Sent in the claim (`extra.whole_library_checks`), so a change reaches the next claimed prepare.
     "prepare_whole_library_checks": False,
     # Decision 395 B, the per-module elaboration limit (`module_times`): after a green build a `prepare`
@@ -674,15 +674,15 @@ def revision_map_published(url: str, *, timeout: float = 30.0) -> bool:
     """Whether `url` serves a Lake revision map: an anonymous GET, validated like `lake_cache_probe.probe`.
     A 404 is False; any other failure raises, which the caller treats as unpublished."""
     import urllib.error
-    import urllib.request
 
     from tauceti_tools.assets.scripts.lake_cache_probe import parse_map
 
+    from tauceti_worker import cache_http
+
     from .github_app import ssl_context
 
-    request = urllib.request.Request(url, headers={"User-Agent": "tauceti-queue"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=ssl_context()) as response:
+        with cache_http.urlopen(url, timeout=timeout, context=ssl_context()) as response:
             raw = response.read()
     except urllib.error.HTTPError as error:
         if error.code == 404:

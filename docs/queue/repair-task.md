@@ -414,9 +414,15 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    `cache_attempts` and `cache_skipped`. The build is expected to fail on the failing modules;
    artifacts are unavailable only when no tried revision has a published mapping, a fetch fails or the
    build does not complete. Unavailable artifacts release a
-   repair task (`artifacts_unavailable`; its agent never runs cold), while a rebase conflict, whose
+   repair task (`artifacts_unavailable`), while a rebase conflict, whose
    rebase needs no build, runs its agent without warm artifacts and leaves the validation build to run
-   cold or to the service's CI. When the workers' repair namespace is configured, the fetches start
+   cold or to the service's CI. A chain that changes `lean-toolchain` (a Lean or Mathlib bump) is never
+   warm, since Lake scopes each published mapping by the checkout's toolchain: its repair (without
+   known audit/lint findings) runs the agent cold, and its preparation, when Mathlib's own cache was
+   fetched, runs the streaming build cold and then goes on as a warm preparation in the tree that
+   build made (`built_cold`). A cold preparation whose build hits `--build-timeout` without an error
+   is released as `agent_failed`, so the controller settles it as failed rather than offering the
+   same hours of building again. When the workers' repair namespace is configured, the fetches start
    there (`lake cache get --service tauceti-repair`) for the task's `tip`, `onto` and `base` before
    any public revision; `cache_service` records which service the restored mapping came from.
    Checkpoint `artifacts_ready`.
@@ -775,25 +781,25 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    with the `lint-env-driver`, `lint-style.sh` (Mathlib's text linters and the
    header check) and `lint-dot-notation.py` against its baseline. Every task, head or background, gets
    the same set, with one exception (decision 395 C): a `prepare` task hands its batch to CI once the
-   build is green, so its checks leave out the whole-library steps, which the head's CI runs anyway
-   (`repair_task.whole_library_checks`, `repair_audit.check` without `full`). The audit driver then runs
-   only its whole-library duplicate-declaration check (`--duplicates-only`), the environment lint only
-   over the changed modules, and neither the whole-library lint nor its docstring scan runs after it;
-   the module-system check and the source lints run as usual. With more than
-   `CHANGED_LINT_MODULE_LIMIT` changed modules, which the changed-only lint cannot take, the
-   whole-library lint runs in its place (decision 410 A: batch 1756, 2007 changed modules, otherwise got
-   no environment lint at all and failed CI on 3 lint findings); a driver failure of that run, naming no
-   module, leaves the lint to CI (`lint.skipped` is `driver_failure`), as does a failure to seal its
-   inputs (`lint_inputs_unavailable`), which leaves the other checks running. The record's `full` is false and
-   `lint.scope` is `changed` (`full` over the limit, or `none`), so such a pass
-   counts as the prepare's local verification (`local_verification.checks_passed`) but is no
-   attestation. In 770 prepares to 16 Dec 2026 the whole-library lint and audit took about 15 minutes of
-   each prepare's critical path, growing with the library (decision 395, ref-395); a batch that fails
-   them now fails in the head's CI, whose repair task then carries the findings. Running them
-   alongside, advisory, was not done: the prepare's claim ends at its submission, and the two checks
-   need about 100 GB under the host-wide heavy-check lock that the next prepare also takes. The
+   build is green, so its audit leaves out the whole-library import and axiom scan, which the head's CI
+   runs anyway (`repair_task.whole_library_checks`, `repair_audit.check` without `full`). The audit
+   driver then runs only its whole-library duplicate-declaration check (`--duplicates-only`); the
+   environment lint, the module-system check and the source lints run as in every other task. A
+   prepare's environment lint ends with the whole library too: with only the changed-module lint, 4 of
+   the 7 first staging failures from 17 to 19 Dec 2026 (batches 1773, 1782, 1790 and 1792) were
+   `simpNF` findings that the prepare had passed, three of them in modules no member changed, where a
+   new simp lemma or instance took an old lemma out of simp normal form, which only the whole-library
+   lint sees. Without `full`, a driver failure of the environment lint naming no module, in the
+   whole-library run or a changed-only run with no whole-library run after it, leaves the lint to CI
+   (`lint.skipped` or `changed_lint.skipped` is `driver_failure`), as does a failure to seal the
+   whole-library lint's inputs (`lint_inputs_unavailable`; the changed-only lint still runs), which
+   leaves the other checks running. The record's `full` is false, so such a pass counts as the
+   prepare's local verification (`local_verification.checks_passed`) but is no attestation. In 770
+   prepares to 16 Dec 2026 the whole-library lint and audit took about 15 minutes of each prepare's
+   critical path, growing with the library (decision 395, ref-395), the lint about 10 of them; a batch
+   that fails the audit now fails in the head's CI, whose repair task then carries the findings. The
    controller's runtime setting `prepare_whole_library_checks` (default off, sent as
-   `extra.whole_library_checks`) restores them. The environment lint
+   `extra.whole_library_checks`) restores the whole audit. The environment lint
    first covers only the TauCeti modules changed since the base (`LINT_ONLY_MODULES` with
    `LINT_CHANGED_ONLY=1`, an ordinary PR's preflight scope), whose time follows the changed
    declarations rather than the whole library's 20 minutes. When that round finds nothing in any
@@ -851,7 +857,9 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    It copies the file to a directory made after the job ended, read-only, and the whole-library lint reads
    that (`LINT_DOCSCAN_RESULT`, validated again against the sealed nonce) instead of scanning again
    (`lint.docscan_reused`; `checks.docscan_not_reused` says why not). When the lint rejects the saved
-   scan, it runs again with its own scan (`checks.docscan_reuse_failed`). The scan adds under 1 GB of anonymous memory to the first round: its
+   scan, it runs again with its own scan (`checks.docscan_reuse_failed`). A scan that fails in its own
+   driver, naming no module, is no finding: the whole-library lint scans again
+   (`checks.docscan_driver_failure`). The scan adds under 1 GB of anonymous memory to the first round: its
    29.5 GB peak RSS is mostly the mapped build outputs. A pin whose `lint-env.sh` lacks `--docscan-only`
    scans in the whole-library lint as before. The sources are the TauCetiTools pin
    that `tauceti.toml` names (`[tools.tools] repo`, `ref`), and its `scripts/` the policy directory,

@@ -1062,7 +1062,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `stall_interval_seconds` | `900` | integer, at least 1 |
 | `critical_lean_jobs` | `32` | integer, at least 0; at most 16 (the per-build cap) turns the host-wide Lean job budget off (Repair workers below) |
 | `repair_lean_job_budget` | `48` | integer, at least 0; 0 turns the host-wide Lean job budget off |
-| `prepare_whole_library_checks` | `false` | `true` or `false`; false: a prepare's worker checks leave the whole-library lint and audit to CI (decision 395 C) |
+| `prepare_whole_library_checks` | `false` | `true` or `false`; false: a prepare's worker checks leave the audit's import and axiom scan to CI (decision 395 C); the whole-library lint always runs |
 | `module_time_new_limit_seconds` | `300` | integer, at least 0; a prepare removes a member that adds a module slower than this, alone (decision 395 B); 0 turns the rule off |
 | `module_time_slowdown_percent` | `150` | integer, at least 0; a prepare removes a member that makes a module it changes slower than this percentage of its earlier time and by more than `module_time_slowdown_seconds`; 0 turns the rule off |
 | `module_time_slowdown_seconds` | `60` | integer, at least 0 |

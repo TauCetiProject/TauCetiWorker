@@ -1980,7 +1980,7 @@ class PreRebase(ControllerCase):
             self.controller.set_setting("repair_lean_job_budget", -1, "kim")
 
     def test_prepare_claims_carry_the_whole_library_checks_setting(self):
-        """Decision 395 C: a prepare leaves the whole-library lint and audit to CI unless the setting is on;
+        """Decision 395 C: a prepare leaves the audit's import and axiom scan to CI unless the setting is on;
         only a prepare's claim carries it."""
         self.assertIs(DEFAULT_SETTINGS["prepare_whole_library_checks"], False)
         self.controller.set_setting("prepare_min_members", 1, "kim")
