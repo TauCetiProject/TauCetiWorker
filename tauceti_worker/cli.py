@@ -96,7 +96,13 @@ from .constants import (
     WORK_TASKS,
 )
 from .cost_model import analyze as analyze_costs
-from .cost_model import analyze_review_archive, infrastructure_model, loc_cost_model, measured_ai_model
+from .cost_model import (
+    analyze_review_archive,
+    current_ci_model,
+    infrastructure_model,
+    loc_cost_model,
+    measured_ai_model,
+)
 from .cost_model import format_report as format_cost_report
 from .github import (
     GH_INSTALL_URL,
@@ -1267,6 +1273,9 @@ def cmd_cost_model(args) -> int:
         merged_prs_month=args.merged_prs_month,
         pr_component_shares=pr_shares,
         main_component_shares=main_shares,
+    )
+    report["current_ci"] = current_ci_model(
+        report["infrastructure"], reference_repo_loc=reference_repo_loc, current_repo_loc=args.current_repo_loc
     )
     measured_ai = report["ai_cost_model"]["scenarios"][args.ai_family]["usd_per_changed_loc"]
     selected_ai = args.ai_usd_per_changed_loc if args.ai_usd_per_changed_loc is not None else measured_ai
