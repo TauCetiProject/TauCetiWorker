@@ -819,6 +819,61 @@ class Canonical(unittest.TestCase):
         cursor = next((canonical.store(self.pool) / "cursors").glob("*.json"))
         self.assertEqual(set(json.loads(cursor.read_text())["exhausted"]), stuck)
 
+    def test_a_rebuilt_output_does_not_inherit_an_exhausted_retry(self):
+        good = self.checkout("good", "TauCeti.A")
+        self.relink(good)
+        checkout = self.checkout("w", "TauCeti.A")
+        objects = canonical.store(self.pool) / "objects"
+        # Relinking orders work by name: the first exhausted file is the one a long retry goes back to.
+        (first, _), (rebuilt, rebuilt_name) = sorted(paths(checkout), key=lambda pair: (pair[1], str(pair[0])))[:2]
+        real_digest = canonical.digest
+        needs = {first: None, rebuilt: None}  # Seconds of allowance; None never fits.
+
+        def slow(path, deadline=None):
+            if Path(path) in needs and deadline is not None:
+                if needs[Path(path)] is None:
+                    raise TimeoutError("hashing reached the relink deadline")
+                finish = time.monotonic() + needs[Path(path)]
+                while time.monotonic() < finish:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("hashing reached the relink deadline")
+                    time.sleep(0.01)
+            return real_digest(path, deadline)
+
+        cursor = canonical.store(self.pool) / "cursors"
+        with patch.object(canonical, "GRACE", 0.2), patch.object(canonical, "digest", slow):
+            for _ in range(40):
+                if not self.relink(checkout, budget=0).get("incomplete"):
+                    break
+            exhausted = json.loads(next(cursor.glob("*.json")).read_text())["exhausted"]
+            self.assertEqual(set(exhausted), {str(first), str(rebuilt)})
+            data = rebuilt.read_bytes()
+            rebuilt.unlink()  # Like Lake: a new inode, which now fits only a long retry.
+            rebuilt.write_bytes(data)
+            os.chmod(rebuilt, 0o444)
+            needs[rebuilt] = 0.4  # Longer than GRACE, shorter than 3 * GRACE.
+            report = self.relink(checkout, budget=0)
+        self.assertEqual(rebuilt.stat().st_ino, (objects / rebuilt_name).stat().st_ino, report)
+
+    def test_a_busy_private_alias_of_a_published_name_keeps_the_pass_incomplete(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        objects = canonical.store(self.pool) / "objects"
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "A.olean")
+        store = self.root / "w-store"
+        (store / "artifacts").mkdir(parents=True)
+        alias = store / "artifacts" / name
+        shutil.copyfile(olean, alias)  # Lake's own copy, decided again once the name is published.
+        os.chmod(alias, 0o444)
+        setup = checkout / ".lake/build/ir/TauCeti/A.setup.json"
+        info = alias.stat()
+        with patch.object(canonical, "open_for_writing", lambda: {(info.st_dev, info.st_ino)}):
+            first = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertTrue(first.get("incomplete"), first)
+        self.assertTrue(setup.exists())
+        second = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertNotIn("incomplete", second)
+        self.assertEqual(alias.stat().st_ino, (objects / name).stat().st_ino)
+
     def test_a_retried_slow_file_that_is_busy_keeps_the_pass_incomplete(self):
         good = self.checkout("good", "TauCeti.A")
         self.relink(good)
