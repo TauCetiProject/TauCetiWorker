@@ -147,12 +147,19 @@ mappings in that store, and Lake's hard links and chmod cannot cross the rootles
 the chmod copied every output into the round's upper and the save copied it into the store.
 Before preparing build caches, the worker now seeds its store from the view's published entry
 (`shared_mathlib.seed_lake_store`): one `outputs/<package>/<input hash>.json` mapping per
-module, from the module's own trace, and one `artifacts/<hash>.<ext>` symlink per output to
-the entry's file. Lake then finds each Mathlib module in the store and restores it; a restore
-of a file already in the build directory does nothing, so nothing is copied up or copied.
-Existing store entries are never replaced, a repeat preparation of an unchanged entry only
-checks that the seeded names still exist, and a seeding failure is logged without stopping
-the round. Mathlib executables the round builds itself are still cached by Lake as before.
+module, from the module's own trace, and one `artifacts/<hash>.<ext>` private copy
+per output of the entry's file. Lake then finds each Mathlib module in the store
+and restores it; a restore of a file already in the build directory does nothing,
+so nothing is copied up, and the store holds Mathlib once, as Lake's own save
+would have. The copies are regular files of the store, not symlinks or hard links
+into the entry: Lake's save chmods an existing cache path, which fails with
+`EROFS` through a symlink into the read-only pool, and a hard link would change
+the published file's link count and mode, which its `ready.json` inventory
+records. A copy also stays valid when the entry it came from is evicted. Existing
+mappings and regular-file artifacts are never replaced; symlinks left by an
+earlier version of the seeding are replaced by copies. A repeat preparation of an
+unchanged entry only checks that the seeded artifacts are still regular files,
+and a seeding failure is logged without stopping the round. Mathlib executables the round builds itself are still cached by Lake as before.
 
 The [historical #311 validation record](evidence/shared-mathlib-311.json) predates
 #364. Its containment deployment requirements are retired; it establishes neither

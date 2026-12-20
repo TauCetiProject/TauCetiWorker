@@ -2164,27 +2164,58 @@ def _seed_modules(build):
                 yield key, data, sources
 
 
-def _seed_link(source, target):
-    """Create `target` as a symlink to `source` unless the name is taken. True if created."""
-    if os.path.lexists(target):
+def _seed_artifact(source, target):
+    """Make `target` a private copy of the published file `source` unless it is already one.
+
+    The copy is a regular file of the store's own, never a link into the pool:
+
+    - Lake's `Cache.saveArtifact` chmods the cache path even when it already exists. A chmod
+      through a symlink reaches the published file, which every view mounts read-only, and fails
+      with EROFS. A hard link would keep the published file alive, but it changes that file's link
+      count and mode, which its entry's `ready.json` inventory records (and rejects: nlink != 1).
+    - A copy belongs to the store alone, so evicting the entry it came from, or a later round on
+      another entry, cannot leave it dangling or change it.
+
+    A regular file already at `target` (Lake's own, or an earlier copy) is kept. A symlink there
+    was written by the first version of this seeding, or dangles; it is replaced by the copy.
+    Returns True if a copy was written.
+    """
+    try:
+        existing = target.lstat()
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and not stat.S_ISLNK(existing.st_mode):
         return False
     temporary = target.with_name(f".{target.name}.seed-{os.getpid()}-{uuid.uuid4().hex[:8]}")
-    os.symlink(source, temporary)
     try:
-        try:
-            os.link(temporary, target, follow_symlinks=False)
-        except FileExistsError:
-            return False  # Lake or another pass created it first; theirs stands.
-        except PermissionError:
-            # A filesystem that refuses hard links to symlinks: fall back to a direct symlink.
+        shutil.copyfile(source, temporary)
+        shutil.copymode(source, temporary)
+        if existing is None:
             try:
-                os.symlink(source, target)
+                os.link(temporary, target)
             except FileExistsError:
-                return False
+                return False  # Lake or another pass created it first; theirs stands.
+            return True
+        # Replace only the symlink that was seen; a regular file that appeared meanwhile stands.
+        try:
+            current = target.lstat()
+        except FileNotFoundError:
+            current = None
+        if current is not None and not stat.S_ISLNK(current.st_mode):
+            return False
+        os.replace(temporary, target)
+        return True
     finally:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
-    return True
+
+
+def _seed_present(path):
+    """Whether a seeded artifact is still a usable regular file (not missing, dangling or a symlink)."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
 
 
 def _seed_mapping(path, data):
@@ -2217,13 +2248,18 @@ def seed_lake_store(cwd, env=None) -> dict | None:
     """Map the round's shared Mathlib build in this worker's Lake store, so Lake restores instead of saving.
 
     For the view's published entry, writes `outputs/<package>/<input hash>.json` for every module
-    from its own trace, and `artifacts/<hash>.<ext>` symlinks to the entry's files. Lake then finds
-    the module in the store, and restoring an artifact that is already in the build directory does
-    nothing: no chmod, no copy-up into the upper, no copy into the store. The symlinks never make
-    Lake write through to the entry: a restore only happens for a missing file, and it hard-links
-    the symlink itself.
+    from its own trace, and `artifacts/<hash>.<ext>` as a private copy of the entry's file. Lake
+    then finds the module in the store, and restoring an artifact that is already in the build
+    directory does nothing: no chmod, no copy-up into the upper, no second copy into the store.
+    The store therefore holds Mathlib once, as Lake's own save would have, instead of the entry
+    being copied up into the round's upper as well.
 
-    Existing mappings and artifacts are never replaced. A failure is logged and never stops the
+    Copies, rather than symlinks or hard links into the entry, keep the seeded artifacts
+    independent of the entry's lifetime and writable by Lake's save (see `_seed_artifact`).
+    Symlinks left by the first version of this seeding are replaced by copies, and a repeat
+    preparation is skipped only while every seeded artifact is still a regular file.
+
+    Existing mappings and regular-file artifacts are never replaced. A failure is logged and never stops the
     round: without seeding, Lake behaves as before. Returns counts, or None when nothing applies.
     """
     from .config import log
@@ -2246,7 +2282,7 @@ def seed_lake_store(cwd, env=None) -> dict | None:
         if (
             previous.get("state") == state
             and all(os.path.lexists(store / "outputs" / name) for name in previous.get("mappings", []))
-            and all(os.path.lexists(store / "artifacts" / name) for name in previous.get("artifacts", []))
+            and all(_seed_present(store / "artifacts" / name) for name in previous.get("artifacts", []))
         ):
             return dict(skipped=True, key=key)
         started = time.monotonic()
@@ -2260,7 +2296,7 @@ def seed_lake_store(cwd, env=None) -> dict | None:
             for input_hash, data, sources in _seed_modules(build):
                 modules += 1
                 for name, source in sources.items():
-                    links += _seed_link(source, store / "artifacts" / name)
+                    links += _seed_artifact(source, store / "artifacts" / name)
                     linked.append(name)
                 mappings += _seed_mapping(store / "outputs" / package / f"{input_hash}.json", data)
                 mapped.append(f"{package}/{input_hash}.json")
@@ -2271,7 +2307,7 @@ def seed_lake_store(cwd, env=None) -> dict | None:
         )
         log(
             f"shared Mathlib: seeded Lake store for entry {key[:12]}: {modules} modules, "
-            f"{mappings} mappings and {links} artifact links added ({report['seconds']}s)"
+            f"{mappings} mappings and {links} artifact copies added ({report['seconds']}s)"
         )
         return report
     except (OSError, ValueError, KeyError, TypeError) as error:
