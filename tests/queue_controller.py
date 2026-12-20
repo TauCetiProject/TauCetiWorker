@@ -5139,18 +5139,14 @@ class PreRebaseBehindNext(PreRebasedCase):
         self.controller.tick()
         self.assertTrue(self.row(behind)["sealed"])
         [entry] = [
-            e
-            for e in self.controller.store.journal_entries("successor-sealed")
-            if e["batch_id"] == behind["id"]
+            e for e in self.controller.store.journal_entries("successor-sealed") if e["batch_id"] == behind["id"]
         ]
         self.assertEqual(entry["detail"]["reason"], "handoff-pre-rebase")
         self.approve(303, {"P303.lean": "303\n"})
         self.controller.tick()
         self.assertEqual(len(self.controller._members(behind["id"])), 2)
         [later] = [
-            b
-            for b in self.controller.store.rows("batches", {"state": "open"}, order="id")
-            if b["id"] > behind["id"]
+            b for b in self.controller.store.rows("batches", {"state": "open"}, order="id") if b["id"] > behind["id"]
         ]
         self.assertEqual([m["number"] for m in self.controller._members(later["id"])], [303], "the following batch")
 
