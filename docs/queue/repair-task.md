@@ -813,13 +813,23 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    naming a module (`driver_failure`), whatever the other checks found. A finding outside
    the changed modules, such as a new simp lemma breaking an unchanged declaration's simp normal
    form, therefore surfaces in that final lint and costs another round. A `prepare` task's verification
-   also runs two quick checks together right after its green build and before the checks
+   also runs quick checks together right after its green build and before the checks
    (`repair_audit.early_lint`, `verify(early=True)`; ref 330, item 2): the changed-only lint once more,
    widened to the unchanged modules with simp lemmas within `EARLY_LINT_NEIGHBOUR_DEPTH` (2) project
    import steps of a changed module whose diff adds a simp attribute (`lint_neighbours`, up to
    `CHANGED_LINT_MODULE_LIMIT` modules in all, nearest first) and run with the whole library imported
    (`LINT_IMPORT_ALL=1`, TauCetiTools #457, when the pin's `lint-env.sh` takes it), and the whole-library
-   duplicate-declaration check (`audit-driver --duplicates-only`, its log `early-duplicates.log`).
+   duplicate-declaration check (`audit-driver --duplicates-only`, its log `early-duplicates.log`), and
+   the checks' style lint on the changed modules (`LINT_CHANGED_ONLY=1`) and dot-notation lint
+   (`source_lint_jobs`, logs `early-lint-style.log` and `early-lint-dot-notation.log`, records
+   `style_lint` and `dot_notation`; ref 499). The session-start lints (`source_lints`) run before the
+   agent edits anything, so before these the agent's own slips were first seen by the full
+   verification: in 4 of 8 prepares on 20 and 21 Dec 2026 its first verification failed on one style
+   finding, a line over 100 characters in a file the agent had just edited, costing 7 to 11 minutes.
+   These two need no build and no lock: they start first, run even when the heavy-check lock is busy,
+   and stop after `EARLY_SOURCE_LINT_TIMEOUT_SECONDS` (300). The style lint's `path:line: message`
+   lines (its line-length and Verso docstring checks) are located findings
+   (`diagnostics.header_style_findings`).
    The whole-library import matters because some verdicts depend on it: every finding the early lint
    missed in tasks 1972 and 1982 (4 Dec 2026) was a `simpNF` or `checkType` heartbeat timeout
    (`(deterministic) timeout at typeclass` or `whnf`) that the scope's own import closure does not
@@ -829,7 +839,7 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    streaming build never shows them: 5 of 9 prepares on 3 and 4 Dec 2026 failed their first
    verification on such lint findings, each costing about 8 minutes, and batch 1514's prepare (task
    1964) failed twice more, on a duplicate name and on a new simp lemma breaking two unchanged ones one
-   and two imports away. When either reports findings the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
+   and two imports away. When any of them reports findings the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
    to the agent's own session (`repair.early_lint_prompt`, with `check-findings` retargeted at them),
    and the verification starts again; at most `EARLY_LINT_HANDOFFS` (2) times per task, after which it
    runs as before. It takes the heavy-check lock but waits at most `EARLY_LINT_LOCK_WAIT_SECONDS`
