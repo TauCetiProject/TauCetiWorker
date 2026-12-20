@@ -194,6 +194,36 @@ def lean_prefix(cwd, env):
     )
 
 
+PRESSURE_MARKER = ".tauceti-lean.json"
+
+
+def unwrapped_lean(binary):
+    """The toolchain's own `lean` behind any lean-pressure wrapper (scripts/tauceti-lean).
+
+    A worker's `lean --print-prefix` names its wrapper overlay: `bin/lean` there is the wrapper,
+    which waits for host memory before starting Lean, and the overlay's marker file names the
+    compiler it wraps. Same detection as the wrapper's own `unwrapped`.
+    """
+    binary = Path(binary).resolve()
+    seen = set()
+    while True:
+        try:
+            with binary.open("rb") as stream:
+                header = stream.read(4096)
+        except OSError:
+            return binary
+        if not (header.startswith(b"#!") and b'MARKER = "' + PRESSURE_MARKER.encode() + b'"' in header):
+            return binary
+        if binary in seen:
+            raise OSError(f"lean-pressure wrapper cycle: {binary}")
+        seen.add(binary)
+        marker = binary.parent.parent / PRESSURE_MARKER
+        try:
+            binary = Path(json.loads(marker.read_text())["lean"]).resolve()
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise OSError(f"lean-pressure wrapper {binary} names no compiler: {error}") from error
+
+
 def native(cwd, env, pool):
     clean = dict(env, LEAN_PATH="")
     clean.pop("LEAN_SYSROOT", None)
@@ -225,11 +255,15 @@ def native(cwd, env, pool):
                 work = Path(tmp)
                 leases.enter_context(locked(pool, "helperstage-" + work.name))
                 shutil.copyfile(driver, work / "Main.lean")
-                # A host busy with many rounds' expansions can run `lean -c` past its deadline.
-                # It is one process that writes `Main.c` by rename, so `run_tool` may retry it.
+                # The toolchain's own `lean`, not the lean-pressure wrapper: this compile takes
+                # about a second and 430 MB, while the wrapper waits as long as host memory use is
+                # above its limit for a 9 GB TauCeti file, and timed out every round's helper build
+                # on a host busy with CI VMs. A host busy with many rounds' expansions can still run
+                # `lean -c` past its deadline. It is one process that writes `Main.c` by rename, so
+                # `run_tool` may retry it.
                 run_tool(
                     subprocess.run,
-                    [str(prefix / "bin/lean"), "-c", "Main.c", "Main.lean"],
+                    [str(unwrapped_lean(prefix / "bin/lean")), "-c", "Main.c", "Main.lean"],
                     cwd=work,
                     env=clean,
                     check=True,
@@ -678,6 +712,11 @@ def _expand(
                 raise Unavailable("expansion entries still locked at the preparation deadline") from None
             if not missing and not unusable:
                 continue
+            if program is None:
+                # Before the exclusive entry locks, which every other round needing these entries
+                # waits on with no deadline: a slow or failing helper build then holds up only
+                # this round. After the first build it is a cached file lookup.
+                program = native(cwd, env, pool)
             try:
                 # Another publisher is useful work: wait for it, then hydrate its entry.
                 keys = [archive[:-5] for _, archive, *_ in missing + unusable]
@@ -711,8 +750,6 @@ def _expand(
                 missing.append((input_hash, archive, entry))
             if not missing:
                 continue
-            if program is None:
-                program = native(cwd, env, pool)
             staging = pool / "staging"
             staging.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=staging, prefix="expand-") as tmp:
