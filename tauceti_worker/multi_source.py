@@ -16,7 +16,7 @@ from .survey import Counters, Survey, priority_note, survey
 from .worker_sources import activate, deferring, native_source, source_config
 
 
-def collect(w, opts, *, use_fleet_focus=True, display=False):
+def collect(w, opts, *, use_fleet_focus=True, display=False, progress=None):
     import os
 
     from .github_state import enabled as github_state_enabled
@@ -29,8 +29,11 @@ def collect(w, opts, *, use_fleet_focus=True, display=False):
     umbrella = getattr(w, "umbrella", None)
     result = []
     if os.environ.get("TAUCETI_WORKER_FORGES") != "forgejo":
+        if progress is not None:
+            progress("surveying GitHub PRs")
         try:
             with read_context(retry=False):
+                kwargs = {"progress": progress} if progress is not None else {}
                 github = survey(
                     w.cfg,
                     w.gh,
@@ -43,6 +46,7 @@ def collect(w, opts, *, use_fleet_focus=True, display=False):
                     count_all_roadmaps=global_pick or focused_round,
                     cached_only=not opts.prs and scope in ("auto", "any") and github_state_enabled(),
                     umbrella=umbrella,
+                    **kwargs,
                 )
         except (Die, ForgeError, OSError, RuntimeError) as error:
             github = Survey(worker_id=w.cfg.wid, github_failed=True)
@@ -55,6 +59,8 @@ def collect(w, opts, *, use_fleet_focus=True, display=False):
             for candidate in kind.actionable + kind.suppressed:
                 candidate.source_repository = reference
         result.append(("github", w, github))
+    if progress is not None:
+        progress("surveying Forgejo PRs")
     try:
         source = native_source(w.cfg)
         cfg = source_config(w.cfg, source)
@@ -558,13 +564,14 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
     raise error("no eligible PR work on the selected forges")
 
 
-def display_survey(cfg, gh):
+def display_survey(cfg, gh, *, progress=None):
     """The dashboard shares discovery with the worker and preserves source labels."""
     from .work_units import RoundOpts, Worker
 
     worker = Worker(cfg, gh, ReviewState(cfg, gh), Counters(cfg), None, None)
     options = RoundOpts(only=[], agent="auto", work_model="auto", sandbox_host=True, dry_run=True)
-    observations = collect(worker, options, display=True)
+    kwargs = {"progress": progress} if progress is not None else {}
+    observations = collect(worker, options, display=True, **kwargs)
     deduplicate(observations)
     result = Survey(worker_id=cfg.wid, roadmap_only=roadmap_only() or "auto")
     result._umbrella = worker.umbrella
@@ -610,6 +617,8 @@ def display_survey(cfg, gh):
 
     failed = {name for name, _, value in observations if value.github_failed}
     healthy = {name: value for name, source, value in observations if source is not None and name not in failed}
+    if progress is not None:
+        progress("checking account PR counts")
     account = count_account(worker, healthy, unknown=failed) if healthy else {}
     # The combined survey holds every surveyed forge's own PRs; the dashboard's dials rescope those
     # and keep the other forges' counts, so an unknown one stays blocked. A Fleet-focused survey

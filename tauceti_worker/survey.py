@@ -973,6 +973,11 @@ def _umbrella_reader(read_survey, umbrella):
     return read
 
 
+def _report_progress(progress, stage: str) -> None:
+    if progress is not None:
+        progress(stage)
+
+
 def survey(
     cfg: Config,
     gh: GitHub,
@@ -986,6 +991,7 @@ def survey(
     count_all_roadmaps=False,
     cached_only=False,
     umbrella=None,
+    progress=None,
 ) -> Survey:
     """Classify relevant open PRs per enabled work-kind, without writes or model work.
 
@@ -1027,6 +1033,7 @@ def survey(
     if seed := getattr(rs, "seed_survey", None):
         seed()
     try:
+        _report_progress(progress, "surveying open PRs")
         from .github_state import read_survey
 
         if sv.umbrella is not None:
@@ -1105,6 +1112,7 @@ def survey(
         compact=compact,
         cached_only=cached_only,
         allow_queue_owned=bool(numbers),
+        progress=progress,
     )
     if deep:
         from .github_transport import event
@@ -1139,6 +1147,7 @@ def classify_survey(
     supports_external_repair=True,
     pending=None,
     allow_queue_owned=False,
+    progress=None,
 ):
     """One scheduling policy over normalized inventory and source capabilities.
 
@@ -1325,6 +1334,8 @@ def classify_survey(
         else:
             sv.reviewable.actionable.append(c)
 
+    if deep and enabled & {"review", "fix"}:
+        _report_progress(progress, "checking review state")
     scope = peer_claims.scope_of(gh)
     for p in nondraft if "review" in enabled else []:
         if {label.lower() for label in p.labels} & {"hold", "wip", "human", "on-hold"}:
@@ -1593,14 +1604,19 @@ def classify_survey(
         if not any(u.get("overlap") for u in project.raw.get("upstreams", [])):
             enabled -= {"overlap-scan", "overlap-fix"}
     if deep and "progress" in enabled:
+        _report_progress(progress, "checking roadmap progress")
         due, reason = progress_due(cfg, counters)
         c = Candidate(0, "", reason or "progress report")
         (sv.progress.actionable if due else sv.progress.suppressed).append(c)
 
     if deep and enabled & {"overlap-scan", "overlap-fix"}:
+        _report_progress(progress, "checking overlaps")
         from .overlaps import survey_overlaps
 
-        survey_overlaps(cfg, gh, sv)
+        if progress is not None:
+            survey_overlaps(cfg, gh, sv, progress=progress)
+        else:
+            survey_overlaps(cfg, gh, sv)
     sv.discovery_gaps = len(gaps)
     sv.discovery_gap_prs = sorted(gaps)
     mark_priority_reviews(sv)
