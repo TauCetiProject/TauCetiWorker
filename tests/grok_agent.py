@@ -158,7 +158,12 @@ stream = [
             "type": "end",
             "stopReason": "end_turn",
             "sessionId": "sess-grok-1",
-            "usage": {"input_tokens": 120, "output_tokens": 30, "cache_read_input_tokens": 60},
+            "usage": {
+                "input_tokens": 120,
+                "output_tokens": 30,
+                "cache_read_input_tokens": 60,
+                "reasoning_tokens": 14,
+            },
         }
     ),
 ]
@@ -166,7 +171,11 @@ rendered = "".join(r.render_line(line + "\n") for line in stream)
 check("grok renderer activates", r.active, True)
 check("grok renderer marks saw_work", r.saw_work, True)
 check("grok renderer captures final_text", r.final_text, "Fixed the proof.")
-check("grok renderer records usage", r.usage, {"input_tokens": 120, "output_tokens": 30, "cache_read_input_tokens": 60})
+check(
+    "grok renderer records usage",
+    r.usage,
+    {"input_tokens": 120, "output_tokens": 30, "cache_read_input_tokens": 60, "reasoning_output_tokens": 14},
+)
 check("grok renderer formats tool call and result", "tool read_file" in rendered and "completed" in rendered)
 check("grok renderer has no terminal error on end_turn", r.terminal_failure_text, None)
 

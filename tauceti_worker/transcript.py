@@ -741,10 +741,17 @@ class AgentTranscriptRenderer:
             self.active = True
             raw_u = event.get("usage")
             if isinstance(raw_u, dict):
-                for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "reasoning_output_tokens"):
-                    val = raw_u.get(key)
+                for src_key, dst_key in (
+                    ("input_tokens", "input_tokens"),
+                    ("output_tokens", "output_tokens"),
+                    ("cache_read_input_tokens", "cache_read_input_tokens"),
+                    ("cache_creation_input_tokens", "cache_creation_input_tokens"),
+                    ("reasoning_tokens", "reasoning_output_tokens"),
+                    ("reasoning_output_tokens", "reasoning_output_tokens"),
+                ):
+                    val = raw_u.get(src_key)
                     if type(val) is int:
-                        self._grok_turn_usage[key] = self._grok_turn_usage.get(key, 0) + val
+                        self._grok_turn_usage[dst_key] = self._grok_turn_usage.get(dst_key, 0) + val
             return ""
         if kind == "error":
             self.active = True
@@ -757,16 +764,16 @@ class AgentTranscriptRenderer:
             raw_u = event.get("usage")
             if isinstance(raw_u, dict) and raw_u:
                 self.usage = {
-                    key: val
-                    for key, val in raw_u.items()
-                    if key
-                    in {
-                        "input_tokens",
-                        "output_tokens",
-                        "cache_read_input_tokens",
-                        "reasoning_output_tokens",
-                    }
-                    and type(val) is int
+                    dst_key: raw_u[src_key]
+                    for src_key, dst_key in (
+                        ("input_tokens", "input_tokens"),
+                        ("output_tokens", "output_tokens"),
+                        ("cache_read_input_tokens", "cache_read_input_tokens"),
+                        ("cache_creation_input_tokens", "cache_creation_input_tokens"),
+                        ("reasoning_tokens", "reasoning_output_tokens"),
+                        ("reasoning_output_tokens", "reasoning_output_tokens"),
+                    )
+                    if src_key in raw_u and type(raw_u[src_key]) is int
                 }
             elif self._grok_turn_usage:
                 self.usage = dict(self._grok_turn_usage)
