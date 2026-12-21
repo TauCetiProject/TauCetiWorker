@@ -816,7 +816,10 @@ class DispatchTests(unittest.TestCase):
         def agent(_cwd, prompt, *_args, **_kw):
             self.assertEqual(os.environ["TAUCETI_AUTHOR_CLAIM_KEY"], lease.key)
             self.assertEqual(os.environ["TAUCETI_TARGET_MARKER"], row["body"])
-            self.assertEqual(os.environ["TAUCETI_WORKER_ID"], lease.owner)
+            # The lease token goes to the wrappers; the worker id stays the worker's, which the
+            # shared Mathlib allowlist is keyed on (ref-520: every chungus2 overlap-fix was refused).
+            self.assertEqual(os.environ["TAUCETI_CLAIM_OWNER"], lease.owner)
+            self.assertNotEqual(os.environ.get("TAUCETI_WORKER_ID"), lease.owner)
             self.assertIn("--head alice:<branch>", prompt)
             self.assertNotIn("--head alice/TauCeti:", prompt)
             return 0
