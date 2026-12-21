@@ -196,6 +196,8 @@ class AgentTranscriptRenderer:
         self._tools: dict[str, str] = {}
         self._started: set[str] = set()
         self._agy_text: dict[int, list[str]] = {}
+        self._grok_text: list[str] = []
+        self._grok_turn_usage: dict[str, int] = {}
         self._last_assistant: str | None = None
         self._last_plan: tuple[tuple[str, bool], ...] | None = None
         self.saw_work = False
@@ -213,7 +215,7 @@ class AgentTranscriptRenderer:
         return self._last_assistant
 
     def render_line(self, raw: str) -> str:
-        if self.provider not in {"codex", "claude", "agy"}:
+        if self.provider not in {"codex", "claude", "agy", "grok"}:
             return raw
         stripped = raw.strip()
         if not stripped.startswith("{"):
@@ -253,6 +255,8 @@ class AgentTranscriptRenderer:
                 rendered = self._render_codex(event)
             elif self.provider == "agy":
                 rendered = self._render_agy(event)
+            elif self.provider == "grok":
+                rendered = self._render_grok(event)
             else:
                 rendered = self._render_claude(event)
         except Exception:
@@ -696,6 +700,87 @@ class AgentTranscriptRenderer:
             else:
                 self.terminal_failure_text = None
                 self.terminal_failure_final = False
+            return "".join(rendered)
+        return None
+
+    def _render_grok(self, event: dict[str, Any]) -> str | None:
+        kind = event.get("type")
+        if kind == "available_commands":
+            self.active = True
+            return ""
+        if kind == "thought":
+            self.active = True
+            text = event.get("data")
+            return _section("thinking", text) if isinstance(text, str) and text.strip() else ""
+        if kind == "text":
+            self.active = True
+            text = event.get("data")
+            if isinstance(text, str) and text:
+                self._grok_text.append(text)
+                self._last_assistant = "".join(self._grok_text)
+                self.saw_work = True
+                return _section("assistant", text)
+            return ""
+        if kind == "tool_call":
+            self.active = True
+            self.saw_work = True
+            name = str(event.get("toolName") or "unknown")
+            call_id = event.get("toolCallId")
+            if isinstance(call_id, (str, int)):
+                self._tools[str(call_id)] = name
+            return _section(f"tool {name}", _tool_input(name, event.get("rawInput", {})))
+        if kind == "tool_call_update":
+            self.active = True
+            status = event.get("status")
+            if status is None:
+                return ""
+            call_id = event.get("toolCallId")
+            name = self._tools.pop(str(call_id), "tool") if isinstance(call_id, (str, int)) else "tool"
+            return _line(f"tool result {name} ({status})")
+        if kind == "usage":
+            self.active = True
+            raw_u = event.get("usage")
+            if isinstance(raw_u, dict):
+                for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "reasoning_output_tokens"):
+                    val = raw_u.get(key)
+                    if type(val) is int:
+                        self._grok_turn_usage[key] = self._grok_turn_usage.get(key, 0) + val
+            return ""
+        if kind == "error":
+            self.active = True
+            msg = event.get("message")
+            self.terminal_failure_text = msg if isinstance(msg, str) and msg.strip() else _diagnostic_json(event)
+            self.terminal_failure_final = True
+            return _section("error", self.terminal_failure_text)
+        if kind == "end":
+            self.active = True
+            raw_u = event.get("usage")
+            if isinstance(raw_u, dict) and raw_u:
+                self.usage = {
+                    key: val
+                    for key, val in raw_u.items()
+                    if key
+                    in {
+                        "input_tokens",
+                        "output_tokens",
+                        "cache_read_input_tokens",
+                        "reasoning_output_tokens",
+                    }
+                    and type(val) is int
+                }
+            elif self._grok_turn_usage:
+                self.usage = dict(self._grok_turn_usage)
+            stop = str(event.get("stopReason") or "unknown")
+            detail = stop
+            if isinstance(event.get("sessionId"), str):
+                detail += f"; session={event['sessionId']}"
+            rendered = [_line("result", detail)]
+            if self.usage:
+                rendered.append(_line("usage", "; ".join(f"{k}={v}" for k, v in self.usage.items())))
+            if stop != "end_turn" and not self.terminal_failure_text:
+                self.terminal_failure_text = f"grok stopped with stopReason {stop!r}"
+                self.terminal_failure_final = True
+                rendered.append(_section("error", self.terminal_failure_text))
             return "".join(rendered)
         return None
 

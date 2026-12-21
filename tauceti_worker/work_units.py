@@ -1528,7 +1528,7 @@ def _host_agent_binary(stage: str, model: str) -> str | None:
     if stage == "review":
         if model in OPENROUTER_MODELS:
             return "pi"
-        return {"codex": "codex", "claude": "claude", "agy": "agy", "kiro": "kiro-cli"}.get(model)
+        return {"codex": "codex", "claude": "claude", "agy": "agy", "kiro": "kiro-cli", "grok": "grok"}.get(model)
     argv, _ = host_agent_argv("", model)
     return argv[0] if argv else None
 

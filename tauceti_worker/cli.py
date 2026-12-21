@@ -2189,6 +2189,14 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # Rounds that may push to the contributor's fork (everything except review, which only reads/comments).
     # The fork-PR preflight below is scoped to these so a `--only review` worker is never blocked by it.
     uses_fork = any(_bubble(s, opts) for s in WORK_TASKS if s not in ("review", "overlap-scan") and want(opts.only, s))
+    if opts.work_model == "grok" and not opts.dry_run:
+        if uses_bubble:
+            raise Die("preflight: --agent grok currently supports host mode only; drop --bubble to run on the host.")
+        if reviews():
+            raise Die(
+                "preflight: --agent grok currently supports authoring tasks only (use --skip review or "
+                "--only fix,fix-ci,rebase,roadmap,...); native Grok review support awaits TauCetiReview#213."
+            )
     if uses_bubble and opts.work_model == "agy" and not opts.dry_run:
         if not bubble_supports_allow_domain():
             raise Die(
