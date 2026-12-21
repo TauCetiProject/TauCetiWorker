@@ -196,6 +196,7 @@ class AgentTranscriptRenderer:
         self._tools: dict[str, str] = {}
         self._started: set[str] = set()
         self._agy_text: dict[int, list[str]] = {}
+        self._grok_thought: list[str] = []
         self._grok_text: list[str] = []
         self._grok_turn_usage: dict[str, int] = {}
         self._last_assistant: str | None = None
@@ -703,6 +704,23 @@ class AgentTranscriptRenderer:
             return "".join(rendered)
         return None
 
+    def _flush_grok_thought(self) -> str:
+        if not self._grok_thought:
+            return ""
+        text = "".join(self._grok_thought).strip()
+        self._grok_thought.clear()
+        return _section("thinking", text) if text else ""
+
+    def _flush_grok_text(self) -> str:
+        if not self._grok_text:
+            return ""
+        text = "".join(self._grok_text).strip()
+        self._grok_text.clear()
+        if not text:
+            return ""
+        self._last_assistant = text
+        return _section("assistant", text)
+
     def _render_grok(self, event: dict[str, Any]) -> str | None:
         kind = event.get("type")
         if kind == "available_commands":
@@ -711,24 +729,28 @@ class AgentTranscriptRenderer:
         if kind == "thought":
             self.active = True
             text = event.get("data")
-            return _section("thinking", text) if isinstance(text, str) and text.strip() else ""
+            prefix = self._flush_grok_text()
+            if isinstance(text, str) and text:
+                self._grok_thought.append(text)
+            return prefix
         if kind == "text":
             self.active = True
             text = event.get("data")
+            prefix = self._flush_grok_thought()
             if isinstance(text, str) and text:
                 self._grok_text.append(text)
-                self._last_assistant = "".join(self._grok_text)
+                self._last_assistant = "".join(self._grok_text).strip()
                 self.saw_work = True
-                return _section("assistant", text)
-            return ""
+            return prefix
         if kind == "tool_call":
             self.active = True
             self.saw_work = True
+            prefix = self._flush_grok_thought() + self._flush_grok_text()
             name = str(event.get("toolName") or "unknown")
             call_id = event.get("toolCallId")
             if isinstance(call_id, (str, int)):
                 self._tools[str(call_id)] = name
-            return _section(f"tool {name}", _tool_input(name, event.get("rawInput", {})))
+            return prefix + _section(f"tool {name}", _tool_input(name, event.get("rawInput", {})))
         if kind == "tool_call_update":
             self.active = True
             status = event.get("status")
@@ -755,12 +777,14 @@ class AgentTranscriptRenderer:
             return ""
         if kind == "error":
             self.active = True
+            prefix = self._flush_grok_thought() + self._flush_grok_text()
             msg = event.get("message")
             self.terminal_failure_text = msg if isinstance(msg, str) and msg.strip() else _diagnostic_json(event)
             self.terminal_failure_final = True
-            return _section("error", self.terminal_failure_text)
+            return prefix + _section("error", self.terminal_failure_text)
         if kind == "end":
             self.active = True
+            prefix = self._flush_grok_thought() + self._flush_grok_text()
             raw_u = event.get("usage")
             if isinstance(raw_u, dict) and raw_u:
                 self.usage = {
@@ -781,7 +805,7 @@ class AgentTranscriptRenderer:
             detail = stop
             if isinstance(event.get("sessionId"), str):
                 detail += f"; session={event['sessionId']}"
-            rendered = [_line("result", detail)]
+            rendered = [prefix, _line("result", detail)]
             if self.usage:
                 rendered.append(_line("usage", "; ".join(f"{k}={v}" for k, v in self.usage.items())))
             if stop != "end_turn" and not self.terminal_failure_text:

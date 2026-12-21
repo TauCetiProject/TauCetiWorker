@@ -148,10 +148,12 @@ with tempfile.TemporaryDirectory() as td:
 r = AgentTranscriptRenderer("grok")
 stream = [
     json.dumps({"type": "available_commands", "tools": ["read_file", "run_terminal_cmd"]}),
-    json.dumps({"type": "thought", "data": "checking the build"}),
+    json.dumps({"type": "thought", "data": "checking "}),
+    json.dumps({"type": "thought", "data": "the build"}),
     json.dumps({"type": "tool_call", "toolName": "read_file", "toolCallId": "c1", "rawInput": {"path": "README.md"}}),
     json.dumps({"type": "tool_call_update", "toolCallId": "c1", "status": "completed"}),
-    json.dumps({"type": "text", "data": "Fixed the proof."}),
+    json.dumps({"type": "text", "data": "Fixed "}),
+    json.dumps({"type": "text", "data": "the proof."}),
     json.dumps({"type": "usage", "usage": {"input_tokens": 100, "output_tokens": 25, "cache_read_input_tokens": 50}}),
     json.dumps(
         {
@@ -171,6 +173,9 @@ rendered = "".join(r.render_line(line + "\n") for line in stream)
 check("grok renderer activates", r.active, True)
 check("grok renderer marks saw_work", r.saw_work, True)
 check("grok renderer captures final_text", r.final_text, "Fixed the proof.")
+check("grok renderer coalesces streamed thought chunks", rendered.count("[thinking]"), 1)
+check("grok renderer coalesces streamed assistant chunks", rendered.count("[assistant]"), 1)
+check("grok renderer preserves joined thought text", "checking the build" in rendered, True)
 check(
     "grok renderer records usage",
     r.usage,
