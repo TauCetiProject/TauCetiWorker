@@ -570,6 +570,7 @@ GROK_ENV = {
     "GROK_DISABLE_AUTOUPDATER": "1",
     "GROK_DISABLE_EXPERIMENTS": "1",
     "GROK_MEMORY": "0",
+    "GROK_SANDBOX": "disabled",
     **{
         f"GROK_{tool}_{kind}_ENABLED": "false"
         for tool in ("CLAUDE", "CURSOR")
@@ -1318,6 +1319,8 @@ def host_agent_argv(
             "streaming-json",
             "--permission-mode",
             "bypassPermissions",
+            "--sandbox",
+            "disabled",
             "--no-memory",
         ]
         if profile.effort:

@@ -754,7 +754,7 @@ class AgentTranscriptRenderer:
         if kind == "tool_call_update":
             self.active = True
             status = event.get("status")
-            if status is None:
+            if status is None or str(status).lower() in {"in_progress", "pending", "running", "started"}:
                 return ""
             call_id = event.get("toolCallId")
             name = self._tools.pop(str(call_id), "tool") if isinstance(call_id, (str, int)) else "tool"

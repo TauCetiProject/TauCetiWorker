@@ -71,6 +71,8 @@ with patch.dict(
             "streaming-json",
             "--permission-mode",
             "bypassPermissions",
+            "--sandbox",
+            "disabled",
             "--no-memory",
             "--reasoning-effort",
             "high",
@@ -151,6 +153,7 @@ stream = [
     json.dumps({"type": "thought", "data": "checking "}),
     json.dumps({"type": "thought", "data": "the build"}),
     json.dumps({"type": "tool_call", "toolName": "read_file", "toolCallId": "c1", "rawInput": {"path": "README.md"}}),
+    json.dumps({"type": "tool_call_update", "toolCallId": "c1", "status": "in_progress"}),
     json.dumps({"type": "tool_call_update", "toolCallId": "c1", "status": "completed"}),
     json.dumps({"type": "text", "data": "Fixed "}),
     json.dumps({"type": "text", "data": "the proof."}),
@@ -181,7 +184,10 @@ check(
     r.usage,
     {"input_tokens": 120, "output_tokens": 30, "cache_read_input_tokens": 60, "reasoning_output_tokens": 14},
 )
-check("grok renderer formats tool call and result", "tool read_file" in rendered and "completed" in rendered)
+check(
+    "grok renderer formats tool call and terminal result without in_progress noise",
+    "tool read_file" in rendered and "tool result read_file (completed)" in rendered and "in_progress" not in rendered,
+)
 check("grok renderer has no terminal error on end_turn", r.terminal_failure_text, None)
 
 r_err = AgentTranscriptRenderer("grok")
