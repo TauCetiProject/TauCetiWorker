@@ -1289,7 +1289,7 @@ The agent's provider is chosen per task from a chain, `RunnerConfig.providers`
   (`resolve_authoring_profile("claude")`, `claude-opus-5-5` at effort `high`), `claude -p` with
   `ANTHROPIC_API_KEY` unset and the credential copied into the task's isolated `CLAUDE_CONFIG_DIR`.
 - `codex`: the Codex subscription, with the repository's Codex authoring profile
-  (`resolve_authoring_profile("codex")`, `gpt-6.1-sol` at effort `high`), `codex exec --json --model
+  (`resolve_authoring_profile("codex")`, `gpt-6.2-sol` at effort `high`), `codex exec --json --model
   <model>` with the credential (`auth.json`) copied from `$CODEX_HOME` (default `~/.codex`) into the
   task's isolated `CODEX_HOME`, as `agents.isolate_home` seeds a fleet worker's. The prompt is the same
   text; past `agents.PROMPT_ARGV_LIMIT` it reaches `codex exec -` on stdin as it reaches `claude -p`,

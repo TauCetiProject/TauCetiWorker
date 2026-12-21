@@ -16,7 +16,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import tauceti_worker as tc
 
-SOL = "gpt-6.1-sol"
+SOL = "gpt-6.2-sol"
+SOL_FALLBACK = "gpt-6.1-sol"
 LUNA = "gpt-6-luna"
 fails = 0
 
@@ -104,7 +105,7 @@ def make_profile(explicit=False):
         effort="high",
         model_source="--author-model" if explicit else "repository default",
         effort_source="repository default",
-        fallback_model=None if explicit else LUNA,
+        fallback_models=() if explicit else (SOL_FALLBACK, LUNA),
     )
 
 
@@ -198,10 +199,34 @@ check("a user file setting under a project file store keeps the override", STORE
 _, _, _, calls, _ = run([OK], user_config='cli_auth_credentials_store = "file; x"\n')
 check("an unknown value adds no override", any("cli_auth_credentials_store" in a for a in calls[0][0]), False)
 
-selected, again, error, calls, remaining = run([UNAVAILABLE, UNAVAILABLE], repeat=True)
-check("two confirmed entitlement misses select Luna", (selected.model, error), (LUNA, None))
-check("Luna decision is cached without a third request", (again.model, len(calls), len(remaining)), (LUNA, 2, 0))
-check("both confirmations probe Sol only", [c[0][c[0].index("--model") + 1] for c in calls], [SOL, SOL])
+selected, again, error, calls, remaining = run([UNAVAILABLE, UNAVAILABLE, OK], repeat=True)
+check("two confirmed Sol 6.2 misses fall back to Sol 6.1", (selected.model, error), (SOL_FALLBACK, None))
+check(
+    "Sol 6.1 decision is cached without another request",
+    (again.model, len(calls), len(remaining)),
+    (SOL_FALLBACK, 3, 0),
+)
+check(
+    "chain probes Sol 6.2 twice then Sol 6.1",
+    [c[0][c[0].index("--model") + 1] for c in calls],
+    [SOL, SOL, SOL_FALLBACK],
+)
+
+selected, again, error, calls, remaining = run([UNAVAILABLE, UNAVAILABLE, UNAVAILABLE, UNAVAILABLE], repeat=True)
+check("confirmed misses for both Sol versions select Luna", (selected.model, error), (LUNA, None))
+check("Luna decision is cached without another request", (again.model, len(calls), len(remaining)), (LUNA, 4, 0))
+check(
+    "full chain probes Sol 6.2 twice then Sol 6.1 twice",
+    [c[0][c[0].index("--model") + 1] for c in calls],
+    [SOL, SOL, SOL_FALLBACK, SOL_FALLBACK],
+)
+
+selected, _, error, calls, _ = run([UNAVAILABLE, UNAVAILABLE, UNAVAILABLE, OK])
+check(
+    "a successful confirmation on Sol 6.1 keeps Sol 6.1",
+    (selected.model, len(calls), error),
+    (SOL_FALLBACK, 4, None),
+)
 
 selected, _, error, calls, _ = run([UNAVAILABLE, OK])
 check("a successful confirmation keeps Sol", (selected.model, len(calls), error), (SOL, 2, None))
@@ -245,7 +270,7 @@ def round_outcome(transcript, *, rc=1, account=True, selected_model=SOL):
         tc.agents.warn_red = lambda msg: calls.append(("warn", msg))
         try:
             tc.agents.note_codex_round_rejection(
-                cfg, profile, tc.agents.replace(profile, model=selected_model, fallback_model=None)
+                cfg, profile, tc.agents.replace(profile, model=selected_model, fallback_models=())
             )
             following = tc.resolve_codex_model_access(cfg, profile)
         finally:
@@ -256,8 +281,19 @@ def round_outcome(transcript, *, rc=1, account=True, selected_model=SOL):
 
 
 following, probes, warned, record = round_outcome(METADATA_MISS)
-check("a round's model rejection makes the next round take Luna", (following, probes, warned), (LUNA, 0, True))
+check(
+    "a round's Sol 6.2 rejection makes the next round take Sol 6.1",
+    (following, probes, warned),
+    (SOL_FALLBACK, 0, True),
+)
 check("the round record is consumed", record, None)
+
+following_61, probes_61, warned_61, _ = round_outcome(METADATA_MISS, selected_model=SOL_FALLBACK)
+check(
+    "a round's Sol 6.1 rejection makes the next round take Luna",
+    (following_61, probes_61, warned_61),
+    (LUNA, 0, True),
+)
 
 worked = METADATA_MISS.replace(
     json.dumps({"type": "turn.started"}),
@@ -329,8 +365,12 @@ def consecutive_dispatches(*, decline_first):
         return following.model
 
 
-check("a rejected round records its miss", consecutive_dispatches(decline_first=False), LUNA)
-check("a rejected round after a declined candidate records its miss", consecutive_dispatches(decline_first=True), LUNA)
+check("a rejected round records its miss", consecutive_dispatches(decline_first=False), SOL_FALLBACK)
+check(
+    "a rejected round after a declined candidate records its miss",
+    consecutive_dispatches(decline_first=True),
+    SOL_FALLBACK,
+)
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} mismatch(es)")
 sys.exit(1 if fails else 0)
