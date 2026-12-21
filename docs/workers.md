@@ -215,7 +215,8 @@ Their build, rebase, review-error, review-fix and contest attempts are not perma
 capped. A head whose build is still pending, or whose `build` status says the build was
 cut off or failed on infrastructure rather than on the source (TauCetiTools'
 `self_tested.red_build`, for example a build cancelled at the six-hour job timeout), gets
-one round; only a red build earns repeated rounds on the same head. Existing loop backoff, quota pacing, branch claims,
+one round from each worker (the round counters are per worker); only a red build earns
+repeated rounds on the same head. Existing loop backoff, quota pacing, branch claims,
 and explicit holds still apply. Workers checkpoint coherent partial source repairs
 before their round deadline; full CI, audits, and current-head reviews authorize merging.
 

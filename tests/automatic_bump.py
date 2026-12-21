@@ -110,9 +110,14 @@ for status, want in [
     live = SimpleNamespace(gh=SimpleNamespace(commit_status_row=lambda *_args, st=status: st))
     assert w._still_actionable("bump", live, None, red) is want, status
     assert w._still_actionable("bump", live, None, red, explicit=True)
-first = classify(raw(), ["bump"], attempts=0).bump.actionable[0]
 unread = SimpleNamespace(gh=SimpleNamespace(commit_status_row=lambda *_args: 1 / 0))
+first = classify(raw(), ["bump"], attempts=0).bump.actionable[0]
+assert first.automatic_bump
 assert w._still_actionable("bump", unread, None, first)
+# A human-authored bump branch keeps its own per-head budget and is not read here.
+human = classify(raw(author={"login": "me"}), ["bump"], attempts=1).bump.actionable[0]
+assert not human.automatic_bump
+assert w._still_actionable("bump", unread, None, human)
 assert not classify(raw(statusCheckRollup=[{"context": "build", "state": "SUCCESS"}]), ["bump"]).bump.count
 assert not classify(pending | {"author": {"login": "someone"}}, ["bump"]).bump.count
 self_tested = pending | {
