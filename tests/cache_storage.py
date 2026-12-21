@@ -455,6 +455,50 @@ class Storage(unittest.TestCase):
         self.assertFalse(older.exists())  # only its .c is the checkout's: not in use
         self.assertEqual((cfg.checkout / ".lake/build" / shared.name).read_bytes(), b"c" * 4096)
 
+    def collect_busy(self, cfg, inventory=None):
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}),
+            patch.object(retention, "workspace_idle", return_value=False),
+            patch.object(storage, "inventory", inventory or storage.inventory),
+        ):
+            return storage.collect([cfg])
+
+    def test_a_busy_checkout_linking_an_entrys_own_archive_protects_it(self):
+        shared = self.root / ("c" * 16 + ".c")
+        shared.write_bytes(b"c" * 4096)
+        entry = self.module_entry("a" * 16, "1" * 16 + ".olean", shared)
+        archive = entry / ("e" * 16 + ".ltar")
+        archive.write_bytes(b"l" * 4096)
+        data = json.loads((entry / "entry.json").read_text())["data"]
+        atomic_json(entry / "entry.json", {"data": dict(data, l=archive.name)})
+        self.collect_busy(self.busy_checkout(archive, shared))
+        self.assertTrue(entry.exists())
+
+    def test_an_entry_missing_a_listed_output_is_judged_by_every_file(self):
+        shared = self.root / ("c" * 16 + ".c")
+        shared.write_bytes(b"c" * 4096)
+        entry = self.module_entry("a" * 16, "1" * 16 + ".olean", shared)
+        data = json.loads((entry / "entry.json").read_text())["data"]
+        atomic_json(entry / "entry.json", {"data": dict(data, o=data["o"] + ["2" * 16 + ".olean"])})
+        self.collect_busy(self.busy_checkout(shared))
+        self.assertTrue(entry.exists())
+
+    def test_an_output_linked_after_the_walk_keeps_its_entry(self):
+        shared = self.root / ("c" * 16 + ".c")
+        shared.write_bytes(b"c" * 4096)
+        olean = "1" * 16 + ".olean"
+        entry = self.module_entry("a" * 16, olean, shared)
+        cfg = self.busy_checkout(shared)
+        walk = storage.inventory
+
+        def walk_then_restore(*args, **kwargs):
+            result = walk(*args, **kwargs)
+            os.link(entry / olean, cfg.checkout / ".lake/build" / olean)  # a build restores it now
+            return result
+
+        self.collect_busy(cfg, walk_then_restore)
+        self.assertTrue(entry.exists())
+
     def test_an_estimated_collection_decides_on_an_entrys_outputs_alone(self):
         storage.collect([])
         shared = self.root / ("c" * 16 + ".c")

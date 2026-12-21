@@ -397,20 +397,25 @@ def _plan(record, pool, observed, now):
 
 def identifying(entry, payload):
     """The payload files whose links show that a build tree uses this pool entry: its module
-    outputs (``o`` in ``entry.json``, the .olean files), or all of it when that list is unreadable.
+    outputs (``o`` in ``entry.json``, the .olean files) and its own archive (``l``), or all of it
+    when that list is unreadable or names a file the entry lacks.
 
     Artifact names are content hashes, so a module's .c, .ilean or .ir.sig is often byte-identical
     across its versions and one inode serves many entries. A busy checkout linking its current
     version's .c does not use an older version's entry, and deleting that entry only drops its pool
     name of the shared file (chungus2, December 2026: one busy checkout's .c and .ilean links kept
     150k of 230k entries, about 49 GiB that only the pool held, from every collection)."""
-    outputs = read_json(entry / "entry.json").get("data")
-    outputs = outputs.get("o") if isinstance(outputs, dict) else None
-    if isinstance(outputs, list) and outputs and all(isinstance(name, str) for name in outputs):
-        found = [(path, info) for path, info in payload if path.name in outputs]
-        if found:
-            return found
-    return payload
+    data = read_json(entry / "entry.json").get("data")
+    outputs = data.get("o") if isinstance(data, dict) else None
+    if not isinstance(outputs, list) or not outputs or not all(isinstance(name, str) for name in outputs):
+        return payload
+    names = set(outputs)
+    if isinstance(data.get("l"), str):
+        names.add(data["l"])
+    found = [(path, info) for path, info in payload if path.name in names]
+    if not set(outputs) <= {path.name for path, _ in found}:
+        return payload  # an incomplete entry: judge it by everything it holds
+    return found
 
 
 def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None):
@@ -596,8 +601,13 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     def held(path, info):
         """Protected: in a protected root by any name. A single-link file has only this name."""
         row = details.get((info.st_dev, info.st_ino))
+        # A link made since a full walk passed (a build restoring this output) is not in the
+        # inventory yet: keep the entry until the next one sees it. The walk remembered every
+        # inode it saw with more than one link, so a forgotten one had a single link then.
         if row is not None:
-            return row[3]
+            return row[3] or info.st_nlink > row[2]
+        if mode == "full" and info.st_nlink > 1:
+            return True
         return (os.path.realpath(path) + os.sep).startswith(tuple(protected_roots))
 
     removed_bytes = {device: 0 for device in devices}
