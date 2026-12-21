@@ -533,7 +533,7 @@ def _ensure_isolated_agy_auth(home: Path) -> None:
             except OSError:
                 pass
         if not copied:
-            kr_tok = _agy_keyring_token()
+            kr_tok = _agy_keyring_token(src_dir.parent if src_dir is not None else None)
             if kr_tok is not None:
                 try:
                     _write_agy_token_atomic(tok_dst, kr_tok)
@@ -2834,32 +2834,68 @@ def _decode_agy_keyring_value(raw: str) -> str:
     return text
 
 
-def _agy_keyring_token() -> str | None:
-    """Read only Antigravity's OAuth token entry from the OS keyring when available."""
+# `agy` keeps its OAuth token in the OS keyring under service "gemini". A legacy Google sign-in uses
+# username "antigravity"; the unified sign-in of agy 1.6 (Google, Workspace or GCP) uses
+# "antigravity-unified" and marks itself with ~/.gemini/antigravity-unified-session.
+_AGY_KEYRING_USERS = ("antigravity", "antigravity-unified")
+_AGY_UNIFIED_SESSION_FLAG = "antigravity-unified-session"
+
+
+def _agy_keyring_users(gemini_dir: Path | None = None) -> tuple[str, ...]:
+    """Keyring usernames to try, the one the source login currently uses first."""
+    if gemini_dir is not None and _safe_exists(gemini_dir / _AGY_UNIFIED_SESSION_FLAG):
+        return tuple(reversed(_AGY_KEYRING_USERS))
+    return _AGY_KEYRING_USERS
+
+
+def _agy_keyring_lookup(gemini_dir: Path | None = None) -> tuple[str, str] | None:
+    """Return (username, OAuth JSON) of Antigravity's OS keyring entry when available.
+
+    `gemini_dir` is the source login's ~/.gemini; its unified-session flag decides which
+    username is tried first, so a stale entry from an earlier sign-in does not win while the
+    current one is readable. A missing keyring tool ends the lookup; a timeout or an unusable
+    entry moves on to the other username."""
     if sys.platform.startswith("linux"):
-        cmd = ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"]
         env = dict(os.environ)
         if not env.get("DBUS_SESSION_BUS_ADDRESS"):
             bus = Path(f"/run/user/{os.getuid()}/bus")
             if bus.exists():
                 env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+
+        def command(user: str) -> list[str]:
+            return ["secret-tool", "lookup", "service", "gemini", "username", user]
     elif sys.platform == "darwin":
-        cmd = ["security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]
         env = None
+
+        def command(user: str) -> list[str]:
+            return ["security", "find-generic-password", "-s", "gemini", "-a", user, "-w"]
     else:
         return None
-    try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return _parse_agy_token_json(_decode_agy_keyring_value(proc.stdout))
+    for user in _agy_keyring_users(gemini_dir):
+        try:
+            proc = subprocess.run(command(user), env=env, capture_output=True, text=True, timeout=10)
+        except OSError:
+            return None
+        except subprocess.SubprocessError:
+            continue
+        if proc.returncode != 0:
+            continue
+        token = _parse_agy_token_json(_decode_agy_keyring_value(proc.stdout))
+        if token is not None:
+            return user, token
+    return None
+
+
+def _agy_keyring_token(gemini_dir: Path | None = None) -> str | None:
+    """Read only Antigravity's OAuth token entry from the OS keyring when available."""
+    found = _agy_keyring_lookup(gemini_dir)
+    return found[1] if found is not None else None
 
 
 def _read_agy_oauth_token(cfg: Config) -> str | None:
     """Resolve Antigravity's OAuth JSON token file-first, falling back to OS keyring snapshot."""
-    token_file = _agy_source_auth_dir(cfg) / "antigravity-oauth-token"
+    auth_dir = _agy_source_auth_dir(cfg)
+    token_file = auth_dir / "antigravity-oauth-token"
     try:
         if token_file.is_file():
             parsed = _parse_agy_token_json(token_file.read_text(encoding="utf-8", errors="replace"))
@@ -2867,7 +2903,7 @@ def _read_agy_oauth_token(cfg: Config) -> str | None:
                 return parsed
     except OSError:
         pass
-    return _agy_keyring_token()
+    return _agy_keyring_token(auth_dir.parent)
 
 
 def _agy_token_remaining_seconds(raw: str) -> float | None:

@@ -389,8 +389,11 @@ and Codex's.
 The probe runs in the worker's state directory, so `agy` never indexes the
 caller's working directory. An isolated worker home that still has no
 `antigravity-oauth-token` after seeding (from the source home's token file,
-or from the OS keyring, including the `go-keyring-base64:` and
-`go-keyring-encoded:` values `agy` writes to the macOS Keychain) reports
+or from the OS keyring entry for service `gemini`, username `antigravity`
+or, for the unified sign-in of agy 1.6, `antigravity-unified` (tried first
+when the source home has `~/.gemini/antigravity-unified-session`), including the
+`go-keyring-base64:` and `go-keyring-encoded:` values `agy` writes to the
+macOS Keychain) reports
 `agy authentication required` without running the probe, because `agy` print
 mode would otherwise open a browser sign-in and block until its timeout. The
 same applies to an empty or unreadable token file. Nothing is recorded for this
