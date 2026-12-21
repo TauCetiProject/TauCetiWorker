@@ -47,8 +47,14 @@ def settings(root):
         # The repair checks' host-wide memory lock: the module's own, never the host's real one that
         # an inherited TAUCETI_QUEUE_TASK_ROOT would name.
         "TAUCETI_QUEUE_HEAVY_CHECK_LOCK": str(activity / "heavy-checks.lock"),
+        # The repair workers' host-wide Lean job budget leases: the module's own, never the host's.
+        "TAUCETI_REPAIR_LEAN_BUDGET_DIR": str(activity / "lean-jobs"),
         # Progress rounds' host-wide lock and label cache.
         "TAUCETI_PROGRESS_HOST_DIR": str(activity / "progress-host"),
+        # Tests make no request to a forge: git may use local repositories only.
+        "GIT_ALLOW_PROTOCOL": "file",
+        # Every fixture account reviews; tests/review_signers.py sets a team itself.
+        "TAUCETI_SCOREBOARD_SIGNERS": "*",
     }
 
 

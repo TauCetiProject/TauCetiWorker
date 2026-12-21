@@ -44,6 +44,18 @@ def _raise_stack_limit() -> None:
 _raise_stack_limit()
 
 
+def _bound_http_connects() -> None:
+    # Every HTTP request this package makes (Forgejo, GitHub, usage and OAuth endpoints) connects
+    # with short per-address timeouts and falls through to the next address, so a host with a dead
+    # IPv6 route to the forge does not spend a whole read timeout per request (net_connect).
+    from .net_connect import install
+
+    install()
+
+
+_bound_http_connects()
+
+
 from tauceti_tools.project import bootstrap_qualified as _bootstrap_project
 
 
@@ -70,8 +82,16 @@ def _bootstrap_worker_project():
     os.environ.setdefault("TAUCETI_FORGEJO_REPO", reference.name)
 
 
+from .cli_flags import host_doctor_invocation as _host_doctor_invocation
+
+# `tauceti doctor --host` checks only this host, so a broken tauceti.toml or $TAUCETI_CONF must not
+# stop it here. It is recognised before the bootstrap (cli_flags.py), which it skips; cli.main()
+# refuses to run anything else without the bootstrap.
+HOST_DOCTOR = _host_doctor_invocation()
+
 try:
-    _bootstrap_worker_project()
+    if not HOST_DOCTOR:
+        _bootstrap_worker_project()
 except (ValueError, OSError) as _configuration_error:
     import sys
 

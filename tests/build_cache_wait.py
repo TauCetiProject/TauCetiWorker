@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tauceti_worker import agents, build_cache_wait, cli
+from tauceti_worker import agents, build_cache_wait, cache_http, cli, shared_mathlib
 from tauceti_worker import work_units as wu
 from tauceti_worker.constants import EX_DOCUMENTATION_WAIT
 
@@ -214,6 +214,27 @@ class BuildCacheWait(unittest.TestCase):
         self.write_marker(head, scope="pr", first_wait_at=time.time() - 600)
         with self.assertRaises(agents.BuildCacheWait):
             self.warm(self.c1)
+
+    def test_automatic_bump_rounds_never_wait_for_their_own_cache(self):
+        # A bump's cache exists only once its CI is green; each new head must not restart a wait.
+        self.git("update-ref", "refs/remotes/origin/main", self.c2)
+        self.pr_head(self.c2, "base")
+        head = self.commit("v4.36.0", "newer", "bump")
+        with self.assertRaises(agents.BuildCacheWait):
+            self.warm(self.c1)  # an ordinary PR changing dependencies waits
+        self.assertIsNotNone(self.marker(head))
+        self.addCleanup(shared_mathlib.set_round_purpose, None)
+        shared_mathlib.set_round_purpose(self.repo, bump=True)
+        self.warm(self.c1)
+        self.assertIsNone(self.marker(head))  # the wait recorded before is dropped
+        self.assertTrue(any("automatic bump head " + head[:12] in line for line in self.logs))
+        # A bump round on main's own dependencies still waits for main's cache.
+        self.git("update-ref", "refs/remotes/origin/main", head)
+        self.git("checkout", "-q", "-b", "after", head)
+        later = self.commit("v4.36.0", "newer", "after")
+        with self.assertRaises(agents.BuildCacheWait):
+            self.warm(self.c1)
+        self.assertIsNotNone(self.marker(later))
 
     def test_no_grace_for_pr_heads_on_mains_dependencies_or_for_main(self):
         old = time.time() - build_cache_wait.PR_GRACE_SECONDS - 60
@@ -497,12 +518,17 @@ class BuildCacheWait(unittest.TestCase):
             "https://cache.taucetiproject.org/revisions/TauCetiProject/TauCeti/tc/"
             f"leanprover--lean4---v4.36.0-rc2/{self.c4}.jsonl",
         )
-        seen = []
+        seen, agents_seen = [], []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_HEAD(self):
                 seen.append(self.path)
-                self.send_response(200 if self.path.endswith(f"/{self_test.c4}.jsonl") else 404)
+                agents_seen.append(self.headers.get("User-Agent", ""))
+                if self.headers.get("User-Agent", "").startswith("Python-urllib"):
+                    status = 403  # the cache's CDN refuses urllib's default User-Agent
+                else:
+                    status = 200 if self.path.endswith(f"/{self_test.c4}.jsonl") else 404
+                self.send_response(status)
                 self.end_headers()
 
             def log_message(self, *args):
@@ -518,6 +544,7 @@ class BuildCacheWait(unittest.TestCase):
             self.assertTrue(build_cache_wait.published(self.c4, "leanprover/lean4:v4.36.0"))
             self.assertFalse(build_cache_wait.published(self.c3, "leanprover/lean4:v4.36.0"))
         self.assertEqual(seen[0], f"/revisions/TauCetiProject/TauCeti/tc/leanprover--lean4---v4.36.0/{self.c4}.jsonl")
+        self.assertEqual(set(agents_seen), {cache_http.USER_AGENT})
 
     # -- round outcome --------------------------------------------------------------------------
 

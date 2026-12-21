@@ -15,11 +15,24 @@ defining module path):
 | `LINT-ENV-LOCATIONS {...}` (the environment linter's JSON findings) | `lint` on the defining path, `unknown` kept when the linter could not locate it |
 | `TauCeti/A/B.lean:12:0: error: dot-notation namespace lint: D puts ...` | `lint` (`dot-notation`) on `TauCeti.A.B`, declaration `D` |
 | `error: TauCeti/A/B.lean:12: ...` (the style lint's text linters, which give no column) | `lint` (`style`) on `TauCeti.A.B` |
-| `error: TauCeti/A.lean: bad import 'TauCeti.B'` | `compiler` (`bad_import`, no line) on `TauCeti.A`, with Lake's message |
+| `TauCeti/A/B.lean: ...` and `TauCeti/A/B.lean:12: ...` in the style lint's own output (its header, line-length and Verso docstring checks) | `lint` (`style`) on `TauCeti.A.B` (`header_style_findings`) |
+| `error: TauCeti/A.lean: bad import 'TauCeti.B'` | `compiler` (`bad_import`, no line) on `TauCeti.A`, with Lake's message, unless `--fail-fast` canceled `TauCeti.B` (below) |
 | `✖ [N/M] Running TauCeti.B` then `error: no such file or directory (error code: 2)` and `  file: .../TauCeti/B.lean` | `compiler` (`missing_source`, no line) on `TauCeti.B` |
 | `Some required targets logged failures:` followed by `- TauCeti.A.B` lines | `compiler` on each target, only when no located finding exists |
 | `TauCeti/A.lean: missing project import ...` and other located import-header findings | `compiler` on the importing module |
 | `MEMBER-POLICY-REJECTED {...}` (the source member review-size policy's JSON record of one member) | `policy` naming that member by its accepted head and source identity |
+
+A staging build runs `lake build --fail-fast` (TauCetiTools `sandbox-build.sh`): after the first
+failure Lake cancels the jobs not yet run, and an importer whose import job was canceled logs the
+same `bad import` error, although that import builds (batches 1783 and 1786 reported `bad import
+'Mathlib.Algebra.Ring.CentroidHom'` and others for modules that exist at the pin and that `main` had
+imported for weeks). Once the log shows a cancellation (a `⊘ [N/M] Canceled` job line or Lake's
+`canceled after earlier build failure` trace), a bad import counts only when the imported module
+itself failed: it has a `✖` job line that Lake's cancellation trace does not follow and no bad
+import of its own, or another compiler finding (a located error or a missing source), or a bad
+import that counts. The other bad imports, and failed targets that did not fail in one of these
+ways, are dropped, so the findings name the module that broke rather than the importers of canceled
+jobs.
 
 Infrastructure findings come from the run and jobs rather than the log: a cancelled, timed out or
 startup-failed run, a lost runner (the job log says so), a Lean process the watchdog reports killed
@@ -46,10 +59,23 @@ LAKE = re.compile(r"^error: (" + PATH + r"):(\d+):(\d+):")
 DOT_NOTATION = re.compile(r"^(" + PATH + r"):(\d+):\d+: error: dot-notation namespace lint: (\S{1,1024}) ")
 STYLE = re.compile(r"^error: (?:\./)?(" + PATH + r"):(\d+): (.+)$")
 # Their `linter` names; the environment lint driver cannot check these.
-SOURCE_LINTERS = ("dot-notation", "style")
+SOURCE_LINTERS = ("dot-notation", "style", "source-options", "import-boundary")
+# TauCetiTools `check_source_options.py` ("Reject option overrides and metaprogramming") prints
+# `path:line: forbidden library source token(s): ...`, with no column. The sandboxed PR build runs it
+# on the checkout under `pr/`, the project's own CI on the project root. A root `TauCeti.lean` hit is
+# left unread: its module `TauCeti` is no module the targeted checks accept.
+SOURCE_OPTIONS = re.compile(r"^(?:pr/|\./)?(" + PATH + r"):(\d{1,9}): (forbidden library source token\(s\): .+)$")
+# The sandboxed PR build's import-boundary guard greps `pr/` for imports of the roadmap
+# (`TauCetiRoadmap`) or review packages and prints each hit as `pr/path:line:import ...`.
+IMPORT_BOUNDARY = re.compile(r"^pr/(" + PATH + r"):(\d{1,9}):(\s*import\s+TauCeti(?:Roadmap|Review)\b.*)$")
+IMPORT_BOUNDARY_MESSAGE = "the library must not import the roadmap or TauCetiReview"
 # The style lint's header check (TauCetiTools `HeaderStyle.lean`) prints `path: message`. Other
 # scripts use that shape too (`check-imports.py`), so only the style lint's own output is read for it.
 HEADER_STYLE = re.compile(r"^(" + PATH + r"): (.+)$")
+# Its line-length and Verso docstring checks (TauCetiTools `long_lines.py`, `verso_docstrings.py`) print
+# `path:line: message`, with no `error:` and no column (`TauCeti/A.lean:48: line has 104 characters, more
+# than 100`). Read, like the header check, only in the style lint's own output.
+TEXT_STYLE = re.compile(r"^(" + PATH + r"):(\d{1,9}): (.+)$")
 ANY_MODULE = r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*"
 # The second module is the earlier definition: a project module, or a dependency's (a Mathlib bump can
 # add a declaration a project module already defines). Findings name only the project modules.
@@ -89,6 +115,13 @@ IMPORT_HEADER = re.compile(
 BAD_IMPORT = re.compile(r"^error: (" + PATH + r"): (bad import '[^']{1,512}')$")
 RUNNING = re.compile(r"^✖\s*\[\d+/\d+\] Running (" + MODULE + r")(?: \([^)]*\))?$")
 JOB = re.compile(r"^(?:[✔✖⚠ℹ✓×!]\s*)?\[\d+/\d+\] ")
+# Any failed job line, of a project module or a dependency's, with an optional facet and duration:
+#   ✖ [19767/28602] Building TauCeti.A.B (17s)
+FAILED_JOB = re.compile(r"^✖\s*\[\d+/\d+\] [A-Za-z]+ (" + ANY_MODULE + r")(?::[A-Za-z0-9_]+)?(?: \([^)]*\))?$")
+# `--fail-fast` cancellation: a job line for a canceled job, or the trace Lake logs for one.
+CANCELED_TRACE = "trace: canceled after earlier build failure"
+CANCELED = re.compile(r"^⊘\s*\[\d+/\d+\] Canceled |^" + re.escape(CANCELED_TRACE) + "$")
+BAD_IMPORT_TARGET = re.compile(r"^bad import '([^']{1,512})'$")
 NO_SUCH_FILE = "error: no such file or directory (error code: 2)"
 MISSING_FILE = re.compile(r"^\s+file: (\S{1,4096})$")
 MISSING_MESSAGE = "no such file or directory: Lake could not read this module's source, which another module imports"
@@ -107,6 +140,14 @@ RUNNER_LOST = re.compile(
 )
 MAX_MESSAGE = 512
 MAX_FINDINGS = 2000
+# Bump when `parse_log` learns a pattern: the controller then reads the log of an open repair task
+# whose findings name no module once more (`Controller._refresh_unlocated_diagnostics`).
+PARSER_REVISION = 1
+
+
+def located(findings: Iterable[dict]) -> bool:
+    """Some source finding names a project module."""
+    return any(f.get("kind") != "infrastructure" and str(f.get("module") or "").startswith("TauCeti") for f in findings)
 
 
 def module_of(path: str) -> str:
@@ -130,6 +171,9 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
     killed: dict[str, dict] = {}
     running: str | None = None  # the module of the last failed `Running` job line
     missing = False  # the last line was NO_SUCH_FILE
+    failed_jobs: set[str] = set()  # modules with a failed (`✖`) job line that was not canceled
+    last_failed: str | None = None  # the module of the previous line's failed job line
+    canceled = False  # the log shows a `--fail-fast` cancellation
     for raw in lines:
         if len(located) >= MAX_FINDINGS:
             break
@@ -147,6 +191,15 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
         if JOB.match(line):
             job = RUNNING.match(line)
             running = job.group(1) if job else None
+        # A failed job line followed by Lake's cancellation trace is a canceled job, not a failure.
+        if last_failed is not None and line == CANCELED_TRACE:
+            failed_jobs.discard(last_failed)
+        last_failed = None
+        if JOB.match(line) and (failed := FAILED_JOB.match(line)):
+            failed_jobs.add(failed.group(1))
+            last_failed = failed.group(1)
+        if not canceled and CANCELED.match(line):
+            canceled = True
         if line == NO_SUCH_FILE:
             missing = True
             continue
@@ -160,7 +213,8 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
         if line.startswith(MEMBER_POLICY_REJECTED):
             finding = member_policy_finding(line[len(MEMBER_POLICY_REJECTED) :])
             if finding is not None:
-                located.setdefault(("policy", finding["member_head"], finding["source_pr"]), finding)
+                key = ("policy", finding["member_head"], finding["source_pr"], finding.get("source_forge") or "")
+                located.setdefault(key, finding)
             continue
         if line.startswith(ENV_LOCATIONS):
             for finding in environment_findings(line[len(ENV_LOCATIONS) :]):
@@ -202,6 +256,25 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
                     linter="dot-notation",
                     declaration=dot.group(3),
                     line_number=int(dot.group(2)),
+                ),
+            )
+            continue
+        if (options := SOURCE_OPTIONS.match(line) or IMPORT_BOUNDARY.match(line)) and len(options.group(1)) <= 512:
+            path, number = options.group(1), int(options.group(2))
+            if options.re is SOURCE_OPTIONS:
+                linter, text = "source-options", options.group(3)
+            else:
+                linter, text = "import-boundary", f"{options.group(3).strip()}: {IMPORT_BOUNDARY_MESSAGE}"
+            located.setdefault(
+                ("lint", path, number, linter),
+                _finding(
+                    "lint",
+                    module_of(path),
+                    line,
+                    path=path,
+                    linter=linter,
+                    declaration=f"line {number}: {text}"[:MAX_MESSAGE],
+                    line_number=number,
                 ),
             )
             continue
@@ -257,6 +330,8 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
             in_targets = False
         if runner_lost is None and RUNNER_LOST.search(line):
             runner_lost = _finding("infrastructure", "", line, reason="runner_lost")
+    if canceled:
+        _drop_canceled_imports(located, fallback, failed_jobs)
     # Lake lists a killed module among its failed targets too; that entry is no source finding.
     findings = list(located.values()) or [f for f in fallback.values() if f["module"] not in killed]
     findings.extend(killed.values())
@@ -265,14 +340,57 @@ def parse_log(lines: Iterable[str]) -> list[dict]:
     return findings
 
 
-def header_style_findings(lines: Iterable[str]) -> list[dict]:
-    """The style lint's located copyright-header findings, from that script's output only."""
+def _drop_canceled_imports(located: dict[tuple, dict], fallback: dict[tuple, dict], failed_jobs: set[str]) -> None:
+    """Drop the bad imports of jobs `--fail-fast` canceled, and the targets that failed only by them."""
+    imports: dict[tuple, tuple[str, str]] = {}  # finding key -> (importer, imported module)
+    for key, finding in located.items():
+        if finding.get("reason") == "bad_import" and (target := BAD_IMPORT_TARGET.match(finding["message"])):
+            imports[key] = (finding["module"], target.group(1))
+    importers = {importer for importer, _ in imports.values()}
+    # A module failed for its own reason: a failed job with no bad import, or any other source finding.
+    broken = {m for m in failed_jobs if m not in importers}
+    broken.update(
+        f["module"] for f in located.values() if f.get("kind") == "compiler" and f.get("reason") != "bad_import"
+    )
+    while True:
+        more = {importer for importer, imported in imports.values() if imported in broken} - broken
+        if not more:
+            break
+        broken |= more
+    for key, (_, imported) in imports.items():
+        if imported not in broken:
+            del located[key]
+    # A failed target with no failure of its own failed through an import: TauCetiTools `ci_log_filter.py`
+    # keeps every `Building` job line but drops the `Running` line and bad import of an importer past
+    # its first five bad imports, so such a target may show no bad import at all.
+    for key in [k for k, f in fallback.items() if f["module"] not in broken]:
+        del fallback[key]
+
+
+def header_style_findings(lines: Iterable[str], failed: bool = True) -> list[dict]:
+    """The style lint's located copyright-header, line-length and Verso docstring findings, from that
+    script's output only. The `path:line: message` shape is read only when the run ``failed``: Lake and
+    Lean print other lines of that shape, and the checks that print it exit nonzero."""
     findings = []
     for line in lines:
-        if (header := HEADER_STYLE.match(line.rstrip("\r\n"))) and len(header.group(1)) <= 512:
+        text = line.rstrip("\r\n")
+        if (header := HEADER_STYLE.match(text)) and len(header.group(1)) <= 512:
             path = header.group(1)
             findings.append(
                 _finding("lint", module_of(path), line, path=path, linter="style", declaration=header.group(2))
+            )
+        elif failed and (style := TEXT_STYLE.match(text)) and len(style.group(1)) <= 512:
+            path = style.group(1)
+            findings.append(
+                _finding(
+                    "lint",
+                    module_of(path),
+                    line,
+                    path=path,
+                    linter="style",
+                    declaration=f"line {style.group(2)}: {style.group(3)}"[:MAX_MESSAGE],
+                    line_number=int(style.group(2)),
+                )
             )
     return findings
 

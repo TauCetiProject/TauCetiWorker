@@ -625,6 +625,17 @@ def feed_source(controller) -> FeedSource:
 
 
 BATCH_STATES = {"open": "waiting", "head": "waiting", "landed": "ok", "removed": "canceled"}
+# The input states whose admin approval the observation feed reports in `scope_approvals`.
+SCOPE_STATES = ("waiting", "reserved", "inserted")
+# Ids per `id IN (...)` read, well under SQLite's bound-parameter limit.
+INPUT_CHUNK = 500
+
+
+def _ids(values) -> list[int]:
+    """The distinct ids among `values` that SQLite can hold as a rowid, sorted. Anything else (text,
+    a fraction, a number past int64 or infinity, which SQLite keeps as text or REAL in an INTEGER
+    column) names no row, as it named none in the dictionary lookups this replaces."""
+    return sorted({value for value in values if type(value) is int and -(2**63) <= value < 2**63})
 
 
 def _micro(seconds) -> int:
@@ -650,7 +661,7 @@ class ControllerFeedSource:
     def __init__(self, controller, *, store=None) -> None:
         self.controller = controller
         self._store = store
-        self._inputs_cache = None
+        self._inputs_cache: dict[int, dict | None] = {}
 
     @property
     def store(self):
@@ -670,17 +681,39 @@ class ControllerFeedSource:
 
     # -- members and inputs
 
-    def _inputs_by_id(self) -> dict[int, dict]:
-        if self._store is None:
-            return {row["id"]: row for row in self.store.rows("inputs", {"repository": self.controller.repository})}
-        if self._inputs_cache is None:
-            self._inputs_cache = {
-                row["id"]: row for row in self.store.rows("inputs", {"repository": self.controller.repository})
-            }
-        return self._inputs_cache
+    def _input_rows(self) -> dict[int, dict | None]:
+        """The input rows read so far, by id (None for an id with no input of this repository).
 
-    def _batches(self):
-        return self.store.rows("batches", {"repository": self.controller.repository}, order="id")
+        Filled on demand by `_load_inputs`: the feeds need the inputs of the members they report,
+        a few thousand at most, never the whole history. Within a `read_snapshot` the rows are shared
+        by every read of the request; over the live store each read starts afresh."""
+        return self._inputs_cache if self._store is not None else {}
+
+    def _by_id(self, table: str, ids: list[int]) -> dict[int, dict]:
+        """This repository's rows of `table` with `ids`, `INPUT_CHUNK` ids per statement.
+
+        `NOT INDEXED` makes SQLite look each id up by its primary key: left to plan the repository
+        and the ids together, an unanalyzed ledger scans the repository's `inputs_state` index range
+        (every input) for each chunk. The repository stays in the statement, so another repository's
+        row is never read, nor its `source_identity` decoded."""
+        found = {}
+        for start in range(0, len(ids), INPUT_CHUNK):
+            chunk = ids[start : start + INPUT_CHUNK]
+            marks = ", ".join("?" for _ in chunk)
+            sql = f"SELECT * FROM {table} NOT INDEXED WHERE repository = ? AND id IN ({marks})"
+            found.update((row["id"], row) for row in self.store.query(sql, (self.controller.repository, *chunk)))
+        return found
+
+    def _load_inputs(self, ids, inputs: dict[int, dict | None]) -> dict[int, dict | None]:
+        """Read into `inputs` the rows of `ids` it lacks (None for an id with no input here)."""
+        missing = [i for i in _ids(ids) if i not in inputs]
+        inputs.update(dict.fromkeys(missing))
+        inputs.update(self._by_id("inputs", missing))
+        return inputs
+
+    def _batches(self, ids) -> dict[int, dict]:
+        """This repository's batch rows of `ids`, by id."""
+        return self._by_id("batches", _ids(ids))
 
     def _member_view(self, member: dict, inputs: dict[int, dict]) -> MemberView:
         source = inputs.get(member["input_id"]) or {}
@@ -707,8 +740,9 @@ class ControllerFeedSource:
             retry_reason=None,
         )
 
-    def _members(self, batch_id: int, inputs: dict[int, dict]) -> tuple[MemberView, ...]:
+    def _members(self, batch_id: int, inputs: dict[int, dict | None]) -> tuple[MemberView, ...]:
         rows = self.store.rows("members", {"batch_id": batch_id, "removed": 0}, order="position")
+        self._load_inputs((m["input_id"] for m in rows), inputs)
         from .mixed_identity import SourceNumber
 
         return tuple(self._member_view(m, inputs) for m in rows if not isinstance(m["number"], SourceNumber))
@@ -781,23 +815,24 @@ class ControllerFeedSource:
     def active_batches(self, repo: str, base: str) -> Sequence[BatchView]:
         if not self._serves(repo, base):
             return []
-        inputs = self._inputs_by_id()
-        rows = [r for r in self._batches() if r["state"] in ("open", "head")]
-        rows.sort(key=lambda r: r["id"], reverse=True)
+        inputs = self._input_rows()
+        rows = self.store.rows(
+            "batches", {"repository": self.controller.repository, "state": ["open", "head"]}, order="id DESC"
+        )
         return [self._batch_view(r, inputs) for r in rows]
 
     def batch(self, repo: str, batch_id: int) -> BatchView | None:
         if repo != self.controller.repository:
             return None
         row = self.store.row("batches", {"id": batch_id, "repository": repo})
-        return self._batch_view(row, self._inputs_by_id()) if row else None
+        return self._batch_view(row, self._input_rows()) if row else None
 
     def outcomes(self, repo: str, base: str) -> Sequence[OutcomeView]:
         if not self._serves(repo, base):
             return []
-        batches = {b["id"]: b for b in self._batches()}
         rows = self.store.rows("members", None, order="id DESC", limit=5000)
-        inputs = self._inputs_by_id()
+        batches = self._batches(m["batch_id"] for m in rows)
+        inputs = self._load_inputs((m["input_id"] for m in rows), self._input_rows())
         out = []
         attempts_by_batch = {}
         from .mixed_identity import SourceNumber
@@ -835,10 +870,8 @@ class ControllerFeedSource:
         approvals = []
         from .mixed_identity import SourceNumber
 
-        for row in self.store.rows("inputs", {"repository": repo}, order="id"):
+        for row in self.store.rows("inputs", {"repository": repo, "state": list(SCOPE_STATES)}, order="id"):
             if isinstance(row["number"], SourceNumber):
-                continue
-            if row["state"] not in ("waiting", "reserved", "inserted"):
                 continue
             admin = _admin_scope(_loads(row.get("evidence"), {}), row["head_sha"])
             if admin is not None:
@@ -866,19 +899,30 @@ class ControllerFeedSource:
             )
         return tuple(events)
 
-    def _promotion_receipt(self, batch: dict, attempt: dict, promotions: list[dict]) -> tuple[EventView, ...]:
+    def _promotions(self) -> dict:
+        """The done promotions' (payload, result) pairs, in row order, by the payload's batch id."""
+        out: dict = {}
+        for promotion in self.store.rows("outbox", {"kind": "promote", "state": "done"}):
+            payload = _loads(promotion["payload"], {})
+            key = payload.get("batch_id")
+            try:
+                out.setdefault(key, []).append((payload, promotion["result"]))
+            except TypeError:  # an unhashable batch id names no batch
+                continue
+        return out
+
+    def _promotion_receipt(self, batch: dict, attempt: dict, promotions: dict) -> tuple[EventView, ...]:
         """Translate recorded main push/recovery results, never CI success, into Bors receipts."""
         if batch["landed_how"] != "promoted" or batch["tip"] != attempt["head_sha"]:
             return ()
-        for promotion in promotions:
-            payload = _loads(promotion["payload"], {})
+        for payload, result in promotions.get(batch["id"], ()):
             if (
                 payload.get("batch_id") != batch["id"]
                 or payload.get("attempt_id") != attempt["id"]
                 or payload.get("tip") != attempt["head_sha"]
                 or payload.get("expected_parent") != attempt["base_sha"]
                 or payload.get("version") != attempt["batch_version"]
-                or promotion["result"] not in ("fast-forwarded", "already-visible")
+                or result not in ("fast-forwarded", "already-visible")
             ):
                 continue
             landing = self.store.row("journal", {"batch_id": batch["id"], "kind": "landed"}, order="id DESC")
@@ -886,9 +930,7 @@ class ControllerFeedSource:
             if detail.get("tip") != attempt["head_sha"] or detail.get("how") != "promoted":
                 return ()
             receipt = {"base": self._branch(), "base_sha": attempt["base_sha"], "commit": attempt["head_sha"]}
-            source = (
-                "github.base_push_response" if promotion["result"] == "fast-forwarded" else "github.base_recovery_read"
-            )
+            source = "github.base_push_response" if result == "fast-forwarded" else "github.base_recovery_read"
             return (
                 EventView(
                     int(landing["id"]), "constructed", "queue.controller", _micro(attempt["dispatched_at"]), receipt
@@ -900,8 +942,7 @@ class ControllerFeedSource:
     def candidates(self, repo: str, base: str, batch_id: int | None, *, promoted: bool) -> Sequence[CandidateView]:
         if not self._serves(repo, base):
             return []
-        inputs = self._inputs_by_id()
-        batches = {b["id"]: b for b in self._batches()}
+        inputs = self._input_rows()
         where = {"batch_id": batch_id} if batch_id is not None else None
         if promoted:
             clause = " AND b.id=?" if batch_id is not None else ""
@@ -913,7 +954,8 @@ class ControllerFeedSource:
             )
         else:
             rows = self.store.rows("ci_attempts", where, order="id DESC", limit=CANDIDATE_LIMIT)
-        promotions = self.store.rows("outbox", {"kind": "promote", "state": "done"}) if promoted else []
+        batches = self._batches(a["batch_id"] for a in rows)
+        promotions = self._promotions() if promoted and rows else {}
         out = []
         for attempt in rows:
             batch = batches.get(attempt["batch_id"])
@@ -954,9 +996,9 @@ class ControllerFeedSource:
     def admissions(self, repo: str, base: str, batch_id: int | None) -> Sequence[AdmissionView]:
         if not self._serves(repo, base):
             return []
-        inputs = self._inputs_by_id()
         where = {"batch_id": batch_id} if batch_id is not None else None
         rows = self.store.rows("members", where, order="id DESC", limit=ADMISSION_LIMIT)
+        inputs = self._load_inputs((m["input_id"] for m in rows), self._input_rows())
         return [
             AdmissionView(int(m["id"]), int(m["batch_id"]), _micro(m["added_at"]), self._member_view(m, inputs), base)
             for m in rows

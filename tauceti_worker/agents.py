@@ -3,6 +3,7 @@ argv path and the repo-scoped bubble sandbox path (plus per-worker $HOME isolati
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import fcntl
 import functools
@@ -53,6 +54,7 @@ from .processes import run as run_process
 from .quota import (
     Quota,
     _claude_keychain_creds_interactive,
+    _codex_store_setting,
     _read_json_file,
     _safe_exists,
     _write_json_atomic,
@@ -284,8 +286,14 @@ def _codex_model_probe(cfg: Config, model: str) -> subprocess.CompletedProcess[s
         "--ephemeral",
         "--ignore-user-config",
         "--ignore-rules",
-        _CODEX_MODEL_ACCESS_PROMPT,
     ]
+    # --ignore-user-config also drops the user's credential store, leaving the system or workspace
+    # default to choose it. Repeat an explicit `file` only when no project layer above a launch
+    # directory sets the store: a -c override outranks project layers, which authoring honours.
+    quota = Quota(cfg)
+    if _codex_store_setting(codex_dir(cfg.home) / "config.toml") == "file" and quota._codex_project_store() is None:
+        command += ["-c", 'cli_auth_credentials_store="file"']
+    command.append(_CODEX_MODEL_ACCESS_PROMPT)
     try:
         return run_process(
             command,
@@ -1158,6 +1166,16 @@ def _foreground_shell_env(deadline: float, limit_seconds: float | None = None) -
     }
 
 
+# Claude Code's Bash startup file (``CLAUDE_ENV_FILE``) for unattended agents: it keeps every command's
+# stdin at EOF, so a command that reads stdin by mistake (``grep pattern $(cat empty-list)``,
+# ``cat > file`` with no heredoc) ends at once instead of waiting out the shell limit. Claude's own
+# redirect misses compound commands (anthropics/claude-code#84424); explicit redirections and heredocs
+# still win. A CLAUDE_ENV_FILE the worker inherited is still sourced after it
+# (``TAUCETI_INHERITED_CLAUDE_ENV_FILE``). The queue's repair agents supply their own file (``repair.prepare_claude_shell_env``),
+# which does the same and also sources their shell guard.
+AGENT_BASH_ENV = Path(__file__).with_name("agent-bash-env.sh")
+
+
 # Linux rejects any single argv string above MAX_ARG_STRLEN (128 KiB) with E2BIG, so a prompt longer
 # than this many UTF-8 bytes leaves argv and is written to the agent's stdin instead. Half the kernel
 # limit keeps a wide margin for multi-byte text and for wrapper commands that re-quote their arguments.
@@ -1265,10 +1283,14 @@ def host_agent_argv(
         if profile.effort:
             argv += ["--effort", profile.effort]
         argv += ["--dangerously-skip-permissions"]
-        if shell_env := env.get("TAUCETI_REPAIR_CLAUDE_ENV_FILE"):
-            # Queue-owned startup configuration must beat project/user env settings.
-            # Explicit command redirections still override this default Bash stdin.
-            argv += ["--settings", json.dumps({"env": {"CLAUDE_ENV_FILE": shell_env}})]
+        # The worker's startup file must beat project/user env settings and an inherited
+        # CLAUDE_ENV_FILE, so it goes in --settings (AGENT_BASH_ENV).
+        shell_env = env.get("TAUCETI_REPAIR_CLAUDE_ENV_FILE")
+        if not shell_env:
+            shell_env = str(AGENT_BASH_ENV)
+            if inherited := env.get("CLAUDE_ENV_FILE"):
+                env["TAUCETI_INHERITED_CLAUDE_ENV_FILE"] = inherited
+        argv += ["--settings", json.dumps({"env": {"CLAUDE_ENV_FILE": shell_env}})]
     return argv, env
 
 
@@ -1779,8 +1801,11 @@ def run_agent_proc(
             quota_reader.note_model_refusal(provider, launch_credential)
         return reason
 
+    from .round_phases import timed
+
     if os.environ.get("TAUCETI_STREAM"):
-        rc = run_rendered(sys.stdout)
+        with timed("agent"):
+            rc = run_rendered(sys.stdout)
         if rc != 0:
             _LAST_AGENT_FAILURE = classify_rendered_failure()
             report_failure(f"{label.removeprefix('agent-')} agent exited with status {rc}", code=rc)
@@ -1788,7 +1813,7 @@ def run_agent_proc(
     logdir.mkdir(parents=True, exist_ok=True)
     logf = logdir / f"{label}-{time.strftime('%Y%m%d-%H%M%S')}.log"
     log(f"{label}: output → {logf}  (run with --stream to watch live)")
-    with open(logf, "a", encoding="utf-8", errors="replace") as f:
+    with open(logf, "a", encoding="utf-8", errors="replace") as f, timed("agent"):
         rc = run_rendered(f)
     if rc != 0:
         log(f"{label}: exited {rc}; last lines of {logf.name}:")
@@ -1838,11 +1863,15 @@ def run_to_logfile(argv: list[str], logf: Path, label: str, *, env_overrides: di
         else:
             environment[name] = value
     env_kwargs = {"env": _without_usage_credentials(environment)}
+    from .round_phases import timed
+
+    phase = timed("review") if label.startswith("review #") else contextlib.nullcontext()
     if os.environ.get("TAUCETI_STREAM"):
-        return run_process(argv, **env_kwargs).returncode
+        with phase:
+            return run_process(argv, **env_kwargs).returncode
     logf.parent.mkdir(parents=True, exist_ok=True)
     log(f"  {label}: engine output → {logf}  (run with --stream to watch live)")
-    with open(logf, "ab") as f:
+    with open(logf, "ab") as f, phase:
         rc = run_process(argv, stdout=f, stderr=subprocess.STDOUT, **env_kwargs).returncode
     if rc != 0 and not (rc in (EX_CLAIM_COLLISION, REVIEW_HEAD_CHANGED_EXIT) and label.startswith("review #")):
         log(f"{label}: exited {rc}; last lines of {logf.name}:")
@@ -1886,7 +1915,6 @@ KIRO_BUBBLE_MIN_VERSION = "0.7.31"
 # cache miss is non-fatal here. The custom domain is also what TauCeti's own CI publishes and reads
 # through (the LAKE_CACHE_*_PUBLIC repo variables). Keep the two in step.
 TAUCETI_CACHE_DOMAIN = os.environ.get("TAUCETI_CACHE_DOMAIN", "cache.taucetiproject.org")
-CACHE_PROBE_USER_AGENT = "tauceti-worker (+https://github.com/kim-em/TauCetiWorker)"
 TAUCETI_CACHE_SERVICE = os.environ.get("TAUCETI_CACHE_SERVICE", "tauceti-public")
 TAUCETI_CACHE_ARTIFACT_URL = os.environ.get("TAUCETI_CACHE_ARTIFACT_URL", f"https://{TAUCETI_CACHE_DOMAIN}/artifacts")
 TAUCETI_CACHE_REVISION_URL = os.environ.get("TAUCETI_CACHE_REVISION_URL", f"https://{TAUCETI_CACHE_DOMAIN}/revisions")
@@ -1895,9 +1923,12 @@ TAUCETI_CACHE_REVISION_URL = os.environ.get("TAUCETI_CACHE_REVISION_URL", f"http
 class BuildCacheUnavailable(NoProgress):
     """A known pre-agent outage, never chargeable to a PR's attempt budget."""
 
-    def __init__(self, message: str, *, log_file: Path | None = None):
+    def __init__(self, message: str, *, log_file: Path | None = None, timed_out: bool = False):
         super().__init__(message)
         self.log_file = log_file
+        # A preparation command hit its timeout (host contention): a deferral, recorded as
+        # no-progress. Refusals, integrity stops and broken checkouts stay failures.
+        self.timed_out = timed_out
 
 
 class AgentLaunchUnavailable(BuildCacheUnavailable):
@@ -1965,6 +1996,35 @@ def host_build_cache_context(cwd: Path, env: dict, logdir: Path, *, cache_wait: 
         env.pop(ENABLE, None)
 
 
+def _shared_mathlib_unavailable(error: Exception, logdir: Path) -> BuildCacheUnavailable:
+    """The round's deferral for a shared Mathlib outage, with its detail in shared-mathlib-prepare.log.
+
+    Mathlib extraction already appends its own output there; every other cause (a `lake env lean`
+    timeout in `signature()`, a lock wait, a refused pin) is recorded here, with whatever output a
+    timed-out command captured, so the log the failure names always exists and describes it. Only a
+    timed-out command marks the deferral `timed_out`."""
+    message = f"shared Mathlib preparation unavailable: {error}"
+    path = logdir / "shared-mathlib-prepare.log"
+    lines = [f"{datetime.now(UTC).isoformat(timespec='seconds')} {message}"]
+    cause = error.__cause__
+    timed_out = isinstance(cause, subprocess.TimeoutExpired)
+    if timed_out:
+        for name in ("stdout", "stderr"):
+            output = getattr(cause, name)
+            if isinstance(output, bytes):
+                output = output.decode(errors="replace")
+            if output:
+                lines.append(f"--- captured {name} before the timeout ---\n{output.rstrip()}")
+    try:
+        logdir.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", errors="replace") as log_file:
+            log_file.write("\n".join(lines) + "\n")
+    except OSError as write_error:
+        log(f"shared Mathlib: could not write {path}: {write_error}")
+        return BuildCacheUnavailable(message, timed_out=timed_out)
+    return BuildCacheUnavailable(message, log_file=path, timed_out=timed_out)
+
+
 @contextlib.contextmanager
 def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
     if not TAUCETI_CACHE_SERVICE:
@@ -1985,9 +2045,7 @@ def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
                 finally:
                     env.pop("TAUCETI_SHARED_MATHLIB_VIEW", None)
         except shared_mathlib.Unavailable as error:
-            raise BuildCacheUnavailable(
-                f"shared Mathlib preparation unavailable: {error}", log_file=logdir / "shared-mathlib-prepare.log"
-            ) from error
+            raise _shared_mathlib_unavailable(error, logdir) from error
         return
     with tempfile.TemporaryDirectory(prefix="tauceti-lake-config-") as tmp:
         config = Path(tmp) / "lake.toml"
@@ -2037,9 +2095,7 @@ def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
                 finally:
                     env.pop("TAUCETI_SHARED_MATHLIB_VIEW", None)
         except shared_mathlib.Unavailable as error:
-            raise BuildCacheUnavailable(
-                f"shared Mathlib preparation unavailable: {error}", log_file=logdir / "shared-mathlib-prepare.log"
-            ) from error
+            raise _shared_mathlib_unavailable(error, logdir) from error
 
 
 def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict | None:
@@ -2063,6 +2119,14 @@ def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict
 
 def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
     """Fetch and hydrate shared artifacts before either normal work or recovery verification."""
+    from .round_phases import timed
+
+    # Failed preparations count too: their time is as lost as a successful one's.
+    with timed("cache_preparation"):
+        _prepare_host_build_caches(cwd, env, logdir, report=report)
+
+
+def _prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
     from . import expanded_cache
 
     prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))
@@ -2174,14 +2238,22 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
         raise BuildCacheUnavailable(message, log_file=logf)
 
     def fetch(label: str, command: list[str]) -> str:
+        from .expanded_cache import before_fetch, measured, record_fetch, reuse_fetch
+
+        with measured(report, label.lower().replace(" ", "_") + "_fetch"):
+            reused = reuse_fetch(command, cwd, env)
+        if reused is not None:
+            with logf.open("a") as output:
+                output.write(f"{label} cache: {' '.join(command)} answered from this host (map {reused})\n")
+            log(f"host build caches: {label} cache ready (this host's map for {reused[:12]}; Lake not run)")
+            return "ready"
+        before_fetch(env)
         for attempt in range(1, 3):
             with logf.open("ab") as output:
                 offset = output.tell()
                 output.write(f"{label} cache, attempt {attempt}: {' '.join(command)}\n".encode())
                 output.flush()
                 try:
-                    from .expanded_cache import measured
-
                     with measured(report, label.lower().replace(" ", "_") + "_fetch"):
                         rc = _cache_fetch([*prefix, *command], cwd, env, output, None)
                 except (OSError, subprocess.TimeoutExpired) as e:
@@ -2191,6 +2263,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
                 output.seek(offset)
                 detail = output.read().decode(errors="replace")
             if rc == 0:
+                record_fetch(command, cwd, env, detail)
                 log(f"host build caches: {label} cache ready")
                 return "ready"
             if attempt == 1 and re.search(r"(?i)no space left on device|disk quota exceeded|\bENOSPC\b", detail):
@@ -2420,17 +2493,16 @@ def tauceti_cache_unreachable_reason() -> str | None:
     where it is one loud line, not 30 minutes into a build the cache existed to avoid.
     """
     import urllib.error
-    import urllib.request
+
+    from . import cache_http
 
     if not TAUCETI_CACHE_REVISION_URL:
         return None
     url = f"{TAUCETI_CACHE_REVISION_URL}/"
     try:
-        # Cloudflare fronts the cache and answers 403 to Python's default `Python-urllib/x.y` user
-        # agent (a bot rule), which this probe would then report as "bucket not publicly readable"
-        # and stop every round. curl and Lake, which identify themselves, get the healthy 404.
-        req = urllib.request.Request(url, headers={"User-Agent": CACHE_PROBE_USER_AGENT})
-        with urllib.request.urlopen(req, timeout=30):
+        # cache_http identifies the client: the CDN answers urllib's default User-Agent 403, which
+        # this probe would report as "bucket not publicly readable" and stop every round.
+        with cache_http.urlopen(url, timeout=30):
             return None
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
@@ -2745,6 +2817,23 @@ def _parse_agy_token_json(raw: str) -> str | None:
     return text if isinstance(parsed, dict) and parsed else None
 
 
+_GO_KEYRING_B64_PREFIX = "go-keyring-base64:"
+_GO_KEYRING_HEX_PREFIX = "go-keyring-encoded:"  # older go-keyring releases wrote hex
+
+
+def _decode_agy_keyring_value(raw: str) -> str:
+    """Decode Antigravity's OS keyring payload, including go-keyring's macOS wrappers."""
+    text = (raw or "").strip()
+    try:
+        if text.startswith(_GO_KEYRING_B64_PREFIX):
+            return base64.b64decode(text[len(_GO_KEYRING_B64_PREFIX) :].strip(), validate=True).decode("utf-8")
+        if text.startswith(_GO_KEYRING_HEX_PREFIX):
+            return bytes.fromhex(text[len(_GO_KEYRING_HEX_PREFIX) :].strip()).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return ""
+    return text
+
+
 def _agy_keyring_token() -> str | None:
     """Read only Antigravity's OAuth token entry from the OS keyring when available."""
     if sys.platform.startswith("linux"):
@@ -2765,7 +2854,7 @@ def _agy_keyring_token() -> str | None:
         return None
     if proc.returncode != 0:
         return None
-    return _parse_agy_token_json(proc.stdout)
+    return _parse_agy_token_json(_decode_agy_keyring_value(proc.stdout))
 
 
 def _read_agy_oauth_token(cfg: Config) -> str | None:
@@ -4072,7 +4161,10 @@ def _review_in_bubble_with(
         setup_parts.append(f"exec {inner}")
         inner = "sh -c " + shlex.quote("; ".join(setup_parts))
     # target is the PR so bubble checks it out; prompt unused by the engine.
-    return run_in_bubble(w, f"{TAUCETI}/pull/{pr}", "", opts, mounts=mounts, inner_cmd=inner, cred_model=reviewers)
+    from .round_phases import timed
+
+    with timed("review"):
+        return run_in_bubble(w, f"{TAUCETI}/pull/{pr}", "", opts, mounts=mounts, inner_cmd=inner, cred_model=reviewers)
 
 
 def _worker_iso_home(wid: str, _base: Path | None = None) -> Path:

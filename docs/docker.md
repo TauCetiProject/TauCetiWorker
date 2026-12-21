@@ -43,19 +43,30 @@ Codex, Claude, and Kiro credentials should report `[ok]` when configured. Missin
 are expected for the standard host-mode deployment; they are only needed for Bubble
 sandboxing or the DeepSeek and MiniMax agents.
 
+## Rounds that need Mathlib
+
+This deployment reviews; it runs no rounds that need Mathlib. Those rounds build
+through [shared Mathlib](shared-mathlib.md), which needs Linux user namespaces and
+bubblewrap overlays. The image includes bubblewrap, but Docker's default seccomp and
+AppArmor profiles block the namespace operations it uses, so `tauceti doctor` reports
+`shared Mathlib` as missing and such rounds stop before the agent starts. Relaxing
+those profiles would apply to every agent command in the container, so the
+deployment does not do it. To author, fix or rebase, run the worker natively on a
+Linux VM or host instead.
+
 ## Worker options
 
 Pass options to the long-running worker when starting it:
 
 ```bash
-TAUCETI_WORKER_ARGS="--only roadmap --roadmap-only Topology" docker compose up -d
+TAUCETI_WORKER_ARGS="--only review" docker compose up -d
 ```
 
 To keep those options for future `docker compose up` commands, put the setting in
 `.env` at the repository root instead:
 
 ```dotenv
-TAUCETI_WORKER_ARGS=--only roadmap --roadmap-only Topology
+TAUCETI_WORKER_ARGS=--only review
 ```
 
 Then apply it normally:
@@ -116,6 +127,19 @@ docker compose down -v
 
 This is destructive and requires fresh logins and dependency downloads on the
 next start.
+
+With `--github-account` in `TAUCETI_WORKER_ARGS` (or `--forgejo` there and
+`TAUCETI_FORGEJO_USER_ID` in the container's environment), an
+[identity halt](workers.md#identity-halt) stops the worker, and Compose's
+restart brings the container back. The entrypoint then finds the halt record,
+logs it with the commands that clear it, and idles without contacting a forge,
+so the container stays up and is not restarted again. Once the account is in
+order:
+
+```bash
+docker compose exec tauceti ./tauceti work --worker-id docker --clear-halt
+docker compose restart tauceti
+```
 
 ## Persistent storage
 

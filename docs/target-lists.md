@@ -24,6 +24,60 @@ with the list's own marks for those items and logs why. Once the file marks
 every GitHub-era item, set `TAUCETI_ROADMAP_TARGETS_GITHUB=0` (in the worker's
 environment, or its `env` in `workers.toml`) to stop that read.
 
+## Goals
+
+A goal is a target list published in the roadmap repository: the file
+`goals/NAME-items.md` that the repository generates from `goals/NAME.toml`.
+`--goal NAME` (or `TAUCETI_GOAL`) authors from it:
+
+```bash
+tauceti work --loop --goal PadicSimpson
+```
+
+- Each roadmap round reads the file from the roadmap checkout it gives the agent,
+  after refreshing that checkout, and does not refresh it again that round. The
+  item is then chosen, claimed and assigned exactly as from `--roadmap-targets`.
+- A file that is missing, unreadable, malformed or without the
+  `<!-- tauceti-targets:v1 -->` marker stops the round with a message naming it.
+  It never counts as a goal with nothing eligible.
+- When the goal has no eligible item (the `no-eligible-target` outcome below),
+  the round instead authors as under `--roadmap-only AREA`, in one area drawn at
+  random from the areas the goal's items belong to that are roadmap areas now and
+  not in `--roadmap-skip`. A skipped area is never drawn; when every one of the
+  goal's areas is skipped or not a roadmap area, the round ends without a model,
+  naming them. A pinned `--roadmap-only AREA` is used when it is one of the goal's
+  areas (it wins over the skip list, as everywhere) and otherwise ends the round;
+  an umbrella narrows the draw to its current members. Such a round holds no
+  host-side claim, so its agent claims in the ordinary claim namespace, as any
+  ordinary round's does.
+- `--goal-only` (or `TAUCETI_GOAL_ONLY=1`) leaves that fallback out: a round with
+  no eligible item ends as it would under `--roadmap-targets`.
+- `--goal` and `--roadmap-targets` are exclusive. Maintenance priority for listed
+  pull requests (below) applies to `--roadmap-targets` only.
+- A persistent worker takes a goal from the `goal` and `goal_only` keys in
+  `workers.toml` (or `tauceti workers add --goal NAME [--goal-only]`); see
+  [workers](workers.md). A worker manager that does not know the keys loads no
+  worker from definitions naming them, so check for `goal: 1` (below) before
+  writing them.
+- The generated lists on the roadmap repository's default branch can trail its
+  READMEs. `TAUCETI_ROADMAP_LISTS_REF=lists` reads the roadmap checkout from the
+  `lists` branch instead: the default branch's tree with the lists regenerated,
+  plus a root file `.lists-source` naming the default-branch commit it was built
+  from, which is the commit PR markers record. It is fetched on the same hourly
+  shallow refresh, into its own host-wide mirror beside the default branch's, so
+  it costs one more small mirror on disk. When a refresh cannot fetch the branch:
+  - if the remote answers and does not list the branch (a repository that has
+    not published one), the checkout is the default branch, goal rounds assign
+    from its lists as without the setting, and one line says so;
+  - otherwise (the network, the remote, or a branch it lists that still fails)
+    the last snapshot is kept, branch or default as above, and one line says
+    so; later refreshes retry;
+  - with no snapshot kept, the checkout is the default branch for readers other
+    than goal rounds, and one line says so. A goal round assigns nothing from
+    it: under `--goal-only` it ends without a model (`no-progress`), naming the
+    branch; under `--goal` it falls back to an ordinary round as when nothing is
+    eligible, drawing its area from the goal's areas in that checkout.
+
 ## The file
 
 ```markdown
@@ -60,6 +114,11 @@ first `## ` heading is shown to the agent with the items of its area.
   with no parentheses inside. `needs:` is a comma list of slugs from any area,
   or `none`. `partial: #N, #M` names merged GitHub pull requests that did not
   complete the item; a Forgejo pull request is named by its URL, in any case. Every other clause is passed to the agent as written.
+- `fp: <hex>` is the section fingerprint the list was generated with, under the
+  rule a `<!-- fingerprint-rule: N -->` line gives once for the file. `held:
+  <reason>` on a `[~]` item says the list's author keeps it from being assigned.
+  Both are passed to the agent like any other clause; see below for what they
+  change.
 - Malformed item lines, empty/invalid or duplicate slugs, undefined `needs:`
   references and dependency cycles reject the list before any model starts.
   Prerequisites may appear later in the file or in another area.
@@ -88,6 +147,37 @@ The marks in the file go stale between edits, so each round overlays them:
   (30 matching PRs), so exceptionally long partial-PR histories may likewise need
   an explicit operator completion. Source response bounds remain enforced.
 
+When the item has an `fp:` clause, the marker the worker asks for also records
+it, the file's rule and the commit of the roadmap checkout the agent is given:
+`{"focus":"<Area>","id":"<slug>","fp":"<hex>","fp_rule":1,"roadmap_sha":"<sha>"}`.
+Markers are read with or without these fields. A merged complete marker that
+records a fingerprint completes a `held:` item only when it is the item's own
+fingerprint under the same rule, so an earlier landing for a slug that now names
+other text does not release the item, and neither does a marker without one,
+whose basis is unknown; record `[x]` for a held item an earlier landing is known
+to complete. Items without `held:` are unaffected.
+
+When the list's items carry fingerprints, the round first reads the
+[credits](credits.md) for them, with one fetch of the credit store. A live
+credit for an item's own section and fingerprint puts it in flight, so it is not
+handed out and what needs it waits; a confirmed credit makes it done, a `held:`
+item included. An expired or withdrawn credit, a later unconfirmed one, and a
+credit for another fingerprint change nothing, except that a worker is not
+handed an item its own account already credited under that fingerprint
+(`credit: this worker's account already reported it complete, awaiting
+confirmation`). A credit chain whose records
+cannot be read holds its own item, and nothing else, until it is repaired; when
+the round then finds nothing eligible and such a chain holds an item in its
+scope, or a prerequisite such an item still needs in any area, it ends as
+`no-progress` naming each such chain and its problem, never as
+`no-eligible-target`, so a goal round does not fall back to an ordinary round.
+An unreadable chain nothing in scope depends on does not change the outcome. The agent's listing marks such items
+`credit: awaiting confirmation`, `credit: confirmed` or
+`credit: record unreadable, held until repaired`, the log names them, and a
+round that finds nothing eligible says how many items live credits hold.
+A credit store that cannot be read ends the round as `no-progress`, never as a
+store without credits. A list without fingerprints never reads it.
+
 The overlay only moves an item forward: `[x]` in the file stays done and `[~]`
 stays in flight until the file changes. The merged side reads, on each forge,
 the 200 most recent pull requests merged into the base branch that carry a target marker (on GitHub
@@ -99,7 +189,21 @@ prerequisite, so it continues to unlock dependent items after leaving this recen
 window. Candidate items are also checked before assignment. These reads preserve
 partial-marker, explicit `partial:` and base-branch checks. Complete recent
 listings avoid these per-item reads, and completed/in-flight items do not trigger
-searches for their own prerequisites. Ticking `[x]` in the
+searches for their own prerequisites. A round searches at most 40 unresolved
+prerequisites, the least recently searched in the round's repositories first
+(one never searched in one of them counts as unsearched), keeping 10 of the 40 for
+those that still wait on others; the log says when the limit applies. The
+worker records each search and each landing it finds, with the repository
+searched, in `target-prerequisites.json` in its state directory, so a landing
+found in one round counts in the next without another search, and a list with P
+pending prerequisites is searched through in about P/30 rounds. A recorded
+landing counts only in a round that searches the repository that showed it: one
+found in the GitHub history is set aside while `TAUCETI_ROADMAP_TARGETS_GITHUB=0`
+and counts again when the read is back. It no longer counts once the item's
+clauses, the list's `fingerprint-rule` line or the base branch change, and is
+searched again after seven days, whether or not another item still needs it,
+and dropped if the search no longer finds it.
+An unreadable record is ignored. Ticking `[x]` in the
 file records an operator completion and avoids repeated historical lookups.
 
 ## Selection
@@ -109,7 +213,8 @@ is done. With no area pinned, the worker considers every area that has an
 eligible item, minus `--roadmap-skip`, in random order, and each area's items
 in file order. `--roadmap-only AREA` restricts it to that area, and an
 [umbrella](umbrellas.md) to its members that are roadmap areas now, outside
-`--roadmap-skip`. Fleet roadmap focus does not apply to a worker with a list.
+`--roadmap-skip`. Fleet roadmap focus does not apply to a worker with a list, and items are
+taken whether or not their roadmap is core.
 
 For each candidate in turn the worker first searches each forge's closed pull
 requests for that slug's marker (on Forgejo, the keyword search), and passes over an item that a merged pull request of
@@ -122,16 +227,46 @@ that cannot be registered does not stop the round. The claim is cooperative: it
 keeps workers that share a list off each other's items, and the live view
 covers the rest.
 
+A round tries at most eight candidates. One that passes over all eight with
+more remaining leaves the next for the following round to start at (in
+`target-scan.json` in the worker's state directory), and a round that started
+there leaves the candidate after the one it took: the scan carries on round the
+candidates, back to the head after the last, so when more items are eligible
+than one round tries, each gets its turn. A round that starts at the head and
+takes an item, or that tries every candidate, leaves nothing, and the next
+starts at the head.
+
 When the list offers nothing (every open item waits on its needs or is in
 flight, or eight candidates in a row were passed over) the round ends with that
 reason, no model is started, and the loop backs off as after any round without
-progress. The same happens when pull requests cannot be read. Maintenance and
+progress. The same happens when pull requests cannot be read. Of these, only a
+list with no eligible item under its live statuses (open items all waiting on
+needs, in flight, or outside the round's areas, or none open) ends the round as
+`no-eligible-target` in the activity record; a failed read and a scan that passed
+over its candidates stay `no-progress`, since neither shows the list has run out. Maintenance and
 review are unaffected by the list.
+
+### Open work when the list offers nothing
+
+With `--roadmap-targets-fallback`, `TAUCETI_ROADMAP_TARGETS_FALLBACK=1`, or
+`roadmap_targets_fallback = true` in `workers.toml`, a round the list offers
+nothing (the cases above: no eligible item, or every one tried is claimed or has
+landed) authors as a worker without a list would: an area of its own choosing
+(Fleet roadmap focus still does not apply),
+no assigned item and no author claim. Its pull request carries the ordinary
+agent-chosen marker, which counts toward an item only if it names that item's
+area and slug, as from any other worker. The round is admitted by the same rules
+as any authoring round, `max_open_prs` among them, and logs
+`→ ROADMAP open work (--roadmap-targets-fallback): <why>`. Every round asks the
+list first, so the next round the list offers an item is targeted again. A file
+that cannot be read or is not a target list, and pull requests that cannot be
+read, still author nothing. Off by default; without a list it does nothing,
+and a goal (above) falls back on its own terms instead.
 
 A roadmap round under a list costs, on each forge it reads, one listing of
 open pull requests, one search for recent landings, and one search per candidate
 tried, plus one item search per unresolved prerequisite missing from the recent
-landings, and one claim push per candidate. The GitHub searches are shared
+landings (at most 40), and one claim push per candidate. The GitHub searches are shared
 between workers of one account on a host for two minutes.
 
 ## What the agent sees
@@ -141,6 +276,12 @@ assigned slug and area, the instruction to author that item or a prerequisite
 inside the same roadmap and nothing else, the exact marker for the pull request
 body (with `"partial":true` when the pull request lands only part of the item),
 and the area's items with their live statuses under the file's preamble.
+For an item with a fingerprint the bullet also says how to
+report the section as [already in the library](credits.md#how-a-round-records-one)
+instead of opening a pull request.
+When the area's entries exceed 32 kB, the prompt carries the assigned entry and
+the entries it needs instead, or the assigned entry alone when those are also
+too large.
 `gh-safe-pr-create` refuses a body that does not carry the assigned item's
 marker; in a Forgejo round its `gh pr create` goes through the source-bound
 `gh`, so the check is the same on both forges.
@@ -149,7 +290,7 @@ marker; in a Forgejo round its `gh pr create` goes through the source-bound
 
 While an authoring round runs, the worker's runtime status file carries
 `roadmap_target`, the item as `<Area>/<slug>`. The loop clears it between
-rounds.
+rounds. An open-work round leaves it empty and says why in `target`.
 
 ## Fleet inspection contract
 
@@ -160,7 +301,9 @@ reads. Invalid files exit nonzero with a diagnostic rather than a success object
 Fleet uses this interface from a compatible Worker runtime instead of duplicating
 the grammar. Its counts describe the file; the worker round additionally overlays
 forge evidence. `_fleet-protocol` and the running manager advertise
-`targets_inspect: 1` and `roadmap_targets: 1`.
+`targets_inspect: 1`, `roadmap_targets: 1`, `roadmap_targets_fallback: 1` and
+`goal: 1`; the last means the `goal` and `goal_only` worker definition keys are
+understood.
 
 ## Maintenance priority
 

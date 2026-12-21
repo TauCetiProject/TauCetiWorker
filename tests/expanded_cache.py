@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -621,6 +623,239 @@ class Cache(unittest.TestCase):
             with self.assertRaisesRegex(cache.Unavailable, "helper unavailable"):
                 with cache.preparation(self.root, env) as warm:
                     shutil.copytree(download / "outputs", Path(warm["LAKE_CACHE_DIR"]) / "outputs")
+
+    def test_helper_deadline_is_retried_with_a_longer_one_only_during_expansion(self):
+        deadlines = []
+
+        def run(command, *, timeout, **options):
+            deadlines.append(timeout)
+            if len(deadlines) < 3:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return "ok"
+
+        # Outside expansion (the canonical store's relinking budgets its own time) nothing is retried.
+        with self.assertRaises(subprocess.TimeoutExpired):
+            cache.run_tool(run, ["helper"], timeout=10)
+        self.assertEqual(deadlines, [10])
+        deadlines.clear()
+        cleared = []
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        self.assertEqual(cache.run_tool(run, ["helper"], timeout=10, reset=lambda: cleared.append(1)), "ok")
+        self.assertEqual(deadlines, [10, 20, 40])
+        self.assertEqual(len(cleared), 2)
+
+    def test_helper_that_keeps_expiring_still_fails_the_preparation(self):
+        deadlines = []
+
+        def run(command, *, timeout, **options):
+            deadlines.append(timeout)
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            cache.run_tool(run, ["helper"], timeout=5)
+        self.assertEqual(deadlines, [5, 10, 20])
+
+    def test_helper_build_retries_lean_and_marks_only_a_broken_toolchain(self):
+        # A busy host's slow `lean -c` is retried; a timeout never disables the toolchain for an
+        # hour; `leanc` is not retried (its compiler outlives a timeout); a real failure is marked.
+        prefix = self.root / "toolchain"
+        (prefix / "bin").mkdir(parents=True)
+        (prefix / "bin/lean").write_bytes(b"lean")
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+
+        def build(outcomes):
+            calls = []
+
+            def run(command, *, cwd, timeout, **options):
+                tool = Path(command[0]).name
+                calls.append((tool, timeout))
+                outcome = outcomes.pop(0)
+                if outcome == "slow":
+                    raise subprocess.TimeoutExpired(command, timeout)
+                if outcome == "broken":
+                    raise subprocess.CalledProcessError(1, command)
+                (Path(cwd) / ("Main.c" if tool == "lean" else "hash")).write_bytes(tool.encode())
+
+            with patch.object(cache, "lean_prefix", return_value=prefix), patch.object(subprocess, "run", run):
+                try:
+                    return calls, cache.native(self.root, {}, self.pool)
+                except subprocess.SubprocessError as error:
+                    return calls, error
+
+        markers = lambda: list((self.pool / "helpers").glob("*.failed.json"))  # noqa: E731
+        calls, result = build(["slow", "ok", "slow"])
+        self.assertEqual(calls, [("lean", 30), ("lean", 60), ("leanc", 30)])
+        self.assertIsInstance(result, subprocess.TimeoutExpired)
+        self.assertEqual(markers(), [])
+        calls, result = build(["slow", "ok", "ok"])
+        self.assertEqual(calls, [("lean", 30), ("lean", 60), ("leanc", 30)])
+        self.assertEqual(result.read_bytes(), b"leanc")
+        result.unlink()
+        calls, result = build(["broken"])
+        self.assertIsInstance(result, subprocess.CalledProcessError)
+        self.assertEqual(len(markers()), 1)
+
+    def test_helper_compiles_with_the_real_lean_when_the_pressure_wrapper_refuses(self):
+        # ref-474: a worker's prefix is its lean-pressure overlay, whose `bin/lean` waits while host
+        # memory use is over its limit. On a host full of CI VMs it never started the 1 s helper
+        # compile, and every round's helper build timed out. The real toolchain `lean` is used.
+        import importlib.machinery
+        import importlib.util
+
+        script = Path(cache.HERE) / "scripts/tauceti-lean"
+        loader = importlib.machinery.SourceFileLoader("lean_pressure_for_helper", str(script))
+        gate = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(gate)
+        toolchain = self.root / "toolchain"
+        (toolchain / "bin").mkdir(parents=True)
+        (toolchain / "lib/lean").mkdir(parents=True)
+        (toolchain / "bin/lean").write_text('#!/bin/sh\necho "int main;" > Main.c\n')
+        (toolchain / "bin/leanc").write_text("#!/bin/sh\ncp Main.c hash\n")
+        for tool in ("lean", "leanc"):
+            (toolchain / "bin" / tool).chmod(0o755)
+        with patch.dict(os.environ, XDG_CACHE_HOME=str(self.root / "xdg")):
+            overlay = gate.overlay(toolchain / "bin/lean")  # the real wrapper's own layout
+        self.assertEqual(cache.unwrapped_lean(overlay / "bin/lean"), (toolchain / "bin/lean").resolve())
+        # The wrapper refusing to start Lean (memory over its limit) leaves a trace if it runs at all.
+        refused = self.root / "wrapper-ran"
+        future = "from __future__ import annotations\n"
+        refuse = f"import sys; open({str(refused)!r}, 'w').close(); sys.exit(2)\n"
+        wrapper = (overlay / "bin/lean").read_text().replace(future, future + refuse, 1)
+        (overlay / "bin/lean").write_text(wrapper)
+        self.assertEqual(cache.unwrapped_lean(overlay / "bin/lean"), (toolchain / "bin/lean").resolve())
+        with patch.object(cache, "lean_prefix", return_value=overlay):
+            helper = cache.native(self.root, dict(os.environ), self.pool)
+        self.assertEqual(helper.read_text(), "int main;\n")
+        self.assertFalse(refused.exists(), "the helper compile went through the lean-pressure wrapper")
+        self.assertEqual(list((self.pool / "helpers").glob("*.failed.json")), [])
+        # Another round building the same helper: the canonical store fails at once, expansion waits.
+        helper.unlink()
+        held, release = threading.Event(), threading.Event()
+
+        def other_round():
+            with cache.locked(self.pool, "helper-" + helper.name):
+                held.set()
+                release.wait(10)
+                helper.write_text("theirs")
+
+        builder = threading.Thread(target=other_round)
+        builder.start()
+        self.addCleanup(builder.join)
+        self.addCleanup(release.set)
+        held.wait(10)
+        with patch.object(cache, "lean_prefix", return_value=overlay):
+            with self.assertRaises(BlockingIOError):
+                cache.native(self.root, dict(os.environ), self.pool)
+            threading.Timer(0.3, release.set).start()
+            waited = cache.native(self.root, dict(os.environ), self.pool, deadline=time.monotonic() + 10)
+        self.assertEqual(waited.read_text(), "theirs")
+        # A bare toolchain (no wrapper) is its own compiler; a wrapper naming no compiler is an error.
+        self.assertEqual(cache.unwrapped_lean(toolchain / "bin/lean"), (toolchain / "bin/lean").resolve())
+        (overlay / cache.PRESSURE_MARKER).unlink()
+        with self.assertRaisesRegex(OSError, "names no compiler"):
+            cache.unwrapped_lean(overlay / "bin/lean")
+
+    def test_helper_is_built_before_taking_exclusive_entry_locks(self):
+        # ref-474: the helper was built while this round held the exclusive locks of the entries it
+        # must publish, which every other round needing them waits on with no deadline. A helper
+        # build that took 3.5 minutes to time out then held up every round on the host in turn.
+        download = self.root / "download"
+        archives = ["a" * 16 + ".ltar", "e" * 16 + ".ltar"]
+        for key, archive in zip(("b", "c"), archives, strict=True):
+            atomic_json(download / "outputs/TauCeti" / (key * 16 + ".json"), dict(data=archive))
+        probes = []
+
+        def slow_helper(cwd, env, pool, *, deadline=None):
+            # Another round wanting the same entries must get their locks while this build runs.
+            with cache.locked_all(pool, [a[:-5] for a in archives], deadline=None):
+                probes.append("free")
+            raise subprocess.TimeoutExpired(["lean", "-c", "Main.c", "Main.lean"], 120)
+
+        with (
+            patch.object(cache, "native", slow_helper),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            cache.expand(download, self.root / "private", self.root, {}, self.pool, dict(hits=0, expanded=0))
+        self.assertEqual(probes, ["free"])
+        self.assertFalse((self.pool / "entries").exists() and any((self.pool / "entries").iterdir()))
+        # A round with nothing to publish never builds the helper.
+        for archive in archives:
+            entry = self.pool / "entries" / archive[:-5]
+            data = dict(o=["c" * 16 + ".olean"], i="d" * 16 + ".ilean")
+            for name in cache.descriptions(data):
+                (entry / name).parent.mkdir(parents=True, exist_ok=True)
+                (entry / name).write_bytes(b"x")
+            atomic_json(entry / "entry.json", dict(data=data))
+        with patch.object(cache, "native", side_effect=AssertionError("built a helper with nothing to publish")):
+            cache.expand(download, self.root / "private", self.root, {}, self.pool, dict(hits=0, expanded=0))
+
+    def test_non_timeout_helper_failure_is_not_retried(self):
+        calls = []
+
+        def run(command, *, timeout, **options):
+            calls.append(timeout)
+            raise subprocess.CalledProcessError(1, command)
+
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        with self.assertRaises(subprocess.CalledProcessError):
+            cache.run_tool(run, ["helper"], timeout=5)
+        self.assertEqual(calls, [5])
+
+    def test_expired_leantar_is_retried_into_empty_output_directories(self):
+        download = self.root / "download"
+        archive = "a" * 16 + ".ltar"
+        atomic_json(download / "outputs/TauCeti" / ("b" * 16 + ".json"), dict(data=archive))
+        (download / "artifacts").mkdir(parents=True)
+        (download / "artifacts" / archive).write_bytes(b"x")
+        prefix = self.root / "toolchain"
+        seen = []
+
+        def leantar(command, *, timeout, input, **options):
+            bases = [Path(base) for job in json.loads(input) for base in job["base"]]
+            seen.append((timeout, [sorted(p.name for p in base.iterdir()) for base in bases]))
+            if len(seen) == 1:
+                for base in bases:
+                    (base / "partial.olean").write_bytes(b"half")
+                raise subprocess.TimeoutExpired(command, timeout)
+
+        class Stop(Exception):
+            pass
+
+        def hashes(program, paths, directory):
+            if not seen:
+                return {str(download / "artifacts" / archive): archive[:-5]}
+            raise Stop
+
+        with (
+            patch.object(cache, "native", return_value="/bin/helper"),
+            patch.object(cache, "lean_prefix", return_value=prefix),
+            patch.object(cache, "hashes", hashes),
+            patch.object(subprocess, "run", leantar),
+            self.assertRaises(Stop),
+        ):
+            cache.expand(download, self.root / "private", self.root, {}, self.pool, dict(hits=0, expanded=0))
+        self.assertEqual(seen, [(60, [[], []]), (120, [[], []])])
+        self.assertFalse(cache.RETRY_TOOLS.get())
+
+    def test_hash_helper_survives_one_expired_deadline_during_expansion(self):
+        calls = []
+
+        def check_output(command, **options):
+            calls.append(options["timeout"])
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+            return json.dumps(["/x", 255]) + "\n"
+
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        with patch.object(subprocess, "check_output", check_output):
+            self.assertEqual(cache.hashes("/bin/helper", [Path("/x")], self.root), {"/x": "00000000000000ff"})
+        self.assertEqual(calls, [45, 90])
 
     def test_outputs_only_another_toolchains_revisions_list_are_not_expanded(self):
         # The main warm-up fetches main's outputs under main's toolchain; a checkout still on the

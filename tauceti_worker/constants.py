@@ -62,7 +62,7 @@ REVIEW_PROVIDER_DOWN_EXIT = 3
 # not recognise and every report wedges. Bump this together with the two pins in
 # TauCetiRoadmap/.github/workflows/progress-*.yml.
 PROGRESS = os.environ.get("TAUCETI_PROGRESS_REPO", "TauCetiProject/TauCetiProgress")
-PROGRESS_REF = os.environ.get("TAUCETI_PROGRESS_REF", "ed07a894796dab44241ca799c147c51017f6c9cb")
+PROGRESS_REF = os.environ.get("TAUCETI_PROGRESS_REF", "ca96df8f0651b9bfe96f88ce845e517cf16646e0")
 # A repaired tool gets a fresh error budget. Failures of an older pinned release must not
 # permanently suppress progress after an upgrade; the attempt gap still limits retries.
 # Keep the usual immutable SHA readable, and hash other refs so a branch name containing
@@ -181,6 +181,10 @@ EX_ADMISSION_WAIT = 76  # Fleet capacity/API funding/queue/throughput wait, outs
 EX_GITHUB_WAIT = 77  # GitHub quota/publication recovery pause, without failed-round backoff
 CLAIM_UNAVAILABLE_RETRY_S = 60  # pause after a claim namespace could not be read or written
 EX_CLAIM_COLLISION = 81  # Peer owns the candidate; skip or briefly reselect, never failure backoff
+EX_HALTED = 84  # Forge identity refused (wrong account, or a suspended or locked GitHub account); never retried
+EX_AUTH_WAIT = 85  # Forge rejected the credential (401, or an ambiguous Forgejo 403); recheck with backoff
+AUTH_WAIT_BASE = 60  # first recheck of a rejected credential, doubling per unanswered recheck
+AUTH_WAIT_MAX = 900  # a fixed credential is picked up within this many seconds
 REVIEW_HEAD_CHANGED_EXIT = 82  # Review command refused a superseded selection before inference
 REVIEW_PREPARATION_WAIT_EXIT = 83  # Transport/host preparation failed before any paid review
 REVIEW_PUBLICATION_SUPERSEDED_EXIT = 87  # Saved paid review superseded by a newer publication
@@ -262,11 +266,24 @@ SBCACHE_BACKSTOP_S = int(os.environ.get("TAUCETI_META_BACKSTOP", "1800"))
 
 COMMENTS_MEMO_S = 5  # in-memory window over which one survey pass coalesces its issue-comment fetches
 
+# A worker that counts signers' scoreboards only must learn, for each board the shared survey
+# reports without a signing author, whether a signer posted it (ReviewState._signed_from_facts). The
+# host keeps each answer until the PR changes, so this bounds how fast a new host or a new signer
+# set catches up and how many rechecks a pass makes: a read took 0.7-3 s in December 2026 and a
+# survey reported about 1,700 boards.
+SIGNED_BOARD_READS_PER_PASS = 100
+SIGNED_BOARD_RECHECK_S = 6 * 3600  # an answer on an unchanged PR is asked again; see _signed_from_facts
+
 # Native source surveys list every open PR once and classify every one of them from the host-shared
 # review-state index (review_state.shared_index_root), reading only the PRs whose (updatedAt, head)
 # the index does not yet describe. One worker refreshes at a time; a peer waits at most this long for
 # the refresh lock before classifying from the index as it stands.
 REFRESH_LOCK_WAIT_S = 900
+# How long one worker may hold the refresh lock. A read takes 0.7-3 s, so this covers a few hundred
+# reads; every connection the refresher opens ends by then (net_connect.deadline), no read starts
+# after it, and the next survey continues the refresh. Well inside REFRESH_LOCK_WAIT_S, so a waiting
+# peer gets the lock rather than giving up on it.
+REFRESH_DEADLINE_S = 300
 # Consecutive failed reads that end a refresh: the source is unavailable, so stop rather than fail
 # once per PR. The next survey continues.
 REFRESH_FAILURE_LIMIT = 3

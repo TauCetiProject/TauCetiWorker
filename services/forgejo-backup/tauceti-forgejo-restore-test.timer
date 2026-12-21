@@ -1,0 +1,12 @@
+# Weekly run of tauceti-forgejo-restore-test.service on chungus2, after Sunday's backup.
+
+[Unit]
+Description=Restore-test the newest Forgejo backup weekly
+
+[Timer]
+OnCalendar=Sun *-*-* 20:00:00 UTC
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

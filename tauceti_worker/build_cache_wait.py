@@ -5,7 +5,8 @@ map. After a Mathlib bump lands, that revision can predate the bump: none of its
 the round would compile every TauCeti module, which cannot finish inside the round cap. Preparation
 therefore checks which revision Lake installed and compares its `lake-manifest.json` package
 revisions and `lean-toolchain` with the checkout's. When they differ the round ends as a wait
-(`waiting-build-cache`) before the agent starts.
+(`waiting-build-cache`) before the agent starts. Rounds on an automatic bump whose dependencies
+differ from main's never wait: their cache exists only once CI is green, which is their own job.
 
 A small marker per blocked commit and prepared dependency set in the host's build-cache pool lets
 the other workers on the host skip that work for a few minutes. Expiry and an anonymous HTTP check of the revision map are the
@@ -25,7 +26,6 @@ import subprocess
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from .config import log
@@ -122,9 +122,10 @@ def published(rev: str, toolchain: str, *, timeout: float = 5) -> bool:
     """Whether CI has published this revision's map; any error answers False."""
     if not toolchain:
         return False
-    request = urllib.request.Request(revision_url(rev, toolchain), method="HEAD")
+    from . import cache_http
+
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with cache_http.urlopen(revision_url(rev, toolchain), method="HEAD", timeout=timeout) as response:
             return response.status == 200
     except urllib.error.HTTPError as error:
         error.close()
@@ -361,6 +362,7 @@ def check(cwd: Path, env: dict, *, head: str, main: str, installed: str | None, 
     used in a PR round. Either matching the checkout is enough. Unknown facts, and any failure to
     persist the wait, proceed.
     """
+    from . import shared_mathlib
     from .agents import BuildCacheWait
 
     if env.get(ENABLE) != "1" or not head:
@@ -387,6 +389,16 @@ def check(cwd: Path, env: dict, *, head: str, main: str, installed: str | None, 
                 clear(name, scope=scope, env=env)
                 return
         main_deps = committed(cwd, main) if main else None
+        if scope == "pr" and main_deps != target and shared_mathlib.bump_round(cwd):
+            # An automatic bump changes dependencies, so CI publishes its cache only for a green
+            # build, which is what the round is for. Waiting cannot end early; build on the cache
+            # installed (Mathlib is the shared build) instead of starting a wait per new head.
+            clear(name, scope=scope, env=env)
+            log(
+                f"host build caches: automatic bump head {head[:12]} changes dependencies and has no "
+                f"published TauCeti cache yet; building from the cache found at {candidates[0][:12]}"
+            )
+            return
         # The revision whose map would serve these dependencies: HEAD for its own, main for main's
         # (a rebase round). Its toolchain is the target's.
         need = head if committed(cwd, head) == target else main if main and main_deps == target else None
