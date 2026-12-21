@@ -129,6 +129,7 @@ RUN_STDLIB=(
   claude_usage_isolation.py
   claims_repo.py
   codex_account.py
+  claude_fallback.py
   codex_fallback.py
   contest_claim.py
   compact_surveys.py

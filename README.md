@@ -289,7 +289,7 @@ Judgment protocol 8: every inspection is Anthropic Messages API requests that th
 makes itself, with the whole bundle inline, no tools and a JSON schema for the answer.
 `claude-haiku-5-5` (`TRIAGE_MODEL`) judges first, and its pass passes. A Haiku finding, or an
 answer that cannot be read, does not bind by itself: the same request goes once to
-`claude-sonnet-5-5` (`ESCALATION_MODEL`), whose judgment binds (a finding holds for human
+`claude-sonnet-5-6` (`ESCALATION_MODEL`), whose judgment binds (a finding holds for human
 review; a pass passes). A range whose Haiku concern is still awaiting Sonnet (the Sonnet
 request failed, or the range was split) is retried with Sonnet only, never with Haiku again,
 and both judgments are kept: `request.json`/`response.json` for Haiku,
@@ -591,9 +591,9 @@ rather than wandering onto other work.
 
 | `--agent` | Model | Billing |
 | --- | --- | --- |
-| `auto` (default) | Codex (`gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6`, high) fallback | subscription, paced |
+| `auto` (default) | Codex (`gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6` → `claude-sonnet-5-6` → `claude-opus-5-5`, high) fallback | subscription, paced |
 | `codex` | `gpt-6.1-sol`, high effort; Luna fallback if Sol is unavailable | subscription, paced |
-| `claude` | `claude-opus-5-6`, high effort | subscription, paced |
+| `claude` | `claude-opus-5-6`, high effort; `claude-sonnet-5-6` → `claude-opus-5-5` fallback if unavailable | subscription, paced |
 | `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; model IDs carry effort tiers; explicit-only) | subscription, paced (`agy -p /usage`) |
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
 | `deepseek` | `deepseek/deepseek-v4-pro` via OpenRouter + [`pi`](https://github.com/badlogic/pi-mono) | pay-per-token (`OPENROUTER_API_KEY`) |

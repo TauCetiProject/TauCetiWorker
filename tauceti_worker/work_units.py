@@ -40,10 +40,12 @@ from .agents import (
     fill_prompt,
     host_agent_argv,
     local_verification,
+    note_claude_round_rejection,
     note_codex_round_rejection,
     prepare_checkout,
     quality_scope,
     resolve_authoring_profile,
+    resolve_claude_model_access,
     resolve_codex_model_access,
     review_in_bubble,
     review_roadmap,
@@ -422,6 +424,7 @@ class RoundOpts:
     authoring_profile: AuthoringProfile | None = None
     # The unresolved default that authoring_profile was resolved from, kept for every later candidate.
     codex_default_profile: AuthoringProfile | None = None
+    claude_default_profile: AuthoringProfile | None = None
     # --account: the Codex account this round is REQUIRED to spend under. Checked, never switched to.
     account: str | None = None
     # The two UNDOCUMENTED review throttles (see throttle_review). 0 = off, which is the default and
@@ -2089,6 +2092,9 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         # checkout-independent and the selected profile is then consumed exactly once by either backend.
         opts.authoring_profile = resolve_codex_model_access(w.cfg, profile)
         opts.codex_default_profile = profile
+    if profile and profile.provider == "claude" and profile.fallback_models:
+        opts.authoring_profile = resolve_claude_model_access(w.cfg, profile)
+        opts.claude_default_profile = profile
     if needs_kiro_probe:
         # `--list-models` is authenticated but sends no model prompt. Require
         # the exact pin before entering either backend; Kiro Auto is never a
@@ -2173,11 +2179,14 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 raise
             raise admission_failure(str(error)) from None
         codex_default = getattr(opts, "codex_default_profile", None) if profile else None
+        claude_default = getattr(opts, "claude_default_profile", None) if profile else None
         try:
             rc = _run_github_stage(stage, fn, w, sv, c, opts, bubble)
         finally:
             if codex_default is not None:
                 note_codex_round_rejection(w.cfg, codex_default, opts.authoring_profile)
+            if claude_default is not None:
+                note_claude_round_rejection(w.cfg, claude_default, opts.authoring_profile)
     if c.pr and stage in FILE_CHANGE_STAGES:
         pre = c.progress
         if pre is not None:

@@ -316,9 +316,11 @@ AGENT_NAMES = {
 # selected, host and bubble launchers consume this exact model/effort profile.
 # Claude reviews share this default; other review models follow the review engine's policy.
 CODEX_AUTHORING_FALLBACK_MODEL = "gpt-6-luna"
+CLAUDE_AUTHORING_FALLBACK_MODELS = ("claude-sonnet-5-6", "claude-opus-5-5")
 # A model entitlement normally changes only when an account's subscription changes. Keep the
 # side-effect-free access probe out of every round while still noticing an upgrade promptly.
 CODEX_MODEL_ACCESS_TTL = 3600
+CLAUDE_MODEL_ACCESS_TTL = 3600
 AUTHORING_DEFAULTS = {
     # Prefer flagship Sol for authoring. A cached preflight probe selects Luna only when Codex confirms
     # that this repository default is unavailable to the current subscription.
