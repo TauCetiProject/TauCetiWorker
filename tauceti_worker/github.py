@@ -1537,10 +1537,18 @@ class GitHub:
 
     def commit_status(self, sha: str, context: str) -> str:
         """The newest state of one commit-status context on `sha`, fresh; "" when absent or unreadable."""
-        return self.commit_status_detail(sha, context).get("state", "")
+        return str(self.commit_status_row(sha, context).get("state", ""))
 
     def commit_status_detail(self, sha: str, context: str) -> dict:
-        """The newest row of one commit-status context on `sha`, fresh, as `{"state", "description"}`;
+        """The newest row of one commit-status context on `sha`, fresh, as `{"state", "description"}`
+        strings; {} when absent or unreadable."""
+        row = self.commit_status_row(sha, context)
+        if not row:
+            return {}
+        return {"state": str(row.get("state", "")), "description": str(row.get("description") or "")}
+
+    def commit_status_row(self, sha: str, context: str) -> dict:
+        """The newest commit status of one context on `sha` (its `state` and `description`), fresh;
         {} when absent or unreadable."""
         if not re.fullmatch(r"[0-9a-f]{40}", sha):
             return {}
@@ -1552,10 +1560,7 @@ class GitHub:
             rows = [s for s in json.loads(result.stdout).get("statuses", []) if s.get("context") == context]
         except (ValueError, AttributeError):
             return {}
-        if not rows:
-            return {}
-        newest = max(rows, key=lambda s: s.get("id") or 0)
-        return {"state": str(newest.get("state", "")), "description": str(newest.get("description") or "")}
+        return max(rows, key=lambda s: s.get("id") or 0) if rows else {}
 
     def commit_status_history(self, sha: str, context: str) -> list[dict] | None:
         """Every row one commit-status context has posted on `sha`, newest first, fresh, each as
