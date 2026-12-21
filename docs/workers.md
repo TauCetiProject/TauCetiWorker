@@ -1202,8 +1202,11 @@ round holds their locks. Sizing the shared build pools means stating every file
 in them and in every worker's build trees, so the collector does that at most
 every 12 hours, or at once when free space nears its target or the pools may
 have reached their cap; runs in between estimate the pools' size from that
-inventory and the disk's growth since, and keep any expired pool entry that a
-checkout still links until the next full inventory. With the systemd service
+inventory and the disk's growth since, and keep any expired pool entry whose
+module outputs (its `.olean` files) a checkout still links until the next full
+inventory. A busy checkout protects only the entries whose outputs it links: an
+older version of a module that merely shares a byte-identical `.c` or `.ilean`
+with the checkout's build is not in use and is collected. With the systemd service
 installed, rounds start it at most every 20 minutes, and every 5 minutes while
 disk headroom is low. It also deletes, for every worker and at every round
 start, the recovery records, retained checkouts, cleanup queues, verification
