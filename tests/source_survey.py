@@ -581,6 +581,48 @@ class SharedIndexSurveys(unittest.TestCase):
         self.assertEqual(reads, [])
         self.assertEqual({c.pr for c in result.reviewable.actionable}, set(self.heads))
 
+    def test_a_spent_red_forgejo_pr_is_never_offered_for_automatic_closure(self):
+        # Automatic red-CI closure is GitHub-only for now (TauCetiWorker#877). Even with what a GitHub
+        # PR would need (a spent budget, every `build` FAILURE, the head its last attempt recorded),
+        # an owned Forgejo PR whose CI repair budget is spent stays suppressed and open.
+        from dataclasses import replace
+
+        from tauceti_worker import forgejo_builds
+        from tauceti_worker.survey import MAX_CI_PR_ATTEMPTS, Counters
+
+        self.heads = {n: f"{n:040x}" for n in self.heads}
+        publisher = 9
+
+        def read(repository, head):
+            state = "failure" if int(head, 16) == 1 else "success"
+            return [
+                {
+                    "id": 1,
+                    "context": "build",
+                    "status": state,
+                    "creator": {"id": publisher},
+                    "created_at": "2026-11-25T00:00:00Z",
+                    "target_url": "https://github.com/o/r/actions/runs/1",
+                }
+            ]
+
+        self.api.statuses.side_effect = read
+        counters = Counters(self.cfg)
+        counters.write("ci-pr-1", MAX_CI_PR_ATTEMPTS)
+        verdict = "sandboxed build, audit, or simp-NF lint failed"
+        counters.record_ci_main_merge(1, start="0" * 40, head=self.heads[1], main="c" * 40, failure=verdict)
+        apply = forgejo_builds.apply
+
+        def failure_only(*args, **kwargs):
+            # As if the Forgejo build read also marked a head whose every `build` failed.
+            return [replace(pr, build_failure_only=pr.build_failed) for pr in apply(*args, **kwargs)]
+
+        switched = {"TAUCETI_FORGEJO_RECOVERY_AUTHOR_IDS": str(publisher), "TAUCETI_FORGEJO_PR_CI": "1"}
+        with patch.dict("os.environ", switched), patch.object(forgejo_builds, "apply", side_effect=failure_only):
+            result = self.survey(seed=0, stages=["fix-ci"])
+        self.assertEqual([c.pr for c in result.red_ci.actionable], [])
+        self.assertEqual([(c.pr, c.final_resolution) for c in result.red_ci.suppressed], [(1, False)])
+
     def test_every_forgejo_review_ranks_with_the_rereviews_whoever_authored_it(self):
         from tauceti_worker.survey import LANDING_TIERS, landing_tier
 

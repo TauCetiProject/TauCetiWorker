@@ -1557,6 +1557,25 @@ class GitHub:
         newest = max(rows, key=lambda s: s.get("id") or 0)
         return {"state": str(newest.get("state", "")), "description": str(newest.get("description") or "")}
 
+    def commit_status_history(self, sha: str, context: str) -> list[dict] | None:
+        """Every row one commit-status context has posted on `sha`, newest first, fresh, each as
+        `{"state", "description"}`. None when unreadable, or when `sha` has a full page (100) of status
+        rows, since the rest of the history would then be unseen."""
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            return None
+        with transport.read_context(fresh=True):
+            result = self._gh(["api", f"repos/{self.repo}/commits/{sha}/statuses?per_page=100"])
+        if result.returncode:
+            return None
+        try:
+            rows = json.loads(result.stdout)
+        except ValueError:
+            return None
+        if not isinstance(rows, list) or len(rows) >= 100 or not all(isinstance(s, dict) for s in rows):
+            return None
+        rows = sorted((s for s in rows if s.get("context") == context), key=lambda s: s.get("id") or 0, reverse=True)
+        return [{"state": str(s.get("state", "")), "description": str(s.get("description") or "")} for s in rows]
+
     def add_label(self, pr: int, name: str) -> bool:
         result = self._gh(["api", "-X", "POST", f"repos/{self.repo}/issues/{int(pr)}/labels", "-f", f"labels[]={name}"])
         return result.returncode == 0

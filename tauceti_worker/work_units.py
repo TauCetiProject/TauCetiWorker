@@ -147,6 +147,7 @@ from .survey import (
     bump_prs,
     bust_progress_cache,
     cascade,
+    ci_closure_supported,
     ci_failure_recurred_after_main_merge,
     ci_failure_signature,
     fix_disposition,
@@ -3115,6 +3116,9 @@ def _claim_held(w, pr) -> bool:
 
 def _close_spent_pr(w, sv, c, *, stage="fix", explicit=False) -> int | None:
     """Retire an owned, still-blocked head after its existing repair, rebase or CI attempts; no model call."""
+    if stage == "fix-ci" and not _ci_closure_supported(sv):
+        log(f"fix-ci #{c.pr}: automatic red-CI closure is GitHub-only for now; leaving the PR open")
+        return None
     if not _budget_spent(stage, w, c):
         return None
     if stage == "rebase":
@@ -3368,6 +3372,11 @@ def do_fix_ci(w, sv, c, opts, bubble) -> int | None:
     pr, head = c.pr, c.head
     keys = (f"ci-{pr}-{head[:12]}", f"ci-pr-{pr}")
     per_head, per_pr = (w.counters.incr(key) for key in keys)
+    # Only the last attempt's own push is evidence: a head an earlier attempt recorded stops counting
+    # once another attempt starts, whether or not this one sets up closure or pushes anything.
+    clear = getattr(w.counters, "clear_ci_main_merge", None)
+    if clear is not None:
+        clear(pr)
     main = failure = ""
     if not bubble and (per_head >= MAX_CI_ATTEMPTS or per_pr >= MAX_CI_PR_ATTEMPTS):
         main = _ci_closure_base(w, sv, c)
@@ -3409,6 +3418,10 @@ def _ci_failure(w, head) -> str:
 def _same_ci_failure(w, c) -> bool:
     """Whether `c.head`, the head the last attempt pushed, fails exactly as the head it started from.
 
+    Every completed `build` row posted on that head must carry that verdict, not only the newest: a
+    run that failed for infrastructure, or with another verdict, before a retry reproduced it is not
+    the same failure surviving the attempt.
+
     A different failure, including one CI describes as infrastructure or as a build that never ran,
     is not evidence that the PR cannot be repaired: the head is declined for closure for good, and the
     PR stays open with its budget spent. An unreadable or still-pending status only declines this time."""
@@ -3416,22 +3429,60 @@ def _same_ci_failure(w, c) -> bool:
     row = _ci_failure_row(w, c.head)
     found = ci_failure_signature(row.get("state"), row.get("description"))
     if expected and found == expected:
-        return True
-    if str(row.get("state", "")).lower() == "failure":
+        history = _ci_failure_history(w, c.head)
+        completed = [run for run in history or () if str(run.get("state", "")).lower() != "pending"]
+        other = next(
+            (run for run in completed if ci_failure_signature(run.get("state"), run.get("description")) != expected),
+            None,
+        )
+        if other is None and completed:
+            return True
+        if other is None:
+            # Unreadable, or not yet showing the newest status: no evidence either way.
+            log(f"fix-ci #{c.pr}: build status history of {c.head[:12]} unreadable; leaving the PR open")
+            return False
+        log(
+            f"fix-ci #{c.pr}: an earlier build on {c.head[:12]} ended {other.get('state')!r} with "
+            f"{other.get('description')!r}, not the repaired failure {expected!r}; leaving the PR open"
+        )
+    elif str(row.get("state", "")).lower() == "failure":
         log(
             f"fix-ci #{c.pr}: {c.head[:12]} failed with {row.get('description')!r}, not the repaired "
             f"failure {expected!r}; leaving the PR open"
         )
-        decline = getattr(w.counters, "decline_ci_main_merge", None)
-        if decline is not None:
-            decline(c.pr, c.head)
     else:
         log(f"fix-ci #{c.pr}: build status of {c.head[:12]} not readable as a failure; leaving the PR open")
+        return False
+    decline = getattr(w.counters, "decline_ci_main_merge", None)
+    if decline is not None:
+        decline(c.pr, c.head)
     return False
+
+
+def _ci_failure_history(w, head) -> list[dict] | None:
+    """Every `build` status row posted on `head`, newest first, read fresh; None when the source cannot say."""
+    history = getattr(w.gh, "commit_status_history", None)
+    if history is None:
+        return None
+    try:
+        return history(head, "build")
+    except Exception as error:  # noqa: BLE001 - an unreadable history is no evidence either way
+        log(f"fix-ci: build status history of {head[:12]} unreadable ({error})")
+        return None
 
 
 def _base_branch() -> str:
     return os.environ.get("TAUCETI_BASE_BRANCH", "main")
+
+
+def _ci_closure_supported(sv) -> bool:
+    """Whether this round may set up or carry out a red-CI closure: a GitHub survey and round only.
+
+    A native source's round is bound (worker_sources.bound) even while multi_source defers its
+    activation, so a Forgejo round is refused before any read, whatever its source can answer."""
+    from .worker_sources import bound
+
+    return ci_closure_supported(sv) and bound() is None
 
 
 def _ci_closure_base(w, sv, c) -> str:
@@ -3446,6 +3497,9 @@ def _ci_closure_base(w, sv, c) -> str:
         or not sv.owns(p)
         or getattr(w.gh, "api_jq", None) is None
     ):
+        return ""
+    if not _ci_closure_supported(sv):
+        log(f"fix-ci #{c.pr}: automatic red-CI closure is GitHub-only for now; last attempt runs as an ordinary one")
         return ""
     try:
         main = w.gh.api_jq(f"repos/{TAUCETI}/git/ref/heads/{_base_branch()}", ".object.sha")

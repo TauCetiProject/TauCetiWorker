@@ -84,6 +84,15 @@ def ci_failure_recurred_after_main_merge(counters, pr: int, head: str) -> bool:
     return bool(head) and recorded is not None and recorded(pr) == head
 
 
+def ci_closure_supported(survey) -> bool:
+    """Whether a spent red-CI PR in `survey` may be closed automatically: on GitHub only, for now.
+
+    The closure's evidence (the `build` status rows and their verdicts, the base compare, the push
+    receipt) is read from GitHub. A Forgejo source's spent red-CI PR stays open, as every spent
+    red-CI PR did before; Forgejo support is to follow separately."""
+    return not hasattr(survey, "source_repository")
+
+
 # PR CI's `build` status descriptions (TauCetiTools' pr-build.yml) that are a completed verdict on the
 # head's own sources. Anything else is not evidence for closing a PR: infrastructure, a build that never
 # ran, a check that did not complete or asks for a re-run, a check whose description also covers its
@@ -225,6 +234,10 @@ class Counters:
         value = self._ci_main_merge(pr)
         if value.get("head") == head:
             self._atomic_write(f"ci-main-merge-{pr}.json", json.dumps({**value, "declined": head}))
+
+    def clear_ci_main_merge(self, pr: int) -> None:
+        """Forget the recorded head: a later fix-ci attempt started, so the recorded one was not the last."""
+        (self.state / f"ci-main-merge-{pr}.json").unlink(missing_ok=True)
 
     def _rebase_progress(self, pr: int) -> dict | None:
         try:
@@ -1591,7 +1604,8 @@ def classify_survey(
         c.attempts, c.budget = per_head, MAX_CI_ATTEMPTS
         if per_head >= MAX_CI_ATTEMPTS or per_pr >= MAX_CI_PR_ATTEMPTS:
             if (
-                sv.owns(p)
+                ci_closure_supported(sv)
+                and sv.owns(p)
                 and not p.automatic_bump
                 and p.build_failure_only
                 and ci_failure_recurred_after_main_merge(counters, p.number, p.head_oid)
