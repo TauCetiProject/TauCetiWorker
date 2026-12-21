@@ -395,6 +395,24 @@ def _plan(record, pool, observed, now):
     return "estimated", estimate
 
 
+def identifying(entry, payload):
+    """The payload files whose links show that a build tree uses this pool entry: its module
+    outputs (``o`` in ``entry.json``, the .olean files), or all of it when that list is unreadable.
+
+    Artifact names are content hashes, so a module's .c, .ilean or .ir.sig is often byte-identical
+    across its versions and one inode serves many entries. A busy checkout linking its current
+    version's .c does not use an older version's entry, and deleting that entry only drops its pool
+    name of the shared file (chungus2, December 2026: one busy checkout's .c and .ilean links kept
+    150k of 230k entries, about 49 GiB that only the pool held, from every collection)."""
+    outputs = read_json(entry / "entry.json").get("data")
+    outputs = outputs.get("o") if isinstance(outputs, dict) else None
+    if isinstance(outputs, list) and outputs and all(isinstance(name, str) for name in outputs):
+        found = [(path, info) for path, info in payload if path.name in outputs]
+        if found:
+            return found
+    return payload
+
+
 def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None):
     """``deadline`` bounds this collection; ``run_deadline`` (both time.monotonic()), the whole
     collector run, which a full inventory may use up once a shorter one has missed its deadline."""
@@ -624,9 +642,12 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 )
                 payload = [p for p in names if p.is_file() and p.name != "entry.json"]
                 infos = [p.stat() for p in payload]
-                if not disposable_stage and any(held(p, i) for p, i in zip(payload, infos, strict=True)):
+                # A busy build tree protects the entry it uses, judged by the entry's own outputs.
+                outputs = [] if disposable_stage else identifying(entry, list(zip(payload, infos, strict=True)))
+                if any(held(p, i) for p, i in outputs):
                     note(report, "protected", str(entry))
                     continue
+                output_names = {p.name for p, _ in outputs}
                 # Pool-only bundles are linked only by pool names: the entry alias, the legacy
                 # artifacts/ copy and the canonical object. Private links cannot be reclaimed by
                 # deleting a pool name, so don't churn warm entries.
@@ -636,7 +657,11 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 if (
                     conservative
                     and not disposable_stage
-                    and any(i.st_nlink > 1 + count for i, count in zip(infos, aliases, strict=True))
+                    and any(
+                        i.st_nlink > 1 + count
+                        for p, i, count in zip(payload, infos, aliases, strict=True)
+                        if p.name in output_names
+                    )
                 ):
                     # Without this run's inventory a checkout's link cannot be told busy from idle:
                     # keep the entry until the next full inventory decides.

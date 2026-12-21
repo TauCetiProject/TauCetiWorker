@@ -422,6 +422,53 @@ class Storage(unittest.TestCase):
         self.assertFalse(request["workers"])
         self.assertEqual((current / "data").read_bytes(), b"x" * 8192)
 
+    def module_entry(self, key, olean, shared):
+        """An entry with its own .olean and a .c that is one inode with other entries' .c."""
+        entry = self.pool / "entries" / key
+        entry.mkdir(parents=True)
+        (entry / olean).write_bytes(key.encode() * 512)
+        os.link(shared, entry / shared.name)
+        atomic_json(entry / "entry.json", {"data": {"o": [olean], "i": [], "c": shared.name}})
+        return entry
+
+    def busy_checkout(self, *paths):
+        state = self.root / "worker"
+        build = state / "checkout/.lake/build"
+        build.mkdir(parents=True, exist_ok=True)
+        for path in paths:
+            os.link(path, build / path.name)
+        return SimpleNamespace(wid="one", state=state, checkout=state / "checkout")
+
+    def test_a_busy_checkout_protects_the_entry_it_uses_not_older_versions_sharing_a_file(self):
+        shared = self.root / ("c" * 16 + ".c")
+        shared.write_bytes(b"c" * 4096)
+        current = self.module_entry("a" * 16, "1" * 16 + ".olean", shared)
+        older = self.module_entry("b" * 16, "2" * 16 + ".olean", shared)
+        cfg = self.busy_checkout(current / ("1" * 16 + ".olean"), shared)
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}),
+            patch.object(retention, "workspace_idle", return_value=False),
+        ):
+            result = storage.collect([cfg])
+        self.assertEqual(result["inventory"]["mode"], "full")
+        self.assertTrue(current.exists())  # the checkout links its olean: in use
+        self.assertFalse(older.exists())  # only its .c is the checkout's: not in use
+        self.assertEqual((cfg.checkout / ".lake/build" / shared.name).read_bytes(), b"c" * 4096)
+
+    def test_an_estimated_collection_decides_on_an_entrys_outputs_alone(self):
+        storage.collect([])
+        shared = self.root / ("c" * 16 + ".c")
+        shared.write_bytes(b"c" * 4096)
+        current = self.module_entry("a" * 16, "1" * 16 + ".olean", shared)
+        older = self.module_entry("b" * 16, "2" * 16 + ".olean", shared)
+        for entry in (current, older):
+            os.utime(entry / "entry.json", (time.time() - 4 * 86400,) * 2)
+        self.busy_checkout(current / ("1" * 16 + ".olean"), shared)
+        result = storage.collect([])
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        self.assertTrue(current.exists())  # its olean is linked outside the pool: the inventory decides
+        self.assertFalse(older.exists())
+
     def test_pressure_requests_one_old_worker_and_obeys_cooldown(self):
         configs = []
         for index in (1, 2, 3):
