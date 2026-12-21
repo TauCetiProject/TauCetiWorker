@@ -216,6 +216,12 @@ def reactions_enabled(env=None) -> bool:
     return _switch("TAUCETI_REACTIONS", env)
 
 
+def full_quality() -> bool:
+    """Whether agents run every check of the PR template's quality pass. On by default; read live from
+    TAUCETI_FULL_QUALITY so --not-full-quality (which sets it to 0) is inherited by loop children."""
+    return _switch("TAUCETI_FULL_QUALITY")
+
+
 def roadmap_report_label() -> str | None:
     """The label marking the library's open issue that collects roadmap reports from authoring rounds
     that open no PR (docs/roadmap-reports.md): TAUCETI_ROADMAP_REPORT_LABEL. Only a short plain name

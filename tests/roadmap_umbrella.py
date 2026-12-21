@@ -126,7 +126,7 @@ class File(unittest.TestCase):
         self.assertEqual(umbrella.members[0], Member(ANT, ("§1.6", "§3.2"), 4))
         self.assertEqual(umbrella.members[1], Member(RH, (), 1))
         self.assertIn("Riemann hypothesis", umbrella.description)
-        self.assertIn("tauceti work --loop --full-quality --roadmap-only GRH", DOC)
+        self.assertIn("tauceti work --loop --roadmap-only GRH", DOC)
 
     def test_unknown_keys_are_ignored_and_the_description_is_one_line(self):
         text = 'description = """two\n lines"""\nlater = 1\n[[area]]\nname = "A"\nnote = "x"\n'
@@ -843,7 +843,7 @@ class Docs(unittest.TestCase):
         self.assertIn("docs/umbrellas.md", text)
         readme = (REPO / "README.md").read_text()
         reference = (REPO / "docs" / "reference.md").read_text()
-        self.assertIn("tauceti work --loop --full-quality --roadmap-only GRH", readme)
+        self.assertIn("tauceti work --loop --roadmap-only GRH", readme)
         self.assertIn("(docs/umbrellas.md)", readme)
         self.assertIn("[umbrella](umbrellas.md)", reference)
 

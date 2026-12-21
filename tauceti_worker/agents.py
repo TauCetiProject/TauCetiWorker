@@ -30,7 +30,7 @@ if TYPE_CHECKING:  # annotations only; importing at runtime would invert the lay
 
 from . import build_caches, claim_outage
 from .agy_oauth_proxy import AGY_OAUTH_NO_PROXY, AgyOAuthMailboxProxy, AgyOAuthProxy, start_agy_oauth_proxy
-from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
+from .config import Config, Die, GitHubUnavailable, NoProgress, full_quality, log, warn_red
 from .constants import (
     AGY_CMD,
     AUTHORING_DEFAULTS,
@@ -814,10 +814,10 @@ def description_command(pr) -> str:
 
 
 def quality_scope() -> str:
-    """Which quality-pass checks agents run: all of them under `--full-quality`, else the duplicate and
-    proof-length checks, named as the template titles them. A PR keeps the template its branch was cut
-    with, which numbers proof length Q5 of five checks or Q3 of three (TauCeti#40207)."""
-    if os.environ.get("TAUCETI_FULL_QUALITY", "0") == "1":
+    """Which quality-pass checks agents run: all of them by default, or under `--not-full-quality` only the
+    duplicate and proof-length checks, named as the template titles them. A PR keeps the template its
+    branch was cut with, which numbers proof length Q5 of five checks or Q3 of three (TauCeti#40207)."""
+    if full_quality():
         return "Run every check."
     return (
         "Run only the Mathlib duplicates, Tau Ceti duplicates and Proofs of at most 50 lines checks: Q1, Q2 "

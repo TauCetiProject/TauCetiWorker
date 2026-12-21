@@ -382,7 +382,8 @@ class WorkerSpec:
     reactions: bool = True
     extra_roadmap_prompt: str | None = None
     self_tested: bool = False
-    full_quality: bool = False
+    # Every quality-pass check by default; False launches the worker with --not-full-quality.
+    full_quality: bool = True
     source: str | None = None
     author_model: str | None = None
     author_effort: str | None = None
@@ -470,7 +471,7 @@ class WorkerSpec:
                 raw.get("roadmap_extra_identities", []), f"workers[{index}].roadmap_extra_identities"
             ),
             self_tested=_boolean(raw.get("self_tested", False), f"workers[{index}].self_tested"),
-            full_quality=_boolean(raw.get("full_quality", False), f"workers[{index}].full_quality"),
+            full_quality=_boolean(raw.get("full_quality", True), f"workers[{index}].full_quality"),
             respect_claims=_boolean(raw.get("respect_claims", True), f"workers[{index}].respect_claims"),
             reactions=_boolean(raw.get("reactions", True), f"workers[{index}].reactions"),
             extra_roadmap_prompt=_extra_roadmap_prompt(
@@ -578,8 +579,8 @@ class WorkerSpec:
             value["goal_only"] = True
         if self.self_tested:
             value["self_tested"] = True
-        if self.full_quality:
-            value["full_quality"] = True
+        if not self.full_quality:
+            value["full_quality"] = False
         if not self.respect_claims:
             value["respect_claims"] = False
         if not self.reactions:
@@ -682,8 +683,8 @@ class WorkerSpec:
             argv.append("--goal-only" if self.goal_only else "--no-goal-only")
         if self.self_tested:
             argv.append("--self-tested")
-        if self.full_quality:
-            argv.append("--full-quality")
+        if not self.full_quality:
+            argv.append("--not-full-quality")
         if self.extra_roadmap_prompt is not None:
             # One argument: free text may begin with `-`, which argparse would otherwise read as a flag.
             argv.append(f"--extra-roadmap-prompt={self.extra_roadmap_prompt}")
@@ -2606,6 +2607,9 @@ def parse_legacy_config(path: Path) -> list[WorkerSpec]:
             if token == "--no-all-roadmaps":
                 values["all_roadmaps"] = False
                 continue
+            if token in ("--not-full-quality", "--no-full-quality"):
+                values["full_quality"] = False
+                continue
             if token.startswith("--") and "=" in token:
                 token, value = token.split("=", 1)
             else:
@@ -2724,7 +2728,20 @@ def add_workers_parser(subparsers) -> None:
         "(see `tauceti work --help`)",
     )
     add.add_argument("--self-tested", action="store_true", help="apply the self-tested label after local verification")
-    add.add_argument("--full-quality", action="store_true", help="run all five quality-pass checks, not Q1, Q2, Q5")
+    add.add_argument(
+        "--not-full-quality",
+        dest="full_quality",
+        action="store_false",
+        default=True,
+        help="run only quality-pass checks Q1, Q2 and Q5, not all five (writes full_quality = false)",
+    )
+    add.add_argument(
+        "--full-quality",
+        dest="full_quality",
+        action="store_true",
+        default=True,
+        help="run all five quality-pass checks: the default, accepted so existing commands keep working",
+    )
     add.add_argument("--roadmap-only", help="pin roadmap rounds to one area or umbrella")
     add.add_argument("--roadmap-skip", default="", help="comma-separated roadmap areas to exclude")
     add.add_argument(

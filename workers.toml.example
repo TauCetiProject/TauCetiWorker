@@ -19,6 +19,8 @@ only = ["roadmap", "fix", "fix-ci"]
 roadmap_only = "RepresentationTheory"
 extra_roadmap_prompt = "Work on the material relevant to Higher Topos Theory"
 source = "https://github.com/FormalFrontier/Etingof-RepresentationTheory-draft1"
+# Workers run all five quality-pass checks; this would run only Q1, Q2 and Q5 (--not-full-quality):
+# full_quality = false
 
 # Claude API worker sharing the local grant ledger:
 # [[workers]]
