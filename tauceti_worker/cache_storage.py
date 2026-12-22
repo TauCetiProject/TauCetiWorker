@@ -368,10 +368,13 @@ def _plan(record, pool, observed, now):
     totals, and a full inventory is retried only after _retry_wait."""
     from .retention import _stamp
 
-    if any(usage.free < headroom(usage.total, TARGET, scaled=False) for _, usage, _ in observed.values()):
-        return "full", "free space"
     attempted = _stamp(record.get("attempted_at")) if isinstance(record, dict) else 0
     waiting = now - attempted < _retry_wait(record)
+    if any(usage.free < headroom(usage.total, TARGET, scaled=False) for _, usage, _ in observed.values()):
+        # A walk that missed its deadline is not repeated every run while space stays short: it
+        # took half of each such run and decided nothing (chungus2, 22 December 2026: 604 s over
+        # 5.58M names). Deletion needs no inventory.
+        return ("unknown", None) if waiting else ("full", "free space")
     at = _recorded_at(record)
     if not at or record.get("pool") != str(pool) or not isinstance(record.get("devices"), dict):
         return ("unknown", None) if waiting else ("full", "no inventory")
@@ -421,7 +424,17 @@ def identifying(entry, payload):
 def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None):
     """``deadline`` bounds this collection; ``run_deadline`` (both time.monotonic()), the whole
     collector run, which a full inventory may use up once a shorter one has missed its deadline."""
-    from .retention import LIFETIME, cache_roots, fresh_report, note, open_files, past, remove, workspace_idle
+    from .retention import (
+        LIFETIME,
+        cache_roots,
+        fresh_report,
+        note,
+        open_files,
+        past,
+        reclaim_idle_build_trees,
+        remove,
+        workspace_idle,
+    )
 
     now = time.time() if now is None else now
     pool = expanded_cache.root()
@@ -440,6 +453,10 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     request = activity_root() / "cache-pressure.json"
     if opened is ...:
         opened = open_files()
+    # Below the low-water mark, idle workers' build trees go first: while they link the pool's
+    # files, deleting pool entries frees nothing. Before free space is observed, so the plan below
+    # sees what is left.
+    reclaim_idle_build_trees(configs, report, opened=opened, dry=dry, deadline=deadline)
     protected = {
         cfg.checkout / name
         for cfg in configs
@@ -466,14 +483,20 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         record = {}
     mode, plan = _plan(record, pool, observed, now)
     reason = plan if mode == "full" else None
+    if any(usage.free < headroom(usage.total, LOW, scaled=False) for _, usage, _ in observed.values()):
+        # Still below the low-water mark after idle build trees went: no walk. One takes half the
+        # run on a large host, and what deletion needs here (each candidate's own links, free
+        # space) it does not provide.
+        mode, plan, reason = "skipped", None, "low free space"
     if mode == "estimated":
         before = plan
         # Entries a checkout links are kept until a full inventory tells busy from idle checkouts,
         # but only while one is recent: where full inventories keep missing their deadline, expiry
         # falls back to each candidate's own links, as a deferred inventory's does.
         conservative = now - _recorded_at(record) < 2 * inventory_interval()
-    elif mode == "unknown":
-        report.setdefault("deferred", []).append("shared-cache-inventory")
+    elif mode in ("unknown", "skipped"):
+        if mode == "unknown":
+            report.setdefault("deferred", []).append("shared-cache-inventory")
         before, conservative = {}, False
     else:
         conservative = False
@@ -570,7 +593,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     ]
     pool_device = pool.stat().st_dev if owned else None
     urgent = str(pool_device) in pressured
-    if owned and "shared-cache-inventory" in report.get("deferred", []):
+    if owned and mode in ("unknown", "skipped", "deferred"):
         # The pool's size is unknown: free space alone decides, up to the usual target (on a very
         # large disk, up to where collection starts).
         usage = shutil.disk_usage(pool)
