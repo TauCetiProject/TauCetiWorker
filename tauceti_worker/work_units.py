@@ -447,7 +447,17 @@ class RoundOpts:
 
     @property
     def agent_name(self) -> str:
-        return AGENT_NAMES.get(self.work_model, self.work_model)
+        base = AGENT_NAMES.get(self.work_model, self.work_model)
+        profile = self.authoring_profile
+        if profile is None and self.work_model and self.work_model != "auto":
+            try:
+                profile = resolve_authoring_profile(self.work_model)
+            except Die:
+                profile = None
+        if profile is None or not profile.model:
+            return base
+        details = f"{profile.model}, effort={profile.effort}" if profile.effort else profile.model
+        return f"{base} ({details})"
 
     @property
     def effective_authoring_profile(self) -> AuthoringProfile:
