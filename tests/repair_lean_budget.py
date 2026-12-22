@@ -183,6 +183,18 @@ class Grant(unittest.TestCase):
             (cg / "tauceti.slice/repair.slice/memory.high").write_text(f"{80 * GIB}\n")
             self.assertEqual(sample()["headroom"], int(76.5 * GIB))
             self.assertTrue(budget.boost_allowed(sample()))
+            # Reclaimable kernel slab (dentry/inode cache) counts as free headroom;
+            # unreclaimable slab still counts as used.
+            (cg / "tauceti.slice/repair.slice/memory.high").write_text(f"{6 * GIB}\n")
+            (cg / "tauceti.slice/repair.slice/memory.stat").write_text(
+                f"file {2 * GIB}\nshmem 0\nfile_dirty {GIB // 2}\n"
+                f"slab_reclaimable {2 * GIB}\nslab_unreclaimable {GIB}\n"
+            )
+            self.assertEqual(sample()["headroom"], int(4.5 * GIB))
+            (cg / "tauceti.slice/repair.slice/memory.high").write_text(f"{80 * GIB}\n")
+            (cg / "tauceti.slice/repair.slice/memory.stat").write_text(
+                f"file {2 * GIB}\nshmem 0\nfile_dirty {GIB // 2}\n"
+            )
             # Unreadable memory.stat: charged memory counts in full. Missing memory.current: no figure.
             (cg / "tauceti.slice/repair.slice/memory.stat").unlink()
             self.assertEqual(sample()["headroom"], 75 * GIB)

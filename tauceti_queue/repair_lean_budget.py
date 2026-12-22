@@ -141,8 +141,8 @@ def update_settings(task, value) -> None:
 
 
 def _limit_headroom(group: Path) -> int | None:
-    """Bytes left in one cgroup before its ``memory.high`` or ``memory.max``, clean file cache counted
-    as free; None without a finite limit or with unreadable figures."""
+    """Bytes left in one cgroup before its ``memory.high`` or ``memory.max``, clean file cache and
+    reclaimable kernel slab counted as free; None without a finite limit or with unreadable figures."""
     limits = []
     for name in ("memory.high", "memory.max"):
         with contextlib.suppress(OSError, ValueError):
@@ -163,7 +163,8 @@ def _limit_headroom(group: Path) -> int | None:
             int(stats["file"])
             - int(stats.get("shmem", 0))
             - int(stats.get("file_dirty", 0))
-            - int(stats.get("file_writeback", 0)),
+            - int(stats.get("file_writeback", 0))
+            + int(stats.get("slab_reclaimable", 0)),
         )
     return max(0, min(limits) - max(0, current - reclaimable))
 
@@ -171,7 +172,7 @@ def _limit_headroom(group: Path) -> int | None:
 def memory_sample(proc: Path = Path("/proc"), cgroup_root: Path = Path("/sys/fs/cgroup")) -> dict:
     """Host memory available (``MemAvailable``), the highest ``full`` memory pressure (avg10 and
     avg60, percent) among this process's cgroup and its ancestors, and ``headroom``: the least room
-    left before any of their ``memory.high`` or ``memory.max`` (clean file cache counted as free). The
+    left before any of their ``memory.high`` or ``memory.max`` (clean file cache and reclaimable kernel slab counted as free). The
     controller lowers the repair slice's ``memory.high`` live to what the VMs leave, which host
     ``MemAvailable`` does not show. A figure that cannot be read, or no finite limit, is None."""
     sample: dict = {"available": None, "pressure10": None, "pressure60": None, "headroom": None}
