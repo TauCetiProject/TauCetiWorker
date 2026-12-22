@@ -733,12 +733,13 @@ class Round(unittest.TestCase):
         with patch.object(ar, "run_tool", tool), self.assertRaisesRegex(Die, "file of one roadmap"):
             self.run_round(["GOOD"])
 
-    def test_only_the_newest_kept_round_keeps_its_documentation_files(self):
+    def test_only_the_newest_planned_round_keeps_its_documentation_files(self):
         rounds = ar.audit_dir(self.worker.cfg) / "rounds"
         for n in range(3):
             write_statements(rounds / f"r{n}" / "plan.json.statements-1.json.gz", "6" * 40)
             (rounds / f"r{n}" / "plan.json").write_text("{}")
             os.utime(rounds / f"r{n}", (n, n))
+        (rounds / "r3").mkdir()  # ended before its plan
         ar._round_dir(self.worker.cfg, "Alg.1.1")
         self.assertEqual([p.parent.name for p in rounds.glob("*/plan.json.*.json.gz")], ["r2"])
         self.assertEqual(len(list(rounds.glob("r*/plan.json"))), 3)

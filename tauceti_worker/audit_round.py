@@ -1192,8 +1192,10 @@ def _round_dir(cfg, key: str) -> Path:
     old = sorted(rounds.iterdir(), key=lambda p: p.stat().st_mtime)
     for path in old[: max(0, len(old) - KEEP_ROUNDS + 1)]:
         shutil.rmtree(path, ignore_errors=True)
-    # A plan keeps its own copy of both documentation files, about 100 MB; `latest_statements` needs one.
-    for path in old[max(0, len(old) - KEEP_ROUNDS + 1) : -1]:
+    # A plan keeps its own copy of both documentation files, about 100 MB; `latest_statements` needs one,
+    # and the newest round may have ended before its plan.
+    planned = [p for p in old[max(0, len(old) - KEEP_ROUNDS + 1) :] if any(p.glob("plan.json.statements-*"))]
+    for path in planned[:-1]:
         for bundle in path.glob("plan.json.*.json.gz"):
             bundle.unlink(missing_ok=True)
     return Path(tempfile.mkdtemp(prefix=f"{time.strftime('%Y%m%d-%H%M%S')}-{key}-", dir=rounds))

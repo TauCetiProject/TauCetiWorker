@@ -349,9 +349,9 @@ and a round would run for as many model calls as it batched.
 The commit's branch, title and body are kept in `audit/pending/<Area>.json` in
 the worker's state from before the push until the pull request is open. When
 the push or the pull request fails, the round fails, and a later one takes the
-roadmap's lease and publishes the same commit. It is dropped, with its branch,
-when a pull request with that head commit exists already, open or not; when it
-is more than a day old; when the worker's account changed; when the roadmap's
+roadmap's lease and publishes the same commit. When a pull request with that
+head commit exists already, open or not, only the receipt is dropped. The
+assessment is dropped with its branch when it is more than a day old; when the worker's account changed; when the roadmap's
 `ASSESSMENTS.md` changed on `main` since; and when another assessment pull
 request for the roadmap is open.
 
