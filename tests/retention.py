@@ -1745,6 +1745,10 @@ print('{"result":"kept on protocol stdout"}', flush=True)
         fresh = scratch / "local-checks-fresh123"
         fresh.mkdir()
         trees["fresh"] = fresh
+        # The collector's own interrupted removal is finished however recently it started.
+        staged = scratch / "local-shims-fresh123.retention-deleting"
+        staged.mkdir()
+        trees[staged.name] = staged
         target = self.root / "linked"
         target.mkdir(exist_ok=True)
         (scratch / "local-shims-linked12").symlink_to(target)
@@ -1764,6 +1768,7 @@ print('{"result":"kept on protocol stdout"}', flush=True)
             "local-guard-index-abcd1234",
             "tauceti-scripts-abcd1234",
             "tauceti-scripts-abcd1235.retention-deleting",
+            "local-shims-fresh123.retention-deleting",
         ]
         with patch.dict(os.environ, {"TAUCETI_CHECK_SCRATCH_DIR": str(scratch)}):
             dry = retention.run(dry=True)

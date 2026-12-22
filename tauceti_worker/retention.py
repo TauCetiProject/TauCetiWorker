@@ -2184,7 +2184,8 @@ LEGACY_CHECK_SCRATCH = re.compile(
     r"(?:local-checks|local-dot-notation|local-guard-index|local-shims|tauceti-scripts)-[a-z0-9_]{8}"
     r"(?:\.retention-deleting)?"
 )
-LEGACY_CHECK_SCRATCH_AGE = 86400
+# A check runs for hours at most; the usual three-day lifetime leaves a stalled one alone.
+LEGACY_CHECK_SCRATCH_AGE = LIFETIME
 
 
 def check_scratch_root():
@@ -2193,9 +2194,14 @@ def check_scratch_root():
 
 
 def sweep_legacy_check_scratch(report, *, dry=False, deadline=None, now=None):
-    """Remove this user's owner-less check scratch trees untouched for a day, oldest first."""
+    """Remove this user's owner-less check scratch trees untouched for three days, oldest first.
+
+    A `.retention-deleting` tree is this collector's own interrupted removal: its age restarted
+    when the removal began, so it is finished whatever its age."""
     from .live_use import process_references, referenced_users
 
+    if past(deadline):
+        return
     now = time.time() if now is None else now
     root = check_scratch_root()
     try:
@@ -2204,7 +2210,10 @@ def sweep_legacy_check_scratch(report, *, dry=False, deadline=None, now=None):
         except FileNotFoundError:
             return
         # Only where no other user can swap an entry between these checks and the removal.
-        if not (info.st_mode & stat.S_ISVTX or (info.st_uid == os.getuid() and not info.st_mode & 0o022)):
+        ours = info.st_uid == os.getuid()
+        if not (
+            (info.st_mode & stat.S_ISVTX and info.st_uid in (0, os.getuid())) or (ours and not info.st_mode & 0o022)
+        ):
             return
         candidates = []
         with os.scandir(root) as scan:
@@ -2214,7 +2223,8 @@ def sweep_legacy_check_scratch(report, *, dry=False, deadline=None, now=None):
                 with contextlib.suppress(FileNotFoundError):
                     item = entry.stat(follow_symlinks=False)
                     if stat.S_ISDIR(item.st_mode) and item.st_uid == os.getuid():
-                        if now - item.st_mtime >= LEGACY_CHECK_SCRATCH_AGE:
+                        staged = entry.name.endswith(".retention-deleting")
+                        if staged or now - item.st_mtime >= LEGACY_CHECK_SCRATCH_AGE:
                             candidates.append((item.st_mtime, root / entry.name))
     except OSError as error:
         note(report, "errors", f"{root}: {error}")

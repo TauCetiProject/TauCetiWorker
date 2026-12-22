@@ -567,7 +567,7 @@ and inactive verification attempts are collected even while the worker's round l
 is held, using their own open-file checks, leases and pending references.
 Cleanup also removes this user's `local-checks-`, `local-dot-notation-`, `local-guard-index-`,
 `local-shims-` and `tauceti-scripts-` directories in the temporary directory that carry no owner in
-their name, once untouched for a day and unused by any process, oldest first. TauCetiTools before
+their name, once untouched for three days and unused by any process, oldest first. TauCetiTools before
 22 Dec 2026 left these behind whenever a check was terminated; its current sweep removes only the
 owner-named directories it now makes.
 
