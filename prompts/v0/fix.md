@@ -27,31 +27,40 @@ For each finding, judge whether it is actually correct:
 - **Never write to the roadmaps.** Do not open a PR or an issue in `TauCetiProject/TauCetiRoadmap`. Resolve roadmap scope findings using the PR outcome instructions below: adapt to an existing target or close your own PR with an explanation.
 - Must stay green AND axiom-clean: no `sorry`, no `native_decide`, no new axioms (allowlist: `propext`, `Classical.choice`, `Quot.sound`), no `maxHeartbeats` overrides, and **never silence a linter** (e.g. with `set_option ... false`) to force a change through — that is itself a reason to push back on the finding.
 
+## Draft the quality pass locally
+If `.github/pull_request_template.md` in this checkout has a `Quality pass:` block and your
+changes add or change declarations, run its checks over those and draft the updated lines in a
+file outside the checkout. For a `quality-pass` finding, run the checks it names (all of them
+when the block is missing) and draft the corrected block. __QUALITY_SCOPE__
+For a source repair, keep the draft local through verification, commit and push.
+If the template has no such block, the branch predates the quality pass: skip this step.
+
 ## Verify before pushing (all MUST pass)
 __LOCAL_VERIFICATION__
 While fixing, use incremental builds or the failing shared phase. Run the shared final verification above once after the last edit; never push red. If no source changed, do not repeat successful checks.
 
-**Do this synchronously, in this one turn.** You are running non-interactively; nothing will resume you, so a build left running in the background is abandoned and the round ends with nothing committed or pushed. Do not yield, stop, or end your turn until you have committed and pushed (below). Pushing is the only thing that preserves your work.
+**Do this synchronously, in this one turn.** Wait for verification to finish. For a source
+repair, complete the push and any pending description update before ending the round.
 
 ## Submit
-- Before you commit: if `.github/pull_request_template.md` in this checkout has a `Quality pass:`
-  block and your changes add or change declarations, run its checks over those and update the
-  matching lines of the block in the PR description, leaving the rest of the description as it
-  is: write `gh pr view __PR__ --repo TauCetiProject/TauCeti --json body --jq .body` to a file
-  outside the checkout, edit it, then run
-  `gh pr edit __PR__ --repo TauCetiProject/TauCeti --body-file <file>`. Answer a `quality-pass`
-  finding the same way: run the checks it names (all of them when the block is missing) and fix
-  or add the block. __QUALITY_SCOPE__
-  If the description is all you changed, there is nothing to commit: reply on
-  the finding's thread (as above) saying what you ran and updated, because an edit to the
-  description alone starts no re-review. If the template has no such block, the branch predates
-  the quality pass: skip this step.
 - Commit the fixes (message `<type>: <subject>`, imperative present; end the body with `Co-Authored-By: __AGENT__ <noreply@github.com>`).
 - Push with the project's safe wrapper — and ONLY the wrapper:
   ```
   "__BIN__/git-safe-push"
   ```
   This compare-and-swaps the PR branch against the head you started from, so a concurrent agent's work is never silently clobbered. Do NOT run a raw `git push` (nor `git push --force` / `--force-with-lease`); the wrapper is the only sanctioned push. If it reports the branch moved or the lease was lost, another agent pushed — STOP and say so in your report (the next round re-syncs and retries); do not work around it. A successful push updates the PR; a re-review runs separately.
+- If you drafted a Quality pass, read the live PR after the safe push succeeds:
+  `gh pr view __PR__ --repo TauCetiProject/TauCeti --json state,headRefOid,body`.
+  Confirm it is open and its `headRefOid` equals the verified commit you just pushed
+  (`git rev-parse HEAD`). If verification or the push failed, or you cannot confirm this head,
+  leave the live description alone and report what happened.
+- With the head confirmed, apply the drafted Quality pass to the freshly read body, preserving
+  the rest of the description. Write the body to a file outside the checkout and publish with
+  `gh pr edit __PR__ --repo TauCetiProject/TauCeti --body-file <file>`.
+- For a description-only fix, run the requested quality-pass checks and confirm the live PR is
+  still open on the reviewed head. There is no source change to verify or push. Update the
+  description on that head and reply on the finding's thread saying what you ran and updated.
+  A description edit alone starts no re-review.
 - Do NOT open a new PR; do NOT touch other files.
 
 ## Report
