@@ -790,15 +790,20 @@ Below 15% free space (at most 40 GiB, on every disk size, where admission's crit
 new rounds back), the collector first deletes, for every worker with no round running, the
 `.lake/build` of each of its checkouts (in place or parked between rounds) and its default Lake
 store; dependency checkouts in `.lake/packages` stay. A worker counts as idle when no process has
-its `round.lock` open and the collector can take that lock and the worker's build-tree lock; a
-tree any process still uses, or one with a mount inside, is kept. The locks are held only to
-rename each tree aside, so a loop's next round waits at most seconds, and then prepares a cold
-tree (rehydrating from the pool or remote cache, or rebuilding). While idle checkouts link the
+its `round.lock` open and the collector can take that lock and the worker's build-tree lock. A
+checkout any process uses (a working directory or open file anywhere in it or its parked `.lake`)
+keeps its trees and the worker's Lake store; so does a tree with a mount inside, or one two
+configurations claim. Only the free space of a tree's own filesystem decides, and this is Linux
+only. The locks are held only to rename each tree aside, beside its checkout (`*.idle-reclaim.retention-deleting`),
+so a loop's next round waits at most seconds, and then prepares a cold tree (rehydrating from the
+pool or remote cache, or rebuilding). The staged trees are deleted within half of the
+collection's time, leaving pool deletion the rest; the next run finishes any remainder. While idle checkouts link the
 pool's files, deleting pool entries frees nothing (chungus2, 22 December 2026: 135 of 160 GiB in
 the pool was also linked from idle checkouts, and a collection deleted 10,657 entries for 0
 bytes); once the trees are gone, pool collection deletes those entries. The cleanup report's
 `idle_build_trees` field lists the workers and the bytes their trees freed. Still below that mark,
-the run does no full inventory (`inventory.mode` `skipped`), since deletion does not need one;
+the run does no full inventory (`inventory.mode` `skipped`), since deletion does not need one,
+nor does it use an estimate from an inventory that counted the deleted trees;
 between it and the 20% (60 GiB) walk trigger, a walk that missed its deadline is retried only after
 the usual growing pause rather than every run.
 Mathlib's own `cache clean` runs at most daily in the private archive store, removing stale links

@@ -6,6 +6,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -922,7 +923,7 @@ class Storage(unittest.TestCase):
         for cfg in (idle, in_checkout):
             lake = cfg.checkout.with_name("checkout.lake-between-rounds") if cfg is idle else cfg.checkout / ".lake"
             self.assertFalse((lake / "build").exists())
-            self.assertFalse((lake / "build.retention-deleting").exists())
+            self.assertEqual([path.name for path in cfg.state.glob("*retention-deleting")], [])
             self.assertFalse((cfg.state / "home/.cache/lake").exists())
             self.assertTrue((lake / "packages/mathlib/.lake/build/Mathlib.olean").exists())
         self.assertFalse(idle_entry.exists())  # only the pool linked it once the trees went
@@ -930,7 +931,7 @@ class Storage(unittest.TestCase):
         busy_build = busy.checkout.with_name("checkout.lake-between-rounds") / "build/lib/data"
         self.assertEqual(busy_build.read_bytes(), b"x" * 8192)  # a round is running: untouched
         self.assertTrue((busy.state / "home/.cache/lake/data").exists())
-        self.assertEqual(result["idle_build_trees"]["workers"], ["idle", "in-checkout"])
+        self.assertEqual(result["idle_build_trees"]["workers"], [str(idle.state), str(in_checkout.state)])
         self.assertEqual(result["inventory"]["mode"], "skipped")  # no walk this far below
         self.assertEqual(result["inventory"]["reason"], "low free space")
         self.assertNotIn("deferred", result)
@@ -954,8 +955,60 @@ class Storage(unittest.TestCase):
         with self.free(self.low_water(-1)), patch.object(retention.ProcessReferences, "users", users):
             result = storage.collect([cfg], opened=set())
         self.assertTrue((build / "lib/data").exists())
-        self.assertFalse(store.exists())
+        self.assertTrue(store.exists())  # the store serves the checkout in use
         self.assertIn(f"{build}: in use", result["protected"])
+
+    def test_a_process_working_in_the_checkout_keeps_its_build_tree(self):
+        cfg = self.worker("one", self.entry(), parked=False)
+        (cfg.checkout / "README.md").write_text("source")
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=cfg.checkout)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        with self.free(self.low_water(-1)):
+            result = storage.collect([cfg], opened=set())
+        self.assertTrue((cfg.checkout / ".lake/build/lib/data").exists())
+        self.assertTrue((cfg.state / "home/.cache/lake/data").exists())
+        self.assertNotIn("idle_build_trees", result)
+
+    def test_a_parked_source_build_tree_goes_without_its_worktree(self):
+        entry = self.entry()
+        cfg = self.worker("one", self.entry("b" * 16))
+        parked = cfg.state / "sources/forgejo/checkout.lake-between-rounds/build"
+        parked.mkdir(parents=True)
+        os.link(entry / "data", parked / "data")
+        with self.free(self.low_water(-1)):
+            storage.collect([cfg], opened=set())
+        self.assertFalse(parked.exists())
+        self.assertFalse(entry.exists())
+
+    def test_a_tree_two_configurations_claim_is_left(self):
+        cfg = self.worker("one", self.entry())
+        alias = SimpleNamespace(wid="one", state=self.root / "other-root/one", checkout=cfg.checkout)
+        alias.state.mkdir(parents=True)
+        with self.free(self.low_water(-1)):
+            storage.collect([cfg, alias], opened=set())
+        self.assertTrue((cfg.checkout.with_name("checkout.lake-between-rounds") / "build/lib/data").exists())
+        self.assertFalse((cfg.state / "home/.cache/lake").exists())  # its own: one owner
+
+    def test_an_estimate_is_not_used_once_build_trees_went(self):
+        with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}):
+            storage.collect([])
+            cfg = self.worker("one", self.entry())
+            young = self.entry("b" * 16, age=3600)
+            calls = []
+
+            def reclaim(configs, report, **kwargs):
+                calls.append(configs)
+                report["idle_build_trees"] = dict(workers=[str(cfg.state)], freed_bytes=0)
+                return 0
+
+            with patch.object(retention, "reclaim_idle_build_trees", reclaim):
+                result = storage.collect([cfg], opened=set())
+        self.assertEqual(calls, [[cfg]])
+        self.assertEqual(
+            (result["inventory"]["mode"], result["inventory"]["reason"]), ("skipped", "build trees reclaimed")
+        )
+        self.assertTrue(young.exists())  # not urgent from a stale estimate
 
     def test_without_open_file_observations_no_build_tree_goes(self):
         cfg = self.worker("one", self.entry())
@@ -987,12 +1040,14 @@ class Storage(unittest.TestCase):
     def test_a_build_tree_deletion_left_behind_is_finished(self):
         cfg = self.worker("one", self.entry())
         lake = cfg.checkout.with_name("checkout.lake-between-rounds")
-        (lake / "build").rename(lake / "build.retention-deleting")
-        (cfg.state / "home/.cache/lake").rename(cfg.state / "home/.cache/lake.retention-deleting")
+        staged = cfg.state / ("checkout.parked-build" + retention.IDLE_TRASH)
+        store = cfg.state / ("home/.cache/lake" + retention.IDLE_TRASH)
+        (lake / "build").rename(staged)
+        (cfg.state / "home/.cache/lake").rename(store)
         with self.free(self.low_water(-1)), retention.locked(cfg.state / "round.lock"):
             storage.collect([cfg], opened=set())  # its round runs: only the leftovers go
-        self.assertFalse((lake / "build.retention-deleting").exists())
-        self.assertFalse((cfg.state / "home/.cache/lake.retention-deleting").exists())
+        self.assertFalse(staged.exists())
+        self.assertFalse(store.exists())
 
     def test_a_walk_missed_under_short_space_is_not_repeated_every_run(self):
         storage.collect([])

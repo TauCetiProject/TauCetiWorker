@@ -456,7 +456,16 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     # Below the low-water mark, idle workers' build trees go first: while they link the pool's
     # files, deleting pool entries frees nothing. Before free space is observed, so the plan below
     # sees what is left.
-    reclaim_idle_build_trees(configs, report, opened=opened, dry=dry, deadline=deadline)
+    # They get half of this collection's time at most: pool deletion, which frees the blocks once
+    # the trees' links are gone, needs the rest.
+    reclaim_idle_build_trees(
+        configs,
+        report,
+        opened=opened,
+        dry=dry,
+        deadline=None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2,
+    )
+    reclaimed_trees = bool(report.get("idle_build_trees", {}).get("workers"))
     protected = {
         cfg.checkout / name
         for cfg in configs
@@ -488,6 +497,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         # run on a large host, and what deletion needs here (each candidate's own links, free
         # space) it does not provide.
         mode, plan, reason = "skipped", None, "low free space"
+    elif mode == "estimated" and reclaimed_trees:
+        # The last inventory counted the trees just deleted, and an estimate only ever grows it.
+        mode, plan, reason = "skipped", None, "build trees reclaimed"
     if mode == "estimated":
         before = plan
         # Entries a checkout links are kept until a full inventory tells busy from idle checkouts,
@@ -824,10 +836,10 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         if row["managed_bytes"] > row["limit_bytes"] or row["free_bytes"] < headroom(row["total"], LOW)
     ]
     report["pressure"] = bool(pressured)
-    # Only a full inventory knows each worker's private bytes. Under pressure, an estimated
-    # collection keeps the last full one's request open, as its selected worker may be in a long
+    # Only a full inventory knows each worker's private bytes. Under pressure, a collection without one
+    # keeps the last full one's request open, as its selected worker may be in a long
     # round, rather than cancel it or let it lapse before the next full inventory.
-    if not dry and mode == "estimated" and pressured:
+    if not dry and mode in ("estimated", "skipped", "unknown") and pressured:
         asked = read_json(request)
         until = asked.get("until") if isinstance(asked, dict) else None
         if asked.get("workers") and isinstance(until, (int, float)) and not isinstance(until, bool) and until > now:

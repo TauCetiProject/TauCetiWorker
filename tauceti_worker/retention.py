@@ -811,17 +811,39 @@ def recycle(cfg, *, now=None, dry=False):
         return report
 
 
+IDLE_TRASH = ".idle-reclaim.retention-deleting"
+
+
 def worker_build_trees(cfg):
-    """(path, anchor) of the generated data through which a worker links pool entries: each of its
-    checkouts' `.lake/build`, in place or parked between rounds, and its default Lake store.
-    Dependency checkouts (`.lake/packages`) stay: they are not pool data and are slow to restore."""
-    anchor = cfg.checkout.parent.parent if legacy_project() else cfg.state
-    trees = []
-    for checkout, root in [(cfg.checkout, anchor), *((path, cfg.state) for path in source_checkouts(cfg))]:
-        for lake in (checkout / ".lake", checkout.with_name(checkout.name + ".lake-between-rounds")):
-            trees.append((lake / "build", root))
-    trees += [(path, root) for path, root in cache_roots(cfg) if path.name == "lake"]
-    return trees
+    """[(checkouts, [(tree, trash)])] of the generated data through which a worker links pool
+    entries: each of its checkouts' `.lake/build`, in place or parked between rounds, and last its
+    default Lake store (checkouts None: it serves them all). Dependency checkouts
+    (`.lake/packages`) stay: they are not pool data and are slow to restore.
+
+    Each tree is staged for deletion outside the `.lake` a round may move (`round_worktrees._park`),
+    beside its checkout on the same filesystem, under a name only this collector uses, so neither
+    a round nor ``recycle`` races it."""
+    checkouts = [cfg.checkout]
+    with contextlib.suppress(OSError):
+        sources = cfg.state / "sources"
+        if sources.is_dir() and not sources.is_symlink():
+            # Also a source whose released worktree left only its parked `.lake` behind.
+            checkouts += sorted(p / "checkout" for p in sources.iterdir() if p.is_dir() and not p.is_symlink())
+    groups = []
+    for checkout in checkouts:
+        parked = checkout.with_name(checkout.name + ".lake-between-rounds")
+        groups.append(
+            (
+                [checkout, parked],
+                [
+                    (checkout / ".lake/build", checkout.with_name(checkout.name + ".build" + IDLE_TRASH)),
+                    (parked / "build", checkout.with_name(checkout.name + ".parked-build" + IDLE_TRASH)),
+                ],
+            )
+        )
+    stores = [path for path, _ in cache_roots(cfg) if path.name == "lake"]
+    groups.append((None, [(path, path.with_name(path.name + IDLE_TRASH)) for path in stores]))
+    return groups
 
 
 def below_low_water(path):
@@ -843,42 +865,72 @@ def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=Non
     bytes), so this runs before pool collection, which then deletes entries only the pool links.
 
     A worker is idle when no process has its `round.lock` open and this collector can take that
-    lock and its build-tree lock (stopping a between-rounds relink); a tree any process still uses
-    is kept. Both locks are held only to rename each tree aside: a loop's next round waits for
-    `round.lock` (`ROUND_LOCK_WAIT`) and then prepares a cold tree, while the renamed trees are
-    deleted after the locks are released. The cost is a rehydrated or rebuilt tree at each such
-    worker's next round."""
-    if opened is None:
+    lock and its build-tree lock (stopping a between-rounds relink). A checkout any process uses
+    (a working directory or open file anywhere in it, or in its parked `.lake`) keeps its trees,
+    and then the worker's Lake store too. Both locks are held only to rename each tree aside: a
+    loop's next round waits for `round.lock` (`ROUND_LOCK_WAIT`) and then prepares a cold tree,
+    while the staged trees are deleted after the locks are released, within ``deadline``; a later
+    run finishes what is left. Only the free space of a tree's own filesystem decides. The cost is
+    a rehydrated or rebuilt tree at each such worker's next round. Linux only: the build-tree lock
+    and the worker's home layout are only certain there."""
+    if opened is None or sys.platform != "linux":
         return 0  # without open-file observations, no tree can be judged unused
     from .background_relink import paused
-    from .shared_mathlib import remove_tree
 
     references, mounts, freed, workers = ProcessReferences(), mount_points(), 0, []
+    if mounts is None:
+        return 0
+    # A path two configurations claim (roots sharing a data directory) has no single owner whose
+    # locks would make it safe: leave it.
+    claims = {}
+    for cfg in configs:
+        for _, trees in worker_build_trees(cfg):
+            for tree, _ in trees:
+                key = os.path.realpath(tree)
+                claims[key] = claims.get(key, 0) + 1
 
-    def delete(trash):
+    def mounted(path):
+        target = canonical_candidate(path)
+        return path.is_mount() or any(point == target or point.is_relative_to(target) for point in mounts)
+
+    def drain(trash):
         nonlocal freed
+        if mounted(trash):
+            note(report, "protected", f"{trash}: mounted")
+            return
         before = free_bytes(trash.parent)
-        try:
-            if not dry:
-                remove_tree(trash)
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            note(report, "errors", f"{trash}: {error}")
+        if not dry and not _drain(trash, deadline):
+            report.setdefault("deferred", []).append("idle-build-trees")
         freed += max(0, free_bytes(trash.parent) - before)
 
     for cfg in configs:
         try:
-            if not cfg.state.is_dir() or cfg.state.is_symlink() or not below_low_water(cfg.state):
+            if not cfg.state.is_dir() or cfg.state.is_symlink():
                 continue
-            trees = [(tree, root) for tree, root in worker_build_trees(cfg) if safe(tree, root)]
+            groups = worker_build_trees(cfg)
             # A deletion an earlier run left behind is disposable and used by nothing.
-            for tree, _ in trees:
-                trash = tree.with_name(tree.name + ".retention-deleting")
-                if trash.is_dir() and not trash.is_symlink():
-                    delete(trash)
-            trees = [(tree, root) for tree, root in trees if tree.is_dir() and not tree.is_symlink()]
-            if not trees:
+            for _, trees in groups:
+                for _, trash in trees:
+                    if trash.is_dir() and not trash.is_symlink() and not past(deadline):
+                        drain(trash)
+            groups = [
+                (checkouts, [(tree, trash) for tree, trash in trees if tree.is_dir() and not tree.is_symlink()])
+                for checkouts, trees in groups
+            ]
+            groups = [
+                (
+                    checkouts,
+                    [
+                        (tree, trash)
+                        for tree, trash in trees
+                        if not (trash.exists() or trash.is_symlink())
+                        and claims.get(os.path.realpath(tree), 0) == 1
+                        and below_low_water(tree)
+                    ],
+                )
+                for checkouts, trees in groups
+            ]
+            if not any(trees for _, trees in groups):
                 continue
             if past(deadline):
                 report.setdefault("deferred", []).append("idle-build-trees")
@@ -894,32 +946,43 @@ def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=Non
                 if not idle:
                     note(report, "protected", f"{cfg.state}: a between-rounds relink holds the build tree")
                     continue
-                locked_at = time.monotonic()
-                for tree, _ in trees:
-                    target = canonical_candidate(tree)
-                    users = references.users(tree, after=locked_at)
-                    mounted = mounts is None or any(point == target or point.is_relative_to(target) for point in mounts)
-                    if users or mounted or tree.is_mount():
-                        note(report, "protected", f"{tree}: in use" if users else f"{tree}: mounted")
-                        continue
-                    trash = tree.with_name(tree.name + ".retention-deleting")
-                    if not dry:
-                        tree.rename(trash)
-                        fd = os.open(tree.parent, os.O_RDONLY | os.O_DIRECTORY)
-                        try:
-                            os.fsync(fd)
-                        finally:
-                            os.close(fd)
-                    renamed.append(trash)
-                    note(report, "removed", str(tree))
+                locked_at, used = time.monotonic(), False
+                for checkouts, trees in groups:
+                    if checkouts is None:
+                        users = ["a checkout of this worker is in use"] if used else []
+                    else:
+                        users = [
+                            user
+                            for path in checkouts
+                            if path.exists()
+                            for user in references.users(path, after=locked_at)
+                        ]
+                        used = used or bool(users)
+                    for tree, trash in trees:
+                        users = users or references.users(tree, after=locked_at)
+                        used = used or bool(users)
+                        if users or mounted(tree):
+                            note(report, "protected", f"{tree}: in use" if users else f"{tree}: mounted")
+                            continue
+                        if not dry:
+                            tree.rename(trash)
+                            fd = os.open(trash.parent, os.O_RDONLY | os.O_DIRECTORY)
+                            try:
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
+                        renamed.append(trash)
+                        note(report, "removed", str(tree))
             for trash in renamed:
-                delete(trash)
+                drain(trash)
             if renamed:
-                workers.append(cfg.wid)
+                workers.append(str(cfg.state))
         except BlockingIOError:
             note(report, "protected", f"{cfg.state}: a round is running")
         except OSError as error:
             note(report, "errors", f"{cfg.wid}: {error}")
+    if "deferred" in report:
+        report["deferred"] = list(dict.fromkeys(report["deferred"]))
     if workers or freed:
         report["idle_build_trees"] = dict(workers=workers, freed_bytes=freed)
     return freed
