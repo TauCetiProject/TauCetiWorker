@@ -46,7 +46,7 @@ from .targets import (
 )
 
 LANDINGS_FILE = "goal-landings.json"
-# A search that did not find the landing a record cites is repeated after this long.
+# A search that did not complete its item is repeated after this long.
 SEARCH_AGAIN_S = 86400
 JUDGING = ("confirms", "rejects", "incomplete")
 
@@ -141,8 +141,9 @@ def library_history(cfg) -> History:
 
 class LandingMemory:
     """The verified landings earlier rounds found (each row with only its target markers for a body)
-    and when each item was last searched, per source. A landing is forgotten REVALIDATE_S after it was
-    last seen, since a description can be edited; an unreadable file is an empty memory."""
+    and when each item was last searched, per source. A description can be edited, so a landing not
+    seen for REVALIDATE_S is `stale`: searched for again, and forgotten if that does not find it. An
+    unreadable file is an empty memory."""
 
     def __init__(self, path: Path | None, now: float):
         self.path, self.now = path, now
@@ -156,7 +157,8 @@ class LandingMemory:
             for row in rows.values():
                 if not (isinstance(row["body"], str) and row["state"] in ("MERGED", "CLOSED") and row["verified"]):
                     raise ValueError("a row is not a verified landing")
-            self.rows = {k: row for k, row in rows.items() if now - float(row["seen"]) < REVALIDATE_S}
+                row["seen"] = float(row["seen"])
+            self.rows = rows
             self.searched = {
                 str(item): {str(source): float(at) for source, at in times.items()}
                 for item, times in data["searched"].items()
@@ -170,6 +172,9 @@ class LandingMemory:
     def keep(self, fact: dict) -> None:
         markers = "\n".join(m.group(0) for m in TARGET_MARKER_RE.finditer(fact["body"]))
         self.rows[(fact["source"], fact["number"])] = {**fact, "body": markers, "seen": self.now}
+
+    def stale(self, row: dict) -> bool:
+        return self.now - row["seen"] >= REVALIDATE_S
 
     def last_searched(self, item: TargetItem, sources: Iterable[str]) -> float:
         times = self.searched.get(f"{item.area}/{item.slug}", {})
@@ -195,6 +200,15 @@ class LandingMemory:
 
 
 # --- the view -------------------------------------------------------------------------------------
+
+
+def _marker_refs(record: dict) -> set[str]:
+    return {str(e.get("ref")) for e in record["evidence"] if isinstance(e, dict) and e.get("kind") == "marker"}
+
+
+def _unreadable(source) -> bool:
+    """Whether a read of a source that goes on without what it cannot read has failed this round."""
+    return getattr(source, "unreadable", False) is True
 
 
 def _source_name(source) -> str:
@@ -247,6 +261,8 @@ class View:
             self.inputs.revisions, self.landings = found.positions, found.landings
         self.memory = LandingMemory(memory, self.now)
         self.facts: dict[Source, dict] = {}
+        self.unproven: set[Source] = set()  # landings this round found no queue proof for
+        self.unsettled: set[Key] = set()  # sections whose landing's queue proof could not be read
         self.sources: list = []
         self.index = aq.Index(self.inputs)
 
@@ -277,6 +293,8 @@ class View:
                 self.memory.rows.pop(pull, None)
                 self.facts.pop(pull, None)
                 continue
+            if pull in self.unproven:
+                continue
             known = self.memory.rows.get(pull)
             facts = [{**known, "body": row["body"]}] if known else aq.landing_facts([row], source)
             for fact in facts:
@@ -285,12 +303,15 @@ class View:
                     self.memory.keep(fact)
                     self.facts[pull] = fact
                     found.append(fact)
+                else:
+                    self.unproven.add(pull)
+                    if _unreadable(source):
+                        self.unsettled |= {k for k, m in _markers(row["body"]) if m.get("partial") is not True}
         return found
 
     def observe(self, sources: Iterable) -> None:
         """The open pull requests of each source, its recent landings, the landings earlier rounds
-        found there, and, for sections whose records cite a landing none of those show, a search of
-        their own, at most PREREQUISITE_SEARCHES a round, least recently searched first."""
+        found there, and at most PREREQUISITE_SEARCHES searches for older ones (`_search_unseen`)."""
         self.sources = list(sources)
         names = [_source_name(source) for source in self.sources]
         for key, row in self.memory.rows.items():
@@ -310,43 +331,58 @@ class View:
             for row in opened:
                 self.facts.setdefault((name, row["number"]), row)
         self._refresh()
-        self._search_cited(names)
+        self._search_unseen([n for source, n in zip(self.sources, names, strict=True) if not _unreadable(source)])
         self.memory.save(set(self.items))
 
-    def _cited_unseen(self, key: Key) -> bool:
-        seen = {aq.marker_ref(*pull) for pull, fact in self.facts.items() if fact["verified"]}
-        cited = {
-            str(e.get("ref"))
-            for record in self.index.assessments.get(key, ())
-            if record.get("verdict") == "confirms"
-            for e in record["evidence"]
-            if isinstance(e, dict) and e.get("kind") == "marker"
-        }
-        return bool(cited - seen)
-
-    def _search_cited(self, names: list[str]) -> None:
-        # A forge listing names no reviewer, so a landing completes a section only through a record
-        # that cites it: searching for any other section's landings would unlock nothing.
+    def _search_unseen(self, names: list[str]) -> None:
+        """Search for landings the listings may have missed: those of items whose kept landing is due
+        another look, those a confirming assessment cites, and, since a landing can
+        complete an item by itself (`_landing_counts`), those of any other prerequisite."""
         live = self.targets()
-        needed = {slug for it in live.items() if it.status != "done" for slug in it.needs}
-        wanted = [
-            self.items[key]
-            for key in self.sections
-            if key[1] in needed
-            and live.find(key[1]).status != "done"
-            and self._cited_unseen(key)
-            and self.now - self.memory.last_searched(self.items[key], names) >= SEARCH_AGAIN_S
-        ]
-        wanted.sort(key=lambda it: self.memory.last_searched(it, names))
-        if len(wanted) > PREREQUISITE_SEARCHES:
+        needed = {slug for it in live.items() if it.status == "open" for slug in it.needs}
+        seen = self._seen()
+        stale = {
+            key
+            for pull, row in self.memory.rows.items()
+            if pull[0] in names and self.memory.stale(row)
+            for key, _ in _markers(row["body"])
+        }
+        ranked = []
+        for item in live.items():
+            key = (item.area, item.slug)
+            searched = self.memory.last_searched(item, names)
+            if key in stale:
+                rank = 0
+            elif item.status == "done" or item.slug not in needed or self.now - searched < SEARCH_AGAIN_S:
+                continue
+            elif self._cited(key) - seen:
+                rank = 1
+            else:
+                rank = 2
+            waits = any((dep := live.find(slug)) is None or dep.status != "done" for slug in item.needs)
+            ranked.append(((rank, searched, waits), self.items[key]))
+        ranked.sort(key=lambda pair: pair[0])
+        if len(ranked) > PREREQUISITE_SEARCHES:
             log(
-                f"goal: {len(wanted)} section(s) have records citing landings not seen yet; "
+                f"goal: {len(ranked)} section(s) may have landings the recent ones do not show; "
                 f"searching {PREREQUISITE_SEARCHES} this round"
             )
-        for item in wanted[:PREREQUISITE_SEARCHES]:
+        for _, item in ranked[:PREREQUISITE_SEARCHES]:
             self._search(item)
-        if wanted:
+        if ranked:
             self._refresh()
+
+    def _seen(self) -> set[str | None]:
+        return {aq.marker_ref(*pull) for pull, fact in self.facts.items() if fact["verified"]}
+
+    def _cited(self, key: Key) -> set[str]:
+        """The marker refs a confirming assessment of the section names."""
+        return {
+            ref
+            for record in self.index.assessments.get(key, ())
+            if record.get("verdict") == "confirms"
+            for ref in _marker_refs(record)
+        }
 
     def _search(self, item: TargetItem) -> None:
         for source in self.sources:
@@ -357,7 +393,13 @@ class View:
                 (item.area, item.slug) == k for f in found for k, _ in _markers(f["body"])
             ):
                 self._add_landed(beyond(query, limit=30), source)
-        self.memory.record_search(item, [_source_name(source) for source in self.sources])
+        names = [_source_name(source) for source in self.sources if not _unreadable(source)]
+        self.memory.record_search(item, names)
+        for pull, row in list(self.memory.rows.items()):
+            named = any(key == (item.area, item.slug) for key, _ in _markers(row["body"]))
+            if named and pull[0] in names and self.memory.stale(row):
+                del self.memory.rows[pull]
+                self.facts.pop(pull, None)
 
     def _refresh(self) -> None:
         self.inputs.landings = [
@@ -372,19 +414,68 @@ class View:
         """Whether a saved `[x]` still completes a section its evidence does not. A mark says neither
         what it judged nor which text, so any assessment of the current text that rejects evidence or
         finds the section incomplete ends it."""
-        if item.status != "done":
+        return item.status == "done" and not self._verdicts(section) & {"rejects", "incomplete"}
+
+    def _carried(self, section: aq.Section) -> frozenset:
+        changes = self.index.classifications.get(section.key, [])
+        return aq._state().carried_texts(changes, (section.fp_rule, section.fp))
+
+    def _verdicts(self, section: aq.Section) -> set[str]:
+        """The verdicts of the assessments of the section's current text, or one it equals editorially."""
+        records = self.index.assessments.get((section.area, section.key), ())
+        carried = self._carried(section) if records else ()
+        return {r["verdict"] for r in records if (r["fp_rule"], aq.shown(r["fp"])) in carried}
+
+    def _landing_counts(self, item: TargetItem, section: aq.Section, got: aq.Gathered) -> bool:
+        """Whether a landed complete marker makes the item done with nothing confirming
+        it, as it did before there were assessments, whichever text of the section it records.
+
+        Verdicts on the section's current text, or on the text the marker records, end that as they
+        would for a reviewed landing; so does a change classified `strengthened` that leads to the
+        current text, unless the marker records a text from after it. An item the list holds needs a
+        marker for its current text: another may be for an earlier section of its slug."""
+        carried = self._carried(section)
+        cut = any(
+            c["kind"] == "strengthened" and (c["fp_rule"], c["to_fp"]) in carried
+            for c in got.records["classifications"]
+        )
+        current = (section.fp_rule, section.fp)
+        for m in got.records["markers"]:
+            if m["landing"] != "merged" or not m["verified"] or m["partial"]:
+                continue
+            own = (m["fp_rule"], m["fp"]) if "fp" in m else None
+            if own not in carried and (cut or item.held):
+                continue
+            if all(self._stands(m, section, text, got) for text in {current, own or current}):
+                return True
+        return False
+
+    @staticmethod
+    def _stands(marker: dict, section: aq.Section, text: tuple[int, str], got: aq.Gathered) -> bool:
+        """Whether the landing, as if reviewed against `text`, completes the section as `text` has it."""
+        rule, fp = text
+        reviewed = {**marker, "fp_rule": rule, "fp": fp, "reviewer": "the list's format"}
+        records = {**got.records, "markers": [reviewed], "credit_chains": []}
+        return aq._state().effective({**section.spec(), "fp_rule": rule, "fp": fp}, records).unlocks_dependants
+
+    def _landed_unseen(self, section: aq.Section) -> bool:
+        """Whether the section landed, as far as is known, in a repository this round could not read or
+        does not: an assessment confirms a landing no source showed, or a listed landing's queue proof
+        could not be read."""
+        read = {_source_name(source) for source in self.sources if not _unreadable(source)}
+        if len(read) == len(self.sources) and aq.CONTENT_SOURCE in read:
             return False
         key = (section.area, section.key)
-        if key not in self.judged:
+        if key in self.unsettled:
             return True
-        carried = aq._state().carried_texts(
-            self.index.classifications.get(section.key, []), (section.fp_rule, section.fp)
-        )
-        return not any(
-            record.get("verdict") in ("rejects", "incomplete")
-            and (record["fp_rule"], aq.shown(record["fp"])) in carried
-            for record in self.index.assessments.get(key, ())
-        )
+        if not self._cited(key) or "incomplete" in self._verdicts(section):
+            return False
+        carried = self._carried(section)
+        named = {"confirms": set(), "rejects": set()}
+        for record in self.index.assessments[key]:
+            if record["verdict"] in named and (record["fp_rule"], aq.shown(record["fp"])) in carried:
+                named[record["verdict"]] |= _marker_refs(record)
+        return bool(named["confirms"] - named["rejects"] - self._seen())
 
     def _unfingerprinted(self, item: TargetItem) -> TargetItem:
         rows = self.index.landings.get((item.area, item.slug), ())
@@ -400,7 +491,11 @@ class View:
             return self._unfingerprinted(item), ()
         state, got = aq.state_of(section, self.inputs, self.index)
         credited = any(b.startswith("credit:") for b in state.basis)
-        if state.unlocks_dependants or self._saved_mark_counts(item, section):
+        if (
+            state.unlocks_dependants
+            or self._saved_mark_counts(item, section)
+            or self._landing_counts(item, section, got)
+        ):
             done = replace(item, status="done", credit="confirmed" if credited and state.unlocks_dependants else None)
             return done, state.basis
         if state.status == "held":
@@ -414,6 +509,8 @@ class View:
             ), state.basis
         if state.status == "in-flight":
             return replace(item, status="inflight"), state.basis
+        if self._landed_unseen(section):
+            return replace(item, status="inflight", note="unseen"), state.basis
         assessed = any(b.startswith("assessment:") for b in state.basis)
         if cr.Pair.of(item) in self.reported and not assessed and item.status == "open":
             return replace(item, status="inflight", credit="reported"), state.basis

@@ -22,7 +22,7 @@ from tauceti_worker import audit_queue as aq
 from tauceti_worker import credits as cr
 from tauceti_worker import goal_state as gs
 from tauceti_worker import targets as t
-from tauceti_worker.config import NoEligibleTarget, NoProgress, SourceUnavailable
+from tauceti_worker.config import NoEligibleTarget, NoProgress
 from tauceti_worker.github import GitHubError
 
 work = importlib.import_module("tauceti_worker.work_units")
@@ -132,14 +132,37 @@ class Fixture(unittest.TestCase):
 
 
 class Evidence(Fixture):
-    def test_a_landing_holds_its_section_until_an_assessment_confirms_it(self):
-        forge = Forge([pull()])
-        self.assertEqual(self.states(forge), ("inflight", "landed", []))
-        self.assess(("confirms", ["10"], R3))
-        self.assertEqual(self.states(forge), ("done", "", ["Alg.2"]))
-        # An audit of the library as it was before the landing says nothing about it.
-        self.assess(("confirms", ["10"], R1))
-        self.assertEqual(self.states(forge), ("inflight", "landed", []))
+    def test_a_landing_completes_its_section_in_v1_until_evidence_says_otherwise(self):
+        done = ("done", "", ["Alg.2"])
+        for fp in (FP1, OLD, None):
+            forge = Forge([pull(fp=fp)])
+            with self.subTest(fp=fp):
+                self.assess()
+                self.assertEqual(self.states(forge), done)
+                # A verdict on another landing, or an incomplete one on a text no landing is for.
+                self.assess(("rejects", ["11"], R3), ("incomplete", [], R3, "3" * 12))
+                self.assertEqual(self.states(forge), done)
+                for verdict in ("rejects", "incomplete"):
+                    self.assess((verdict, ["10"], R3))
+                    self.assertEqual(self.states(forge), ("open", "reopened", ["Alg.1"]))
+        # A verdict on the earlier text the landing was made for.
+        for verdict in ("rejects", "incomplete"):
+            self.assess((verdict, ["10"], R3, OLD))
+            self.assertEqual(self.states(Forge([pull(fp=OLD)])), ("open", "earlier-text", ["Alg.1"]))
+
+    def test_a_classified_change_carries_or_ends_what_a_landing_completes(self):
+        done = ("done", "", ["Alg.2"])
+        for kind, fp, expected in (
+            ("editorial", OLD, done),
+            ("editorial", None, done),
+            ("strengthened", FP1, done),
+            ("strengthened", OLD, ("open", "earlier-text", ["Alg.1"])),
+            ("strengthened", "3" * 12, ("open", "earlier-text", ["Alg.1"])),
+            ("strengthened", None, ("inflight", "landed", [])),
+        ):
+            with self.subTest(kind=kind, fp=fp):
+                self.classify(kind)
+                self.assertEqual(self.states(Forge([pull(fp=fp)])), expected)
 
     def test_an_incomplete_verdict_reopens_a_section_and_locks_what_needs_it(self):
         forge = Forge([pull()])
@@ -154,23 +177,22 @@ class Evidence(Fixture):
         self.landed[(GITHUB, 11)] = R2
         forge = Forge([pull(10), pull(11)])
         self.assess(("rejects", ["10"], R3))
-        self.assertEqual(self.states(forge), ("inflight", "landed", []))
+        self.assertEqual(self.states(forge), ("done", "", ["Alg.2"]))
         self.assess(("rejects", ["10", "11"], R3))
         self.assertEqual(self.states(forge), ("open", "reopened", ["Alg.1"]))
         self.assess(("rejects", ["10"], R3), ("confirms", ["11"], R3))
         self.assertEqual(self.states(forge), ("done", "", ["Alg.2"]))
 
-    def test_a_marker_without_a_basis_holds_and_never_unlocks(self):
-        self.assertEqual(self.states(Forge([pull(fp=None)])), ("inflight", "landed", []))
-
-    def test_an_editorial_change_carries_completion_and_a_strengthened_one_reopens(self):
-        forge = Forge([pull(fp=OLD)])
-        self.assess(("confirms", ["10"], R3, OLD))
-        self.assertEqual(self.states(forge), ("open", "earlier-text", ["Alg.1"]))
-        self.classify("editorial")
-        self.assertEqual(self.states(forge), ("done", "", ["Alg.2"]))
-        self.classify("strengthened")
-        self.assertEqual(self.states(forge), ("open", "earlier-text", ["Alg.1"]))
+    def test_what_completed_nothing_before_completes_nothing(self):
+        for listed, row in (
+            (None, pull(fp=None, partial=True)),
+            (goal(clauses="; partial: #10"), pull(fp=None)),
+            (None, {**pull(fp=None), "baseRefName": "release"}),
+            (None, pull(fp=None, state="CLOSED")),
+        ):
+            self.assertEqual(self.states(Forge([row]), listed=listed), ("open", "", ["Alg.1"]))
+        held = goal("[~]", "; held: route choice")
+        self.assertEqual(self.states(Forge([pull(fp=None)]), listed=held), ("inflight", "landed", []))
 
     def test_partial_excused_and_other_branch_landings_count_for_nothing(self):
         other = {**pull(), "baseRefName": "release"}
@@ -183,7 +205,7 @@ class Evidence(Fixture):
     def test_a_held_section_is_released_by_evidence_and_by_nothing_else(self):
         held = goal("[~]", "; held: route choice")
         self.assertEqual(self.states(Forge(), listed=held), ("inflight", "", []))
-        self.assess(("confirms", ["10"], R3))
+        self.assertEqual(self.states(Forge([pull(fp=OLD)]), listed=held)[0], "inflight")
         self.assertEqual(self.states(Forge([pull()]), listed=held), ("done", "", ["Alg.2"]))
 
 
@@ -215,12 +237,12 @@ class SavedMarks(Fixture):
 
 class Sources(Fixture):
     def test_landings_of_both_forges_count_and_equal_numbers_stay_apart(self):
-        native = Forge([pull(10, fp=None)], url="https://forge.invalid/org/lib")
-        self.assertEqual(self.states(native), ("inflight", "landed", []))
+        native = Forge([pull(10)], url="https://forge.invalid/org/lib")
+        self.assertEqual(self.states(native), ("done", "", ["Alg.2"]))
         # The assessment rejects GitHub's #10, not the Forgejo pull request with its number.
         self.assess(("rejects", ["10"], R3))
         self.assertEqual(self.states(Forge([pull()])), ("open", "reopened", ["Alg.1"]))
-        self.assertEqual(self.states(Forge([pull()]), native), ("inflight", "landed", []))
+        self.assertEqual(self.states(Forge([pull()]), native), ("done", "", ["Alg.2"]))
 
     def test_queue_proof_is_read_for_evidence_alone_and_once(self):
         rows = [
@@ -231,7 +253,7 @@ class Sources(Fixture):
         ]
         memory = self.tmp / gs.LANDINGS_FILE
         forge = Forge(rows, proves=[10])
-        self.assertEqual(self.states(forge, memory=memory), ("inflight", "landed", []))
+        self.assertEqual(self.states(forge, memory=memory), ("done", "", ["Alg.2"]))
         self.assertEqual([r for r in forge.reads if r.startswith("proof")], ["proof 10", "proof 13"])
         forge = Forge(rows, proves=[10])
         self.states(forge, memory=memory)
@@ -248,25 +270,82 @@ class Sources(Fixture):
         self.assertEqual(later.reads, ["open", "recent"])
         # It counts only in a round that reads the repository that showed it.
         native = Forge(url="https://forge.invalid/org/lib")
-        self.assertEqual(self.states(native, memory=memory)[0], "open")
+        self.assertEqual(self.states(native, memory=memory), ("inflight", "unseen", []))
         edited = Forge([pull(partial=True)])
         self.assertEqual(self.states(edited, memory=memory)[0], "open")
         self.assertEqual(json.loads(memory.read_text())["rows"], [])
         memory.write_text("{")
         self.assertEqual(self.states(Forge(older=[pull()]), memory=memory)[0], "done")
 
-    def test_only_a_section_a_record_cites_a_landing_for_is_searched_before_selection(self):
-        forge = Forge(older=[pull()])
-        view = self.view(forge)
-        self.assertEqual(forge.reads, ["open", "recent"])
-        self.assertIn("is inflight by marker:10", view.settle(view.targets().find("Alg.1")))
+    def test_an_old_landing_is_searched_for_where_it_could_unlock_something(self):
+        memory = self.tmp / gs.LANDINGS_FILE
+        forge = Forge(older=[pull(fp=None)])
+        self.assertEqual(self.states(forge, memory=memory), ("done", "", ["Alg.2"]))
         self.assertEqual(forge.reads, ["open", "recent", "search Alg.1"])
+        # A landing kept for a week is searched for again, and dropped when it is no longer found.
+        week = gs.time.time() + gs.REVALIDATE_S
+        self.assertEqual(self.states(forge, memory=memory, now=week)[0], "done")
+        self.assertEqual(forge.reads.count("search Alg.1"), 2)
+        self.assertEqual(self.states(Forge(), memory=memory, now=week + gs.REVALIDATE_S)[0], "open")
+        # A search that found nothing is not repeated the same day.
+        again = Forge()
+        self.states(again, memory=memory, now=week + gs.REVALIDATE_S + 60)
+        self.assertEqual(again.reads, ["open", "recent"])
 
-    def test_a_strict_github_read_that_fails_is_not_an_empty_history(self):
-        gh = SimpleNamespace(target_marker_prs=Mock(side_effect=GitHubError("HTTP 504")))
-        self.assertEqual(t.GitHubMarkerReads(gh).open_prs(), [])
-        with self.assertRaisesRegex(SourceUnavailable, "HTTP 504"):
-            t.GitHubMarkerReads(gh, strict=True).open_prs()
+    def github(self, *failing, rows=(), proves=()):
+        """The GitHub history of a round that discovers only Forgejo, whose named reads fail."""
+
+        def reads(name, value):
+            return Mock(side_effect=GitHubError("HTTP 401") if name in failing else lambda *a, **k: value(*a))
+
+        return t.GitHubMarkerReads(
+            SimpleNamespace(
+                repo="TauCetiProject/TauCeti",
+                target_marker_prs=reads("listing", lambda: list(rows)),
+                target_queue_landed=reads("proof", lambda number, _branch: number in proves),
+                target_queue_landing=reads("proof", lambda n, _branch: {"revision": R2} if n in proves else None),
+            )
+        )
+
+    def test_a_forgejo_round_goes_on_without_github_and_offers_nothing_it_knows_landed(self):
+        native = Forge(url="https://forge.invalid/org/lib")
+        opened, unseen = ("open", "", ["Alg.1"]), ("inflight", "unseen", [])
+        self.assertEqual(self.states(native, self.github("listing")), opened)
+        for listed in (None, goal()):
+            self.assess(("confirms", ["10"], R3))
+            self.assertEqual(self.states(native, self.github("listing"), listed=listed), unseen)
+            # A GitHub history that is read and does not show the landing is another matter.
+            self.assertEqual(self.states(native, self.github(), listed=listed), opened)
+            for later in ("incomplete", "rejects"):
+                self.assess(("confirms", ["10"], R2), (later, ["10"], R3))
+                self.assertEqual(self.states(native, self.github("listing"), listed=listed)[0], "open")
+        # What landed on Forgejo completes its section whatever GitHub does.
+        self.assess()
+        native.recent = [pull(10)]
+        self.assertEqual(self.states(native, self.github("listing")), ("done", "", ["Alg.2"]))
+
+    def test_a_queue_landing_whose_proof_cannot_be_read_is_not_offered(self):
+        native = Forge(url="https://forge.invalid/org/lib")
+        row = {**pull(state="CLOSED"), "title": "[Merged by Bors] - x"}
+        self.assertEqual(self.states(native, self.github(rows=[row])), ("open", "", ["Alg.1"]))
+        self.assertEqual(self.states(native, self.github("proof", rows=[row])), ("inflight", "unseen", []))
+        self.assertEqual(self.states(native, self.github(rows=[row], proves=[10])), ("done", "", ["Alg.2"]))
+
+    def test_an_unreadable_github_neither_forgets_a_landing_nor_counts_as_searched(self):
+        memory, now = self.tmp / gs.LANDINGS_FILE, gs.time.time()
+        native = Forge(url="https://forge.invalid/org/lib")
+        self.states(native, self.github(rows=[pull()]), memory=memory, now=now)
+        later = now + 2 * gs.REVALIDATE_S
+        view = self.view(native, self.github("listing"), memory=memory, now=later)
+        view.settle(view.items[("Alg", "Alg.1")])
+        self.assertEqual(view.targets().find("Alg.1").status, "done")
+        self.assertEqual(json.loads(memory.read_text())["searched"], {"Alg/Alg.1": {FORGE: later}})
+        # The searches of the repositories that can be read still take turns.
+        memory.unlink()
+        for reads in (["open", "recent", "search Alg.1"], ["open", "recent"]):
+            native.reads.clear()
+            self.view(native, self.github("listing"), memory=memory, now=now)
+            self.assertEqual(native.reads, reads)
 
 
 class History(unittest.TestCase):
@@ -353,10 +432,29 @@ class Round(Fixture):
         self.assertEqual(self.history.call_count, 1)
 
     def test_the_assignment_says_what_the_items_own_search_found(self):
+        self.classify("strengthened")
         self.w.gh = Forge(older=[pull(fp=OLD)])
         prompt = self.author()
         self.assertIn("needs: none; landed for an earlier text of the section)", prompt)
         self.assertIn("landed for `Alg.1` as an earlier text of the roadmap stated it", prompt)
+
+    def test_a_forgejo_only_worker_authors_without_github(self):
+        self.w.gh = Forge([pull()], url="https://forge.invalid/org/lib")
+        self.w.gh.direct_source = True
+        gh = SimpleNamespace(repo="TauCetiProject/TauCeti", target_marker_prs=Mock(side_effect=GitHubError("401")))
+        with (
+            patch.dict(os.environ, {"TAUCETI_ROADMAP_TARGETS_GITHUB": "1"}),
+            patch.object(work, "GitHubMarkerReads", side_effect=lambda: t.GitHubMarkerReads(gh)),
+        ):
+            self.author()
+            self.claims.begin_target_work.assert_called_once_with("Alg", "Alg.2")
+            # The records say Alg.1 landed on GitHub, which cannot be asked.
+            (self.tmp / gs.LANDINGS_FILE).unlink()
+            self.w.gh.recent = []
+            self.assess(("confirms", ["10"], R3))
+            with self.assertRaises(NoEligibleTarget):
+                self.author()
+        gh.target_marker_prs.assert_called()
 
     def test_the_librarys_history_is_not_read_without_an_assessment_to_place(self):
         self.assess(("not-assessed", [], R3))

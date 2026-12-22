@@ -4494,7 +4494,8 @@ def assign_target(
     `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates).
     `listed` is the list already read from `path`. A list whose items carry fingerprints takes their
     state from the records about them (goal_view), read from the state directory's roadmap checkout,
-    which the caller has fetched; any other list from its own marks and its pull requests' markers.
+    fetched here unless the caller, giving `listed`, has fetched it; any other list from its own marks
+    and its pull requests' markers.
 
     A round tries at most MAX_TARGET_TRIES candidates, so one that runs out of tries with candidates
     left leaves the next untried one (TARGET_SCAN) for the next round to start at, and a round that
@@ -4506,13 +4507,19 @@ def assign_target(
     from .goal_state import fingerprinted
     from .worker_sources import current
 
-    listed = load_targets(path) if listed is None else listed
-    view = goal_view(w, listed, w.cfg.state / "refs" / "roadmap", current()) if fingerprinted(listed) else None
+    given = listed is not None
+    listed = listed if given else load_targets(path)
+    view = None
+    if fingerprinted(listed):
+        roadmap = w.cfg.state / "refs" / "roadmap"
+        if not given and not fetch_ref(ROADMAP, roadmap):
+            raise Die(f"fetch {ROADMAP} failed")
+        view = goal_view(w, listed, roadmap, current())
     claims = getattr(w, "claims", None)
     seen = (w.gh, *getattr(w, "target_sources", ()))
     sources = [_target_reads(source) for source in seen]
     if all(getattr(source, "direct_source", False) for source in seen) and github_history_enabled():
-        sources.append(GitHubMarkerReads(strict=view is not None))
+        sources.append(GitHubMarkerReads())
     try:
         if view is not None:
             view.observe(sources)
@@ -4742,16 +4749,11 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
         within = None
         if umbrella is not None:
             within = umbrella.current or frozenset(m.area for m in umbrella_members_now(w, umbrella))
-        if goal_name is None:
-            from .goal_state import fingerprinted
-
-            listed = load_targets(targets_path)
-            if fingerprinted(listed):  # its state is computed from the checkout the agent is given
-                if not fetch_ref(ROADMAP, refs / "roadmap"):
-                    raise Die(f"fetch {ROADMAP} failed")
-                fetched = True
         try:
             live, item = assign_target(w, targets_path, only, skip, within, listed)
+            from .goal_state import fingerprinted
+
+            fetched = fetched or fingerprinted(live)
         except (NoEligibleTarget, TargetsPassedOver) as nothing:
             if goal_name is None and roadmap_targets_fallback():
                 why = str(nothing).removeprefix("roadmap: ")

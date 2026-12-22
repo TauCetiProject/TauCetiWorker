@@ -37,7 +37,7 @@ tauceti work --loop --goal PadicSimpson
 - Each roadmap round reads the file from the roadmap checkout it gives the agent,
   after refreshing that checkout, and does not refresh it again that round. The
   item is then chosen, claimed and assigned exactly as from `--roadmap-targets`.
-- A file that is missing, unreadable, malformed or without the
+- A file that is missing, unreadable, malformed or without a
   `<!-- tauceti-targets:v1 -->` marker stops the round with a message naming it.
   It never counts as a goal with nothing eligible.
 - When the goal has no eligible item (the `no-eligible-target` outcome below),
@@ -203,14 +203,15 @@ An item whose section is done unlocks what needs it; nothing else does.
 | --- | --- |
 | its roadmap is archived | done |
 | a confirmed credit; or an assessment confirms a landing or credit, at a library revision that holds it | done, a `held:` item included |
-| a landed complete marker that nothing has confirmed, one recording no fingerprint included | in flight: not handed out, and what needs it waits (`landed: awaiting review or assessment`) |
+| a landed complete marker | [done](#landings), unless a record says otherwise |
 | a live credit | in flight (`credit: awaiting confirmation`) |
 | an open pull request, complete or partial | in flight |
 | a credit chain that cannot be read | in flight until it is repaired (`credit: record unreadable, held until repaired`) |
 | an assessment finds the section incomplete, and nothing landed since | open again (`assessed: what landed does not complete it`), and what needs it waits |
 | an assessment rejects a piece of evidence | as the remaining evidence leaves it |
 | evidence for an earlier text, by a change classified `editorial` | as if it were for the current text |
-| evidence only for an earlier text, by any other change | open (`landed for an earlier text of the section`) |
+| evidence only for an earlier text, by a `strengthened` change | open (`landed for an earlier text of the section`) |
+| a confirmed landing in a repository the round did not read | in flight (`landed, as far as is known: the repository it landed in was not read`) |
 | only partial landings, landings a `partial:` clause names, expired or withdrawn credits, or nothing | open |
 
 - **Saved marks.** In this format the file's own marks still count. `[x]` makes an
@@ -219,6 +220,18 @@ An item whose section is done unlocks what needs it; nothing else does.
   made for, so either verdict ends it, and evidence that still stands completes the
   item without it. `[~]`, with `held:` or without, keeps an open item from being
   handed out.
+- <a id="landings"></a>**Landings.** A verified complete
+  landing makes its item done and unlocks what needs it, whichever text of the section
+  its marker records and whether or not it records one, with nothing confirming it. What
+  ends that:
+  - an assessment that rejects it or finds the section incomplete, of the section's
+    current text or of the text the marker records. A landing after an `incomplete`
+    verdict holds its item until it is assessed;
+  - a `strengthened` change leading to the current text, unless the marker records a
+    text from after the change.
+
+  A `held:` item is done only by a landing that records its current text, or one
+  carried to it by `editorial` changes.
 - **A reopened item** is assigned although a pull request landed for it, and the
   prompt says so and points to the assessment.
 - **An item this worker's account already credited** under the same fingerprint is
@@ -234,13 +247,18 @@ An item whose section is done unlocks what needs it; nothing else does.
   on still say the same thing (the audit queue does, given a statements export), and
   which reviewer compared a landing with its section. A whole-roadmap `[[roadmap]]`
   classification does not name its sections, so evidence from before such a change
-  counts as for an earlier text; the log says how many there are.
+  counts as for an earlier text the records do not classify; the log says how many there are.
 
 Records that cannot be read never stand for none. A credit store, a pull request
 listing, a queue proof, the content history, or an `ASSESSMENTS.md` or
 classification file that is unavailable or malformed ends the round as
-`no-progress`, naming it, and so does an unreadable GitHub history in a round that
-discovers only Forgejo (`TAUCETI_ROADMAP_TARGETS_GITHUB=0` does without it). A
+`no-progress`, naming it. The GitHub history that a round discovering only Forgejo
+also reads is not required: when it cannot be read the round goes on, and says so in
+its log. The landings kept from it in earlier rounds still count. An item is not handed
+out when an assessment confirms a landing the round could not see (with
+`TAUCETI_ROADMAP_TARGETS_GITHUB=0` too) or when GitHub lists a landing whose queue
+proof cannot be read, and what needs such an item waits. Any other GitHub landing is
+then unknown to the round, as on a list without fingerprints. A
 credit chain that cannot be read holds only its own item; when the round then finds
 nothing eligible and such a chain holds an item in its scope, or a prerequisite such
 an item still needs in any area, it ends as `no-progress` naming the chain and its
@@ -249,12 +267,13 @@ ordinary round.
 
 Each round reads one open and one landed listing per forge, a queue proof for each
 listed landing that is evidence for one of the list's sections and was not proven
-before, and one search per candidate tried. Since a landing alone unlocks nothing, no
-prerequisite is searched for unless an assessment confirms a landing that no listing
-showed (at most 40 such searches a round, each repeated after a day). Verified
-landings are kept in `goal-landings.json` in the worker's state directory for seven
-days after they were last seen, and count only in a round that reads the repository
-that showed them.
+before, one search per candidate tried, and at most 40 searches for older landings:
+first of items whose kept landing is a week old, then of those whose confirming
+assessment cites a landing not seen yet, then of any other unfinished
+prerequisite of an open item, the least recently searched first and none twice a day.
+Verified landings are kept in `goal-landings.json` in the worker's state directory;
+one not seen for seven days is searched for again and dropped if it is not found, and
+each counts only in a round that reads the repository that showed it.
 
 ## Selection
 

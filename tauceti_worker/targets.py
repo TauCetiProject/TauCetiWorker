@@ -346,6 +346,7 @@ STATE_NOTES = {
     "landed": "landed: awaiting review or assessment",
     "reopened": "assessed: what landed does not complete it",
     "earlier-text": "landed for an earlier text of the section",
+    "unseen": "landed, as far as is known: the repository it landed in was not read",
 }
 
 
@@ -627,14 +628,13 @@ class GitHubMarkerReads:
     list carried over from GitHub). One listing (`GitHub.target_marker_prs`) serves the open and
     merged sides. While that listing is full, and so may not reach back far enough, each candidate
     it does not settle gets one search of its own, in any state. A failed read is logged and counts
-    as no pull requests, which leaves the list's own marks; under `strict` it raises
-    SourceUnavailable, for a list whose state comes from evidence (goal_state.py)."""
+    as no pull requests, which leaves the list's own marks; `unreadable` then says so."""
 
-    def __init__(self, gh=None, *, strict: bool = False):
+    def __init__(self, gh=None):
         from .github import GitHub
 
         self.gh = gh if gh is not None else GitHub()
-        self.strict = strict
+        self.unreadable = False
         self._rows: list[dict] | None = None
         self._items: dict[str, list[dict]] = {}
 
@@ -652,8 +652,7 @@ class GitHubMarkerReads:
             with shared_github_environment():
                 return fetch()
         except (GitHubError, GitHubUnavailable, SourceUnavailable, OSError, ValueError) as e:
-            if self.strict:
-                raise SourceUnavailable(f"GitHub pull requests are unreadable: {e}") from None
+            self.unreadable = True
             log(f"target list: GitHub pull requests unreadable ({e}); using the list's own marks for them")
             return []
 
