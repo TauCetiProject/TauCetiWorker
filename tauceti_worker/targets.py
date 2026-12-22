@@ -82,6 +82,7 @@ class TargetItem:
     held: bool = False  # a `held:` clause: the list's author keeps the item from being assigned
     credit: str | None = None  # the state of a credit for its section and fingerprint (credits.py)
     credit_problem: str = ""  # why a `malformed` chain cannot be read
+    archived: bool = False  # `[x]` with an `archived` clause: its roadmap is under `Completed/`
 
 
 @dataclass(frozen=True)
@@ -131,7 +132,9 @@ def _parse_item(line: str, area: str) -> TargetItem | None:
                         return None
     fp = next((v for k, v in _clauses(meta) if k == "fp" and _FP_RE.fullmatch(v)), None)
     held = any(k == "held" for k, _ in _clauses(meta))
-    return TargetItem(area, slug.group(1).strip(), _STATUS[m.group(1)], text, needs, tuple(meta), fp, held=held)
+    status = _STATUS[m.group(1)]
+    archived = status == "done" and any(k == "archived" for k, _ in _clauses(meta))
+    return TargetItem(area, slug.group(1).strip(), status, text, needs, tuple(meta), fp, held=held, archived=archived)
 
 
 def _clauses(meta: Iterable[str]) -> Iterable[tuple[str, str]]:
