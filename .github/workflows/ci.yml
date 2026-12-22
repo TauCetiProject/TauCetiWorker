@@ -298,6 +298,8 @@ jobs:
             git init -q /tmp/git-smoke
             git -C /tmp/git-smoke commit --allow-empty -m smoke >/dev/null
             test "$(git -C /tmp/git-smoke log -1 --format=%ae)" = "tauceti-worker@users.noreply.github.com"
+            claude_version="$(claude --version | cut -d" " -f1)"
+            test "$(printf "%s\n" 2.1.354 "$claude_version" | sort -V | head -1)" = 2.1.354
             set +e
             claude_output="$(timeout 15 claude -p "Reply with ok" --model opus --dangerously-skip-permissions 2>&1)"
             set -e
