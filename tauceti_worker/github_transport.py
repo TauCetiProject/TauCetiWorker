@@ -906,6 +906,33 @@ def publication_backoff(env=None, *, identity=None) -> float:
     return max(0.0, until - time.time())
 
 
+# `gh` commands that only read from GitHub although `proxy_readonly` cannot replay them.
+LOCAL_READS = {("pr", "checkout"), ("repo", "clone"), ("run", "download"), ("release", "download")}
+
+
+def holds_for_writes(args) -> bool:
+    """Whether a write hold (`mutation_until`) applies: anything that may write, when in doubt.
+
+    A content-creation limit holds only writes, so GraphQL mutations however supplied (an inline
+    document, `--input`, `-F query=@file`), any `gh api` call that is not a plain GET, reactions,
+    claims and opaque `gh` commands all wait. Only requests known to read go on.
+    """
+    return not proxy_readonly(args) and tuple(args[:2]) not in LOCAL_READS
+
+
+def write_hold(env) -> float:
+    """Seconds the host still holds writes for this identity (a write rejection or its probe)."""
+    identity = quota_scope(scope(env))
+    if not identity:
+        return 0.0
+    try:
+        state = json.loads((root() / "quota" / identity / "secondary.json").read_text())
+        until = max(float(state.get("mutation_until") or 0), float(state.get("probe_until") or 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0
+    return max(0.0, until - time.time())
+
+
 def mutation_slot(env):
     """Reserve one account-wide send; never hold the file lock during a request or sleep."""
     identity = quota_scope(scope(env))
@@ -1313,6 +1340,8 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
     args = argv[1:]
     readonly = proxy_readonly(args)
     paced = content_write(args)
+    # Paced writes wait in `mutation_slot`; every other request that may write waits here.
+    held = not paced and holds_for_writes(args)
     if not readonly:
         invalidate(args)
     if effective.get("TAUCETI_REAL_GH"):
@@ -1378,6 +1407,8 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
     reserved = None
     while True:
         cooling = cooldown(effective)
+        if held:
+            cooling = max(cooling, write_hold(effective))
         if cooling and not quota_probe:
             if not wait or time.monotonic() - started + cooling > ceiling:
                 record_block("secondary", time.time() + cooling, scope(effective))
@@ -1387,6 +1418,8 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
                 blocked.github_before_request = True
                 return blocked
             time.sleep(cooling)
+            # A peer may have extended the hold meanwhile.
+            continue
         budget_now = observed_budget(effective)
         exhausted = [(b, budget_now[b]) for b in dict.fromkeys((resource, *buckets)) if budget_now.get(b, (1,))[0] == 0]
         known = max(exhausted, key=lambda item: item[1][1])[1] if exhausted and not quota_probe else None
@@ -1916,10 +1949,23 @@ def proxy_readonly(args):
     if len(args) > 1 and args[0] == "search" and args[1] in ("code", "commits", "issues", "prs", "repos"):
         return True
     if args[:1] == ["api"]:
+        # A body from a file or stdin, or a field in an attached or combined form, is not inspected
+        # here, so it counts as a write. gh accepts `--input=f`, `--raw-field=k=v`, `-fk=v`, `-ifk=v`.
+        if any(
+            a == "--input" or a not in ("-f", "-F") and re.match(r"--(?:field|raw-field|input)=|-[A-Za-z]*[fF]", a)
+            for a in args
+        ):
+            return False
         if "graphql" in args:
-            document = next((a[6:] for a in args if a.startswith("query=")), None)
-            if document is None:
+            # Only a document given as a separate `-f`/`-F`/`--field`/`--raw-field` value is read.
+            documents = [
+                b[6:]
+                for a, b in zip(args, args[1:], strict=False)
+                if a in ("-f", "-F", "--field", "--raw-field") and b.startswith("query=")
+            ]
+            if len(documents) != 1:
                 return False
+            document = documents[0]
             # Literal search text and variable values can contain "mutation".
             # Only operation declarations in the explicit document determine
             # whether an exhausted request is safe to retry as a read.
@@ -1936,18 +1982,18 @@ def proxy_readonly(args):
                 elif token == "mutation" and depth == 0:
                     return False
             return depth == 0
-        method = next((args[i + 1].upper() for i, a in enumerate(args[:-1]) if a in ("-X", "--method")), None)
-        method = next((a.split("=", 1)[1].upper() for a in args if a.startswith("--method=")), method)
-        if method is not None:
-            return method in ("GET", "HEAD", "OPTIONS")
-        if any(a in ("-f", "-F", "--field", "--raw-field", "--input") for a in args):
-            return False
+        # gh uses the last method given, in any form: `-X POST`, `--method=POST`, `-XPOST`, `-X=POST`, `-iXPOST`.
+        methods = []
         for i, a in enumerate(args):
-            if a in ("-X", "--method") and (i + 1 >= len(args) or args[i + 1].upper() != "GET"):
-                return False
-            if a.startswith("--method=") and a.split("=", 1)[1].upper() != "GET":
-                return False
-        return True
+            if a in ("-X", "--method"):
+                methods.append(args[i + 1] if i + 1 < len(args) else "")
+            elif a.startswith("--method="):
+                methods.append(a.split("=", 1)[1])
+            elif match := re.fullmatch(r"-[A-Za-z]*X=?(.*)", a):
+                methods.append(match[1])
+        if methods:
+            return methods[-1].upper() in ("GET", "HEAD", "OPTIONS")
+        return not any(a in ("-f", "-F", "--field", "--raw-field") for a in args)
     return len(args) > 1 and args[1] in ("list", "view", "status", "checks", "diff", "search")
 
 

@@ -142,6 +142,54 @@ assert not tr.content_throttle(
 )
 
 
+REPLY = 'query=mutation{addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:"t",body:"hi"}){comment{id}}}'
+# Anything that may write is held during a write hold, whatever form its arguments take.
+for args in (
+    ["api", "graphql", "-f", REPLY],
+    ["api", "graphql", "--raw-field=" + REPLY],
+    ["api", "graphql", "-F", "query=@reply.graphql"],
+    ["api", "graphql", "--input", "reply.json"],
+    ["api", "graphql", "-f", 'query=mutation{addDiscussionComment(input:{discussionId:"d",body:"hi"}){comment{id}}}'],
+    ["api", "repos/org/repo/issues/7/comments", "--raw-field=body=hi"],
+    ["api", "repos/org/repo/issues/7/comments", "-fbody=hi"],
+    ["api", "-XPOST", "repos/org/repo/issues/7/comments"],
+    ["api", "repos/org/repo/issues/comments/7/reactions", "-f", "content=eyes"],
+    ["api", "-X", "PUT", "repos/org/repo/pulls/7/merge"],
+    ["api", "repos/org/repo/pulls", "--input", "pr.json"],
+    ["pr", "merge", "7"],
+    ["api", "-X=POST", "repos/org/repo/issues/7/comments"],
+    ["api", "-iXPOST", "repos/org/repo/issues/7/comments"],
+    ["api", "-X", "GET", "-X", "POST", "repos/org/repo/issues/7/comments"],
+    ["api", "repos/org/repo/issues/7/comments", "-ifbody=hi"],
+    ["api", "repos/org/repo/issues/7/comments", "-iF", "body=hi"],
+    ["api", "graphql", "--template", "query={viewer{login}}", "--input=-"],
+    ["api", "graphql", "-f", "query={viewer{login}}", "-f", "query=mutation{x}"],
+):
+    assert tr.holds_for_writes(args), args
+for args in (
+    ["api", "repos/org/repo"],
+    ["api", "-X", "GET", "repos/org/repo/issues", "-f", "state=open"],
+    ["api", "-XGET", "repos/org/repo/issues"],
+    ["api", "graphql", "-f", "query={viewer{login}}"],
+    ["pr", "view", "7"],
+    ["pr", "checkout", "7"],
+    ["api", "-X", "POST", "-X", "GET", "repos/org/repo/issues"],
+    ["api", "-X=GET", "repos/org/repo/issues"],
+):
+    assert not tr.holds_for_writes(args), args
+
+# A held write rereads the hold after sleeping: a peer may have extended it meanwhile.
+with (
+    tempfile.TemporaryDirectory() as tmp,
+    patch.dict(os.environ, {"GH_TOKEN": "test", "TAUCETI_GITHUB_SHARED_DIR": tmp}),
+    patch.object(tr, "write_hold", side_effect=[5.0, 5.0, 0.0]) as hold,
+    patch.object(tr.time, "sleep") as slept,
+    patch.object(tr.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as sent,
+):
+    assert tr.execute(["gh", "pr", "edit", "7", "--add-label", "x"], wait=True).returncode == 0
+    assert hold.call_count == 3 and slept.call_count == 2 and sent.call_count == 1
+
+
 def secondary_403(endpoint, message):
     body = json.dumps({"message": message, "documentation_url": "https://docs.github.com"})
     trace = (
@@ -180,6 +228,21 @@ for message, content in (
             with patch.dict(os.environ, {"TAUCETI_GH_PROXY_WAIT": "0"}):
                 write = tr.execute(["gh", "api", endpoint, "-f", "body=again"])
             assert write.returncode and sent.call_count == (1 if content else 0)
+            # Writes the pacer does not recognise as publications wait out the hold too.
+            for unpaced in (
+                ["api", "graphql", "-f", REPLY],
+                ["api", "graphql", "--input", "reply.json"],
+                ["api", "-X", "POST", "repos/org/repo/issues/comments/7/reactions", "-f", "content=eyes"],
+                ["pr", "edit", "7", "--add-label", "x"],
+            ):
+                assert not tr.content_write(unpaced)
+                blocked = tr.execute(["gh", *unpaced])
+                assert blocked.returncode and blocked.github_before_request
+            assert sent.call_count == (1 if content else 0)
+            if content:
+                assert tr.execute(["gh", "pr", "checkout", "7"]).returncode == 0
+                assert tr.execute(["gh", "api", "graphql", "-f", "query={viewer{login}}"]).returncode == 0
+                assert sent.call_count == 3
 
 # A read that meets the content wording still holds every request, as before.
 with (
