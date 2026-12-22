@@ -192,6 +192,22 @@ with (
     with patch.object(tr.subprocess, "run", return_value=rejected):
         assert tr.execute(["gh", "api", "repos/org/repo"]).returncode
     assert tr.cooldown() > 0
+
+# So does a write command whose own GraphQL lookup meets it (gh pr comment reads the PR first),
+# while a rejected GraphQL mutation holds only writes.
+for document, content in (
+    ('query{repository(owner:"org",name:"repo"){id}}', False),
+    ('mutation{addComment(input:{subjectId:"id",body:"hi"}){clientMutationId}}', True),
+):
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch.dict(os.environ, {"GH_TOKEN": "test", "TAUCETI_GITHUB_SHARED_DIR": tmp, "TAUCETI_GH_PROXY_WAIT": "0"}),
+    ):
+        rejected = secondary_403("graphql", message)
+        rejected.stderr = rejected.stderr.replace("< HTTP", json.dumps({"query": document}) + "\n< HTTP")
+        with patch.object(tr.subprocess, "run", return_value=rejected):
+            assert tr.execute(["gh", "pr", "comment", "7", "--body", "hello"]).returncode
+        assert (tr.cooldown() == 0) == content
 with patch.dict(os.environ, {"XDG_STATE_HOME": "/tmp/user-state"}):
     os.environ.pop("TAUCETI_GITHUB_SHARED_DIR", None)
     assert tr.root() == Path("/tmp/user-state/tauceti/github-shared")

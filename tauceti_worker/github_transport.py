@@ -1548,7 +1548,9 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
             )
         )
         # GitHub's content-creation limit refuses only writes, so hold only writes: reads, claims and
-        # another identity's publications keep working. A rejected read still holds everything.
+        # another identity's publications keep working. A rejected read (also one inside a write
+        # command, such as `gh pr comment`'s lookup) or an unknown GraphQL operation holds everything.
+        refused = [r for r in records if r.get("status") == 403]
         content_only = (
             any(r.get("status") == 422 for r in records)
             and content_throttle(p.stdout)
@@ -1556,7 +1558,12 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
                 secondary
                 and not readonly
                 and not creation_cap
-                and any(r.get("status") == 403 for r in records)
+                and refused
+                and all(
+                    r.get("method") not in (None, "GET", "HEAD", "OPTIONS")
+                    and (r.get("endpoint") != "/graphql" or r.get("graphql_operation") == "mutation")
+                    for r in refused
+                )
                 and secondary_type(text) == "secondary:content"
             )
         )
