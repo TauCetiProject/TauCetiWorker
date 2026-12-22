@@ -289,7 +289,7 @@ Judgment protocol 8: every inspection is Anthropic Messages API requests that th
 makes itself, with the whole bundle inline, no tools and a JSON schema for the answer.
 `claude-haiku-5-5` (`TRIAGE_MODEL`) judges first, and its pass passes. A Haiku finding, or an
 answer that cannot be read, does not bind by itself: the same request goes once to
-`claude-sonnet-5-5` (`ESCALATION_MODEL`), whose judgment binds (a finding holds for human
+`claude-sonnet-5-6` (`ESCALATION_MODEL`), whose judgment binds (a finding holds for human
 review; a pass passes). A range whose Haiku concern is still awaiting Sonnet (the Sonnet
 request failed, or the range was split) is retried with Sonnet only, never with Haiku again,
 and both judgments are kept: `request.json`/`response.json` for Haiku,
