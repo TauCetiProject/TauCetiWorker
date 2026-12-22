@@ -1164,6 +1164,7 @@ def main(argv: list[str] | None = None) -> int:
                     "roadmap_targets_fallback": 1,
                     "goal": 1,
                     "targets_inspect": 1,
+                    "targets_format": 2,
                     "self_tested": 1,
                     "source_selection": 1,
                     "prefer_forge": 1,

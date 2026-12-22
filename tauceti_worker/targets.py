@@ -38,7 +38,8 @@ from urllib.parse import urlsplit
 from .config import Die, NoEligibleTarget, NoProgress, SourceUnavailable, log
 from .survey import TARGET_MARKER_RE
 
-MARKER_RE = re.compile(r"<!--\s*tauceti-targets:v1\s*-->")
+MARKER_RE = re.compile(r"<!--\s*tauceti-targets:v([^\s>]+)\s*-->")
+VERSIONS = ("1", "2")
 MARKER_TAG = "tauceti-target:v1"
 MERGED_SEARCH = f'"{MARKER_TAG}" in:body'
 MERGED_LIMIT = 200
@@ -91,6 +92,7 @@ class TargetItem:
 class Targets:
     preamble: str
     areas: dict[str, list[TargetItem]]  # areas and their items in file order
+    version: int = 1  # the format its marker names; 2 saves no completion
 
     def items(self) -> Iterable[TargetItem]:
         return (it for items in self.areas.values() for it in items)
@@ -149,10 +151,20 @@ def parse_targets(text: str) -> Targets:
     """Parse and validate a target list before any task can be selected.
 
     IDs are unique across areas; unknown prerequisites and dependency cycles are errors rather
-    than permission to author work whose prerequisites cannot be established.
+    than permission to author work whose prerequisites cannot be established. A format this worker
+    does not know is an error too, since what its marks mean is unknown.
     """
-    if not MARKER_RE.search(text):
-        raise Die("the file lacks the `<!-- tauceti-targets:v1 -->` marker, so it is not a target list")
+    versions = set(MARKER_RE.findall(text))
+    if not versions:
+        raise Die("the file lacks the `<!-- tauceti-targets:v1 -->` marker (or `v2`), so it is not a target list")
+    if len(versions) > 1:
+        raise Die(f"target list: markers of several formats: {', '.join('v' + v for v in sorted(versions))}")
+    (version,) = versions
+    if version not in VERSIONS:
+        raise Die(
+            f"target list: format v{version} is not one this worker reads ({', '.join('v' + v for v in VERSIONS)}); "
+            "update the worker"
+        )
     preamble: list[str] = []
     areas: dict[str, list[TargetItem]] = {}
     area = None
@@ -177,9 +189,11 @@ def parse_targets(text: str) -> Targets:
     rule = _FP_RULE_RE.search(text)
     if rule:
         areas = {a: [replace(it, fp_rule=int(rule.group(1))) for it in items] for a, items in areas.items()}
-    targets = Targets("\n".join(preamble).strip(), areas)
+    targets = Targets("\n".join(preamble).strip(), areas, int(version))
     if bad:
         raise Die(f"target list: {len(bad)} malformed item line(s), first at line {bad[0]}")
+    if targets.version == 2:
+        _check_unsaved(targets)
     by_slug = {}
     for item in targets.items():
         if not _VALID_SLUG_RE.fullmatch(item.slug) or ".." in item.slug or item.slug.endswith((".", ".lock")):
@@ -206,6 +220,26 @@ def parse_targets(text: str) -> Targets:
     if cyclic:
         raise Die(f"target list: dependency cycle blocks: {', '.join(cyclic)}")
     return targets
+
+
+def _check_unsaved(targets: Targets) -> None:
+    """Refuse a v2 list that saves completion or leaves a section without the fingerprint its evidence
+    is matched by."""
+    for item in targets.items():
+        clauses = {key for key, _ in _clauses(item.meta)}
+        if item.fp is None or item.fp_rule is None:
+            why = "has no `fp:` clause, or the file no `fingerprint-rule` line"
+        elif item.status == "done" and not item.archived:
+            why = "is `[x]` without an `archived:` clause"
+        elif item.status == "inflight" and not item.held:
+            why = "is `[~]` without a `held:` clause"
+        elif item.status == "open" and clauses & {"held", "archived"}:
+            why = "is `[ ]` with a `held:` or `archived:` clause"
+        elif "partial" in clauses:
+            why = "has a `partial:` clause"
+        else:
+            continue
+        raise Die(f"target list: {item.slug} {why}, which format v2 does not allow")
 
 
 def load_targets(path: Path) -> Targets:
@@ -755,6 +789,7 @@ def describe_targets(targets: Targets) -> dict:
     eligible = {it.slug for area in targets.areas for it in eligible_items(targets, area)}
     return {
         "schema": "tauceti-target-list/v1",
+        "format": targets.version,
         "preamble": targets.preamble,
         "areas": list(targets.areas),
         "items": [

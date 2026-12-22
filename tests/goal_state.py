@@ -8,6 +8,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,7 @@ from tauceti_worker import audit_queue as aq
 from tauceti_worker import credits as cr
 from tauceti_worker import goal_state as gs
 from tauceti_worker import targets as t
-from tauceti_worker.config import NoEligibleTarget, NoProgress
+from tauceti_worker.config import Die, NoEligibleTarget, NoProgress
 from tauceti_worker.github import GitHubError
 
 work = importlib.import_module("tauceti_worker.work_units")
@@ -132,6 +133,15 @@ class Fixture(unittest.TestCase):
 
 
 class Evidence(Fixture):
+    def test_a_landing_holds_its_section_until_an_assessment_confirms_it(self):
+        forge = Forge([pull()])
+        self.assertEqual(self.states(forge, listed=V2), ("inflight", "landed", []))
+        self.assess(("confirms", ["10"], R3))
+        self.assertEqual(self.states(forge, listed=V2), ("done", "", ["Alg.2"]))
+        # An audit of the library as it was before the landing says nothing about it.
+        self.assess(("confirms", ["10"], R1))
+        self.assertEqual(self.states(forge, listed=V2), ("inflight", "landed", []))
+
     def test_a_landing_completes_its_section_in_v1_until_evidence_says_otherwise(self):
         done = ("done", "", ["Alg.2"])
         for fp in (FP1, OLD, None):
@@ -150,7 +160,7 @@ class Evidence(Fixture):
             self.assess((verdict, ["10"], R3, OLD))
             self.assertEqual(self.states(Forge([pull(fp=OLD)])), ("open", "earlier-text", ["Alg.1"]))
 
-    def test_a_classified_change_carries_or_ends_what_a_landing_completes(self):
+    def test_a_classified_change_carries_or_ends_what_a_landing_completes_in_v1(self):
         done = ("done", "", ["Alg.2"])
         for kind, fp, expected in (
             ("editorial", OLD, done),
@@ -178,12 +188,13 @@ class Evidence(Fixture):
         forge = Forge([pull(10), pull(11)])
         self.assess(("rejects", ["10"], R3))
         self.assertEqual(self.states(forge), ("done", "", ["Alg.2"]))
+        self.assertEqual(self.states(forge, listed=V2), ("inflight", "landed", []))
         self.assess(("rejects", ["10", "11"], R3))
         self.assertEqual(self.states(forge), ("open", "reopened", ["Alg.1"]))
         self.assess(("rejects", ["10"], R3), ("confirms", ["11"], R3))
         self.assertEqual(self.states(forge), ("done", "", ["Alg.2"]))
 
-    def test_what_completed_nothing_before_completes_nothing(self):
+    def test_what_completed_nothing_before_completes_nothing_in_v1(self):
         for listed, row in (
             (None, pull(fp=None, partial=True)),
             (goal(clauses="; partial: #10"), pull(fp=None)),
@@ -193,6 +204,15 @@ class Evidence(Fixture):
             self.assertEqual(self.states(Forge([row]), listed=listed), ("open", "", ["Alg.1"]))
         held = goal("[~]", "; held: route choice")
         self.assertEqual(self.states(Forge([pull(fp=None)]), listed=held), ("inflight", "landed", []))
+
+    def test_an_editorial_change_carries_completion_and_a_strengthened_one_reopens(self):
+        forge = Forge([pull(fp=OLD)])
+        self.assess(("confirms", ["10"], R3, OLD))
+        self.assertEqual(self.states(forge, listed=V2), ("open", "earlier-text", ["Alg.1"]))
+        self.classify("editorial")
+        self.assertEqual(self.states(forge, listed=V2), ("done", "", ["Alg.2"]))
+        self.classify("strengthened")
+        self.assertEqual(self.states(forge, listed=V2), ("open", "earlier-text", ["Alg.1"]))
 
     def test_partial_excused_and_other_branch_landings_count_for_nothing(self):
         other = {**pull(), "baseRefName": "release"}
@@ -206,6 +226,10 @@ class Evidence(Fixture):
         held = goal("[~]", "; held: route choice")
         self.assertEqual(self.states(Forge(), listed=held), ("inflight", "", []))
         self.assertEqual(self.states(Forge([pull(fp=OLD)]), listed=held)[0], "inflight")
+        self.assertEqual(self.states(Forge([pull()]), listed=held), ("done", "", ["Alg.2"]))
+        held = V2.replace("[ ] `Alg.1`", "[~] `Alg.1`").replace("needs: none", "held: route choice; needs: none")
+        self.assertEqual(self.states(Forge([pull()]), listed=held), ("inflight", "landed", []))
+        self.assess(("confirms", ["10"], R3))
         self.assertEqual(self.states(Forge([pull()]), listed=held), ("done", "", ["Alg.2"]))
 
 
@@ -233,6 +257,83 @@ class SavedMarks(Fixture):
         self.assess(("incomplete", [], R3))
         listed = goal("[x]", "; archived: Completed/Alg")
         self.assertEqual(self.states(Forge(), listed=listed), ("done", "", ["Alg.2"]))
+
+
+def unsaved(*lines):
+    """A v2 list with these items under Alg."""
+    return "<!-- tauceti-targets:v2 -->\n<!-- fingerprint-rule: 1 -->\n\n## Alg\n" + "".join(f"- {x}\n" for x in lines)
+
+
+V2 = unsaved(f"[ ] `Alg.1` — first (fp: {FP1}; needs: none)", f"[ ] `Alg.2` — second (fp: {FP2}; needs: Alg.1)")
+
+
+def v1_reader(text, merged):
+    """The parts of the reader before format v2 that decide what a merged marker does: refuse a file
+    without the v1 marker; else a `[x]` or a merged complete marker on the base makes an item done,
+    and an open item whose needs are all done is offered."""
+    if not re.search(r"<!--\s*tauceti-targets:v1\s*-->", text):
+        raise ValueError("the file lacks the `<!-- tauceti-targets:v1 -->` marker, so it is not a target list")
+    items = re.findall(r"^- \[([ x~])\] `([^`]+)`.*needs: ([^);]+)", text, re.M)
+    done = {slug for mark, slug, _ in items if mark == "x"}
+    for row in merged:
+        for data in map(json.loads, re.findall(r"<!--tauceti-target:v1 (\{.*?\})-->", row["body"])):
+            if data.get("partial") is not True and row["state"] == "MERGED" and row["baseRefName"] == "main":
+                done.add(data["id"])
+    offered = [s for m, s, needs in items if m == " " and s not in done and (needs == "none" or needs in done)]
+    return done, offered
+
+
+class FormatV2(Fixture):
+    """`tauceti-targets:v2`: a list that saves no completion."""
+
+    def test_two_generations_read_a_rejected_landing_and_its_dependant(self):
+        landing = pull()
+        self.assess(("rejects", ["10"], R3))
+        # The old reader takes the merged marker for completion and hands out the dependant.
+        self.assertEqual(v1_reader(goal(), [landing]), ({"Alg.1"}, ["Alg.2"]))
+        with self.assertRaisesRegex(ValueError, "is not a target list"):
+            v1_reader(V2, [landing])
+        for listed in (goal(), V2):
+            self.assertEqual(self.states(Forge([landing]), listed=listed), ("open", "reopened", ["Alg.1"]))
+        # An old marker without a basis, which the old reader also takes for completion.
+        self.assess()
+        old = pull(fp=None)
+        self.assertEqual(v1_reader(goal(), [old])[1], ["Alg.2"])
+        self.assertEqual(self.states(Forge([old]), listed=V2), ("inflight", "landed", []))
+
+    def test_state_comes_from_evidence_alone(self):
+        self.assertEqual(t.parse_targets(V2).version, 2)
+        self.assertEqual(t.parse_targets(goal()).version, 1)
+        self.assertEqual(self.states(Forge(), listed=V2), ("open", "", ["Alg.1"]))
+        self.assess(("confirms", ["10"], R3))
+        self.assertEqual(self.states(Forge([pull()]), listed=V2), ("done", "", ["Alg.2"]))
+        archived = V2.replace("[ ] `Alg.1`", "[x] `Alg.1`").replace(
+            "needs: none", "archived: Completed/Alg; needs: none"
+        )
+        self.assertEqual(self.states(Forge(), listed=archived), ("done", "", ["Alg.2"]))
+
+    def test_saved_completion_and_missing_fingerprints_are_refused(self):
+        fp = f"fp: {FP1}"
+        for line, why in (
+            (f"[x] `Alg.1` — a ({fp})", "without an `archived:` clause"),
+            (f"[~] `Alg.1` — a ({fp})", "without a `held:` clause"),
+            (f"[ ] `Alg.1` — a ({fp}; held: route)", "with a `held:` or `archived:` clause"),
+            (f"[ ] `Alg.1` — a ({fp}; partial: #17)", "has a `partial:` clause"),
+            ("[ ] `Alg.1` — a (needs: none)", "has no `fp:` clause"),
+        ):
+            with self.subTest(line=line), self.assertRaisesRegex(Die, f"Alg.1 .*{why}"):
+                t.parse_targets(unsaved(line))
+        with self.assertRaisesRegex(Die, "no `fingerprint-rule` line"):
+            t.parse_targets(V2.replace("<!-- fingerprint-rule: 1 -->\n", ""))
+        t.parse_targets(
+            unsaved(f"[~] `Alg.1` — a ({fp}; held: route)", f"[x] `Alg.2` — b ({fp}; archived: Completed/Alg)")
+        )
+
+    def test_an_unknown_or_ambiguous_format_is_refused(self):
+        with self.assertRaisesRegex(Die, r"format v3 is not one this worker reads \(v1, v2\); update the worker"):
+            t.parse_targets(V2.replace("targets:v2", "targets:v3"))
+        with self.assertRaisesRegex(Die, "several formats: v1, v2"):
+            t.parse_targets("<!-- tauceti-targets:v1 -->\n" + V2)
 
 
 class Sources(Fixture):
@@ -291,6 +392,12 @@ class Sources(Fixture):
         again = Forge()
         self.states(again, memory=memory, now=week + gs.REVALIDATE_S + 60)
         self.assertEqual(again.reads, ["open", "recent"])
+        # In a v2 list a landing alone unlocks nothing, so only the item about to be assigned is searched.
+        forge = Forge(older=[pull()])
+        view = self.view(forge, listed=V2)
+        self.assertEqual(forge.reads, ["open", "recent"])
+        self.assertIn("is inflight by marker:10", view.settle(view.targets().find("Alg.1")))
+        self.assertEqual(forge.reads, ["open", "recent", "search Alg.1"])
 
     def github(self, *failing, rows=(), proves=()):
         """The GitHub history of a round that discovers only Forgejo, whose named reads fail."""
@@ -311,7 +418,7 @@ class Sources(Fixture):
         native = Forge(url="https://forge.invalid/org/lib")
         opened, unseen = ("open", "", ["Alg.1"]), ("inflight", "unseen", [])
         self.assertEqual(self.states(native, self.github("listing")), opened)
-        for listed in (None, goal()):
+        for listed in (None, V2):
             self.assess(("confirms", ["10"], R3))
             self.assertEqual(self.states(native, self.github("listing"), listed=listed), unseen)
             # A GitHub history that is read and does not show the landing is another matter.

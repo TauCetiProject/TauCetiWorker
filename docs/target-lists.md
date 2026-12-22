@@ -38,7 +38,7 @@ tauceti work --loop --goal PadicSimpson
   after refreshing that checkout, and does not refresh it again that round. The
   item is then chosen, claimed and assigned exactly as from `--roadmap-targets`.
 - A file that is missing, unreadable, malformed or without a
-  `<!-- tauceti-targets:v1 -->` marker stops the round with a message naming it.
+  [target-list marker](#the-file) this worker reads stops the round with a message naming it.
   It never counts as a goal with nothing eligible.
 - When the goal has no eligible item (the `no-eligible-target` outcome below),
   the round instead authors as under `--roadmap-only AREA`, in one area drawn at
@@ -99,8 +99,10 @@ first `## ` heading is shown to the agent with the items of its area.
 - [ ] `second-moment-route` — nothing under this heading is a target
 ```
 
-- The `<!-- tauceti-targets:v1 -->` marker is required. A file without it is not
-  a target list, and the worker stops rather than author against it.
+- The `<!-- tauceti-targets:v1 -->` marker, or `v2` for [the format without saved
+  completion](#format-v2), is required. A file without one is not a target list, and
+  the worker stops rather than author against it, as it does at a marker of a version
+  it does not read or at markers of two versions.
 - A `## ` heading that is a roadmap directory name (letters, digits, `-`, `_`)
   opens that area. Under any other `## ` heading nothing is a target.
 - An item is `- [ ]` (open), `- [~]` (in flight) or `- [x]` (done), then the
@@ -126,6 +128,23 @@ first `## ` heading is shown to the agent with the items of its area.
 
 The file is read at the start of each roadmap round, so an edit takes effect on
 the next round. The worker never writes to it.
+
+### Format v2
+
+A file with `<!-- tauceti-targets:v2 -->` in place of the `v1` line saves no
+completion. It is read as above, with these differences:
+
+- the `fingerprint-rule` line and an `fp:` clause on every item are required;
+- `[~]` is used only with a `held:` clause and `[x]` only with an `archived:` clause,
+  and an item with neither is `[ ]`;
+- there is no `partial:` clause: a landing is partial when its marker says so, and one
+  whose marker wrongly says full is rejected by an assessment.
+
+A file that breaks one of these is refused, naming the item. An item's state then
+comes [from evidence alone](#sections-with-fingerprints). A worker from before this
+format refuses the file as not a target list, so it cannot take a landing that an
+assessment has since rejected for completion; from a `v1` file it would. Published
+lists are `v1` until the maintainers switch them.
 
 ## Live statuses
 
@@ -203,24 +222,25 @@ An item whose section is done unlocks what needs it; nothing else does.
 | --- | --- |
 | its roadmap is archived | done |
 | a confirmed credit; or an assessment confirms a landing or credit, at a library revision that holds it | done, a `held:` item included |
-| a landed complete marker | [done](#landings), unless a record says otherwise |
+| a landed complete marker, in a `v1` file | [done](#landings-in-a-v1-file), unless a record says otherwise |
+| a landed complete marker for the current text, or with no fingerprint, that nothing has confirmed, in a `v2` file | in flight: not handed out, and what needs it waits (`landed: awaiting review or assessment`) |
 | a live credit | in flight (`credit: awaiting confirmation`) |
 | an open pull request, complete or partial | in flight |
 | a credit chain that cannot be read | in flight until it is repaired (`credit: record unreadable, held until repaired`) |
 | an assessment finds the section incomplete, and nothing landed since | open again (`assessed: what landed does not complete it`), and what needs it waits |
 | an assessment rejects a piece of evidence | as the remaining evidence leaves it |
 | evidence for an earlier text, by a change classified `editorial` | as if it were for the current text |
-| evidence only for an earlier text, by a `strengthened` change | open (`landed for an earlier text of the section`) |
+| evidence only for an earlier text, by a `strengthened` change or, in a `v2` file, by any the records do not classify | open (`landed for an earlier text of the section`) |
 | a confirmed landing in a repository the round did not read | in flight (`landed, as far as is known: the repository it landed in was not read`) |
 | only partial landings, landings a `partial:` clause names, expired or withdrawn credits, or nothing | open |
 
-- **Saved marks.** In this format the file's own marks still count. `[x]` makes an
+- **Saved marks.** In a `v1` file the list's own marks still count. `[x]` makes an
   item done until an assessment of its current text finds the section incomplete or
   rejects evidence for it: a mark names neither its evidence nor the text it was
   made for, so either verdict ends it, and evidence that still stands completes the
   item without it. `[~]`, with `held:` or without, keeps an open item from being
   handed out.
-- <a id="landings"></a>**Landings.** A verified complete
+- <a id="landings-in-a-v1-file"></a>**Landings in a `v1` file.** A verified complete
   landing makes its item done and unlocks what needs it, whichever text of the section
   its marker records and whether or not it records one, with nothing confirming it. What
   ends that:
@@ -231,7 +251,8 @@ An item whose section is done unlocks what needs it; nothing else does.
     text from after the change.
 
   A `held:` item is done only by a landing that records its current text, or one
-  carried to it by `editorial` changes.
+  carried to it by `editorial` changes. In a `v2` file a landing completes nothing until
+  an assessment confirms it or it is known to have been reviewed against the section.
 - **A reopened item** is assigned although a pull request landed for it, and the
   prompt says so and points to the assessment.
 - **An item this worker's account already credited** under the same fingerprint is
@@ -269,8 +290,9 @@ Each round reads one open and one landed listing per forge, a queue proof for ea
 listed landing that is evidence for one of the list's sections and was not proven
 before, one search per candidate tried, and at most 40 searches for older landings:
 first of items whose kept landing is a week old, then of those whose confirming
-assessment cites a landing not seen yet, then of any other unfinished
+assessment cites a landing not seen yet, then, in a `v1` file, of any other unfinished
 prerequisite of an open item, the least recently searched first and none twice a day.
+In a `v2` file a landing alone unlocks nothing, so that last group is not searched.
 Verified landings are kept in `goal-landings.json` in the worker's state directory;
 one not seen for seven days is searched for again and dropped if it is not found, and
 each counts only in a round that reads the repository that showed it.
@@ -373,7 +395,8 @@ the grammar. Its counts describe the file; the worker round additionally overlay
 forge evidence. `_fleet-protocol` and the running manager advertise
 `targets_inspect: 1`, `roadmap_targets: 1`, `roadmap_targets_fallback: 1` and
 `goal: 1`; the last means the `goal` and `goal_only` worker definition keys are
-understood.
+understood. `targets_format: 2` is the newest list format the runtime reads, and the
+inspection's `format` is the file's own.
 
 ## Maintenance priority
 

@@ -336,7 +336,7 @@ class View:
 
     def _search_unseen(self, names: list[str]) -> None:
         """Search for landings the listings may have missed: those of items whose kept landing is due
-        another look, those a confirming assessment cites, and, since a landing can
+        another look, those a confirming assessment cites, and, in a v1 list, where a landing can
         complete an item by itself (`_landing_counts`), those of any other prerequisite."""
         live = self.targets()
         needed = {slug for it in live.items() if it.status == "open" for slug in it.needs}
@@ -357,8 +357,10 @@ class View:
                 continue
             elif self._cited(key) - seen:
                 rank = 1
-            else:
+            elif self.listed.version == 1:
                 rank = 2
+            else:
+                continue
             waits = any((dep := live.find(slug)) is None or dep.status != "done" for slug in item.needs)
             ranked.append(((rank, searched, waits), self.items[key]))
         ranked.sort(key=lambda pair: pair[0])
@@ -427,13 +429,15 @@ class View:
         return {r["verdict"] for r in records if (r["fp_rule"], aq.shown(r["fp"])) in carried}
 
     def _landing_counts(self, item: TargetItem, section: aq.Section, got: aq.Gathered) -> bool:
-        """Whether a landed complete marker makes the item done with nothing confirming
+        """Whether, in a v1 list, a landed complete marker makes the item done with nothing confirming
         it, as it did before there were assessments, whichever text of the section it records.
 
         Verdicts on the section's current text, or on the text the marker records, end that as they
         would for a reviewed landing; so does a change classified `strengthened` that leads to the
         current text, unless the marker records a text from after it. An item the list holds needs a
         marker for its current text: another may be for an earlier section of its slug."""
+        if self.listed.version != 1:
+            return False
         carried = self._carried(section)
         cut = any(
             c["kind"] == "strengthened" and (c["fp_rule"], c["to_fp"]) in carried
