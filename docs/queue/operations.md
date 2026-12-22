@@ -1100,6 +1100,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `pre_rebase_enabled` | `true` | `true` or `false` |
 | `pre_rebase_takeover_seconds` | `1200` | non-negative integer |
 | `pre_rebase_overlap_enabled` | `true` | `true` or `false`; pre-rebase the batch behind the next one onto the next batch's pre-rebased chain while that is prepared ([controller.md](controller.md), "Pre-rebase behind the next batch") |
+| `pre_rebase_handoff_enabled` | `true` | `true` or `false`; at the handoff, supersede a young claimed resolution of the batch behind onto the old pre-rebased tip, and seal a batch when its pre-rebase onto the head's tip becomes a task ([controller.md](controller.md), "Pre-rebase behind the next batch") |
 | `prepare_pre_rebased` | `true` | `true` or `false` |
 | `parallel_check_enabled` | `false` | `true` or `false` |
 | `early_staging_enabled` | `false` | `true` or `false` |
@@ -1502,11 +1503,17 @@ controller has that command and `gerat r-` until then.
 ### Automatic Mathlib bumps
 
 TauCeti's `update.yml` keeps one Mathlib bump PR open (`bump-mathlib/<target>`, authored by the
-review App, `tauceti-review-bot[bot]`) while Fleet `bump` rounds repair it, and retargets it once its
-target is two days old. The PR practically never goes green against a `main` that lands a batch every
-hour or two, so bumps have landed only when an admin applied `large-refactor` and commented `gerat
-r+` and `gerat emergency`. With `bump_auto_emergency` on, the controller does that itself
-(`tauceti_queue/bump_auto.py`), at a quiet hour, about every two days.
+review App, `tauceti-review-bot[bot]`) while Fleet `bump` rounds repair it. It never retargets a red
+bump: only once the bump's `build`, `bump-guard` and `scope` statuses have succeeded on its exact
+head (with no other commit status failing or pending, no PR build running, and no `self-tested`
+label) and its target is two days old does it move the same PR to a newer target. It merges `main`
+into the head, adds the pin commit and pushes the same branch, so the PR number and labels are kept
+and the branch name keeps the bump's first target; the manifest, not the branch name, names the
+target (TauCetiTools `bump_latest.py`). The `hold` label stops the retarget (not `on-hold`, which PR
+status reconciliation removes). The PR practically never goes green against a `main` that lands a
+batch every hour or two, so bumps have landed only when an admin applied `large-refactor` and
+commented `gerat r+` and `gerat emergency`. With `bump_auto_emergency` on, the controller does that
+itself (`tauceti_queue/bump_auto.py`), at a quiet hour, about every two days.
 
 It starts an attempt only when all of these hold:
 

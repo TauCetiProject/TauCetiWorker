@@ -99,6 +99,32 @@ class ParseLog(unittest.TestCase):
         self.assertEqual(findings[0]["declaration"], "TauCeti.IsQuotientCoveringMap.foo")
         self.assertEqual((findings[1]["path"], findings[1]["line_number"]), ("TauCeti/Algebra/Basic.lean", 12))
 
+    def test_the_style_lints_text_checks_are_located_in_its_own_output(self):
+        """TauCetiTools `long_lines.py` and `verso_docstrings.py` print `path:line: message`, with no `error:`."""
+        lines = [
+            "TauCeti/Algebra/Hopf/Pseudocharacter.lean:48: line has 104 characters, more than 100",
+            "TauCeti/A.lean: Copyright too short!",
+        ]
+        self.assertEqual(d.parse_log(lines), [], "not read outside the style lint's output")
+        found = d.header_style_findings(lines)
+        self.assertEqual(
+            [(f["module"], f["path"], f["linter"], f["declaration"], f.get("line_number")) for f in found],
+            [
+                (
+                    "TauCeti.Algebra.Hopf.Pseudocharacter",
+                    "TauCeti/Algebra/Hopf/Pseudocharacter.lean",
+                    "style",
+                    "line 48: line has 104 characters, more than 100",
+                    48,
+                ),
+                ("TauCeti.A", "TauCeti/A.lean", "style", "Copyright too short!", None),
+            ],
+        )
+        # Lake and Lean print lines of that shape too; the checks that print findings exit nonzero.
+        self.assertEqual(
+            [f["declaration"] for f in d.header_style_findings(lines, failed=False)], ["Copyright too short!"]
+        )
+
     def test_forbidden_source_tokens_name_the_module(self):
         # Run 47647586509 (batch 1560): the sandboxed build's `check_source_options.py` step on `pr/`.
         tail = (

@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -696,6 +698,100 @@ class Cache(unittest.TestCase):
         calls, result = build(["broken"])
         self.assertIsInstance(result, subprocess.CalledProcessError)
         self.assertEqual(len(markers()), 1)
+
+    def test_helper_compiles_with_the_real_lean_when_the_pressure_wrapper_refuses(self):
+        # ref-474: a worker's prefix is its lean-pressure overlay, whose `bin/lean` waits while host
+        # memory use is over its limit. On a host full of CI VMs it never started the 1 s helper
+        # compile, and every round's helper build timed out. The real toolchain `lean` is used.
+        import importlib.machinery
+        import importlib.util
+
+        script = Path(cache.HERE) / "scripts/tauceti-lean"
+        loader = importlib.machinery.SourceFileLoader("lean_pressure_for_helper", str(script))
+        gate = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(gate)
+        toolchain = self.root / "toolchain"
+        (toolchain / "bin").mkdir(parents=True)
+        (toolchain / "lib/lean").mkdir(parents=True)
+        (toolchain / "bin/lean").write_text('#!/bin/sh\necho "int main;" > Main.c\n')
+        (toolchain / "bin/leanc").write_text("#!/bin/sh\ncp Main.c hash\n")
+        for tool in ("lean", "leanc"):
+            (toolchain / "bin" / tool).chmod(0o755)
+        with patch.dict(os.environ, XDG_CACHE_HOME=str(self.root / "xdg")):
+            overlay = gate.overlay(toolchain / "bin/lean")  # the real wrapper's own layout
+        self.assertEqual(cache.unwrapped_lean(overlay / "bin/lean"), (toolchain / "bin/lean").resolve())
+        # The wrapper refusing to start Lean (memory over its limit) leaves a trace if it runs at all.
+        refused = self.root / "wrapper-ran"
+        future = "from __future__ import annotations\n"
+        refuse = f"import sys; open({str(refused)!r}, 'w').close(); sys.exit(2)\n"
+        wrapper = (overlay / "bin/lean").read_text().replace(future, future + refuse, 1)
+        (overlay / "bin/lean").write_text(wrapper)
+        self.assertEqual(cache.unwrapped_lean(overlay / "bin/lean"), (toolchain / "bin/lean").resolve())
+        with patch.object(cache, "lean_prefix", return_value=overlay):
+            helper = cache.native(self.root, dict(os.environ), self.pool)
+        self.assertEqual(helper.read_text(), "int main;\n")
+        self.assertFalse(refused.exists(), "the helper compile went through the lean-pressure wrapper")
+        self.assertEqual(list((self.pool / "helpers").glob("*.failed.json")), [])
+        # Another round building the same helper: the canonical store fails at once, expansion waits.
+        helper.unlink()
+        held, release = threading.Event(), threading.Event()
+
+        def other_round():
+            with cache.locked(self.pool, "helper-" + helper.name):
+                held.set()
+                release.wait(10)
+                helper.write_text("theirs")
+
+        builder = threading.Thread(target=other_round)
+        builder.start()
+        self.addCleanup(builder.join)
+        self.addCleanup(release.set)
+        held.wait(10)
+        with patch.object(cache, "lean_prefix", return_value=overlay):
+            with self.assertRaises(BlockingIOError):
+                cache.native(self.root, dict(os.environ), self.pool)
+            threading.Timer(0.3, release.set).start()
+            waited = cache.native(self.root, dict(os.environ), self.pool, deadline=time.monotonic() + 10)
+        self.assertEqual(waited.read_text(), "theirs")
+        # A bare toolchain (no wrapper) is its own compiler; a wrapper naming no compiler is an error.
+        self.assertEqual(cache.unwrapped_lean(toolchain / "bin/lean"), (toolchain / "bin/lean").resolve())
+        (overlay / cache.PRESSURE_MARKER).unlink()
+        with self.assertRaisesRegex(OSError, "names no compiler"):
+            cache.unwrapped_lean(overlay / "bin/lean")
+
+    def test_helper_is_built_before_taking_exclusive_entry_locks(self):
+        # ref-474: the helper was built while this round held the exclusive locks of the entries it
+        # must publish, which every other round needing them waits on with no deadline. A helper
+        # build that took 3.5 minutes to time out then held up every round on the host in turn.
+        download = self.root / "download"
+        archives = ["a" * 16 + ".ltar", "e" * 16 + ".ltar"]
+        for key, archive in zip(("b", "c"), archives, strict=True):
+            atomic_json(download / "outputs/TauCeti" / (key * 16 + ".json"), dict(data=archive))
+        probes = []
+
+        def slow_helper(cwd, env, pool, *, deadline=None):
+            # Another round wanting the same entries must get their locks while this build runs.
+            with cache.locked_all(pool, [a[:-5] for a in archives], deadline=None):
+                probes.append("free")
+            raise subprocess.TimeoutExpired(["lean", "-c", "Main.c", "Main.lean"], 120)
+
+        with (
+            patch.object(cache, "native", slow_helper),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            cache.expand(download, self.root / "private", self.root, {}, self.pool, dict(hits=0, expanded=0))
+        self.assertEqual(probes, ["free"])
+        self.assertFalse((self.pool / "entries").exists() and any((self.pool / "entries").iterdir()))
+        # A round with nothing to publish never builds the helper.
+        for archive in archives:
+            entry = self.pool / "entries" / archive[:-5]
+            data = dict(o=["c" * 16 + ".olean"], i="d" * 16 + ".ilean")
+            for name in cache.descriptions(data):
+                (entry / name).parent.mkdir(parents=True, exist_ok=True)
+                (entry / name).write_bytes(b"x")
+            atomic_json(entry / "entry.json", dict(data=data))
+        with patch.object(cache, "native", side_effect=AssertionError("built a helper with nothing to publish")):
+            cache.expand(download, self.root / "private", self.root, {}, self.pool, dict(hits=0, expanded=0))
 
     def test_non_timeout_helper_failure_is_not_retried(self):
         calls = []

@@ -262,7 +262,7 @@ class Verdicts(ControllerCase):
         self.assertEqual(attempt["outcome"], "pending")
         self.assertIn("awaits delivery of bump-guard, scope", " ".join(self.controller.status()["reasons"]))
         self.assertEqual(len(self.github.dispatches), 1)
-        for _ in range(7):
+        for _ in range(9):
             self.clock.advance(LOG_GRACE_SECONDS + 1)
             self.controller.tick()
         current = self.attempt(head)
@@ -286,7 +286,7 @@ class Verdicts(ControllerCase):
     def test_reporting_dispatch_failure_remains_pending_in_the_existing_outbox(self):
         self.github.fail_next["retry_status_delivery"] = 6
         head, attempt = self.observe("build-only")
-        for _ in range(7):
+        for _ in range(9):
             self.clock.advance(3601)
             self.controller.tick()
         entry = self.controller.store.row("outbox", {"kind": "retry_status_delivery"})
@@ -5087,6 +5087,115 @@ class PreRebaseBehindNext(PreRebasedCase):
         self.assertEqual(self.clone_file(behind["pre_rebase_tip"], "P201.lean"), "201 and 301\n")
         self.assertEqual(self.clone_file(behind["pre_rebase_tip"], "P202.lean"), "202 fixed\n")
 
+    def handoff_with_a_resolution_onto_the_old_chain(self):
+        """The next batch's preparation is adopted with an edit while a worker resolves the batch behind
+        onto its old pre-rebased tip, and the head lands: the next batch is the head, on the new tip,
+        and the resolution is still claimed. Returns the batch behind and the resolution's claim."""
+        ahead, behind = self.next_and_behind({"P201.lean": "301's version\n"})
+        preparing = ScriptedAgent(
+            "worker-1",
+            "admin-worker",
+            self.repo,
+            self.root / "worker-1",
+            lambda _: {f"{PROJECT}#202": Resolution({"P202.lean": "202 fixed\n"}, explanation="Fixed.")},
+            verified=True,
+        )
+        prepare = preparing.claim(self.controller)
+        resolving = self.resolver("worker-2").claim(self.controller)
+        self.assertEqual(resolving.onto, ahead["pre_rebase_tip"])
+        prepared = preparing.produce(prepare)
+        self.assertTrue(
+            self.controller.submit_task(
+                prepare.task_id, prepare.claim_token, prepared, worker_notes=preparing.notes(prepared)
+            ).accepted
+        )
+        self.land_head()
+        head = self.head()
+        self.assertEqual(head["id"], ahead["id"])
+        self.assertNotEqual(head["tip"], ahead["pre_rebase_tip"], "the preparation changed the tip")
+        return behind, resolving
+
+    def test_at_the_handoff_a_young_resolution_onto_the_old_chain_is_superseded_and_redone_on_the_head(self):
+        behind, resolving = self.handoff_with_a_resolution_onto_the_old_chain()
+        self.controller.tick()
+        old = self.controller.store.row("tasks", {"id": resolving.task_id})
+        self.assertEqual((old["state"], old["resolution"]), ("superseded", "handoff-onto-moved"))
+        self.assertNotIn(str(resolving.task_id), self.controller._state("emergency_preserved") or {})
+        self.assertIsNone(self.controller._state(f"behind_next:{behind['id']}"))
+        [entry] = [
+            e
+            for e in self.controller.store.journal_entries("pre-rebase-superseded")
+            if e["detail"].get("reason") == "handoff-onto-moved"
+        ]
+        self.assertEqual((entry["batch_id"], entry["detail"]["claimed"]), (behind["id"], True))
+        [task] = self.open_tasks_of(behind)
+        self.assertEqual((task["kind"], task["onto"]), ("pre_rebase", self.head()["tip"]), "resolved on the head")
+        late = self.resolver("worker-2").produce(resolving)
+        self.assertFalse(self.controller.submit_task(resolving.task_id, resolving.claim_token, late).accepted)
+        self.assertEqual(self.open_tasks_of(behind), [task], "the late result is not adopted")
+
+    def test_a_handoff_pre_rebase_task_seals_its_batch_so_insertions_cannot_force_a_second_one(self):
+        behind, _ = self.handoff_with_a_resolution_onto_the_old_chain()
+        self.controller.tick()
+        self.assertTrue(self.row(behind)["sealed"])
+        [entry] = [
+            e for e in self.controller.store.journal_entries("successor-sealed") if e["batch_id"] == behind["id"]
+        ]
+        self.assertEqual(entry["detail"]["reason"], "handoff-pre-rebase")
+        self.approve(303, {"P303.lean": "303\n"})
+        self.controller.tick()
+        self.assertEqual(len(self.controller._members(behind["id"])), 2)
+        [later] = [
+            b for b in self.controller.store.rows("batches", {"state": "open"}, order="id") if b["id"] > behind["id"]
+        ]
+        self.assertEqual([m["number"] for m in self.controller._members(later["id"])], [303], "the following batch")
+
+    def test_no_handoff_seal_during_an_inference_hold(self):
+        _, behind = self.next_and_behind({"P301.lean": "301\n"})
+        now = self.clock()
+        self.controller._set_state(
+            "inference_hold",
+            {
+                "since": now,
+                "last_error": "t",
+                "last_report_at": now,
+                "reports": 3,
+                "attempts": 0,
+                "next_retry_at": now + 10**6,
+                "reporter": "worker-3",
+            },
+        )
+        self.controller._seal_for_handoff(self.row(behind), self.head(), now)
+        self.assertFalse(self.row(behind)["sealed"])
+        self.controller._set_state("inference_hold", None)
+        self.controller._seal_for_handoff(self.row(behind), self.head(), now)
+        self.assertTrue(self.row(behind)["sealed"])
+
+    def test_a_resolution_onto_an_earlier_tip_of_the_head_is_left_to_the_head_round_rule(self):
+        _, resolving = self.handoff_with_a_resolution_onto_the_old_chain()
+        head = self.head()
+        earlier = [r["tip"] for r in self.controller.store.rows("batch_tips", {"batch_id": head["id"]})]
+        earlier = [tip for tip in earlier if tip != head["tip"]]
+        self.assertTrue(earlier, "the head has an earlier recorded tip")
+        task = dict(self.controller.store.row("tasks", {"id": resolving.task_id}), onto=earlier[0])
+        self.assertFalse(self.controller._handoff_supersedes([task], head, self.clock()))
+        moved = dict(task, onto="f" * 40)
+        self.assertTrue(self.controller._handoff_supersedes([moved], head, self.clock()))
+
+    def test_an_older_resolution_onto_the_old_chain_is_still_waited_for(self):
+        self.controller.set_setting("pre_rebase_takeover_seconds", 0, "t")  # every claim counts as old
+        behind, resolving = self.handoff_with_a_resolution_onto_the_old_chain()
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("tasks", {"id": resolving.task_id})["state"], "open")
+        self.assertIn(str(resolving.task_id), self.controller._state("emergency_preserved"))
+
+    def test_off_the_handoff_waits_for_the_resolution_and_takes_insertions(self):
+        self.controller.set_setting("pre_rebase_handoff_enabled", False, "t")
+        behind, resolving = self.handoff_with_a_resolution_onto_the_old_chain()
+        self.controller.tick()
+        self.assertEqual(self.controller.store.row("tasks", {"id": resolving.task_id})["state"], "open")
+        self.assertFalse(self.row(behind)["sealed"])
+
     def assert_retired(self, behind, task_id):
         task = self.controller.store.row("tasks", {"id": task_id})
         self.assertEqual((task["state"], task["resolution"]), ("superseded", "behind-next-gone"))
@@ -7339,6 +7448,66 @@ class OutboxBatching(ControllerCase):
             self.assertEqual(len(performed), length, "the one-operation drain budget is preserved")
         self.assertEqual(performed, [*control, "comment", "labels"])
         self.assertEqual(self.controller.store.count("outbox", {"state": "pending"}), 0)
+
+    def drained_keys(self, drains):
+        """The outbox keys performed by `drains` drains, in order (`_perform` stubbed)."""
+        self.controller._perform = lambda kind, payload, now: "done"
+        keys = []
+        for _ in range(drains):
+            before = {e["id"]: e["key"] for e in self.controller.store.rows("outbox", {"state": "pending"})}
+            self.controller._drain_outbox(self.clock())
+            after = {e["id"] for e in self.controller.store.rows("outbox", {"state": "pending"})}
+            keys += [key for id_, key in sorted(before.items()) if id_ not in after]
+        return keys
+
+    def test_a_membership_label_overtakes_a_landing_and_sweep_burst(self):
+        # Issue 1320: a landing enqueues each member's comment and close and the sweep one refresh per
+        # followed input; `bors-staging` for a PR inserted just after waited behind all of them.
+        self.controller.set_setting("outbox_drain_budget_seconds", 0, "t")  # one entry per drain
+        for input_id in (1, 2, 3):
+            self.controller._enqueue("status_notice", f"status-notice:{input_id}:sweep:d", {"input_id": input_id})
+        self.controller._enqueue("comment", "landed-comment:7:101", {"number": 101})
+        self.controller._enqueue("close_pr", "landed-close:7:101", {"number": 101})
+        self.controller._enqueue("status_notice", "status-notice:4:inserted:8", {"input_id": 4})
+        self.controller._enqueue("labels", "member-label:8:104:4", {"number": 104, "add": ["bors-staging"]})
+        self.controller._enqueue("promote", "promote:7", {})
+        self.assertEqual(
+            self.drained_keys(8),
+            [
+                "promote:7",
+                "member-label:8:104:4",
+                "landed-comment:7:101",
+                "status-notice:1:sweep:d",  # one refresh in OUTBOX_SWEEP_SHARE, across drains
+                "landed-close:7:101",
+                "status-notice:4:inserted:8",
+                "status-notice:2:sweep:d",
+                "status-notice:3:sweep:d",
+            ],
+        )
+
+    def test_a_membership_label_keeps_its_place_behind_its_own_prs_older_entries(self):
+        # An older removal (here backing off after a failure, so not due) or comment for the same PR
+        # must still run first, or a re-inserted PR would lose `bors-staging`.
+        self.controller.set_setting("outbox_drain_budget_seconds", 0, "t")
+        self.controller._enqueue("comment", "other:200", {"number": 200})
+        self.controller._enqueue("labels", "withdrawn-labels:3", {"number": 104, "remove": ["bors-staging"]})
+        removal = self.controller.store.row("outbox", {"key": "withdrawn-labels:3"})
+        self.controller.store.update("outbox", {"id": removal["id"]}, next_attempt_at=self.clock() + 600)
+        self.controller._enqueue("labels", "member-label:9:104:4", {"number": 104, "add": ["bors-staging"]})
+        self.controller._enqueue("labels", "member-label:9:105:5", {"number": 105, "add": ["bors-staging"]})
+        self.assertEqual(self.drained_keys(3), ["member-label:9:105:5", "other:200", "member-label:9:104:4"])
+        self.assertEqual(
+            [e["key"] for e in self.controller.store.rows("outbox", {"state": "pending"})], ["withdrawn-labels:3"]
+        )
+
+    def test_sweep_refreshes_are_not_starved_by_a_steady_stream_of_other_entries(self):
+        self.controller.set_setting("outbox_drain_budget_seconds", 0, "t")
+        self.controller._enqueue("status_notice", "status-notice:1:sweep:d", {"input_id": 1})
+        keys = []
+        for number in range(8):
+            self.controller._enqueue("comment", f"comment:{number}", {"number": 300 + number})
+            keys += self.drained_keys(1)
+        self.assertEqual(keys.index("status-notice:1:sweep:d"), 3, "the fourth slot goes to the refresh")
 
     def retains(self, state):
         return self.controller.store.rows("outbox", {"kind": "retain_ref", "state": state}, order="id")

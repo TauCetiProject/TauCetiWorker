@@ -212,7 +212,11 @@ helper can also be enabled in the worker manager's service environment.
 
 Bot-authored `bump-mathlib/` PRs hosted on TauCeti are repaired until they land.
 Their build, rebase, review-error, review-fix and contest attempts are not permanently
-capped. Existing loop backoff, quota pacing, branch claims,
+capped. A head whose build is still pending, or whose `build` status says the build was
+cut off or failed on infrastructure rather than on the source (TauCetiTools'
+`self_tested.red_build`, for example a build cancelled at the six-hour job timeout), gets
+one round from each worker (the round counters are per worker); only a red build earns
+repeated rounds on the same head. Existing loop backoff, quota pacing, branch claims,
 and explicit holds still apply. Workers checkpoint coherent partial source repairs
 before their round deadline; full CI, audits, and current-head reviews authorize merging.
 
@@ -1200,8 +1204,11 @@ round holds their locks. Sizing the shared build pools means stating every file
 in them and in every worker's build trees, so the collector does that at most
 every 12 hours, or at once when free space nears its target or the pools may
 have reached their cap; runs in between estimate the pools' size from that
-inventory and the disk's growth since, and keep any expired pool entry that a
-checkout still links until the next full inventory. With the systemd service
+inventory and the disk's growth since, and keep any expired pool entry whose
+module outputs (its `.olean` files) a checkout still links until the next full
+inventory. A busy checkout protects only the entries whose outputs it links: an
+older version of a module that merely shares a byte-identical `.c` or `.ilean`
+with the checkout's build is not in use and is collected. With the systemd service
 installed, rounds start it at most every 20 minutes, and every 5 minutes while
 disk headroom is low. It also deletes, for every worker and at every round
 start, the recovery records, retained checkouts, cleanup queues, verification

@@ -97,7 +97,7 @@ class Canonical(unittest.TestCase):
         cache_storage.initialize(self.pool)
         if self._testMethodName.startswith("test_real_lake"):
             return  # The real toolchain computes the Lake hashes.
-        for target, value in (("native", lambda *a: Path("helper")), ("hashes", fake_hashes)):
+        for target, value in (("native", lambda *a, **k: Path("helper")), ("hashes", fake_hashes)):
             patcher = patch.object(cache, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)

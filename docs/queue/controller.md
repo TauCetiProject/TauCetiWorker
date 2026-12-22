@@ -428,6 +428,22 @@ chain starts as soon as the new head is dispatched; otherwise it is carried onto
 replay, and the record is dropped. Journal entries (`pre-rebased`, `pre-rebase-conflict`) carry
 `behind_next`, and the batch's status `pre_rebase.behind_next` names the batch it is on.
 
+The handoff (ref-498 lever 2, setting `pre_rebase_handoff_enabled`, default true). When the next
+batch becomes the head on a tip its preparation changed, a claimed `pre_rebase` task of the batch
+behind made onto its old pre-rebased tip is no longer waited for if every live claim on it is younger
+than `pre_rebase_takeover_seconds`: `_retire_behind_next` supersedes it (resolution
+`handoff-onto-moved`, journal `pre-rebase-superseded` with that reason, `claimed` and
+`claim_age_seconds`, counter `pre_rebase_handoff_superseded`), and `_pre_rebase_next` replays the batch
+onto the head's tip in the same pass. In both measured cases the old result's carry onto the new tip
+conflicted again (1805 waited 23 minutes for task 2645, then needed task 2646), so the wait bought
+nothing. An older claim runs to the end and is carried as before. And when a pre-rebase onto the
+head's tip becomes a `pre_rebase` task, `_seal_for_handoff` seals the batch (journal
+`successor-sealed`, reason `handoff-pre-rebase`, counter `successors_sealed_for_handoff`) if it has
+`prepare_min_members` members and the head's tip is one it may be prepared on (`_head_tip_preparable`),
+the seal its preparation's verification snapshot would make minutes later. PRs approved while the conflict is resolved go to the following batch; otherwise each extends
+the chain, and when that replay onto the resolution conflicts the batch is resolved a second time
+(1809's task 2665, 18 minutes, after 8 insertions during task 2664). Off: both as before.
+
 Preparing the pre-rebased chain (item 16 of "Five improvements from the first production repair" in
 the plan), on by default again since decision 174 (`prepare_pre_rebased` true; it was off from
 decision 153's S1 until then): a clean replay produces a tip nobody has built, so `_prepare_pre_rebased` creates a
@@ -1075,7 +1091,7 @@ and reported in status:
 | `membership_label` | `bors-staging` | label added to member PRs at insertion |
 | `repaired_label` | `repaired-in-queue` | label added to a landed member whose commit the queue modified (one with an edit summary), created in the repository on first use; empty disables it |
 | `insertion_probe_budget_seconds` | 20 | wall-clock budget of one tick's insertion probes; the rest wait for the next tick, which follows at once |
-| `outbox_drain_budget_seconds` | 20 | wall-clock budget of one tick's outbox drain; the rest wait for the next tick, which follows at once |
+| `outbox_drain_budget_seconds` | 20 | wall-clock budget of one tick's outbox drain; the rest wait for the next tick, which follows at once. The drain performs control operations (`promote`, `mixed-sync`, `cancel_run`, `retry_status_delivery`) and retained refs first, then membership labels (`member-label:`) that no older pending entry for the same PR precedes, then everything else oldest first; the status sweep's refreshes come last, one in four drained entries while other work waits (`_outbox_order`), so the burst of refreshes after a landing or seal does not hold back `bors-staging` |
 | `prepare_open_batches` | true | create `prepare` tasks for quiet open batches, and pre-rebase such a batch with an agent only once it is prepared |
 | `prepare_min_members` | 20 | members an open batch needs before it is prepared |
 | `prepare_quiet_seconds` | 600 | time since the last insertion before an open batch is prepared |

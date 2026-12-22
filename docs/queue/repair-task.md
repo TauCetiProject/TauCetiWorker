@@ -573,7 +573,7 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      and memory allows (at least 32 GiB available and every enclosing cgroup's `full` memory
      pressure under 10% over a minute), less what the others' reservations take beyond the budget,
      never below the cap. Any other task, while a critical lease holds more than the cap (or has
-     not built yet), gets half of what that leaves of the budget, no more than the budget has left,
+     not built yet, or may still widen, below), gets half of what that leaves of the budget, no more than the budget has left,
      at least 4 and at most the cap: 32 + 8 + 8 with the defaults, and its lookahead budget shrinks
      in proportion and to what the others' reservations leave (with the defaults 4 helpers at 1 job
      beside a boost alone). A worker that was already building at 16
@@ -585,6 +585,19 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      lookahead plan whose reservation cannot be written gets one helper at one job. Boosting off, a
      fallback or unreadable memory stop new boosts only: another task still narrows beside a boost
      whose compilers may be running.
+   - A critical preparation's build refused its boost starts widenable instead: its Lake pool is
+     `critical_lean_jobs` behind a slot `limit` at the cap, and its lease says `widen`, so the others'
+     new builds take the share beside a boost while it runs at 16. The memory watch (below) raises
+     `limit` to what the others' reservations leave, within the pool, as soon as a boost could start
+     (the memory figures above, no `fallback.json`, no other boost), and from then on the build is
+     watched and falls back as a boosted one. Before it widens tight memory only keeps it at the cap.
+     A boost granted narrower than `critical_lean_jobs` (the others' reservations) gets the same
+     pool and widens the same way; the watch samples memory again and rereads the settings under
+     the allocation lock before it widens. A preparation that fell back builds at the cap for the
+     rest of its task. Before this the boost
+     was decided only as each build started, and the others narrowed only beside a boost already
+     held, so a stream build refused at its start stayed at 16 throughout (prepares 2656 to 2666, 21
+     Dec 2026, decision 501 and ref-498).
    - A boosted build's Lake pool is wider, but each of its Lean processes is as today's: the compiler
      wrapper (`scripts/tauceti-lean`) gives it the per-build cap as its thread count and holds one of
      the lease's `slots-<pid>/slot-<n>` flocks while it runs, taking only `n` below the number in
@@ -813,13 +826,23 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    naming a module (`driver_failure`), whatever the other checks found. A finding outside
    the changed modules, such as a new simp lemma breaking an unchanged declaration's simp normal
    form, therefore surfaces in that final lint and costs another round. A `prepare` task's verification
-   also runs two quick checks together right after its green build and before the checks
+   also runs quick checks together right after its green build and before the checks
    (`repair_audit.early_lint`, `verify(early=True)`; ref 330, item 2): the changed-only lint once more,
    widened to the unchanged modules with simp lemmas within `EARLY_LINT_NEIGHBOUR_DEPTH` (2) project
    import steps of a changed module whose diff adds a simp attribute (`lint_neighbours`, up to
    `CHANGED_LINT_MODULE_LIMIT` modules in all, nearest first) and run with the whole library imported
    (`LINT_IMPORT_ALL=1`, TauCetiTools #457, when the pin's `lint-env.sh` takes it), and the whole-library
-   duplicate-declaration check (`audit-driver --duplicates-only`, its log `early-duplicates.log`).
+   duplicate-declaration check (`audit-driver --duplicates-only`, its log `early-duplicates.log`), and
+   the checks' style lint on the changed modules (`LINT_CHANGED_ONLY=1`) and dot-notation lint
+   (`source_lint_jobs`, logs `early-lint-style.log` and `early-lint-dot-notation.log`, records
+   `style_lint` and `dot_notation`; ref 499). The session-start lints (`source_lints`) run before the
+   agent edits anything, so before these the agent's own slips were first seen by the full
+   verification: in 4 of 8 prepares on 20 and 21 Dec 2026 its first verification failed on one style
+   finding, a line over 100 characters in a file the agent had just edited, costing 7 to 11 minutes.
+   These two need no build and no lock: they start first, run even when the heavy-check lock is busy,
+   and stop after `EARLY_SOURCE_LINT_TIMEOUT_SECONDS` (300). The style lint's `path:line: message`
+   lines (its line-length and Verso docstring checks) are located findings
+   (`diagnostics.header_style_findings`).
    The whole-library import matters because some verdicts depend on it: every finding the early lint
    missed in tasks 1972 and 1982 (4 Dec 2026) was a `simpNF` or `checkType` heartbeat timeout
    (`(deterministic) timeout at typeclass` or `whnf`) that the scope's own import closure does not
@@ -829,7 +852,7 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    streaming build never shows them: 5 of 9 prepares on 3 and 4 Dec 2026 failed their first
    verification on such lint findings, each costing about 8 minutes, and batch 1514's prepare (task
    1964) failed twice more, on a duplicate name and on a new simp lemma breaking two unchanged ones one
-   and two imports away. When either reports findings the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
+   and two imports away. When any of them reports findings the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
    to the agent's own session (`repair.early_lint_prompt`, with `check-findings` retargeted at them),
    and the verification starts again; at most `EARLY_LINT_HANDOFFS` (2) times per task, after which it
    runs as before. It takes the heavy-check lock but waits at most `EARLY_LINT_LOCK_WAIT_SECONDS`

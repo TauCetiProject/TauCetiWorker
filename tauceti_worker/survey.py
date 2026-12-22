@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from tauceti_tools.forge import RepositoryRef
+from tauceti_tools.roadmap_labels import label_key
 
 from . import peer_claims
 from .bump_push import service as bump_push_service
@@ -424,6 +425,7 @@ class Candidate:
     foreign_repair_base: str = ""  # explicit one-PR operator scope; never adds the fork to other stages
     bump_integration_failure: bool = False
     bump_pending: bool = False  # an automatic bump taken before its build finished
+    automatic_bump: bool = False  # the review bot's own bump PR, whose red head has unlimited rounds
     final_resolution: bool = False  # existing own-PR fix or rebase budget is spent; resolve or close
     close_at_review_cap: bool = False  # an owned PR whose review errored MAX_REVIEW_ERRORS times: close it
     partial_history: bool = False  # selected from PR facts; the agent/engine investigates missing history
@@ -543,7 +545,7 @@ class Survey:
         if umbrella is None:
             return in_scope(pr.labels, pr.target_focuses, pr.head_ref, self.roadmap_only, self.roadmap_skip)
         areas = roadmap_focuses(pr.labels, pr.target_focuses, pr.head_ref)
-        return not areas or bool(areas & umbrella.scope)
+        return not areas or bool(areas & {label_key(area) for area in umbrella.scope})
 
     def owns(self, pr: PRInfo) -> bool:
         # Qualified source records cannot fall back to a GitHub display login.
@@ -681,19 +683,22 @@ def roadmap_open_count(prs: list[PRInfo], only: str, skip: list[str], within=Non
     or an unresolved ``roadmap/`` branch counts in every scope so the safety limit cannot fail open.
     A PR is counted once. ``within``, for an umbrella (docs/umbrellas.md), is its member areas
     outside the skip list: a PR in any of them counts, and ``only`` (the umbrella's name) does not.
+    Focuses are label keys, which shorten a name too long for a GitHub label, so every area name
+    here is compared through ``label_key``.
     """
 
     def focuses(p: PRInfo):
         return roadmap_focuses(p.labels, p.target_focuses, p.head_ref)
 
     if within is not None:
-        within = set(within) - set(skip)
+        within = {label_key(area) for area in set(within) - set(skip)}
         return sum((areas := focuses(p)) is None or bool(areas & within) for p in prs)
 
     if only not in ("", "any", "auto"):
-        return sum((areas := focuses(p)) is None or only in areas for p in prs)
+        key = label_key(only)
+        return sum((areas := focuses(p)) is None or key in areas for p in prs)
 
-    skipped = set(skip)
+    skipped = {label_key(area) for area in skip}
     return sum((areas := focuses(p)) is None or bool(areas - skipped) for p in prs)
 
 
@@ -1546,6 +1551,7 @@ def classify_survey(
             else "bump-mathlib, build red",
             bump_integration_failure=integration,
             bump_pending=pending,
+            automatic_bump=p.automatic_bump,
         )
         per_head = counters.read(f"bump-{p.number}-{p.head_oid[:12]}")
         per_pr = counters.read(f"bump-pr-{p.number}")

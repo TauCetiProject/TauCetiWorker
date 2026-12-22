@@ -326,6 +326,49 @@ def safe_push_scopes_claim_repo():
         assert claim_log.read_text().splitlines() == [f"{CLAIMS}|holds"]
 
 
+def wrappers_check_the_claim_as_its_owner():
+    """Overlap-fix leases are owned by a per-round token, not the worker id (ref-520, 22 Dec 2026).
+
+    The round exports it as TAUCETI_CLAIM_OWNER and leaves TAUCETI_WORKER_ID the worker's, which the
+    shared Mathlib allowlist is keyed on; the wrappers hand the token to claim.sh as its owner."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        claim_log = tmp / "claim.log"
+        claim = tmp / "claim.sh"
+        claim.write_text('#!/bin/sh\nprintf "%s|%s\\n" "$TAUCETI_WORKER_ID" "$1" >> "$CLAIM_LOG"\nexit 0\n')
+        claim.chmod(0o755)
+        git = tmp / "git"
+        git.write_text(
+            '#!/bin/sh\ncase "$*" in *mktag*) cat >/dev/null; echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n'
+            "*rev-parse*) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;; esac\nexit 0\n"
+        )
+        git.chmod(0o755)
+        gh = tmp / "gh"
+        gh.write_text("#!/bin/sh\nexit 0\n")
+        gh.chmod(0o755)
+        base = {
+            **os.environ,
+            "PATH": f"{tmp}:{os.environ['PATH']}",
+            "CLAIM_LOG": str(claim_log),
+            "TAUCETI_WORKER_ID": "worker1",
+            "TAUCETI_CLAIM_KEY": "overlap-fix/123",
+            "TAUCETI_AUTHOR_CLAIM_KEY": "overlap-fix/123",
+            "TAUCETI_CLAIM_SH": str(claim),
+            "TAUCETI_PUSH_REF": "feature",
+            "TAUCETI_PUSH_REMOTE": "https://github.com/alice/TauCeti",
+        }
+        for extra, owner in (({"TAUCETI_CLAIM_OWNER": "alice/worker1/run"}, "alice/worker1/run"), ({}, "worker1")):
+            claim_log.write_text("")
+            env = {**base, **extra}
+            pushed = subprocess.run([REPO / "scripts" / "git-safe-push"], env=env, capture_output=True, text=True)
+            assert pushed.returncode == 0, pushed.stderr
+            created = subprocess.run(
+                [REPO / "scripts" / "gh-safe-pr-create", "--body", "b"], env=env, capture_output=True, text=True
+            )
+            assert created.returncode == 0, created.stderr
+            assert claim_log.read_text().splitlines() == [f"{owner}|holds", f"{owner}|holds"], claim_log.read_text()
+
+
 def run_heartbeat(renewals, ttl=1500, durations=None, started=None, key="branch/143", native=False):
     """Drive cmd_heartbeat with a fake wall clock: each sleep advances it, each renewal returns the
     next code after taking its duration. `native` binds a Forgejo source, as a native round does.
@@ -666,6 +709,7 @@ fails = sum(
         ("simultaneous claim creation has one winner and one collision", simultaneous_claim_creates_select_one_worker),
         ("heartbeat child inherits the selected repository", heartbeat_child_uses_selected_repo),
         ("git-safe-push scopes its lease check to the selected repository", safe_push_scopes_claim_repo),
+        ("the push and PR wrappers check the claim as its owner", wrappers_check_the_claim_as_its_owner),
         ("a heartbeat whose lease was taken reports it lost at once", heartbeat_lost_lease_cancels_at_once),
         (
             "a heartbeat retries renewal errors while the lease lasts",
