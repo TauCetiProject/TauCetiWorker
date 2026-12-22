@@ -66,7 +66,14 @@ class GlobalMaintenance(unittest.TestCase):
         sweeps.start()
         self.addCleanup(sweeps.stop)
         root = Path(self.tmp.name)
-        cfg = SimpleNamespace(wid="test", sbcache=root / "sb", store_dir=root / "review", state=root)
+        cfg = SimpleNamespace(
+            wid="test",
+            sbcache=root / "sb",
+            store_dir=root / "review",
+            state=root,
+            home=root / "home",
+            quota_cache=root / "quota",
+        )
 
         def forbidden(*args, **kwargs):
             self.fail("global discovery performed an upstream or per-PR history read")

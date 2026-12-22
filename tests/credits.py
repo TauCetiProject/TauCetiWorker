@@ -1141,7 +1141,12 @@ class Findings(RoundFixture, unittest.TestCase):
 
         self.finding = self.evidence()
         cfg = SimpleNamespace(
-            home=self.tmp / "home", state=self.tmp, checkout=self.checkout, logdir=self.tmp / "logs", wid="worker3"
+            home=self.tmp / "home",
+            state=self.tmp,
+            checkout=self.checkout,
+            logdir=self.tmp / "logs",
+            wid="worker3",
+            quota_cache=self.tmp / "quota",
         )
         w = SimpleNamespace(cfg=cfg, gh=self.w.gh, claims=self.claims, counters=None, rs=None)
         opts = work.RoundOpts(only=["roadmap"], agent="claude", work_model="claude", sandbox_host=True, dry_run=False)

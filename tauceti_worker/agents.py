@@ -431,8 +431,13 @@ def note_codex_round_rejection(cfg: Config, profile: AuthoringProfile, selected:
     )
 
 
+# Claude Code prints its own wording, not the API's, for a model the account cannot use (404), a plan
+# without the model, and a client older than the model's minimum version (400).
 _CLAUDE_MODEL_ERROR_MESSAGE = re.compile(
-    r"not_found_error"
+    r"issue with the selected model"
+    r"|not available with the Claude \w+ plan"
+    r"|does not support this model"
+    r"|not_found_error"
     r"|model:\s*\S+\s*(?:not found|does not exist)"
     r"|does not exist or you do not have access"
     r"|(?:no|(?:do|does) not have) access to (?:this )?model"

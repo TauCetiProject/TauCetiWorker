@@ -9,10 +9,12 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import tauceti_worker as tc
+from tauceti_worker.transcript import AgentTranscriptRenderer
 
 OPUS_56 = "claude-opus-5-6"
 SONNET_56 = "claude-sonnet-5-6"
@@ -124,6 +126,158 @@ for label, run_record in (
         tc.agents._LAST_AGENT_RUN = dict(run_record)
         tc.agents.note_claude_round_rejection(cfg, profile, selected)
         check(f"{label} does not downgrade", tc.agents.resolve_claude_model_access(cfg, profile).model, OPUS_56)
+
+
+def stream(text, **result):
+    """A failed `claude -p --output-format stream-json` run that made no model call: the CLI reports the
+    refusal as a synthetic assistant message, then as the error result."""
+    usage = dict.fromkeys(
+        ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"), 0
+    )
+    return [
+        {"type": "system", "subtype": "init", "session_id": "s", "model": OPUS_56},
+        {
+            "type": "assistant",
+            "message": {"model": "<synthetic>", "usage": usage, "content": [{"type": "text", "text": text}]},
+            "is_api_error_message": True,
+        },
+        {"type": "result", "subtype": "success", "is_error": True, "num_turns": 1, "result": text, **result},
+    ]
+
+
+# What Claude Code prints, through the transcript renderer that feeds take_last_agent_run().
+for label, events, want in (
+    (
+        "CLI: model not found or no access",
+        stream(
+            f"There's an issue with the selected model ({OPUS_56}). It may not exist or you may not have access to "
+            "it. Run --model to pick a different model.",
+            api_error_status=404,
+        ),
+        SONNET_56,
+    ),
+    (
+        "CLI: plan without the model",
+        stream(
+            "Claude Opus is not available with the Claude Pro plan. If you have updated your subscription plan "
+            "recently, run /logout and /login for the plan to take effect."
+        ),
+        SONNET_56,
+    ),
+    (
+        "CLI: client too old for the model",
+        stream(
+            "API Error: 400 Claude Code 2.1.219 does not support this model; version 2.1.255 or newer is required. "
+            "Run 'claude update', or update the Claude desktop app, then try again.",
+            api_error_status=400,
+        ),
+        SONNET_56,
+    ),
+    ("CLI: usage limit", stream("You've hit your session limit · resets 3pm", api_error_status=429), OPUS_56),
+    (
+        "CLI: bad credentials",
+        stream("Failed to authenticate. API Error: 401 Invalid authentication credentials", api_error_status=401),
+        OPUS_56,
+    ),
+    ("CLI: overloaded", stream("API Error: 529 Overloaded", api_error_status=529), OPUS_56),
+    ("CLI: network failure", stream("API Error: Connection error."), OPUS_56),
+):
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg(Path(td))
+        profile = make_profile()
+        renderer = AgentTranscriptRenderer("claude")
+        for event in events:
+            renderer.render_line(json.dumps(event) + "\n")
+        tc.agents._LAST_AGENT_RUN = {
+            "provider": "claude",
+            "rc": 1,
+            "saw_work": renderer.saw_work,
+            "terminal_failure": renderer.terminal_failure_text,
+        }
+        selected = tc.agents.resolve_claude_model_access(cfg, profile)
+        tc.agents.note_claude_round_rejection(cfg, profile, selected)
+        check(label, tc.agents.resolve_claude_model_access(cfg, profile).model, want)
+
+# The cached choice belongs to one account and one hour, and needs a readable login.
+with tempfile.TemporaryDirectory() as td:
+    cfg = make_cfg(Path(td))
+    profile = make_profile()
+
+    def next_model():
+        return tc.agents.resolve_claude_model_access(cfg, profile).model
+
+    def reject():
+        tc.agents._LAST_AGENT_RUN = {
+            "provider": "claude",
+            "rc": 1,
+            "saw_work": False,
+            "terminal_failure": MODEL_NOT_FOUND,
+        }
+        tc.agents.note_claude_round_rejection(cfg, profile, profile)
+
+    reject()
+    cache = cfg.quota_cache / "claude-model-access.json"
+    record = json.loads(cache.read_text())
+    check("the choice is cached", next_model(), SONNET_56)
+    cache.write_text(json.dumps({**record, "fetched_at": record["fetched_at"] - tc.agents.CLAUDE_MODEL_ACCESS_TTL - 1}))
+    check("an expired choice tries Opus 5.6 again", next_model(), OPUS_56)
+    cache.write_text(json.dumps(record))
+    credentials = cfg.home / ".claude" / ".credentials.json"
+    credentials.write_text(json.dumps({"claudeAiOauth": {"accessToken": "tok-2", "accountUuid": "acct-claude-2"}}))
+    check("another account tries Opus 5.6", next_model(), OPUS_56)
+    credentials.unlink()
+    cache.unlink()
+    reject()
+    check("without a login nothing is cached", (cache.exists(), next_model()), (False, OPUS_56))
+
+# A loop child is handed the resolved model and the chain; the model alone is a pin.
+handed = tc.resolve_authoring_profile(
+    "claude", cli_model=OPUS_56, resolved_fallback_model=",".join((SONNET_56, OPUS_55))
+)
+check("a loop child keeps the chain", handed.fallback_models, (SONNET_56, OPUS_55))
+check("--author-model has no chain", tc.resolve_authoring_profile("claude", cli_model=OPUS_56).fallback_models, ())
+
+
+def dispatched_round():
+    """A roadmap round through dispatch() that Claude Code refuses for the model; the next round's model."""
+    wu = tc.work_units
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cfg = make_cfg(root)
+        cfg.wid, cfg.logdir = "test", root / "logs"
+        w = SimpleNamespace(cfg=cfg, counters=SimpleNamespace(read=lambda key: 0, write=lambda *a: None))
+        opts = tc.RoundOpts(only=[], agent="claude", work_model="claude", sandbox_host=True, dry_run=False)
+
+        def refused(*args):
+            tc.agents._LAST_AGENT_RUN = {
+                "provider": "claude",
+                "rc": 1,
+                "saw_work": False,
+                "terminal_failure": MODEL_NOT_FOUND,
+            }
+            return 1
+
+        with (
+            patch.object(wu, "do_roadmap", side_effect=refused),
+            patch.object(wu, "_bubble", return_value=False),
+            patch.object(wu.shutil, "which", return_value="/usr/bin/claude"),
+            patch.object(wu, "_still_actionable", return_value=True),
+            patch.object(wu, "_check_stage_read_quota"),
+            patch.object(wu, "_progress_snapshot", return_value=None),
+            patch.object(wu, "_checkout_head", return_value=None),
+            patch.object(wu, "log_round_file_changes"),
+            patch.object(wu, "report_runtime"),
+            patch("tauceti_worker.activity.select"),
+            patch("tauceti_worker.claude_api.api_mode", return_value=False),
+        ):
+            try:
+                wu.dispatch("roadmap", w, SimpleNamespace(open_prs=[]), tc.Candidate(0, "", "any"), opts)
+            except tc.NoProgress:
+                pass
+        return tc.agents.resolve_claude_model_access(cfg, make_profile()).model
+
+
+check("dispatch records a refused round", dispatched_round(), SONNET_56)
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} mismatch(es)")
 sys.exit(1 if fails else 0)

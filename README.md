@@ -289,7 +289,7 @@ Judgment protocol 8: every inspection is Anthropic Messages API requests that th
 makes itself, with the whole bundle inline, no tools and a JSON schema for the answer.
 `claude-haiku-5-5` (`TRIAGE_MODEL`) judges first, and its pass passes. A Haiku finding, or an
 answer that cannot be read, does not bind by itself: the same request goes once to
-`claude-sonnet-5-6` (`ESCALATION_MODEL`), whose judgment binds (a finding holds for human
+`claude-sonnet-5-5` (`ESCALATION_MODEL`), whose judgment binds (a finding holds for human
 review; a pass passes). A range whose Haiku concern is still awaiting Sonnet (the Sonnet
 request failed, or the range was split) is retried with Sonnet only, never with Haiku again,
 and both judgments are kept: `request.json`/`response.json` for Haiku,
@@ -602,7 +602,8 @@ rather than wandering onto other work.
 Claude authoring and reviews both default to exact `claude-opus-5-6`, on the host and in Bubble.
 That model needs Claude Code 2.1.354 or later; older clients report it as `unrecognized_model`.
 On the host, workers use the first `claude` on their `PATH`, so check its `claude --version`.
-Set `TAUCETI_CLAUDE_MODEL` to override reviews independently of the authoring profile.
+Only authoring falls back to another model; set `TAUCETI_CLAUDE_MODEL` to override reviews
+independently of the authoring profile, for example on an account without that model.
 
 Set a default with `TAUCETI_AGENT`. Kiro and the OpenRouter agents are unpaced
 and never run on their own; you have to ask for them by name. Kiro always passes
