@@ -54,10 +54,18 @@ try:
     default_claude_bubble = tc.agent_inner_cmd(claude)
     check("default Codex host launch is direct", default_host[:4], ["codex", "exec", "--json", "--model"])
     check("default Codex host launch prefers Sol", "gpt-6.2-sol" in default_host, True)
-    check("default Codex host launch carries one model", "gpt-6-luna" in default_host, False)
+    check(
+        "default Codex host launch carries one model",
+        any(model in default_host for model in codex.fallback_models),
+        False,
+    )
     check("default Codex bubble launch is direct", "codex exec" in default_bubble, True)
     check("default Codex bubble launch prefers Sol", "--model gpt-6.2-sol" in default_bubble, True)
-    check("default Codex bubble launch carries one model", "gpt-6-luna" in default_bubble, False)
+    check(
+        "default Codex bubble launch carries one model",
+        any(model in default_bubble for model in codex.fallback_models),
+        False,
+    )
     check(
         "Codex host requests detailed reasoning summaries", 'model_reasoning_summary="detailed"' in default_host, True
     )

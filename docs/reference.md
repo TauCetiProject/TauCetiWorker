@@ -158,7 +158,7 @@ result for one hour for that worker and ChatGPT account. It steps down the
 fallback chain (`gpt-6.1-sol`, then `gpt-6-luna`) only after two consecutive
 structured 400, 403, or 404 rejections that identify a model-access problem for
 each skipped model. Rate limits, server errors, context errors,
-malformed output, and ordinary failures pause the round without downgrading. Both
+malformed output, and ordinary failures pause the round without downgrading. All
 probes are read-only, and the real authoring prompt is always executed exactly
 once.
 
