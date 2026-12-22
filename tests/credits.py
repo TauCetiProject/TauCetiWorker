@@ -533,6 +533,9 @@ class RoundFixture:
         writer = cr.Store(str(self.remote), self.tmp / "writer.git")
         writer.append(pair, writer.read()[pair].tip, record)
 
+    def effective(self, listed):
+        return self.work.goal_view(self.w, listed, self.tmp / "refs" / "roadmap").targets()
+
     def author(self):
         opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
         self.work.do_roadmap(self.w, None, SimpleNamespace(reason="auto", pr=0, head=""), opts, bubble=False)
@@ -627,7 +630,7 @@ class Hold(RoundFixture, unittest.TestCase):
         self.claims.begin_target_work.assert_called_once_with("MeasureTheory", "MT.1.2")
         from tauceti_worker import targets as t
 
-        listed = self.work.with_credits(self.w, t.parse_targets(GOAL))
+        listed = self.effective(t.parse_targets(GOAL))
         held = listed.find("P.2.1")
         self.assertEqual((held.status, held.credit), ("inflight", "malformed"))
         self.assertIn("names no credit of this pair", held.credit_problem)
@@ -638,7 +641,7 @@ class Hold(RoundFixture, unittest.TestCase):
 
         self.break_chain(ZERO_ONE)
         self.decide(TRUNCATION, cr.confirmation_record(self.credit(TRUNCATION), "bob"))
-        listed = self.work.with_credits(self.w, t.parse_targets(GOAL))
+        listed = self.effective(t.parse_targets(GOAL))
         for only, skip, within in (
             ("Probability", [], None),
             ("auto", ["MeasureTheory"], None),
@@ -657,32 +660,32 @@ class Hold(RoundFixture, unittest.TestCase):
             GOAL.replace("needs: `MT.1.2`, `P.2.1`", "needs: `P.2.3`")
             + "- [~] `P.2.3` — maximal inequality (needs: none)\n"
         )
-        unrelated = self.work.with_credits(self.w, t.parse_targets(apart))
+        unrelated = self.effective(t.parse_targets(apart))
         with self.assertRaisesRegex(t.NoEligibleTarget, "1 open item\\(s\\) wait on needs"):
             t.candidates(unrelated, "Probability", [])
 
     def test_a_list_without_fingerprints_never_reads_the_store(self):
+        from tauceti_worker import goal_state
         from tauceti_worker import targets as t
 
         plain = t.parse_targets(GOAL.replace("<!-- fingerprint-rule: 1 -->\n", "").replace("; fp: 89abcdef0123", ""))
         shutil.rmtree(self.remote)
-        listed = self.work.with_credits(self.w, plain)
-        self.assertIs(listed, plain)
-        self.assertEqual(self.reads, 0)
         unruled = t.parse_targets(GOAL.replace("<!-- fingerprint-rule: 1 -->\n", ""))
-        self.assertIs(self.work.with_credits(self.w, unruled), unruled)
+        for listed in (plain, unruled):
+            self.assertFalse(goal_state.fingerprinted(listed))
+            live, item = self.work.assign_target(self.w, self.tmp / "list.md", "auto", [], listed=listed)
+            self.assertEqual((live, item.slug), (listed, "MT.1.2"))
         self.assertEqual(self.reads, 0)
 
-    def test_the_overlay_is_by_section_and_fingerprint(self):
+    def test_credits_apply_by_section_and_fingerprint(self):
         from tauceti_worker import targets as t
 
-        listed = t.parse_targets(GOAL)
-        live = cr.PairState(ZERO_ONE, "live")
-        done = cr.PairState(TRUNCATION, "confirmed")
-        other = cr.PairState(cr.Pair("Probability", "P.2.2", 1, "000000000000"), "live")
-        overlaid = t.overlay_credits(listed, {ZERO_ONE: live, TRUNCATION: done, other.pair: other})
+        self.credit(ZERO_ONE)
+        self.decide(TRUNCATION, cr.confirmation_record(self.credit(TRUNCATION), "bob"))
+        self.credit(cr.Pair("Probability", "P.2.2", 1, "000000000000"))
+        live = self.effective(t.parse_targets(GOAL))
         self.assertEqual(
-            {it.slug: (it.status, it.credit) for it in overlaid.items()},
+            {it.slug: (it.status, it.credit) for it in live.items()},
             {
                 "MT.1.1": ("done", None),
                 "MT.1.2": ("inflight", "live"),
@@ -690,8 +693,8 @@ class Hold(RoundFixture, unittest.TestCase):
                 "P.2.2": ("open", None),
             },
         )
-        self.assertIn("credit: awaiting confirmation)", t.render_item(overlaid, overlaid.find("MT.1.2")))
-        self.assertEqual(t.credited(overlaid), {"live": ["MT.1.2"], "confirmed": ["P.2.1"]})
+        self.assertIn("credit: awaiting confirmation)", t.render_item(live, live.find("MT.1.2")))
+        self.assertEqual(t.credited(live), {"live": ["MT.1.2"], "confirmed": ["P.2.1"]})
 
 
 class ListsBranch(RoundFixture, unittest.TestCase):
@@ -1132,7 +1135,7 @@ class Findings(RoundFixture, unittest.TestCase):
         self.assertEqual([r["author"] for r in self.recorded()], ["other-account", "worker-account"])
         other = cr.Store(str(self.remote), self.tmp / "other.git", account="third-account")
         with patch.object(cr, "store_for", return_value=other):
-            listed = self.work.with_credits(self.w, t.parse_targets(GOAL))
+            listed = self.effective(t.parse_targets(GOAL))
         self.assertEqual((listed.find("MT.1.2").status, listed.find("MT.1.2").credit), ("open", None))
 
     def test_the_round_outcome(self):

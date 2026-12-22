@@ -116,9 +116,10 @@ first `## ` heading is shown to the agent with the items of its area.
   complete the item; a Forgejo pull request is named by its URL, in any case. Every other clause is passed to the agent as written.
 - `fp: <hex>` is the section fingerprint the list was generated with, under the
   rule a `<!-- fingerprint-rule: N -->` line gives once for the file. `held:
-  <reason>` on a `[~]` item says the list's author keeps it from being assigned.
-  Both are passed to the agent like any other clause; see below for what they
-  change.
+  <reason>` on a `[~]` item says the list's author keeps it from being assigned,
+  and `archived: <path>` on a `[x]` item that its roadmap is archived. All are
+  passed to the agent like any other clause; see
+  [sections with fingerprints](#sections-with-fingerprints) for what they change.
 - Malformed item lines, empty/invalid or duplicate slugs, undefined `needs:`
   references and dependency cycles reject the list before any model starts.
   Prerequisites may appear later in the file or in another area.
@@ -128,7 +129,8 @@ the next round. The worker never writes to it.
 
 ## Live statuses
 
-The marks in the file go stale between edits, so each round overlays them:
+The marks in the file go stale between edits, so each round overlays them (a list
+whose items carry fingerprints works [as below](#sections-with-fingerprints)):
 
 - An open pull request, on any forge the worker discovers, whose body carries
   `<!--tauceti-target:v1 {"focus":"<Area>","id":"<slug>"}-->` puts that item in
@@ -150,33 +152,10 @@ The marks in the file go stale between edits, so each round overlays them:
 When the item has an `fp:` clause, the marker the worker asks for also records
 it, the file's rule and the commit of the roadmap checkout the agent is given:
 `{"focus":"<Area>","id":"<slug>","fp":"<hex>","fp_rule":1,"roadmap_sha":"<sha>"}`.
-Markers are read with or without these fields. A merged complete marker that
-records a fingerprint completes a `held:` item only when it is the item's own
-fingerprint under the same rule, so an earlier landing for a slug that now names
-other text does not release the item, and neither does a marker without one,
-whose basis is unknown; record `[x]` for a held item an earlier landing is known
-to complete. Items without `held:` are unaffected.
-
-When the list's items carry fingerprints, the round first reads the
-[credits](credits.md) for them, with one fetch of the credit store. A live
-credit for an item's own section and fingerprint puts it in flight, so it is not
-handed out and what needs it waits; a confirmed credit makes it done, a `held:`
-item included. An expired or withdrawn credit, a later unconfirmed one, and a
-credit for another fingerprint change nothing, except that a worker is not
-handed an item its own account already credited under that fingerprint
-(`credit: this worker's account already reported it complete, awaiting
-confirmation`). A credit chain whose records
-cannot be read holds its own item, and nothing else, until it is repaired; when
-the round then finds nothing eligible and such a chain holds an item in its
-scope, or a prerequisite such an item still needs in any area, it ends as
-`no-progress` naming each such chain and its problem, never as
-`no-eligible-target`, so a goal round does not fall back to an ordinary round.
-An unreadable chain nothing in scope depends on does not change the outcome. The agent's listing marks such items
-`credit: awaiting confirmation`, `credit: confirmed` or
-`credit: record unreadable, held until repaired`, the log names them, and a
-round that finds nothing eligible says how many items live credits hold.
-A credit store that cannot be read ends the round as `no-progress`, never as a
-store without credits. A list without fingerprints never reads it.
+Markers are read with or without these fields. A list whose items carry
+fingerprints takes their statuses from
+[the records about each section](#sections-with-fingerprints); the rest of this
+section is about lists without them, which never read those records.
 
 The overlay only moves an item forward: `[x]` in the file stays done and `[~]`
 stays in flight until the file changes. The merged side reads, on each forge,
@@ -205,6 +184,77 @@ searched again after seven days, whether or not another item still needs it,
 and dropped if the search no longer finds it.
 An unreadable record is ignored. Ticking `[x]` in the
 file records an operator completion and avoids repeated historical lookups.
+
+## Sections with fingerprints
+
+On a list whose items carry `fp:` and whose file names the rule (every
+[goal](#goals)), an item's status is the effective state of its section, computed
+by `tauceti_tools.section_state.effective`, the function the
+[audit queue](audit-queue.md) uses, from the same records. Each round reads:
+
+- target markers of open and landed pull requests, on every forge the round reads;
+- [credits](credits.md), with one fetch of the credit store;
+- assessments (`<Area>/ASSESSMENTS.md`) and reviewed fingerprint changes
+  (`goals/fingerprint-changes/*.toml`), from the round's roadmap checkout.
+
+An item whose section is done unlocks what needs it; nothing else does.
+
+| The records say | The item is |
+| --- | --- |
+| its roadmap is archived | done |
+| a confirmed credit; or an assessment confirms a landing or credit, at a library revision that holds it | done, a `held:` item included |
+| a landed complete marker that nothing has confirmed, one recording no fingerprint included | in flight: not handed out, and what needs it waits (`landed: awaiting review or assessment`) |
+| a live credit | in flight (`credit: awaiting confirmation`) |
+| an open pull request, complete or partial | in flight |
+| a credit chain that cannot be read | in flight until it is repaired (`credit: record unreadable, held until repaired`) |
+| an assessment finds the section incomplete, and nothing landed since | open again (`assessed: what landed does not complete it`), and what needs it waits |
+| an assessment rejects a piece of evidence | as the remaining evidence leaves it |
+| evidence for an earlier text, by a change classified `editorial` | as if it were for the current text |
+| evidence only for an earlier text, by any other change | open (`landed for an earlier text of the section`) |
+| only partial landings, landings a `partial:` clause names, expired or withdrawn credits, or nothing | open |
+
+- **Saved marks.** In this format the file's own marks still count. `[x]` makes an
+  item done until an assessment of its current text finds the section incomplete or
+  rejects evidence for it: a mark names neither its evidence nor the text it was
+  made for, so either verdict ends it, and evidence that still stands completes the
+  item without it. `[~]`, with `held:` or without, keeps an open item from being
+  handed out.
+- **A reopened item** is assigned although a pull request landed for it, and the
+  prompt says so and points to the assessment.
+- **An item this worker's account already credited** under the same fingerprint is
+  not handed to it again while that credit waits for confirmation (`credit: this
+  worker's account already reported it complete, awaiting confirmation`), unless an
+  assessment has since judged the section.
+- **Assessments are placed on the library's history.** When a listed section has an
+  assessment that confirms, rejects or finds it incomplete, the round fetches the
+  content base once and reads its first-parent history, for the order of the
+  assessments' revisions and the commit each pull request landed as. Otherwise it
+  does not.
+- **What a round does not check:** whether the declarations a confirmation relied
+  on still say the same thing (the audit queue does, given a statements export), and
+  which reviewer compared a landing with its section. A whole-roadmap `[[roadmap]]`
+  classification does not name its sections, so evidence from before such a change
+  counts as for an earlier text; the log says how many there are.
+
+Records that cannot be read never stand for none. A credit store, a pull request
+listing, a queue proof, the content history, or an `ASSESSMENTS.md` or
+classification file that is unavailable or malformed ends the round as
+`no-progress`, naming it, and so does an unreadable GitHub history in a round that
+discovers only Forgejo (`TAUCETI_ROADMAP_TARGETS_GITHUB=0` does without it). A
+credit chain that cannot be read holds only its own item; when the round then finds
+nothing eligible and such a chain holds an item in its scope, or a prerequisite such
+an item still needs in any area, it ends as `no-progress` naming the chain and its
+problem, never as `no-eligible-target`, so a goal round does not fall back to an
+ordinary round.
+
+Each round reads one open and one landed listing per forge, a queue proof for each
+listed landing that is evidence for one of the list's sections and was not proven
+before, and one search per candidate tried. Since a landing alone unlocks nothing, no
+prerequisite is searched for unless an assessment confirms a landing that no listing
+showed (at most 40 such searches a round, each repeated after a day). Verified
+landings are kept in `goal-landings.json` in the worker's state directory for seven
+days after they were last seen, and count only in a round that reads the repository
+that showed them.
 
 ## Selection
 
@@ -266,7 +316,8 @@ and a goal (above) falls back on its own terms instead.
 A roadmap round under a list costs, on each forge it reads, one listing of
 open pull requests, one search for recent landings, and one search per candidate
 tried, plus one item search per unresolved prerequisite missing from the recent
-landings (at most 40), and one claim push per candidate. The GitHub searches are shared
+landings (at most 40; a list with fingerprints reads
+[less](#sections-with-fingerprints)), and one claim push per candidate. The GitHub searches are shared
 between workers of one account on a host for two minutes.
 
 ## What the agent sees
