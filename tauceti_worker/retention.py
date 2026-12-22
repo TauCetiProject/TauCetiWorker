@@ -1382,6 +1382,8 @@ def register_root(directory=None):
     """Record this installation's data root for the installed collector (``CLEANUP_ROOTS``)."""
     from .activity import root
 
+    if not legacy_project():
+        return  # a project's collector covers its own state only
     directory = root() if directory is None else directory
     path, covered, now = directory / CLEANUP_ROOTS, _covered_root(), time.time()
     rows = read_json(path).get("roots")
@@ -1398,6 +1400,20 @@ def register_root(directory=None):
         atomic_json(path, dict(roots=rows))
 
 
+def _unit_digest():
+    """The installed unit file's digest. There is one unit per user: an installation using another
+    activity directory may have rewritten it since this directory's record, so the record vouches
+    for the registry only while the unit is still the one it describes."""
+    import hashlib
+
+    from .worker_manager import _service_path
+
+    try:
+        return hashlib.sha256((_service_path().parent / "tauceti-cleanup.service").read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def registered_roots():
     """Recorded data roots (``register_root``) that are still this user's, resolved."""
     from .activity import root
@@ -1409,7 +1425,12 @@ def registered_roots():
             continue
         path = Path(value)
         try:
-            if path.is_absolute() and path.is_dir() and path.stat().st_uid == os.getuid():
+            if not path.is_absolute() or path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.getuid():
+                continue
+            # Its parts may be links (Fleet's migration links them): each must lead to this user's
+            # own directory, or the collector would delete inside someone else's data.
+            parts = [path / part for part in DATA_PARTS if (path / part).exists()]
+            if all(part.is_dir() and part.resolve().stat().st_uid == os.getuid() for part in parts):
                 found.append(path.resolve())
         except OSError:
             continue
@@ -1434,7 +1455,10 @@ def request_cleanup(*, fallback=False, spacing=PRESSURE_REQUEST_SPACING):
                 _fallback_collector(directory)
             return  # Do not invoke a global unit for an uninstalled/isolated project.
         covered = service.get("root") == _covered_root() or (
-            service.get("registered_roots") and _covered_root() in map(str, registered_roots())
+            legacy_project()
+            and service.get("registered_roots")
+            and service.get("unit") == _unit_digest()
+            and _covered_root() in map(str, registered_roots())
         )
         if fallback and not covered:
             # A unit from before the root registry covers only the installation that wrote it.
@@ -1487,6 +1511,11 @@ def _fallback_collector(directory):
     if os.environ.get("TAUCETI_BACKGROUND_CLEANUP", "").lower() == "off":
         return
     marker = _fallback_marker(directory)
+    try:
+        with locked(_fallback_lease(marker)):
+            pass
+    except BlockingIOError:
+        return  # this root's fallback is still waiting or running
     with locked(directory / "cleanup-request.lock"):
         now = time.time()
         row = read_json(marker)
@@ -1517,6 +1546,11 @@ def _fallback_collector(directory):
         )
     # Reap the child whenever it exits, even in a long-lived `work --loop` or manager.
     threading.Thread(target=child.wait, name="cleanup-fallback-reaper", daemon=True).start()
+
+
+def _fallback_lease(marker):
+    """Held by a fallback collector for its whole life, waiting included."""
+    return Path(marker).with_suffix(".lock")
 
 
 def report_fallback(marker, report):
@@ -1610,7 +1644,10 @@ def install_timer():
     # Record which installation wrote the unit. It also collects every registered root, so other
     # installations sharing this activity directory need no fallback.
     register_root()
-    atomic_json(root() / "cleanup-service.json", dict(installed=True, root=_covered_root(), registered_roots=True))
+    atomic_json(
+        root() / "cleanup-service.json",
+        dict(installed=True, root=_covered_root(), registered_roots=legacy_project(), unit=_unit_digest()),
+    )
 
 
 def data_roots():
@@ -1714,10 +1751,13 @@ def retired_roots():
 
     selected = legacy_data_root().resolve()
     candidates = set(data_roots()[1:]) if legacy_project() else set()
-    # A registered root is another live installation's, not a retired one.
-    candidates -= set(registered_roots())
     if INSTALLED:
         candidates.add(HERE.resolve())
+    # A registered root is another live installation's, not a retired one, and so is any root
+    # sharing one of its data parts (a link either way).
+    registered = set(registered_roots())
+    live = set().union(*(_data_parts(path) for path in registered)) if registered else set()
+    candidates = {root for root in candidates if root.resolve() not in registered and not _data_parts(root) & live}
     shared = _data_parts(selected)
     return sorted(
         root
@@ -2150,7 +2190,15 @@ def run_all(*, dry=False, deadline=None):
             retire_roots(report, dry=dry, deadline=deadline)
             paths = data_roots()
             for path in sorted(paths):
-                roots.enter_context(root_lock(path / "state", dry=dry))
+                try:
+                    roots.enter_context(root_lock(path / "state", dry=dry))
+                except BlockingIOError:
+                    if path == paths[0]:
+                        raise
+                    # Another collector (another activity directory's) is collecting it now: the
+                    # other roots still get this run.
+                    note(report, "protected", f"{path}: another collector holds its state lock")
+                    paths = [other for other in paths if other != path]
             configs = []
             for path in paths:
                 os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(path)
@@ -2194,7 +2242,19 @@ def cmd_cleanup(args):
         return 0
     seconds = getattr(args, "max_seconds", None)
     marker = getattr(args, "fallback_marker", None)
-    waited = time.monotonic()
+    lease = contextlib.ExitStack()
+    if marker is not None and not args.dry_run:
+        try:
+            lease.enter_context(locked(_fallback_lease(marker)))
+        except BlockingIOError:
+            log(f"cleanup: another fallback collector for {_covered_root()} is waiting or running")
+            return 0
+    with lease:
+        return _cleanup(args, seconds, marker)
+
+
+def _cleanup(args, seconds, marker):
+    waited, started = time.monotonic(), time.time()
     while True:
         deadline = time.monotonic() + seconds if seconds else None
         try:
@@ -2217,6 +2277,8 @@ def cmd_cleanup(args):
                 log(f"cleanup: another collector is running; waiting to collect {_covered_root()}")
             atomic_json(marker, blocked)
             time.sleep(FALLBACK_LOCK_POLL)
+            if _stamp(read_json(marker).get("completed_at")) > started:
+                return 0  # a collector covering this root finished meanwhile
     if not args.dry_run:
         report_fallback(getattr(args, "fallback_marker", None), report)
     print(json.dumps(report, indent=2))

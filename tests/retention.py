@@ -1517,17 +1517,34 @@ print('{"result":"kept on protocol stdout"}', flush=True)
         self.assertEqual(run.call_args.args[0][-1], "tauceti-cleanup.service")
 
     def test_a_unit_collecting_registered_roots_needs_no_fallback_for_this_root(self):
-        atomic_json(
-            activity.root() / "cleanup-service.json", dict(installed=True, root="/elsewhere", registered_roots=True)
-        )
-        with patch.object(subprocess, "run"):
-            retention.request_cleanup(fallback=True)  # registers this root first
-        self.fallback.assert_not_called()
-        self.assertIn(retention._covered_root(), map(str, retention.registered_roots()))
-        atomic_json(activity.root() / "cleanup-service.json", dict(installed=True, root="/elsewhere"))
-        with patch.object(subprocess, "run"):
-            retention.request_cleanup(fallback=True)  # an older unit covers only its own root
-        self.fallback.assert_called_once_with(activity.root())
+        legacy = patch.object(retention, "legacy_project", return_value=True)
+        legacy.start()
+        self.addCleanup(legacy.stop)
+        service = activity.root() / "cleanup-service.json"
+        unit = dict(installed=True, root="/elsewhere", registered_roots=True)
+        with patch.object(retention, "_unit_digest", return_value="this unit"):
+            atomic_json(service, dict(unit, unit="this unit"))
+            with patch.object(subprocess, "run"):
+                retention.request_cleanup(fallback=True)  # registers this root first
+            self.fallback.assert_not_called()
+            self.assertIn(retention._covered_root(), map(str, retention.registered_roots()))
+            for stale in (
+                dict(unit, unit="a unit another activity directory wrote since"),
+                dict(unit, registered_roots=False),
+            ):
+                atomic_json(service, stale)
+                with patch.object(subprocess, "run"):
+                    retention.request_cleanup(fallback=True)
+        self.assertEqual(self.fallback.call_count, 2)
+
+    def test_a_second_fallback_for_a_root_does_not_start_while_one_runs(self):
+        self.real_fallback()
+        marker = retention._fallback_marker(activity.root())
+        with retention.locked(retention._fallback_lease(marker)), patch.object(subprocess, "Popen") as spawned:
+            retention._fallback_collector(activity.root())
+        spawned.assert_not_called()
+        with retention.locked(retention._fallback_lease(marker)):
+            self.assertEqual(retention.cmd_cleanup(self.fallback_args(marker)), 0)  # exits at once
 
     def fallback_args(self, marker):
         from types import SimpleNamespace
