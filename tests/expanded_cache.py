@@ -518,6 +518,41 @@ class Cache(unittest.TestCase):
                 raise OSError("fetch failed")
         self.assertTrue(free())
 
+    def test_other_rounds_share_only_downloads_never_private_seeds(self):
+        archives = self.pool / "archives"
+        archives.mkdir(exist_ok=True)
+        pooled, downloaded, private_only = ("a" * 16 + ".ltar", "b" * 16 + ".ltar", "c" * 16 + ".ltar")
+        (archives / pooled).write_bytes(b"pool")
+        donor = self.root / "donor"
+        (donor / "artifacts").mkdir(parents=True)
+        (donor / "artifacts" / private_only).write_bytes(b"maybe corrupt")
+        env = dict(LAKE_CACHE_DIR=str(donor), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        leftover = self.pool / "downloads" / "prepare-abandoned"
+
+        def abandon(download, *args, **options):
+            # A round killed after its turn leaves its tree and list; a later round reads them.
+            shutil.copytree(download, leftover)
+
+        with patch.object(cache, "expand", side_effect=abandon), cache.preparation(self.root, env) as warm:
+            (Path(warm["LAKE_CACHE_DIR"]) / "artifacts" / downloaded).write_bytes(b"verified by Lake")
+            atomic_json(Path(warm["LAKE_CACHE_DIR"]) / "outputs/TauCeti" / ("d" * 16 + ".json"), dict(data=downloaded))
+        listed = json.loads((leftover / cache.SHARED_DOWNLOADS).read_text())["archives"]
+        self.assertEqual(listed, sorted([pooled, downloaded]))
+        (leftover / "artifacts" / pooled).unlink()  # only the abandoned tree's own copy is left
+        env = dict(LAKE_CACHE_DIR=str(self.root / "receiver"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        with patch.object(cache, "expand"), cache.preparation(self.root, env) as warm:
+            seeded = sorted(p.name for p in (Path(warm["LAKE_CACHE_DIR"]) / "artifacts").iterdir())
+        self.assertEqual(seeded, [pooled, downloaded])
+
+    def test_a_fetch_turn_held_too_long_is_passed_by(self):
+        env = dict(LAKE_CACHE_DIR=str(self.root / "private"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        report = {}
+        with patch.object(cache, "FETCH_TURN_SECONDS", 0.5), patch.object(cache, "expand"):
+            with cache._flock(cache.lock_path(self.pool, "fetch-turn"), deadline=None):
+                with cache.preparation(self.root, env, report=report):
+                    pass
+        self.assertGreaterEqual(report["phases"]["fetch_turn"]["seconds"], 0.4)
+
     def test_entry_lock_contention_waits_then_fails_at_the_deadline(self):
         import fcntl
         import time
