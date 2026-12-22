@@ -79,6 +79,16 @@ METADATA_MISS = "\n".join(
         ),
     ]
 )
+# Codex 0.165.0 and later: a `model_not_found` rejection arrives as the provider's message alone.
+PLAIN_UNSUPPORTED = f"The '{SOL}' model is not supported when using Codex with a ChatGPT account"
+PLAIN_MISSING = f"The model `{SOL}` does not exist or you do not have access to it."
+
+
+def failed_turn(message):
+    stdout = json.dumps({"type": "turn.failed", "error": {"message": message}}) + "\n"
+    return SimpleNamespace(returncode=1, stdout=stdout, stderr="")
+
+
 RAW_FALSE_POSITIVE = SimpleNamespace(returncode=1, stdout="error: model not found\n", stderr="")
 
 
@@ -228,6 +238,22 @@ check(
     (SOL_FALLBACK, 4, None),
 )
 
+selected, _, error, calls, _ = run([failed_turn(PLAIN_UNSUPPORTED), failed_turn(PLAIN_MISSING), OK])
+check(
+    "plain-text rejections from Codex 0.165.0 and later step down",
+    (selected and selected.model, len(calls), error),
+    (SOL_FALLBACK, 3, None),
+)
+
+for label, message in (
+    ("a rate limit quoting the rejection", f"exceeded retry limit, last status: 429: {PLAIN_UNSUPPORTED}"),
+    ("a rejection with trailing text", f"{PLAIN_UNSUPPORTED}. Reconnecting"),
+    ("a plain model mention", "stream closed: model not found in cache"),
+    ("a coded error without a status", json.dumps({"error": {"code": "model_not_found", "message": "try again"}})),
+):
+    selected, _, error, calls, _ = run([failed_turn(message)])
+    check(f"{label} pauses without a downgrade", (selected, len(calls), error is not None), (None, 1, True))
+
 selected, _, error, calls, _ = run([UNAVAILABLE, OK])
 check("a successful confirmation keeps Sol", (selected.model, len(calls), error), (SOL, 2, None))
 
@@ -287,6 +313,9 @@ check(
     (SOL_FALLBACK, 0, True),
 )
 check("the round record is consumed", record, None)
+
+following, probes, warned, _ = round_outcome(failed_turn(PLAIN_UNSUPPORTED).stdout)
+check("a round's plain-text rejection steps down too", (following, probes, warned), (SOL_FALLBACK, 0, True))
 
 following_61, probes_61, warned_61, _ = round_outcome(METADATA_MISS, selected_model=SOL_FALLBACK)
 check(

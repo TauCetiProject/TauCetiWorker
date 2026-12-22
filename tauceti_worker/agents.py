@@ -200,6 +200,12 @@ _CODEX_MODEL_ERROR_MESSAGE = re.compile(
     r"|model .*?not entitled|not entitled to (?:this |use )?model",
     re.I,
 )
+# Since 0.165.0 Codex reports a `model_not_found` rejection as the provider's bare message, without the
+# status and code. Match those sentences whole, so other plain-text failures stay unclassified.
+_CODEX_PLAIN_MODEL_ERROR = re.compile(
+    r"The ['`][^'`]+['`] model is not supported when using Codex with a ChatGPT account\.?"
+    r"|The (?:requested )?model ['`][^'`]+['`] does not exist(?: or you do not have access to it)?\.?"
+)
 _CODEX_MODEL_ACCESS_PROMPT = "Reply with exactly OK. Do not use tools."
 
 
@@ -235,6 +241,8 @@ def _codex_payload_details(payload) -> tuple[int | None, str | None, str | None]
     """Decode one Codex error payload into its HTTP status, message and error code."""
     if not isinstance(payload, str):
         return None
+    if _CODEX_PLAIN_MODEL_ERROR.fullmatch(payload.strip()):
+        return None, payload.strip(), "model_not_found"
     try:
         decoded = json.loads(payload)
     except (TypeError, ValueError):
@@ -256,6 +264,8 @@ def _codex_payload_details(payload) -> tuple[int | None, str | None, str | None]
 
 
 def _codex_model_rejected(status: int | None, message: str | None, code: str | None) -> bool:
+    if status is None:
+        return isinstance(message, str) and _CODEX_PLAIN_MODEL_ERROR.fullmatch(message) is not None
     return bool(
         status in _CODEX_MODEL_ERROR_STATUSES
         and (code == "model_not_found" or isinstance(message, str) and _CODEX_MODEL_ERROR_MESSAGE.search(message))

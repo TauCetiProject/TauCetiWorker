@@ -70,7 +70,9 @@ RUN curl -fsSL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y \
 # The default Claude model (claude-opus-5-6, tauceti_worker/constants.py) needs Claude Code 2.1.354 or later;
 # older clients report it as unrecognized_model and some review sessions then fail.
 ARG CLAUDE_CODE_VERSION=2.1.355
-ARG CODEX_VERSION=0.160.0
+# The default Codex model (gpt-6.2-sol) needs Codex 0.166.0 or later; 0.169.1 is the first release whose
+# bundled model catalog lists it.
+ARG CODEX_VERSION=0.169.1
 RUN npm install -g \
     "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     "@openai/codex@${CODEX_VERSION}"
