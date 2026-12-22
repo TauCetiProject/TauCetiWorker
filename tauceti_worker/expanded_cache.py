@@ -89,6 +89,27 @@ def _flock(path, *, deadline, shared=False):
 
 
 @contextlib.contextmanager
+def fetch_turn(pool):
+    """Hold the host's one TauCeti fetch turn, waiting for a round that holds it.
+
+    Two rounds fetching at once each download every archive neither has seeded into its own
+    download directory: on 23 Dec 2026 two rounds released together fetched 78,909 identical
+    archives side by side. Taking turns, the later round seeds from the earlier one's download
+    directory and the maps it published, and Lake downloads only what is still missing. The turn
+    covers seeding through publication of the revision maps, not expansion, which entry locks
+    already share. A dead holder's turn ends with its process.
+    """
+    path = lock_path(pool, "fetch-turn")
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_flock(path, deadline=None))
+        except BlockingIOError:
+            log("expanded cache: another round is fetching TauCeti archives; waiting to reuse its download")
+            stack.enter_context(_flock(path, deadline=math.inf))
+        yield
+
+
+@contextlib.contextmanager
 def locked(pool, key, *, readonly=False, deadline=None):
     """Exclusive entry lock; with a monotonic `deadline`, wait for it instead of failing at once."""
     directory = pool / "locks"
@@ -1412,14 +1433,26 @@ def preparation(cwd, env, *, refetch=None, report=None):
         except OSError as error:
             raise Unavailable(f"expanded cache download lock unavailable: {error}") from error
         download = Path(tmp)
-        # Pool contains only previously verified CI artifacts; private .ltars are also
-        # candidates, but the native verifier checks their hash before publication.
+        turn = leases.enter_context(contextlib.ExitStack())
+        with measured(report, "fetch_turn"):
+            try:
+                turn.enter_context(fetch_turn(pool))
+            except OSError as error:
+                raise Unavailable(f"expanded cache fetch turn unavailable: {error}") from error
+        # Pool contains only previously verified CI artifacts; private .ltars and other rounds'
+        # downloads (which Lake installs atomically) are also candidates, but the native verifier
+        # checks their hash before publication.
         seeded = set()
         seed_started = clock()
         try:
             wanted = named_archives(pool, cwd, env)
             report["seed_selection"] = "all" if wanted is None else "named"
-            sources = (pool / "archives", private / "artifacts")
+            others = sorted(
+                path / "artifacts"
+                for path in staging.glob("prepare-*")
+                if path.name != download.name and "." not in path.name
+            )
+            sources = (pool / "archives", private / "artifacts", *others)
             candidates = (
                 (path for source in sources for path in source.glob("*.ltar"))
                 if wanted is None
@@ -1492,6 +1525,8 @@ def preparation(cwd, env, *, refetch=None, report=None):
                     revisions = sorted((pool / "revisions/TauCeti").glob("*.jsonl"), key=revision_mtime, reverse=True)
                     for old in revisions[64:]:
                         old.unlink(missing_ok=True)  # Revision maps: metadata, not build outputs.
+            # The next round can now seed from this download and the maps just published.
+            turn.close()
             if ready and env.get("LAKE_ARTIFACT_CACHE", "1").lower() not in ("0", "false", "off"):
                 try:
                     try:

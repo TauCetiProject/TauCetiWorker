@@ -440,6 +440,84 @@ class Cache(unittest.TestCase):
         with cache._flock(lease, deadline=0, shared=True), cache._flock(lease, deadline=0, shared=True):
             pass
 
+    def test_concurrent_rounds_take_turns_and_reuse_the_first_download(self):
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        git = dict(cwd=checkout, check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "-b", "main"], **git)
+        identity = ["-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", *identity, "commit", "-q", "--allow-empty", "-m", "a"], **git)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], text=True, **git).stdout.strip()
+        archive = "a" * 16 + ".ltar"
+        first_fetching, first_may_finish, first_expanding, second_seeded = (threading.Event() for _ in range(4))
+        seen = {}
+
+        def expand(download, *args, **options):
+            if Path(download) == seen.get("first"):
+                first_expanding.set()
+                # Still expanding (and still holding its download) while the second round seeds.
+                self.assertTrue(second_seeded.wait(10))
+
+        def first():
+            env = dict(LAKE_CACHE_DIR=str(self.root / "first"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+            with cache.preparation(checkout, env) as warm:
+                download = seen["first"] = Path(warm["LAKE_CACHE_DIR"])
+                # Lake's fetch: the map for HEAD and the archive it names.
+                (download / "artifacts").mkdir(parents=True, exist_ok=True)
+                (download / "artifacts" / archive).write_bytes(b"downloaded once")
+                seen["first_inode"] = (download / "artifacts" / archive).stat().st_ino
+                (download / "revisions/TauCeti").mkdir(parents=True, exist_ok=True)
+                rows = ['"2026-12-23"', json.dumps(["b" * 16, archive])]
+                (download / "revisions/TauCeti" / (head + ".jsonl")).write_text("\n".join(rows))
+                first_fetching.set()
+                self.assertTrue(first_may_finish.wait(10))
+
+        def second():
+            env = dict(LAKE_CACHE_DIR=str(self.root / "second"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+            with cache.preparation(checkout, env, report=seen.setdefault("report", {})) as warm:
+                download = Path(warm["LAKE_CACHE_DIR"])
+                seen["second_artifacts"] = sorted(p.name for p in (download / "artifacts").glob("*"))
+                seen["second_inode"] = (download / "artifacts" / archive).stat().st_ino
+                second_seeded.set()
+
+        with patch.object(cache, "expand", side_effect=expand):
+            threads = [threading.Thread(target=first)]
+            threads[0].start()
+            self.assertTrue(first_fetching.wait(10))
+            threads.append(threading.Thread(target=second))
+            threads[1].start()
+            time.sleep(0.5)
+            self.assertNotIn("second_artifacts", seen, "the second round fetched beside the first")
+            first_may_finish.set()
+            self.assertTrue(first_expanding.wait(10))
+            for thread in threads:
+                thread.join(20)
+                self.assertFalse(thread.is_alive())
+        self.assertEqual(seen["second_artifacts"], [archive])
+        # The second round's seed is a link to the first round's download, not a second download.
+        self.assertEqual(seen["second_inode"], seen["first_inode"])
+        self.assertEqual(seen["report"]["seed_selection"], "named")
+        self.assertEqual(seen["report"]["seeded_artifacts"], 1)
+        self.assertGreaterEqual(seen["report"]["phases"]["fetch_turn"]["seconds"], 0.4)
+
+    def test_fetch_turn_ends_before_expansion_and_after_a_failed_fetch(self):
+        env = dict(LAKE_CACHE_DIR=str(self.root / "private"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        turn = cache.lock_path(self.pool, "fetch-turn")
+
+        def free():
+            with cache._flock(turn, deadline=None):
+                return True
+
+        with patch.object(cache, "expand", side_effect=lambda *a, **k: self.assertTrue(free())) as expansion:
+            with cache.preparation(self.root, env):
+                with self.assertRaises(BlockingIOError):
+                    free()
+        self.assertEqual(expansion.call_count, 1)
+        with self.assertRaisesRegex(OSError, "fetch failed"):
+            with cache.preparation(self.root, env):
+                raise OSError("fetch failed")
+        self.assertTrue(free())
+
     def test_entry_lock_contention_waits_then_fails_at_the_deadline(self):
         import fcntl
         import time
