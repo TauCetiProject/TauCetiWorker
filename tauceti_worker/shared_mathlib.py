@@ -71,6 +71,10 @@ class Disabled(NoFallback):
     """An operator switched sharing off: rounds that need Mathlib do not run on this host."""
 
 
+class NotAllowlisted(Unavailable):
+    """The policy names the workers that may share Mathlib, and this worker is not one of them."""
+
+
 class IntegrityFailure(Unavailable):
     pass
 
@@ -155,7 +159,7 @@ def selection(env):
         )
     allowed = env.get("TAUCETI_SHARED_MATHLIB_WORKERS", ",".join(policy["workers"]) if "workers" in policy else None)
     if allowed is not None and env.get("TAUCETI_WORKER_ID", "default") not in allowed.split(","):
-        raise Unavailable("worker is not allowlisted for shared Mathlib, which is required; fix the policy")
+        raise NotAllowlisted("worker is not allowlisted for shared Mathlib, which is required; fix the policy")
     stop_path = pool / "safety-stop.json"
     stop = read_json(stop_path)
     reason = stop.get("reason") or policy.get("safety_stop")
@@ -172,6 +176,25 @@ def selection(env):
 
 def mode(env):
     return selection(env)[0]
+
+
+def worker_refused(env=None, checkout=None):
+    """selection()'s refusal when the policy's allowlist leaves this worker out, else None.
+
+    Reads policy.json and safety-stop.json exactly as a round's view does and writes nothing, so
+    work selection can skip rounds that need Mathlib on a worker the policy refuses (a round would
+    stop at selection() before its agent started). Every other outcome, including the operator's
+    `off` switch, a safety stop and a malformed policy, stays with the round, which reports it.
+    A `checkout` whose manifest proves it has no Mathlib is never refused, as view() never asks."""
+    if checkout is not None and not _names_mathlib(Path(checkout)):
+        return None
+    try:
+        selection(os.environ if env is None else env)
+    except NotAllowlisted as error:
+        return str(error)
+    except (Unavailable, TypeError, ValueError, OverflowError):
+        return None
+    return None
 
 
 def boot_id():

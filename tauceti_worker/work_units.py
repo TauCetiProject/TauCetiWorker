@@ -1015,6 +1015,18 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
     review_pause = None  # the last pause state logged this round, so it is logged once
     lease_backoff_logged = set()  # likewise for a forge's lease back-off, once per kind
+    mathlib_refusal = []  # read at the first candidate that needs shared Mathlib, then kept
+
+    def mathlib_refused(stage, c=None):
+        # A worker the shared Mathlib policy refuses would take the claim, then stop at the view
+        # before its agent started. Skip that work before any claim or fresh PR read. A PR at a fix
+        # or rebase cap is still offered: dispatch closes it without an agent (and refuses the
+        # agent round if the live read finds the cap not reached after all).
+        if stage not in SHARED_MATHLIB_STAGES or (c is not None and _closes_without_agent(w, stage, c)):
+            return False
+        if not mathlib_refusal:
+            mathlib_refusal.append(shared_mathlib_refusal(w))
+        return mathlib_refusal[0] is not None
 
     def lease_held(stage, c):
         # A review lease timeout on this forge pauses its reviews host-wide, a branch lease timeout
@@ -1050,6 +1062,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     ):
         # The lease a peer hint names: closing a PR at the review-error cap takes its branch lease.
         hint_stage = "branch" if stage == "review" and getattr(c, "close_at_review_cap", False) else stage
+        if mathlib_refused(stage, c):
+            continue
         if not opts.dry_run and c.pr and w.counters.read(retry_key(c.pr, c.head)) > time.time():
             w.selection_changed = True
             continue
@@ -1188,7 +1202,15 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
 
     selected_source = "forgejo" if current() else "github"
     destination = os.environ.get("TAUCETI_NEW_PR_FORGE", "github")
-    if want(opts.only, "roadmap") and not getattr(opts, "prs", ()) and destination == selected_source:
+    authoring = want(opts.only, "roadmap") and not getattr(opts, "prs", ()) and destination == selected_source
+    if authoring and mathlib_refused("roadmap"):
+        authoring = False
+        if focused_round and prepared_survey is None:  # multi_source makes its own fallback
+            # This worker cannot author, so its focus slot is no use to it: maintenance and reviews
+            # anywhere are.
+            log("Fleet roadmap focus: shared Mathlib refused; selecting global maintenance")
+            return run_round(w, opts, use_fleet_focus=False)
+    if authoring:
         if sv.roadmap_backpressure:
             # An unknown count on some forge also holds authoring; say so rather than compare the
             # known part with the limit, unless that part already reaches it.
@@ -1939,6 +1961,37 @@ BUBBLE_WORK_REFUSED = (
 # Host agent rounds whose preparation can end in BuildCacheWait, by the commit they prepare.
 CACHE_WAIT_PR_STAGES = {"fix", "fix-ci", "rebase", "bump", "lint-repair"}
 CACHE_WAIT_MAIN_STAGES = {"roadmap", "overlap-fix"}
+# Stages whose agent runs on the host in a Lake checkout, so run_agent_host prepares the shared
+# Mathlib view first (agents.host_build_cache_context) and its policy check can refuse the round.
+# Review, progress and overlap-scan prepare no view.
+SHARED_MATHLIB_STAGES = CACHE_WAIT_PR_STAGES | CACHE_WAIT_MAIN_STAGES
+_shared_mathlib_refusals_logged: set[str] = set()
+
+
+def shared_mathlib_refusal(w=None) -> str | None:
+    """Why this worker's shared Mathlib policy would refuse every SHARED_MATHLIB_STAGES round, or None.
+
+    The same read-only policy check the round's view makes, so a round never claims work its view
+    would then refuse. Read afresh on each call: a policy change applies from the next round. Logged
+    once per process (a worker loop runs each round in its own process)."""
+    from . import shared_mathlib
+
+    reason = shared_mathlib.worker_refused(checkout=getattr(getattr(w, "cfg", None), "checkout", None))
+    if reason and reason not in _shared_mathlib_refusals_logged:
+        _shared_mathlib_refusals_logged.add(reason)
+        log(f"  shared Mathlib: {reason}; skipping {', '.join(sorted(SHARED_MATHLIB_STAGES))} work")
+    return reason
+
+
+def _closes_without_agent(w, stage: str, c: Candidate) -> bool:
+    """Whether dispatch may close this candidate's PR at a cap instead of running an agent."""
+    if stage == "rebase":
+        return bool(getattr(c, "final_resolution", False))
+    if stage != "fix" or not c.pr or getattr(w, "counters", None) is None:
+        return False
+    if c.final_resolution and w.counters.read(f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS:
+        return True
+    return _fix_cap_spent(w, c)
 
 
 def _build_cache_deferral(stage: str, c: Candidate) -> dict | None:
@@ -2100,6 +2153,9 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         checked = validate_agy_model_access(w.cfg, agy_probe_profile)
         if stage != "review":
             opts.authoring_profile = checked
+    if stage in SHARED_MATHLIB_STAGES and shared_mathlib_refusal(w):
+        # Selection offered this candidate for a cap closure that the live read did not confirm.
+        return None
     from . import shared_mathlib
 
     shared_mathlib.set_round_purpose(None)  # stages that need one set it themselves
