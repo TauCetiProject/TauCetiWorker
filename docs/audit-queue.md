@@ -203,9 +203,17 @@ gates.
    from (`TAUCETI_ROADMAP_LISTS_REF`), the content checkout (`prepare_checkout`)
    and the credit store (`credits.store_for`), whose local bare repository is
    the queue's claims clone.
-2. Count the audits left; none left ends the round.
-3. Landings: the round's source's open and recently merged pull requests
-   (`open_prs`, `merged_prs`), through `landing_facts`. A queue closure takes
+   An assessment an earlier round committed and could not publish is published
+   here, with no model run, and that ends the round (see Unpublished
+   assessments).
+2. Count the audits left; none left ends the round. This account's open
+   assessment pull requests of the last day on branches this clone lacks (its
+   other workers' audits) count too.
+3. Landings: the open and recently merged pull requests (`open_prs`,
+   `merged_prs`), through `landing_facts`, of the round's source and of the
+   worker's other one: a round bound to Forgejo reads GitHub's too, and one on
+   GitHub reads Forgejo's when the worker works on both. A source that cannot
+   be read ends the round without an error. A queue closure takes
    its landing commit from the queue proof (`target_queue_landing`) and the
    proving comment's time. The merged listing holds the latest 200 marker pull
    requests only, so every verified landing with a marker is kept in
@@ -226,9 +234,8 @@ gates.
    replaces it for that round. A pull request that an
    assessment of the queued goals cites as marker evidence and that is
    neither listed nor kept (a fresh state directory) is read with `pr_view`
-   and kept from then on; only a round whose source is the GitHub content
-   repository reads these, since an assessment's marker ref is a number there.
-   Those reads share one budget of 40 `pr_view` reads a round with the merge
+   and kept from then on, each by the source its ref names.
+   Those reads share one budget of 40 `pr_view` reads a source and round with the merge
    commit and time of merged rows whose marker names a section of the queued
    goals: the reads asked longest ago first and, on a
    tie, a rebuild first. Landing commits found are reused by later rounds
@@ -254,12 +261,12 @@ gates.
    the newest export an earlier audit plan kept beside it, and with none the
    queue is built without declaration validity. None of these fails or ends the
    round; its queue log line says which happened.
-5. Build the queue over the goals (`TAUCETI_AUDIT_GOALS`, default every goal).
-   Each landing row names the repository the round's source reads, so a round
-   whose source is neither the GitHub content repository nor a commit source
-   (see Target landings) puts no target marker in the queue. A Forgejo-queue
-   round cites its own landings by qualified key and rebuilds only the cited
-   markers of its own repository. The queue log line ends with the count left
+5. Build the queue over the goals (`TAUCETI_AUDIT_GOALS`, default every goal
+   whose items file is a work list; a goal that is not assignable yet has no
+   `tauceti-targets:v1` marker and is left out, and naming one fails the round).
+   Each landing row names the repository its source reads: GitHub's are cited
+   by number, a commit source's (see Target landings) by qualified key, and any
+   other source's landings put no target marker in the queue. The queue log line ends with the count left
    out, in the command's words: `; 1 landing(s) outside the repositories an
    assessment can cite left out of the marker evidence (...)`.
 6. Take the first entry that can be audited now. The exclusions below that
@@ -274,8 +281,10 @@ gates.
      given (a credit at an earlier fingerprint of the section is cited like
      any other);
    - its evidence cannot be checked by the assessments gate: credits when the
-     credit store is Forgejo's (a round on Forgejo queues no marker evidence
-     at all, step 5);
+     credit store is Forgejo's;
+   - it cites a marker that landed, or a credit written at a revision, after
+     the commit the fetched statements describe: the audit reads the library at
+     that commit and would judge the work without its declarations;
    - an assessment pull request for the section's roadmap is open, from any
      account or fork (a head branch `assess/*/<Area>`): it appends to that
      roadmap's `ASSESSMENTS.md`, so a second one would collide with it once the
@@ -284,12 +293,13 @@ gates.
      survey's eligibility check reads local state only and does not see these;
      the round does;
    - another worker holds its roadmap's lease (`audit-area/<Area>`, through
-     the progress round's claim repository, so workers of every account
-     share it). Every section of a roadmap at one revision publishes on the
+     the progress round's claim repository on GitHub, so workers of every
+     account share it, whichever forge they work on). Every section of a roadmap at one revision publishes on the
      same branch, so the lease is the roadmap's, not the section's, and is
      held until publication ends;
-   - a round gave up on it within the last day, at the same fingerprint and
-     evidence.
+   - a round gave up on it within the last day (an hour when a marker it cites
+     could not be read or is not on the documented history), at the same
+     fingerprint and evidence.
    Among entries of one reason, those whose credits were all written by other
    accounts come first. Marker authors are not read for this, since that is a
    read per marker.
@@ -297,20 +307,29 @@ gates.
    roadmap clone.
 8. Evidence file (`tauceti-audit-evidence/v1`): each credit with its record
    from the claims clone; each marker with the author, title and body the
-   source's `pr_view` gives.
+   `pr_view` of the source its ref names gives. A marker that cannot be read
+   gives the entry up for an hour: without its author the record would say
+   `independent: false`, which the assessments gate refuses once it reads the
+   author itself.
 9. `audit plan` (on the entry alone, written as a one-entry queue without its
    `chains` and `marks`, which the command does not take), `audit facts`,
-   `audit prompt`.
+   `audit prompt`. The plan is given the branch the documented commit must be on:
+   `origin/docgen`, or the mainline when the content repository has no such
+   branch, as on Forgejo. Facts that place no pull request of a marker on the
+   documented history end the round before the model runs. Exit 77 (the
+   documentation site does not serve a file) is a wait, not an error.
 10. The model writes its answer to one file in a fresh directory: the
     progress-report round's model path (`run_agent_host`, the worker's agent
     and authoring profile, on the host). The prompt fences the untrusted text;
-    the round adds only where to write the answer.
+    the round adds only where to write the answer. The roadmap's lease is
+    renewed throughout, and checked before each model run.
 11. `audit check`. A refused answer is sent back once with the refusal; a
     second refusal gives the entry up for a day, recorded with the reason.
     A refused answer writes no record, so it spends no audit.
 12. `audit apply --auditor LOGIN` writes the record(s); the round commits them
     on `assess/<R7>/<Area>`, pushes the branch (to the roadmap repository when
-    the account may push there, else to its fork) and opens the pull request.
+    the account may push there, else to its fork, found by ancestry and made
+    when there is none) and opens the pull request.
     Just before pushing it renews the roadmap's lease, lists the open
     assessment pull requests again and reads the branch; the push is
     conditional on that reading (`--force-with-lease`, create-only when the
@@ -325,9 +344,25 @@ roadmap into one pull request would save pull requests but not model runs,
 which are the cost; it would make one refused record hold back the others,
 and a round would run for as many model calls as it batched.
 
+### Unpublished assessments
+
+The commit's branch, title and body are kept in `audit/pending/<Area>.json` in
+the worker's state from before the push until the pull request is open. When
+the push or the pull request fails, the round fails, and a later one takes the
+roadmap's lease and publishes the same commit. It is dropped, with its branch,
+when a pull request with that head commit exists already, open or not; when it
+is more than a day old; when the worker's account changed; when the roadmap's
+`ASSESSMENTS.md` changed on `main` since; and when another assessment pull
+request for the roadmap is open.
+
 ### Forges
 
-Every read goes through the round's source and so works on GitHub and
-Forgejo: `open_prs`, `merged_prs`, `target_queue_landing`, `pr_view` and the
-credit store. The pull request goes to the roadmap repository, which the
-worker knows on GitHub only, as the assessments gate does.
+The content is read on GitHub and Forgejo alike: `open_prs`, `merged_prs`,
+`target_queue_landing`, `pr_view` and the content checkout. The roadmap
+repository, the assessments gate and the lease are on GitHub for every worker,
+so a round bound to a Forgejo source runs those steps (login, clone, listing,
+lease, commit, push, pull request) with the worker's own GitHub credentials
+(`worker_sources.shared_github_environment`), as roadmap authoring does its
+target leases. A Forgejo-only worker (`--no-github --forgejo`) therefore needs
+a GitHub login too; without one its audit rounds wait. A worker on both forges
+is offered audits by its GitHub survey only, so they are paced once.

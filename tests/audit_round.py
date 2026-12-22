@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -176,12 +177,17 @@ class ForgejoQueueSource(Source):
     )
 
 
+def pull(number, author="other", created=None, branch="assess/abc1234/Alg"):
+    """An open assessment pull request as `open_assessments` gives it."""
+    return {"number": number, "author": author, "created": created, "branch": branch}
+
+
 class Roadmap:
     """The roadmap repository: who publishes, its open assessment pull requests, and publication."""
 
     def __init__(self, url, open_areas=None):
         self.clone_url, self.open_areas, self.published = url, dict(open_areas or {}), []
-        self.contended, self.leases = "", set()
+        self.contended, self.leases, self.fail, self.pulls = "", set(), "", {}
 
     def login(self):
         return "auditor"
@@ -189,7 +195,12 @@ class Roadmap:
     def open_assessments(self):
         return dict(self.open_areas)
 
+    def find_published(self, branch, commit):
+        return self.pulls.get((branch, commit))
+
     def publish(self, clone, branch, title, body, login):
+        if self.fail:
+            raise Die(self.fail)
         if self.contended:
             raise ar.Contended(self.contended)
         self.leases = set(Claim.live)
@@ -359,7 +370,7 @@ class Round(unittest.TestCase):
         self.assertEqual(material["argv"], [".github/scripts/gen_goals.py", "--material", "Alg.1.2"])
         self.assertEqual(Path(material["cwd"]).resolve(), clone.resolve())
         self.assertEqual(
-            ar.material_argv("Alg.1.2"), ["python3", ".github/scripts/gen_goals.py", "--material", "Alg.1.2"]
+            ar.material_argv("Alg.1.2"), [sys.executable, ".github/scripts/gen_goals.py", "--material", "Alg.1.2"]
         )
         work = Path(plan["argv"][plan["argv"].index("--queue") + 1]).parent
         tool = self.tool.split()
@@ -382,6 +393,8 @@ class Round(unittest.TestCase):
                 str(work / "evidence.json"),
                 "--code-dir",
                 code,
+                "--ref",
+                "origin/main",
                 "--out",
                 str(work / "plan.json"),
             ],
@@ -484,7 +497,7 @@ class Round(unittest.TestCase):
         self.assertIn("-----BEGIN REFUSAL-----\nthe verdict is not one of the four\n-----END REFUSAL-----", second)
 
     def test_a_second_refusal_gives_the_entry_up_and_the_next_round_takes_the_next_entry(self):
-        with self.assertRaisesRegex(NoProgress, "gave up on Alg.1.2 for a day: the answer was refused twice"):
+        with self.assertRaisesRegex(NoProgress, "gave up on Alg.1.2 for 24 h: the answer was refused twice"):
             self.run_round(["BAD", "BAD again"])
         self.assertEqual(self.stages(), ["statements", "material", "plan", "facts", "prompt", "check", "check"])
         clone = ar.clone_dir(self.worker.cfg)
@@ -519,7 +532,7 @@ class Round(unittest.TestCase):
             self.run_round(["GOOD"])
         self.assertIn("Alg.1.1 (another worker is auditing Alg)", " ".join(str(c.args[0]) for c in log.call_args_list))
         Claim.busy = set()
-        self.roadmap.open_areas = {"Alg": 7}
+        self.roadmap.open_areas = {"Alg": pull(7)}
         Claim.busy = set()
         with self.assertRaisesRegex(NoProgress, "nothing to audit among 2"):
             self.run_round([])
@@ -571,6 +584,267 @@ class Round(unittest.TestCase):
         with self.assertRaisesRegex(NoProgress, "no audits left today"):
             self.run_round([])
         self.assertEqual(self.calls, [])
+
+    def test_a_failed_publication_is_finished_later_without_a_model_run(self):
+        self.roadmap.fail = "audit: opening the pull request failed"
+        with self.assertRaisesRegex(Die, "opening the pull request failed"):
+            self.run_round(["GOOD"])
+        self.assertEqual(self.counters[AUDIT_ERROR_KEY], 1)
+        clone = ar.clone_dir(self.worker.cfg)
+        self.assertEqual(ar.local_branches(clone), ["assess/1234567/Alg"])
+        # The area is leased elsewhere: the assessment waits.
+        self.roadmap.fail, Claim.busy = "", {"audit-area/Alg"}
+        with self.assertRaisesRegex(NoProgress, "nothing to audit"):
+            self.run_round([])
+        Claim.busy = set()
+        rc, model = self.run_round([])
+        self.assertEqual((rc, model.prompts, self.calls), (0, [], []))
+        (made,) = self.roadmap.published
+        self.assertEqual((made["branch"], made["head"]), ("assess/1234567/Alg", "assess/1234567/Alg"))
+        self.assertEqual(made["changed"], "TauCetiRoadmap/Alg/ASSESSMENTS.md")
+        self.assertEqual(self.roadmap.leases, {"audit-area/Alg"})
+        self.assertEqual(list(ar._pending_dir(self.worker.cfg).iterdir()), [])
+
+    def test_an_unpublished_assessment_is_dropped_when_it_was_published_or_cannot_merge(self):
+        clone, now = ar.clone_dir(self.worker.cfg), time.time()
+
+        def fail():
+            self.roadmap.fail = "push failed"
+            with self.assertRaises(Die):
+                self.run_round(["GOOD"])
+            self.roadmap.fail = ""
+            return ar._read_json(ar._pending_dir(self.worker.cfg) / "Alg.json")
+
+        saved = fail()
+        # Its pull request was opened after all, and may be closed by now: it is not opened again.
+        self.roadmap.pulls = {(saved["branch"], saved["commit"]): "https://forge.invalid/roadmap/pull/8"}
+        self.assertFalse(ar.resume(self.worker, self.roadmap, clone, "auditor", now))
+        self.assertEqual((self.roadmap.published, list(ar._pending_dir(self.worker.cfg).iterdir())), ([], []))
+        self.roadmap.pulls = {}
+        for change in ("login", "age", "landed"):
+            saved = fail()
+            if change == "landed":
+                work = self.tmp / "landing"
+                git("clone", "-q", str(self.remote), str(work))
+                (work / saved["path"]).write_text("another assessment\n")
+                git("add", "-A", cwd=work)
+                git("commit", "-q", "-m", "landed", cwd=work)
+                git("push", "-q", "origin", "main", cwd=work)
+                git("fetch", "-q", "origin", cwd=clone)
+            login = "other" if change == "login" else "auditor"
+            at = now + 2 * aq.DAY_S if change == "age" else now
+            git("checkout", "-q", "-f", "main", cwd=clone)
+            self.assertFalse(ar.resume(self.worker, self.roadmap, clone, login, at), change)
+            self.assertEqual(self.roadmap.published, [], change)
+            self.assertEqual(ar.local_branches(clone), [], change)
+            self.assertEqual(list(ar._pending_dir(self.worker.cfg).iterdir()), [], change)
+
+    def test_audits_of_this_accounts_other_workers_count_while_their_pull_requests_are_open(self):
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
+        now = time.time()
+        self.roadmap.open_areas = {"Num": pull(9, "Auditor", now - 60, "assess/abc1234/Num")}
+        with self.assertRaisesRegex(NoProgress, "no audits left today"):
+            self.run_round([])
+        for other in (pull(9, "someone", now, "assess/abc1234/Num"), pull(9, "auditor", now - 2 * aq.DAY_S)):
+            self.assertEqual(ar.spent_elsewhere({"Num": other}, self.tmp, "auditor", now), 0)
+
+    def test_a_lease_lost_during_a_model_run_ends_the_round_before_the_next(self):
+        class Lost(Claim):
+            def renew(self):
+                self.held = []
+                return True  # _ProgressClaim renews nothing successfully once its lease is dropped
+
+        with patch.object(ar, "_claim", Lost), self.assertRaisesRegex(NoProgress, "lease on the area lapsed"):
+            _, model = self.run_round(["BAD", "GOOD"])
+            self.assertEqual(len(model.prompts), 1)
+        self.assertEqual(self.roadmap.published, [])
+
+    def test_the_lease_is_renewed_while_the_model_runs(self):
+        renewed = threading.Event()
+        claim = Claim()
+        claim.held = ["audit-area/Alg"]
+        with patch.object(claim, "renew", lambda: renewed.set() or True), patch.object(ar, "RENEW_S", 0.01):
+            with ar._renewing(claim):
+                self.assertTrue(renewed.wait(5))
+
+    def test_a_marker_that_cannot_be_read_is_passed_over_for_an_hour(self):
+        self.source.views[10].pop("body")
+        self.store.read = lambda: {}
+        with patch.object(cr, "store_for", lambda state, source=None: SimpleNamespace(read=dict)):
+            with self.assertRaisesRegex(NoProgress, "gave up on Alg.1.1 for 1 h: marker 10 could not be read"):
+                self.run_round([])
+        self.assertEqual(self.stages(), ["statements"])
+
+    def test_evidence_newer_than_the_documented_library_waits(self):
+        documented = git("rev-parse", "HEAD", cwd=self.content)
+        git("commit", "-q", "--allow-empty", "-m", "newer", cwd=self.content)
+        self.source.views[10]["mergeCommit"] = {"oid": git("rev-parse", "HEAD", cwd=self.content)}
+        os.environ["FAKE_STATEMENTS_PATH"] = str(write_statements(self.tmp / "s.json.gz", documented))
+        with patch.object(cr, "store_for", lambda state, source=None: SimpleNamespace(read=dict)):
+            with patch.object(ar, "log") as log, self.assertRaisesRegex(NoProgress, "nothing to audit among 1"):
+                self.run_round([])
+        self.assertIn(
+            "marker 10 landed after the documented library", " ".join(str(c.args[0]) for c in log.call_args_list)
+        )
+        facts = {"evidence": [{"kind": "marker", "ref": "10", "pulls": [{"status": "not-landed"}]}]}
+        self.assertEqual(ar._not_landed(facts), ["10"])
+        facts["evidence"][0]["pulls"].append({"status": "expanded"})
+        self.assertEqual(ar._not_landed(facts), [])
+
+    def test_an_unavailable_documentation_file_is_a_wait_and_any_other_fault_an_error(self):
+        real = ar.run_tool
+
+        def tool(cfg, *args):
+            return subprocess.CompletedProcess(args, 77, "", "audit: 404\n") if args[0] == "plan" else real(cfg, *args)
+
+        with (
+            patch.object(ar, "run_tool", tool),
+            self.assertRaisesRegex(NoProgress, "waits for the documentation: audit"),
+        ):
+            self.run_round([])
+        self.assertFalse(self.counters.get(AUDIT_ERROR_KEY))
+        with patch.object(ar, "records", side_effect=OSError("disk")), self.assertRaises(OSError):
+            self.run_round([])
+        self.assertEqual(self.counters[AUDIT_ERROR_KEY], 1)
+
+    def test_goals_that_are_not_work_lists_are_left_out_unless_named(self):
+        lists = self.tmp / "lists"
+        (lists / "goals").mkdir(parents=True)
+        (lists / "goals" / "G-items.md").write_text(GOAL)
+        (lists / "goals" / "Draft-items.md").write_text(GOAL.split("\n", 1)[1])
+        os.environ["TAUCETI_AUDIT_GOALS"] = ""
+        self.assertEqual(len(ar.round_goals(lists)), 1)
+        (lists / "goals" / "G-items.md").unlink()
+        with self.assertRaisesRegex(NoProgress, "no goal's items file is a work list"):
+            ar.round_goals(lists)
+        os.environ["TAUCETI_AUDIT_GOALS"] = "Draft"
+        with self.assertRaisesRegex(Die, "not a target list"):
+            ar.round_goals(lists)
+
+    def test_apply_naming_a_file_of_another_roadmap_is_refused(self):
+        real = ar.run_tool
+
+        def tool(cfg, *args):
+            out = real(cfg, *args)
+            if args[0] == "apply":
+                out.stdout = out.stdout.replace("path: TauCetiRoadmap/Alg/", "path: TauCetiRoadmap/Num/")
+            return out
+
+        with patch.object(ar, "run_tool", tool), self.assertRaisesRegex(Die, "file of one roadmap"):
+            self.run_round(["GOOD"])
+
+    def test_the_plan_reads_docgen_where_the_content_repository_has_it(self):
+        self.assertEqual(ar.content_ref(self.content), "origin/main")
+        git("update-ref", "refs/remotes/origin/docgen", "HEAD", cwd=self.content)
+        self.assertEqual(ar.content_ref(self.content), "origin/docgen")
+
+    def test_a_round_bound_to_forgejo_reads_both_forges_and_publishes_on_github(self):
+        key = "forgejo:https://git.taucetiproject.org/taucetiproject/tauceti@1#42"
+        native = ForgejoQueueSource(
+            merged_rows=[
+                {
+                    "number": 42,
+                    "state": "MERGED",
+                    "baseRefName": "main",
+                    "body": marker_body("Alg.1.3"),
+                    "url": "https://git.taucetiproject.org/TauCetiProject/TauCeti/pulls/42",
+                }
+            ],
+            views={
+                42: {
+                    "mergedAt": "2026-12-02T00:00:00Z",
+                    "mergeCommit": {"oid": "8" * 40},
+                    "author": {"login": "native", "id": "forgejo:https://git.taucetiproject.org/users/7"},
+                    "title": "Alg 1.3",
+                    "body": marker_body("Alg.1.3"),
+                }
+            },
+        )
+        native.direct_source = True
+        self.worker.gh = native
+        canonical = self.tmp / "Owner" / "Roadmap"
+        canonical.parent.mkdir()
+        git("clone", "-q", "--bare", str(self.remote), str(canonical))
+        seen, wrapper = [], self.tmp / "state" / "bin"
+
+        def ambient(step):
+            source = worker_sources.current()
+            environment = {k for k in os.environ if k.startswith("TAUCETI_SOURCE_")}
+            seen.append(
+                (step, source, environment, str(wrapper) in os.environ["PATH"], "TAUCETI_CLAIM_SH" in os.environ)
+            )
+
+        github = self.source
+
+        class GitHub(Source):
+            def __init__(self, repo=TAUCETI):
+                super().__init__(merged_rows=github.merged_rows, views=github.views)
+                self.repo = repo
+
+            def merged_prs(self, search, *, limit):
+                ambient("listing")
+                return super().merged_prs(search, limit=limit)
+
+            def pr_view(self, number, fields):
+                ambient("view")
+                return super().pr_view(number, fields)
+
+            def _gh(self, args):
+                ambient(" ".join(args[:2]))
+                out = "https://github.com/Owner/Roadmap/pull/5\n" if args[1] == "create" else "[]"
+                return subprocess.CompletedProcess(args, 0, out, "")
+
+        class Leased(Claim):
+            def __init__(self):
+                ambient("lease")
+                super().__init__()
+
+        def login():
+            ambient("login")
+            return "auditor"
+
+        bound = {
+            "GH_TOKEN": "github-token",
+            "TAUCETI_WORKER_FORGES": "forgejo",
+            "TAUCETI_SOURCE_BINDING": "{}",
+            "TAUCETI_SOURCE_STATE": str(self.tmp / "state"),
+            "TAUCETI_CLAIM_SH": str(wrapper / "claim-source"),
+            "GIT_AUTHOR_NAME": "native",
+            "GIT_AUTHOR_EMAIL": "native@noreply.git.taucetiproject.org",
+            "GIT_COMMITTER_NAME": "native",
+            "GIT_COMMITTER_EMAIL": "native@noreply.git.taucetiproject.org",
+            "PATH": f"{wrapper}{os.pathsep}{os.environ['PATH']}",
+        }
+        os.environ.pop("TAUCETI_GITHUB_ACCOUNT", None)
+        marker = worker_sources._selected.set(native)
+        self.addCleanup(worker_sources._selected.reset, marker)
+        self.roadmap = ar.GitHubRoadmap("Owner/Roadmap", base_url=f"file://{self.tmp}")
+        with (
+            patch.dict(os.environ, bound),
+            patch.object(worker_sources, "current", worker_sources._selected.get),
+            patch.object(ar, "_claim", Leased),
+            patch("tauceti_worker.github.GitHub", GitHub),
+            patch("tauceti_worker.github._github_me", login),
+            patch("tauceti_worker.github.can_push", lambda repo: worker_sources.current() is None),
+            patch.object(cr, "store_for", lambda state, source=None: SimpleNamespace(read=dict)),
+        ):
+            self.assertEqual(self.run_round(["GOOD"])[0], 0)
+            # GitHub's marker is the older one, so it is audited first; the round read both forges.
+            queue = ar._read_json(sorted((ar.audit_dir(self.worker.cfg) / "rounds").glob("*/queue.json"))[-1])
+            self.assertEqual(queue["entries"][0]["evidence"], [{"kind": "marker", "ref": "10"}])
+            kept = ar._read_json(ar._landings_file(self.worker.cfg))["kept"]
+            self.assertEqual(len(kept), 2)
+            ctx = ar.Context(login="auditor")
+            entry = {"evidence": [{"kind": "marker", "ref": key}, {"kind": "marker", "ref": "10"}]}
+            evidence = ar.evidence_file(entry, ctx, ar.round_sources(self.worker))["evidence"]
+            self.assertEqual([e["author"] for e in evidence], ["native", "writer"])
+        self.assertEqual({s for s, *_ in seen}, {"login", "pr list", "listing", "view", "lease", "pr create"})
+        self.assertEqual({(source, *map(bool, rest)) for _, source, *rest in seen}, {(None, False, False, False)})
+        branch = "assess/1234567/Alg"
+        self.assertEqual(
+            git("--git-dir", str(canonical), "log", "-1", "--format=%an %ae %cn", branch),
+            "auditor auditor@users.noreply.github.com auditor",
+        )
 
     def validity_round(self):
         """Run a round; the statements commit the queue was built with (None without) and the log."""
@@ -1045,7 +1319,7 @@ class Choosing(unittest.TestCase):
         self.assertIsNone(ar.skip_reason(self.entry(("credit", "d" * 40)), ctx, now))
         self.assertIn("not in the claims clone", ar.skip_reason(self.entry(("credit", "f" * 40)), ctx, now))
         self.assertEqual(
-            ar.skip_reason(self.entry(("marker", "1")), self.ctx(open_areas={"Alg": 7}), now),
+            ar.skip_reason(self.entry(("marker", "1")), self.ctx(open_areas={"Alg": pull(7)}), now),
             "an assessment pull request for Alg is open (#7)",
         )
         # A malformed chain with readable evidence is audited on that evidence, without its chains.
@@ -1090,23 +1364,42 @@ class CommandLines(unittest.TestCase):
             )
 
 
+def fork_pages(fork=None, login="auditor"):
+    """GitHub's answer to `github_forks.discover`: the account's repositories and the upstream."""
+    node = {
+        "id": "R_fork",
+        "name": (fork or "/").split("/")[1],
+        "nameWithOwner": fork,
+        "isFork": True,
+        "isArchived": False,
+        "isLocked": False,
+        "viewerPermission": "ADMIN",
+        "owner": {"login": login},
+        "parent": {"id": "R_up", "nameWithOwner": "Owner/Roadmap", "parent": None},
+    }
+    repositories = {"nodes": [node] if fork else [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+    repository = {"id": "R_up", "nameWithOwner": "Owner/Roadmap", "isPrivate": False}
+    return [{"data": {"viewer": {"login": login, "repositories": repositories}, "repository": repository}}]
+
+
 class Publication(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="audit-publish-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.fork = self.tmp / "auditor" / "Roadmap"
+        self.fork = self.tmp / "auditor" / "Roadmap-1"
         self.fork.parent.mkdir()
         git("init", "-q", "--bare", str(self.fork))
         self.clone = self.tmp / "clone"
         git("init", "-q", "-b", "assess/1234567/Alg", str(self.clone))
         git("commit", "-q", "--allow-empty", "-m", "Assess", cwd=self.clone)
         self.calls = []
+        self.forks = [fork_pages("auditor/Roadmap-1")]
 
     def gh(self, rows=None):
         def run(args):
             self.calls.append(args)
             out = {
-                "api": "Owner/Roadmap\n",
+                "api": json.dumps(self.forks.pop(0) if len(self.forks) > 1 else self.forks[0]),
                 "pr list": json.dumps(rows or []),
                 "pr create": "https://github.com/Owner/Roadmap/pull/5\n",
             }
@@ -1123,10 +1416,10 @@ class Publication(unittest.TestCase):
         ):
             url = roadmap.publish(self.clone, "assess/1234567/Alg", "Assess Alg.1.1 at 1234567", "body", "auditor")
         self.assertEqual(url, "https://github.com/Owner/Roadmap/pull/5")
-        fork, parent, listing, create = self.calls
+        # The account's renamed fork is found by ancestry, and none is made.
+        found, listing, create = self.calls
+        self.assertEqual(found[:2], ["api", "graphql"])
         self.assertEqual(listing[:2], ["pr", "list"])
-        self.assertEqual(fork, ["repo", "fork", "Owner/Roadmap", "--clone=false"])
-        self.assertEqual(parent, ["api", "repos/auditor/Roadmap", "--jq", ".parent.full_name"])
         body_file = create[-1]
         self.assertEqual(
             create,
@@ -1207,16 +1500,47 @@ class Publication(unittest.TestCase):
             git("--git-dir", str(canonical), "rev-parse", branch), git("rev-parse", "HEAD", cwd=clones["b"])
         )
 
+    def test_a_missing_fork_is_made_once_and_waited_for(self):
+        roadmap = ar.GitHubRoadmap("Owner/Roadmap")
+        self.forks = [fork_pages(), fork_pages(), fork_pages("auditor/Roadmap")]
+        with (
+            patch.object(roadmap, "_gh", self.gh()),
+            patch("tauceti_worker.github.can_push", lambda repo: None),
+            patch.object(ar.time, "sleep"),
+        ):
+            self.assertEqual(roadmap.push_repository("Auditor"), "auditor/Roadmap")
+            self.assertEqual(
+                [c for c in self.calls if c[0] == "repo"], [["repo", "fork", "Owner/Roadmap", "--clone=false"]]
+            )
+            with self.assertRaisesRegex(Die, "no fork of Owner/Roadmap under someone"):
+                roadmap.push_repository("someone")
+
+    def test_a_pull_request_is_published_by_its_head_commit(self):
+        roadmap = ar.GitHubRoadmap("Owner/Roadmap")
+        rows = [
+            {"number": 4, "url": "https://github.com/Owner/Roadmap/pull/4", "headRefOid": "a" * 40},
+            {"number": 5, "url": "https://github.com/Owner/Roadmap/pull/5", "headRefOid": "b" * 40},
+        ]
+        with patch.object(roadmap, "_gh", self.gh(rows)):
+            self.assertEqual(roadmap.find_published("assess/1234567/Alg", "b" * 40), rows[1]["url"])
+            self.assertIsNone(roadmap.find_published("assess/1234567/Alg", "c" * 40))
+        self.assertIn("all", self.calls[0])
+
     def test_open_assessment_pull_requests_of_any_account_are_read_by_area(self):
         roadmap = ar.GitHubRoadmap("Owner/Roadmap")
         rows = [
             {"number": 9, "headRefName": "assess/1234567/Alg"},
-            {"number": 3, "headRefName": "assess/abc1234/Alg"},
+            {
+                "number": 3,
+                "headRefName": "assess/abc1234/Alg",
+                "author": {"login": "other"},
+                "createdAt": "2026-12-20T00:00:00Z",
+            },
             {"number": 4, "headRefName": "progress/x"},
             {"number": 5, "headRefName": "assess/Num"},
         ]
         with patch.object(roadmap, "_gh", self.gh(rows)):
-            self.assertEqual(roadmap.open_assessments(), {"Alg": 3})
+            self.assertEqual(roadmap.open_assessments(), {"Alg": pull(3, created=1797724800)})
         self.assertEqual(
             self.calls,
             [
@@ -1230,7 +1554,7 @@ class Publication(unittest.TestCase):
                     "--limit",
                     "1000",
                     "--json",
-                    "number,headRefName",
+                    "number,headRefName,author,createdAt",
                 ]
             ],
         )

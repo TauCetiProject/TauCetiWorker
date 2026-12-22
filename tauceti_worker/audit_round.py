@@ -13,11 +13,16 @@ prompt), the model, `check` (one retry with the refusal) and `apply`; commit the
     landings(source, sections, ...)  landing rows: the listing and every verified landing kept
     tool_argv / material_argv        the command lines the round runs
     skip_reason(entry, ctx, now)     why an entry cannot be audited now, or None
+    resume(w, roadmap, clone, ...)   publish an assessment an earlier round could not, with no model run
     GitHubRoadmap                    where assessment pull requests are opened
+
+The roadmap repository, its open assessments and the area leases are GitHub's for every worker, also
+in a round bound to a Forgejo source: those steps run inside `_on_github`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -25,14 +30,16 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import audit_queue as aq
-from .config import Die, NoProgress, audit_goals, audits_enabled, audits_per_day, log
-from .constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY, ROADMAP
+from .config import Die, NoProgress, SourceUnavailable, audit_goals, audits_enabled, audits_per_day, log
+from .constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY, CLAIM_TTL_S, ROADMAP
 
 QUEUE_LIMIT = 10
 MAX_ENRICHED = 40  # pr_view reads per round: cited rebuilds, landing commits, stale kept rows
@@ -40,6 +47,10 @@ REREAD_S = aq.DAY_S  # a kept landing the listing no longer shows is read again 
 MAX_AUDIT_ERRORS = 3
 ERROR_BACKOFF_S = 6 * 3600
 GIVE_UP_S = aq.DAY_S
+UNREADABLE_S = 3600  # how long an entry waits after a marker it cites could not be read
+PENDING_S = aq.DAY_S  # how long an unpublished assessment is retried
+RENEW_S = CLAIM_TTL_S / 3
+FORK_WAITS = (2, 4, 8, 16, 30)  # seconds between looks for a fork GitHub is still creating
 KEEP_ROUNDS = 10  # round directories kept for diagnosis
 CLAIM_PREFIX = "audit-area"
 TOOL_ENV = "TAUCETI_AUDIT_TOOL"
@@ -48,8 +59,11 @@ EVIDENCE_SCHEMA = "tauceti-audit-evidence/v1"
 ROADMAP_BASE = "main"
 ANSWER = "answer.md"
 EX_GENERATION_CHANGED = 76
+EX_UNAVAILABLE = 77  # a file the documentation site should serve cannot be read now
 _BRANCH = re.compile(r"assess/([0-9a-f]{7})/([A-Za-z0-9]+)")
 _ANY_ASSESSMENT = re.compile(r"assess/[^/]+/([A-Za-z0-9]+)")
+_RECORDS_PATH = re.compile(r"(?:TauCetiRoadmap|Completed)/([A-Za-z0-9]+)/ASSESSMENTS\.md")
+CONTENT_REF = "origin/docgen"
 OPEN_LIST_LIMIT = 1000
 _CLAIM_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
@@ -76,7 +90,11 @@ Write a corrected answer to the same file, replacing what is there.
 
 
 class GiveUp(Exception):
-    """The audit command, or the round, refuses this entry; the next rounds pass it over for a day."""
+    """The audit command, or the round, refuses this entry; rounds pass it over for `hold` seconds."""
+
+    def __init__(self, why: str, hold: int = GIVE_UP_S):
+        super().__init__(why)
+        self.hold = hold
 
 
 class Contended(Exception):
@@ -118,8 +136,21 @@ def run_tool(cfg, *args: str) -> subprocess.CompletedProcess:
 
 
 def material_argv(key: str) -> list[str]:
-    """The roadmap repository's section material for `key`, run in a roadmap checkout."""
-    return ["python3", MATERIAL_SCRIPT, "--material", key]
+    """The roadmap repository's section material for `key`, run in a roadmap checkout. The script needs
+    Python 3.11, which this process has and a host's `python3` may not."""
+    return [sys.executable, MATERIAL_SCRIPT, "--material", key]
+
+
+def content_ref(checkout: Path) -> str:
+    """The branch `audit plan` requires the documented commit on: `origin/docgen` where the checkout's
+    remote has it (GitHub), else the mainline (a Forgejo content repository has no such branch)."""
+    from .targets import content_base
+
+    found = subprocess.run(
+        ["git", "-C", str(checkout), "rev-parse", "--verify", "--quiet", f"{CONTENT_REF}^{{commit}}"],
+        capture_output=True,
+    )
+    return CONTENT_REF if found.returncode == 0 else f"origin/{content_base()}"
 
 
 # --- state -----------------------------------------------------------------------------------------
@@ -176,13 +207,13 @@ def given_up(cfg) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def record_give_up(cfg, entry: dict, why: str, now: float) -> None:
-    """Pass `entry` over until a day from `now`, while its fingerprint and evidence stay the same."""
+def record_give_up(cfg, entry: dict, why: str, now: float, hold: int = GIVE_UP_S) -> None:
+    """Pass `entry` over until `hold` seconds from `now`, while its fingerprint and evidence stay the same."""
     value = {k: v for k, v in given_up(cfg).items() if isinstance(v, dict) and v.get("until", 0) > now}
     value[entry["key"]] = {
         "fp": entry["fp"],
         "evidence": _evidence_digest(entry),
-        "until": int(now + GIVE_UP_S),
+        "until": int(now + hold),
         "why": why[:500],
     }
     _write_json(_given_up_file(cfg), value)
@@ -232,13 +263,15 @@ def _clock(at: float) -> str:
 class Context:
     """What `skip_reason` judges an entry by. `credits` maps a credit record's commit to its pair and
     record; `open_areas` maps a roadmap area to an open assessment pull request for it, from any
-    account."""
+    account (`GitHubRoadmap.open_assessments`); `undocumented` holds the marker refs and credits that
+    are newer than the documented library (`undocumented_evidence`)."""
 
     login: str
     credits: dict = field(default_factory=dict)
     area_of: dict = field(default_factory=dict)
     open_areas: dict = field(default_factory=dict)
     given_up: dict = field(default_factory=dict)
+    undocumented: dict = field(default_factory=dict)
     credits_unverifiable: str = ""
 
 
@@ -263,9 +296,14 @@ def skip_reason(entry: dict, ctx: Context, now: float) -> str | None:
             continue
         if e["ref"] not in ctx.credits:
             return f"credit {e['ref'][:12]} is not in the claims clone"
+        if e["ref"] in ctx.undocumented:
+            return f"credit {e['ref'][:12]} is newer than the documented library"
+    for e in evidence:
+        if e["kind"] == "marker" and e["ref"] in ctx.undocumented:
+            return f"marker {e['ref']} landed after the documented library"
     area = ctx.area_of.get(entry["key"])
     if area in ctx.open_areas:
-        return f"an assessment pull request for {area} is open (#{ctx.open_areas[area]})"
+        return f"an assessment pull request for {area} is open (#{ctx.open_areas[area]['number']})"
     held = ctx.given_up.get(entry["key"])
     if (
         isinstance(held, dict)
@@ -275,6 +313,17 @@ def skip_reason(entry: dict, ctx: Context, now: float) -> str | None:
     ):
         return f"given up until {_clock(held['until'])}: {held.get('why', '')}"
     return None
+
+
+def undocumented_evidence(rows, ledger: dict, positions: dict, documented: str | None) -> dict:
+    """`{ref: commit}` for the landed markers and credits whose commit comes after `documented`, the
+    commit the audit reads the library at: an audit now would judge them without their declarations."""
+    limit = positions.get(documented)
+    if limit is None:
+        return {}
+    found = {aq.marker_ref(aq.landing_source(row), row["number"]): row.get("revision") for row in rows}
+    found |= {oid: record.data.get("revision") for oid, (_, record) in credit_index(ledger).items() if record.data}
+    return {ref: at for ref, at in found.items() if ref and isinstance(at, str) and positions.get(at, limit) > limit}
 
 
 def _own_evidence(entry: dict, ctx: Context) -> bool:
@@ -615,17 +664,49 @@ def _field(text: str | None, name: str) -> str:
     return next((line[len(prefix) :].strip() for line in (text or "").splitlines() if line.startswith(prefix)), "")
 
 
-def evidence_file(entry: dict, ctx: Context, source) -> dict:
+def round_sources(w) -> list:
+    """The sources whose pull requests this round reads: its own, then the worker's other one. A round
+    bound to Forgejo reads GitHub's; one on GitHub reads Forgejo's when the worker works there too."""
+    from .work_units import _target_reads
+    from .worker_sources import enabled, native_source
+
+    if getattr(w.gh, "direct_source", False) is True:
+        from .github import GitHub
+
+        return [w.gh, _target_reads(GitHub())]
+    return [w.gh, native_source(w.cfg)] if enabled() else [w.gh]
+
+
+def _marker_view(ref: str, sources) -> dict:
+    """The author, title and body of the pull request marker ref `ref` names, from the source it
+    belongs to. GiveUp for a short while when it cannot be read: without its author the record would
+    say `independent: false`, which the assessments gate refuses once it can read the author itself."""
+    from tauceti_tools.forge import ForgeError
+
+    from .github import GitHubError
+
+    for source in sources:
+        number = aq.ref_number(aq.source_of(source) or aq.CONTENT_SOURCE, ref)
+        if number is not None:
+            try:
+                view = source.pr_view(number, ["author", "title", "body"])
+            except (GitHubError, ForgeError):
+                break
+            if isinstance(view, dict) and isinstance(view.get("body"), str):
+                return view
+            break
+    raise GiveUp(f"marker {ref} could not be read", hold=UNREADABLE_S)
+
+
+def evidence_file(entry: dict, ctx: Context, sources) -> dict:
     """The `tauceti-audit-evidence/v1` document for `entry`: each credit with its record, each marker
-    with the author, title and body the source reports (left out when it cannot be read)."""
+    with the title, body and author of its pull request (no author for a deleted account)."""
     out = []
     for e in entry["evidence"]:
         if e["kind"] == "credit":
             out.append({"kind": "credit", "ref": e["ref"], "record": ctx.credits[e["ref"]][1].data})
             continue
-        item = {"kind": "marker", "ref": e["ref"]}
-        number = aq.ref_number(aq.source_of(source) or aq.CONTENT_SOURCE, e["ref"])
-        view = {} if number is None else source.pr_view(number, ["author", "title", "body"]) or {}
+        item, view = {"kind": "marker", "ref": e["ref"]}, _marker_view(e["ref"], sources)
         author = (view.get("author") or {}).get("login")
         if isinstance(author, str) and author:
             item["author"] = author
@@ -644,6 +725,21 @@ def queue_entry_file(entry: dict) -> dict:
 # --- the roadmap repository ------------------------------------------------------------------------
 
 
+@contextlib.contextmanager
+def _on_github():
+    """This worker's GitHub client, credentials and claim namespace, also while the round is bound to a
+    Forgejo source, whose `gh`, Git credentials, lease script and commit identity are Forgejo's."""
+    from .worker_sources import current, shared_github_environment
+
+    if current() is None:
+        yield
+        return
+    with shared_github_environment():
+        for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+            os.environ.pop(name, None)
+        yield
+
+
 class GitHubRoadmap:
     """The roadmap repository, on GitHub as the assessments gate is: who this worker publishes as,
     the open assessment pull requests, and the push and pull request of one assessment branch."""
@@ -660,54 +756,77 @@ class GitHubRoadmap:
 
         return GitHub(self.repo)._gh(args)
 
-    def login(self) -> str:
-        from .github import _github_me
-
-        return _github_me()
-
-    def open_assessments(self) -> dict[str, int]:
-        """`{area: number}` for the open pull requests from a head branch `assess/*/<Area>`, whoever
-        opened them and from whichever fork: one listing of the repository's open pull requests."""
-        p = self._gh(
-            [
-                "pr",
-                "list",
-                "--repo",
-                self.repo,
-                "--state",
-                "open",
-                "--limit",
-                str(OPEN_LIST_LIMIT),
-                "--json",
-                "number,headRefName",
-            ]
-        )
+    def _pulls(self, *args: str, fields: str) -> list[dict]:
+        p = self._gh(["pr", "list", "--repo", self.repo, *args, "--limit", str(OPEN_LIST_LIMIT), "--json", fields])
         if p.returncode:
-            raise Die(f"audit: cannot list open pull requests in {self.repo}: {(p.stderr or '').strip()[-200:]}")
+            raise Die(f"audit: cannot list pull requests in {self.repo}: {(p.stderr or '').strip()[-200:]}")
         rows = json.loads(p.stdout or "[]")
         if len(rows) >= OPEN_LIST_LIMIT:
             # A cut listing could hide an area's open assessment, and a second one would collide with it.
-            raise Die(f"audit: {self.repo} has {OPEN_LIST_LIMIT} or more open pull requests; the listing is cut")
+            raise Die(f"audit: {self.repo} has {OPEN_LIST_LIMIT} or more such pull requests; the listing is cut")
+        return sorted(rows, key=lambda r: r["number"])
+
+    def login(self) -> str:
+        from .github import _github_me
+
+        with _on_github():
+            return _github_me()
+
+    def open_assessments(self) -> dict[str, dict]:
+        """`{area: {number, author, created, branch}}` for the open pull requests from a head branch
+        `assess/*/<Area>`, whoever opened them and from whichever fork: one listing of the
+        repository's open pull requests."""
+        from .github import _parse_iso8601
+
+        with _on_github():
+            rows = self._pulls("--state", "open", fields="number,headRefName,author,createdAt")
         out = {}
-        for row in sorted(rows, key=lambda r: r["number"]):
-            m = _ANY_ASSESSMENT.fullmatch(str(row.get("headRefName") or ""))
-            if m:
-                out.setdefault(m.group(1), row["number"])
+        for row in rows:
+            branch = str(row.get("headRefName") or "")
+            if m := _ANY_ASSESSMENT.fullmatch(branch):
+                author = (row.get("author") or {}).get("login") or ""
+                created = _parse_iso8601(row.get("createdAt"))
+                out.setdefault(
+                    m.group(1), {"number": row["number"], "author": author, "created": created, "branch": branch}
+                )
         return out
 
-    def push_owner(self, login: str) -> str:
-        """The account whose copy of the repository the branch is pushed to: the repository's owner
-        when this account may push there, else this account's fork, made when missing."""
+    def find_published(self, branch: str, commit: str) -> str | None:
+        """The pull request, open or not, whose head is `commit` on a branch named `branch`, or None."""
+        with _on_github():
+            rows = self._pulls("--state", "all", "--head", branch, fields="number,url,headRefOid")
+        return next((r.get("url") or f"#{r['number']}" for r in rows if r.get("headRefOid") == commit), None)
+
+    def push_repository(self, login: str) -> str:
+        """The repository the branch is pushed to: the roadmap repository when this account may push
+        there, else this account's fork of it, found by ancestry and made when missing."""
         from .github import can_push
+        from .github_forks import ForkUnknown, discover
+        from .github_transport import read_context
 
         if can_push(self.repo) is True:
-            return self.repo.split("/")[0]
-        name = self.repo.split("/")[1]
-        self._gh(["repo", "fork", self.repo, "--clone=false"])
-        p = self._gh(["api", f"repos/{login}/{name}", "--jq", ".parent.full_name"])
-        if p.returncode or (p.stdout or "").strip().casefold() != self.repo.casefold():
+            return self.repo
+
+        def read(args):
+            with read_context(fresh=True, direct=True):
+                p = self._gh(args)
+            if p.returncode:
+                raise ForkUnknown((p.stderr or "").strip()[-200:] or "the fork listing failed")
+            return p.stdout
+
+        try:
+            found = discover(read, self.repo)
+            if found["absent"]:
+                self._gh(["repo", "fork", self.repo, "--clone=false"])
+                for wait in FORK_WAITS:
+                    if (found := discover(read, self.repo))["fork"]:
+                        break
+                    time.sleep(wait)
+        except ForkUnknown as error:
+            raise Die(f"audit: cannot find a fork of {self.repo} under {login}: {error}") from None
+        if not found["fork"] or found["actor"] != login.lower():
             raise Die(f"audit: no fork of {self.repo} under {login} to push to")
-        return login
+        return found["fork"]
 
     def _remote_oid(self, url: str, ref: str) -> str:
         """The commit `ref` names in the repository at `url`, or "" when it does not exist."""
@@ -720,12 +839,16 @@ class GitHubRoadmap:
         """Push the clone's HEAD as `branch` and open its pull request; the pull request's URL. The
         caller holds the area's lease. Contended when an assessment pull request for the area is
         open, or the branch moved after it was read here."""
+        with _on_github():
+            return self._publish(clone, branch, title, body, login)
+
+    def _publish(self, clone: Path, branch: str, title: str, body: str, login: str) -> str:
         area = _BRANCH.fullmatch(branch).group(2)
-        owner = self.push_owner(login)
-        url = f"{self.base_url}/{owner}/{self.repo.split('/')[1]}"
+        target = self.push_repository(login)
+        url = f"{self.base_url}/{target}"
         ref = f"refs/heads/{branch}"
         if area in (found := self.open_assessments()):
-            raise Contended(f"an assessment pull request for {area} is open (#{found[area]})")
+            raise Contended(f"an assessment pull request for {area} is open (#{found[area]['number']})")
         expected = self._remote_oid(url, ref)
         # A branch left by a closed pull request is replaced; one that moved since it was read is
         # another writer's, and an empty expectation makes the push create-only.
@@ -750,7 +873,7 @@ class GitHubRoadmap:
                     "--base",
                     ROADMAP_BASE,
                     "--head",
-                    f"{owner}:{branch}",
+                    f"{target.split('/')[0]}:{branch}",
                     "--title",
                     title,
                     "--body-file",
@@ -779,26 +902,65 @@ def do_audit(w, sv, c, opts, bubble, *, roadmap=None) -> int | None:
     w.counters.write(AUDIT_ATTEMPT_KEY, int(time.time()))
     try:
         rc = _round(w, opts, roadmap or GitHubRoadmap())
-    except Die:
+    except NoProgress:
+        raise
+    except Exception:
         w.counters.incr(AUDIT_ERROR_KEY)
         raise
     w.counters.write(AUDIT_ERROR_KEY, 0)
     return rc
 
 
+def round_goals(lists: Path) -> list:
+    """The goals a round queues sections from: those TAUCETI_AUDIT_GOALS names, or every goal whose
+    items file is a work list. A goal that is not assignable yet has no target-list marker."""
+    from .audits_cli import _goals
+    from .targets import GOAL_DIR, MARKER_RE
+
+    names = audit_goals()
+    if names is None:
+        found = sorted((lists / GOAL_DIR).glob("*-items.md"))
+        ready = [p for p in found if MARKER_RE.search(p.read_text(encoding="utf-8"))]
+        if left := [p.name.removesuffix("-items.md") for p in found if p not in ready]:
+            log(f"audit: not yet a work list, left out: {', '.join(left)}")
+        names = [p.name.removesuffix("-items.md") for p in ready]
+        if not names:
+            raise NoProgress("audit: no goal's items file is a work list yet")
+    return _goals(lists, names, False)
+
+
+def spent_elsewhere(opened: dict, clone: Path, login: str, now: float) -> int:
+    """Open assessment pull requests this account made in the last day on branches this clone lacks:
+    its other workers' audits, which no record on the roadmap's main counts yet."""
+    from .credits import same_account
+
+    held = set(local_branches(clone))
+    return sum(
+        same_account(row["author"], login) and (row["created"] or now) > now - aq.DAY_S and row["branch"] not in held
+        for row in opened.values()
+    )
+
+
 def _round(w, opts, roadmap) -> int | None:
+    from tauceti_tools.forge import ForgeError
+
     from . import credits
     from .agents import fetch_ref, prepare_checkout
-    from .audits_cli import _goals
+    from .github import GitHubError
     from .worker_sources import current
 
     limit, now = audits_per_day(), time.time()
     login = roadmap.login()
     clone = clone_dir(w.cfg)
-    if not refresh_clone(clone, roadmap.clone_url):
+    with _on_github():
+        refreshed = refresh_clone(clone, roadmap.clone_url)
+    if not refreshed:
         raise Die(f"audit: refreshing the roadmap clone {clone} failed")
+    if resume(w, roadmap, clone, login, now):
+        return 0
+    opened = roadmap.open_assessments()
     recorded = records(clone)
-    remaining = aq.audits_remaining(limit, recorded, login, now)
+    remaining = max(0, aq.audits_remaining(limit, recorded, login, now) - spent_elsewhere(opened, clone, login, now))
     if remaining == 0:
         raise NoProgress(f"audit: no audits left today ({limit} a day for {login})")
     lists = Path(w.cfg.state) / "refs" / "roadmap"
@@ -813,13 +975,17 @@ def _round(w, opts, roadmap) -> int | None:
     except (credits.StoreUnavailable, Die) as error:
         raise Die(f"audit: cannot read the credit store ({error})") from None
 
-    names = audit_goals()
+    sources = round_sources(w)
     try:
-        chosen, _ = aq.sections(_goals(lists, names or [], names is None), clone)
+        chosen, _ = aq.sections(round_goals(lists), clone)
         classifications, _ = aq.read_classifications(clone)
         inputs = aq.Inputs(now=now, assessments=aq.read_assessments(clone), classifications=classifications)
         inputs.ledger = ledger
-        inputs.landings = landings(w.gh, chosen, _landings_file(w.cfg), cited_markers(recorded, chosen))
+        cited = cited_markers(recorded, chosen)
+        try:
+            inputs.landings = [f for s in sources for f in landings(s, chosen, _landings_file(w.cfg), cited)]
+        except (GitHubError, ForgeError) as error:
+            raise SourceUnavailable(f"audit: the pull requests that landed cannot be read ({error})") from None
         inputs.revisions.update(aq.content_positions(w.cfg.checkout))
         statements, validity = round_statements(w.cfg)
         if statements is not None:
@@ -832,8 +998,11 @@ def _round(w, opts, roadmap) -> int | None:
         login=login,
         credits=credit_index(ledger),
         area_of={s.key: s.area for s in chosen},
-        open_areas=roadmap.open_assessments(),
+        open_areas=opened,
         given_up=given_up(w.cfg),
+        undocumented=undocumented_evidence(
+            inputs.landings, ledger, inputs.revisions, statements.commit if statements is not None else None
+        ),
     )
     if credits.credit_forge() == "forgejo":
         ctx.credits_unverifiable = "the assessments gate reads credits from the GitHub claims repository only"
@@ -862,12 +1031,12 @@ def _round(w, opts, roadmap) -> int | None:
     if entry is None:
         raise NoProgress(f"audit: nothing to audit among {len(due)} due section(s)")
     try:
-        return audit_entry(w, opts, roadmap, entry, ctx, clone, source=w.gh, claim=claim)
+        return audit_entry(w, opts, roadmap, entry, ctx, clone, sources=sources, claim=claim)
     except Contended as lost:
         raise NoProgress(f"audit: {entry['key']} was not published: {lost}") from None
     except GiveUp as refused:
-        record_give_up(w.cfg, entry, str(refused), time.time())
-        raise NoProgress(f"audit: gave up on {entry['key']} for a day: {refused}") from None
+        record_give_up(w.cfg, entry, str(refused), time.time(), refused.hold)
+        raise NoProgress(f"audit: gave up on {entry['key']} for {refused.hold // 3600} h: {refused}") from None
     finally:
         if claim is not None:
             claim.release()
@@ -879,12 +1048,120 @@ def _lease(area: str):
     the open pull request check to publication."""
     if not _CLAIM_KEY.fullmatch(area):
         return None, f"its roadmap {area!r} cannot be leased"
-    claim = _claim()
+    with _on_github():  # a claim keeps the environment it is made in
+        claim = _claim()
     rc = claim.acquire(f"{CLAIM_PREFIX}/{area}")
     if rc == 0:
         return claim, None
     claim.release()
     return None, f"another worker is auditing {area}" if rc == 1 else f"its lease is unavailable (claim rc={rc})"
+
+
+def _held(claim) -> bool:
+    """Whether `claim` still holds its lease, with a full term from now. A claim that has lost its
+    lease holds nothing, and renewing nothing succeeds."""
+    return claim is None or (bool(claim.held) and claim.renew())
+
+
+@contextlib.contextmanager
+def _renewing(claim):
+    """Keep `claim`'s lease through a model run, which may outlast its term."""
+    if claim is None:
+        yield
+        return
+    stop = threading.Event()
+
+    def renew():
+        while claim.held and not stop.wait(RENEW_S):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                claim.renew()
+
+    thread = threading.Thread(target=renew, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
+# --- unpublished assessments ------------------------------------------------------------------------
+
+
+def _pending_dir(cfg) -> Path:
+    return audit_dir(cfg) / "pending"
+
+
+def _git(clone: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
+
+
+def _publish(cfg, roadmap, clone: Path, saved: dict, login: str) -> str:
+    """Publish the committed assessment `saved` describes, keeping it in `pending` until that has
+    succeeded or another writer has the area, so a failed push or pull request costs no second model
+    run. The branch is checked out and the caller holds the area's lease."""
+    kept = _pending_dir(cfg) / f"{_BRANCH.fullmatch(saved['branch']).group(2)}.json"
+    _write_json(kept, saved)
+    try:
+        url = roadmap.publish(clone, saved["branch"], saved["title"], saved["body"], login)
+    except Contended:
+        kept.unlink(missing_ok=True)
+        _discard(clone, saved["branch"])
+        raise
+    kept.unlink(missing_ok=True)
+    return url
+
+
+def _unusable(saved: dict, clone: Path, login: str, now: float) -> str | None:
+    """Why the unpublished assessment `saved` cannot be published any more, or None."""
+    m = _BRANCH.fullmatch(str(saved.get("branch")))
+    if m is None or not all(isinstance(saved.get(k), str) for k in ("commit", "path", "title", "body", "login")):
+        return "its receipt is unreadable"
+    if saved["login"] != login:
+        return f"it was made as {saved['login']}"
+    if not now - PENDING_S < saved.get("at", 0) <= now + 60:
+        return "it is more than a day old"
+    if (
+        _git(clone, "rev-parse", "--verify", "--quiet", f"refs/heads/{saved['branch']}").stdout.strip()
+        != saved["commit"]
+    ):
+        return "its local branch moved"
+    # Any other change to the file since means another assessment landed, and this one cannot merge.
+    base = f"{saved['commit']}^"
+    if _git(clone, "diff", "--quiet", base, f"origin/{ROADMAP_BASE}", "--", saved["path"]).returncode:
+        return "the roadmap's assessments changed since"
+    return None
+
+
+def resume(w, roadmap, clone: Path, login: str, now: float) -> bool:
+    """Publish one assessment an earlier round committed and could not publish; whether one was.
+    One already published (its pull request may since be closed) or no longer usable is dropped."""
+    for path in sorted(_pending_dir(w.cfg).glob("*.json")):
+        saved, area = _read_json(path), path.stem
+        why = _unusable(saved, clone, login, now)
+        if why is None and (url := roadmap.find_published(saved["branch"], saved["commit"])):
+            why = f"it is published as {url}"
+        elif why and _BRANCH.fullmatch(str(saved.get("branch"))):
+            _discard(clone, saved["branch"])
+        if why:
+            log(f"audit: the unpublished assessment of {area} is dropped: {why}")
+            path.unlink(missing_ok=True)
+            continue
+        claim, busy = _lease(area)
+        if claim is None:
+            log(f"audit: the unpublished assessment of {area} waits: {busy}")
+            continue
+        try:
+            if _git(clone, "checkout", "-q", "-f", saved["branch"]).returncode:
+                raise Die(f"audit: checking out {saved['branch']} failed")
+            url = _publish(w.cfg, roadmap, clone, saved, login)
+            log(f"audit: {saved['title']}: published from an earlier round → {url}")
+            return True
+        except Contended as lost:
+            log(f"audit: the unpublished assessment of {area} is dropped: {lost}")
+        finally:
+            claim.release()
+    return False
 
 
 def _entry_refusal(stage: str, proc) -> str | None:
@@ -897,6 +1174,18 @@ def _entry_refusal(stage: str, proc) -> str | None:
     return lines[-1][len(prefix) :].strip() if lines and lines[-1].startswith(prefix) else None
 
 
+def _not_landed(facts: dict) -> list[str]:
+    """The markers the audit facts place no pull request of on the documented library's history: the
+    model would be asked to judge work it cannot see."""
+    return [
+        str(row.get("ref"))
+        for row in facts.get("evidence") or []
+        if row.get("kind") == "marker"
+        and row.get("pulls")
+        and all(pull.get("status") == "not-landed" for pull in row["pulls"])
+    ]
+
+
 def _round_dir(cfg, key: str) -> Path:
     rounds = audit_dir(cfg) / "rounds"
     rounds.mkdir(parents=True, exist_ok=True)
@@ -906,7 +1195,7 @@ def _round_dir(cfg, key: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"{time.strftime('%Y%m%d-%H%M%S')}-{key}-", dir=rounds))
 
 
-def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, source, claim=None) -> int:
+def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sources, claim=None) -> int:
     """Audit one entry and open its pull request. GiveUp when the audit command refuses the entry;
     Contended, with the local branch removed so it spends no audit, when `claim` (the area's lease)
     lapsed or another writer published first."""
@@ -918,7 +1207,7 @@ def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sou
     queue, evidence, material = work / "queue.json", work / "evidence.json", work / "material.json"
     plan, facts, answer = work / "plan.json", work / "facts.json", None
     queue.write_text(json.dumps(queue_entry_file(entry), indent=1) + "\n", encoding="utf-8")
-    evidence.write_text(json.dumps(evidence_file(entry, ctx, source), indent=1) + "\n", encoding="utf-8")
+    evidence.write_text(json.dumps(evidence_file(entry, ctx, sources), indent=1) + "\n", encoding="utf-8")
     log(f"audit: {key} ({entry['reason']}, {len(entry['evidence'])} piece(s) of evidence)")
 
     made = subprocess.run(material_argv(key), cwd=clone, capture_output=True, text=True, errors="replace")
@@ -935,6 +1224,8 @@ def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sou
             return proc
         if proc.returncode == EX_GENERATION_CHANGED:
             raise NoProgress(f"audit: the documentation is redeploying ({stage}); {key} waits for the next round")
+        if proc.returncode == EX_UNAVAILABLE:
+            raise NoProgress(f"audit: {stage} waits for the documentation: {_last_line(proc.stderr)}")
         if (refused := _entry_refusal(stage, proc)) is not None:
             raise GiveUp(f"{stage}: {refused}")
         raise Die(_progress_tool_failed(w, f"audit-{stage}", proc))
@@ -952,10 +1243,14 @@ def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sou
         str(evidence),
         "--code-dir",
         code,
+        "--ref",
+        content_ref(w.cfg.checkout),
         "--out",
         str(plan),
     )
     mechanical("facts", "--plan", str(plan), "--code-dir", code, "--out", str(facts))
+    if away := _not_landed(_read_json(facts)):
+        raise GiveUp(f"marker {', '.join(away)} is not on the documented library's history", hold=UNREADABLE_S)
     text = mechanical("prompt", "--plan", str(plan), "--facts", str(facts)).stdout
     if not text.strip():
         raise Die("audit: the prompt is empty")
@@ -968,7 +1263,10 @@ def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sou
         if attempt == 2:
             log(f"audit: {key}: answer refused ({refusal}); asking once more")
             prompt += REFUSAL_NOTE.format(path=answer, reason=refusal)
-        rc = run_agent_host(writing, prompt, opts.work_model, w.cfg.logdir, quota_cfg=w.cfg)
+        if not _held(claim):
+            raise Contended("this round's lease on the area lapsed")
+        with _renewing(claim):
+            rc = run_agent_host(writing, prompt, opts.work_model, w.cfg.logdir, quota_cfg=w.cfg)
         if rc != 0:
             from .claude_api import blocked_failure
 
@@ -1005,21 +1303,21 @@ def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sou
     out = applied.stdout or ""
     branch, path = _field(out, "branch"), _field(out, "path")
     verdicts = [line for line in out.splitlines() if line.startswith("record ")]
-    if not _BRANCH.fullmatch(branch) or not path:
-        raise Die(f"audit: apply named no assessment branch and path: {_last_line(out)!r}")
-    revision = branch.split("/")[1]
+    named, records_file = _BRANCH.fullmatch(branch), _RECORDS_PATH.fullmatch(path)
+    if not named or not records_file or named.group(2) != records_file.group(1):
+        raise Die(f"audit: apply named no assessment branch and file of one roadmap: {_last_line(out)!r}")
+    revision = named.group(1)
     title = f"Assess {key} at {revision}"
-    _commit(clone, branch, path, title, ctx.login)
+    with _on_github():
+        commit = _commit(clone, branch, path, title, ctx.login)
     body = f"Assessment of `{key}` against the library at `{revision}`, queued as `{entry['reason']}`.\n\n" + "".join(
         f"- {line}\n" for line in verdicts
     )
-    try:
-        if claim is not None and not claim.renew():
-            raise Contended("this round's lease on the area lapsed")
-        url = roadmap.publish(clone, branch, title, body, ctx.login)
-    except Contended:
+    if not _held(claim):
         _discard(clone, branch)
-        raise
+        raise Contended("this round's lease on the area lapsed")
+    saved = {"branch": branch, "commit": commit, "path": path, "title": title, "body": body, "login": ctx.login}
+    url = _publish(w.cfg, roadmap, clone, {**saved, "at": int(time.time())}, ctx.login)
     log(f"audit: {key}: {', '.join(verdicts) or 'recorded'} → {url or branch}")
     return 0
 
@@ -1033,7 +1331,9 @@ def _discard(clone: Path, branch: str) -> None:
         subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
 
 
-def _commit(clone: Path, branch: str, path: str, title: str, login: str) -> None:
+def _commit(clone: Path, branch: str, path: str, title: str, login: str) -> str:
+    """Commit `path` on a fresh `branch`; the commit."""
+
     def git(*args):
         result = subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
         if result.returncode:
@@ -1047,3 +1347,4 @@ def _commit(clone: Path, branch: str, path: str, title: str, login: str) -> None
     git("checkout", "-q", "-B", branch)
     git("add", "--", path)
     git(*identity, "commit", "-q", "-m", title)
+    return git("rev-parse", "HEAD")

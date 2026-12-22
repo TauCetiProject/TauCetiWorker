@@ -4423,6 +4423,12 @@ class _SharedGitHubReads:
         with shared_github_environment():
             return self.gh.target_queue_landing(number, branch)
 
+    def pr_view(self, number, fields):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.pr_view(number, fields)
+
 
 def _target_reads(source):
     from .worker_sources import current

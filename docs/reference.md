@@ -458,7 +458,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_CREDIT_FORGE` | `github` | Whose shared claims repository holds [credits](credits.md): `github` or `forgejo`. |
 | `TAUCETI_AUDITS_PER_DAY` | `30` | Section audits one auditor account records in a day; `0` turns audits off. See [the audit queue](audit-queue.md#daily-budget). |
 | `TAUCETI_AUDITS` | _(unset)_ | `1` for `--audits`: run [audit rounds](audit-queue.md#audit-rounds), one section assessment and its pull request per round, paced over the day by `TAUCETI_AUDITS_PER_DAY`. |
-| `TAUCETI_AUDIT_GOALS` | _(unset)_ | Comma-separated goals whose sections audit rounds queue; unset or blank means every goal of the lists checkout. |
+| `TAUCETI_AUDIT_GOALS` | _(unset)_ | Comma-separated goals whose sections audit rounds queue; unset or blank means every goal of the lists checkout whose items file is a work list. |
 | `TAUCETI_AUDIT_TOOL` | _(unset)_ | A command line run in place of `tauceti-progress` for audit rounds' `audit` steps, for an audit command not yet in the pinned `TAUCETI_PROGRESS_REF`; unset runs the pinned build. |
 | `TAUCETI_PROGRESS_COMMIT_SOURCES` | `forgejo:https://git.taucetiproject.org/TauCetiProject/TauCeti@1` | Progress's variable, read with its default: the repositories whose merges land on the content repository's mainline, each with its native ID. Audit rounds cite target markers on their pull requests by qualified key; set it as the assessments gate has it. |
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
