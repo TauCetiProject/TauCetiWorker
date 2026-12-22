@@ -1503,8 +1503,13 @@ controller has that command and `gerat r-` until then.
 ### Automatic Mathlib bumps
 
 TauCeti's `update.yml` keeps one Mathlib bump PR open (`bump-mathlib/<target>`, authored by the
-review App, `tauceti-review-bot[bot]`) while Fleet `bump` rounds repair it, and retargets it once its
-target is two days old. The PR practically never goes green against a `main` that lands a batch every
+review App, `tauceti-review-bot[bot]`) while Fleet `bump` rounds repair it. It never retargets a red
+bump: only once the bump's `build`, `bump-guard` and `scope` statuses have succeeded on its exact head
+(with no other commit status failing or pending, no PR build running, and no `self-tested` label) and
+its target is two days old does it move the same PR to a newer target. It
+merges `main` into the head, adds the pin commit and pushes the same branch, so the PR number and
+labels are kept and the branch name keeps the bump's first target; the manifest, not the branch name,
+names the target (TauCetiTools `bump_latest.py`). A hold label such as `on-hold` stops the retarget. The PR practically never goes green against a `main` that lands a batch every
 hour or two, so bumps have landed only when an admin applied `large-refactor` and commented `gerat
 r+` and `gerat emergency`. With `bump_auto_emergency` on, the controller does that itself
 (`tauceti_queue/bump_auto.py`), at a quiet hour, about every two days.
