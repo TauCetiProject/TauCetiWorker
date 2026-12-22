@@ -600,6 +600,8 @@ rather than wandering onto other work.
 | `minimax` | `minimax/minimax-m3` via OpenRouter + `pi` | pay-per-token (`OPENROUTER_API_KEY`) |
 
 Claude authoring and reviews both default to exact `claude-opus-5-6`, on the host and in Bubble.
+That model needs Claude Code 2.1.354 or later; older clients report it as `unrecognized_model`.
+On the host, workers use the first `claude` on their `PATH`, so check its `claude --version`.
 Set `TAUCETI_CLAUDE_MODEL` to override reviews independently of the authoring profile.
 
 Set a default with `TAUCETI_AGENT`. Kiro and the OpenRouter agents are unpaced

@@ -299,7 +299,11 @@ jobs:
             git -C /tmp/git-smoke commit --allow-empty -m smoke >/dev/null
             test "$(git -C /tmp/git-smoke log -1 --format=%ae)" = "tauceti-worker@users.noreply.github.com"
             claude_version="$(claude --version | cut -d" " -f1)"
-            test "$(printf "%s\n" 2.1.354 "$claude_version" | sort -V | head -1)" = 2.1.354
+            if ! printf "%s\n" "$claude_version" | grep -Eqx "[0-9]+\.[0-9]+\.[0-9]+" \
+              || ! printf "%s\n%s\n" 2.1.354 "$claude_version" | sort -V -C; then
+              echo "Claude Code $claude_version is older than 2.1.354, which claude-opus-5-6 needs" >&2
+              exit 1
+            fi
             set +e
             claude_output="$(timeout 15 claude -p "Reply with ok" --model opus --dangerously-skip-permissions 2>&1)"
             set -e
