@@ -299,7 +299,9 @@ gates.
      held until publication ends;
    - a round gave up on it within the last day (an hour when a marker it cites
      could not be read or is not on the documented history), at the same
-     fingerprint and evidence.
+     fingerprint and evidence;
+   - it was answered `not-assessed` within the last 14 days (see Unanswered
+     sections).
    Among entries of one reason, those whose credits were all written by other
    accounts come first. Marker authors are not read for this, since that is a
    read per marker.
@@ -310,7 +312,12 @@ gates.
    `pr_view` of the source its ref names gives. A marker that cannot be read
    gives the entry up for an hour: without its author the record would say
    `independent: false`, which the assessments gate refuses once it reads the
-   author itself.
+   author itself. `context` beside `evidence` lists, as `{kind, ref}`, up to 20
+   other verified landings whose target marker names the section, partial ones
+   included, newest first in library order and those the round cannot place
+   last. Landings newer than the commit the fetched statements describe are left
+   out. Context is shown to the auditor and not judged, so it is not in the
+   queue entry; a Progress version that does not read it ignores the key.
 9. `audit plan` (on the entry alone, written as a one-entry queue without its
    `chains` and `marks`, which the command does not take), `audit facts`,
    `audit prompt`. The plan is given the branch the documented commit must be on:
@@ -343,6 +350,33 @@ One entry per round, one pull request per entry. Batching entries of one
 roadmap into one pull request would save pull requests but not model runs,
 which are the cost; it would make one refused record hold back the others,
 and a round would run for as many model calls as it batched.
+
+### Unanswered sections
+
+The state function ignores a `not-assessed` verdict, so the section stays due
+with the same evidence. A round passes it over while all of these hold:
+
+- the latest assessment of the section at its current text is `not-assessed`;
+- the entry's evidence is, as a set, the evidence of that assessment or of
+  another `not-assessed` one since the last other verdict, made less than 14
+  days ago (`NOT_ASSESSED_HOLD_S`);
+- no marker for the section, partial or not, landed after the latest library
+  revision those assessments judged at.
+
+Evidence added or withdrawn, a landing marked for the section, or a changed
+text therefore releases the section at once, and 14 days do otherwise. An
+assessment does not record the context it was shown; its `revision` stands for
+that, since an audit reads the library, and the markers in its history, at that
+revision. Each release needs evidence or a landing no recent assessment covers,
+so an unchanged section costs one model run in 14 days, also when workers that
+see different landings ask in turn. Not noticed, and left to the 14 days: an
+edit to the description or markers of a pull request that landed before, unless
+it changes the evidence, and a changed declaration no marker names.
+
+The round lists the open assessment pull requests before it refreshes the
+roadmap clone, and reads the records of its local `assess/*` branches too, so
+an answer counts while its pull request is open, as it merges, and once it is
+on `main`.
 
 ### Unpublished assessments
 

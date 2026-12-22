@@ -48,6 +48,8 @@ MAX_AUDIT_ERRORS = 3
 ERROR_BACKOFF_S = 6 * 3600
 GIVE_UP_S = aq.DAY_S
 UNREADABLE_S = 3600  # how long an entry waits after a marker it cites could not be read
+NOT_ASSESSED_HOLD_S = 14 * aq.DAY_S  # how long a not-assessed answer stands for an unchanged question
+MAX_CONTEXT = 20  # as many pull requests as Progress reads for context
 PENDING_S = aq.DAY_S  # how long an unpublished assessment is retried
 RENEW_S = CLAIM_TTL_S / 3
 FORK_WAITS = (2, 4, 8, 16, 30)  # seconds between looks for a fork GitHub is still creating
@@ -264,7 +266,8 @@ class Context:
     """What `skip_reason` judges an entry by. `credits` maps a credit record's commit to its pair and
     record; `open_areas` maps a roadmap area to an open assessment pull request for it, from any
     account (`GitHubRoadmap.open_assessments`); `undocumented` holds the marker refs and credits that
-    are newer than the documented library (`undocumented_evidence`)."""
+    are newer than the documented library (`undocumented_evidence`); `landed` and `unanswered` are
+    `section_landings` and `unanswered_assessments`, and `positions` places library commits."""
 
     login: str
     credits: dict = field(default_factory=dict)
@@ -272,6 +275,9 @@ class Context:
     open_areas: dict = field(default_factory=dict)
     given_up: dict = field(default_factory=dict)
     undocumented: dict = field(default_factory=dict)
+    landed: dict = field(default_factory=dict)
+    unanswered: dict = field(default_factory=dict)
+    positions: dict = field(default_factory=dict)
     credits_unverifiable: str = ""
 
 
@@ -312,7 +318,52 @@ def skip_reason(entry: dict, ctx: Context, now: float) -> str | None:
         and held.get("evidence") == _evidence_digest(entry)
     ):
         return f"given up until {_clock(held['until'])}: {held.get('why', '')}"
-    return None
+    return _still_unanswered(entry, ctx, now)
+
+
+def _refs(evidence) -> frozenset:
+    return frozenset((e.get("kind"), str(e.get("ref"))) for e in evidence if isinstance(e, dict))
+
+
+def _still_unanswered(entry: dict, ctx: Context, now: float) -> str | None:
+    """Why asking about `entry` again would repeat a question recently answered not-assessed, or None:
+    this evidence was judged so, and no marker for the section landed after the revisions judged at."""
+    since = now - NOT_ASSESSED_HOLD_S
+    recent = [r for r in ctx.unanswered.get(entry["key"], ()) if (aq._epoch(r.get("at")) or 0) > since]
+    same = [r for r in recent if _refs(r["evidence"]) == _refs(entry["evidence"])]
+    if not same:
+        return None
+    judged = max((ctx.positions.get(r["revision"], 0) for r in recent), default=0)
+    if judged and any(at is not None and at > judged for _, at in ctx.landed.get(entry["key"], ())):
+        return None
+    until = time.strftime("%Y-%m-%d", time.gmtime(aq._epoch(same[-1]["at"]) + NOT_ASSESSED_HOLD_S))
+    return f"answered not-assessed on this evidence; asked again after {until}, or once more lands for it"
+
+
+def unanswered_assessments(sections, recorded) -> dict[str, list[dict]]:
+    """`{key: records}`, oldest first: the not-assessed assessments of each section at its current text
+    that no other verdict follows. All of them count, since workers that see different landings ask
+    about different evidence in turn."""
+    out = {}
+    for section in sections:
+        run = []
+        for record in aq.at_current_text(section, recorded):
+            run = [*run, record] if record.get("verdict") == "not-assessed" else []
+        if run:
+            out[section.key] = run
+    return out
+
+
+def section_landings(sections, rows, base: str, positions: dict, undocumented: dict, documented: str | None) -> dict:
+    """`{key: [(ref, position)]}`: the verified landings whose marker names each section, partial ones
+    included, without those newer than the documented library; newest first, those of unknown position
+    last. Without a documented library no position is known."""
+    known = positions if documented in positions else {}
+    out = {}
+    for section in sections:
+        found = {ref: known.get(at) for ref, at in aq.landed_markers(section, rows, base) if ref not in undocumented}
+        out[section.key] = sorted(found.items(), key=lambda row: (-(row[1] or 0), row[0]))
+    return out
 
 
 def undocumented_evidence(rows, ledger: dict, positions: dict, documented: str | None) -> dict:
@@ -700,7 +751,8 @@ def _marker_view(ref: str, sources) -> dict:
 
 def evidence_file(entry: dict, ctx: Context, sources) -> dict:
     """The `tauceti-audit-evidence/v1` document for `entry`: each credit with its record, each marker
-    with the title, body and author of its pull request (no author for a deleted account)."""
+    with the title, body and author of its pull request (no author for a deleted account). `context`
+    names the newest MAX_CONTEXT other landings for the section, which are shown and not judged."""
     out = []
     for e in entry["evidence"]:
         if e["kind"] == "credit":
@@ -714,7 +766,9 @@ def evidence_file(entry: dict, ctx: Context, sources) -> dict:
             if isinstance(view.get(name), str):
                 item[name] = view[name]
         out.append(item)
-    return {"schema": EVIDENCE_SCHEMA, "evidence": out}
+    cited = {e["ref"] for e in entry["evidence"] if e["kind"] == "marker"}
+    context = [{"kind": "marker", "ref": ref} for ref, _ in ctx.landed.get(entry["key"], ()) if ref not in cited]
+    return {"schema": EVIDENCE_SCHEMA, "evidence": out, "context": context[:MAX_CONTEXT]}
 
 
 def queue_entry_file(entry: dict) -> dict:
@@ -952,13 +1006,14 @@ def _round(w, opts, roadmap) -> int | None:
     limit, now = audits_per_day(), time.time()
     login = roadmap.login()
     clone = clone_dir(w.cfg)
+    # Listed before the clone is refreshed: an assessment that merges in between is seen twice, not missed.
+    opened = roadmap.open_assessments()
     with _on_github():
         refreshed = refresh_clone(clone, roadmap.clone_url)
     if not refreshed:
         raise Die(f"audit: refreshing the roadmap clone {clone} failed")
     if resume(w, roadmap, clone, login, now):
         return 0
-    opened = roadmap.open_assessments()
     recorded = records(clone)
     remaining = max(0, aq.audits_remaining(limit, recorded, login, now) - spent_elsewhere(opened, clone, login, now))
     if remaining == 0:
@@ -994,15 +1049,20 @@ def _round(w, opts, roadmap) -> int | None:
         foreign = aq.left_out(chosen, inputs.landings)
     except aq.AuditQueueError as error:
         raise Die(f"audit: {error}") from None
+    documented = statements.commit if statements is not None else None
+    undocumented = undocumented_evidence(inputs.landings, ledger, inputs.revisions, documented)
+    due_keys = {entry["key"] for entry in due}
+    asked = [s for s in chosen if s.key in due_keys]
     ctx = Context(
         login=login,
         credits=credit_index(ledger),
         area_of={s.key: s.area for s in chosen},
         open_areas=opened,
         given_up=given_up(w.cfg),
-        undocumented=undocumented_evidence(
-            inputs.landings, ledger, inputs.revisions, statements.commit if statements is not None else None
-        ),
+        undocumented=undocumented,
+        landed=section_landings(asked, inputs.landings, inputs.base, inputs.revisions, undocumented, documented),
+        unanswered=unanswered_assessments(asked, recorded),
+        positions=inputs.revisions,
     )
     if credits.credit_forge() == "forgejo":
         ctx.credits_unverifiable = "the assessments gate reads credits from the GitHub claims repository only"

@@ -33,6 +33,8 @@ and a content checkout. Fetching them is the caller's.
     StatementsValidity(statements)             declaration validity from a statements export
     landing_facts(rows, source)                pull request rows as `tauceti-target-landings/v1` rows
     marker_ref(source, number)                 the evidence ref of a landing, or None
+    landed_markers(section, landings, base)    the verified landings whose marker names a section
+    at_current_text(section, records)          its assessments at its current text, oldest first
     ref_number(source, ref)                    the inverse: the number of `source`'s pull request, or None
     left_out(sections, landings)               landings with a marker no assessment can cite
     audits_used(records, auditor, now)         this auditor's assessments in the last day
@@ -202,6 +204,14 @@ def assessment_records_at(repository: Path, ref: str) -> list[dict]:
 
 def _for_section(records: Iterable[dict], section: Section) -> list[dict]:
     return [r for r in records if r["section"] == {"focus": section.area, "id": section.key}]
+
+
+def at_current_text(section: Section, records: Iterable[dict]) -> list[dict]:
+    """The assessments of `section` at its current text, oldest first."""
+    found = [
+        r for r in _for_section(records, section) if (r["fp_rule"], shown(r["fp"])) == (section.fp_rule, section.fp)
+    ]
+    return sorted(found, key=lambda r: (str(r.get("at", "")), r["id"]))
 
 
 def _assessment_row(record: dict) -> dict:
@@ -475,6 +485,16 @@ def _marker_rows(section: Section, landings: Iterable[dict], base: str) -> list[
     return out
 
 
+def landed_markers(section: Section, landings: Iterable[dict], base: str) -> list[tuple[str, str | None]]:
+    """`(ref, landing commit or None)` for each verified landing whose target marker names `section`,
+    partial or not and at whatever text."""
+    return [
+        (m["ref"], m.get("revision"))
+        for m, _ in _marker_rows(section, landings, base)
+        if m["landing"] == "merged" and m["verified"]
+    ]
+
+
 # --- declaration validity --------------------------------------------------------------------------
 
 # A provider answers, for one section's assessments, the library's revision positions and the
@@ -673,9 +693,8 @@ def gather(section: Section, inputs: Inputs) -> Gathered:
         "evidence": facts,
         "revisions": inputs.revisions,
     }
-    at_text = [r for r in own if (r["fp_rule"], shown(r["fp"])) == current]
-    latest = max(at_text, key=lambda r: (str(r.get("at", "")), r["id"]), default=None)
-    last = {"revision": latest["revision"], "id": latest["id"]} if latest else None
+    at_text = at_current_text(section, own)
+    last = {"revision": at_text[-1]["revision"], "id": at_text[-1]["id"]} if at_text else None
     return Gathered(records, citable, times, last)
 
 

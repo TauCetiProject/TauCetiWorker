@@ -85,7 +85,8 @@ elif stage == "plan":
         sys.stderr.write("audit plan: " + refuse + "\\n")
         sys.exit(1)
     entry = json.load(open(arg("--queue")))["entries"][0]
-    json.dump({"revision": os.environ["FAKE_REVISION"], "area": "Alg", "section": {"id": entry["key"]}},
+    json.dump({"revision": os.environ["FAKE_REVISION"], "area": "Alg", "section": {"id": entry["key"]},
+               "evidence": entry["evidence"]},
               open(arg("--out"), "w"))
 elif stage == "facts":
     json.dump({}, open(arg("--out"), "w"))
@@ -99,7 +100,8 @@ elif stage == "check":
 elif stage == "apply":
     plan = json.load(open(arg("--plan")))
     record = {"id": "f" * 64, "section": {"focus": "Alg", "id": plan["section"]["id"]}, "fp": "aaaaaaaaaaaa",
-              "fp_rule": 1, "revision": plan["revision"], "evidence": [], "verdict": "confirms",
+              "fp_rule": 1, "revision": plan["revision"], "evidence": plan["evidence"],
+              "verdict": os.environ.get("FAKE_VERDICT", "confirms"),
               "auditor": arg("--auditor"), "at": os.environ["FAKE_AT"]}
     path = os.path.join(arg("--roadmap-dir"), "TauCetiRoadmap", "Alg", "ASSESSMENTS.md")
     with open(path, "a") as f:
@@ -187,13 +189,16 @@ class Roadmap:
 
     def __init__(self, url, open_areas=None):
         self.clone_url, self.open_areas, self.published = url, dict(open_areas or {}), []
+        self.on_listing = lambda: None
         self.contended, self.leases, self.fail, self.pulls = "", set(), "", {}
 
     def login(self):
         return "auditor"
 
     def open_assessments(self):
-        return dict(self.open_areas)
+        listed = dict(self.open_areas)
+        self.on_listing()
+        return listed
 
     def find_published(self, branch, commit):
         return self.pulls.get((branch, commit))
@@ -305,6 +310,7 @@ class Round(unittest.TestCase):
         self.addCleanup(environment.stop)
         os.environ.pop("FAKE_PLAN_REFUSE", None)
         os.environ.pop("FAKE_STATEMENTS", None)
+        os.environ.pop("FAKE_VERDICT", None)
         os.environ.pop("TAUCETI_CREDIT_FORGE", None)
 
         def fetch(repo, directory):
@@ -460,6 +466,7 @@ class Round(unittest.TestCase):
             {
                 "schema": "tauceti-audit-evidence/v1",
                 "evidence": [{"kind": "credit", "ref": self.credit, "record": self.credit_data}],
+                "context": [],
             },
         )
         # The model is given the command's prompt and where to write, inside its own directory.
@@ -733,6 +740,66 @@ class Round(unittest.TestCase):
         with patch.object(ar, "run_tool", tool), self.assertRaisesRegex(Die, "file of one roadmap"):
             self.run_round(["GOOD"])
 
+    def test_a_not_assessed_section_does_not_hold_back_the_queue_or_repeat(self):
+        def chosen():
+            newest = max((ar.audit_dir(self.worker.cfg) / "rounds").glob("*/queue.json"), key=os.path.getmtime)
+            return ar._read_json(newest)["entries"][0]["key"]
+
+        os.environ["FAKE_VERDICT"] = "not-assessed"
+        self.run_round(["GOOD"])
+        self.assertEqual(chosen(), "Alg.1.2")
+        clone, (made,) = ar.clone_dir(self.worker.cfg), self.roadmap.published
+        # Its pull request is open: the whole roadmap waits.
+        self.roadmap.open_areas = {"Alg": pull(1)}
+        with self.assertRaisesRegex(NoProgress, "nothing to audit"):
+            self.run_round([])
+
+        # It merges just after the listing, and another worker, with no local branch, runs then.
+        def merge():
+            git("push", "-q", "origin", f"{made['branch']}:main", cwd=clone)
+            git("checkout", "-q", "-f", "--detach", cwd=clone)
+            git("branch", "-q", "-D", made["branch"], cwd=clone)
+
+        self.roadmap.open_areas, self.roadmap.on_listing = {}, merge
+        self.run_round(["GOOD"])
+        self.roadmap.on_listing = lambda: None
+        self.assertEqual(chosen(), "Alg.1.1")
+        with patch.object(ar, "log") as log, self.assertRaisesRegex(NoProgress, "nothing to audit among 2"):
+            self.run_round([])
+        self.assertIn("Alg.1.2 (answered not-assessed", " ".join(str(c.args[0]) for c in log.call_args_list))
+
+    def test_a_not_assessed_answer_counts_when_its_pull_request_was_closed(self):
+        os.environ["FAKE_VERDICT"] = "not-assessed"
+        self.run_round(["GOOD"])
+        self.run_round(["GOOD"])
+        keys = [published["title"].split()[1] for published in self.roadmap.published]
+        self.assertEqual(keys, ["Alg.1.2", "Alg.1.1"])
+
+    def test_other_landings_of_the_section_are_sent_as_context_and_not_queued(self):
+        def land(message):
+            git("commit", "-q", "--allow-empty", "-m", message, cwd=self.content)
+            return git("rev-parse", "HEAD", cwd=self.content)
+
+        partial = marker_body("Alg.1.1").replace('"fp_rule":1', '"fp_rule":1,"partial":true')
+        for number, body in ((12, partial), (13, partial), (14, marker_body("Alg.1.2")), (15, partial)):
+            self.source.merged_rows.append({"number": number, "state": "MERGED", "baseRefName": "main", "body": body})
+            commit = land(str(number))
+            self.source.views[number] = {"mergeCommit": {"oid": commit}, "mergedAt": "2026-12-02T00:00:00Z"}
+            if number == 14:
+                documented = commit
+        os.environ["FAKE_STATEMENTS_PATH"] = str(write_statements(self.tmp / "s.json.gz", documented))
+        with patch.object(cr, "store_for", lambda state, source=None: SimpleNamespace(read=dict)):
+            os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
+            self.source.views[14]["body"] = marker_body("Alg.1.2")
+            self.run_round(["GOOD"])
+        (work,) = (ar.audit_dir(self.worker.cfg) / "rounds").iterdir()
+        self.assertEqual(
+            ar._read_json(work / "queue.json")["entries"][0]["evidence"], [{"kind": "marker", "ref": "10"}]
+        )
+        self.assertNotIn("context", (work / "queue.json").read_text())
+        context = ar._read_json(work / "evidence.json")["context"]
+        self.assertEqual(context, [{"kind": "marker", "ref": "13"}, {"kind": "marker", "ref": "12"}])
+
     def test_only_the_newest_planned_round_keeps_its_documentation_files(self):
         rounds = ar.audit_dir(self.worker.cfg) / "rounds"
         for n in range(3):
@@ -850,7 +917,7 @@ class Round(unittest.TestCase):
             kept = ar._read_json(ar._landings_file(self.worker.cfg))["kept"]
             self.assertEqual(len(kept), 2)
             ctx = ar.Context(login="auditor")
-            entry = {"evidence": [{"kind": "marker", "ref": key}, {"kind": "marker", "ref": "10"}]}
+            entry = {"key": "Alg.1.3", "evidence": [{"kind": "marker", "ref": key}, {"kind": "marker", "ref": "10"}]}
             evidence = ar.evidence_file(entry, ctx, ar.round_sources(self.worker))["evidence"]
             self.assertEqual([e["author"] for e in evidence], ["native", "writer"])
         self.assertEqual({s for s, *_ in seen}, {"login", "pr list", "listing", "view", "lease", "pr create"})
@@ -1354,6 +1421,71 @@ class Choosing(unittest.TestCase):
         self.assertIn("given up until", ar.skip_reason(entry, ctx, now))
         self.assertIsNone(ar.skip_reason(self.entry(("marker", "10"), ("marker", "11")), ctx, now))
         self.assertIsNone(ar.skip_reason(entry, ctx, now + ar.GIVE_UP_S + 1))
+
+    def not_assessed(self, *refs, at, revision="1" * 40, verdict="not-assessed", ident="a"):
+        return {
+            "id": ident * 64,
+            "section": {"focus": "Alg", "id": "Alg.1.1"},
+            "fp": FP,
+            "fp_rule": 1,
+            "revision": revision,
+            "evidence": [{"kind": "marker", "ref": r} for r in refs],
+            "verdict": verdict,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)),
+        }
+
+    def held(self, now, records, *refs, landed=(), fp=FP):
+        section = aq.Section(key="Alg.1.1", area="Alg", fp=fp, fp_rule=1, archived=False)
+        ctx = self.ctx(
+            unanswered=ar.unanswered_assessments([section], records),
+            landed={"Alg.1.1": list(landed)},
+            positions={"1" * 40: 5, "2" * 40: 8},
+        )
+        why = ar.skip_reason(self.entry(*(("marker", r) for r in refs)), ctx, now)
+        self.assertTrue(why is None or why.startswith("answered not-assessed on this evidence"), why)
+        return why is not None
+
+    def test_a_not_assessed_section_waits_until_its_question_changes(self):
+        now = time.time()
+        one = [self.not_assessed("10", "11", at=now - aq.DAY_S)]
+        self.assertTrue(self.held(now, one, "11", "10"))
+        for refs in (("10", "11", "12"), ("10",), ("10", "12")):
+            self.assertFalse(self.held(now, one, *refs), refs)
+        # Context: a landing after the revision judged at, not one before it or of unknown position.
+        self.assertTrue(self.held(now, one, "10", "11", landed=[("9", 5), ("8", None)]))
+        self.assertFalse(self.held(now, one, "10", "11", landed=[("9", 6)]))
+        self.assertTrue(self.held(now + ar.NOT_ASSESSED_HOLD_S - 2 * aq.DAY_S, one, "10", "11"))
+        self.assertFalse(self.held(now + ar.NOT_ASSESSED_HOLD_S, one, "10", "11"))
+        self.assertFalse(self.held(now, one, "10", "11", fp="b" * 12))
+
+    def test_a_later_verdict_ends_the_wait_and_workers_with_different_views_do_not_alternate(self):
+        now = time.time()
+        first = self.not_assessed("10", at=now - 3 * aq.DAY_S)
+        decided = self.not_assessed("10", at=now - 2 * aq.DAY_S, verdict="rejects", ident="b")
+        self.assertFalse(self.held(now, [decided, first], "10"))
+        second = self.not_assessed("10", "11", at=now - aq.DAY_S, revision="2" * 40, ident="c")
+        for refs in (("10",), ("10", "11")):
+            self.assertTrue(self.held(now, [second, first], *refs, landed=[("9", 8)]), refs)
+
+    def test_context_is_bounded_newest_first_without_the_evidence(self):
+        section = aq.Section(key="Alg.1.1", area="Alg", fp=FP, fp_rule=1, archived=False)
+        rows = [
+            {"number": n, "state": "MERGED", "baseRefName": "main", "verified": True, "revision": f"{n:040x}"}
+            | {"body": marker_body("Alg.1.1")}
+            for n in range(1, 41)
+        ]
+        rows[0]["state"] = "OPEN"
+        positions = {f"{n:040x}": n for n in range(1, 40)}
+        documented = f"{35:040x}"
+        undocumented = ar.undocumented_evidence(rows, {}, positions, documented)
+        landed = ar.section_landings([section], rows, "main", positions, undocumented, documented)
+        sent = ar.evidence_file({"key": "Alg.1.1", "evidence": []}, self.ctx(landed=landed), [])["context"]
+        self.assertEqual([e["ref"] for e in sent], [str(n) for n in range(35, 35 - ar.MAX_CONTEXT, -1)])
+        self.assertEqual(landed["Alg.1.1"][-2:], [("2", 2), ("40", None)])
+        source = SimpleNamespace(pr_view=lambda n, fields: {"title": "t", "body": "b"}, repo=TAUCETI)
+        cited = {"key": "Alg.1.1", "evidence": [{"kind": "marker", "ref": "35"}]}
+        sent = ar.evidence_file(cited, self.ctx(landed=landed), [source])["context"]
+        self.assertEqual([e["ref"] for e in sent], [str(n) for n in range(34, 34 - ar.MAX_CONTEXT, -1)])
 
     def test_within_a_reason_entries_citing_this_accounts_credits_come_last(self):
         own = self.entry(("credit", "e" * 40), key="A")
