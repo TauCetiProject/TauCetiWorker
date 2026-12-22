@@ -33,6 +33,9 @@ R1, R2, R3 = "a" * 40, "b" * 40, "c" * 40
 POSITIONS = {R1: 1, R2: 2, R3: 3}
 GITHUB, FORGE = aq.CONTENT_SOURCE, "forge.invalid/org/lib"
 
+# Reads of GitHub are faked here, but `shared_github_environment` first asks for a login.
+os.environ.update(GH_TOKEN="fixture", TAUCETI_REAL_GH=sys.executable)
+
 
 def goal(mark="[ ]", clauses=""):
     """`Alg.2` needs `Alg.1`, whose saved mark and further clauses are given."""
