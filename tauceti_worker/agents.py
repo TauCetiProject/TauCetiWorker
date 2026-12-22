@@ -570,7 +570,8 @@ GROK_ENV = {
     "GROK_DISABLE_AUTOUPDATER": "1",
     "GROK_DISABLE_EXPERIMENTS": "1",
     "GROK_MEMORY": "0",
-    "GROK_SANDBOX": "disabled",
+    # `off` is the built-in name. $GROK_SANDBOX reads `disabled` as a custom profile, which does not exist.
+    "GROK_SANDBOX": "off",
     **{
         f"GROK_{tool}_{kind}_ENABLED": "false"
         for tool in ("CLAUDE", "CURSOR")
@@ -1328,7 +1329,7 @@ def host_agent_argv(
             "--permission-mode",
             "bypassPermissions",
             "--sandbox",
-            "disabled",
+            "off",
             "--no-memory",
         ]
         if profile.effort:

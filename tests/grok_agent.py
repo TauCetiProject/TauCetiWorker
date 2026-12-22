@@ -72,7 +72,7 @@ with patch.dict(
             "--permission-mode",
             "bypassPermissions",
             "--sandbox",
-            "disabled",
+            "off",
             "--no-memory",
             "--reasoning-effort",
             "high",
@@ -82,6 +82,7 @@ with patch.dict(
     check("grok env strips OPENAI_API_KEY", "OPENAI_API_KEY" not in env)
     check("grok env preserves XAI_API_KEY when no auth.json", env.get("XAI_API_KEY"), "xai-key-ok")
     check("grok env sets GROK_HOME from TAUCETI_GROK_HOME", env.get("GROK_HOME"), "/tmp/iso-grok")
+    check("grok env names the built-in no-sandbox profile", env.get("GROK_SANDBOX"), "off")
     check("grok env disables telemetry", env.get("GROK_TELEMETRY_ENABLED"), "0")
     check("grok env disables Claude compat loaders", env.get("GROK_CLAUDE_HOOKS_ENABLED"), "false")
 
