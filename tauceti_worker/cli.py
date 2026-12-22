@@ -2026,6 +2026,7 @@ def cmd_host_doctor(args) -> int:
     rows.append(("pi", _have("pi"), "for --agent deepseek/minimax"))
     rows.append(("agy", _have("agy"), "for --agent agy"))
     rows.append(("kiro-cli", _have("kiro-cli"), "for --agent kiro"))
+    rows.append(("grok", _have("grok"), "for --agent grok"))
     rows.append(("tmux", _have("tmux"), "optional `tauceti workers tmux` log workspace"))
     codex_creds = codex_dir(cfg.home) / "auth.json"
     rows.append(("codex creds", _safe_exists(codex_creds), str(codex_creds)))
@@ -2085,6 +2086,10 @@ def cmd_host_doctor(args) -> int:
             "$KIRO_API_KEY" if (os.environ.get("KIRO_API_KEY") or "").strip() else str(kiro_db),
         )
     )
+    grok_home_env = (os.environ.get("TAUCETI_GROK_HOME") or os.environ.get("GROK_HOME") or "").strip()
+    grok_auth = (Path(grok_home_env) if grok_home_env else cfg.home / ".grok") / "auth.json"
+    grok_key = bool((os.environ.get("XAI_API_KEY") or "").strip())
+    rows.append(("grok auth", grok_key or _safe_exists(grok_auth), "$XAI_API_KEY" if grok_key else str(grok_auth)))
     if legacy_project():
         problem = _virtualenv_data_problem()
         rows.append(("data root", not problem, problem or str(legacy_data_root())))
