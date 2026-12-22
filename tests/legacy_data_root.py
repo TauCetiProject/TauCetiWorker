@@ -136,6 +136,43 @@ class LegacyDataRoot(unittest.TestCase):
                     self.assertIsInstance(item["free_bytes"], int)
                 self.assertEqual(paths.legacy_data_root(), current)
 
+    def test_the_collector_covers_every_registered_root_and_never_retires_one(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            current = home / ".local/share/tauceti-fleet/worker-data/root"
+            other, gone = home / "TauCetiWorker", home / "Old"
+            for path in (current, other, gone):
+                (path / "state/w").mkdir(parents=True)
+            env = dict(TAUCETI_ACTIVITY_DIR=str(home / "activity"))
+            with (
+                patch.dict(os.environ, env, TAUCETI_LEGACY_DATA_ROOT=str(other)),
+                patch.object(retention.Config, "resolve", return_value=SimpleNamespace(home=home)),
+                patch.object(retention, "legacy_project", return_value=True),
+            ):
+                retention.register_root()  # the other manager's rounds record their root
+                os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(gone)
+                retention.register_root()
+                record = home / "activity" / retention.CLEANUP_ROOTS
+                rows = json.loads(record.read_text())["roots"]
+                rows[str(gone)] = time.time() - retention.ROOT_REGISTRATION_LIFETIME - 1  # long unused
+                record.write_text(json.dumps(dict(roots=rows)))
+                os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(current)  # the unit's own root
+                self.assertEqual(retention.registered_roots(), [other])
+                self.assertEqual(retention.data_roots(), [current, other])
+                self.assertEqual(retention.retired_roots(), [])
+                seen = []
+
+                def collect(**kwargs):
+                    seen.append(paths.legacy_data_root())
+                    return retention.fresh_report()
+
+                with patch.object(retention, "sweep", side_effect=collect):
+                    retention.run_all(dry=True)
+                self.assertEqual(seen, [current, other])
+                self.assertTrue((other / "state/w").is_dir())
+
     def test_cleanup_locks_every_root_it_collects(self):
         import fcntl
         from types import SimpleNamespace

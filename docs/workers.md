@@ -1233,6 +1233,14 @@ disk headroom is low. It also deletes, for every worker and at every round
 start, the recovery records, retained checkouts, cleanup queues, verification
 checkpoints and continuation state that older releases kept: rounds are
 all-or-nothing, so this legacy data is deleted, never migrated.
+Every round start also records its data root in `cleanup-roots.json` in the activity
+directory, and the timer's collector collects every root recorded there in the last 30 days,
+whichever installation sharing that activity directory wrote the unit (on a Fleet host, the Fleet
+worker manager's root and a separate `tauceti workers` manager's root); a recorded root is never
+treated as an earlier installation's to delete. Rounds of a recorded root then start no fallback
+collector. A fallback collector that finds another collector running waits for it, at most 55
+minutes, and then collects its own root; its marker in the activity directory
+(`cleanup-fallback-*.json`) records `blocked_at` while it waits and `gave_up_at` if it stops.
 Its output goes to `cleanup-fallback.log` in the activity directory. Set
 `TAUCETI_BACKGROUND_CLEANUP=off` to stop rounds from starting it.
 
