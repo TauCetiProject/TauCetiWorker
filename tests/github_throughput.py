@@ -140,6 +140,58 @@ for error in (
 assert not tr.content_throttle(
     json.dumps({"errors": [{"resource": "PullRequestReviewComment", "code": "invalid", "field": "line"}]})
 )
+
+
+def secondary_403(endpoint, message):
+    body = json.dumps({"message": message, "documentation_url": "https://docs.github.com"})
+    trace = (
+        f"* Request at now\n* Request to https://api.github.com/{endpoint}\n> POST /{endpoint} HTTP/1.1\n"
+        f"< HTTP/2.0 403 Forbidden\n* Request took 1ms\ngh: {message} (HTTP 403)\n"
+    )
+    return subprocess.CompletedProcess([], 1, body, trace)
+
+
+# GitHub's content-creation limit (403) holds only writes: a following read is sent at once,
+# a following comment waits. Any other secondary limit still holds every request.
+for message, content in (
+    (
+        "You have exceeded a secondary rate limit and have been temporarily blocked from content creation. "
+        "Please retry your request again later.",
+        True,
+    ),
+    ("You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", False),
+):
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch.dict(os.environ, {"GH_TOKEN": "test", "TAUCETI_GITHUB_SHARED_DIR": tmp}),
+    ):
+        endpoint = "repos/org/repo/issues/7/comments"
+        with patch.object(tr.subprocess, "run", return_value=secondary_403(endpoint, message)):
+            result = tr.execute(["gh", "api", endpoint, "-f", "body=hello"])
+        assert result.returncode and result.github_retry_safe and result.github_content_throttle
+        state = json.loads(next(Path(tmp).rglob("secondary.json")).read_text())
+        assert (state.get("mutation_until", 0) > time.time()) == content
+        assert (state.get("until", 0) > time.time()) != content
+        assert tr.mutation_slot(os.environ) > 0  # either way, the next write waits
+        with patch.object(tr.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as sent:
+            read = tr.execute(["gh", "api", "repos/org/repo"])
+            assert (read.returncode == 0) == content
+            assert sent.call_count == (1 if content else 0)
+            with patch.dict(os.environ, {"TAUCETI_GH_PROXY_WAIT": "0"}):
+                write = tr.execute(["gh", "api", endpoint, "-f", "body=again"])
+            assert write.returncode and sent.call_count == (1 if content else 0)
+
+# A read that meets the content wording still holds every request, as before.
+with (
+    tempfile.TemporaryDirectory() as tmp,
+    patch.dict(os.environ, {"GH_TOKEN": "test", "TAUCETI_GITHUB_SHARED_DIR": tmp}),
+):
+    message = "You have exceeded a secondary rate limit and have been temporarily blocked from content creation."
+    rejected = secondary_403("repos/org/repo", message)
+    rejected.stderr = rejected.stderr.replace("> POST", "> GET")
+    with patch.object(tr.subprocess, "run", return_value=rejected):
+        assert tr.execute(["gh", "api", "repos/org/repo"]).returncode
+    assert tr.cooldown() > 0
 with patch.dict(os.environ, {"XDG_STATE_HOME": "/tmp/user-state"}):
     os.environ.pop("TAUCETI_GITHUB_SHARED_DIR", None)
     assert tr.root() == Path("/tmp/user-state/tauceti/github-shared")

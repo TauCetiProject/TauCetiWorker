@@ -1547,7 +1547,19 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
                 and content_throttle(p.stdout)
             )
         )
-        content_only = any(r.get("status") == 422 for r in records) and content_throttle(p.stdout)
+        # GitHub's content-creation limit refuses only writes, so hold only writes: reads, claims and
+        # another identity's publications keep working. A rejected read still holds everything.
+        content_only = (
+            any(r.get("status") == 422 for r in records)
+            and content_throttle(p.stdout)
+            or (
+                secondary
+                and not readonly
+                and not creation_cap
+                and any(r.get("status") == 403 for r in records)
+                and secondary_type(text) == "secondary:content"
+            )
+        )
         if retryable and secondary and content_only:
             rejected = True
             p.github_retry_safe = True
