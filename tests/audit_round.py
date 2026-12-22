@@ -814,8 +814,12 @@ class Round(unittest.TestCase):
             ambient("login")
             return "auditor"
 
+        cli = self.tmp / "gh"
+        cli.write_text("#!/bin/sh\necho 'no GitHub in this test' >&2\nexit 1\n")
+        cli.chmod(0o755)
         bound = {
             "GH_TOKEN": "github-token",
+            "TAUCETI_REAL_GH": str(cli),
             "TAUCETI_WORKER_FORGES": "forgejo",
             "TAUCETI_SOURCE_BINDING": "{}",
             "TAUCETI_SOURCE_STATE": str(self.tmp / "state"),
