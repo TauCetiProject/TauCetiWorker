@@ -613,6 +613,14 @@ Seeding skips duplicates, and an archive removed concurrently by pool collection
 is an individual cache miss for Lake to fetch. Native fetch arguments and Mathlib snapshot
 keys/inventory checks are unchanged.
 
+Rounds on one host take turns to seed and fetch (a flock on the pool's
+`locks/fetch-*.lock`), from seeding until the round has published its revision maps; expansion
+is not part of the turn. A round that waits then seeds from the archives other rounds' download
+directories list in their `shared-archives.json` (Lake's verified downloads and pool seeds, never
+a private archive), so two rounds released together, as by the end of a shared Mathlib build, do
+not each download the same archives. A turn still held after 30 minutes is passed by, and the
+waiter fetches beside it as before.
+
 A worker's build tree outlives its rounds, so it can hold modules an earlier round compiled
 locally. When CI has published outputs for the same input hash and they differ from the
 local ones, Lake would still trust the local trace. Locally built bytes need not match CI's,

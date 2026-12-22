@@ -12,6 +12,7 @@ import contextlib
 import contextvars
 import fcntl
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -85,6 +86,36 @@ def _flock(path, *, deadline, shared=False):
                 if deadline is None or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.2)
+        yield
+
+
+FETCH_TURN_SECONDS = 30 * 60  # longer than the largest fetch seen (155k archives, 13 min)
+SHARED_DOWNLOADS = "shared-archives.json"  # in a download directory: archives other rounds may seed
+
+
+@contextlib.contextmanager
+def fetch_turn(pool, *, seconds=None):
+    """Hold the host's one TauCeti fetch turn, waiting for a round that holds it.
+
+    Two rounds fetching at once each download every archive neither has seeded into its own
+    download directory: on 23 Dec 2026 two rounds released together fetched 78,909 identical
+    archives side by side. Taking turns, the later round seeds from the earlier one's download
+    directory and the maps it published, and Lake downloads only what is still missing. The turn
+    covers seeding through publication of the revision maps, not expansion, which entry locks
+    already share. A dead holder's turn ends with its process; a holder still fetching after
+    `FETCH_TURN_SECONDS` is passed by, and the waiter fetches beside it as it would without turns.
+    """
+    path = lock_path(pool, "fetch-turn")
+    seconds = FETCH_TURN_SECONDS if seconds is None else seconds
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_flock(path, deadline=None))
+        except BlockingIOError:
+            log("expanded cache: another round is fetching TauCeti archives; waiting to reuse its download")
+            try:
+                stack.enter_context(_flock(path, deadline=time.monotonic() + seconds))
+            except BlockingIOError:
+                log(f"expanded cache: that fetch still runs after {seconds:.0f}s; fetching beside it")
         yield
 
 
@@ -1412,18 +1443,39 @@ def preparation(cwd, env, *, refetch=None, report=None):
         except OSError as error:
             raise Unavailable(f"expanded cache download lock unavailable: {error}") from error
         download = Path(tmp)
+        turn = leases.enter_context(contextlib.ExitStack())
+        with measured(report, "fetch_turn"):
+            try:
+                turn.enter_context(fetch_turn(pool))
+            except OSError as error:
+                raise Unavailable(f"expanded cache fetch turn unavailable: {error}") from error
         # Pool contains only previously verified CI artifacts; private .ltars are also
-        # candidates, but the native verifier checks their hash before publication.
+        # candidates, but the native verifier checks their hash before publication. Other rounds'
+        # downloads are candidates only as they list them (`SHARED_DOWNLOADS`): Lake's verified
+        # downloads and pool seeds, never a private archive no check has passed.
         seeded = set()
+        unverified = set()  # seeded from this worker's private store: not shared with other rounds
         seed_started = clock()
         try:
             wanted = named_archives(pool, cwd, env)
             report["seed_selection"] = "all" if wanted is None else "named"
+            shared = {}
+            for other in sorted(staging.glob("prepare-*")):
+                if other.name == download.name or "." in other.name:
+                    continue  # this round's own, or a tree retention is deleting
+                listed = read_json(other / SHARED_DOWNLOADS).get("archives")
+                for name in listed if isinstance(listed, list) else ():
+                    if isinstance(name, str) and ARTIFACT.fullmatch(name) and name.endswith(".ltar"):
+                        shared.setdefault(name, other / "artifacts" / name)
             sources = (pool / "archives", private / "artifacts")
             candidates = (
-                (path for source in sources for path in source.glob("*.ltar"))
+                itertools.chain((path for source in sources for path in source.glob("*.ltar")), shared.values())
                 if wanted is None
-                else (source / name for name in sorted(wanted) for source in sources)
+                else (
+                    path
+                    for name in sorted(wanted)
+                    for path in (*(source / name for source in sources), *([shared[name]] if name in shared else ()))
+                )
             )
             for path in candidates:
                 if path.name in seeded:
@@ -1432,6 +1484,8 @@ def preparation(cwd, env, *, refetch=None, report=None):
                     if ARTIFACT.fullmatch(path.name) and not path.is_symlink():
                         link(path, download / "artifacts" / path.name)
                         seeded.add(path.name)
+                        if path.parent == private / "artifacts":
+                            unverified.add(path.name)
                 except FileNotFoundError:
                     continue  # Pool GC won the race, or this source lacks it; Lake can fetch it.
             # Reuse only the host-owned immutable revision maps, never agent-created metadata.
@@ -1492,6 +1546,15 @@ def preparation(cwd, env, *, refetch=None, report=None):
                     revisions = sorted((pool / "revisions/TauCeti").glob("*.jsonl"), key=revision_mtime, reverse=True)
                     for old in revisions[64:]:
                         old.unlink(missing_ok=True)  # Revision maps: metadata, not build outputs.
+            # The next round can now seed from this download and the maps just published.
+            with contextlib.suppress(OSError):
+                listed = [
+                    path.name
+                    for path in (download / "artifacts").glob("*.ltar")
+                    if path.name not in unverified and not path.is_symlink()
+                ]
+                atomic_json(download / SHARED_DOWNLOADS, dict(archives=sorted(listed)))
+            turn.close()
             if ready and env.get("LAKE_ARTIFACT_CACHE", "1").lower() not in ("0", "false", "off"):
                 try:
                     try:
