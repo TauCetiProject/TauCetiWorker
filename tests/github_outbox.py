@@ -306,6 +306,24 @@ with (
     path = outbox.prepare(argv, env, tmp)
     body.unlink()
     assert "finished model output" in json.loads(path.read_text())["assets"].values()
+    path.unlink()
+    # An overlap-fix PR creation was made under its round's own lease, which has ended by the time
+    # the outbox drains: it is reconciled (a PR on its head finishes it) but never sent again.
+    leased = {**env, "TAUCETI_CLAIM_OWNER": "author/science/run"}
+    create = ["gh", "pr", "create", "--repo", "org/repo", "--head", "author:overlap", "--body", "repair"]
+    for found, kept in (
+        ([{"url": "u", "createdAt": now, "headRepositoryOwner": {"login": "author"}}], False),
+        ([], True),
+    ):
+        path = outbox.prepare(create, leased, tmp)
+        assert json.loads(path.read_text())["context"]["claim_owner"] == "author/science/run"
+        outbox.finish(path, subprocess.CompletedProcess(create, 1, "", "API rate limit exceeded"), before_request=True)
+        assert json.loads(path.read_text())["status"] == "rejected"
+        page = {"data": {"repository": {"pullRequests": {"nodes": found, "pageInfo": {"hasNextPage": False}}}}}
+        with patch.object(tr, "execute", return_value=subprocess.CompletedProcess([], 0, json.dumps(page), "")) as gh:
+            assert outbox.drain(env) == [opaque.stem]
+            assert all(call.args[0][1:3] == ["api", "graphql"] for call in gh.call_args_list), gh.call_args_list
+        assert not path.exists() and path.with_suffix(".failed").exists() == kept
     # An opaque CLI lookup POST is a read, not evidence of a partially applied mutation.
     separate = {**env, "GH_TOKEN": "opaque-quota-fixture"}
     comment = ["gh", "pr", "comment", "7", "--repo", "org/repo", "--body", "opaque-result"]

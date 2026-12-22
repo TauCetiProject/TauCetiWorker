@@ -819,12 +819,13 @@ class DispatchTests(unittest.TestCase):
             # The lease token goes to the wrappers; the worker id stays the worker's, which the
             # shared Mathlib allowlist is keyed on (ref-520: every chungus2 overlap-fix was refused).
             self.assertEqual(os.environ["TAUCETI_CLAIM_OWNER"], lease.owner)
-            self.assertNotEqual(os.environ.get("TAUCETI_WORKER_ID"), lease.owner)
+            self.assertEqual(os.environ.get("TAUCETI_WORKER_ID"), "test")
             self.assertIn("--head alice:<branch>", prompt)
             self.assertNotIn("--head alice/TauCeti:", prompt)
             return 0
 
         with (
+            patch.dict(os.environ, {"TAUCETI_WORKER_ID": "test"}),
             patch.object(overlaps, "require_shared"),
             patch.object(overlaps, "me", return_value="alice"),
             patch.object(overlaps, "state_for", return_value=None),
