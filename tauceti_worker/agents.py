@@ -1862,7 +1862,7 @@ def run_agent_proc(
             "tail": list(tail)[-6:],  # the guardian's fixed diagnostic when the executable cannot start
             "final_text": (renderer.final_text or "")[:4000] or None,  # the agent's own last word
         }
-        if provider in {"codex", "claude", "agy"} and not renderer.active:
+        if provider in {"codex", "claude", "agy", "grok"} and not renderer.active:
             write_rendered(destination, f"[warning] no structured {provider} events were recognized\n")
         return rc
 
@@ -1870,7 +1870,7 @@ def run_agent_proc(
         # A refund asserts that the agent never ran. Structured work events are stronger evidence
         # than transcript length, while a final structured provider diagnostic is stronger evidence
         # than Bubble prelude lines. A retry event alone is deliberately not terminal evidence.
-        if provider in {"codex", "claude", "agy"} and renderer.saw_work:
+        if provider in {"codex", "claude", "agy", "grok"} and renderer.saw_work:
             return None
         classification_text = "\n".join(tail)
         if renderer.terminal_failure_final and renderer.terminal_failure_text:
