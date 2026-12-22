@@ -80,10 +80,24 @@ with patch.dict(
     )
     check("grok env strips ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY" not in env)
     check("grok env strips OPENAI_API_KEY", "OPENAI_API_KEY" not in env)
-    check("grok env preserves XAI_API_KEY", env.get("XAI_API_KEY"), "xai-key-ok")
+    check("grok env preserves XAI_API_KEY when no auth.json", env.get("XAI_API_KEY"), "xai-key-ok")
     check("grok env sets GROK_HOME from TAUCETI_GROK_HOME", env.get("GROK_HOME"), "/tmp/iso-grok")
     check("grok env disables telemetry", env.get("GROK_TELEMETRY_ENABLED"), "0")
     check("grok env disables Claude compat loaders", env.get("GROK_CLAUDE_HOOKS_ENABLED"), "false")
+
+    with tempfile.TemporaryDirectory() as td_auth:
+        (Path(td_auth) / "auth.json").write_text('{"token":"sub"}')
+        with patch.dict(os.environ, {"TAUCETI_GROK_HOME": td_auth, "XAI_API_KEY": "xai-stray"}, clear=False):
+            os.environ.pop("TAUCETI_GROK_BILLING", None)
+            _, sub_env = tc.host_agent_argv("DO WORK", "grok")
+            check("grok env strips stray XAI_API_KEY when auth.json exists", "XAI_API_KEY" not in sub_env)
+        with patch.dict(
+            os.environ,
+            {"TAUCETI_GROK_HOME": td_auth, "XAI_API_KEY": "xai-explicit", "TAUCETI_GROK_BILLING": "api"},
+            clear=False,
+        ):
+            _, api_env = tc.host_agent_argv("DO WORK", "grok")
+            check("TAUCETI_GROK_BILLING=api preserves XAI_API_KEY", api_env.get("XAI_API_KEY"), "xai-explicit")
 
     with patch.dict(os.environ, {"TAUCETI_GROK_CMD": "/custom/bin/grok --debug"}):
         custom_argv, _ = tc.host_agent_argv("DO WORK", "grok")

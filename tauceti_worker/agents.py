@@ -580,7 +580,12 @@ GROK_ENV = {
 
 
 def grok_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Environment for `grok` subprocesses: disable telemetry/compat loaders and keep isolated GROK_HOME."""
+    """Environment for `grok` subprocesses: disable telemetry/compat loaders and keep isolated GROK_HOME.
+
+    Strips ``XAI_API_KEY`` when a subscription ``auth.json`` is present in ``GROK_HOME`` unless the
+    operator explicitly sets ``TAUCETI_GROK_BILLING=api``, preventing accidental pay-per-token API
+    billing on subscription workers.
+    """
     out = _without_usage_credentials(dict(os.environ if env is None else env))
     out.pop("ANTHROPIC_API_KEY", None)
     out.pop("OPENAI_API_KEY", None)
@@ -588,6 +593,9 @@ def grok_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
     grok_home = (out.get("TAUCETI_GROK_HOME") or "").strip()
     if grok_home:
         out["GROK_HOME"] = grok_home
+    effective_grok_home = Path(out.get("GROK_HOME") or (Path(out.get("HOME") or os.path.expanduser("~")) / ".grok"))
+    if out.get("TAUCETI_GROK_BILLING") != "api" and _safe_exists(effective_grok_home / "auth.json"):
+        out.pop("XAI_API_KEY", None)
     return out
 
 
