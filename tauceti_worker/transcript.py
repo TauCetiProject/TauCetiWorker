@@ -739,8 +739,9 @@ class AgentTranscriptRenderer:
             prefix = self._flush_grok_thought()
             if isinstance(text, str) and text:
                 self._grok_text.append(text)
-                self._last_assistant = "".join(self._grok_text).strip()
-                self.saw_work = True
+                if current := "".join(self._grok_text).strip():
+                    self._last_assistant = current
+                    self.saw_work = True
             return prefix
         if kind == "tool_call":
             self.active = True
@@ -809,7 +810,10 @@ class AgentTranscriptRenderer:
             if self.usage:
                 rendered.append(_line("usage", "; ".join(f"{k}={v}" for k, v in self.usage.items())))
             if stop != "end_turn" and not self.terminal_failure_text:
-                self.terminal_failure_text = f"grok stopped with stopReason {stop!r}"
+                error = event.get("error")  # a hook's message, when a hook ended the turn
+                self.terminal_failure_text = f"grok stopped with stopReason {stop!r}" + (
+                    f": {error}" if isinstance(error, str) and error.strip() else ""
+                )
                 self.terminal_failure_final = True
                 rendered.append(_section("error", self.terminal_failure_text))
             return "".join(rendered)

@@ -99,6 +99,9 @@ with patch.dict(
         ):
             _, api_env = tc.host_agent_argv("DO WORK", "grok")
             check("TAUCETI_GROK_BILLING=api preserves XAI_API_KEY", api_env.get("XAI_API_KEY"), "xai-explicit")
+            api_home = Path(api_env["GROK_HOME"])
+            check("TAUCETI_GROK_BILLING=api hides the login", (api_home / "auth.json").exists(), False)
+            check("the API home is private", stat.S_IMODE(api_home.stat().st_mode), 0o700)
 
     with patch.dict(os.environ, {"TAUCETI_GROK_CMD": "/custom/bin/grok --debug"}):
         custom_argv, _ = tc.host_agent_argv("DO WORK", "grok")
@@ -161,6 +164,20 @@ with tempfile.TemporaryDirectory() as td:
     check("prompt file carried full prompt", captured["content_len"], len(long_prompt))
     check("prompt file is cleaned up after run", not captured["pfile"].exists())
 
+    class CacheFails:
+        def __enter__(self):
+            raise tc.NoProgress("cache wait")
+
+        def __exit__(self, *exc):
+            return False
+
+    with patch.object(agents, "host_build_cache_context", return_value=CacheFails()):
+        try:
+            agents.run_agent_host(root, long_prompt, "grok", logdir, cache_note=False)
+            check("cache wait propagates", False)
+        except tc.NoProgress:
+            check("a cache wait leaves no prompt file", list(logdir.glob("grok-prompt-*")), [])
+
 # 6. Streaming-JSON transcript rendering
 r = AgentTranscriptRenderer("grok")
 stream = [
@@ -208,6 +225,41 @@ check("grok renderer has no terminal error on end_turn", r.terminal_failure_text
 r_err = AgentTranscriptRenderer("grok")
 r_err.render_line(json.dumps({"type": "error", "message": "model not found"}) + "\n")
 check("grok renderer captures error event", r_err.terminal_failure_text, "model not found")
+
+r_ws = AgentTranscriptRenderer("grok")
+r_ws.render_line(json.dumps({"type": "text", "data": "\n"}) + "\n")
+check("a whitespace-only chunk is not work", (r_ws.saw_work, r_ws.final_text), (False, None))
+
+# Messages of grok 1.0.116 against a local server that answered with the status, or did not listen.
+for label, message, want in (
+    (
+        "503",
+        'Internal error: {\n  "message": "API error (status 503 Service Unavailable): x",\n  "http_status": 503\n}',
+        "provider returned 503",
+    ),
+    (
+        "404",
+        'Internal error: {\n  "message": "API error (status 404 Not Found): x",\n  "http_status": 404\n}',
+        None,
+    ),
+    (
+        "refused connection",
+        'Internal error: "reqwest error stream: error sending request for url (http://127.0.0.1:1/v1/chat/completions)"',
+        "could not reach the provider",
+    ),
+    ("missing login", "Not signed in. To authenticate without a browser, run:\n  grok login --device-code", None),
+):
+    r_msg = AgentTranscriptRenderer("grok")
+    r_msg.render_line(json.dumps({"type": "error", "message": message}) + "\n")
+    check(f"grok {label} is classified", agents.classify_agent_failure(r_msg.terminal_failure_text), want)
+
+r_hook = AgentTranscriptRenderer("grok")
+r_hook.render_line(json.dumps({"type": "end", "stopReason": "hook_stopped", "error": "blocked by policy"}) + "\n")
+check(
+    "grok renderer reports a non-end_turn stop with its error",
+    r_hook.terminal_failure_text,
+    "grok stopped with stopReason 'hook_stopped': blocked by policy",
+)
 
 # 7. Preflight rejects --bubble and review mode for --agent grok
 cfg_stub = SimpleNamespace(

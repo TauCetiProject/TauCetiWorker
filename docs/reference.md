@@ -494,7 +494,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_AGY_CMD` | `agy` | The `agy` executable for host rounds and usage queries; split as a shell word list, the usual flags appended. |
 | `TAUCETI_GROK_CMD` | `grok` | The `grok` executable for host authoring rounds; split as a shell word list, the usual flags appended. |
 | `TAUCETI_GROK_HOME` | login user's `~/.grok` | Grok Build CLI home to take the login from. An isolated worker copies only its `auth.json`, once, into its own home; after signing in to another account, use a fresh `--worker-id`. |
-| `TAUCETI_GROK_BILLING` | _(unset)_ | `api` passes `XAI_API_KEY` to Grok even when a `grok login` is present. Otherwise the key is removed then, so that a subscription worker cannot bill it. Without a login the key is always used. |
+| `TAUCETI_GROK_BILLING` | _(unset)_ | `api` makes Grok use `XAI_API_KEY` even when a `grok login` is present. Otherwise the key is ignored then, so that a subscription worker cannot bill it. Without a login the key is always used. |
 | `TAUCETI_AGY_HOME` | login user's `$HOME` | Antigravity config/credential source home (preserves access across isolated worker homes; checked file-first for `.gemini/antigravity-cli/antigravity-oauth-token`). |
 | `TAUCETI_AGY_LINUX_BIN` | resolved `agy` binary | Override path to a Linux ELF `agy` binary mounted read-only into Bubble when the host CLI is not directly usable inside Linux containers. |
 | `TAUCETI_INHERIT_CLAUDE_CONFIG` | _(unset)_ | `1` gives an isolated worker your own `CLAUDE.md`, `settings.json`, and skills instead of its own. Off by default: a round should not depend on whose config dir it ran from, and personal instructions can contradict the task prompt. |

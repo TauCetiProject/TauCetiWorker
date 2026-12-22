@@ -583,9 +583,9 @@ GROK_ENV = {
 def grok_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Environment for `grok` subprocesses: disable telemetry/compat loaders and keep isolated GROK_HOME.
 
-    Strips ``XAI_API_KEY`` when a subscription ``auth.json`` is present in ``GROK_HOME`` unless the
-    operator explicitly sets ``TAUCETI_GROK_BILLING=api``, preventing accidental pay-per-token API
-    billing on subscription workers.
+    Strips ``XAI_API_KEY`` when a subscription ``auth.json`` is present in ``GROK_HOME``, preventing
+    accidental pay-per-token API billing on subscription workers. Grok itself prefers a login to the
+    key, so ``TAUCETI_GROK_BILLING=api`` moves ``GROK_HOME`` to a subdirectory without the login.
     """
     out = _without_usage_credentials(dict(os.environ if env is None else env))
     out.pop("ANTHROPIC_API_KEY", None)
@@ -595,8 +595,13 @@ def grok_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
     if grok_home:
         out["GROK_HOME"] = grok_home
     effective_grok_home = Path(out.get("GROK_HOME") or (Path(out.get("HOME") or os.path.expanduser("~")) / ".grok"))
-    if out.get("TAUCETI_GROK_BILLING") != "api" and _safe_exists(effective_grok_home / "auth.json"):
-        out.pop("XAI_API_KEY", None)
+    if _safe_exists(effective_grok_home / "auth.json"):
+        if out.get("TAUCETI_GROK_BILLING") == "api":
+            api_home = effective_grok_home / "tauceti-api"
+            api_home.mkdir(mode=0o700, exist_ok=True)
+            out["GROK_HOME"] = str(api_home)
+        else:
+            out.pop("XAI_API_KEY", None)
     return out
 
 
@@ -1434,8 +1439,6 @@ def run_agent_host(
             argv += ["--resume", resume]
         elif profile.provider == "agy":
             argv += ["--conversation", resume]
-        elif profile.provider == "grok":
-            argv += ["--resume", resume]
     if session_path:
         from .runtime_status import atomic_json
 
@@ -1477,19 +1480,18 @@ def run_agent_host(
         env.pop(PR_CACHE_INSTALLED, None)  # nothing was installed for this round's agent
         caches = contextlib.nullcontext(None)
     grok_prompt_file: Path | None = None
-    if profile.provider == "grok" and len(prompt.encode("utf-8", errors="replace")) > PROMPT_ARGV_LIMIT:
-        logdir.mkdir(parents=True, exist_ok=True)
-        fd, raw_path = tempfile.mkstemp(prefix="grok-prompt-", suffix=".md", dir=logdir)
-        os.chmod(raw_path, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(prompt)
-        grok_prompt_file = Path(raw_path)
-        idx = argv.index("-p")
-        argv[idx : idx + 2] = ["--prompt-file", str(grok_prompt_file)]
     with caches as prefix:
         if not cache_note:
             env.pop("TAUCETI_PR_CACHE_MISS", None)  # the convention belongs to the appendix left out
         try:
+            if profile.provider == "grok" and len(prompt.encode("utf-8", errors="replace")) > PROMPT_ARGV_LIMIT:
+                logdir.mkdir(parents=True, exist_ok=True)
+                fd, raw_path = tempfile.mkstemp(prefix="grok-prompt-", suffix=".md", dir=logdir)
+                grok_prompt_file = Path(raw_path)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(prompt)
+                idx = argv.index(prompt) - 1  # the `-p` before the prompt, not one in $TAUCETI_GROK_CMD
+                argv[idx : idx + 2] = ["--prompt-file", str(grok_prompt_file)]
             rc = run_agent_proc(
                 [*(prefix or []), *argv],
                 env=env,
@@ -1547,7 +1549,8 @@ _TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
 # (kim-em/TauCetiWorker, the #1434 casualty) shows the same shape carrying 529 Overloaded. The colon
 # is required: both observed samples have it, and making it optional would match prose like
 # "API Error529" or an agent quoting a status number.
-_API_ERROR_RE = re.compile(r"API Error:\s*(\d{3})\b", re.I)
+# Grok Build 1.0.116 writes `API error (status 503 Service Unavailable): <text>`.
+_API_ERROR_RE = re.compile(r"API Error(?::\s*| \(status )(\d{3})\b", re.I)
 
 # Antigravity (agy) runs on Google's Cloud Code backend, whose quota refusals use Google's API error
 # model: gRPC status RESOURCE_EXHAUSTED (HTTP 429), written `RESOURCE_EXHAUSTED` in JSON errors and
@@ -1580,7 +1583,8 @@ _TRANSPORT_RE = re.compile(
     r"\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH|EAI_AGAIN)\b"
     r"|\bsocket hang up\b"
     r"|\bConnection (?:error|reset by peer)\b"
-    r"|\bTLS handshake timeout\b",
+    r"|\bTLS handshake timeout\b"
+    r"|\berror sending request for url\b",  # Grok Build (reqwest) on a refused connection
     re.I,
 )
 

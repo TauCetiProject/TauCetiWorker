@@ -2089,7 +2089,10 @@ def cmd_host_doctor(args) -> int:
     grok_home_env = (os.environ.get("TAUCETI_GROK_HOME") or os.environ.get("GROK_HOME") or "").strip()
     grok_auth = (Path(grok_home_env) if grok_home_env else cfg.home / ".grok") / "auth.json"
     grok_key = bool((os.environ.get("XAI_API_KEY") or "").strip())
-    rows.append(("grok auth", grok_key or _safe_exists(grok_auth), "$XAI_API_KEY" if grok_key else str(grok_auth)))
+    # The credential a round would use (see grok_process_env): the login, unless API billing is asked for.
+    grok_login = _safe_exists(grok_auth) and os.environ.get("TAUCETI_GROK_BILLING") != "api"
+    uses_key = grok_key and not grok_login
+    rows.append(("grok auth", uses_key or grok_login, "$XAI_API_KEY" if uses_key else str(grok_auth)))
     if legacy_project():
         problem = _virtualenv_data_problem()
         rows.append(("data root", not problem, problem or str(legacy_data_root())))
