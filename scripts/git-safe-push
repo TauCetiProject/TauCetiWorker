@@ -20,6 +20,7 @@
 #   TAUCETI_CLAIM_KEY    optional claim key to verify/renew before pushing
 #   TAUCETI_CLAIM_REPO   repository containing that claim (default: claim.sh's normal selection)
 #   TAUCETI_CLAIM_SH     path to claim.sh (default: alongside this script)
+#   TAUCETI_CLAIM_OWNER  owner token of that claim when it is not the worker id (overlap-fix leases)
 #
 # Routed bump pushes (tauceti_worker/bump_push.py, docs/queue/bump-push.md). When the account cannot
 # push an automatic Mathlib bump's branch, the worker also exports TAUCETI_PUSH_SERVICE (the queue
@@ -50,10 +51,15 @@ infra_die() {
     echo "git-safe-push: $*" >&2; exit 80
 }
 claim() {
-    if [[ -n "$CLAIM_REPO_OVERRIDE" ]]; then
-        CLAIM_REPO="$CLAIM_REPO_OVERRIDE" "$CLAIM_SH" "$@"
+    if [[ -n "${TAUCETI_CLAIM_OWNER:-}" ]]; then
+        set -- env TAUCETI_WORKER_ID="$TAUCETI_CLAIM_OWNER" "$CLAIM_SH" "$@"
     else
-        "$CLAIM_SH" "$@"
+        set -- "$CLAIM_SH" "$@"
+    fi
+    if [[ -n "$CLAIM_REPO_OVERRIDE" ]]; then
+        CLAIM_REPO="$CLAIM_REPO_OVERRIDE" "$@"
+    else
+        "$@"
     fi
 }
 [[ -n "$REF" ]] || die "no destination branch (set TAUCETI_PUSH_REF or pass it as an argument)"

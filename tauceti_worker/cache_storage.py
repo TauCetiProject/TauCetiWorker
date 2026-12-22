@@ -368,10 +368,13 @@ def _plan(record, pool, observed, now):
     totals, and a full inventory is retried only after _retry_wait."""
     from .retention import _stamp
 
-    if any(usage.free < headroom(usage.total, TARGET, scaled=False) for _, usage, _ in observed.values()):
-        return "full", "free space"
     attempted = _stamp(record.get("attempted_at")) if isinstance(record, dict) else 0
     waiting = now - attempted < _retry_wait(record)
+    if any(usage.free < headroom(usage.total, TARGET, scaled=False) for _, usage, _ in observed.values()):
+        # A walk that missed its deadline is not repeated every run while space stays short: it
+        # took half of each such run and decided nothing (chungus2, 22 December 2026: 604 s over
+        # 5.58M names). Deletion needs no inventory.
+        return ("unknown", None) if waiting else ("full", "free space")
     at = _recorded_at(record)
     if not at or record.get("pool") != str(pool) or not isinstance(record.get("devices"), dict):
         return ("unknown", None) if waiting else ("full", "no inventory")
@@ -395,10 +398,43 @@ def _plan(record, pool, observed, now):
     return "estimated", estimate
 
 
+def identifying(entry, payload):
+    """The payload files whose links show that a build tree uses this pool entry: its module
+    outputs (``o`` in ``entry.json``, the .olean files) and its own archive (``l``), or all of it
+    when that list is unreadable or names a file the entry lacks.
+
+    Artifact names are content hashes, so a module's .c, .ilean or .ir.sig is often byte-identical
+    across its versions and one inode serves many entries. A busy checkout linking its current
+    version's .c does not use an older version's entry, and deleting that entry only drops its pool
+    name of the shared file (chungus2, December 2026: one busy checkout's .c and .ilean links kept
+    150k of 230k entries, about 49 GiB that only the pool held, from every collection)."""
+    data = read_json(entry / "entry.json").get("data")
+    outputs = data.get("o") if isinstance(data, dict) else None
+    if not isinstance(outputs, list) or not outputs or not all(isinstance(name, str) for name in outputs):
+        return payload
+    names = set(outputs)
+    if isinstance(data.get("l"), str):
+        names.add(data["l"])
+    found = [(path, info) for path, info in payload if path.name in names]
+    if not set(outputs) <= {path.name for path, _ in found}:
+        return payload  # an incomplete entry: judge it by everything it holds
+    return found
+
+
 def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None):
     """``deadline`` bounds this collection; ``run_deadline`` (both time.monotonic()), the whole
     collector run, which a full inventory may use up once a shorter one has missed its deadline."""
-    from .retention import LIFETIME, cache_roots, fresh_report, note, open_files, past, remove, workspace_idle
+    from .retention import (
+        LIFETIME,
+        cache_roots,
+        fresh_report,
+        note,
+        open_files,
+        past,
+        reclaim_idle_build_trees,
+        remove,
+        workspace_idle,
+    )
 
     now = time.time() if now is None else now
     pool = expanded_cache.root()
@@ -417,6 +453,19 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     request = activity_root() / "cache-pressure.json"
     if opened is ...:
         opened = open_files()
+    # Below the low-water mark, idle workers' build trees go first: while they link the pool's
+    # files, deleting pool entries frees nothing. Before free space is observed, so the plan below
+    # sees what is left.
+    # They get half of this collection's time at most: pool deletion, which frees the blocks once
+    # the trees' links are gone, needs the rest.
+    reclaim_idle_build_trees(
+        configs,
+        report,
+        opened=opened,
+        dry=dry,
+        deadline=None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2,
+    )
+    reclaimed_trees = bool(report.get("idle_build_trees", {}).get("workers"))
     protected = {
         cfg.checkout / name
         for cfg in configs
@@ -443,14 +492,23 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         record = {}
     mode, plan = _plan(record, pool, observed, now)
     reason = plan if mode == "full" else None
+    if any(usage.free < headroom(usage.total, LOW, scaled=False) for _, usage, _ in observed.values()):
+        # Still below the low-water mark after idle build trees went: no walk. One takes half the
+        # run on a large host, and what deletion needs here (each candidate's own links, free
+        # space) it does not provide.
+        mode, plan, reason = "skipped", None, "low free space"
+    elif mode == "estimated" and reclaimed_trees:
+        # The last inventory counted the trees just deleted, and an estimate only ever grows it.
+        mode, plan, reason = "skipped", None, "build trees reclaimed"
     if mode == "estimated":
         before = plan
         # Entries a checkout links are kept until a full inventory tells busy from idle checkouts,
         # but only while one is recent: where full inventories keep missing their deadline, expiry
         # falls back to each candidate's own links, as a deferred inventory's does.
         conservative = now - _recorded_at(record) < 2 * inventory_interval()
-    elif mode == "unknown":
-        report.setdefault("deferred", []).append("shared-cache-inventory")
+    elif mode in ("unknown", "skipped"):
+        if mode == "unknown":
+            report.setdefault("deferred", []).append("shared-cache-inventory")
         before, conservative = {}, False
     else:
         conservative = False
@@ -547,7 +605,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     ]
     pool_device = pool.stat().st_dev if owned else None
     urgent = str(pool_device) in pressured
-    if owned and "shared-cache-inventory" in report.get("deferred", []):
+    if owned and mode in ("unknown", "skipped", "deferred"):
         # The pool's size is unknown: free space alone decides, up to the usual target (on a very
         # large disk, up to where collection starts).
         usage = shutil.disk_usage(pool)
@@ -578,8 +636,13 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     def held(path, info):
         """Protected: in a protected root by any name. A single-link file has only this name."""
         row = details.get((info.st_dev, info.st_ino))
+        # A link made since a full walk passed (a build restoring this output) is not in the
+        # inventory yet: keep the entry until the next one sees it. The walk remembered every
+        # inode it saw with more than one link, so a forgotten one had a single link then.
         if row is not None:
-            return row[3]
+            return row[3] or info.st_nlink > row[2]
+        if mode == "full" and info.st_nlink > 1:
+            return True
         return (os.path.realpath(path) + os.sep).startswith(tuple(protected_roots))
 
     removed_bytes = {device: 0 for device in devices}
@@ -624,9 +687,12 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 )
                 payload = [p for p in names if p.is_file() and p.name != "entry.json"]
                 infos = [p.stat() for p in payload]
-                if not disposable_stage and any(held(p, i) for p, i in zip(payload, infos, strict=True)):
+                # A busy build tree protects the entry it uses, judged by the entry's own outputs.
+                outputs = [] if disposable_stage else identifying(entry, list(zip(payload, infos, strict=True)))
+                if any(held(p, i) for p, i in outputs):
                     note(report, "protected", str(entry))
                     continue
+                output_names = {p.name for p, _ in outputs}
                 # Pool-only bundles are linked only by pool names: the entry alias, the legacy
                 # artifacts/ copy and the canonical object. Private links cannot be reclaimed by
                 # deleting a pool name, so don't churn warm entries.
@@ -636,7 +702,11 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 if (
                     conservative
                     and not disposable_stage
-                    and any(i.st_nlink > 1 + count for i, count in zip(infos, aliases, strict=True))
+                    and any(
+                        i.st_nlink > 1 + count
+                        for p, i, count in zip(payload, infos, aliases, strict=True)
+                        if p.name in output_names
+                    )
                 ):
                     # Without this run's inventory a checkout's link cannot be told busy from idle:
                     # keep the entry until the next full inventory decides.
@@ -766,10 +836,10 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         if row["managed_bytes"] > row["limit_bytes"] or row["free_bytes"] < headroom(row["total"], LOW)
     ]
     report["pressure"] = bool(pressured)
-    # Only a full inventory knows each worker's private bytes. Under pressure, an estimated
-    # collection keeps the last full one's request open, as its selected worker may be in a long
+    # Only a full inventory knows each worker's private bytes. Under pressure, a collection without one
+    # keeps the last full one's request open, as its selected worker may be in a long
     # round, rather than cancel it or let it lapse before the next full inventory.
-    if not dry and mode == "estimated" and pressured:
+    if not dry and mode in ("estimated", "skipped", "unknown") and pressured:
         asked = read_json(request)
         until = asked.get("until") if isinstance(asked, dict) else None
         if asked.get("workers") and isinstance(until, (int, float)) and not isinstance(until, bool) and until > now:

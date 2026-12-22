@@ -11,6 +11,7 @@
 #   TAUCETI_TARGET_MARKER      the exact <!--tauceti-target:v1 {...}--> string the PR body must contain,
 #                              or several such strings one per line, of which it must contain one
 #   TAUCETI_CLAIM_SH           path to claim.sh (default: alongside this script)
+#   TAUCETI_CLAIM_OWNER        owner token of that claim when it is not the worker id (overlap-fix leases)
 # A roadmap report marker in the body is checked with roadmap-report-check (alongside this script);
 # a malformed one is reported on stderr and never stops the PR.
 # All `gh pr create` flags pass through unchanged.
@@ -38,8 +39,12 @@ pr_body_from_args() {
 
 # 1) Author claim must still be ours (else another agent is authoring this target — abandon).
 if [[ -n "$CLAIM_KEY" && -x "$CLAIM_SH" ]]; then
-    "$CLAIM_SH" holds "$CLAIM_KEY" \
-        || die "author lease '$CLAIM_KEY' lost (another agent took the target) — do NOT create the PR"
+    if [[ -n "${TAUCETI_CLAIM_OWNER:-}" ]]; then
+        held() { TAUCETI_WORKER_ID="$TAUCETI_CLAIM_OWNER" "$CLAIM_SH" holds "$CLAIM_KEY"; }
+    else
+        held() { "$CLAIM_SH" holds "$CLAIM_KEY"; }
+    fi
+    held || die "author lease '$CLAIM_KEY' lost (another agent took the target) — do NOT create the PR"
 fi
 
 # 2) The PR body must carry the target marker so the conservative dup-sweeper can match it.

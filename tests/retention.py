@@ -1516,6 +1516,84 @@ print('{"result":"kept on protocol stdout"}', flush=True)
         self.fallback.assert_not_called()
         self.assertEqual(run.call_args.args[0][-1], "tauceti-cleanup.service")
 
+    def test_a_unit_collecting_registered_roots_needs_no_fallback_for_this_root(self):
+        legacy = patch.object(retention, "legacy_project", return_value=True)
+        legacy.start()
+        self.addCleanup(legacy.stop)
+        service = activity.root() / "cleanup-service.json"
+        unit = dict(installed=True, root="/elsewhere", registered_roots=True)
+        with patch.object(retention, "_unit_digest", return_value="this unit"):
+            atomic_json(service, dict(unit, unit="this unit"))
+            with patch.object(subprocess, "run"):
+                retention.request_cleanup(fallback=True)  # registers this root first
+            self.fallback.assert_not_called()
+            self.assertIn(retention._covered_root(), map(str, retention.registered_roots()))
+            for stale in (
+                dict(unit, unit="a unit another activity directory wrote since"),
+                dict(unit, registered_roots=False),
+            ):
+                atomic_json(service, stale)
+                with patch.object(subprocess, "run"):
+                    retention.request_cleanup(fallback=True)
+        self.assertEqual(self.fallback.call_count, 2)
+
+    def test_a_second_fallback_for_a_root_does_not_start_while_one_runs(self):
+        self.real_fallback()
+        marker = retention._fallback_marker(activity.root())
+        with retention.locked(retention._fallback_lease(marker)), patch.object(subprocess, "Popen") as spawned:
+            retention._fallback_collector(activity.root())
+        spawned.assert_not_called()
+        with retention.locked(retention._fallback_lease(marker)):
+            self.assertEqual(retention.cmd_cleanup(self.fallback_args(marker)), 0)  # exits at once
+
+    def fallback_args(self, marker):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            install_timer=False, max_seconds=60, all_data_roots=True, dry_run=False, fallback_marker=marker
+        )
+
+    def test_a_fallback_waits_for_the_running_collector_then_collects(self):
+        marker = activity.root() / "cleanup-fallback-test.json"
+        activity.root().mkdir(parents=True, exist_ok=True)
+        atomic_json(marker, dict(attempted_at=1))
+        calls = []
+
+        def run_all(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 2:  # waiting: the attempt is fresh and says whose root waits
+                row = read_json(marker)
+                self.assertGreater(row["attempted_at"], 1)
+                self.assertEqual(row["root"], retention._covered_root())
+            if len(calls) < 3:
+                raise BlockingIOError
+            return retention.fresh_report()
+
+        with (
+            patch.object(retention, "run_all", side_effect=run_all),
+            patch.object(retention, "FALLBACK_LOCK_POLL", 0.01),
+            patch("builtins.print"),
+        ):
+            self.assertEqual(retention.cmd_cleanup(self.fallback_args(marker)), 0)
+        self.assertEqual(len(calls), 3)
+        row = read_json(marker)
+        self.assertIn("completed_at", row)
+        self.assertNotIn("blocked_at", row)
+
+    def test_a_fallback_gives_up_after_its_wait_and_says_so(self):
+        marker = activity.root() / "cleanup-fallback-test.json"
+        activity.root().mkdir(parents=True, exist_ok=True)
+        with (
+            patch.object(retention, "run_all", side_effect=BlockingIOError),
+            patch.object(retention, "FALLBACK_LOCK_WAIT", 0),
+            self.assertRaises(config.Die) as stopped,
+        ):
+            retention.cmd_cleanup(self.fallback_args(marker))
+        self.assertIn("not collected", str(stopped.exception))
+        row = read_json(marker)
+        self.assertIn("gave_up_at", row)
+        self.assertNotIn("completed_at", row)
+
     def test_demand_without_fallback_never_spawns(self):
         retention.request_cleanup()
         self.fallback.assert_not_called()
