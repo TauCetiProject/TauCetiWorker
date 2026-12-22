@@ -51,6 +51,8 @@ def settings(root):
         "TAUCETI_REPAIR_LEAN_BUDGET_DIR": str(activity / "lean-jobs"),
         # Progress rounds' host-wide lock and label cache.
         "TAUCETI_PROGRESS_HOST_DIR": str(activity / "progress-host"),
+        # The cleanup's sweep of leftover check scratch: never the host's real temporary directory.
+        "TAUCETI_CHECK_SCRATCH_DIR": str(activity / "check-scratch"),
         # Tests make no request to a forge: git may use local repositories only.
         "GIT_ALLOW_PROTOCOL": "file",
         # Every fixture account reviews; tests/review_signers.py sets a team itself.

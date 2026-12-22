@@ -565,6 +565,11 @@ A partially blocked recycling attempt starts the next generation for other cache
 interrupted deletions retry without removing a younger replacement. Closed logs
 and inactive verification attempts are collected even while the worker's round lock
 is held, using their own open-file checks, leases and pending references.
+Cleanup also removes this user's `local-checks-`, `local-dot-notation-`, `local-guard-index-`,
+`local-shims-` and `tauceti-scripts-` directories in the temporary directory that carry no owner in
+their name, once untouched for a day and unused by any process, oldest first. TauCetiTools before
+22 Dec 2026 left these behind whenever a check was terminated; its current sweep removes only the
+owner-named directories it now makes.
 
 On Linux, `tauceti cleanup --install-timer` installs a persistent hourly systemd
 user timer at low CPU/I/O priority, including a catch-up run after downtime. It is
