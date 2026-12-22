@@ -620,7 +620,7 @@ TauCeti isolates Kiro's browser-login store so the persisted login cannot take
 precedence over the key.
 
 For an explicit provider, `--author-model` and `--author-effort` override the
-profile for one run. Pinning a Codex model also disables the automatic Luna
+profile for one run. Pinning a Codex model also disables the automatic
 fallback. Every authoring launch prints its effective provider, model, effort,
 and sandbox.
 
