@@ -326,7 +326,7 @@ AUTHORING_DEFAULTS = {
     "codex": ("gpt-6.1-sol", "high"),
     # Pin Claude authoring and reviews to an exact model, not the moving opus alias.
     # The review engine must price a new model first, so update TauCetiReview before this default.
-    "claude": ("claude-opus-5-5", "high"),
+    "claude": ("claude-opus-5-6", "high"),
     # Pin Antigravity authoring and reviews to an exact model id on subscription quota; agy model
     # IDs encode reasoning tiers directly and gemini-pro-orchestrator-neon rejects --effort, so
     # default effort is None (explicit --author-effort still forwards --effort when set).

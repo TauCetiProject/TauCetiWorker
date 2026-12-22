@@ -591,15 +591,17 @@ rather than wandering onto other work.
 
 | `--agent` | Model | Billing |
 | --- | --- | --- |
-| `auto` (default) | Codex (`gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-5`, high) fallback | subscription, paced |
+| `auto` (default) | Codex (`gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6`, high) fallback | subscription, paced |
 | `codex` | `gpt-6.1-sol`, high effort; Luna fallback if Sol is unavailable | subscription, paced |
-| `claude` | `claude-opus-5-5`, high effort | subscription, paced |
+| `claude` | `claude-opus-5-6`, high effort | subscription, paced |
 | `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; `gemini-4-neon-high` → `gemini-helium-high` fallback if unavailable; explicit-only) | subscription, paced (`agy -p /usage`) |
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
 | `deepseek` | `deepseek/deepseek-v4-pro` via OpenRouter + [`pi`](https://github.com/badlogic/pi-mono) | pay-per-token (`OPENROUTER_API_KEY`) |
 | `minimax` | `minimax/minimax-m3` via OpenRouter + `pi` | pay-per-token (`OPENROUTER_API_KEY`) |
 
-Claude authoring and reviews both default to exact `claude-opus-5-5`, on the host and in Bubble.
+Claude authoring and reviews both default to exact `claude-opus-5-6`, on the host and in Bubble.
+That model needs Claude Code 2.1.354 or later; older clients report it as `unrecognized_model`.
+On the host, workers use the first `claude` on their `PATH`, so check its `claude --version`.
 Set `TAUCETI_CLAUDE_MODEL` to override reviews independently of the authoring profile.
 
 Set a default with `TAUCETI_AGENT`. Kiro and the OpenRouter agents are unpaced
