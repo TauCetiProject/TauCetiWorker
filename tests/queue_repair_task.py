@@ -3393,7 +3393,7 @@ class Providers(Fixture):
             with self.assertRaises(ValueError):
                 repair_task.parse_providers(bad)
         self.assertEqual(repair.codex_profile().model, "gpt-6.1-sol")
-        self.assertEqual(repair.claude_profile().model, "claude-opus-5-5")
+        self.assertEqual(repair.claude_profile().model, "claude-opus-5-6")
 
 
 class QueueCacheNote(Fixture):
