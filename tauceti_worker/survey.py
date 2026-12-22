@@ -425,6 +425,7 @@ class Candidate:
     foreign_repair_base: str = ""  # explicit one-PR operator scope; never adds the fork to other stages
     bump_integration_failure: bool = False
     bump_pending: bool = False  # an automatic bump taken before its build finished
+    automatic_bump: bool = False  # the review bot's own bump PR, whose red head has unlimited rounds
     final_resolution: bool = False  # existing own-PR fix or rebase budget is spent; resolve or close
     close_at_review_cap: bool = False  # an owned PR whose review errored MAX_REVIEW_ERRORS times: close it
     partial_history: bool = False  # selected from PR facts; the agent/engine investigates missing history
@@ -1548,6 +1549,7 @@ def classify_survey(
             else "bump-mathlib, build red",
             bump_integration_failure=integration,
             bump_pending=pending,
+            automatic_bump=p.automatic_bump,
         )
         per_head = counters.read(f"bump-{p.number}-{p.head_oid[:12]}")
         per_pr = counters.read(f"bump-pr-{p.number}")

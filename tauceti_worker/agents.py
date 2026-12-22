@@ -112,7 +112,7 @@ def _reject_retired_opus(model: str, source: str) -> None:
     if model.lower() in {"claude-opus-4.8", "claude-opus-4-8"}:
         raise Die(
             f"Claude Opus 4.8 from {source} is retired; use a current exact Opus model "
-            "(claude-opus-5-5 for Claude, claude-opus-5 on Kiro)"
+            "(claude-opus-5-6 for Claude, claude-opus-5 on Kiro)"
         )
 
 

@@ -68,7 +68,7 @@ check(
         "stream-json",
         "--verbose",
         "--model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--effort",
         "high",
         "--dangerously-skip-permissions",
@@ -98,7 +98,7 @@ check(
             "stream-json",
             "--verbose",
             "--model",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "--effort",
             "high",
             "--dangerously-skip-permissions",
@@ -460,7 +460,7 @@ check(
         "stream-json",
         "--verbose",
         "--model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--effort",
         "high",
         "--dangerously-skip-permissions",
@@ -480,7 +480,7 @@ check(
         "stream-json",
         "--verbose",
         "--model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--effort",
         "high",
         "--dangerously-skip-permissions",
@@ -500,7 +500,7 @@ check(
     "Bubble Claude inner command",
     tc.agent_inner_cmd("claude"),
     'env ANTHROPIC_API_KEY= OPENAI_API_KEY= CLAUDECODE= claude -p "$(cat /opt/round/prompt.txt)" '
-    "--output-format stream-json --verbose --model claude-opus-5-5 --effort high "
+    "--output-format stream-json --verbose --model claude-opus-5-6 --effort high "
     "--dangerously-skip-permissions",
 )
 

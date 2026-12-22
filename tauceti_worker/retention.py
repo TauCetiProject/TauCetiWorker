@@ -811,6 +811,183 @@ def recycle(cfg, *, now=None, dry=False):
         return report
 
 
+IDLE_TRASH = ".idle-reclaim.retention-deleting"
+
+
+def worker_build_trees(cfg):
+    """[(checkouts, [(tree, trash)])] of the generated data through which a worker links pool
+    entries: each of its checkouts' `.lake/build`, in place or parked between rounds, and last its
+    default Lake store (checkouts None: it serves them all). Dependency checkouts
+    (`.lake/packages`) stay: they are not pool data and are slow to restore.
+
+    Each tree is staged for deletion outside the `.lake` a round may move (`round_worktrees._park`),
+    beside its checkout on the same filesystem, under a name only this collector uses, so neither
+    a round nor ``recycle`` races it."""
+    checkouts = [cfg.checkout]
+    with contextlib.suppress(OSError):
+        sources = cfg.state / "sources"
+        if sources.is_dir() and not sources.is_symlink():
+            # Also a source whose released worktree left only its parked `.lake` behind.
+            checkouts += sorted(p / "checkout" for p in sources.iterdir() if p.is_dir() and not p.is_symlink())
+    groups = []
+    for checkout in checkouts:
+        parked = checkout.with_name(checkout.name + ".lake-between-rounds")
+        groups.append(
+            (
+                [checkout, parked],
+                [
+                    (checkout / ".lake/build", checkout.with_name(checkout.name + ".build" + IDLE_TRASH)),
+                    (parked / "build", checkout.with_name(checkout.name + ".parked-build" + IDLE_TRASH)),
+                ],
+            )
+        )
+    stores = [path for path, _ in cache_roots(cfg) if path.name == "lake"]
+    groups.append((None, [(path, path.with_name(path.name + IDLE_TRASH)) for path in stores]))
+    return groups
+
+
+def below_low_water(path):
+    """Free space under the low-water mark: where admission's critical latch holds new rounds back
+    (`cache_storage.LOW` unscaled, 15% or at most 40 GiB)."""
+    from .cache_storage import LOW, headroom
+
+    while not path.exists():
+        path = path.parent
+    usage = shutil.disk_usage(path)
+    return usage.free < headroom(usage.total, LOW, scaled=False)
+
+
+def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=None):
+    """Below the low-water mark, delete the build trees and Lake stores of every worker with no
+    round running (`worker_build_trees`); returns the bytes freed. The pool's names alone free
+    nothing while an idle checkout links the same files (chungus2, 22 December 2026: 135 GiB of a
+    160 GiB pool was linked from idle checkouts, and a collection deleted 10,657 entries for 0
+    bytes), so this runs before pool collection, which then deletes entries only the pool links.
+
+    A worker is idle when no process has its `round.lock` open and this collector can take that
+    lock and its build-tree lock (stopping a between-rounds relink). A checkout any process uses
+    (a working directory or open file anywhere in it, or in its parked `.lake`) keeps its trees,
+    and then the worker's Lake store too. Both locks are held only to rename each tree aside: a
+    loop's next round waits for `round.lock` (`ROUND_LOCK_WAIT`) and then prepares a cold tree,
+    while the staged trees are deleted after the locks are released, within ``deadline``; a later
+    run finishes what is left. Only the free space of a tree's own filesystem decides. The cost is
+    a rehydrated or rebuilt tree at each such worker's next round. Linux only: the build-tree lock
+    and the worker's home layout are only certain there."""
+    if opened is None or sys.platform != "linux":
+        return 0  # without open-file observations, no tree can be judged unused
+    from .background_relink import paused
+
+    references, mounts, freed, workers = ProcessReferences(), mount_points(), 0, []
+    if mounts is None:
+        return 0
+    # A path two configurations claim (roots sharing a data directory) has no single owner whose
+    # locks would make it safe: leave it.
+    claims = {}
+    for cfg in configs:
+        for _, trees in worker_build_trees(cfg):
+            for tree, _ in trees:
+                key = os.path.realpath(tree)
+                claims[key] = claims.get(key, 0) + 1
+
+    def mounted(path):
+        target = canonical_candidate(path)
+        return path.is_mount() or any(point == target or point.is_relative_to(target) for point in mounts)
+
+    def drain(trash):
+        nonlocal freed
+        if mounted(trash):
+            note(report, "protected", f"{trash}: mounted")
+            return
+        before = free_bytes(trash.parent)
+        if not dry and not _drain(trash, deadline):
+            report.setdefault("deferred", []).append("idle-build-trees")
+        freed += max(0, free_bytes(trash.parent) - before)
+
+    for cfg in configs:
+        try:
+            if not cfg.state.is_dir() or cfg.state.is_symlink():
+                continue
+            groups = worker_build_trees(cfg)
+            # A deletion an earlier run left behind is disposable and used by nothing.
+            for _, trees in groups:
+                for _, trash in trees:
+                    if trash.is_dir() and not trash.is_symlink() and not past(deadline):
+                        drain(trash)
+            groups = [
+                (checkouts, [(tree, trash) for tree, trash in trees if tree.is_dir() and not tree.is_symlink()])
+                for checkouts, trees in groups
+            ]
+            groups = [
+                (
+                    checkouts,
+                    [
+                        (tree, trash)
+                        for tree, trash in trees
+                        if not (trash.exists() or trash.is_symlink())
+                        and claims.get(os.path.realpath(tree), 0) == 1
+                        and below_low_water(tree)
+                    ],
+                )
+                for checkouts, trees in groups
+            ]
+            if not any(trees for _, trees in groups):
+                continue
+            if past(deadline):
+                report.setdefault("deferred", []).append("idle-build-trees")
+                break
+            round_lock = cfg.state / "round.lock"
+            with contextlib.suppress(FileNotFoundError):
+                info = round_lock.stat()
+                if (info.st_dev, info.st_ino) in opened:
+                    note(report, "protected", f"{cfg.state}: a round is running")
+                    continue
+            renamed = []
+            with locked(round_lock, dry=dry), contextlib.nullcontext(True) if dry else paused(cfg.state) as idle:
+                if not idle:
+                    note(report, "protected", f"{cfg.state}: a between-rounds relink holds the build tree")
+                    continue
+                locked_at, used = time.monotonic(), False
+                for checkouts, trees in groups:
+                    if checkouts is None:
+                        users = ["a checkout of this worker is in use"] if used else []
+                    else:
+                        users = [
+                            user
+                            for path in checkouts
+                            if path.exists()
+                            for user in references.users(path, after=locked_at)
+                        ]
+                        used = used or bool(users)
+                    for tree, trash in trees:
+                        users = users or references.users(tree, after=locked_at)
+                        used = used or bool(users)
+                        if users or mounted(tree):
+                            note(report, "protected", f"{tree}: in use" if users else f"{tree}: mounted")
+                            continue
+                        if not dry:
+                            tree.rename(trash)
+                            fd = os.open(trash.parent, os.O_RDONLY | os.O_DIRECTORY)
+                            try:
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
+                        renamed.append(trash)
+                        note(report, "removed", str(tree))
+            for trash in renamed:
+                drain(trash)
+            if renamed:
+                workers.append(str(cfg.state))
+        except BlockingIOError:
+            note(report, "protected", f"{cfg.state}: a round is running")
+        except OSError as error:
+            note(report, "errors", f"{cfg.wid}: {error}")
+    if "deferred" in report:
+        report["deferred"] = list(dict.fromkeys(report["deferred"]))
+    if workers or freed:
+        report["idle_build_trees"] = dict(workers=workers, freed_bytes=freed)
+    return freed
+
+
 def worker_configs():
     """Discover removed workers too; resolve only the roots, not their children."""
     base = Config.resolve()
@@ -1186,6 +1363,80 @@ ROUND_REQUEST_SPACING = 1200
 PRESSURE_REQUEST_SPACING = 300  # low disk headroom (cache_storage.admit)
 
 
+# Installations sharing an activity directory (on a Fleet host, the Fleet worker manager's root and
+# a separate `tauceti workers` manager's root) record their data roots here, and the installed
+# collector unit collects every recorded root, whichever manager wrote the unit last. Before, the
+# unit covered only that manager's root, and the other's round-start fallback kept finding the
+# unit's run holding cleanup.lock (chungus2, 22 December 2026: worker2's 36 GiB Lake store, under
+# ~/TauCetiWorker, was never collected while free space fell to 18 GiB).
+CLEANUP_ROOTS = "cleanup-roots.json"
+ROOT_REGISTRATION_REFRESH = 6 * 3600  # a round start rewrites its root's stamp at most this often
+ROOT_REGISTRATION_LIFETIME = 30 * 86400  # a root no round has started in for this long is dropped
+# A fallback run that finds another collector running waits for it, then collects its own root,
+# rather than exit: the unit's run can take most of an hour, and the root would go uncollected.
+FALLBACK_LOCK_WAIT = TIMER_TIMEOUT
+FALLBACK_LOCK_POLL = 30
+
+
+def register_root(directory=None):
+    """Record this installation's data root for the installed collector (``CLEANUP_ROOTS``)."""
+    from .activity import root
+
+    if not legacy_project():
+        return  # a project's collector covers its own state only
+    directory = root() if directory is None else directory
+    path, covered, now = directory / CLEANUP_ROOTS, _covered_root(), time.time()
+    rows = read_json(path).get("roots")
+    if isinstance(rows, dict) and now - _stamp(rows.get(covered)) < ROOT_REGISTRATION_REFRESH:
+        return
+    with locked(directory / "cleanup-roots.lock"):
+        rows = read_json(path).get("roots")
+        rows = {
+            key: value
+            for key, value in (rows.items() if isinstance(rows, dict) else ())
+            if isinstance(key, str) and now - _stamp(value) < ROOT_REGISTRATION_LIFETIME
+        }
+        rows[covered] = now
+        atomic_json(path, dict(roots=rows))
+
+
+def _unit_digest():
+    """The installed unit file's digest. There is one unit per user: an installation using another
+    activity directory may have rewritten it since this directory's record, so the record vouches
+    for the registry only while the unit is still the one it describes."""
+    import hashlib
+
+    from .worker_manager import _service_path
+
+    try:
+        return hashlib.sha256((_service_path().parent / "tauceti-cleanup.service").read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def registered_roots():
+    """Recorded data roots (``register_root``) that are still this user's, resolved."""
+    from .activity import root
+
+    rows = read_json(root() / CLEANUP_ROOTS).get("roots")
+    now, found = time.time(), []
+    for value, seen in rows.items() if isinstance(rows, dict) else ():
+        if not isinstance(value, str) or now - _stamp(seen) >= ROOT_REGISTRATION_LIFETIME:
+            continue
+        path = Path(value)
+        try:
+            if not path.is_absolute() or path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.getuid():
+                continue
+            # Its parts may be links (Fleet's migration links them): each must lead to this user's
+            # own directory, or the collector would delete inside someone else's data.
+            parts = [path / part for part in DATA_PARTS if (path / part).exists()]
+            if all(part.is_dir() and part.resolve().stat().st_uid == os.getuid() for part in parts):
+                found.append(path.resolve())
+        except OSError:
+            continue
+    return found
+
+
 def request_cleanup(*, fallback=False, spacing=PRESSURE_REQUEST_SPACING):
     """Ask the collector to run asynchronously, without a disk scan.
 
@@ -1196,13 +1447,21 @@ def request_cleanup(*, fallback=False, spacing=PRESSURE_REQUEST_SPACING):
 
     directory = root()
     try:
+        with contextlib.suppress(OSError, BlockingIOError):
+            register_root(directory)
         service = read_json(directory / "cleanup-service.json")
         if not service.get("installed"):
             if fallback:
                 _fallback_collector(directory)
             return  # Do not invoke a global unit for an uninstalled/isolated project.
-        if fallback and service.get("root") != _covered_root():
-            # The unit runs for whichever installation installed it; also cover this one.
+        covered = service.get("root") == _covered_root() or (
+            legacy_project()
+            and service.get("registered_roots")
+            and service.get("unit") == _unit_digest()
+            and _covered_root() in map(str, registered_roots())
+        )
+        if fallback and not covered:
+            # A unit from before the root registry covers only the installation that wrote it.
             _fallback_collector(directory)
         with locked(directory / "cleanup-request.lock"):
             marker = directory / "cleanup-request.json"
@@ -1252,6 +1511,11 @@ def _fallback_collector(directory):
     if os.environ.get("TAUCETI_BACKGROUND_CLEANUP", "").lower() == "off":
         return
     marker = _fallback_marker(directory)
+    try:
+        with locked(_fallback_lease(marker)):
+            pass
+    except BlockingIOError:
+        return  # this root's fallback is still waiting or running
     with locked(directory / "cleanup-request.lock"):
         now = time.time()
         row = read_json(marker)
@@ -1284,11 +1548,16 @@ def _fallback_collector(directory):
     threading.Thread(target=child.wait, name="cleanup-fallback-reaper", daemon=True).start()
 
 
+def _fallback_lease(marker):
+    """Held by a fallback collector for its whole life, waiting included."""
+    return Path(marker).with_suffix(".lock")
+
+
 def report_fallback(marker, report):
     """Called by the collector a fallback started, once its run finished."""
     if marker is None:
         return
-    row = read_json(marker)
+    row = {key: value for key, value in read_json(marker).items() if key not in ("blocked_at", "gave_up_at")}
     errors = len(report.get("errors", [])) if isinstance(report, dict) else 0
     atomic_json(marker, {**row, "completed_at": time.time(), "errors": errors})
 
@@ -1372,8 +1641,13 @@ def install_timer():
             raise Die(f"cleanup timer installation failed: {detail or error}") from None
     from .activity import root
 
-    # Record which installation the unit collects for; others keep their fallback.
-    atomic_json(root() / "cleanup-service.json", dict(installed=True, root=_covered_root()))
+    # Record which installation wrote the unit. It also collects every registered root, so other
+    # installations sharing this activity directory need no fallback.
+    register_root()
+    atomic_json(
+        root() / "cleanup-service.json",
+        dict(installed=True, root=_covered_root(), registered_roots=legacy_project(), unit=_unit_digest()),
+    )
 
 
 def data_roots():
@@ -1384,6 +1658,7 @@ def data_roots():
     roots = {selected}
     if not legacy_project():
         return [selected]
+    roots.update(path for path in registered_roots() if any((path / name).is_dir() for name in ("state", "checkouts")))
     fleet = Config.resolve().home / ".local/share/tauceti-fleet"
     registry = read_json(fleet / "worker-data/roots.json").get("roots", {})
     candidates = list(registry.values()) if isinstance(registry, dict) else []
@@ -1478,6 +1753,11 @@ def retired_roots():
     candidates = set(data_roots()[1:]) if legacy_project() else set()
     if INSTALLED:
         candidates.add(HERE.resolve())
+    # A registered root is another live installation's, not a retired one, and so is any root
+    # sharing one of its data parts (a link either way).
+    registered = set(registered_roots())
+    live = set().union(*(_data_parts(path) for path in registered)) if registered else set()
+    candidates = {root for root in candidates if root.resolve() not in registered and not _data_parts(root) & live}
     shared = _data_parts(selected)
     return sorted(
         root
@@ -1910,7 +2190,15 @@ def run_all(*, dry=False, deadline=None):
             retire_roots(report, dry=dry, deadline=deadline)
             paths = data_roots()
             for path in sorted(paths):
-                roots.enter_context(root_lock(path / "state", dry=dry))
+                try:
+                    roots.enter_context(root_lock(path / "state", dry=dry))
+                except BlockingIOError:
+                    if path == paths[0]:
+                        raise
+                    # Another collector (another activity directory's) is collecting it now: the
+                    # other roots still get this run.
+                    note(report, "protected", f"{path}: another collector holds its state lock")
+                    paths = [other for other in paths if other != path]
             configs = []
             for path in paths:
                 os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(path)
@@ -1953,11 +2241,44 @@ def cmd_cleanup(args):
         install_timer()
         return 0
     seconds = getattr(args, "max_seconds", None)
-    deadline = time.monotonic() + seconds if seconds else None
-    try:
-        report = (run_all if args.all_data_roots else run)(dry=args.dry_run, deadline=deadline)
-    except BlockingIOError:
-        raise Die("cleanup is already running") from None
+    marker = getattr(args, "fallback_marker", None)
+    lease = contextlib.ExitStack()
+    if marker is not None and not args.dry_run:
+        try:
+            lease.enter_context(locked(_fallback_lease(marker)))
+        except BlockingIOError:
+            log(f"cleanup: another fallback collector for {_covered_root()} is waiting or running")
+            return 0
+    with lease:
+        return _cleanup(args, seconds, marker)
+
+
+def _cleanup(args, seconds, marker):
+    waited, started = time.monotonic(), time.time()
+    while True:
+        deadline = time.monotonic() + seconds if seconds else None
+        try:
+            report = (run_all if args.all_data_roots else run)(dry=args.dry_run, deadline=deadline)
+            break
+        except BlockingIOError:
+            if marker is None or args.dry_run:
+                raise Die("cleanup is already running") from None
+            # A fallback waits for the running collector, keeping its marker's attempt fresh so no
+            # second fallback starts meanwhile, then collects its own root.
+            row = read_json(marker)
+            blocked = dict(row, attempted_at=time.time(), blocked_at=time.time(), root=_covered_root())
+            if time.monotonic() - waited >= FALLBACK_LOCK_WAIT:
+                atomic_json(marker, dict(blocked, gave_up_at=time.time()))
+                raise Die(
+                    f"cleanup is already running; {_covered_root()} not collected after waiting "
+                    f"{FALLBACK_LOCK_WAIT}s, retried by the next round start"
+                ) from None
+            if "blocked_at" not in row:
+                log(f"cleanup: another collector is running; waiting to collect {_covered_root()}")
+            atomic_json(marker, blocked)
+            time.sleep(FALLBACK_LOCK_POLL)
+            if _stamp(read_json(marker).get("completed_at")) > started:
+                return 0  # a collector covering this root finished meanwhile
     if not args.dry_run:
         report_fallback(getattr(args, "fallback_marker", None), report)
     print(json.dumps(report, indent=2))

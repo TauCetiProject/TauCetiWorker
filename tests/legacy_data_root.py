@@ -136,6 +136,77 @@ class LegacyDataRoot(unittest.TestCase):
                     self.assertIsInstance(item["free_bytes"], int)
                 self.assertEqual(paths.legacy_data_root(), current)
 
+    def test_the_collector_covers_every_registered_root_and_never_retires_one(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            current = home / ".local/share/tauceti-fleet/worker-data/root"
+            other, gone = home / "TauCetiWorker", home / "Old"
+            for path in (current, other, gone):
+                (path / "state/w").mkdir(parents=True)
+            env = dict(TAUCETI_ACTIVITY_DIR=str(home / "activity"))
+            with (
+                patch.dict(os.environ, env, TAUCETI_LEGACY_DATA_ROOT=str(other)),
+                patch.object(retention.Config, "resolve", return_value=SimpleNamespace(home=home)),
+                patch.object(retention, "legacy_project", return_value=True),
+            ):
+                retention.register_root()  # the other manager's rounds record their root
+                os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(gone)
+                retention.register_root()
+                record = home / "activity" / retention.CLEANUP_ROOTS
+                rows = json.loads(record.read_text())["roots"]
+                rows[str(gone)] = time.time() - retention.ROOT_REGISTRATION_LIFETIME - 1  # long unused
+                record.write_text(json.dumps(dict(roots=rows)))
+                os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(current)  # the unit's own root
+                self.assertEqual(retention.registered_roots(), [other])
+                self.assertEqual(retention.data_roots(), [current, other])
+                self.assertEqual(retention.retired_roots(), [])
+                seen = []
+
+                def collect(**kwargs):
+                    seen.append(paths.legacy_data_root())
+                    return retention.fresh_report()
+
+                with patch.object(retention, "sweep", side_effect=collect):
+                    retention.run_all(dry=True)
+                self.assertEqual(seen, [current, other])
+                self.assertTrue((other / "state/w").is_dir())
+                # Nor is it retired as this package's own old root, or through a link to its parts.
+                alias = home / "alias"
+                alias.mkdir()
+                (alias / "state").symlink_to(other / "state")
+                with patch.object(paths, "INSTALLED", True), patch.object(retention, "HERE", other):
+                    self.assertEqual(retention.retired_roots(), [])
+                with (
+                    patch.object(retention, "data_roots", return_value=[current, alias]),
+                ):
+                    self.assertEqual(retention.retired_roots(), [])
+
+    def test_a_registered_root_whose_parts_lead_elsewhere_is_ignored(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            root, target = home / "root", home / "target"
+            (target / "state").mkdir(parents=True)
+            root.mkdir()
+            (root / "state").symlink_to(target / "state")
+            with (
+                patch.dict(os.environ, TAUCETI_ACTIVITY_DIR=str(home / "activity"), TAUCETI_LEGACY_DATA_ROOT=str(root)),
+                patch.object(retention, "legacy_project", return_value=True),
+            ):
+                retention.register_root()
+                self.assertEqual(retention.registered_roots(), [root])
+                real_stat = Path.stat
+
+                def foreign(path, *args, **kwargs):
+                    info = real_stat(path, *args, **kwargs)
+                    if path == target / "state":
+                        return os.stat_result((*info[:4], info.st_uid + 1, *info[5:]))
+                    return info
+
+                with patch.object(Path, "stat", foreign):
+                    self.assertEqual(retention.registered_roots(), [])
+
     def test_cleanup_locks_every_root_it_collects(self):
         import fcntl
         from types import SimpleNamespace
@@ -152,12 +223,25 @@ class LegacyDataRoot(unittest.TestCase):
                 patch.dict(os.environ, TAUCETI_LEGACY_DATA_ROOT=str(current), TAUCETI_ACTIVITY_DIR=temporary + "/a"),
                 patch.object(retention.Config, "resolve", return_value=SimpleNamespace(home=home)),
                 patch.object(retention, "legacy_project", return_value=True),
+                patch.object(retention, "sweep", return_value=retention.fresh_report()) as sweep,
+                open(old / "state/.cleanup.lock", "a") as held,
+            ):
+                # Another collector, selecting the old root, is collecting it right now: this run
+                # leaves it and still collects its own.
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                report = retention.run_all()
+                self.assertEqual(sweep.call_count, 1)
+                self.assertEqual([item["path"] for item in report["roots"]], [str(current)])
+                self.assertIn(f"{old}: another collector holds its state lock", report["protected"])
+            with (
+                patch.dict(os.environ, TAUCETI_LEGACY_DATA_ROOT=str(old), TAUCETI_ACTIVITY_DIR=temporary + "/a"),
+                patch.object(retention.Config, "resolve", return_value=SimpleNamespace(home=home)),
+                patch.object(retention, "legacy_project", return_value=True),
                 patch.object(retention, "sweep", return_value=retention.fresh_report()),
                 open(old / "state/.cleanup.lock", "a") as held,
             ):
-                # Another collector, selecting the old root, is collecting it right now.
                 fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                with self.assertRaises(BlockingIOError):
+                with self.assertRaises(BlockingIOError):  # its own root busy: the whole run waits
                     retention.run_all()
 
     def test_installed_root_follows_the_login_home_and_is_pinned_for_children(self):
