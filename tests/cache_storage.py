@@ -534,7 +534,9 @@ class Storage(unittest.TestCase):
                 retention.locked(configs[1].state / "round.lock"),
             ):
                 self.assertEqual(storage.collect(configs)["private_reclamation_worker"], "3")
-                self.assertEqual(storage.collect(configs, opened=None)["private_reclamation_worker"], "1")
+                # Without open-file observations no worker is known to have no loop: a loop keeps
+                # its Lake store, so those bytes select nobody.
+                self.assertIsNone(storage.collect(configs, opened=None)["private_reclamation_worker"])
                 with retention.locked(configs[2].state / "round.lock"):
                     self.assertEqual(storage.collect(configs)["private_reclamation_worker"], "1")
             first = storage.collect(configs)

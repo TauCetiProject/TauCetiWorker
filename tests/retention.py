@@ -382,6 +382,28 @@ class Retention(unittest.TestCase):
         self.assertFalse((self.state / retention.LAKE_STORE_MARKER).exists())
         self.assertIn(str(self.state / "home/.cache/lake"), report["removed"])
 
+    def test_only_a_loops_round_recycles_as_live(self):
+        # A one-shot round holds no instance lock, so pressure may choose it for its Lake store.
+        self.cfg.state.mkdir(parents=True, exist_ok=True)
+        for value, live in ((None, False), ("1", True)):
+            with self.subTest(loop_round=value):
+                calls = []
+
+                def recycle(cfg, calls=calls, **kwargs):
+                    calls.append(kwargs)
+                    return retention.fresh_report(time.time())
+
+                with (
+                    patch.dict(os.environ, {} if value is None else {"TAUCETI_LOOP_ROUND": value}),
+                    patch.object(retention, "recycle", side_effect=recycle),
+                    patch("tauceti_worker.retention.request_cleanup"),
+                ):
+                    if value is None:
+                        os.environ.pop("TAUCETI_LOOP_ROUND", None)
+                    with round_.RoundContext(self.cfg):
+                        pass
+                self.assertEqual(calls, [dict(live=live)])
+
     def test_critical_space_recovers_independently_and_through_hysteresis(self):
         self.clock = time.time()
         cache = self.cache()

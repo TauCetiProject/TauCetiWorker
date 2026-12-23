@@ -631,13 +631,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         for name in (".lake", "lake-packages", "build")
     }
     # What a pressure request could free per worker: a running loop keeps its Lake store
-    # (`retention.pressure_roots`), so its bytes never make that worker the one asked. Without
-    # an open-file observation no loop is known to run, and every store counts as before.
-    owners = {
-        path: cfg.wid
-        for cfg in configs
-        for path, _ in pressure_roots(cfg, live=opened is not None and not workspace_idle(cfg, opened))
-    }
+    # (`retention.pressure_roots`), so a store counts only for a worker seen with no loop (none
+    # is seen without an open-file observation).
+    owners = {path: cfg.wid for cfg in configs for path, _ in pressure_roots(cfg, live=not workspace_idle(cfg, opened))}
     from .canonical_store import Guard
 
     # Pool copies are deleted only while no process holds them open (open fds add no link).
