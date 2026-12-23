@@ -213,6 +213,21 @@ PR removes that module, or imports it after a batch-mate removed it, landing the
 cannot repair the prospective tree. Those cases receive the ordinary missing-source request.
 A genuinely new module in another batch still waits for that batch to land before re-probing.
 
+A probe squashes the PR against its merge base with the batch's tip, so on a batch whose base is
+older than the PR's, everything the canonical branch gained since appears as the PR's own change: an
+importer `main` added of a module a batch-mate renamed is then a new gap. A gap is inherited when
+the PR's head changes neither its importer nor its source since its own merge base with the
+canonical commit (`_inherited_gaps`, `git diff --no-renames`). Inherited gaps are not the PR's:
+when every new gap is inherited the input is not refused but waits as after a textual conflict
+(`last_probe` `missing-source-inherited`, recorded in `probe_conflicts` against the batch's base) and
+is probed against the next open batch, created on the canonical commit while capacity allows. The
+batch's journal gets `probe-missing-source-inherited` (counter `missing_source_inherited`) with the
+gaps and `removed_by`, the batch's commits that delete a missing source and their members' PRs, so
+the batch's own failure is visible before its build reports it. When the PR also has a gap of its
+own, it is refused for its own gaps only. `_recheck_missing_sources` re-admits a standing
+`missing-source` refusal whose every gap is inherited (refused before probes told them apart) as if
+its fingerprint had changed.
+
 A missing-source refusal is not final for its head. The refusal records a dependency fingerprint
 (`evidence.missing_source_watch`): for each gap, the blobs at its importer and at its missing source
 on the canonical commit, and the distinct such pairs at active batch tips that differ from it.

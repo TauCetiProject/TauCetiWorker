@@ -491,6 +491,10 @@ MISSING_SOURCE_FIRST_REFUSED = "missing_source_first_refused"
 # The cancellation reason of a `missing-source` refusal whose dependencies changed: admission reads
 # the PR again and, if it would still admit the head, restores the input (`restore_missing_source`).
 MISSING_SOURCE_RECHECK = "missing-source-recheck"
+# The `last_probe` of an input whose only import gaps in a batch are inherited (`_inherited_gaps`): the
+# PR changed neither the importer nor the source, so the batch's older base, or a batch-mate, made the
+# gap. The input waits and is probed against the next open batch, as after a textual conflict.
+MISSING_SOURCE_INHERITED = "missing-source-inherited"
 # The cancellation reason of a `no_repair` member the agent emptied: withdrawn until the PR it
 # interacts with lands on `main` (then `needs-rebase`) or leaves the queue (then re-admitted).
 PROBLEM_ANTICIPATED = "problem-anticipated"
@@ -1120,6 +1124,8 @@ class Controller:
         self._recording_landing: int | None = None
         # The canonical commit and active batch tips `_recheck_missing_sources` last looked at.
         self._missing_source_signature: tuple[Any, ...] | None = None
+        # The `missing-source` refusals `_refused_for_inherited_gaps` found to have a gap of their own.
+        self._own_gap_refusals: set[int] = set()
         # Labels this process has made sure exist in the repository (`_ensure_labels`).
         self._labels_ensured: set[tuple[str, str]] = set()
         # Where escalations are told to the operator besides the status page (`_notify`): the Zulip
@@ -5419,6 +5425,8 @@ class Controller:
         scope_supported = True
         held: str | None = None
         grants = self._batch_grants(batch, row)
+        canonical = self._canonical
+        inherited: set[tuple[str, str]] = set()
         try:
             with self._lock.unlocked():
                 if not self._fetch_head(row["number"], row["head_sha"]):
@@ -5427,6 +5435,8 @@ class Controller:
                 gaps, scan_unavailable, scope_supported = self._replay_preflight(
                     batch["base"], batch["tip"], result, grants
                 )
+                if gaps:
+                    inherited = self._inherited_gaps(canonical, row["head_sha"], gaps)
                 check = getattr(self.admission, "insertion_check", None)
                 if result.status == chain.CLEAN and callable(check):
                     held = check(row["number"], row["head_sha"])
@@ -5591,6 +5601,40 @@ class Controller:
             self.store.journal(
                 now, "probe-import-scan-unavailable", batch["id"], number=row["number"], reason=scan_unavailable
             )
+        if gaps and all(gap in inherited for gap in gaps):
+            # Every new gap is inherited: the PR's own head changed neither the importer nor the
+            # source, so the batch's older base, or a batch-mate's removal, made it. That is no reason
+            # to refuse the PR; it waits and is probed against the next open batch, as after a
+            # textual conflict. The batch's journal names the gap for its repair.
+            listed = [{"path": path, "module": module} for path, module in gaps[:8]]
+            with self.store.transaction():
+                open_ids = {str(b["id"]) for b in self._open_batches()}
+                conflicts = {k: v for k, v in loads(row["probe_conflicts"], {}).items() if k in open_ids}
+                conflicts[str(batch["id"])] = batch["base"]
+                self.store.update(
+                    "inputs",
+                    {"id": row["id"]},
+                    state=INPUT_WAITING,
+                    batch_id=None,
+                    last_probe=MISSING_SOURCE_INHERITED,
+                    last_probe_tip=batch["tip"],
+                    last_probe_base=batch["base"],
+                    probe_conflicts=dumps(conflicts),
+                )
+                self._release_claim(claim, MISSING_SOURCE_INHERITED, now)
+                self._count("missing_source_inherited")
+                self.store.journal(
+                    now,
+                    "probe-missing-source-inherited",
+                    batch["id"],
+                    number=row["number"],
+                    tip=batch["tip"],
+                    gaps=listed,
+                    removed_by=self._source_removals(batch, gaps),
+                )
+            return False
+        # A gap the PR inherited does not count against it beside one of its own.
+        gaps = [gap for gap in gaps if gap not in inherited]
         if gaps:
             # The replay is clean but the prospective tree has an import with no source that the
             # current tip does not have: this PR removed the source or added the import. CI's
@@ -5816,6 +5860,61 @@ class Controller:
             if holder["id"] not in found:
                 found.append(holder["id"])
         return found
+
+    def _inherited_gaps(self, canonical: str | None, head: str, gaps: list[tuple[str, str]]) -> set[tuple[str, str]]:
+        """The `(importer, module)` gaps whose importer and source the PR's own `head` leaves as they
+        are at its merge base with `canonical`: the PR neither added the import nor removed the source.
+
+        A probe squashes the head against its merge base with the batch's tip, so on a batch whose
+        base is older than the head's, everything `main` gained since (an importer of a module a
+        batch-mate renamed, say) appears as the PR's own change. Without a merge base, or when git
+        fails, no gap is inherited and the refusal stands.
+        """
+        if not canonical or not gaps:
+            return set()
+        found = chain._git(self.clone, "merge-base", canonical, head)
+        since = found.stdout.strip() if found.returncode == 0 else ""
+        if not since:
+            return set()
+        paths = sorted({p for path, module in gaps for p in (path, module.replace(".", "/") + ".lean")})
+        diff = chain._git(
+            self.clone,
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            since,
+            head,
+            "--",
+            *(f":(literal){p}" for p in paths),
+        )
+        if diff.returncode != 0:
+            return set()
+        changed = set(diff.stdout.split("\0")) - {""}
+        return {
+            (path, module)
+            for path, module in gaps
+            if path not in changed and module.replace(".", "/") + ".lean" not in changed
+        }
+
+    def _source_removals(self, batch: dict[str, Any], gaps: list[tuple[str, str]]) -> list[dict[str, Any]]:
+        """The batch's commits that delete a missing source of `gaps`, with their member's PR where known:
+        for the `probe-missing-source-inherited` journal entry, which the batch's repair can read."""
+        providers = sorted({module.replace(".", "/") + ".lean" for _, module in gaps})
+        log = chain._git(
+            self.clone,
+            "log",
+            "--no-renames",
+            "--diff-filter=D",
+            "--format=%H",
+            f"{batch['base']}..{batch['tip']}",
+            "--",
+            *(f":(literal){p}" for p in providers),
+        )
+        if log.returncode != 0:
+            return []
+        numbers = {m["commit_sha"]: m["number"] for m in self._members(batch["id"])}
+        return [{"commit": sha, "pr": numbers.get(sha)} for sha in log.stdout.split()[:8]]
 
     def _tree_has(self, commit: str, path: str) -> bool:
         """Whether `commit` carries a blob at `path` (`rev:path` cannot take a `^{blob}` peel)."""
@@ -6057,11 +6156,24 @@ class Controller:
         for (row, gaps), fingerprint in zip(refusals, prints, strict=True):
             evidence = loads(row["evidence"], {})
             recorded = before[row["id"]] if row["id"] in before else evidence.get(MISSING_SOURCE_WATCH)
-            if fingerprint != recorded:
+            if fingerprint != recorded or self._refused_for_inherited_gaps(row, gaps):
+                # Changed dependencies, or a refusal whose every gap is inherited (refused before
+                # probes told inherited gaps apart): the head is probed again.
                 self._readmit_missing_source(row, gaps, fingerprint, now)
             elif row["id"] in before:
                 evidence[MISSING_SOURCE_WATCH] = fingerprint  # from now on, active batches count
                 self.store.update("inputs", {"id": row["id"]}, evidence=dumps(evidence))
+
+    def _refused_for_inherited_gaps(self, row: dict[str, Any], gaps: list[dict[str, Any]]) -> bool:
+        """Whether every gap of this refusal is inherited (`_inherited_gaps`), which a probe no longer
+        refuses. A refusal found to have a gap of its own is not examined again by this controller."""
+        if row["id"] in self._own_gap_refusals:
+            return False
+        pairs = {(g["path"], g["module"]) for g in gaps}
+        if self._inherited_gaps(self._canonical, row["head_sha"], sorted(pairs)) == pairs:
+            return True
+        self._own_gap_refusals.add(row["id"])
+        return False
 
     def _readmit_missing_source(
         self, row: dict[str, Any], gaps: list[dict[str, Any]], fingerprint: str, now: float

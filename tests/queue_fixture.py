@@ -43,6 +43,7 @@ from tauceti_queue.controller import (  # noqa: E402
     LOG_GRACE_SECONDS,
     MERGED_TITLE_PREFIX,
     MISSING_SOURCE_WATCH,
+    Controller,
     ControllerError,
     TaskError,
     publishing,
@@ -2565,6 +2566,78 @@ class MissingSource(QueueFixture):
         self.repo.advance_main({"TauCeti/Later.lean": "module\ndef later := 1\n"})
         self.tick()
         self.assertEqual(self.states(101), ["inserted"])
+
+    def renamed_in_an_old_open_batch(self):
+        """Batch A, open on the old base, renames Provider (and fixes its importer); `main` then gains
+        a second importer of the old module, as `main` and a batch drift apart in production."""
+        self.approve(100, {"TauCeti/Unrelated.lean": "module\ndef unrelated := 1\n"})
+        self.tick()
+        self.assertIsNotNone(self.head())
+        self.approve(
+            101,
+            {
+                "TauCeti/Provider.lean": None,
+                "TauCeti/Provider/Basic.lean": "module\ndef provider := 1\n",
+                "TauCeti/Importer.lean": "module\npublic import TauCeti.Provider.Basic\ndef importer := provider\n",
+            },
+        )
+        self.tick()
+        batch_a = self.open_batch()
+        self.assertEqual(self.states(101), ["inserted"])
+        self.repo.advance_main({"TauCeti/Definite.lean": "module\npublic import TauCeti.Provider\n"})
+        return batch_a
+
+    def test_a_gap_inherited_from_main_falls_through_to_the_next_open_batch(self):
+        batch_a = self.renamed_in_an_old_open_batch()
+        self.approve(102, {"TauCeti/Other.lean": "module\ndef other := 1\n"})
+        self.tick()
+        self.assertFalse(self.refused(102))
+        self.assertEqual(self.states(102), ["inserted"])
+        row = next(r for r in self.controller.inputs() if r["number"] == 102)
+        self.assertNotEqual(row["batch_id"], batch_a["id"])
+        batch_b = self.controller.store.row("batches", {"id": row["batch_id"]})
+        self.assertEqual(batch_b["base"], self.repo.main_sha(), "the next open batch is on the canonical commit")
+        self.assertEqual(self.controller.store.count("journal", {"kind": "probe-missing-source"}), 0)
+        [entry] = self.controller.store.journal_entries("probe-missing-source-inherited")
+        self.assertEqual(entry["batch_id"], batch_a["id"])
+        self.assertEqual(entry["detail"]["gaps"], [{"path": "TauCeti/Definite.lean", "module": "TauCeti.Provider"}])
+        self.assertEqual([r["pr"] for r in entry["detail"]["removed_by"]], [101], "the batch-mate is named")
+        self.assertEqual(self.controller.status()["counters"].get("missing_source_inherited"), 1)
+        self.tick()
+        self.assertEqual(self.github.comments_for(102), [])
+
+    def test_a_gap_of_its_own_is_still_refused_beside_an_inherited_one(self):
+        self.renamed_in_an_old_open_batch()
+        self.approve(102, {"TauCeti/Consumer.lean": "module\nimport TauCeti.Gone\n"})
+        self.tick()
+        self.assertTrue(self.refused(102))
+        [entry] = self.controller.store.journal_entries("probe-missing-source")
+        self.assertEqual(
+            entry["detail"]["gaps"], [{"path": "TauCeti/Consumer.lean", "module": "TauCeti.Gone", "changed": True}]
+        )
+        self.tick()
+        self.assertNotIn("Definite", self.github.comments_for(102)[0]["body"], "only its own gap is reported")
+
+    def test_a_pr_that_edits_the_inherited_importer_is_still_refused(self):
+        self.renamed_in_an_old_open_batch()
+        self.approve(102, {"TauCeti/Definite.lean": "module\npublic import TauCeti.Provider\ndef d := 1\n"})
+        self.tick()
+        self.assertTrue(self.refused(102))
+
+    def test_a_refusal_whose_gaps_are_all_inherited_is_readmitted(self):
+        self.renamed_in_an_old_open_batch()
+        # Refused as before probes told inherited gaps apart.
+        with patch.object(Controller, "_inherited_gaps", return_value=set()):
+            self.approve(102, {"TauCeti/Other.lean": "module\ndef other := 1\n"})
+            self.tick()
+        self.assertTrue(self.refused(102))
+        refused = next(r for r in self.controller.inputs() if r["number"] == 102)
+        self.controller._missing_source_signature = None  # as after a restart
+        self.tick()
+        row = next(r for r in self.controller.inputs() if r["number"] == 102)
+        self.assertEqual((row["id"], row["approved_at"]), (refused["id"], refused["approved_at"]))
+        self.assertEqual(row["state"], "inserted")
+        self.assertEqual(self.rechecks(), 1)
 
     def test_s25_gap_already_on_main_and_unavailable_scan_do_not_refuse(self):
         self.repo.advance_main({"TauCeti/Stale.lean": "module\nimport TauCeti.Gone\n"})
