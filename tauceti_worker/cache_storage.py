@@ -82,6 +82,164 @@ def headroom(total, fraction, *, scaled=True):
     return min(int(total * fraction), ceiling)
 
 
+# The free space the shared build cache keeps on its filesystem, whatever its size limit. Between
+# hourly collections the pool grew by 20 to 30 GiB on a shared 3.5 TiB disk that often had only 60
+# to 120 GiB free (chungus2, December 2026). A fixed size, not a share of the disk: 5% of that
+# disk (about 175 GiB) is above the free space it normally has, so nearly every round would prune.
+FREE_FLOOR_GIB = 100
+FLOOR_PRUNE_SECONDS = 60  # one prune where a build enters the cache
+FLOOR_PRUNE_SPACING = 120  # between prunes on one host
+FLOOR_CHECK_SECONDS = 1.0  # between a prune's free-space checks
+
+
+def free_floor(total):
+    """Free bytes the build cache keeps on a filesystem of ``total`` bytes: below them, collection
+    is urgent and a store into the cache prunes it (``keep_floor``).
+
+    ``TAUCETI_CACHE_FREE_FLOOR_GIB`` sets it for a host (0 turns it off). The default, 100 GiB,
+    never exceeds the low-water share (15%) of a small disk, where collection starts anyway."""
+    default = min(FREE_FLOOR_GIB * 1024**3, int(total * LOW))
+    raw = os.environ.get("TAUCETI_CACHE_FREE_FLOOR_GIB")
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw) * 1024**3
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        from .config import log
+
+        log(f"cache storage: ignoring TAUCETI_CACHE_FREE_FLOOR_GIB={raw!r}; it must be a non-negative number of GiB")
+        return default
+    return int(value)
+
+
+def restored(usage, floor):
+    """Free space at which pressure collection of the pool stops: its usual target, or the floor."""
+    return max(headroom(usage.total, TARGET), floor)
+
+
+def _gib(value):
+    return f"{value / 1024**3:.1f} GiB"
+
+
+def keep_floor(pool=None, *, prune=True, stop=None, seconds=FLOOR_PRUNE_SECONDS):
+    """Called where builds enter the shared cache: keep its filesystem's free space above the floor.
+
+    Above the floor this is one statvfs. Below it, the collector is asked to run (it collects urgently
+    there), and with ``prune`` this process also evicts, for at most ``seconds`` (and only until
+    ``stop()``), canonical objects that no checkout, private store or open file uses, as the
+    collector's sweep does; names a checkout recorded at its last relink are kept. At most one prune
+    runs per host per ``FLOOR_PRUNE_SPACING``. Never raises: the cache is maintenance, and a round
+    must not wait on or fail because of it. Returns the prune's report, or None."""
+    from .config import log
+
+    try:
+        return _keep_floor(pool, prune=prune, stop=stop, seconds=seconds)
+    except Exception as error:  # noqa: BLE001 - maintenance; the collector and the next store retry
+        log(f"build cache floor: deferred ({type(error).__name__}: {error})")
+        return None
+
+
+def _keep_floor(pool, *, prune, stop, seconds):
+    from .canonical_store import store, sweep
+    from .config import log
+    from .retention import LIFETIME, locked, open_files, remove, request_cleanup
+
+    pool = expanded_cache.root() if pool is None else Path(pool)
+    if not (pool / "owner.json").is_file():
+        return None
+    try:
+        initialize(pool)  # the collector's ownership checks: an owned directory, not a link
+    except (OSError, ValueError) as error:
+        log(f"build cache floor: not checked: {error}")
+        return None
+    usage = shutil.disk_usage(pool)
+    floor = free_floor(usage.total)
+    if usage.free >= floor:
+        return None
+    if stop is not None and stop():
+        return None
+    request_cleanup()
+    directory = store(pool)
+    if any(path.is_symlink() for path in (directory, directory / "objects", directory / "uses")):
+        log(f"build cache floor: {directory} or its objects are links; no prune")
+        return None
+    if not prune or not (directory / "objects").is_dir():
+        log(f"build cache floor: {_gib(usage.free)} free, under the {_gib(floor)} floor; collection requested")
+        return None
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(locked(directory / "floor-prune.lock"))
+        except BlockingIOError:
+            return None  # another prune on this host is running
+        marker = directory / "floor-prune.json"
+        now = time.time()
+        last = read_json(marker).get("at", 0)
+        if isinstance(last, (int, float)) and not isinstance(last, bool) and 0 <= now - last < FLOOR_PRUNE_SPACING:
+            return None
+        atomic_json(marker, dict(at=now))
+        started = time.monotonic()
+        opened = open_files()
+        if opened is None:
+            # Without the open-file observation an evicted object could be one a process holds.
+            log(
+                f"build cache floor: {_gib(usage.free)} free, under the {_gib(floor)} floor; open files unknown, no prune"
+            )
+            return None
+        report = dict(removed=[], protected=[], errors=[])
+        checked = [started, False]
+
+        def done():
+            # Back above the floor: the rest is the collector's, at its own pace.
+            if stop is not None and stop():
+                return True
+            if time.monotonic() - checked[0] >= FLOOR_CHECK_SECONDS:
+                checked[0] = time.monotonic()
+                checked[1] = shutil.disk_usage(pool).free >= floor
+            return checked[1]
+
+        freed = sweep(
+            pool,
+            report,
+            urgent=False,
+            now=now,
+            lifetime=LIFETIME,
+            remove=remove,
+            reconcile_budget=0,
+            opened=opened,
+            deadline=started + seconds,
+            stop=done,
+            housekeeping=False,
+        )
+        after = shutil.disk_usage(pool).free
+        summary = dict(
+            at=now,
+            free_before=usage.free,
+            free_after=after,
+            floor=floor,
+            freed_bytes=freed,
+            evicted_objects=report.get("evicted_objects", 0),
+            seconds=round(time.monotonic() - started, 1),
+        )
+        report.update(summary)
+        with contextlib.suppress(OSError):
+            atomic_json(marker, summary)
+        log(
+            f"build cache floor: pruned {summary['evicted_objects']} unused objects, {_gib(freed)}, in "
+            f"{summary['seconds']:.1f}s; free {_gib(usage.free)} -> {_gib(after)} (floor {_gib(floor)})"
+            + (
+                "; back above the floor"
+                if after >= floor
+                else "; stopped at its time limit"
+                if report.get("deferred")
+                else ""
+            )
+            + (f"; {report['errors_count']} errors" if report.get("errors_count") else "")
+        )
+        return report
+
+
 def initialize(pool):
     """An explicit ownership record is required before collecting a shared directory."""
     if pool.is_symlink():
@@ -311,7 +469,7 @@ def admit(cfg):
         usage = shutil.disk_usage(location)
         marker = activity_root() / f"critical-{location.stat().st_dev}.json"
         critical = usage.free < headroom(usage.total, CRITICAL)
-        if usage.free < headroom(usage.total, LOW):
+        if usage.free < max(headroom(usage.total, LOW), free_floor(usage.total)):
             from .retention import request_cleanup
 
             request_cleanup()
@@ -588,6 +746,8 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             for worker in labels:
                 key = device, worker
                 private_candidates[key] = private_candidates.get(key, 0) + size // len(labels)
+    # Read once: the setting does not change during a run, and a bad one is logged once.
+    pool_floor = free_floor(shutil.disk_usage(pool).total) if owned else 0
     devices = {}
     for device, (path, usage, cap) in observed.items():
         devices[device] = dict(
@@ -596,6 +756,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             total=usage.total,
             free_before=usage.free,
             limit_bytes=cap,
+            floor_bytes=pool_floor if owned and device == pool.stat().st_dev else free_floor(usage.total),
             path=str(path),
         )
     pressured = [
@@ -605,6 +766,10 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     ]
     pool_device = pool.stat().st_dev if owned else None
     urgent = str(pool_device) in pressured
+    if owned:
+        # Under the floor, pool collection is urgent whatever the inventory says.
+        usage = shutil.disk_usage(pool)
+        urgent = urgent or usage.free < pool_floor
     if owned and mode in ("unknown", "skipped", "deferred"):
         # The pool's size is unknown: free space alone decides, up to the usual target (on a very
         # large disk, up to where collection starts).
@@ -663,9 +828,11 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         if out_of_time():
             break
         usage, cap = limits(pool)
+        if not urgent and not dry and usage.free < pool_floor:
+            urgent = True  # free space fell below the floor during this run (rounds keep storing)
         if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
             continue
-        if urgent and not dry and usage.free >= headroom(usage.total, TARGET) and remaining <= cap:
+        if urgent and not dry and usage.free >= restored(usage, pool_floor) and remaining <= cap:
             urgent = False
             if now - stamp((clock, entry, key)) < LIFETIME:
                 continue
@@ -770,12 +937,15 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 note(report, "protected", str(path))
             except FileNotFoundError:
                 continue
-    if owned and urgent and not dry:
+    if owned and not dry:
         # Bundle deletion may have restored the target already (or found nothing to delete):
-        # the canonical sweep then evicts only what has expired.
+        # the canonical sweep then evicts only what has expired. Free space may also have fallen
+        # below the floor since this run began.
         usage, cap = limits(pool)
-        if usage.free >= headroom(usage.total, TARGET) and remaining <= cap:
+        if urgent and usage.free >= restored(usage, pool_floor) and remaining <= cap:
             urgent = False
+        elif usage.free < pool_floor:
+            urgent = True
     if owned:
         from .canonical_store import sweep
 

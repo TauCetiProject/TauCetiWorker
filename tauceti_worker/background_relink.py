@@ -386,7 +386,7 @@ def _prune(state: Path, rows: dict, *, stop) -> None:
 def main(state_dir: str) -> int:
     """The child: prune the worker's Lake store, then relink each requested tree, while holding
     the lock, until done or stopped."""
-    from . import canonical_store
+    from . import canonical_store, expanded_cache
 
     state = worker_state(state_dir)
     try:
@@ -411,7 +411,7 @@ def main(state_dir: str) -> int:
     later = relink_first(state)
     if not later:
         _prune(state, rows, stop=lambda: bool(stopping))
-    done = []
+    done, pools = [], set()
     for checkout, row in rows.items():
         if stopping:
             break
@@ -429,6 +429,8 @@ def main(state_dir: str) -> int:
         if row.get("toolchain"):
             env["ELAN_TOOLCHAIN"] = str(row["toolchain"])  # The checkout itself may be gone.
         report = canonical_store.between_rounds(Path(checkout), lake, env, stop=lambda: bool(stopping))
+        if report is not None:
+            pools.add(expanded_cache.root(env))
         if report is None or not (report.get("incomplete") or report.get("skipped")):
             done.append(checkout)
     if later and not stopping:
@@ -449,4 +451,11 @@ def main(state_dir: str) -> int:
             log(f"canonical store: between-rounds requests not updated: {error}")
     os.ftruncate(fd, 0)
     os.close(fd)
+    # After the lock, so the next round never waits for it: nobody waits for this child, so under
+    # the free-space floor it also prunes the pools its passes published into.
+    from .cache_storage import keep_floor
+
+    for pool in sorted(pools):
+        if not stopping:
+            keep_floor(pool, stop=lambda: bool(stopping))
     return 0

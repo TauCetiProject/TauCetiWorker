@@ -1457,6 +1457,10 @@ def boundary(checkout, env, *, phase, prefix=()):
     )
     if phase == "round-end" and report is not None and not report.get("skipped"):
         (checkout / ".lake" / IN_PROGRESS).unlink(missing_ok=True)  # A quiescent end was relinked.
+    if report and (report.get("published_local") or report.get("published_ci")):
+        from .cache_storage import keep_floor
+
+        keep_floor(pool, prune=False)  # the round waits for this pass: only ask the collector
     return report
 
 
@@ -1512,14 +1516,33 @@ def _logged(phase, run):
 
 
 def sweep(
-    pool, report, *, dry=False, urgent=False, now=None, lifetime, remove, reconcile_budget=60, opened=(), deadline=None
+    pool,
+    report,
+    *,
+    dry=False,
+    urgent=False,
+    now=None,
+    lifetime,
+    remove,
+    reconcile_budget=60,
+    opened=(),
+    deadline=None,
+    stop=None,
+    housekeeping=True,
 ):
     """Evict canonical objects only their own pool names link to, under the exclusive object lock.
 
     Link counts are evidence, not a refcount: a checkout or private store that links an object
     keeps it alive. Names a checkout recorded at a recent relink are kept unless under pressure.
+    ``stop()`` turning true ends the sweep like its deadline; ``report["evicted_objects"]`` counts
+    the objects it evicted. ``housekeeping=False`` leaves expired leases and orphaned sidecars to
+    the collector: their unlocked deletion can race a relink renewing them.
     """
-    from .retention import note, past
+    from .retention import note
+    from .retention import past as expired
+
+    def past(deadline):
+        return expired(deadline) or (stop is not None and stop())
 
     now = time.time() if now is None else now
     directory = store(pool)
@@ -1532,7 +1555,7 @@ def sweep(
     guard = Guard(opened=opened)
     refused = rejected(pool)
     reconciling_until = time.monotonic() + reconcile_budget
-    for lease in (directory / "uses").glob("*.list"):
+    for lease in (directory / "uses").glob("*.list") if housekeeping else ():
         if past(deadline):
             break
         with contextlib.suppress(FileNotFoundError):
@@ -1586,17 +1609,18 @@ def sweep(
                 if dry:
                     freed += info.st_blocks * 512
                     continue
-                for alias in aliases:
-                    guard.unlink(alias, info, recent_ok=True)
+                unlinked = [guard.unlink(alias, info, recent_ok=True) for alias in aliases]
                 sidecar(directory, name).unlink(missing_ok=True)  # Our metadata for the evicted name.
                 freed += info.st_blocks * 512
+                if all(unlinked):
+                    report["evicted_objects"] = report.get("evicted_objects", 0) + 1
         except BlockingIOError:
             note(report, "protected", str(path))
         except FileNotFoundError:
             continue
         except OSError as error:
             note(report, "errors", f"{path}: {error}")
-    for meta in (directory / "meta").glob("*/*.json"):
+    for meta in (directory / "meta").glob("*/*.json") if housekeeping else ():
         if past(deadline):
             break
         with contextlib.suppress(FileNotFoundError):

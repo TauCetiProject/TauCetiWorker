@@ -787,6 +787,21 @@ disks these reserves are capped at 40 and 60 GiB free, but never below 2.5% and 
 a 3.5 TiB host collection starts below about 89 GiB free and stops at about 107 GiB, above a 60 GiB
 host disk alarm (decision 411). The start reserve grows only on disks over 1600 GiB, the stop
 reserve over 2000 GiB.
+The pool also keeps a free-space floor, 100 GiB by default (`TAUCETI_CACHE_FREE_FLOOR_GIB` sets it
+for a host, `0` turns it off; the default never exceeds 15% of a small disk). Below it, pool
+collection is urgent, a running collection turns urgent as soon as free space falls below it, and
+urgent collection stops only once free space is back above both the floor and the stop reserve. The
+collector runs hourly, while rounds keep storing builds in between (on a shared 3.5 TiB host the
+pool grew by 20 to 30 GiB per hour), so the places where builds enter the pool check the floor too:
+preparation that expanded CI archives and a round-end relink that published objects only ask the
+collector to run (one statvfs above the floor), and the between-rounds child, which nobody waits
+for, once it has let the build-tree lock go also evicts the canonical objects no checkout, private
+store or open file uses, keeping names a checkout recorded at its last relink. It stops once free
+space is back above the floor or after 60 s, runs at most once per 2 minutes per host, and leaves
+lease and sidecar housekeeping to the collector.
+Each such prune logs `build cache floor: pruned N unused objects, X GiB ...; free A -> B` and
+records its numbers in `canonical-v1/floor-prune.json`; each cleanup report's filesystems show
+their `floor_bytes`.
 The full measurement walks every name in the shared pool and in every worker's build trees, which
 keeps their filesystem metadata cached, so collections in between reuse the last one, grown by the
 device's growth since. A full measurement runs every 12 hours (`TAUCETI_CACHE_INVENTORY_HOURS`),
