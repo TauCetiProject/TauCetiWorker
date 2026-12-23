@@ -84,6 +84,29 @@ PLAIN_UNSUPPORTED = f"The '{SOL}' model is not supported when using Codex with a
 PLAIN_MISSING = f"The model `{SOL}` does not exist or you do not have access to it."
 
 
+def live_rejection(model):
+    """What Codex 0.169.1 printed for a ChatGPT login on the free plan, which has neither Sol version."""
+    message = f"The '{model}' model is not supported when using Codex with a ChatGPT account."
+    warning = (
+        f"Model metadata for `{model}` not found. Defaulting to fallback metadata; "
+        "this can degrade performance and cause issues."
+    )
+    events = (
+        {"type": "thread.started", "thread_id": "01a2a13c-6b4f-7ea3-8154-ec1a87965025"},
+        {"type": "item.completed", "item": {"id": "item_0", "type": "error", "message": warning}},
+        {"type": "turn.started"},
+        {"type": "error", "message": message},
+        {"type": "turn.failed", "error": {"message": message}},
+    )
+    return "".join(json.dumps(event, separators=(",", ":")) + "\n" for event in events)
+
+
+# The wording for an outdated CLI in https://github.com/openai/codex/issues/60686, there with HTTP 400.
+OUTDATED_CLI = (
+    f"The '{SOL}' model requires a newer version of Codex. Please upgrade to the latest app or CLI and try again."
+)
+
+
 def failed_turn(message):
     stdout = json.dumps({"type": "turn.failed", "error": {"message": message}}) + "\n"
     return SimpleNamespace(returncode=1, stdout=stdout, stderr="")
@@ -247,6 +270,9 @@ check(
 
 for label, message in (
     ("a rate limit quoting the rejection", f"exceeded retry limit, last status: 429: {PLAIN_UNSUPPORTED}"),
+    ("a server failure naming the model", f'stream disconnected before completion: The model "{SOL}" is overloaded'),
+    ("a longer message quoting the outdated-CLI text", f"stream disconnected before completion: {OUTDATED_CLI}"),
+    ("a message quoting the bare code", "request failed: model_not_found"),
     ("a rejection with trailing text", f"{PLAIN_UNSUPPORTED}. Reconnecting"),
     ("a plain model mention", "stream closed: model not found in cache"),
     ("a coded error without a status", json.dumps({"error": {"code": "model_not_found", "message": "try again"}})),
@@ -313,6 +339,31 @@ check(
     (SOL_FALLBACK, 0, True),
 )
 check("the round record is consumed", record, None)
+
+for label, refusal in (
+    ("with status 400", SimpleNamespace(returncode=1, stdout=unavailable(400, OUTDATED_CLI) + "\n", stderr="")),
+    ("as plain text", failed_turn(OUTDATED_CLI)),
+):
+    selected, _, error, calls, _ = run([refusal, refusal, OK])
+    check(f"an outdated CLI {label} steps down", (selected and selected.model, error), (SOL_FALLBACK, None))
+    following, probes, warned, _ = round_outcome(refusal.stdout)
+    check(f"a round's outdated CLI {label} steps down", (following, probes, warned), (SOL_FALLBACK, 0, True))
+overloaded = SimpleNamespace(returncode=1, stdout=unavailable(503, OUTDATED_CLI) + "\n", stderr="")
+selected, _, error, calls, _ = run([overloaded])
+check("a 503 with the outdated-CLI text pauses", (selected, len(calls), error is not None), (None, 1, True))
+
+live = [SimpleNamespace(returncode=1, stdout=live_rejection(model), stderr="") for model in (SOL, SOL_FALLBACK)]
+selected, _, error, calls, _ = run([live[0], live[0], OK])
+check("a live rejection of Sol 6.2 steps down to Sol 6.1", (selected and selected.model, error), (SOL_FALLBACK, None))
+selected, again, error, calls, remaining = run([live[0], live[0], live[1], live[1]], repeat=True)
+check(
+    "live rejections of both Sol versions select Luna, once per cache period",
+    (selected and selected.model, again and again.model, len(calls), len(remaining), error),
+    (LUNA, LUNA, 4, 0, None),
+)
+for model, following_model in ((SOL, SOL_FALLBACK), (SOL_FALLBACK, LUNA)):
+    following, probes, warned, _ = round_outcome(live_rejection(model), selected_model=model)
+    check(f"a round's live rejection of {model} steps down", (following, probes, warned), (following_model, 0, True))
 
 following, probes, warned, _ = round_outcome(failed_turn(PLAIN_UNSUPPORTED).stdout)
 check("a round's plain-text rejection steps down too", (following, probes, warned), (SOL_FALLBACK, 0, True))

@@ -604,6 +604,10 @@ That model needs Claude Code 2.1.354 or later; older clients report it as `unrec
 On the host, workers use the first `claude` on their `PATH`, so check its `claude --version`.
 Set `TAUCETI_CLAUDE_MODEL` to override reviews independently of the authoring profile.
 
+The default Codex model, `gpt-6.2-sol`, needs Codex 0.166.0 or later. The model is chosen with the
+first `codex` on the host's `PATH`, for Bubble rounds too, so check its `codex --version`: with an
+older client, rounds author on a fallback model.
+
 Set a default with `TAUCETI_AGENT`. Kiro and the OpenRouter agents are unpaced
 and never run on their own; you have to ask for them by name. Kiro always passes
 an exact model ID and first checks that the logged-in account advertises it—its

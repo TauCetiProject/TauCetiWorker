@@ -3395,6 +3395,37 @@ class Providers(Fixture):
         self.assertEqual(repair.codex_profile().model, "gpt-6.2-sol")
         self.assertEqual(repair.claude_profile().model, "claude-opus-5-6")
 
+    def test_the_host_check_probes_the_codex_model(self):
+        from tauceti_worker import agents
+
+        def codex_check(*results, status=(True, "under pace")):
+            self.statuses["codex"] = status
+            cfg = self.config(providers=("codex", "api"), api_key="sk-test-key")
+            answers = [types.SimpleNamespace(returncode=rc, stdout=out, stderr="") for rc, out in results]
+            with patch.object(agents, "run_process", side_effect=answers) as probe:
+                checks = {c["check"]: c for c in repair_task.preflight(cfg, min_free_gib=0)}
+            for call in probe.call_args_list:
+                self.assertIn("gpt-6.2-sol", call.args[0])
+            self.assertEqual(probe.call_count, len(results))
+            return checks["codex model"]["ok"], checks["codex model"]["detail"]
+
+        def failed(message):
+            return 1, json.dumps({"type": "turn.failed", "error": {"message": message}})
+
+        refused = failed("The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account")
+        self.assertEqual(codex_check((0, "")), (True, "gpt-6.2-sol answers"))
+        ok, detail = codex_check(refused, refused)
+        self.assertFalse(ok)
+        self.assertRegex(detail, r"needs Codex 0\.166\.0 or later.*update codex")
+        # Only a confirmed rejection fails the check, and with it an install.
+        self.assertEqual(codex_check(refused, (0, "")), (True, "gpt-6.2-sol answers"))
+        ok, detail = codex_check(failed("stream disconnected before completion"))
+        self.assertTrue(ok)
+        self.assertIn("not confirmed: ", detail)
+        with patch.object(agents, "_codex_model_probe", side_effect=PermissionError("task root")):
+            self.assertEqual(codex_check(), (True, "not confirmed: task root"))
+        self.assertEqual(codex_check(status=(False, "codex token expired")), (True, "not checked: codex token expired"))
+
 
 class QueueCacheNote(Fixture):
     """The queue warms the tree itself: the fleet harness's cache-fetch appendix never reaches its agents."""
