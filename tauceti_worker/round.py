@@ -81,7 +81,7 @@ class RoundContext:
             from .retention import recycle
 
             try:
-                result = recycle(self.cfg)
+                result = recycle(self.cfg, live=True)
                 for error in result["errors"]:
                     log(f"retention: {error}")
                 if result["removed"]:

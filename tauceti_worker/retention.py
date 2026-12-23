@@ -266,6 +266,17 @@ def cache_roots(cfg):
     return [(home / ".cache" / name, anchor) for name in ("lake", "mathlib")]
 
 
+def pressure_roots(cfg, *, live):
+    """The caches a pressure request may clear: `cache_roots`, less a live worker's Lake store.
+
+    A running loop's next build fetches its whole Lake store again as single-link files, so
+    clearing it frees nothing for longer than a round. On chungus2 (24 Dec 2026) each pressure
+    request moved one 7.5 GiB copy from the selected worker to the next, while three byte-identical
+    copies stayed on disk. The store's own cap (`lake_store_over_cap`), the critical path and an
+    expired generation still clear it, and so does pressure on a worker with no loop running."""
+    return [(path, anchor) for path, anchor in cache_roots(cfg) if not (live and path.name == "lake")]
+
+
 def expire_transcripts(cfg, report, *, now, dry=False, opened=None, mounts=...):
     """Codex sessions in a worker's isolated home older than TRANSCRIPT_LIFETIME."""
     located = worker_home(cfg)
@@ -716,8 +727,11 @@ def lake_store_over_cap(cfg, *, now, dry=False):
     return lake
 
 
-def recycle(cfg, *, now=None, dry=False):
-    """At a round boundary, a generation expires even if short rounds kept using it."""
+def recycle(cfg, *, now=None, dry=False, live=False):
+    """At a round boundary, a generation expires even if short rounds kept using it.
+
+    ``live``: the worker's own loop calls this between its rounds. A pressure request then leaves
+    its default Lake store alone (``pressure_roots``)."""
     now = time.time() if now is None else now
     marker = cfg.state / "cache-generation.json"
     row = read_json(marker)
@@ -790,7 +804,7 @@ def recycle(cfg, *, now=None, dry=False):
         private_only = forced and not critical and (not valid or now - born < LIFETIME)
         if private_only:
             # Drop old private artifact-store references, retaining the warm build tree.
-            for path, anchor in cache_roots(cfg):
+            for path, anchor in pressure_roots(cfg, live=live):
                 remove(path, anchor, cache_result, dry=dry)
         else:
             evict_workspace(cfg, cache_result, dry=dry)

@@ -212,6 +212,30 @@ class Retention(unittest.TestCase):
         retention.recycle(self.cfg, now=self.clock + 30)
         self.assertTrue(private.exists())
 
+    def test_pressure_on_a_live_loop_keeps_its_lake_store(self):
+        # Its next round fetches the whole store again (chungus2, 24 Dec 2026: 7.5 GiB a time).
+        build = self.cache()
+        lake = self.cfg.state / "home/.cache/lake/artifacts/0123456789abcdef.olean"
+        mathlib = self.cfg.state / "home/.cache/mathlib/archive.ltar"
+        for path in (lake, mathlib):
+            path.parent.mkdir(parents=True)
+            path.write_text("artifact")
+        atomic_json(
+            activity.root() / "cache-pressure.json",
+            dict(requested_at=self.clock + 10, until=self.clock + 200, workers=[self.cfg.wid]),
+        )
+        retention.recycle(self.cfg, now=self.clock + 20, live=True)
+        self.assertTrue(lake.exists())
+        self.assertFalse(mathlib.exists())
+        self.assertTrue(build.exists())
+        # The same request on a worker with no loop running (the collector's own pass) clears it.
+        atomic_json(
+            activity.root() / "cache-pressure.json",
+            dict(requested_at=self.clock + 30, until=self.clock + 200, workers=[self.cfg.wid]),
+        )
+        retention.recycle(self.cfg, now=self.clock + 40)
+        self.assertFalse(lake.exists())
+
     def lake_store(self, size=64 * 1024):
         """A young generation whose private Lake store holds one file of its own."""
         atomic_json(self.state / "cache-generation.json", dict(started_at=self.clock))
