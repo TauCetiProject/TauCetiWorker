@@ -23,6 +23,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import tauceti_worker as tc
+from tauceti_worker.survey import approved_at_head
 
 HEAD = "a7952da7d6c21accf63db1163faa24a04c0c57e8"
 OLD = "0000000000000000000000000000000000000000"
@@ -139,6 +140,20 @@ check(
     disp(meta({"head_sha": OLD}), build_success=False, blocking=False),
     "skip",
 )
+
+
+# --- approved_at_head: the fix-round cap's reset (work_units._fix_cap_reached) --------------------
+for name, args, want in [
+    ("green at head", (meta({"head_sha": HEAD, "states": {"reuse": "green"}}), HEAD, False), True),
+    ("blocking at head", (meta({"head_sha": HEAD, "states": {"reuse": "blocking_request"}}), HEAD, True), False),
+    ("green at an older head", (meta({"head_sha": OLD, "states": {"reuse": "green"}}), HEAD, False), False),
+    ("no verdicts yet", (meta({"head_sha": HEAD}), HEAD, False), False),
+    ("stale cache", (meta({"head_sha": HEAD, "states": {"reuse": "green"}}, "stale"), HEAD, False), False),
+    ("fetch failed", (meta({"head_sha": HEAD, "states": {"reuse": "green"}}, "fetch_failed"), HEAD, False), False),
+]:
+    got = approved_at_head(*args)
+    fails += got != want
+    print(f"[{'OK ' if got == want else 'XX '}] approved_at_head, {name}: got={got} want={want}")
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} mismatch(es)")
 sys.exit(1 if fails else 0)

@@ -311,8 +311,9 @@ def _fix_cap_reached(w, c: Candidate) -> bool:
     """Count the heads of this PR that review sent back for a fix on this host, and stop at the cap.
 
     Called once the PR's live review state confirms a fix at `c.head`. Each distinct head here is one
-    review that asked for changes after a push, so MAX_FIX_ROUNDS_WITHOUT_APPROVAL other heads mean
-    that many fix and review cycles without an approval. At the cap the fleet closes a PR it maintains
+    review that asked for changes after a push, and a survey that sees review approve the PR clears
+    them (survey.approved_at_head), so MAX_FIX_ROUNDS_WITHOUT_APPROVAL other heads mean that many fix
+    and review cycles without an approval. At the cap the fleet closes a PR it maintains
     (_close_capped_pr) and stops offering fix rounds for anyone else's."""
     if _fix_cap_spent(w, c):
         return True

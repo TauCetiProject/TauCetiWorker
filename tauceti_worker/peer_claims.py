@@ -12,7 +12,8 @@ recorded or read.
 
 The store also keeps, per PR, the heads that review sent back for a fix on this host, so the host can
 see a PR that fix and review keep handing back and forth (constants.MAX_FIX_ROUNDS_WITHOUT_APPROVAL).
-One empty file per head makes concurrent records race-free.
+One empty file per head makes concurrent records race-free. A survey that sees review approve the PR
+clears them, so the count covers only rounds with no approval in between.
 
 A head that the review engine declined because its diff fails the PR-level guards (too large to
 review, oversized new files) is recorded here too, for GUARD_TTL_S. The engine's verdict depends
