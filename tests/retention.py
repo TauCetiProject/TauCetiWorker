@@ -1718,6 +1718,95 @@ print('{"result":"kept on protocol stdout"}', flush=True)
             with round_.RoundContext(self.cfg) as context:
                 self.assertIsNotNone(context)
 
+    def legacy_scratch(self, *, mode=0o1777):
+        """A private stand-in for the host's temporary directory, with one tree of each kind."""
+        scratch = self.root / "tmp"
+        scratch.mkdir()
+        scratch.chmod(mode)
+        old = time.time() - 2 * retention.LEGACY_CHECK_SCRATCH_AGE
+        trees = {}
+        for name in (
+            "local-checks-ab_d1234",
+            "local-dot-notation-abcd1234",
+            "local-shims-abcd1234",
+            "local-guard-index-abcd1234",
+            "tauceti-scripts-abcd1234",
+            "tauceti-scripts-abcd1235.retention-deleting",  # an interrupted removal
+            "local-checks-4026531836.1.2.3-abcd1234",  # owner-named: TauCetiTools sweeps these
+            "tauceti-imports-abcd1234",  # a long-lived process keeps this
+            "local-checks-abcd12345",  # not a mkdtemp name
+            "other-checks-abcd1234",
+        ):
+            tree = scratch / name
+            (tree / "TauCeti").mkdir(parents=True)
+            (tree / "TauCeti" / "Basic.lean").write_text("theorem x : True := trivial\n")
+            os.utime(tree, (old, old))
+            trees[name] = tree
+        fresh = scratch / "local-checks-fresh123"
+        fresh.mkdir()
+        trees["fresh"] = fresh
+        # The collector's own interrupted removal is finished however recently it started.
+        staged = scratch / "local-shims-fresh123.retention-deleting"
+        staged.mkdir()
+        trees[staged.name] = staged
+        target = self.root / "linked"
+        target.mkdir(exist_ok=True)
+        (scratch / "local-shims-linked12").symlink_to(target)
+        os.utime(scratch / "local-shims-linked12", (old, old), follow_symlinks=False)
+        (scratch / "local-shims-file1234").write_text("")
+        os.utime(scratch / "local-shims-file1234", (old, old))
+        trees["linked"] = target
+        trees["file"] = scratch / "local-shims-file1234"
+        return scratch, trees
+
+    def test_cleanup_removes_stale_owner_less_check_scratch_only(self):
+        scratch, trees = self.legacy_scratch()
+        swept = [
+            "local-checks-ab_d1234",
+            "local-dot-notation-abcd1234",
+            "local-shims-abcd1234",
+            "local-guard-index-abcd1234",
+            "tauceti-scripts-abcd1234",
+            "tauceti-scripts-abcd1235.retention-deleting",
+            "local-shims-fresh123.retention-deleting",
+        ]
+        with patch.dict(os.environ, {"TAUCETI_CHECK_SCRATCH_DIR": str(scratch)}):
+            dry = retention.run(dry=True)
+            self.assertTrue(all(tree.exists() for tree in trees.values()))
+            self.assertLessEqual({str(scratch / name) for name in swept}, set(dry["removed"]))
+            report = retention.run()
+        for name, tree in trees.items():
+            self.assertEqual(tree.exists(), name not in swept, name)
+        self.assertTrue((trees["linked"]).is_dir())
+        self.assertTrue((scratch / "local-shims-linked12").is_symlink())
+        self.assertLessEqual({str(scratch / name) for name in swept}, set(report["removed"]))
+        self.assertEqual(report["errors"], [])
+
+    def test_check_scratch_sweep_spares_used_trees_shared_roots_and_the_deadline(self):
+        scratch, trees = self.legacy_scratch()
+        used = trees["local-checks-ab_d1234"]
+        references = [("4242", None, "4242", [str(used.resolve() / "TauCeti")])]
+        report = retention.fresh_report()
+        with (
+            patch.dict(os.environ, {"TAUCETI_CHECK_SCRATCH_DIR": str(scratch)}),
+            patch("tauceti_worker.live_use.process_references", return_value=references),
+        ):
+            retention.sweep_legacy_check_scratch(report, deadline=time.monotonic() - 1)
+            self.assertTrue(used.exists() and trees["local-shims-abcd1234"].exists())
+            retention.sweep_legacy_check_scratch(report)
+        self.assertTrue(used.exists())
+        self.assertIn(str(used), report["protected"])
+        self.assertFalse(trees["local-shims-abcd1234"].exists())
+
+        # A directory other users may write to, without the sticky bit, is never swept.
+        shutil.rmtree(scratch)
+        scratch, trees = self.legacy_scratch(mode=0o777)
+        report = retention.fresh_report()
+        with patch.dict(os.environ, {"TAUCETI_CHECK_SCRATCH_DIR": str(scratch)}):
+            retention.sweep_legacy_check_scratch(report)
+        self.assertTrue(all(tree.exists() for tree in trees.values()))
+        self.assertEqual(report["removed"], [])
+
     def test_collection_holds_a_lock_inside_the_worker_state_root(self):
         import fcntl
 
