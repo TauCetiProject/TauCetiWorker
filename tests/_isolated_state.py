@@ -44,6 +44,9 @@ def settings(root):
         # Rounds start a background cleanup collector on hosts without the systemd timer. Fixtures
         # must never launch one against the checkout's or the host's real data.
         "TAUCETI_BACKGROUND_CLEANUP": "off",
+        # The build cache's free-space floor measures the real disk: off, so fixtures behave alike on
+        # every host. tests/cache_storage.py tests the floor on a mocked disk.
+        "TAUCETI_CACHE_FREE_FLOOR_GIB": "0",
         # The repair checks' host-wide memory lock: the module's own, never the host's real one that
         # an inherited TAUCETI_QUEUE_TASK_ROOT would name.
         "TAUCETI_QUEUE_HEAVY_CHECK_LOCK": str(activity / "heavy-checks.lock"),

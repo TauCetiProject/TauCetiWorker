@@ -1638,6 +1638,10 @@ def finish(pool, private, report, started, env, warm_env):
         atomic_json(pool / "status" / (status_key + ".json"), report)
     env.update({key: value for key, value in warm_env.items() if key.startswith("TAUCETI_PR_CACHE_")})
     log(f"expanded cache: {report['hits']} reused, {report['expanded']} expanded; {report['seconds']:.1f}s preparation")
+    if report.get("expanded"):
+        from .cache_storage import keep_floor
+
+        keep_floor(pool, prune=False)  # preparation must not wait: only ask the collector
 
 
 def same_filesystem(*paths):
