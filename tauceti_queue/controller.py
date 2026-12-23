@@ -1125,7 +1125,7 @@ class Controller:
         # The canonical commit and active batch tips `_recheck_missing_sources` last looked at.
         self._missing_source_signature: tuple[Any, ...] | None = None
         # The `missing-source` refusals `_refused_for_inherited_gaps` found to have a gap of their own.
-        self._own_gap_refusals: set[int] = set()
+        self._own_gap_refusals: set[tuple[int, str, str | None]] = set()
         # Labels this process has made sure exist in the repository (`_ensure_labels`).
         self._labels_ensured: set[tuple[str, str]] = set()
         # Where escalations are told to the operator besides the status page (`_notify`): the Zulip
@@ -5436,7 +5436,7 @@ class Controller:
                     batch["base"], batch["tip"], result, grants
                 )
                 if gaps:
-                    inherited = self._inherited_gaps(canonical, row["head_sha"], gaps)
+                    inherited = self._inherited_gaps(canonical, row["head_sha"], gaps, tip=result.tip) or set()
                 check = getattr(self.admission, "insertion_check", None)
                 if result.status == chain.CLEAN and callable(check):
                     held = check(row["number"], row["head_sha"])
@@ -5861,46 +5861,54 @@ class Controller:
                 found.append(holder["id"])
         return found
 
-    def _inherited_gaps(self, canonical: str | None, head: str, gaps: list[tuple[str, str]]) -> set[tuple[str, str]]:
-        """The `(importer, module)` gaps whose importer and source the PR's own `head` leaves as they
-        are at its merge base with `canonical`: the PR neither added the import nor removed the source.
+    def _inherited_gaps(
+        self, canonical: str | None, head: str, gaps: list[tuple[str, str]], tip: str | None = None
+    ) -> set[tuple[str, str]] | None:
+        """The `(importer, module)` gaps the PR's own `head` did not make: the head carries the importer
+        exactly as at its merge base with `canonical` (so the import is not the PR's), the source is as
+        it was there (present or absent: the PR did not remove it), and, given the probe's prospective
+        `tip`, the importer there is the head's own blob (not a PR edit that git carried across a rename
+        to this path). None when git fails, which the caller treats as nothing inherited.
 
         A probe squashes the head against its merge base with the batch's tip, so on a batch whose
         base is older than the head's, everything `main` gained since (an importer of a module a
-        batch-mate renamed, say) appears as the PR's own change. Without a merge base, or when git
-        fails, no gap is inherited and the refusal stands.
+        batch-mate renamed, say) appears as the PR's own change.
         """
         if not canonical or not gaps:
             return set()
         found = chain._git(self.clone, "merge-base", canonical, head)
         since = found.stdout.strip() if found.returncode == 0 else ""
         if not since:
-            return set()
-        paths = sorted({p for path, module in gaps for p in (path, module.replace(".", "/") + ".lean")})
-        diff = chain._git(
-            self.clone,
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            since,
-            head,
-            "--",
-            *(f":(literal){p}" for p in paths),
-        )
-        if diff.returncode != 0:
-            return set()
-        changed = set(diff.stdout.split("\0")) - {""}
-        return {
-            (path, module)
-            for path, module in gaps
-            if path not in changed and module.replace(".", "/") + ".lean" not in changed
-        }
+            return None
+
+        def provider(module: str) -> str:
+            return module.replace(".", "/") + ".lean"
+
+        # `cat-file --batch-check` reads one spec per line, so a path with a line break cannot be asked.
+        askable = [(path, module) for path, module in gaps if not any(c in path + module for c in "\r\n")]
+        commits = [since, head, *([tip] if tip else [])]
+        try:
+            ids = self._blob_ids(
+                [f"{c}:{p}" for path, module in askable for c in commits for p in (path, provider(module))]
+            )
+        except chain.ChainError:
+            return None
+        inherited = set()
+        for path, module in askable:
+            importer = ids.get(f"{head}:{path}", "")
+            if not importer or importer != ids.get(f"{since}:{path}", ""):
+                continue
+            if tip and ids.get(f"{tip}:{path}", "") != importer:
+                continue
+            if ids.get(f"{head}:{provider(module)}", "") != ids.get(f"{since}:{provider(module)}", ""):
+                continue
+            inherited.add((path, module))
+        return inherited
 
     def _source_removals(self, batch: dict[str, Any], gaps: list[tuple[str, str]]) -> list[dict[str, Any]]:
         """The batch's commits that delete a missing source of `gaps`, with their member's PR where known:
         for the `probe-missing-source-inherited` journal entry, which the batch's repair can read."""
-        providers = sorted({module.replace(".", "/") + ".lean" for _, module in gaps})
+        providers = sorted({module.replace(".", "/") + ".lean" for _, module in gaps[:8]})
         log = chain._git(
             self.clone,
             "log",
@@ -6166,13 +6174,18 @@ class Controller:
 
     def _refused_for_inherited_gaps(self, row: dict[str, Any], gaps: list[dict[str, Any]]) -> bool:
         """Whether every gap of this refusal is inherited (`_inherited_gaps`), which a probe no longer
-        refuses. A refusal found to have a gap of its own is not examined again by this controller."""
-        if row["id"] in self._own_gap_refusals:
+        refuses. A refusal found to have a gap of its own is not examined again while the canonical
+        commit stays where it was (the merge base, and so the answer, can only move with it)."""
+        key = (row["id"], row["head_sha"], self._canonical)
+        if key in self._own_gap_refusals:
             return False
         pairs = {(g["path"], g["module"]) for g in gaps}
-        if self._inherited_gaps(self._canonical, row["head_sha"], sorted(pairs)) == pairs:
+        inherited = self._inherited_gaps(self._canonical, row["head_sha"], sorted(pairs))
+        if inherited is None:
+            return False  # asked again on the next recheck
+        if inherited == pairs:
             return True
-        self._own_gap_refusals.add(row["id"])
+        self._own_gap_refusals.add(key)
         return False
 
     def _readmit_missing_source(

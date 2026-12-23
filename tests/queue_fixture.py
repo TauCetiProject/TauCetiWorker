@@ -2624,6 +2624,17 @@ class MissingSource(QueueFixture):
         self.tick()
         self.assertTrue(self.refused(102))
 
+    def test_an_import_git_carries_across_a_rename_on_main_is_the_prs_own(self):
+        body = "".join(f"def d{i} := {i}\n" for i in range(20))
+        self.repo.advance_main({"TauCeti/Old.lean": "module\n" + body})
+        before = self.repo.main_sha()
+        self.repo.advance_main({"TauCeti/Old.lean": None, "TauCeti/New.lean": "module\n" + body})
+        self.approve(102, {"TauCeti/Old.lean": "module\nimport TauCeti.Gone\n" + body}, start=before)
+        self.tick()
+        self.assertTrue(self.refused(102))
+        [entry] = self.controller.store.journal_entries("probe-missing-source")
+        self.assertEqual([g["path"] for g in entry["detail"]["gaps"]], ["TauCeti/New.lean"])
+
     def test_a_refusal_whose_gaps_are_all_inherited_is_readmitted(self):
         self.renamed_in_an_old_open_batch()
         # Refused as before probes told inherited gaps apart.
