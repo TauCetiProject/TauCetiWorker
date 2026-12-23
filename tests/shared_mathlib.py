@@ -493,6 +493,23 @@ class SignatureTests(Fixture):
         self.pin(self.cwd, new_rev)
         self.assertNotEqual(key, self.key()[0])
 
+    def test_wrapper_install_path_does_not_split_the_key(self):
+        # Each fleet runtime (one per worker commit) and sandbox installs the wrapper elsewhere;
+        # chungus2 held nine copies of one Mathlib, one per release (23 Dec).
+        keys = set()
+        for path in (
+            "/home/w/.local/share/tauceti-fleet/worker-runtimes/" + "a" * 40 + "/scripts/tauceti-lean",
+            "/home/w/.local/share/tauceti-fleet/worker-runtimes/" + "b" * 40 + "/scripts/tauceti-lean",
+            "/opt/round/tauceti-lean",
+            "/opt/tauceti/tauceti-lean",
+        ):
+            self.env.update(LAKE_OVERRIDE_LEAN="true", LEAN=path)
+            keys.add(self.key()[0])
+        self.assertEqual(len(keys), 1)
+        # Another compiler still splits it.
+        self.env["LEAN"] = "/opt/other/lean"
+        self.assertNotIn(self.key()[0], keys)
+
     def test_lean_failure_is_unavailable(self):
         _, closure = self.attach()
         with patch.object(s, "run_process", return_value=subprocess.CompletedProcess([], 1, "", "no elan")):
@@ -628,6 +645,38 @@ class PublishTests(Fixture):
             self.assertEqual(s.collect(self.pool), [])
             self.assertTrue(entry.exists())
         self.assertEqual(s.collect(self.pool), [str(entry)])
+
+    def test_publication_evicts_recent_entries_that_differ_only_in_lean(self):
+        self.env.update(LAKE_OVERRIDE_LEAN="true", LEAN="/opt/first/lean")
+        first, *_ = self.published()
+        self.env["LEAN"] = "/opt/second/lean"
+        second, _spec, _entry, hit, *_ = self.published()
+        self.assertFalse(hit)
+        self.assertNotEqual(first, second)
+        # Recent, unleased and in the published entry's family: gone.
+        self.assertFalse((self.P / "entries" / first).exists())
+        self.env["LEAN"] = "/opt/third/lean"
+        with s.key_lock(self.P, second, exclusive=False):
+            third, *_ = self.published()
+        # A leased entry stays until its readers are gone; the next collection takes it.
+        self.assertTrue((self.P / "entries" / second).exists())
+        self.assertEqual(s.collect(self.pool), [str(self.P / "entries" / second)])
+        self.assertTrue((self.P / "entries" / third).exists())
+
+    def test_collect_keeps_the_newest_of_a_family_and_other_builds(self):
+        self.env.update(LAKE_OVERRIDE_LEAN="true", LEAN="/opt/first/lean")
+        first, _, first_entry, *_ = self.published()
+        self.env["LEAN"] = "/opt/second/lean"
+        with s.key_lock(self.P, first, exclusive=False):
+            second, *_ = self.published()
+        self.env["LEAN_CC"] = "clang-17"  # another build: never superseded by the others
+        with s.key_lock(self.P, first, exclusive=False), s.key_lock(self.P, second, exclusive=False):
+            other, *_ = self.published()
+        old = time.time() - 3600
+        os.utime(first_entry, (old, old))
+        self.assertEqual(s.collect(self.pool), [str(first_entry)])
+        self.assertEqual(s.collect(self.pool), [])
+        self.assertEqual(sorted(e.name for e in (self.P / "entries").iterdir()), sorted([second, other]))
 
     def test_unbuilt_sources_age_out_but_never_under_a_reader(self):
         self.attach()
