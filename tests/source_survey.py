@@ -627,6 +627,23 @@ class SharedIndexSurveys(unittest.TestCase):
         self.assertEqual([c.pr for c in result.reviewable.actionable], [8])
         self.assertEqual([c.pr for c in result.needs_fix.actionable], [7])
 
+    def test_an_approval_resets_the_fix_round_count(self):
+        from tauceti_worker import peer_claims
+        from tauceti_worker.constants import MAX_FIX_ROUNDS_WITHOUT_APPROVAL
+
+        scope = peer_claims.scope_of(self.source)
+        old = [f"{n:040x}" for n in range(1, MAX_FIX_ROUNDS_WITHOUT_APPROVAL + 1)]
+        for pr in (7, 9, 11):
+            for head in old:
+                peer_claims.note_fixed_head(scope, pr, head)
+        self.reviewed = {n: "a" * 40 for n in self.heads}
+        self.reviewed[11] = "b" * 40  # green, but at a head the PR has moved on from
+        self.states = {9: {"style": "blocking_request"}}
+        self.survey(seed=0)
+        self.assertEqual(peer_claims.fixed_heads(scope, 7), set(), "approved at head: a fresh count")
+        self.assertEqual(peer_claims.fixed_heads(scope, 9), set(old), "still blocking: the count stands")
+        self.assertEqual(peer_claims.fixed_heads(scope, 11), set(old), "an approval of an older head")
+
     def test_a_held_refresh_lock_leaves_unobserved_prs_unread(self):
         from tauceti_worker.github_transport import locked
         from tauceti_worker.review_state import ReviewState

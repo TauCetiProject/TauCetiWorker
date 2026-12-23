@@ -158,7 +158,9 @@ fleet maintains it: the account's own PRs and adopted Forgejo authors' PRs. The 
 comment says the branch is kept and that the `keep` label keeps the PR open. Any other
 PR the fleet fixes, such as a contributor's, stays open, and the host stops offering it
 fix rounds. The count is per host, so a PR fixed on several hosts can take more rounds
-before it closes.
+before it closes. An approval resets it: the first time a worker on the host sees review
+pass a PR's current head with every rubric green, the host forgets the heads sent back
+before it.
 
 A review that errors without completing a review (the engine cannot produce one) is
 retried with a back-off: an hour after the first error, doubling after each further one.

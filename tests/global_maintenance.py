@@ -381,6 +381,55 @@ class GlobalMaintenance(unittest.TestCase):
             self.assertTrue(work._fix_cap_reached(self.w, Candidate(10, heads[-1])))
             self.assertNotIn(heads[-1], peer_claims.fixed_heads(scope, 10), "the capped head is not recorded")
 
+    def test_an_approval_resets_the_fix_cap_once(self):
+        from tauceti_worker import peer_claims
+        from tauceti_worker.constants import MAX_FIX_ROUNDS_WITHOUT_APPROVAL
+        from tauceti_worker.survey import Candidate
+
+        shared = tempfile.TemporaryDirectory()
+        self.addCleanup(shared.cleanup)
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared.name):
+            scope = work._claim_scope(self.w)
+            heads = [f"{n:040x}" for n in range(1, 2 * MAX_FIX_ROUNDS_WITHOUT_APPROVAL + 2)]
+            for head in heads[:MAX_FIX_ROUNDS_WITHOUT_APPROVAL]:
+                self.assertFalse(work._fix_cap_reached(self.w, Candidate(10, head)))
+            approved = "a" * 40
+            self.assertTrue(peer_claims.note_approved_head(scope, 10, approved))
+            self.assertEqual(peer_claims.fixed_heads(scope, 10), set(), "the approval starts a fresh count")
+            after = heads[MAX_FIX_ROUNDS_WITHOUT_APPROVAL : 2 * MAX_FIX_ROUNDS_WITHOUT_APPROVAL]
+            for head in after[:2]:
+                self.assertFalse(work._fix_cap_reached(self.w, Candidate(10, head)))
+            # A survey replaying the same approval from a cached scoreboard keeps the later rounds.
+            self.assertFalse(peer_claims.note_approved_head(scope, 10, approved))
+            self.assertEqual(peer_claims.fixed_heads(scope, 10), set(after[:2]))
+            for head in after[2:]:
+                self.assertFalse(work._fix_cap_reached(self.w, Candidate(10, head)))
+            self.assertTrue(work._fix_cap_reached(self.w, Candidate(10, heads[-1])), "the cap is reached again")
+            self.assertFalse(peer_claims.note_approved_head(scope, 11, ""), "no head, no record")
+        self.assertFalse(peer_claims.note_approved_head("forgejo:one/project", 10, approved), "no shared directory")
+
+    def test_an_approval_during_the_claim_cancels_the_fix_cap_closure(self):
+        from tauceti_worker import peer_claims
+        from tauceti_worker.constants import MAX_FIX_ROUNDS_WITHOUT_APPROVAL
+
+        shared = tempfile.TemporaryDirectory()
+        self.addCleanup(shared.cleanup)
+        sv, c, _ = self.spent_fixture()
+        self.counter_values.clear()
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared.name):
+            scope = work._claim_scope(self.w)
+            for n in range(MAX_FIX_ROUNDS_WITHOUT_APPROVAL):
+                peer_claims.note_fixed_head(scope, 10, f"{n:040x}")
+
+            def claim(*args, **kwargs):
+                peer_claims.note_approved_head(scope, 10, "a" * 40)  # a peer records an approval
+                return True
+
+            self.w.claims.begin_branch_work = Mock(side_effect=claim)
+            with patch.object(work, "gh_run") as mutation:
+                self.assertNotEqual(work._close_capped_pr(self.w, sv, c), 0)
+            mutation.assert_not_called()
+
     def test_the_fix_cap_closes_a_maintained_pr(self):
         from tauceti_worker import peer_claims
         from tauceti_worker.constants import MAX_FIX_ROUNDS_WITHOUT_APPROVAL
