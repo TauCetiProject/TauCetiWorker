@@ -55,9 +55,9 @@ The key covers only what changes the closure's build outputs: the revisions of M
 its closure, the Lean toolchain's identity (`lake env lean --version` and the `Init.olean`
 digest), the artifact formats it produces, architecture and system, and compiler-selecting
 environment (`LAKE_OVERRIDE_LEAN`, `LEAN`, `LEAN_SYSROOT`, `LEAN_GITHASH`, `LEAN_CC`,
-`LEAN_AR`, hashed). `LEAN` naming TauCeti's compiler wrapper (`tauceti-lean`, which execs the
-toolchain's own Lean) enters the key as that name, not its path: the path changes with every
-worker release, and once gave every release its own 8 GB copy of one build. TauCeti's lakefile, manifest and toolchain text, root-only dependencies,
+`LEAN_AR`, hashed). `LEAN` naming the install's own compiler wrapper (`scripts/tauceti-lean`,
+which execs the toolchain's own Lean) enters the key as the marker `tauceti-lean wrapper`, not as
+its path, which changes with every worker release. TauCeti's lakefile, manifest and toolchain text, root-only dependencies,
 branches, forks, Git remotes and cache transport settings (`LAKE_CONFIG`, `LAKE_CACHE_*`,
 `MATHLIB_CACHE_*`) do not split it. Several keys can share one source revision.
 
@@ -113,9 +113,10 @@ slot, the hours after a bump lands need three versions (the previous pin for unr
 main's, and the next bump PR's), and rounds on each would evict the others in turn. Eviction hides the version before deleting it.
 Collection reclaims trash and dead staging, entries unused for seven days (or oldest unused
 under disk pressure, keeping the free-space reserve of 10% capped at 20 GiB), superseded
-entries at any age, and source trees with no builds left. Entries whose specs differ only in
-`LEAN` hold the same build: all but the most recently used one are superseded, and all of
-them are when publication is about to add another. Leased state is never collected.
+entries at any age, and source trees with no builds left. An entry is superseded when a
+published wrapper-keyed entry has the same spec apart from a hashed `LEAN`: the copies each
+release made while the key hashed the wrapper's path. Publication collects again once its entry
+is in place. Leased state is never collected.
 
 The activity preparer collects small local preparation receipts; status reads only that
 summary (shared, preparing, blocked and idle counts, cache hits, preparation time and

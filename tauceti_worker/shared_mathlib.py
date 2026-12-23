@@ -86,11 +86,12 @@ REVISION = re.compile(r"[0-9a-f]{40}")
 KEY = re.compile(r"[0-9a-f]{64}")
 # Environment that selects a different compiler or compiler options for Mathlib's modules.
 BUILD_ENVIRONMENT = ("LAKE_OVERRIDE_LEAN", "LEAN", "LEAN_SYSROOT", "LEAN_GITHASH", "LEAN_CC", "LEAN_AR")
-# TauCeti's compiler wrapper (scripts/tauceti-lean): it waits for memory, then execs the toolchain's
-# own Lean, which the key names through ``abi`` and ``toolchain_init``. Its path changes with every
-# install (a fleet runtime per worker commit, /opt/round or /opt/tauceti in sandboxes), so ``LEAN``
-# naming it enters the key as this name, never as the path.
-LEAN_WRAPPER = "tauceti-lean"
+# ``options.LEAN`` when LEAN is this install's own compiler wrapper (scripts/tauceti-lean, which the
+# CLI sets): it waits for memory, then execs the toolchain's own Lean, which the key names through
+# ``abi`` and ``toolchain_init``. Its path changes with every install (a fleet runtime per worker
+# commit), so it enters the key as this marker, never as its path. Not a hex digest, so no hashed
+# LEAN equals it.
+LEAN_WRAPPER = "tauceti-lean wrapper"
 
 
 def disk_reserve(usage):
@@ -808,7 +809,9 @@ def _evict_version(P, pool, revision, env):
     report(pool, env, mode="evicting", rev=revision, reason="Mathlib version cap")
     for entry in _entries(P):
         if _entry_revision(entry) == revision:
-            _retire(P, entry.name, entry)
+            # Collection may have removed it since (it holds ``gc``, not ``versions``).
+            with contextlib.suppress(FileNotFoundError):
+                _retire(P, entry.name, entry)
     source = source_dir(P, revision)
     if source.exists() or source.is_symlink():
         _retire(P, "source-" + revision, source)
@@ -1084,8 +1087,8 @@ def attached(cwd):
 
 
 def _option(name, value):
-    if name == "LEAN" and Path(value).name == LEAN_WRAPPER:
-        value = LEAN_WRAPPER
+    if name == "LEAN" and Path(value) == HERE / "scripts/tauceti-lean":
+        return LEAN_WRAPPER
     return hashlib.sha256(value.encode()).hexdigest()
 
 
@@ -1472,37 +1475,41 @@ def _collect_legacy(pool, dry_run=False):
     return removed
 
 
-def _family_of_spec(spec):
-    options = {name: value for name, value in (spec.get("options") or {}).items() if name != "LEAN"}
+def _without_lean(spec):
+    options = {name: value for name, value in spec["options"].items() if name != "LEAN"}
     return json.dumps({**spec, "options": options}, sort_keys=True)
 
 
-def _family(entry):
-    """An entry's spec without its ``LEAN`` option, or None. Entries of one family hold the same
-    build: before the key named the wrapper instead of its path, every worker release published
-    its own copy of one Mathlib (nine of 8.1 GB on chungus2, 23 Dec)."""
-    spec = read_json(entry / "ready.json").get("spec")
-    if not isinstance(spec, dict) or not isinstance(spec.get("options"), dict):
-        return None
-    return _family_of_spec(spec)
+def _superseded(entries):
+    """Entries a published wrapper-keyed entry replaces: same spec but for ``options.LEAN``.
+
+    Before the key named the bundled wrapper by ``LEAN_WRAPPER``, it hashed the wrapper's path,
+    and every worker release published its own copy of one build (nine of 8.1 GB on chungus2,
+    23 Dec). Old receipts hold only the path's digest, so any other LEAN counts: a build by
+    another compiler with an identical toolchain identity costs one extraction when next used.
+    The wrapper-keyed entry and entries without LEAN are never superseded, so a worker still on
+    an older release cannot get the current entry evicted."""
+    specs = {}
+    for entry in entries:
+        ready = read_json(entry / "ready.json")
+        spec = ready.get("spec")
+        if isinstance(spec, dict) and isinstance(spec.get("options"), dict):
+            published = ready.get("key") == entry.name and bool(ready.get("inventory")) and (entry / "build").is_dir()
+            specs[entry] = (spec, published)
+    current = {
+        _without_lean(spec)
+        for spec, published in specs.values()
+        if published and spec["options"].get("LEAN") == LEAN_WRAPPER
+    }
+    return {
+        entry
+        for entry, (spec, _) in specs.items()
+        if spec["options"].get("LEAN") not in (None, LEAN_WRAPPER) and _without_lean(spec) in current
+    }
 
 
-def _superseded(entries, publishing=None):
-    """Entries a newer entry of their family replaces: all but the most recently used one, or all
-    of them when ``publishing`` (a spec about to be published) belongs to the family."""
-    current = _family_of_spec(publishing) if publishing is not None else None
-    families = {}
-    for entry in sorted(entries, key=_age):
-        if (family := _family(entry)) is not None:
-            families.setdefault(family, []).append(entry)
-    return {entry for family, members in families.items() for entry in (members if family == current else members[:-1])}
-
-
-def collect(pool, *, protect=(), now=None, max_age=7 * 86400, dry_run=False, held=(), publishing=None):
-    """Paths removed: legacy-layout data, trash, dead staging, and unused builds and sources.
-
-    ``publishing`` is the spec of the entry about to be published: unused entries it supersedes go
-    first (``_superseded``)."""
+def collect(pool, *, protect=(), now=None, max_age=7 * 86400, dry_run=False, held=()):
+    """Paths removed: legacy-layout data, trash, dead staging, and unused builds and sources."""
     pool = Path(pool)
     if not pool.is_dir():
         return []
@@ -1512,14 +1519,12 @@ def collect(pool, *, protect=(), now=None, max_age=7 * 86400, dry_run=False, hel
         return removed
     try:
         with key_lock(P, "gc", nonblocking=True, readonly=dry_run):
-            return removed + _collect(
-                P, protect=protect, now=now, max_age=max_age, dry_run=dry_run, held=held, publishing=publishing
-            )
+            return removed + _collect(P, protect=protect, now=now, max_age=max_age, dry_run=dry_run, held=held)
     except BlockingIOError:
         return removed
 
 
-def _collect(P, *, protect=(), now=None, max_age=7 * 86400, dry_run=False, held=(), publishing=None):
+def _collect(P, *, protect=(), now=None, max_age=7 * 86400, dry_run=False, held=()):
     """Bounded by snapshot count. Locked readers/builders are never reclaimed."""
     now = time.time() if now is None else now
     removed = []
@@ -1560,7 +1565,7 @@ def _collect(P, *, protect=(), now=None, max_age=7 * 86400, dry_run=False, held=
     entries = P / "entries"
     candidates = sorted(_entries(P), key=_age) if entries.is_dir() else []
     # A superseded entry goes whatever its age: only a round still leasing it keeps it.
-    superseded = _superseded(candidates, publishing)
+    superseded = _superseded(candidates)
     for entry in sorted(candidates, key=lambda entry: entry not in superseded):
         if entry.name in protect:
             continue
@@ -1638,7 +1643,7 @@ def publish(P, key, spec, graph, closure, env, logdir, fetch):
     if ready_entry(entry, key, spec):
         os.utime(entry, None)
         return entry, True
-    collect(pool, protect=(key,), held=(key,), publishing=spec)
+    collect(pool, protect=(key,), held=(key,))
     usage = shutil.disk_usage(P)
     if usage.free < disk_reserve(usage):
         raise Unavailable(
@@ -1693,7 +1698,7 @@ def publish(P, key, spec, graph, closure, env, logdir, fetch):
             ready / "ready.json",
             dict(key=key, spec=spec, files_verified=count, inventory=files, published_at=time.time()),
         )
-        collect(pool, protect=(key,), held=(key,), publishing=spec)
+        collect(pool, protect=(key,), held=(key,))
         usage = shutil.disk_usage(P)
         if usage.free < disk_reserve(usage):
             raise Unavailable(
@@ -1706,6 +1711,8 @@ def publish(P, key, spec, graph, closure, env, logdir, fetch):
             os.fsync(fd)
         finally:
             os.close(fd)
+    # Now published, the entry supersedes unleased copies of its build (``_superseded``).
+    collect(pool, protect=(key,), held=(key,))
     return entry, False
 
 
