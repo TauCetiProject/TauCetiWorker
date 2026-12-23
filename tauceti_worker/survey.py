@@ -760,18 +760,6 @@ def prioritize_review_candidates(
     return weighted(owned) + weighted(shared), deferred
 
 
-def approved_at_head(meta: Meta, head: str, blocking: bool) -> bool:
-    """Whether the PR's scoreboard shows a completed review at `head` with no blocking rubric.
-
-    `blocking` is rs.ledger_blocking(pr, head), as for fix_disposition. A scoreboard that could not be
-    refreshed, or one without any verdicts yet, says nothing about an approval."""
-    if meta.provenance in ("fetch_failed", "stale"):
-        return False
-    if not head or str(meta.data.get("head_sha") or "") != head or blocking:
-        return False
-    return bool((meta.data.get("states") or {}) or (meta.data.get("runs") or []))
-
-
 def fix_disposition(
     meta: Meta,
     head: str,
@@ -1477,10 +1465,10 @@ def classify_survey(
                 through = meta.data.get("replies_through")
                 through = through if isinstance(through, int) else 0
                 pending_contest = bool(reply and reply["id"] > through)
-            if approved_at_head(meta, p.head_oid, blocking):
-                # Review approved this head: the fix-round cap counts rounds without an approval in
-                # between, so the heads sent back before it no longer count (work_units._fix_cap_reached).
-                peer_claims.clear_fixed_heads(peer_claims.scope_of(gh), p.number)
+            if not blocking and rs.ledger_approved(p.number, p.head_oid):
+                # The fix-round cap counts rounds without an approval in between, so the heads sent
+                # back before this approval no longer count (work_units._fix_cap_reached).
+                peer_claims.note_approved_head(peer_claims.scope_of(gh), p.number, p.head_oid)
             disp, why = fix_disposition(
                 meta,
                 p.head_oid,

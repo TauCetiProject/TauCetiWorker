@@ -35,7 +35,7 @@ MAX_FIX_ATTEMPTS = 3  # per-head: stop re-running the fixer on a commit it can't
 # head until the PR merges or CI closes it — so every PR reaches a terminal state.
 # Per PR and host: once review has sent this many other heads of a PR back for a fix, the fleet
 # closes the PR if it maintains it (its own, or an adopted Forgejo author's) and otherwise stops
-# offering it fix rounds. A survey that sees review approve a head (all rubrics green) clears the
+# offering it fix rounds. A worker that sees review approve a head (every rubric green) clears the
 # count, so it only grows while review keeps asking for changes with no approval in between.
 MAX_FIX_ROUNDS_WITHOUT_APPROVAL = 6
 MAX_INFRA_REFUNDS = 20  # per-head: how many times a provider outage may hand an attempt back before

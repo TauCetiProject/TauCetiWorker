@@ -12,8 +12,8 @@ recorded or read.
 
 The store also keeps, per PR, the heads that review sent back for a fix on this host, so the host can
 see a PR that fix and review keep handing back and forth (constants.MAX_FIX_ROUNDS_WITHOUT_APPROVAL).
-One empty file per head makes concurrent records race-free. A survey that sees review approve the PR
-clears them, so the count covers only rounds with no approval in between.
+One empty file per head makes concurrent records race-free. The first record of an approved head
+(note_approved_head) clears them, so the count covers only rounds with no approval in between.
 
 A head that the review engine declined because its diff fails the PR-level guards (too large to
 review, oversized new files) is recorded here too, for GUARD_TTL_S. The engine's verdict depends
@@ -162,6 +162,26 @@ def clear_fixed_heads(scope: str, pr: int) -> None:
             path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def note_approved_head(scope: str, pr: int, head: str) -> bool:
+    """Record that review approved `head` of PR `pr`, and on the first record of that head clear the
+    PR's fixed heads: the fix-round cap counts only rounds since the latest approval. Later records of
+    the same approval change nothing, so a survey replaying an old approval from a cached scoreboard
+    never erases fix rounds recorded after it. Returns whether this call cleared the count."""
+    shared = os.environ.get("TAUCETI_GITHUB_SHARED_DIR")
+    if not shared or not pr or not head or "/" in head:
+        return False
+    directory = Path(shared) / "approved-heads" / _key(scope, f"approved/{pr}")
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.close(os.open(directory / head, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        return False
+    except OSError:
+        return False  # an unrecorded approval leaves the count as it was
+    clear_fixed_heads(scope, pr)
+    return True
 
 
 _HEAD_RECORD_DIRS = {"diff-guard": "review-diff-guards", "unchanged": "review-unchanged"}
