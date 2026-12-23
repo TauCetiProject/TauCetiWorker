@@ -478,7 +478,9 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_VERIFY_LAZY_BUILD` | unset | `1` is the same as `tauceti verify --lazy-build`: fetch only the cache map and build the changed modules and their importers. See [verification](verification.md#lazy-build). |
 | `TAUCETI_VERIFY_LAZY_IDLE_S` | `1800` | Seconds of silent build log after which a lazy build is stopped as incomplete (`stalled`); `0` never. |
 | `TAUCETI_VERIFY_HELPER` | `0` | V0 dispatch remains the default. Set `1` only for an opt-in natural canary; helper CLI and receipts are available independently. Dispatch changes preserve running helpers and recovery jobs. |
-| `TAUCETI_VERIFY_CACHE_DIR` | actual host identity under `/tmp` | Shared immutable-installation identity cache; no verification admission limit. Bubble mounts it automatically. |
+| `TAUCETI_VERIFY_CACHE_DIR` | actual host identity under `/tmp` | Shared immutable-installation identity cache, and the default home of the host's verification slots. Bubble mounts it automatically. |
+| `TAUCETI_VERIFY_CONCURRENCY` | `6` | Most whole-environment verification phases (the full `lake build`, module-system, style and environment lint) that run at once on the host; others wait for a slot. `0` turns the limit off; unset, empty or anything but a non-negative integer means the default. Every worker on a host should use one value. See [verification](verification.md#host-verification-slots). |
+| `TAUCETI_VERIFY_SLOTS_DIR` | `slots/` in `TAUCETI_VERIFY_CACHE_DIR` | Directory of the host's verification slot lock files; every worker of the host must share it. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude config/credential source (account switching; Bubble uses a private transient handoff on macOS). |
 | `ELAN_HOME` | login user's `~/.elan` | Lean toolchains, shared by every worker: an install takes a lock and lands by rename. |
 | `MATHLIB_CACHE_DIR` | `<worker state>/.cache/mathlib` | Where this worker downloads Mathlib artifacts. Private, because `lake exe cache get` takes no lock; finished files are exchanged with the machine pool by hardlink before each round. |

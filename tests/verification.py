@@ -189,7 +189,7 @@ if mode == 'storage-growth':
     time.sleep(float(os.environ.get('FIXTURE_SLEEP', '5')))
 if mode == 'barrier':
     barrier = Path(os.environ['FIXTURE_BARRIER'])
-    (barrier / ('ready-' + Path(os.environ['TAUCETI_VERIFY_STATE']).name)).touch()
+    (barrier / ('ready-' + Path(os.environ['TAUCETI_VERIFY_STATE']).name)).write_text(os.environ.get('TAUCETI_VERIFY_SLOT_HELD', ''))
     deadline = time.monotonic() + 40
     while not (barrier / 'release').exists():
         if time.monotonic() > deadline: sys.exit(98)
@@ -541,7 +541,7 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         result = self.verify(stage="build")
         self.assertNotIn("reused_from", result["phases"]["build"])
 
-    def test_twenty_independent_verifiers_enter_build_together_despite_old_slot(self):
+    def test_twenty_independent_verifiers_enter_build_together_with_the_limit_off(self):
         import fcntl
         import shutil
 
@@ -565,6 +565,7 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
                             TAUCETI_VERIFY_STATE=str(state),
                             TAUCETI_VERIFY_HOST_QUEUE=str(old_queue),
                             TAUCETI_VERIFY_HEAVY_SLOTS="1",
+                            TAUCETI_VERIFY_CONCURRENCY="0",
                             FIXTURE_MODE="barrier",
                             FIXTURE_BARRIER=str(barrier),
                         )
@@ -589,6 +590,79 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
                     if p.poll() is None:
                         p.kill()
                     p.communicate(timeout=120)
+
+    def test_host_slots_limit_concurrent_builds(self):
+        import shutil
+
+        barrier = self.home / "barrier"
+        barrier.mkdir()
+        processes = []
+        try:
+            for index in range(5):
+                root = self.home / f"source-{index}"
+                shutil.copytree(self.root, root)
+                processes.append(
+                    self.spawn(
+                        root=root,
+                        TAUCETI_VERIFY_STATE=str(self.home / f"worker-{index}"),
+                        TAUCETI_VERIFY_CONCURRENCY="2",
+                        FIXTURE_MODE="barrier",
+                        FIXTURE_BARRIER=str(barrier),
+                    )
+                )
+            limit = time.monotonic() + 30
+            while len(list(barrier.glob("ready-*"))) < 2:
+                self.assertTrue(all(p.poll() is None for p in processes))
+                self.assertLess(time.monotonic(), limit, "no verifier took a slot")
+                time.sleep(0.02)
+            time.sleep(3)  # longer than a waiter's poll: none may enter while both slots are held
+            ready = list(barrier.glob("ready-*"))
+            self.assertEqual(len(ready), 2)
+            # The build runs under its verifier's slot, so shared checks it starts do not wait again.
+            self.assertEqual({path.read_text() for path in ready}, {"1"})
+            (barrier / "release").touch()
+            for p in processes:
+                out, _ = p.communicate(timeout=120)
+                self.assertEqual(p.returncode, 0, out)
+                self.assertEqual(json.loads(out)["status"], "success")
+            self.assertEqual(len(list(barrier.glob("ready-*"))), 5)
+        finally:
+            (barrier / "release").touch()
+            for p in processes:
+                if p.poll() is None:
+                    p.kill()
+                p.communicate(timeout=120)
+
+    def test_one_slot_covers_the_shared_checks_a_verifier_runs(self):
+        from tauceti_worker import verification_slots
+
+        os.environ["TAUCETI_VERIFY_CONCURRENCY"] = "1"
+        # A child that waited for a second slot would give up after about five seconds.
+        os.environ["TAUCETI_VERIFY_DEADLINE_S"] = str(verification_slots.MIN_RUN_S + 5)
+        result = self.verify(stage="all")
+        self.assertEqual(result["status"], "success", result.get("error"))
+        shared = [c for c in result["commands"] if any(str(a).endswith("tauceti-local-checks") for a in c["argv"])]
+        self.assertTrue(any(c["phase"] in {"module-system", "lint"} for c in shared))
+
+    def test_busy_host_slots_leave_an_incomplete_receipt_without_building(self):
+        import fcntl
+
+        from tauceti_worker import verification_slots
+
+        slots = Path(os.environ["TAUCETI_VERIFY_SLOTS_DIR"])
+        slots.mkdir(parents=True, exist_ok=True)
+        os.environ["TAUCETI_VERIFY_CONCURRENCY"] = "1"
+        os.environ["TAUCETI_VERIFY_DEADLINE_S"] = str(verification_slots.MIN_RUN_S + 1)
+        with (slots / "slot-0.lock").open("a+") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            with patch.object(verification_slots, "POLL_S", 0.05):
+                result = self.verify(stage="build")
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["incomplete_reason"], "slots-busy")
+        self.assertIn("rerun", result["next_action"])
+        self.assertIn("not a failure of your change", result["error"])
+        calls = self.calls() if (self.root / ".lake/calls").exists() else []
+        self.assertFalse([c for c in calls if c.startswith("build")])
 
     def test_shim_ratchet_and_one_json_result(self):
         write(self.root, "TauCeti/mathlib-shims.json", "{}")

@@ -14,12 +14,20 @@ import tempfile
 import time
 from pathlib import Path
 
+try:  # in the package
+    from .verification_slots import SHARED_HEAVY_PHASES, Busy, acquire, shell_deadline
+except ImportError:  # staged standalone beside this file (scripts/tauceti-local-checks, Bubble)
+    from verification_slots import SHARED_HEAVY_PHASES, Busy, acquire, shell_deadline
+
 RESOURCE_ERROR = re.compile(
     r"ThreadPoolBuildError|failed to (?:create|spawn) thread|thread constructor failed|pthread_create.*(?:unavailable|EAGAIN)",
     re.I,
 )
 DEFAULTS = {"LEAN_NUM_THREADS": "4", "RAYON_NUM_THREADS": "1"}
 WAIT_ENV = "TAUCETI_BUILD_RESOURCE_WAIT"
+# The agent's shell kills a command at `BASH_MAX_TIMEOUT_MS`; a slot wait gives up well before
+# (verification_slots.MIN_RUN_S), measured from this margin as in verification.DEADLINE_MARGIN_S.
+SHELL_MARGIN_S = 120.0
 
 
 def defaults(env):
@@ -136,6 +144,23 @@ def verify_shared(args):
         print("local-checks: exit 75 (deferred; do not retry this round)", flush=True)
         return 75
     defaults(os.environ)
+    slot = None
+    # The checker's one positional argument is its phase; help (the capability probes) never waits.
+    phase = next((arg for arg in args if not arg.startswith("-")), None)
+    if phase in SHARED_HEAVY_PHASES and not {"-h", "--help"} & set(args):
+        try:
+            slot = acquire(f"local-checks {phase}", deadline=shell_deadline(margin=SHELL_MARGIN_S))
+        except Busy as error:
+            print(error, flush=True)
+            return 1
+    try:
+        return _run_shared(args)
+    finally:
+        if slot is not None:
+            slot.release()
+
+
+def _run_shared(args):
     command = [
         sys.executable,
         "-c",

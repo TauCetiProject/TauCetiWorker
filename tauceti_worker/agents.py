@@ -3379,12 +3379,8 @@ def run_in_bubble(
     (rounddir / "lean").chmod(0o755)
     (rounddir / "tauceti-tools").write_text('#!/bin/sh\nexec python3 -m tauceti_tools "$@"\n')
     (rounddir / "tauceti-tools").chmod(0o755)
-    shutil.copy(
-        HERE / "verification_resources.py"
-        if (HERE / "verification_resources.py").exists()
-        else HERE / "tauceti_worker/verification_resources.py",
-        rounddir / "verification_resources.py",
-    )
+    for module in ("verification_resources.py", "verification_slots.py"):
+        shutil.copy(HERE / module if (HERE / module).exists() else HERE / "tauceti_worker" / module, rounddir / module)
     # Cheap V0 diagnostics also need these; do not tie them to the helper canary opt-in.
     from tauceti_tools.templates import ASSETS
 
@@ -3417,6 +3413,12 @@ def run_in_bubble(
         host_cache = None
         with contextlib.suppress(OSError, ValueError):
             host_cache = cache_root()
+        # The host's verification slots (default: slots/ in the mounted cache); an override is mounted.
+        host_slots = None
+        if override := os.environ.get("TAUCETI_VERIFY_SLOTS_DIR"):
+            with contextlib.suppress(OSError):
+                Path(override).mkdir(mode=0o700, parents=True, exist_ok=True)
+                host_slots = Path(override).resolve()
     if wm in OPENROUTER_MODELS:  # OpenRouter key has no proxy — stage it 0600, mounted read-only
         keyf = rounddir / "openrouter.key"
         keyf.write_text(os.environ.get("OPENROUTER_API_KEY", ""))
@@ -3524,6 +3526,8 @@ def run_in_bubble(
         ]
         if host_cache is not None:
             mount_flags += ["--mount", f"{host_cache}:/opt/verification-cache:rw"]
+        if host_slots is not None:
+            mount_flags += ["--mount", f"{host_slots}:/opt/verification-slots:rw"]
     api_bridge = os.environ.get("TAUCETI_API_CONTEXT")
     api_boundary = None
     if api_bridge and _uses_claude_credentials(cred_model):
@@ -3627,6 +3631,10 @@ def run_in_bubble(
             "TAUCETI_VERIFY_BUBBLE": "1",
         }.items():
             tcenv += f" {key}={shlex.quote(value)}"
+        if host_slots is not None:
+            tcenv += " TAUCETI_VERIFY_SLOTS_DIR=/opt/verification-slots"
+        if concurrency := os.environ.get("TAUCETI_VERIFY_CONCURRENCY"):
+            tcenv += f" TAUCETI_VERIFY_CONCURRENCY={shlex.quote(concurrency)}"
     if snapshot:
         tcenv += " TAUCETI_CONF=/opt/project.toml TAUCETI_CONF_SOURCE=/opt/project.toml TAUCETI_CONF_SNAPSHOT=/opt/project.toml"
         from tauceti_tools.project import active
