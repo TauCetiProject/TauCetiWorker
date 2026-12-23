@@ -89,6 +89,7 @@ def headroom(total, fraction, *, scaled=True):
 FREE_FLOOR_GIB = 100
 FLOOR_PRUNE_SECONDS = 60  # one prune where a build enters the cache
 FLOOR_PRUNE_SPACING = 120  # between prunes on one host
+FLOOR_CHECK_SECONDS = 1.0  # between a prune's free-space checks
 
 
 def free_floor(total):
@@ -148,13 +149,23 @@ def _keep_floor(pool, *, prune, stop, seconds):
     pool = expanded_cache.root() if pool is None else Path(pool)
     if not (pool / "owner.json").is_file():
         return None
+    try:
+        initialize(pool)  # the collector's ownership checks: an owned directory, not a link
+    except (OSError, ValueError) as error:
+        log(f"build cache floor: not checked: {error}")
+        return None
     usage = shutil.disk_usage(pool)
     floor = free_floor(usage.total)
     if usage.free >= floor:
         return None
+    if stop is not None and stop():
+        return None
     request_cleanup()
     directory = store(pool)
-    if not prune or not (directory / "objects").is_dir() or (stop is not None and stop()):
+    if any(path.is_symlink() for path in (directory, directory / "objects", directory / "uses")):
+        log(f"build cache floor: {directory} or its objects are links; no prune")
+        return None
+    if not prune or not (directory / "objects").is_dir():
         log(f"build cache floor: {_gib(usage.free)} free, under the {_gib(floor)} floor; collection requested")
         return None
     with contextlib.ExitStack() as held:
@@ -177,6 +188,17 @@ def _keep_floor(pool, *, prune, stop, seconds):
             )
             return None
         report = dict(removed=[], protected=[], errors=[])
+        checked = [started, False]
+
+        def done():
+            # Back above the floor: the rest is the collector's, at its own pace.
+            if stop is not None and stop():
+                return True
+            if time.monotonic() - checked[0] >= FLOOR_CHECK_SECONDS:
+                checked[0] = time.monotonic()
+                checked[1] = shutil.disk_usage(pool).free >= floor
+            return checked[1]
+
         freed = sweep(
             pool,
             report,
@@ -187,7 +209,8 @@ def _keep_floor(pool, *, prune, stop, seconds):
             reconcile_budget=0,
             opened=opened,
             deadline=started + seconds,
-            stop=stop,
+            stop=done,
+            housekeeping=False,
         )
         after = shutil.disk_usage(pool).free
         summary = dict(
@@ -205,7 +228,13 @@ def _keep_floor(pool, *, prune, stop, seconds):
         log(
             f"build cache floor: pruned {summary['evicted_objects']} unused objects, {_gib(freed)}, in "
             f"{summary['seconds']:.1f}s; free {_gib(usage.free)} -> {_gib(after)} (floor {_gib(floor)})"
-            + ("; stopped before the end" if report.get("deferred") or report.get("stopped") else "")
+            + (
+                "; back above the floor"
+                if after >= floor
+                else "; stopped at its time limit"
+                if report.get("deferred")
+                else ""
+            )
             + (f"; {report['errors_count']} errors" if report.get("errors_count") else "")
         )
         return report

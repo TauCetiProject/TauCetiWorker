@@ -198,6 +198,30 @@ class BackgroundRelink(unittest.TestCase):
         self.assertEqual(calls, [ordinary / ".lake"])
         self.assertIn(str(ordinary), json.loads((self.state / background.REQUESTS).read_text()))  # Resumes later.
 
+    def test_the_child_checks_the_floor_of_each_pool_it_published_into_after_the_lock(self):
+        checkout = self.state.parent.parent / "a" / "TauCeti"
+        (checkout / ".lake").mkdir(parents=True)
+        rows = {str(checkout): dict(env={"LAKE_CACHE_DIR": "/s", "TAUCETI_BUILD_CACHE_ROOT": "/pool"})}
+        (self.state / background.REQUESTS).write_text(json.dumps(rows))
+        held = []
+
+        def keep_floor(pool, *, stop):
+            fd = os.open(self.state / background.LOCK, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the next round need not wait
+                held.append(pool)
+            finally:
+                os.close(fd)
+            self.assertFalse(stop())
+
+        with (
+            patch.dict(os.environ, {"TAUCETI_ROUND_WORKTREES": "0"}),
+            patch("tauceti_worker.canonical_store.between_rounds", return_value={}),
+            patch("tauceti_worker.cache_storage.keep_floor", keep_floor),
+        ):
+            self.assertEqual(background.main(str(self.state)), 0)
+        self.assertEqual(held, [Path("/pool")])
+
     def test_the_child_leaves_a_tree_a_round_holds(self):
         self.assertTrue(background.stop(self.state))
         (self.state / background.REQUESTS).write_text(json.dumps({"/nowhere": {}}))

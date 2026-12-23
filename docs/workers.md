@@ -794,9 +794,11 @@ urgent collection stops only once free space is back above both the floor and th
 collector runs hourly, while rounds keep storing builds in between (on a shared 3.5 TiB host the
 pool grew by 20 to 30 GiB per hour), so the places where builds enter the pool check the floor too:
 preparation that expanded CI archives and a round-end relink that published objects only ask the
-collector to run (one statvfs above the floor), and the between-rounds relink, which nobody waits
-for, also evicts for at most 60 s the canonical objects no checkout, private store or open file
-uses, keeping names a checkout recorded at its last relink, at most once per 2 minutes per host.
+collector to run (one statvfs above the floor), and the between-rounds child, which nobody waits
+for, once it has let the build-tree lock go also evicts the canonical objects no checkout, private
+store or open file uses, keeping names a checkout recorded at its last relink. It stops once free
+space is back above the floor or after 60 s, runs at most once per 2 minutes per host, and leaves
+lease and sidecar housekeeping to the collector.
 Each such prune logs `build cache floor: pruned N unused objects, X GiB ...; free A -> B` and
 records its numbers in `canonical-v1/floor-prune.json`; each cleanup report's filesystems show
 their `floor_bytes`.

@@ -1474,7 +1474,7 @@ def between_rounds(checkout, lake, env, *, stop=None):
     if _switched_off(env):
         return None
     budget = float(env.get("TAUCETI_BACKGROUND_RELINK_BUDGET_S", 900))
-    report = _logged(
+    return _logged(
         "between rounds",
         lambda: relink(
             checkout,
@@ -1490,11 +1490,6 @@ def between_rounds(checkout, lake, env, *, stop=None):
             stop=stop,
         ),
     )
-    # Nobody waits for this pass either: under the floor it also prunes unused objects itself.
-    from .cache_storage import keep_floor
-
-    keep_floor(expanded_cache.root(env), stop=stop)
-    return report
 
 
 def _logged(phase, run):
@@ -1533,13 +1528,15 @@ def sweep(
     opened=(),
     deadline=None,
     stop=None,
+    housekeeping=True,
 ):
     """Evict canonical objects only their own pool names link to, under the exclusive object lock.
 
     Link counts are evidence, not a refcount: a checkout or private store that links an object
     keeps it alive. Names a checkout recorded at a recent relink are kept unless under pressure.
     ``stop()`` turning true ends the sweep like its deadline; ``report["evicted_objects"]`` counts
-    the objects it evicted.
+    the objects it evicted. ``housekeeping=False`` leaves expired leases and orphaned sidecars to
+    the collector: their unlocked deletion can race a relink renewing them.
     """
     from .retention import note
     from .retention import past as expired
@@ -1558,7 +1555,7 @@ def sweep(
     guard = Guard(opened=opened)
     refused = rejected(pool)
     reconciling_until = time.monotonic() + reconcile_budget
-    for lease in (directory / "uses").glob("*.list"):
+    for lease in (directory / "uses").glob("*.list") if housekeeping else ():
         if past(deadline):
             break
         with contextlib.suppress(FileNotFoundError):
@@ -1623,7 +1620,7 @@ def sweep(
             continue
         except OSError as error:
             note(report, "errors", f"{path}: {error}")
-    for meta in (directory / "meta").glob("*/*.json"):
+    for meta in (directory / "meta").glob("*/*.json") if housekeeping else ():
         if past(deadline):
             break
         with contextlib.suppress(FileNotFoundError):

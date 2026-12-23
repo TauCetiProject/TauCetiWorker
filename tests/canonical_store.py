@@ -1404,14 +1404,9 @@ class Canonical(unittest.TestCase):
         other = self.checkout("v", "TauCeti.B")
         parked = other.with_name(other.name + ".lake-between-rounds")
         os.rename(other / ".lake", parked)
-
-        def stop():
-            return False
-
         with patch.object(cache_storage, "keep_floor") as kept:
-            canonical.between_rounds(other, parked, env, stop=stop)
-        # Nobody waits for the between-rounds pass: it may prune, until the next round asks.
-        kept.assert_called_once_with(self.pool, stop=stop)
+            canonical.between_rounds(other, parked, env)
+        kept.assert_not_called()  # its child prunes once it has let the build-tree lock go
 
     def test_a_stopped_pass_keeps_its_cursor_and_the_next_one_finishes(self):
         checkout = self.checkout("w", "TauCeti.A", "TauCeti.B")

@@ -1195,6 +1195,59 @@ class Storage(unittest.TestCase):
             self.assertIsNone(storage.keep_floor(self.pool))
         self.assertTrue(again.exists())
 
+    def test_a_floor_prune_stops_once_free_space_is_back_above_the_floor(self):
+        from tauceti_worker import canonical_store
+
+        directory = canonical_store.store(self.pool)
+        objects = [self.canonical_object(c * 16 + ".olean") for c in "abcdef"]
+        expired = directory / "uses" / "gone.list"
+        expired.parent.mkdir(parents=True, exist_ok=True)
+        expired.write_text("")
+        os.utime(expired, (0, 0))
+        state = dict(usage=self.disk(80))
+        real_unlink = canonical_store.Guard.unlink
+
+        def unlink(guard, path, before, **kwargs):
+            state["usage"] = self.disk(120)  # the first eviction restores the floor
+            return real_unlink(guard, path, before, **kwargs)
+
+        with (
+            patch.object(storage, "FLOOR_CHECK_SECONDS", 0),
+            patch.object(storage.shutil, "disk_usage", side_effect=lambda path: state["usage"]),
+            patch.object(canonical_store.Guard, "unlink", unlink),
+            patch.object(retention, "request_cleanup"),
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            report = storage.keep_floor(self.pool)
+        self.assertEqual(report["evicted_objects"], 1)
+        self.assertEqual(sum(path.exists() for path in objects), 5)
+        self.assertTrue(expired.exists(), "lease expiry is the collector's: it can race a relink renewing it")
+
+    def test_a_floor_prune_keeps_out_of_a_pool_it_does_not_own(self):
+        from tauceti_worker import canonical_store
+
+        orphan = self.canonical_object("a" * 16 + ".olean")
+        atomic_json(self.pool / "owner.json", dict(version=1, uid=os.getuid() + 1))
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(80)),
+            patch.object(retention, "request_cleanup") as requested,
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            self.assertIsNone(storage.keep_floor(self.pool))
+        requested.assert_not_called()
+        self.assertTrue(orphan.exists())
+        atomic_json(self.pool / "owner.json", dict(version=1, uid=os.getuid()))
+        elsewhere = self.root / "elsewhere"
+        os.rename(canonical_store.store(self.pool) / "objects", elsewhere)
+        (canonical_store.store(self.pool) / "objects").symlink_to(elsewhere)
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(80)),
+            patch.object(retention, "request_cleanup"),
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            self.assertIsNone(storage.keep_floor(self.pool))
+        self.assertTrue((elsewhere / orphan.name).exists())
+
     def test_a_floor_prune_never_runs_blind_waits_or_raises(self):
         orphan = self.canonical_object("a" * 16 + ".olean")
         low = patch.object(storage.shutil, "disk_usage", return_value=self.disk(80))
