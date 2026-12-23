@@ -584,11 +584,11 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     collector run, which a full inventory may use up once a shorter one has missed its deadline."""
     from .retention import (
         LIFETIME,
-        cache_roots,
         fresh_report,
         note,
         open_files,
         past,
+        pressure_roots,
         reclaim_idle_build_trees,
         remove,
         workspace_idle,
@@ -630,7 +630,10 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         if not workspace_idle(cfg, opened)
         for name in (".lake", "lake-packages", "build")
     }
-    owners = {path: cfg.wid for cfg in configs for path, _ in cache_roots(cfg)}
+    # What a pressure request could free per worker: a running loop keeps its Lake store
+    # (`retention.pressure_roots`), so a store counts only for a worker seen with no loop (none
+    # is seen without an open-file observation).
+    owners = {path: cfg.wid for cfg in configs for path, _ in pressure_roots(cfg, live=not workspace_idle(cfg, opened))}
     from .canonical_store import Guard
 
     # Pool copies are deleted only while no process holds them open (open fds add no link).

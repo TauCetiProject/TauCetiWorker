@@ -212,6 +212,30 @@ class Retention(unittest.TestCase):
         retention.recycle(self.cfg, now=self.clock + 30)
         self.assertTrue(private.exists())
 
+    def test_pressure_on_a_live_loop_keeps_its_lake_store(self):
+        # Its next round fetches the whole store again (chungus2, 24 Dec 2026: 7.5 GiB a time).
+        build = self.cache()
+        lake = self.cfg.state / "home/.cache/lake/artifacts/0123456789abcdef.olean"
+        mathlib = self.cfg.state / "home/.cache/mathlib/archive.ltar"
+        for path in (lake, mathlib):
+            path.parent.mkdir(parents=True)
+            path.write_text("artifact")
+        atomic_json(
+            activity.root() / "cache-pressure.json",
+            dict(requested_at=self.clock + 10, until=self.clock + 200, workers=[self.cfg.wid]),
+        )
+        retention.recycle(self.cfg, now=self.clock + 20, live=True)
+        self.assertTrue(lake.exists())
+        self.assertFalse(mathlib.exists())
+        self.assertTrue(build.exists())
+        # The same request on a worker with no loop running (the collector's own pass) clears it.
+        atomic_json(
+            activity.root() / "cache-pressure.json",
+            dict(requested_at=self.clock + 30, until=self.clock + 200, workers=[self.cfg.wid]),
+        )
+        retention.recycle(self.cfg, now=self.clock + 40)
+        self.assertFalse(lake.exists())
+
     def lake_store(self, size=64 * 1024):
         """A young generation whose private Lake store holds one file of its own."""
         atomic_json(self.state / "cache-generation.json", dict(started_at=self.clock))
@@ -357,6 +381,28 @@ class Retention(unittest.TestCase):
         self.assertTrue(own.exists())
         self.assertFalse((self.state / retention.LAKE_STORE_MARKER).exists())
         self.assertIn(str(self.state / "home/.cache/lake"), report["removed"])
+
+    def test_only_a_loops_round_recycles_as_live(self):
+        # A one-shot round holds no instance lock, so pressure may choose it for its Lake store.
+        self.cfg.state.mkdir(parents=True, exist_ok=True)
+        for value, live in ((None, False), ("1", True)):
+            with self.subTest(loop_round=value):
+                calls = []
+
+                def recycle(cfg, calls=calls, **kwargs):
+                    calls.append(kwargs)
+                    return retention.fresh_report(time.time())
+
+                with (
+                    patch.dict(os.environ, {} if value is None else {"TAUCETI_LOOP_ROUND": value}),
+                    patch.object(retention, "recycle", side_effect=recycle),
+                    patch("tauceti_worker.retention.request_cleanup"),
+                ):
+                    if value is None:
+                        os.environ.pop("TAUCETI_LOOP_ROUND", None)
+                    with round_.RoundContext(self.cfg):
+                        pass
+                self.assertEqual(calls, [dict(live=live)])
 
     def test_critical_space_recovers_independently_and_through_hysteresis(self):
         self.clock = time.time()

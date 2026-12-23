@@ -534,7 +534,9 @@ class Storage(unittest.TestCase):
                 retention.locked(configs[1].state / "round.lock"),
             ):
                 self.assertEqual(storage.collect(configs)["private_reclamation_worker"], "3")
-                self.assertEqual(storage.collect(configs, opened=None)["private_reclamation_worker"], "1")
+                # Without open-file observations no worker is known to have no loop: a loop keeps
+                # its Lake store, so those bytes select nobody.
+                self.assertIsNone(storage.collect(configs, opened=None)["private_reclamation_worker"])
                 with retention.locked(configs[2].state / "round.lock"):
                     self.assertEqual(storage.collect(configs)["private_reclamation_worker"], "1")
             first = storage.collect(configs)
@@ -542,6 +544,28 @@ class Storage(unittest.TestCase):
             atomic_json(configs[0].state / "cache-generation.json", dict(started_at=1, last_pressure_at=time.time()))
             second = storage.collect(configs)
         self.assertEqual(second["private_reclamation_worker"], "2")
+
+    def test_pressure_never_asks_a_live_loop_for_its_lake_store(self):
+        configs = []
+        for index in (1, 2):
+            state = self.root / str(index)
+            private = state / "home/.cache/lake"
+            private.mkdir(parents=True)
+            (private / "unused").write_bytes(b"x" * 8192)
+            (state / "instance.lock").touch()
+            atomic_json(state / "cache-generation.json", dict(started_at=index))
+            configs.append(SimpleNamespace(wid=str(index), state=state, checkout=state / "checkout"))
+        info = (configs[0].state / "instance.lock").stat()
+        live = {(info.st_dev, info.st_ino)}  # worker 1's loop holds its instance lock
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001", "TAUCETI_CACHE_CAP_INVENTORY_HOURS": "0"}),
+            patch.object(storage, "MIN_PRIVATE_RECLAIM", 4096),
+        ):
+            # Worker 1 started first, so it would be asked; its loop would refetch the store.
+            self.assertEqual(storage.collect(configs, opened=live)["private_reclamation_worker"], "2")
+            info = (configs[1].state / "instance.lock").stat()
+            live.add((info.st_dev, info.st_ino))
+            self.assertIsNone(storage.collect(configs, opened=live)["private_reclamation_worker"])
 
     def test_private_pressure_collection_works_without_shared_cache(self):
         shutil.rmtree(self.pool)

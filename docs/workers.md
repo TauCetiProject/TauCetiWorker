@@ -583,6 +583,11 @@ without restarting workers. Cleanup uses one collector lock and resumes interrup
 directory deletions. Directed pressure requests prefer private
 artifact archives and prefer workers without active rounds.
 If every worker is busy, one is still selected for reclamation at its next safe boundary.
+A loop's round keeps its worker's default Lake store under such a request, and a store's bytes
+select only a worker seen with no loop running: a loop's next round would fetch the whole store
+again. The store's
+own cap, critical headroom and an expired generation still clear it, and so does pressure on
+a worker with no loop running.
 Ordinary pressure preserves young build trees; below the low-water mark the collector deletes idle
 workers' build trees itself (see below). At critical headroom, workers retain their
 independent emergency reclamation at safe round boundaries, including throughout the existing
