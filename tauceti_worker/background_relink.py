@@ -126,6 +126,18 @@ def will_follow(env, checkout: Path) -> bool:
     return not (isinstance(row, dict) and int(row.get("deferred", 0) or 0) >= MAX_DEFERRED)
 
 
+def after_round_end(checkout: Path, env, report) -> None:
+    """Record a round end's own relink: a pass that ran resets the deferral count; one that failed
+    or found the tree busy counts as deferred, so the next round end relinks itself sooner.
+
+    Only `deferred is True` means the round end handed the pass to this module (and already
+    requested it); a pass that ran reports how many files it deferred under the same key.
+    """
+    if (report or {}).get("deferred") is True:
+        return
+    request(checkout, env, deferred=report is None or bool(report.get("skipped")))
+
+
 def request(checkout: Path, env, *, deferred=False) -> bool:
     """Ask for a full pass on `checkout`'s tree after this round (the caller holds the lock).
 

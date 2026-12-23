@@ -1431,14 +1431,9 @@ def run_agent_host(
         if host_caches and rc == 70:
             log("canonical store (round-end): agent cleanup incomplete; relinking left for the next round")
         elif host_caches:
-            report = relink_build_outputs(cwd, env, phase="round-end")
-            if not (report or {}).get("deferred"):
-                from . import background_relink
+            from . import background_relink
 
-                # A pass that ran resets the deferral count; one that failed or found the tree busy
-                # counts as deferred, so the next round end relinks itself sooner.
-                ran = report is not None and not report.get("skipped")
-                background_relink.request(cwd, env, deferred=not ran)
+            background_relink.after_round_end(cwd, env, relink_build_outputs(cwd, env, phase="round-end"))
     if rc == 75:
         from .claude_api import blocked_reason
 

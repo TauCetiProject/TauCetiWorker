@@ -653,7 +653,17 @@ def replace(canonical, path):
 
 # Files hashed and then converged together; small enough that one batch fits any budget.
 BATCH = 16
+# Report counters for a file a pass left for a later one; it keeps the pass incomplete.
+DEFERRALS = ("deferred", "deferred_slow", "deferred_busy", "deferred_changed")
 GRACE = 30
+
+
+def exhaustion(name, raw):
+    """The file an exhausted long retry was for: a rebuilt output gets a long retry of its own."""
+    try:
+        return [name, *fingerprint(Path(raw).lstat())]
+    except FileNotFoundError:
+        return None
 
 
 class Pass:
@@ -940,8 +950,11 @@ class Pass:
         elif private and name not in self.suspect and fingerprint(info) not in self.rejected:
             return None  # Private-store-only names are Lake's metadata; not hashed.
         elif private:
-            if self.lake(path, name, info) is False:
+            verdict = self.lake(path, name, info)
+            if verdict is False:
                 self.invalidate(path, name, info, private)  # A corrupt alias Lake could restore.
+            elif verdict is None:
+                self.count("deferred")  # A suspect stays pending until its verdict is known.
             return None
         if verdict is None:
             verdict = self.lake(path, name, info)
@@ -1110,10 +1123,19 @@ def _relink(work, build, sweep_private, delete_setup, limit):
     order = items[split:] + items[:split]
     # Files whose sha256 outlasted an earlier pass: skipped then, retried one per pass, first.
     slow = set(cursor.get("slow") or ()) & {raw for _, raw, _ in items}
-    retry = next((item for item in order if item[1] in slow), None)
+    # Slow files whose long retry timed out too: deferring them again leaves a pass complete.
+    name_of = {raw: name for name, raw, _ in items}
+    recorded_exhausted = cursor.get("exhausted")
+    recorded_exhausted = recorded_exhausted if isinstance(recorded_exhausted, dict) else {}
+    exhausted = {raw for raw, key in recorded_exhausted.items() if raw in slow and key == exhaustion(name_of[raw], raw)}
+    retry = next((item for item in order if item[1] in slow - exhausted), None) or next(
+        (item for item in order if item[1] in slow), None
+    )
     if retry is not None:
         order = [retry] + [item for item in order if item is not retry]
     done = 0
+    deferred = 0
+    swept = False
     last = None
     regranted = False
     deadline = work.deadline
@@ -1182,16 +1204,23 @@ def _relink(work, build, sweep_private, delete_setup, limit):
                         if work.expired():
                             raise TimeoutError("relink budget reached")
                         skipped = False
+                        before = sum(report.get(key, 0) for key in DEFERRALS)
+                        retried = retry is not None and (name, raw) == retry[:2]
                         try:
                             work.decide(Path(raw), name, is_private)
                             slow.discard(raw)
+                            exhausted.discard(raw)
                         except TimeoutError:
                             # Its sha256 did not fit: skip it, retry it first next pass.
                             slow.add(raw)
+                            if retried:
+                                exhausted.add(raw)
                             work.count("deferred_slow")
                             skipped = True
                         done += 1
-                        if retry is None or (name, raw) != retry[:2]:
+                        if sum(report.get(key, 0) for key in DEFERRALS) > before and not (skipped and raw in exhausted):
+                            deferred += 1
+                        if not retried:
                             last = (name, raw)
                             work.deadline = deadline  # The first file's grace is over.
                             if skipped and not regranted:
@@ -1211,9 +1240,14 @@ def _relink(work, build, sweep_private, delete_setup, limit):
             if work.private is not None and (work.private / name).exists():
                 if work.expired():
                     raise TimeoutError("relink budget reached")
+                before = sum(report.get(key, 0) for key in DEFERRALS)
                 with object_lock(work.directory, name, exclusive=True, deadline=work.deadline):
                     work.decide(work.private / name, name, True)
+                if sum(report.get(key, 0) for key in DEFERRALS) > before:
+                    deferred += 1
+                    continue  # A suspect alias stays pending.
             work.suspects_checked.add(name)
+        swept = True
     except TimeoutError:
         pass
     finally:
@@ -1224,8 +1258,10 @@ def _relink(work, build, sweep_private, delete_setup, limit):
             )
     work.deadline = deadline
     suspects = sorted(work.suspect - work.suspects_checked)
-    complete = done >= len(order) and not suspects
+    complete = done >= len(order) and swept and not suspects and not deferred
     report["remaining"] = len(order) - done
+    if deferred:
+        report["deferred_items"] = deferred
     if suspects:
         report["suspects_pending"] = len(suspects)
     state = {}
@@ -1234,6 +1270,9 @@ def _relink(work, build, sweep_private, delete_setup, limit):
         state["after"] = list(last) if last is not None else list(after)
     if slow:
         state["slow"] = sorted(slow)
+    bound = {raw: exhaustion(name_of[raw], raw) for raw in sorted(exhausted & slow)}
+    if bound := {raw: pinned for raw, pinned in bound.items() if pinned is not None}:
+        state["exhausted"] = bound
     if suspects:
         state["suspect"] = suspects
     if state:
