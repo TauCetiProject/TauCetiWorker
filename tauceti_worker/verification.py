@@ -878,19 +878,24 @@ class Verification:
         from . import agents
 
         prepared = os.environ.get(agents.PR_CACHE_PREPARED, "").split()
-        merge = (self.receipt.get("scope") or {}).get("merge_base")
-        if os.environ.get(agents.PR_CACHE_INSTALLED) != "1" or not prepared or not merge:
+        if os.environ.get(agents.PR_CACHE_INSTALLED) != "1" or not prepared:
             return
+        # The worker pins TAUCETI_VERIFY_BASE to main as the round started, so the scope's merge base
+        # stays there after a rebase: the base branch's live ref names where the checkout now is.
+        live = merge_base(self.root, "HEAD", "origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main"))
+        bases = list(dict.fromkeys(b for b in ((self.receipt.get("scope") or {}).get("merge_base"), live) if b))
         marker = self.state / "round-cache-refresh.json"
         cache = os.environ.get("LAKE_CACHE_DIR", "")
         known = read_json(marker)
         covered = list(prepared)
         if known.get("cache") == cache and known.get("prepared") == prepared:
             covered += [c for c in known.get("covered", []) if isinstance(c, str)]
-        if any(is_ancestor(self.root, merge, commit) for commit in covered):
+        newer = [b for b in bases if not any(is_ancestor(self.root, b, commit) for commit in covered)]
+        if not newer:
             return
         if self.deadline is not None and self.deadline - time.monotonic() < REFRESH_MIN_S:
             return
+        merge = newer[0]
         self.progress(
             f"build: merge base {merge[:12]} is newer than the round's prepared outputs "
             f"({', '.join(c[:12] for c in prepared)}); preparing the host's outputs for it"
@@ -900,23 +905,35 @@ class Verification:
 
         env = dict(os.environ)
         env.pop(ENABLE, None)  # the round has started: no deferral, just the outputs
+        env.pop(agents.PR_CACHE_INSTALLED, None)  # set again only if this preparation installs them
+        env.pop(agents.PR_CACHE_PREPARED, None)
+        # The worker's lease descriptors: this process does not hold them (an intermediate shell may
+        # have closed them, or reused their numbers), and the view they lease is already this one's.
+        env.pop("TAUCETI_SHARED_MATHLIB_LEASE_FD", None)
         started = time.time()
         status = os.environ.pop(STATUS_ENV, None)  # a failure here is not the worker's to report
+        error = None
         try:
             # Already inside the agent's shared Mathlib view: run Lake directly, not in a second one.
             agents.prepare_host_build_caches(self.root, env, self.directory / "cache", runner=[])
-        except Exception as error:  # noqa: BLE001 - a missed speed-up never fails verification
-            record["cache_refresh"] = dict(merge_base=merge, error=f"{type(error).__name__}: {error}")
-            self.progress(f"build: preparing outputs for {merge[:12]} failed ({error}); building without them")
-            self.save()
-            return
+        except Incomplete:
+            raise  # a signal, not a failed speed-up
+        except Exception as caught:  # noqa: BLE001 - a missed speed-up never fails verification
+            error = f"{type(caught).__name__}: {caught}"
         finally:
             if status is not None:
                 os.environ[STATUS_ENV] = status
-        head = git(self.root, "rev-parse", "HEAD").decode().strip()
+        if error is None and env.get(agents.PR_CACHE_INSTALLED) != "1":
+            error = "the preparation installed nothing (a workspace Lake cannot load, or caching is disabled)"
+        if error is not None:
+            record["cache_refresh"] = dict(merge_base=merge, error=error)
+            self.progress(f"build: preparing outputs for {merge[:12]} failed ({error}); building without them")
+            self.save()
+            return
         record["cache_refresh"] = dict(merge_base=merge, seconds=round(time.time() - started, 1))
+        now = env.get(agents.PR_CACHE_PREPARED, "").split()
         with contextlib.suppress(OSError):
-            atomic(marker, dict(cache=cache, prepared=prepared, covered=[*covered[len(prepared) :], merge, head]))
+            atomic(marker, dict(cache=cache, prepared=prepared, covered=[*covered[len(prepared) :], *newer, *now]))
         self.save()
 
     def note_lazy_build(self, record):
@@ -1153,6 +1170,14 @@ class Verification:
         ):
             return path
         return None
+
+
+def merge_base(root: Path, *commits: str) -> str | None:
+    """The commits' merge base, or None when Git cannot name one (an unknown ref, unrelated history)."""
+    found = subprocess.run(
+        ["git", "merge-base", *commits], cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL
+    )
+    return found.stdout.strip() or None if found.returncode == 0 else None
 
 
 def is_ancestor(root: Path, commit: str, descendant: str) -> bool:

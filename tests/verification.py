@@ -980,16 +980,21 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         self.assertEqual(result["status"], "incomplete")
         self.assertIn("checker is missing", result["error"])
 
-    def prepare_spy(self, error=None):
+    def prepare_spy(self, error=None, installs=True):
         """Stand in for the worker's cache preparation, recording each call in the fake Lake's log."""
+        from tauceti_worker import agents
+
         seen = []
 
         def prepare(cwd, env, logdir, *, report=None, runner=None):
-            seen.append(dict(cwd=cwd, env=env, runner=runner))
+            seen.append(dict(cwd=cwd, env=dict(env), runner=runner))
             with (cwd / ".lake/calls").open("a") as calls:
                 calls.write("prepare\n")
             if error:
                 raise error
+            if installs:
+                env[agents.PR_CACHE_INSTALLED] = "1"
+                env[agents.PR_CACHE_PREPARED] = git(cwd, "rev-parse", "HEAD")
 
         return seen, patch("tauceti_worker.agents.prepare_host_build_caches", prepare)
 
@@ -999,7 +1004,14 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
 
         prepared = self.base
         self.on_main("scripts/lint-env.sh", 'echo "LINT-ENV: PASS"  # main moved on\n')
-        os.environ.update({agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: prepared, ENABLE: "1"})
+        os.environ.update(
+            {
+                agents.PR_CACHE_INSTALLED: "1",
+                agents.PR_CACHE_PREPARED: prepared,
+                ENABLE: "1",
+                "TAUCETI_SHARED_MATHLIB_LEASE_FD": "3,4,5",
+            }
+        )
         seen, spy = self.prepare_spy()
         with spy:
             first = self.verify(stage="build")
@@ -1010,6 +1022,8 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
             self.assertEqual(seen[0]["cwd"], self.root.resolve())
             self.assertEqual(seen[0]["runner"], [])  # already inside the agent's Mathlib view
             self.assertNotIn(ENABLE, seen[0]["env"])  # a started round never defers
+            self.assertNotIn("TAUCETI_SHARED_MATHLIB_LEASE_FD", seen[0]["env"])  # the worker's, not ours
+            self.assertNotIn(agents.PR_CACHE_INSTALLED, seen[0]["env"])  # set again only by an install
             self.assertEqual(first["phases"]["build"]["cache_refresh"]["merge_base"], self.base)
             # The next verify of this round finds the newer base already prepared.
             again = self.verify(stage="build", reuse=False)
@@ -1045,6 +1059,42 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         with spy, patch.dict(os.environ, {agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: self.base}):
             self.assertEqual(self.verify(stage="build", reuse=False)["status"], "success")
         self.assertEqual(seen, [])
+
+    def test_rebase_is_seen_although_the_verify_base_stays_pinned_to_the_round_start(self):
+        from tauceti_worker import agents
+
+        old = self.base
+        os.environ.update({agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: old})
+        self.on_main("scripts/lint-env.sh", 'echo "LINT-ENV: PASS"  # main moved on\n')
+        os.environ["TAUCETI_VERIFY_BASE"] = old  # the worker's pin, from before the rebase
+        seen, spy = self.prepare_spy()
+        with spy:
+            result = self.verify(stage="build")
+        self.assertEqual(result["status"], "success", result.get("error"))
+        self.assertEqual(result["scope"]["merge_base"], old)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(result["phases"]["build"]["cache_refresh"]["merge_base"], self.base)
+
+    def test_preparation_that_installs_nothing_or_is_interrupted(self):
+        from tauceti_worker import agents
+        from tauceti_worker.verification import Incomplete
+
+        prepared = self.base
+        self.on_main("scripts/lint-env.sh", 'echo "LINT-ENV: PASS"  # main moved on\n')
+        os.environ.update({agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: prepared})
+        seen, spy = self.prepare_spy(installs=False)  # say, a workspace error after the rebase
+        with spy:
+            result = self.verify(stage="build")
+            self.assertEqual(result["status"], "success", result.get("error"))
+            self.assertIn("installed nothing", result["phases"]["build"]["cache_refresh"]["error"])
+            self.assertFalse((self.state / "round-cache-refresh.json").exists())
+            self.verify(stage="build", reuse=False)
+            self.assertEqual(len(seen), 2)  # tried again once the workspace may load
+        seen, spy = self.prepare_spy(Incomplete("verification interrupted by signal 15", reason="signal"))
+        with spy:
+            result = self.verify(stage="build", reuse=False)
+        self.assertEqual((result["status"], result["incomplete_reason"]), ("incomplete", "signal"))
+        self.assertEqual(self.calls()[-1], "prepare")  # no build after the interruption
 
     def test_failed_preparation_still_builds(self):
         from tauceti_worker import agents
