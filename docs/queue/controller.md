@@ -306,7 +306,14 @@ be `open`: the member commits, provenance and explanations are adopted, the vers
 batch stays open and `prepared_version` becomes the new version. A worker whose build is green
 releases the task as `prepared_clean`, which records the current version as prepared; a release as
 `agent_failed` or `push_failed` resolves the task as `failed` and it is not offered again at that
-version. For an unsealed batch, an insertion after preparation advances the version, so the batch
+version. A preparation whose last round built the chain and left only audit or lint findings sends
+that chain as a repair checkpoint instead (`_can_checkpoint_repair` includes `prepare`): it is
+retained under the batch's submissions ref and the task is settled `failed` the same way. The head's
+`repair` task starts from it, with the preparation's findings, when the repair's `onto` and starting
+tip are the preparation's (no member came, went or was replayed since, and `main` did not move under
+the head) and the chain still passes the checks a checkpoint of the repair task would
+(`_prepare_handoff`, `_checkpoint_valid`); otherwise the repair starts from the head's tip as before,
+and its own checkpoint, once it has one, replaces the handed-on one (batch 1858). For an unsealed batch, an insertion after preparation advances the version, so the batch
 is prepared again (as a whole) once it is quiet. A sealed successor stays closed to insertions. A green background build is never a verdict: the head's CI round, after
 the rebase onto the canonical commit of that time, remains the only one.
 

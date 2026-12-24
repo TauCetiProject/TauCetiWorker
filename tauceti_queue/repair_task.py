@@ -1924,6 +1924,58 @@ def last_agent_conclusion(agent_records: list[dict], limit: int = 2000) -> str |
     return None
 
 
+# The most findings a repair checkpoint carries (`controller.CHECKPOINT_FINDINGS`): the controller refuses a
+# longer list.
+CHECKPOINT_FINDINGS = 20
+
+
+def checkpoint_omitted(found: list[dict], checks: dict) -> dict | None:
+    """What a checkpoint's list of ``CHECKPOINT_FINDINGS`` findings leaves out: how many, and the names of
+    the logs of the checks that reported findings, which hold the whole list; None when nothing is left
+    out."""
+    count = len(found) - CHECKPOINT_FINDINGS
+    if count <= 0:
+        return None
+    logs = sorted(
+        {
+            Path(str(record["log"])).name
+            for record in (checks or {}).values()
+            if isinstance(record, dict) and record.get("findings") and record.get("log")
+        }
+    )
+    return {"count": count, "logs": logs}
+
+
+def checkpoint_feedback(task: Task, checkpoint: dict) -> str:
+    """The first prompt's note on a retained checkpoint the task starts from: its own, or the chain a failed
+    preparation of the batch handed on; and, when the list of findings was cut, how many more there are
+    and where."""
+    tip = str(checkpoint["tip"])[:12]
+    source = checkpoint.get("task_id")
+    if source is not None and str(source) != str(task.task_id):
+        text = (
+            f"The checkout starts at `{tip}`, the chain the batch's preparation (task {source}) retained on the "
+            "required base after its last round. That chain compiled. The preparation never saw the findings "
+            "listed here: they arrived after its last round. Keep its repairs and fix these audit or lint findings."
+        )
+    else:
+        text = (
+            f"The checkout starts at retained repair `{tip}` on the required base. "
+            "That chain compiled. Keep its repairs and fix the audit or lint findings listed here."
+        )
+    omitted = checkpoint.get("omitted")
+    if type(omitted) is int and omitted > 0:
+        logs = [str(log) for log in checkpoint.get("logs") or [] if log]
+        where = ", ".join(f"`{log}`" for log in logs) if logs else "the verification logs"
+        shown = len(checkpoint.get("diagnostics") or [])
+        owner = source if source is not None else task.task_id
+        text += (
+            f"\n\nThe list holds the first {shown} findings, and {omitted} more; see {where} of task {owner}'s "
+            f"verification of `{tip}`. The next verification lists them all."
+        )
+    return text
+
+
 def read_telemetry(logdir: Path, provider: str) -> dict:
     from tauceti_worker.runtime_status import read_json
 
@@ -3922,12 +3974,7 @@ def _run_task(
         findings = (
             repair.findings_from_diagnostics(continuation["diagnostics"]) if continuation else task_findings(task)
         )
-        feedback: str | None = (
-            f"The checkout starts at retained repair `{start_tip[:12]}` on the required base. "
-            "That chain compiled. Keep its repairs and fix the audit or lint findings listed here."
-            if continuation
-            else None
-        )
+        feedback: str | None = checkpoint_feedback(task, continuation) if continuation else None
         # The next agent turn fixes lint or audit findings of a chain that builds: a retained checkpoint's,
         # or a verification's that built the chain and failed only on them.
         built_fix = bool(continuation) and bool(cfg.fix_lean_limit)
@@ -3958,8 +4005,12 @@ def _run_task(
                     lease,
                 )
         # A parallel check with no streamed build goes straight to verification too; a failed
-        # verification then runs the agent on its findings like any repair round.
-        skip_agent = bool(pending_delivery) or clean_check or (parallel_check_task(task) and stream is None)
+        # verification then runs the agent on its findings like any repair round. One that starts from a
+        # retained checkpoint (its own, or a failed preparation's) already has that chain's findings: the
+        # agent fixes them first, as for any repair continued from a checkpoint.
+        skip_agent = (
+            bool(pending_delivery) or clean_check or (parallel_check_task(task) and stream is None and not continuation)
+        )
         # Numeric projections are rewritten mechanically before an agent sees them: the first findings
         # (the stream's too) and those of each failed verification (`rewrite_projections`).
         projections_due = (
@@ -4444,8 +4495,9 @@ def _run_task(
                             "tip": tip,
                             "diagnostics": [
                                 {**finding, "message": finding["message"][:2000]}
-                                for finding in verification["diagnostics"][:20]
+                                for finding in verification["diagnostics"][:CHECKPOINT_FINDINGS]
                             ],
+                            "omitted": checkpoint_omitted(verification["diagnostics"], checks),
                             "tools": checks.get("tools_commit") or checks.get("tools"),
                             # The code that produced it, kept if a later process delivers it.
                             "worker_revision": STARTUP_REVISION,
@@ -4523,6 +4575,8 @@ def _run_task(
             submit_options = {"checkpoint": True} if saving_checkpoint else {}
             if saving_checkpoint:
                 notes["repair_checkpoint"] = checkpoint["diagnostics"]
+                if checkpoint.get("omitted"):
+                    notes["repair_checkpoint_omitted"] = checkpoint["omitted"]
                 # What the queue's stall detection reads (docs/queue/escalation.md, "Stalled repair"): the
                 # code that produced the checkpoint and the agent's own conclusion about it.
                 notes["worker_revision"] = checkpoint.get("worker_revision") or STARTUP_REVISION
@@ -4612,6 +4666,14 @@ def _run_task(
                 )
                 log(f"chain not adopted ({reason}); retrying with the validation report")
                 continue
+            if saving_checkpoint:
+                # The service kept neither the claim's result nor its checkpoint (a controller without
+                # checkpoints for this task kind, an unreadable scope, a missing tip): give the claim back
+                # now, so a `prepare` settles as failed instead of waiting out the claim and running again.
+                publish_after(tip)
+                return release_task(
+                    cfg, client, task, state, "agent_failed", f"checkpoint not saved: {reason}", outcome, lease
+                )
             outcome.update(status="not_adopted", tip=tip, pushed_ref=push["ref"], reason=reason)
             state.write("not_adopted", outcome=outcome)
             publish_after(tip)

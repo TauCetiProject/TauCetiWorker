@@ -1299,9 +1299,20 @@ class FakeService:
                 ],
             )
         if checkpoint:
+            notes = json.loads(worker_notes)
+            # As `Controller._checkpoint_record` hands it on.
             task.setdefault("extra", {})["repair_checkpoint"] = {
                 "tip": tip_sha,
-                "diagnostics": json.loads(worker_notes)["repair_checkpoint"],
+                "diagnostics": notes["repair_checkpoint"],
+                "task_id": task_id,
+                **(
+                    {
+                        "omitted": notes["repair_checkpoint_omitted"]["count"],
+                        "logs": notes["repair_checkpoint_omitted"]["logs"],
+                    }
+                    if notes.get("repair_checkpoint_omitted")
+                    else {}
+                ),
             }
             task["retained_refs"].append(ref)
             claim["released_at"] = time.time()
@@ -5701,6 +5712,33 @@ exit 1
         [result] = self.service.results
         self.assertNotEqual(result["tip_sha"], self.service.tasks[1]["tip"])
 
+    def test_a_parallel_check_from_a_handed_on_checkpoint_runs_the_agent_on_its_findings_first(self):
+        """A failed preparation handed the head its chain and findings: the parallel check does not verify
+        that known-failing chain again before any agent, and the first prompt is the handoff's."""
+        raw = self.parallel_check_task()
+        finding = {"kind": "lint", "path": "TauCeti/Two.lean", "message": "simpNF: handed_on_lemma"}
+        raw["extra"] = {
+            **raw["extra"],
+            "can_checkpoint_repair": True,
+            "repair_checkpoint": {"tip": raw["tip"], "diagnostics": [finding], "task_id": 99},
+        }
+        os.environ["STUB_AGENT_MODE"] = "noop"
+        passed = {"ok": True, "checks": {"status": "passed"}, "build": {"rc": 0}, "diagnostics": []}
+        cfg = self.config()
+        agents_at_verify = []
+
+        def verify(*_args, **_kwargs):
+            agents_at_verify.append(len(self.agent_calls()))
+            return passed
+
+        with patch.object(repair_audit, "verify", side_effect=verify):
+            outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertEqual(agents_at_verify, [1], "the agent ran before the only verification")
+        prompt = self.agent_calls()[0]["prompt"]
+        self.assertIn("the batch's preparation (task 99)", prompt)
+        self.assertIn("handed_on_lemma", prompt)
+
     def prepare_task(self) -> dict:
         """A ``prepare`` task: an open batch on its own base, not yet tried, so no diagnostics."""
         raw = self.content.task(kind="prepare")
@@ -7521,6 +7559,80 @@ class WorkerAudits(Fixture):
             self.agent_calls()[-1]["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"], str(repair.FIX_LEAN_LIMIT_SECONDS)
         )
         self.assertIn(repair.fix_lean_limit_note(repair.FIX_LEAN_LIMIT_SECONDS), prompt)
+
+    def test_a_cut_checkpoint_list_says_how_many_findings_it_left_out_and_where(self):
+        self.service.tasks[1].setdefault("extra", {})["can_checkpoint_repair"] = True
+        cfg = self.config(poll_seconds=0, verify_retries=0)
+        client = self.client(cfg)
+        found = [
+            {"kind": "lint", "path": "TauCeti/Two.lean", "message": f"simpNF: lemma_{i}"}
+            for i in range(repair_task.CHECKPOINT_FINDINGS + 1)
+        ]
+        failed = {
+            "ok": False,
+            "build": {"rc": 0},
+            "checks": {
+                "status": "failed",
+                "tools": "org/Tools@main",
+                "lint": {"log": str(cfg.root / "tasks/1/logs/lint-env.log"), "findings": len(found)},
+                "audit": {"log": str(cfg.root / "tasks/1/logs/audit.log"), "findings": 0},
+            },
+            "diagnostics": found,
+        }
+        with patch.object(repair_audit, "verify", return_value=failed):
+            saved = repair_task.claim_and_run(cfg, client)
+        self.assertEqual(saved["reason"], "repair-checkpoint", saved)
+        notes = json.loads(self.service.results[0]["worker_notes"])
+        self.assertEqual(len(notes["repair_checkpoint"]), repair_task.CHECKPOINT_FINDINGS)
+        self.assertEqual(notes["repair_checkpoint_omitted"], {"count": 1, "logs": ["lint-env.log"]})
+
+        os.environ["STUB_AGENT_MODE"] = "noop"
+        passed = {"ok": True, "build": {"rc": 0}, "checks": {"status": "passed"}, "diagnostics": []}
+        with patch.object(repair_audit, "verify", return_value=passed):
+            resumed = repair_task.claim_and_run(cfg, client)
+        self.assertEqual(resumed["status"], "adopted", resumed)
+        prompt = self.agent_calls()[-1]["prompt"]
+        self.assertIn("The list holds the first 20 findings, and 1 more; see `lint-env.log`", prompt)
+        self.assertIn("simpNF: lemma_19", prompt)
+
+    def test_a_checkpoint_the_service_does_not_save_gives_the_claim_back(self):
+        """A controller that refuses the checkpoint (an older one during a rollback, an unreadable scope)
+        neither saves it nor releases the claim: the worker releases it as `agent_failed` at once."""
+        self.service.tasks[1].setdefault("extra", {})["can_checkpoint_repair"] = True
+        cfg = self.config(poll_seconds=0, verify_retries=0)
+        client = self.client(cfg)
+        failed = {
+            "ok": False,
+            "build": {"rc": 0},
+            "checks": {"status": "failed", "tools": "org/Tools@main"},
+            "diagnostics": [{"kind": "lint", "path": "TauCeti/Two.lean", "message": "unused argument"}],
+        }
+
+        def refuse(*_args, **kwargs):
+            self.assertTrue(kwargs.get("checkpoint"))
+            return {"accepted": False, "reason": "invalid-repair-checkpoint", "task_id": 1}
+
+        with (
+            patch.object(repair_audit, "verify", return_value=failed),
+            patch.object(client, "submit", side_effect=refuse),
+        ):
+            outcome = repair_task.claim_and_run(cfg, client)
+        self.assertEqual((outcome["status"], outcome["reason"]), ("released", "agent_failed"), outcome)
+        [release] = self.service.releases
+        self.assertEqual(release["reason"], "agent_failed")
+        self.assertIn("checkpoint not saved: invalid-repair-checkpoint", release["error"])
+
+    def test_a_preparations_handed_on_checkpoint_is_named_in_the_first_prompt(self):
+        task = repair_task.Task.from_json({**self.service.tasks[1], "claim_token": "t", "expires_at": 0})
+        handed = {"tip": "c" * 40, "diagnostics": [], "task_id": 2858, "omitted": 3, "logs": ["lint-env.log"]}
+        text = repair_task.checkpoint_feedback(task, handed)
+        self.assertIn("the batch's preparation (task 2858)", text)
+        self.assertIn("never saw the findings", text)
+        self.assertIn("and 3 more; see `lint-env.log` of task 2858's verification of `cccccccccccc`", text)
+        own = repair_task.checkpoint_feedback(task, {"tip": "c" * 40, "diagnostics": [], "task_id": task.task_id})
+        self.assertIn("retained repair `cccccccccccc`", own)
+        self.assertNotIn("more; see", own)
+        self.assertNotIn("preparation", repair_task.checkpoint_feedback(task, {"tip": "c" * 40, "diagnostics": []}))
 
     def test_submission_preflight_failure_defers_before_inference(self):
         cfg = self.config()
