@@ -980,6 +980,87 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         self.assertEqual(result["status"], "incomplete")
         self.assertIn("checker is missing", result["error"])
 
+    def prepare_spy(self, error=None):
+        """Stand in for the worker's cache preparation, recording each call in the fake Lake's log."""
+        seen = []
+
+        def prepare(cwd, env, logdir, *, report=None, runner=None):
+            seen.append(dict(cwd=cwd, env=env, runner=runner))
+            with (cwd / ".lake/calls").open("a") as calls:
+                calls.write("prepare\n")
+            if error:
+                raise error
+
+        return seen, patch("tauceti_worker.agents.prepare_host_build_caches", prepare)
+
+    def test_build_prepares_outputs_again_after_a_rebase_onto_newer_main(self):
+        from tauceti_worker import agents
+        from tauceti_worker.build_cache_wait import ENABLE
+
+        prepared = self.base
+        self.on_main("scripts/lint-env.sh", 'echo "LINT-ENV: PASS"  # main moved on\n')
+        os.environ.update({agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: prepared, ENABLE: "1"})
+        seen, spy = self.prepare_spy()
+        with spy:
+            first = self.verify(stage="build")
+            self.assertEqual(first["status"], "success", first.get("error"))
+            self.assertEqual(self.calls()[0], "prepare")  # before Lake builds
+            self.assertTrue(self.calls()[1].startswith("build"))
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0]["cwd"], self.root.resolve())
+            self.assertEqual(seen[0]["runner"], [])  # already inside the agent's Mathlib view
+            self.assertNotIn(ENABLE, seen[0]["env"])  # a started round never defers
+            self.assertEqual(first["phases"]["build"]["cache_refresh"]["merge_base"], self.base)
+            # The next verify of this round finds the newer base already prepared.
+            again = self.verify(stage="build", reuse=False)
+            self.assertEqual(again["status"], "success", again.get("error"))
+            self.assertEqual(len(seen), 1)
+            self.assertNotIn("cache_refresh", again["phases"]["build"])
+            # A new round's preparation (another prepared value) does not inherit that record.
+            os.environ[agents.PR_CACHE_PREPARED] = prepared + " " + prepared
+            self.verify(stage="build", reuse=False)
+            self.assertEqual(len(seen), 2)
+
+    def test_build_skips_preparation_when_the_round_prepared_its_base(self):
+        from tauceti_worker import agents
+
+        old = self.base
+        self.on_main("scripts/lint-env.sh", 'echo "LINT-ENV: PASS"  # main moved on\n')
+        seen, spy = self.prepare_spy()
+        cases = (
+            {agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: self.base},  # prepared main
+            {agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: "f" * 40 + " " + self.base},
+            {agents.PR_CACHE_PREPARED: old},  # the worker installed nothing for this round
+            {agents.PR_CACHE_INSTALLED: "1"},  # an older worker: nothing to compare with
+        )
+        with spy:
+            for case in cases:
+                with patch.dict(os.environ, case):
+                    result = self.verify(stage="build", reuse=False)
+                self.assertEqual(result["status"], "success", result.get("error"))
+        self.assertEqual(seen, [])
+        git(self.root, "checkout", "-q", "-b", "topic", old)  # a branch on an older base: covered too
+        write(self.root, "TauCeti/A.lean", "edited\n")
+        git(self.root, "commit", "-qam", "topic")
+        with spy, patch.dict(os.environ, {agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: self.base}):
+            self.assertEqual(self.verify(stage="build", reuse=False)["status"], "success")
+        self.assertEqual(seen, [])
+
+    def test_failed_preparation_still_builds(self):
+        from tauceti_worker import agents
+
+        prepared = self.base
+        self.on_main("scripts/lint-env.sh", 'echo "LINT-ENV: PASS"  # main moved on\n')
+        os.environ.update({agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: prepared})
+        seen, spy = self.prepare_spy(agents.BuildCacheUnavailable("TauCeti build cache download failed"))
+        with spy:
+            result = self.verify(stage="build")
+        self.assertEqual(result["status"], "success", result.get("error"))
+        self.assertEqual(len(seen), 1)
+        self.assertIn("download failed", result["phases"]["build"]["cache_refresh"]["error"])
+        self.assertTrue(self.calls()[-1].startswith("build"))
+        self.assertFalse((self.state / "round-cache-refresh.json").exists())
+
     def test_obsolete_slot_settings_do_not_restrict_or_reject_verification(self):
         for value in ("1", "0", "invalid"):
             with patch.dict(os.environ, TAUCETI_VERIFY_HEAVY_SLOTS=value):

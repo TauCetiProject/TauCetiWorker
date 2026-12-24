@@ -34,6 +34,17 @@ All stages run the whole-library `lake build --iofail` (or the lazy build below)
 module-system, source style lint, changed-module environment/documentation lint, and the shim ratchet.
 A stage-only call runs that stage; it does not assert that prerequisites or other stages passed.
 
+A worker round installs TauCeti's published outputs for its HEAD and for main as they were when it
+started, and records both commits in `TAUCETI_PR_CACHE_PREPARED`. An agent that rebases onto a newer
+main would otherwise build against the old base's outputs and recompile every module main changed
+in between, often past the deadline below. So before the build, when `TAUCETI_PR_CACHE_INSTALLED=1`
+and the checkout's merge base is neither recorded commit nor an ancestor of one, verify runs the
+worker's own cache preparation again for the checkout as it now stands (the host's shared maps and
+archives, and Lake's fetch only for what the host lacks). It records the outcome as the build
+phase's `cache_refresh`, and the newer base in `round-cache-refresh.json` under the verification
+state, so later verifies of the same round skip it. With less than 15 minutes left before the
+deadline, or if the preparation fails, the build runs without it.
+
 ## Lazy build
 
 `tauceti verify --lazy-build` (or `TAUCETI_VERIFY_LAZY_BUILD=1`) is for a contributor on one machine
