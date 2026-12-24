@@ -123,6 +123,78 @@ def _forward_termination(running):
             signal.signal(sig, handler)
 
 
+def _worker_verification():
+    """`tauceti_worker.verification`, or None where only this module is staged (Bubble without the
+    helper). The wrapper imports this file as a top-level module, so the package is looked for beside it."""
+    here = Path(__file__).resolve().parent
+    for location in (here.parent, here):
+        if (location / "tauceti_worker" / "verification.py").is_file():
+            if str(location) not in sys.path:
+                sys.path.insert(0, str(location))
+            break
+    try:
+        from tauceti_worker import verification
+    except Exception:  # noqa: BLE001 - without the package there is nothing to prepare with
+        return None
+    return verification
+
+
+def refresh_round_cache(args, plan):
+    """Before `tauceti-local-checks verify` builds, prepare the round's outputs again if the checkout
+    has moved to a newer base, as `tauceti-verify` does (`verification.refresh_round_cache`, with the
+    same marker, so a round prepares each newer base once whichever command runs). Returns the outcome
+    line for the summary, or None. Only a speed-up: nothing here fails the checks, but a signal still
+    stops them."""
+    if os.environ.get("TAUCETI_PR_CACHE_INSTALLED") != "1" or not os.environ.get("TAUCETI_PR_CACHE_PREPARED"):
+        return None
+    if not os.environ.get("TAUCETI_VERIFY_STATE"):
+        return None
+    base = os.environ.get("TAUCETI_VERIFY_BASE")
+    phase = None
+    rest = iter(args)
+    for arg in rest:
+        if arg == "--base":
+            base = next(rest, base)
+        elif arg.startswith("--base="):
+            base = arg.split("=", 1)[1]
+        elif phase is None and not arg.startswith("-"):
+            phase = arg
+    if phase != "verify":  # the only phase that builds; `tauceti-verify` runs the others itself
+        return None
+    verification = _worker_verification()
+    if verification is None:
+        return None
+    try:
+        root = Path(
+            subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=os.environ.get("TAUCETI_PROJECT_ROOT") or ".",
+                capture_output=True,
+                text=True,
+                check=True,
+                stdin=subprocess.DEVNULL,
+            ).stdout.strip()
+        ).resolve()
+        state = Path(os.environ["TAUCETI_VERIFY_STATE"])
+        found = verification.refresh_round_cache(
+            root,
+            state,
+            [verification.merge_base(root, "HEAD", base)] if base else [],
+            None if plan is None else plan[0] - time.monotonic(),
+            state / "verification" / f"local-checks-{os.getpid()}-{int(time.time())}" / "cache",
+            lambda message: print(f"local-checks: {message}", flush=True),
+        )
+    except verification.Incomplete:
+        raise
+    except Exception as error:  # noqa: BLE001 - a missed speed-up never fails the checks
+        return f"local-checks: cache refresh skipped ({type(error).__name__}: {error})"
+    if found is None:
+        return None
+    if "error" in found:
+        return f"local-checks: cache refresh for {found['merge_base'][:12]} failed ({found['error']})"
+    return f"local-checks: cache refresh prepared {found['merge_base'][:12]} in {found['seconds']:g} s"
+
+
 def verify_shared(args):
     """Stream the unchanged shared checks, recording resource failure before an agent can retry it.
 
@@ -142,10 +214,11 @@ def verify_shared(args):
         "import sys; from tauceti_tools.templates import run_script; raise SystemExit(run_script('local_checks.py', sys.argv[1:]))",
         *args,
     ]
-    plan = stop_plan()
+    plan = stop_plan()  # before the refresh: the shell's budget counts from the command's start
+    refreshed = refresh_round_cache(args, plan)
     stop_at, grace = plan or (None, None)
     descriptor, log_path = tempfile.mkstemp(prefix="tauceti-local-checks-", suffix=".log")
-    summary = []
+    summary = [refreshed] if refreshed else []
     stopped = False
     running = []
 

@@ -46,6 +46,11 @@ archives, and Lake's fetch only for what the host lacks). It records the outcome
 phase's `cache_refresh`, and the newer base in `round-cache-refresh.json` under the verification
 state, so later verifies of the same round skip it. With less than 15 minutes left before the
 deadline, or if the preparation fails or installs nothing, the build runs without it.
+`tauceti-local-checks verify`, which agents run when the verify helper is off, does the same before
+its checks start (merge bases with `--base`, else `TAUCETI_VERIFY_BASE`, and with the live ref),
+prints the outcome in its summary, and shares the marker, so a round prepares a newer base once
+whichever command it runs. It skips the step where `TAUCETI_VERIFY_STATE` is unset or the worker's
+package is not importable (a Bubble round without the helper).
 
 ## Lazy build
 
