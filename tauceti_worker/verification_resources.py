@@ -1,5 +1,6 @@
 """Standalone verification resource signalling, also staged into Bubble."""
 
+import argparse
 import codecs
 import contextlib
 import io
@@ -62,6 +63,10 @@ SUMMARY = re.compile(r"^(?:scope: |local-axioms: checked |local-checks: )")
 # exit INCOMPLETE after the summary. Lake keeps what it built, so a rerun continues the build.
 DEADLINE_MARGIN_S = 120.0
 INCOMPLETE = 124
+STOPPED = (
+    "local-checks: stopped before the agent's command limit; rerun the verification to continue "
+    "(Lake keeps what it built, and an incomplete verification is never green)"
+)
 # At the deadline the checks' process group gets SIGINT (Lake and Python clean up), then SIGKILL.
 STOP_GRACE_S = 30.0
 POLL_S = 0.25
@@ -129,14 +134,32 @@ def _worker_verification():
     here = Path(__file__).resolve().parent
     for location in (here.parent, here):
         if (location / "tauceti_worker" / "verification.py").is_file():
-            if str(location) not in sys.path:
-                sys.path.insert(0, str(location))
+            if sys.path[:1] != [str(location)]:
+                sys.path.insert(0, str(location))  # this copy's package first, as `tauceti-verify` does
             break
     try:
         from tauceti_worker import verification
-    except Exception:  # noqa: BLE001 - without the package there is nothing to prepare with
+    # The package's import also loads the project configuration and exits on a broken one.
+    except (Exception, SystemExit):  # noqa: BLE001 - without the package there is nothing to prepare with
         return None
     return verification
+
+
+def _build_phase_base(args):
+    """The `--base` of a `tauceti-local-checks verify` that will build, else None. Parsed as
+    `local_checks.py` parses it; help, an unknown option or another phase leaves the build to it."""
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    parser.add_argument("phase", nargs="?")
+    for option in ("--base", "--policy", "--modules", "--lint-modules"):
+        parser.add_argument(option)
+    parser.add_argument("-h", "--help", action="store_true")
+    try:
+        parsed, unknown = parser.parse_known_args(args)
+    except (argparse.ArgumentError, SystemExit):
+        return None
+    if parsed.phase != "verify" or parsed.help or unknown:  # only `verify` builds
+        return None
+    return parsed.base or os.environ.get("TAUCETI_VERIFY_BASE") or ""
 
 
 def refresh_round_cache(args, plan):
@@ -144,23 +167,24 @@ def refresh_round_cache(args, plan):
     has moved to a newer base, as `tauceti-verify` does (`verification.refresh_round_cache`, with the
     same marker, so a round prepares each newer base once whichever command runs). Returns the outcome
     line for the summary, or None. Only a speed-up: nothing here fails the checks, but a signal still
-    stops them."""
+    stops them. `tauceti-verify` runs the other phases through this wrapper and refreshes itself."""
     if os.environ.get("TAUCETI_PR_CACHE_INSTALLED") != "1" or not os.environ.get("TAUCETI_PR_CACHE_PREPARED"):
         return None
     if not os.environ.get("TAUCETI_VERIFY_STATE"):
         return None
-    base = os.environ.get("TAUCETI_VERIFY_BASE")
-    phase = None
-    rest = iter(args)
-    for arg in rest:
-        if arg == "--base":
-            base = next(rest, base)
-        elif arg.startswith("--base="):
-            base = arg.split("=", 1)[1]
-        elif phase is None and not arg.startswith("-"):
-            phase = arg
-    if phase != "verify":  # the only phase that builds; `tauceti-verify` runs the others itself
+    base = _build_phase_base(args)
+    if base is None:
         return None
+    # The package's import may add the project's settings to the environment: the checks get theirs.
+    environment = dict(os.environ)
+    try:
+        return _refresh_round_cache(base, plan)
+    finally:
+        os.environ.clear()
+        os.environ.update(environment)
+
+
+def _refresh_round_cache(base, plan):
     verification = _worker_verification()
     if verification is None:
         return None
@@ -216,9 +240,13 @@ def verify_shared(args):
     ]
     plan = stop_plan()  # before the refresh: the shell's budget counts from the command's start
     refreshed = refresh_round_cache(args, plan)
+    summary = [refreshed] if refreshed else []
+    if plan and time.monotonic() >= plan[0]:  # the preparation took the whole budget
+        print(STOPPED, "--- local-checks summary ---", *summary, sep="\n", flush=True)
+        print(f"local-checks: exit {INCOMPLETE} (incomplete; rerun to continue)", flush=True)
+        return INCOMPLETE
     stop_at, grace = plan or (None, None)
     descriptor, log_path = tempfile.mkstemp(prefix="tauceti-local-checks-", suffix=".log")
-    summary = [refreshed] if refreshed else []
     stopped = False
     running = []
 
@@ -275,11 +303,7 @@ def verify_shared(args):
         rc = child.wait()
     if stopped:
         rc = INCOMPLETE
-        print(
-            "local-checks: stopped before the agent's command limit; rerun the verification to continue "
-            "(Lake keeps what it built, and an incomplete verification is never green)",
-            flush=True,
-        )
+        print(STOPPED, flush=True)
     elif rc == 0:
         clear_wait()
     elif wait_reason():

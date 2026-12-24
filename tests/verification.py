@@ -1119,8 +1119,11 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         real = subprocess.Popen
         script = f"open({str(self.root / '.lake/calls')!r}, 'a').write('checks\\n'); print('scope: scoped: fixture')"
 
+        self.spawned = getattr(self, "spawned", [])
+
         def start(argv, *rest, **kw):
             if any("run_script('local_checks.py'" in str(arg) for arg in argv):
+                self.spawned.append(os.environ.get("TAUCETI_FIXTURE_IMPORT_SETTING"))
                 argv = [sys.executable, "-c", script]
             return real(argv, *rest, **kw)
 
@@ -1184,6 +1187,20 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         self.assertEqual(len(seen), 1)
         self.assertNotIn("cache refresh", out)
 
+    def test_local_checks_prepare_for_their_base_argument_in_any_position(self):
+        from tauceti_worker import agents
+
+        old = self.base
+        self.on_main("scripts/lint-env.sh", 'echo "LINT-ENV: PASS"  # main moved on\n')
+        new = self.base
+        git(self.root, "update-ref", "refs/remotes/origin/main", old)  # only the argument names it
+        os.environ.update({agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: old, "TAUCETI_VERIFY_BASE": old})
+        seen, spy = self.prepare_spy()
+        with spy:
+            code, out = self.local_checks("--policy", "ordinary", "verify", "--base", new)
+        self.assertEqual((code, len(seen)), (0, 1), out)
+        self.assertIn(f"cache refresh prepared {new[:12]}", out)
+
     def test_local_checks_skip_preparation_unless_it_can_help(self):
         from tauceti_worker import agents
 
@@ -1197,6 +1214,9 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
             (("verify",), {**ready, agents.PR_CACHE_PREPARED: self.base}),  # prepared the new main
             (("sources", "--base", self.base), ready),  # builds nothing; also `tauceti-verify`'s own call
             (("module-system", "--base", self.base), ready),
+            (("--modules", "verify", "sources"), ready),  # a list named `verify`, not the phase
+            (("verify", "--help"), ready),  # the checks print their usage and build nothing
+            (("verify", "--unknown"), ready),  # the checks reject it
             (("verify",), {**ready, "TAUCETI_VERIFY_DEADLINE_S": "600"}),  # too little time left
         )
         with spy:
@@ -1227,10 +1247,64 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
             self.assertEqual(self.calls()[-2:], ["prepare", "checks"])
             self.assertRegex(out, rf"local-checks: cache refresh for {self.base[:12]} failed \(.*{why}")
             self.assertFalse((self.state / "round-cache-refresh.json").exists())
-        seen, spy = self.prepare_spy(Incomplete("verification interrupted by signal 15", reason="signal"))
-        with spy, self.assertRaises(Incomplete):
-            self.local_checks("verify")
-        self.assertEqual(self.calls()[-1], "prepare")  # no checks after the interruption
+        for interruption in (KeyboardInterrupt(), Incomplete("verification interrupted by signal 15", reason="signal")):
+            seen, spy = self.prepare_spy(interruption)
+            with spy, self.assertRaises(type(interruption)):
+                self.local_checks("verify")
+            self.assertEqual(self.calls()[-1], "prepare")  # no checks after the interruption
+
+    def test_local_checks_run_when_the_worker_package_cannot_prepare(self):
+        import builtins
+
+        from tauceti_worker import agents
+
+        old = self.base
+        self.on_main("scripts/lint-env.sh", 'echo "LINT-ENV: PASS"  # main moved on\n')
+        os.environ.update({agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: old})
+        real = builtins.__import__
+
+        def broken(name, *args, **kw):
+            if name == "tauceti_worker" and "verification" in (args[2] if len(args) > 2 else kw.get("fromlist") or ()):
+                raise SystemExit(2)  # the package's exit on a broken project configuration
+            return real(name, *args, **kw)
+
+        seen, spy = self.prepare_spy()
+        with spy:
+            with patch("builtins.__import__", broken):
+                code, out = self.local_checks("verify")
+            self.assertEqual(code, 0, out)
+            code, out = self.local_checks("verify", TAUCETI_PROJECT_ROOT=str(self.home))  # not a checkout
+            self.assertEqual(code, 0, out)
+            self.assertIn("local-checks: cache refresh skipped (CalledProcessError", out)
+        self.assertEqual(seen, [])
+        self.assertEqual(self.calls(), ["checks", "checks"])
+
+    def test_local_checks_keep_their_environment_and_deadline_after_a_preparation(self):
+        from tauceti_worker import agents
+        from tauceti_worker import verification as verification_module
+
+        old = self.base
+        self.on_main("scripts/lint-env.sh", 'echo "LINT-ENV: PASS"  # main moved on\n')
+        os.environ.update({agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: old})
+
+        def prepare(cwd, env, logdir, *, report=None, runner=None):
+            os.environ["TAUCETI_FIXTURE_IMPORT_SETTING"] = "1"  # as the package's import may
+            time.sleep(1.5)
+            env[agents.PR_CACHE_INSTALLED] = "1"
+
+        with (
+            patch("tauceti_worker.agents.prepare_host_build_caches", prepare),
+            patch.object(verification_module, "REFRESH_MIN_S", 0),
+        ):
+            code, out = self.local_checks("verify")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.spawned, [None])  # the checks run in the environment they were given
+            (self.state / "round-cache-refresh.json").unlink()
+            code, out = self.local_checks("verify", TAUCETI_VERIFY_DEADLINE_S="1")
+        self.assertEqual(code, 124, out)  # the preparation used the budget: the checks never start
+        self.assertEqual((self.spawned, self.calls()), ([None], ["checks"]))
+        self.assertRegex(out.splitlines()[-1], r"^local-checks: exit 124 \(incomplete; rerun to continue\)$")
+        self.assertIn("stopped before the agent's command limit", out)
 
     def test_obsolete_slot_settings_do_not_restrict_or_reject_verification(self):
         for value in ("1", "0", "invalid"):
