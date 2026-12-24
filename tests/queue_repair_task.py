@@ -1299,9 +1299,20 @@ class FakeService:
                 ],
             )
         if checkpoint:
+            notes = json.loads(worker_notes)
+            # As `Controller._checkpoint_record` hands it on.
             task.setdefault("extra", {})["repair_checkpoint"] = {
                 "tip": tip_sha,
-                "diagnostics": json.loads(worker_notes)["repair_checkpoint"],
+                "diagnostics": notes["repair_checkpoint"],
+                "task_id": task_id,
+                **(
+                    {
+                        "omitted": notes["repair_checkpoint_omitted"]["count"],
+                        "logs": notes["repair_checkpoint_omitted"]["logs"],
+                    }
+                    if notes.get("repair_checkpoint_omitted")
+                    else {}
+                ),
             }
             task["retained_refs"].append(ref)
             claim["released_at"] = time.time()
@@ -7521,6 +7532,53 @@ class WorkerAudits(Fixture):
             self.agent_calls()[-1]["env"]["TAUCETI_AGENT_LEAN_LIMIT_SECONDS"], str(repair.FIX_LEAN_LIMIT_SECONDS)
         )
         self.assertIn(repair.fix_lean_limit_note(repair.FIX_LEAN_LIMIT_SECONDS), prompt)
+
+    def test_a_cut_checkpoint_list_says_how_many_findings_it_left_out_and_where(self):
+        self.service.tasks[1].setdefault("extra", {})["can_checkpoint_repair"] = True
+        cfg = self.config(poll_seconds=0, verify_retries=0)
+        client = self.client(cfg)
+        found = [
+            {"kind": "lint", "path": "TauCeti/Two.lean", "message": f"simpNF: lemma_{i}"}
+            for i in range(repair_task.CHECKPOINT_FINDINGS + 1)
+        ]
+        failed = {
+            "ok": False,
+            "build": {"rc": 0},
+            "checks": {
+                "status": "failed",
+                "tools": "org/Tools@main",
+                "lint": {"log": str(cfg.root / "tasks/1/logs/lint-env.log"), "findings": len(found)},
+                "audit": {"log": str(cfg.root / "tasks/1/logs/audit.log"), "findings": 0},
+            },
+            "diagnostics": found,
+        }
+        with patch.object(repair_audit, "verify", return_value=failed):
+            saved = repair_task.claim_and_run(cfg, client)
+        self.assertEqual(saved["reason"], "repair-checkpoint", saved)
+        notes = json.loads(self.service.results[0]["worker_notes"])
+        self.assertEqual(len(notes["repair_checkpoint"]), repair_task.CHECKPOINT_FINDINGS)
+        self.assertEqual(notes["repair_checkpoint_omitted"], {"count": 1, "logs": ["lint-env.log"]})
+
+        os.environ["STUB_AGENT_MODE"] = "noop"
+        passed = {"ok": True, "build": {"rc": 0}, "checks": {"status": "passed"}, "diagnostics": []}
+        with patch.object(repair_audit, "verify", return_value=passed):
+            resumed = repair_task.claim_and_run(cfg, client)
+        self.assertEqual(resumed["status"], "adopted", resumed)
+        prompt = self.agent_calls()[-1]["prompt"]
+        self.assertIn("The list holds the first 20 findings, and 1 more; see `lint-env.log`", prompt)
+        self.assertIn("simpNF: lemma_19", prompt)
+
+    def test_a_preparations_handed_on_checkpoint_is_named_in_the_first_prompt(self):
+        task = repair_task.Task.from_json({**self.service.tasks[1], "claim_token": "t", "expires_at": 0})
+        handed = {"tip": "c" * 40, "diagnostics": [], "task_id": 2858, "omitted": 3, "logs": ["lint-env.log"]}
+        text = repair_task.checkpoint_feedback(task, handed)
+        self.assertIn("the batch's preparation (task 2858)", text)
+        self.assertIn("never saw the findings", text)
+        self.assertIn("and 3 more; see `lint-env.log` of task 2858's verification of `cccccccccccc`", text)
+        own = repair_task.checkpoint_feedback(task, {"tip": "c" * 40, "diagnostics": [], "task_id": task.task_id})
+        self.assertIn("retained repair `cccccccccccc`", own)
+        self.assertNotIn("more; see", own)
+        self.assertNotIn("preparation", repair_task.checkpoint_feedback(task, {"tip": "c" * 40, "diagnostics": []}))
 
     def test_submission_preflight_failure_defers_before_inference(self):
         cfg = self.config()

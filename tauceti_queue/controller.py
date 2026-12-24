@@ -514,7 +514,7 @@ STALLED_HEAD_UNCOUNTED = (*STALL_IGNORED_RELEASES, "superseded")
 STALLED_HEAD_MIN_RELEASES = 3
 # The actor the ejection's journal entries and withdrawal name.
 STALLED_HEAD_ACTOR = "controller:stalled-head"
-# The most findings a repair checkpoint carries (`repair_task`, `repair_checkpoint`).
+# The most findings a repair checkpoint carries (`repair_task.CHECKPOINT_FINDINGS`, `repair_checkpoint`).
 CHECKPOINT_FINDINGS = 20
 # The finding kinds that say what failed (`diagnostics`, the `conflict` of a rebase-conflict task);
 # the other diagnostics of a task are context for the agent (admission predictions, a pre-rebased
@@ -3207,7 +3207,13 @@ class Controller:
                 with self.store.transaction():
                     result = reject(REPAIR_CHECKPOINT)
                     self._release_claim(claim, REPAIR_CHECKPOINT, now)
-                    self._observe_repair_stall(task, batch, tip_sha, notes if isinstance(notes, dict) else {}, now)
+                    if task["kind"] == TASK_PREPARE:
+                        # A preparation's rounds are spent: it fails as an `agent_failed` release would, and
+                        # its chain and findings wait for the head's repair task (`_prepare_handoff`).
+                        self._settle_prepare_release(task, "agent_failed", now, notes)
+                        self._count("prepare_handoffs_retained")
+                    else:
+                        self._observe_repair_stall(task, batch, tip_sha, notes if isinstance(notes, dict) else {}, now)
                 self._wake.set()
                 return result
             if tip_sha == task["tip"] and (
@@ -3714,13 +3720,10 @@ class Controller:
             extra["can_checkpoint_repair"] = True
             checkpoint = self.store.row(
                 "submissions", {"task_id": task["id"], "reason": REPAIR_CHECKPOINT}, order="id DESC"
-            )
+            ) or self._prepare_handoff(task)
             if checkpoint is not None:
                 tip = checkpoint["tip"]
-                extra["repair_checkpoint"] = {
-                    "tip": tip,
-                    "diagnostics": loads(checkpoint["worker_notes"])["repair_checkpoint"],
-                }
+                extra["repair_checkpoint"] = self._checkpoint_record(checkpoint)
                 refs.append(checkpoint["retained_ref"])
                 warm_revs = list(dict.fromkeys([tip, *warm_revs]))
         extra["lean_budget"] = self.lean_budget()
@@ -3791,7 +3794,66 @@ class Controller:
 
     def _can_checkpoint_repair(self, task: dict[str, Any]) -> bool:
         # Not a `pre_rebase`: it resolves conflicts only (decision 153, S1) and has nothing to checkpoint.
-        return self.candidate_ci is None and task["kind"] in (TASK_REPAIR, TASK_REBASE_CONFLICT)
+        # A `prepare` checkpoints only on its last round, and its checkpoint ends it: the chain goes to the
+        # head's repair task instead (`_prepare_handoff`).
+        return self.candidate_ci is None and task["kind"] in (TASK_REPAIR, TASK_REBASE_CONFLICT, TASK_PREPARE)
+
+    @staticmethod
+    def _checkpoint_record(checkpoint: dict[str, Any]) -> dict[str, Any]:
+        """A retained checkpoint as the worker's task carries it (`repair_checkpoint`): its tip and
+        findings, how many findings the worker left out of the list and the logs that hold them, and
+        the task that retained it."""
+        notes = loads(checkpoint["worker_notes"])
+        record: dict[str, Any] = {
+            "tip": checkpoint["tip"],
+            "diagnostics": notes["repair_checkpoint"],
+            "task_id": checkpoint["task_id"],
+        }
+        omitted = notes.get("repair_checkpoint_omitted")
+        if isinstance(omitted, dict) and type(omitted.get("count")) is int and omitted["count"] > 0:
+            logs = omitted.get("logs")
+            record["omitted"] = omitted["count"]
+            record["logs"] = [str(log)[:200] for log in logs[:10]] if isinstance(logs, list) else []
+        return record
+
+    def _prepare_handoff(self, task: dict[str, Any]) -> dict[str, Any] | None:
+        """The checkpoint a failed preparation of the batch retained, for the head's `repair` task to
+        start from, else None. Only when the repair starts from the very chain that preparation started
+        from (the same `onto` and tip: no member came, went or was rebased since, and `main` did not move
+        under the head), and the retained chain still passes the checks a checkpoint of this task would
+        (`_checkpoint_valid`). Its own checkpoint, once it has one, replaces it."""
+        if task["kind"] != TASK_REPAIR or self.candidate_ci is not None:
+            return None
+        rows = self.store.query(
+            "SELECT s.* FROM submissions s JOIN tasks t ON t.id = s.task_id"
+            " WHERE t.batch_id = ? AND t.kind = ? AND t.resolution = 'failed' AND t.onto = ? AND t.tip = ?"
+            " AND s.reason = ? AND s.retained_ref != '' ORDER BY s.id DESC LIMIT 1",
+            (task["batch_id"], TASK_PREPARE, task["onto"], task["tip"], REPAIR_CHECKPOINT),
+        )
+        if not rows or not self._checkpoint_valid(task, rows[0]["tip"]):
+            return None
+        return rows[0]
+
+    def _checkpoint_valid(self, task: dict[str, Any], tip: str) -> bool:
+        """Whether `tip` passes, for `task`, the chain checks `submit_task` makes of a checkpoint: a
+        chain on the task's `onto` of its current members, a rewrite of its own chain, every edited
+        member explained, and no member that opted out of repair edited."""
+        try:
+            if not chain.object_exists(self.clone, tip):
+                return False
+            members = self._task_members(task)
+            records = [self._chain_member(member) for member in members]
+            if not chain.validate(self.clone, task["onto"], tip, records).ok:
+                return False
+            comparison = chain.compare(self.clone, task["base"], task["tip"], task["onto"], tip)
+        except (chain.ChainError, subprocess.SubprocessError, OSError) as error:
+            self.log.warning("checkpoint %s for task %s could not be checked: %s", tip, task["id"], error)
+            return False
+        if not comparison.ok:
+            return False
+        if any(m.provenance == chain.EDITED and not m.explanation.strip() for m in comparison.members):
+            return False
+        return not self._no_repair_edits(task, members, comparison)
 
     def _create_task(
         self,

@@ -1499,7 +1499,12 @@ For a repair that compiles and still fails audit or lint after local retries, th
 can send a checkpoint using the current claim and its submission ref. The controller validates the
 chain and records it as a retained submission without adopting it. A new claim on the same task
 starts from that tip and receives the outstanding findings. It runs full verification before final
-submission. The old worktree is removed once the checkpoint receipt is confirmed.
+submission. The old worktree is removed once the checkpoint receipt is confirmed. A checkpoint carries
+at most 20 findings (`CHECKPOINT_FINDINGS`); when more were found, the notes say how many
+(`repair_checkpoint_omitted`, with the names of the logs that list them) and the next prompt says
+"and N more; see `<log>`". A `prepare` task checkpoints the same way on its last round, which ends
+it: the head's repair task starts from that chain when it is still the chain of the batch's current
+members on the same base, and its first prompt names the preparation and its findings.
 
 When a pre-rebase passes full verification, including the whole-library lint, the worker reports
 the verified tip, parent and tools pin with its submission. A matching result counts as
