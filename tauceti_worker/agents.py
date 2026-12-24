@@ -1404,6 +1404,7 @@ def run_agent_host(
 
         defaults(env)
         env.pop(PR_CACHE_INSTALLED, None)  # nothing was installed for this round's agent
+        env.pop(PR_CACHE_PREPARED, None)
         caches = contextlib.nullcontext(None)
     with caches as prefix:
         if not cache_note:
@@ -1952,6 +1953,10 @@ _LAKE_FALSE = {"0", "false", "no", "off", "n", "f"}
 # Set (to "1") for an agent once the worker has fetched and installed TauCeti's outputs for this
 # round; scripts/lake-guard.py reads it. `finish` in expanded_cache copies TAUCETI_PR_CACHE_* back.
 PR_CACHE_INSTALLED = "TAUCETI_PR_CACHE_INSTALLED"
+# The commits (HEAD, then the base branch's tip) whose outputs that installation covers, space
+# separated. `tauceti-verify` prepares again when the checkout's merge base is neither of them nor
+# an ancestor of one: the agent rebased onto a newer main whose outputs the round never fetched.
+PR_CACHE_PREPARED = "TAUCETI_PR_CACHE_PREPARED"
 
 
 def lake_cache_max_revs(env: dict) -> str:
@@ -1971,6 +1976,7 @@ def host_build_cache_context(cwd: Path, env: dict, logdir: Path, *, cache_wait: 
 
     defaults(env)
     env.pop(PR_CACHE_INSTALLED, None)  # set again only by this round's own successful fetch
+    env.pop(PR_CACHE_PREPARED, None)
     if not any((cwd / name).is_file() for name in ("lakefile.toml", "lakefile.lean")):
         yield
         return
@@ -2112,19 +2118,22 @@ def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict
         return None
 
 
-def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
-    """Fetch and hydrate shared artifacts before either normal work or recovery verification."""
+def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None, runner=None) -> None:
+    """Fetch and hydrate shared artifacts before either normal work or recovery verification.
+
+    ``runner`` is the argv prefix for Lake's fetches; by default the shared Mathlib view's. A caller
+    already inside that view (`tauceti-verify` under an agent) passes ``[]``."""
     from .round_phases import timed
 
     # Failed preparations count too: their time is as lost as a successful one's.
     with timed("cache_preparation"):
-        _prepare_host_build_caches(cwd, env, logdir, report=report)
+        _prepare_host_build_caches(cwd, env, logdir, report=report, runner=runner)
 
 
-def _prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
+def _prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None, runner=None) -> None:
     from . import expanded_cache
 
-    prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))
+    prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]")) if runner is None else runner
     wait = None
     with expanded_cache.preparation(
         cwd,
@@ -2149,7 +2158,7 @@ def _prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=Non
         ),
     ) as warm_env:
         try:
-            warm_host_build_caches(cwd, warm_env, logdir, report=report)
+            warm_host_build_caches(cwd, warm_env, logdir, report=report, runner=runner)
         except BuildCacheWait as error:
             wait = error  # finish preparation first: a later round keeps what was downloaded and hydrated
     if wait is not None:
@@ -2209,7 +2218,7 @@ def _cache_fetch(command: list[str], cwd: Path, env: dict, output, timeout: floa
             reap_round_group(proc.pid)
 
 
-def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
+def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None, runner=None) -> None:
     """Fetch both caches on the selected branch; warm main too for subsequent rebases.
 
     Genuine workspace errors must reach repair agents. Transport, publication and partial-download
@@ -2219,7 +2228,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
     """
     from . import shared_mathlib
 
-    prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))
+    prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]")) if runner is None else runner
     max_revs = lake_cache_max_revs(env)
     has_mathlib = shared_mathlib._names_mathlib(cwd)
     logdir.mkdir(parents=True, exist_ok=True)
@@ -2415,6 +2424,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
     # on. Run with this round's private LAKE_CACHE_DIR, that fetch would rewrite every mapping the
     # preparation expanded back to an archive, and Lake would unpack a private copy of each module.
     env[PR_CACHE_INSTALLED] = "1"
+    env[PR_CACHE_PREPARED] = " ".join(dict.fromkeys(commit for commit in (head, main) if commit))
 
 
 def bubble_cmd() -> list[str]:

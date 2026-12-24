@@ -61,7 +61,7 @@ class Cache(unittest.TestCase):
             yield warm_env
             events.append("hydrate")
 
-        def warm(cwd, environment, logdir, *, report=None):
+        def warm(cwd, environment, logdir, *, report=None, runner=None):
             self.assertIs(environment, warm_env)
             events.append("fetch")
 
