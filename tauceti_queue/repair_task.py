@@ -4005,8 +4005,12 @@ def _run_task(
                     lease,
                 )
         # A parallel check with no streamed build goes straight to verification too; a failed
-        # verification then runs the agent on its findings like any repair round.
-        skip_agent = bool(pending_delivery) or clean_check or (parallel_check_task(task) and stream is None)
+        # verification then runs the agent on its findings like any repair round. One that starts from a
+        # retained checkpoint (its own, or a failed preparation's) already has that chain's findings: the
+        # agent fixes them first, as for any repair continued from a checkpoint.
+        skip_agent = (
+            bool(pending_delivery) or clean_check or (parallel_check_task(task) and stream is None and not continuation)
+        )
         # Numeric projections are rewritten mechanically before an agent sees them: the first findings
         # (the stream's too) and those of each failed verification (`rewrite_projections`).
         projections_due = (
@@ -4662,6 +4666,14 @@ def _run_task(
                 )
                 log(f"chain not adopted ({reason}); retrying with the validation report")
                 continue
+            if saving_checkpoint:
+                # The service kept neither the claim's result nor its checkpoint (a controller without
+                # checkpoints for this task kind, an unreadable scope, a missing tip): give the claim back
+                # now, so a `prepare` settles as failed instead of waiting out the claim and running again.
+                publish_after(tip)
+                return release_task(
+                    cfg, client, task, state, "agent_failed", f"checkpoint not saved: {reason}", outcome, lease
+                )
             outcome.update(status="not_adopted", tip=tip, pushed_ref=push["ref"], reason=reason)
             state.write("not_adopted", outcome=outcome)
             publish_after(tip)

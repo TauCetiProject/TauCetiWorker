@@ -3194,7 +3194,7 @@ class Controller:
                 if not (
                     self._can_checkpoint_repair(task)
                     and isinstance(findings, list)
-                    and 0 < len(findings) <= 20
+                    and 0 < len(findings) <= CHECKPOINT_FINDINGS
                     and all(
                         isinstance(finding, dict)
                         and finding.get("kind") in ("audit", "lint")
@@ -3720,7 +3720,7 @@ class Controller:
             extra["can_checkpoint_repair"] = True
             checkpoint = self.store.row(
                 "submissions", {"task_id": task["id"], "reason": REPAIR_CHECKPOINT}, order="id DESC"
-            ) or self._prepare_handoff(task)
+            ) or self._prepare_handoff(task, batch)
             if checkpoint is not None:
                 tip = checkpoint["tip"]
                 extra["repair_checkpoint"] = self._checkpoint_record(checkpoint)
@@ -3816,7 +3816,7 @@ class Controller:
             record["logs"] = [str(log)[:200] for log in logs[:10]] if isinstance(logs, list) else []
         return record
 
-    def _prepare_handoff(self, task: dict[str, Any]) -> dict[str, Any] | None:
+    def _prepare_handoff(self, task: dict[str, Any], batch: dict[str, Any]) -> dict[str, Any] | None:
         """The checkpoint a failed preparation of the batch retained, for the head's `repair` task to
         start from, else None. Only when the repair starts from the very chain that preparation started
         from (the same `onto` and tip: no member came, went or was rebased since, and `main` did not move
@@ -3830,14 +3830,15 @@ class Controller:
             " AND s.reason = ? AND s.retained_ref != '' ORDER BY s.id DESC LIMIT 1",
             (task["batch_id"], TASK_PREPARE, task["onto"], task["tip"], REPAIR_CHECKPOINT),
         )
-        if not rows or not self._checkpoint_valid(task, rows[0]["tip"]):
+        if not rows or not self._checkpoint_valid(task, batch, rows[0]["tip"]):
             return None
         return rows[0]
 
-    def _checkpoint_valid(self, task: dict[str, Any], tip: str) -> bool:
+    def _checkpoint_valid(self, task: dict[str, Any], batch: dict[str, Any], tip: str) -> bool:
         """Whether `tip` passes, for `task`, the chain checks `submit_task` makes of a checkpoint: a
         chain on the task's `onto` of its current members, a rewrite of its own chain, every edited
-        member explained, and no member that opted out of repair edited."""
+        member explained, no member that opted out of repair edited, and, for a batch source-candidate
+        CI would build, a scope it supports."""
         try:
             if not chain.object_exists(self.clone, tip):
                 return False
@@ -3853,7 +3854,19 @@ class Controller:
             return False
         if any(m.provenance == chain.EDITED and not m.explanation.strip() for m in comparison.members):
             return False
-        return not self._no_repair_edits(task, members, comparison)
+        if self._no_repair_edits(task, members, comparison):
+            return False
+        if (
+            self.mixed is not None
+            and self.mixed.mode == "admit"
+            and self._candidate_coordinator(batch_id=batch["id"]) is not None
+        ):
+            try:
+                return self._scope_supported(task["onto"], tip, self._batch_grants(batch))
+            except chain.ChainError as error:
+                self.log.warning("scope of checkpoint %s for task %s could not be read: %s", tip, task["id"], error)
+                return False
+        return True
 
     def _create_task(
         self,

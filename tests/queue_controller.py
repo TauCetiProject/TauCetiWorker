@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -3981,7 +3982,7 @@ class PreparationHandoff(PreRebasedCase):
             return real(dict(head, verified_tip=head["tip"]) if head is not None else None)
 
         patcher = mock.patch.object(self.controller, "_head_tip_verified", side_effect=verified)
-        patcher.start()
+        self.verified, self.real_verified = patcher.start(), real
         self.addCleanup(patcher.stop)
 
     FINDINGS = [{"kind": "lint", "module": "TauCeti.P202", "message": f"simpNF: lemma_{i}"} for i in range(20)]
@@ -4058,6 +4059,39 @@ class PreparationHandoff(PreRebasedCase):
         result = self.controller.submit_task(task.task_id, task.claim_token, tip)
         self.assertTrue(result.accepted, result)
         self.assertEqual(self.head()["tip"], tip)
+
+    def test_the_heads_parallel_check_starts_from_the_handed_on_chain(self):
+        """Production runs `parallel_check_enabled`: the check created when the unrepaired tip is
+        dispatched (batch 1858's task 2860) is the head's repair task, and gets the handoff."""
+        self.controller.set_setting("parallel_check_enabled", True, "t")
+        batch, prepare, tip = self.failed_preparation()
+        self.land_head()
+        self.verified.side_effect = self.real_verified  # the sealed head's tip was never verified
+        self.controller.tick()
+        task = self.repair_claim()
+        self.assertTrue(next(d for d in task.diagnostics if d["kind"] == "parallel_check")["proactive"])
+        self.assertEqual(
+            (task.extra["repair_checkpoint"]["tip"], task.extra["repair_checkpoint"]["task_id"]), (tip, prepare.task_id)
+        )
+        result = self.controller.submit_task(task.task_id, task.claim_token, tip)
+        self.assertTrue(result.accepted, result)
+        self.assertEqual(self.head()["tip"], tip)
+
+    def test_a_scope_source_candidate_ci_would_refuse_is_not_handed_on(self):
+        batch, _, tip = self.failed_preparation()
+        self.land_head()
+        self.fail_head_ci()
+        head = self.head()
+        row = self.controller.store.row("tasks", {"batch_id": head["id"], "kind": "repair", "state": "open"})
+        self.assertEqual(self.controller._prepare_handoff(row, head)["tip"], tip)
+        with (
+            mock.patch.object(self.controller, "mixed", types.SimpleNamespace(mode="admit")),
+            mock.patch.object(self.controller, "_candidate_coordinator", return_value=object()),
+            mock.patch.object(self.controller, "_batch_grants", return_value={}),
+            mock.patch.object(self.controller, "_scope_supported", return_value=False) as scope,
+        ):
+            self.assertIsNone(self.controller._prepare_handoff(row, head))
+        scope.assert_called_once_with(row["onto"], tip, {})
 
     def test_the_repairs_own_checkpoint_replaces_the_handed_on_one(self):
         _, prepare, tip = self.failed_preparation()

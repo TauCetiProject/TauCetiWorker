@@ -1504,7 +1504,10 @@ at most 20 findings (`CHECKPOINT_FINDINGS`); when more were found, the notes say
 (`repair_checkpoint_omitted`, with the names of the logs that list them) and the next prompt says
 "and N more; see `<log>`". A `prepare` task checkpoints the same way on its last round, which ends
 it: the head's repair task starts from that chain when it is still the chain of the batch's current
-members on the same base, and its first prompt names the preparation and its findings.
+members on the same base, and its first prompt names the preparation and its findings. A task that
+starts from a checkpoint, the head's parallel check included, runs the agent on those findings before
+verifying again. A checkpoint the service neither saves nor answers with a claim code releases the
+claim as `agent_failed` at once.
 
 When a pre-rebase passes full verification, including the whole-library lint, the worker reports
 the verified tip, parent and tools pin with its submission. A matching result counts as
