@@ -14,7 +14,10 @@ points keep working.
 
 The worker pins `TAUCETI_VERIFY_BASE` from the existing canonical-main checkout preparation,
 `TAUCETI_VERIFY_POLICY` from surveyed labels/branch and `TAUCETI_VERIFY_STATE` to worker state. Standalone invocations resolve canonical main
-from local Git refs only. No scope or verification step requests GitHub data or fetches refs.
+from local Git refs only. Without `--base`, a checkout rebased (or merged) past the pin, so that HEAD's
+merge base with the live `origin/<TAUCETI_BASE_BRANCH>` descends from it, is scoped against that merge
+base by both `tauceti-verify` and `tauceti-local-checks`: against the pin, the diff would hold everything
+main landed since the round started and fail the PR size guard. No scope or verification step requests GitHub data or fetches refs.
 The shared offline Python scope calculation is re-exported by `verification_scope.py`: merge-base
 diff, both rename ends, staged/dirty/deleted/untracked sources, ignored sources under TauCeti,
 full CI requirements for broad policy/pins/deletions/unrepresentable modules, and unknown scope on missing

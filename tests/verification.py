@@ -1071,9 +1071,27 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         with spy:
             result = self.verify(stage="build")
         self.assertEqual(result["status"], "success", result.get("error"))
-        self.assertEqual(result["scope"]["merge_base"], old)
+        self.assertEqual(result["scope"]["merge_base"], self.base)  # scoped against the rebase
         self.assertEqual(len(seen), 1)
         self.assertEqual(result["phases"]["build"]["cache_refresh"]["merge_base"], self.base)
+
+    def test_verify_keeps_the_pinned_base_unless_the_checkout_moved_past_it(self):
+        old = self.base
+        git(self.root, "checkout", "-q", "-b", "topic", old)
+        write(self.root, "TauCeti/A.lean", "edited\n")
+        git(self.root, "commit", "-qam", "topic")
+        git(self.root, "checkout", "-q", "-")
+        self.on_main("scripts/lint-env.sh", 'echo "LINT-ENV: PASS"  # main moved on\n')
+        new = self.base
+        git(self.root, "checkout", "-q", "topic")
+        os.environ["TAUCETI_VERIFY_BASE"] = new  # pinned to main, the branch still on an older base
+        self.assertEqual(self.verify(stage="build")["scope"]["base"], new)
+        os.environ["TAUCETI_VERIFY_BASE"] = old  # pinned before main moved; origin/main fetched only
+        self.assertEqual(self.verify(stage="build", reuse=False)["scope"]["base"], old)
+        git(self.root, "rebase", "-q", new)
+        result = self.verify(stage="build", reuse=False)
+        self.assertEqual((result["scope"]["base"], result["scope"]["changed"]), (new, ["TauCeti/A.lean"]))
+        self.assertEqual(self.verify(stage="build", reuse=False, base=old)["scope"]["base"], old)
 
     def test_preparation_that_installs_nothing_or_is_interrupted(self):
         from tauceti_worker import agents
@@ -1120,10 +1138,12 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         script = f"open({str(self.root / '.lake/calls')!r}, 'a').write('checks\\n'); print('scope: scoped: fixture')"
 
         self.spawned = getattr(self, "spawned", [])
+        self.child_bases = getattr(self, "child_bases", [])
 
         def start(argv, *rest, **kw):
             if any("run_script('local_checks.py'" in str(arg) for arg in argv):
                 self.spawned.append(os.environ.get("TAUCETI_FIXTURE_IMPORT_SETTING"))
+                self.child_bases.append(os.environ.get("TAUCETI_VERIFY_BASE"))
                 argv = [sys.executable, "-c", script]
             return real(argv, *rest, **kw)
 
@@ -1164,7 +1184,8 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
             self.assertNotIn("TAUCETI_SHARED_MATHLIB_LEASE_FD", seen[0]["env"])
             self.assertNotIn(agents.PR_CACHE_INSTALLED, seen[0]["env"])
             summary = out.split("--- local-checks summary ---\n")[1].splitlines()
-            self.assertRegex(summary[0], rf"^local-checks: cache refresh prepared {self.base[:12]} in ")
+            self.assertRegex(summary[0], rf"^local-checks: base {self.base[:12]}, ")  # scoped there too
+            self.assertRegex(summary[1], rf"^local-checks: cache refresh prepared {self.base[:12]} in ")
             self.assertTrue((self.state / "round-cache-refresh.json").is_file())
             # Neither entry point prepares that base again in this round.
             self.assertEqual(self.local_checks("verify", "--base", self.base)[0], 0)
@@ -1172,6 +1193,20 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
             self.assertEqual(result["status"], "success", result.get("error"))
             self.assertNotIn("cache_refresh", result["phases"]["build"])
         self.assertEqual(len(seen), 1)
+
+    def test_local_checks_after_a_rebase_are_scoped_against_the_new_merge_base(self):
+        old = self.base
+        self.on_main("scripts/lint-env.sh", 'echo "LINT-ENV: PASS"  # main moved on\n')
+        new = self.base
+        code, out = self.local_checks("verify", TAUCETI_VERIFY_BASE=old)  # the worker's pin
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.child_bases, [new])
+        summary = out.split("--- local-checks summary ---\n")[1].splitlines()
+        self.assertRegex(summary[0], rf"^local-checks: base {new[:12]}, .* started on {old[:12]}\)$")
+        # An explicit base, or a checkout still on the pinned base, is left alone.
+        self.assertEqual(self.local_checks("verify", "--base", old, TAUCETI_VERIFY_BASE=old)[0], 0)
+        self.assertEqual(self.local_checks("verify", TAUCETI_VERIFY_BASE=new)[0], 0)
+        self.assertEqual(self.child_bases, [new, old, new])
 
     def test_local_checks_reuse_a_preparation_made_by_tauceti_verify(self):
         from tauceti_worker import agents

@@ -918,6 +918,14 @@ class Verification:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 previous[sig] = signal.signal(sig, interrupted)
             raw = self.base_arg or os.environ.get("TAUCETI_VERIFY_BASE") or local_main(self.root)
+            if not self.base_arg:
+                from .verification_resources import rebased_base
+
+                # A rebase past the worker's pin is scoped against the new merge base, not the
+                # round's start: otherwise the diff holds everything main landed in between.
+                if newer := rebased_base(self.root, raw):
+                    self.progress(f"base: {newer[:12]}, the checkout's merge base after a rebase past {raw[:12]}")
+                    raw = newer
             self.base = git(self.root, "rev-parse", "--verify", f"{raw}^{{commit}}").decode().strip()
             self.receipt["scope"] = scope(self.root, self.base, self.policy)
             self.progress(f"scope: {self.receipt['scope']['mode']}: {self.receipt['scope']['reason']}")
