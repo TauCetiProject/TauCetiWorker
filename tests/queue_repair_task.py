@@ -891,6 +891,156 @@ class ApplicableResolution(unittest.TestCase):
         self.assertIsNone(repair_task.applicable_resolution(repo, "8", member, elsewhere), "another batch's")
 
 
+class TransferableResolution(unittest.TestCase):
+    """``transferable_resolutions`` carries a stored resolution of the same conflict onto a prefix that
+    has changed since, when its change merges there cleanly and lands nowhere else (ref-563: pre-rebase
+    2876 resolved 92 conflicts again that 2872 had resolved hours earlier; 91 of those resolutions
+    merged cleanly onto 2876's prefixes)."""
+
+    LINES = [f"line {n}\n" for n in range(1, 11)]
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp(prefix="transferable-resolution-"))
+        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        sh(self.repo, "init", "--quiet")
+        sh(self.repo, "config", "user.email", "test@example.com")
+        sh(self.repo, "config", "user.name", "test")
+        self.base = commit(self.repo, "base", {"X.lean": self.text(), "old/a": "a\n", "Y.lean": "y\n"})
+        self.member = commit(self.repo, "member", {"X.lean": self.text({2: "line 2, member\n"}), "old/new": "n\n"})
+        self.made_on = self.prefix("main changes line 2", {"X.lean": self.text({2: "line 2, main\n"})})
+        # Made as the worker commits a resolution (`repair.recommit_resolution` reuses only those).
+        draft = commit(
+            self.repo, "resolution", {"X.lean": self.text({2: "line 2, main and member\n"}), "old/new": "n\n"}
+        )
+        original = chain_tool.read_commit(self.repo, self.member)
+        self.resolved = chain_tool.commit_tree(
+            self.repo,
+            chain_tool.tree_of(self.repo, draft),
+            self.made_on,
+            original.message.rstrip() + "\n\nResolved: both changes to line 2.\n",
+            (original.author_name, original.author_email),
+            author_date=original.author_date,
+            committer_date=original.author_date,
+        )
+        sh(
+            self.repo,
+            "update-ref",
+            repair_task.resolution_ref("7", self.member, chain_tool.tree_of(self.repo, self.made_on)),
+            self.resolved,
+        )
+
+    def text(self, changes: dict[int, str] | None = None) -> str:
+        lines = list(self.LINES)
+        for number, line in (changes or {}).items():
+            lines[number - 1] = line
+        return "".join(lines)
+
+    def prefix(self, message: str, files: dict[str, str], remove: tuple[str, ...] = ()) -> str:
+        sh(self.repo, "checkout", "--quiet", "--detach", self.base)
+        for path in remove:
+            sh(self.repo, "rm", "--quiet", path)
+        return commit(self.repo, message, files)
+
+    def carried(self, prefix: str):
+        return next(repair_task.transferable_resolutions(self.repo, "7", self.member, prefix), None)
+
+    def test_a_change_elsewhere_in_the_conflicting_file_carries_over(self):
+        later = self.prefix(
+            "main changes lines 2 and 9", {"X.lean": self.text({2: "line 2, main\n", 9: "line 9, main\n"})}
+        )
+        self.assertIsNone(repair_task.applicable_resolution(self.repo, "7", self.member, later), "not the same inputs")
+        self.assertEqual(self.carried(later), (self.resolved, self.made_on))
+        recommitted = repair.recommit_resolution(
+            self.repo, self.resolved, later, self.member, ["X.lean"], made_on=self.made_on
+        )
+        self.assertIsNotNone(recommitted)
+        tip, report = recommitted
+        self.assertEqual(
+            sh(self.repo, "show", f"{tip}:X.lean"),
+            self.text({2: "line 2, main and member\n", 9: "line 9, main\n"}).rstrip("\n"),
+        )
+        self.assertEqual(sh(self.repo, "show", f"{tip}:old/new"), "n")
+
+    def test_a_change_in_the_resolved_lines_does_not(self):
+        later = self.prefix("main changes line 2 again", {"X.lean": self.text({2: "line 2, main twice\n"})})
+        self.assertIsNone(self.carried(later))
+
+    def test_another_conflict_does_not(self):
+        later = self.prefix(
+            "main changes lines 2 and old/new", {"X.lean": self.text({2: "line 2, main\n"}), "old/new": "main\n"}
+        )
+        self.assertIsNone(self.carried(later), "it conflicts in old/new too")
+        clean = self.prefix("main leaves line 2", {"Y.lean": "y, main\n"})
+        self.assertIsNone(self.carried(clean), "no conflict at all")
+
+    def test_a_directory_rename_on_the_new_prefix_does_not(self):
+        """Cherry-picking the member onto a prefix that moved ``old/a`` to ``new/a`` moves ``old/new``
+        too (`applicable_resolution`'s case); the carried resolution would leave it at ``old/new``."""
+        renamed = self.prefix(
+            "main moves old/a", {"X.lean": self.text({2: "line 2, main\n"}), "new/a": "a\n"}, remove=("old/a",)
+        )
+        self.assertIsNone(self.carried(renamed))
+
+    def worker_resolution(self, made_on: str, files: dict[str, str], remove: tuple[str, ...] = ()) -> str:
+        """A resolution of the member on ``made_on``, made as the worker makes one, stored for batch 7."""
+        sh(self.repo, "checkout", "--quiet", "--detach", made_on)
+        for path in remove:
+            sh(self.repo, "rm", "--quiet", path)
+        draft = commit(self.repo, "draft", files)
+        original = chain_tool.read_commit(self.repo, self.member)
+        sha = chain_tool.commit_tree(
+            self.repo,
+            chain_tool.tree_of(self.repo, draft),
+            made_on,
+            original.message.rstrip() + "\n\nResolved.\n",
+            (original.author_name, original.author_email),
+            author_date=original.author_date,
+            committer_date=original.author_date,
+        )
+        sh(
+            self.repo,
+            "update-ref",
+            repair_task.resolution_ref("7", self.member, chain_tool.tree_of(self.repo, made_on)),
+            sha,
+        )
+        return sha
+
+    def test_a_resolution_that_kept_the_old_side_does_not_follow_a_change_there(self):
+        """The stored resolution kept ``made_on``'s line 2 (main already had the member's change); the
+        new prefix changed line 2 again, so carrying the entry over would silently keep the new line and
+        drop the member's change."""
+        sh(
+            self.repo,
+            "update-ref",
+            "-d",
+            repair_task.resolution_ref("7", self.member, chain_tool.tree_of(self.repo, self.made_on)),
+        )
+        made_on = self.prefix("main has line 2 its own way", {"X.lean": self.text({2: "line 2, main\n"})})
+        self.worker_resolution(made_on, {"X.lean": self.text({2: "line 2, main\n"})})
+        later = self.prefix("main changes line 2 again", {"X.lean": self.text({2: "line 2, main twice\n"})})
+        self.assertIsNone(self.carried(later))
+
+    def test_a_deletion_on_one_prefix_only_does_not(self):
+        """The member edits X.lean; the stored resolution's prefix deleted it (a modify/delete conflict,
+        resolved by keeping it deleted); the new prefix kept and edited it instead."""
+        sh(
+            self.repo,
+            "update-ref",
+            "-d",
+            repair_task.resolution_ref("7", self.member, chain_tool.tree_of(self.repo, self.made_on)),
+        )
+        made_on = self.prefix("main deletes X.lean", {}, remove=("X.lean",))
+        self.worker_resolution(made_on, {"old/new": "n\n"})
+        later = self.prefix("main edits X.lean", {"X.lean": self.text({2: "line 2, main\n"})})
+        self.assertIsNone(self.carried(later))
+
+    def test_another_batchs_entry_does_not(self):
+        later = self.prefix(
+            "main changes lines 2 and 9", {"X.lean": self.text({2: "line 2, main\n", 9: "line 9, main\n"})}
+        )
+        self.assertIsNone(next(repair_task.transferable_resolutions(self.repo, "8", self.member, later), None))
+
+
 class AbsorbedMembers(unittest.TestCase):
     """``absorbed_members`` judges only the later members that change a path the resolution changes."""
 
@@ -2313,6 +2463,41 @@ class RebaseArtifacts(Fixture):
         outcome = rerun(3, {"TauCeti/Two.lean": "-- two, on main again\n"})
         self.assertEqual(len(self.agent_calls()), 2, "task 3's conflict goes to the agent")
         self.assertEqual([c.get("reused", False) for c in outcome["conflicts"]], [False])
+
+    def test_a_later_task_carries_over_a_resolution_the_strict_rule_refuses(self):
+        """Ref-563: a stored resolution of the same conflict whose change merges cleanly onto the new
+        prefix is carried over (`transferable_resolutions`) and checked, without waiting for a helper or
+        running the agent; one that does not carry over goes to the agent and is kept."""
+        cfg = self.config()
+        clone = self.content.clone
+        two = self.content.members[1]["commit"]
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        resolved = outcome["conflicts"][0]["resolved"]
+        left = repair_task.resolution_ref("7", two, chain_tool.tree_of(clone, f"{resolved}^"))
+        seed = self.content.bare.parent / "seed"
+
+        def rerun(task_id: int, files: dict[str, str]) -> dict:
+            sh(clone, "update-ref", left, resolved)  # what a superseded task leaves
+            sh(seed, "checkout", "--quiet", "--detach", self.onto)
+            moved = commit(seed, f"main moved for task {task_id}", files)
+            sh(seed, "push", "--quiet", "--force", "origin", f"{moved}:refs/heads/queue/batch-1/onto")
+            self.service.tasks = {task_id: {**self.raw, "task_id": task_id, "onto": moved}}
+            with patch.object(repair_task, "applicable_resolution", return_value=None):
+                outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+            self.assertEqual(outcome["status"], "adopted", outcome)
+            return outcome
+
+        outcome = rerun(2, {"TauCeti/Other.lean": "-- elsewhere on main\n"})
+        self.assertEqual(len(self.agent_calls()), 1, "task 2 runs no agent")
+        self.assertEqual([c.get("transferred", False) for c in outcome["conflicts"]], [True])
+        carried = outcome["conflicts"][0]["resolved"]
+        self.assertEqual(
+            sh(clone, "show", f"{carried}:TauCeti/Two.lean"), sh(clone, "show", f"{resolved}:TauCeti/Two.lean")
+        )
+        outcome = rerun(3, {"TauCeti/Two.lean": "-- two, on main again\n"})
+        self.assertEqual(len(self.agent_calls()), 2, "task 3's conflict goes to the agent")
+        self.assertEqual([c.get("transferred", False) for c in outcome["conflicts"]], [False])
 
     def pre_rebased_run(self, onto: str | None = None, *, carried: bool = False) -> tuple[str, dict]:
         """Task 1 resolves member 2 onto ``onto`` (the head's pre-rebase), and the head-time task 2 then

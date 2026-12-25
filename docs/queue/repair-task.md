@@ -274,7 +274,22 @@ replaces it onto another tip. The conflicting commit in the key fixes the member
 parent; an entry made on another prefix is reused only when that prefix has the current prefix's
 content in every path the commit or the resolution changes (`repair_task.applicable_resolution`), so
 the conflict it resolved is this one. Its change is merged onto the current prefix and checked as
-above. The lookahead skips a member with such an entry on `onto`. The batch's entries are deleted once
+above. When no entry is as close as that, one is carried over from a prefix that has changed since,
+as the head's repair changes it between the long pre-rebase and the short one after adoption
+(`repair_task.transferable_resolutions`): cherry-picking the commit onto either prefix conflicts in
+the same paths, each present on both prefixes or on neither; the prefix's changes since the
+resolution's prefix merge cleanly with the conflicted cherry-pick there (they touch no hunk the
+commit changes, so a resolution that kept the old side somewhere still sees that side); the
+resolution's change merges onto the current prefix without a conflict; and outside the conflicting
+paths the result differs from the cherry-pick only where the resolution changed its own cherry-pick.
+The lookahead's own entries (on `onto`) are not carried over this way; it reports them itself.
+It is committed again and checked as above, before any wait for a
+helper (the outcome's `conflicts` entry has `transferred: true`); one that fails a check goes to the
+lookahead and the agent as before and is kept, since it still resolves its own prefix. Ref-563: pre-rebase
+2876 sent 99 conflicts to agents, 92 of which 2872 had resolved hours earlier on the prefix before
+the head's repair; 91 of those resolutions carry over by this rule, and 60 give exactly the tree the
+agent made again. The lookahead skips a member with such an entry on `onto`, or one that carries
+over to `onto`. The batch's entries are deleted once
 the service has answered a submission of one of its rebase tasks, and when the whole chain fails the
 worker's local checks (a rerun would rebuild the same chain without the agent). Entries of a batch
 that is never claimed again stay in the clone like its `refs/tauceti-queue/task/<id>/...` refs; they

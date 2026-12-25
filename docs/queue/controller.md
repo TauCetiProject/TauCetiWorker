@@ -396,7 +396,8 @@ lists that ref in the claim's retained refs, and the `rebase-conflict` journal e
 on the prefix it was made on, so its replay reuses it at once where it meets the same prefix (the
 pre-rebase was onto the tip that landed, as for 484 and 490: no helper is started for those
 members) and wherever else it is the same conflict (`applicable_resolution`, tried before waiting
-for a helper, as for 479). Only the remaining conflicts go to an agent, then the chain is verified
+for a helper, as for 479), or carried over from a prefix that changed since where its change merges
+cleanly (`transferable_resolutions`, also before the wait). Only the remaining conflicts go to an agent, then the chain is verified
 and repaired on `main` as for any head-time rebase. A mechanical resolution the batch's verification
 refused is not reused, and the additive pre-pass applies to the remaining conflicts as usual.
 
