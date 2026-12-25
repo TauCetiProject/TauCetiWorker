@@ -275,6 +275,7 @@ class Lookahead:
                 policy_commit=self.task.extra.get("policy_commit"),
                 priority=repair_task.heavy_check_priority(self.task),
                 full=repair_task.whole_library_checks(self.task),
+                critical=repair_task.pre_rebased(self.task) is not None,
             )
         return path
 
