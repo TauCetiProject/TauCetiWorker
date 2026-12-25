@@ -559,15 +559,20 @@ stops it, and `--check` reports the cached verification's age. The worker runs
 on the service host today; it only needs the service URL, so it can run on any host meeting the
 requirements below (the service's `repair_concurrency` setting bounds how many hold a task at once).
 
-Repairs run below the CI and staging VMs that share their host. Every repair unit runs in
+Repairs take the CPU before the CI and staging VMs that share their host, and yield the disk to
+them. Every repair unit runs in
 `tauceti-repair.slice` (installed by `install-repair.sh` beside TauCetiFleet's `tauceti-fleet.slice`
-under `tauceti.slice`, with `CPUWeight=10` and `IOWeight=10` against the fleet slice's 100), at
+under `tauceti.slice`, with `CPUWeight=1000` and `IOWeight=10` against the fleet slice's 100), at
 `Nice=10` with the lowest best-effort IO priority (not the idle class, which could stall the claim
 lease's renewal); every thread and child inherits these, bwrap sandboxes and the agent's processes
 included, and the background publisher's transient unit is started in the same slice with the same
 settings. The slice weight is what counts against the VMs: the cgroup CPU controller shares a busy
 host between sibling slices by weight, so a reniced process in `app.slice` competes as `app.slice`
-does. The weights are work-conserving, so repairs slow down under a staging build and never stop.
+does, and the VMs' own weights (staging 10000, infra 1000) rank them only inside the fleet slice.
+At 1000 against 100 the repairs get about ten elevenths of a contended host and the VMs the rest;
+the weights are work-conserving, so neither side ever stops. The head batch's prepare is the
+queue's critical path and staging has hours of slack behind it, so the prepare comes first
+(decisions/ref-563). Until 25 Dec 2026 the slice ran at `CPUWeight=10`, about a tenth of the VMs.
 Inside the slice the head batch's work comes first: the repair units set no CPU weight of their own, so
 the slice enables no CPU controller for them and all repair processes share its CPU by niceness, and
 during a background task (`prepare` or `pre_rebase`, work for a later batch) every sandboxed build,

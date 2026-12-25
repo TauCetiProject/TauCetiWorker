@@ -709,7 +709,7 @@ class Releases(unittest.TestCase):
         slice_unit = (self.units / "tauceti-repair.slice").read_text()
         self.assertEqual(slice_unit, (REPO / "services/queue/tauceti-repair.slice").read_text())
         self.assertNotIn("TauCetiQueue-releases", slice_unit, "the slice must not keep a release alive")
-        self.assertEqual(re.findall(r"^CPUWeight=(\d+)$", slice_unit, re.M), ["10"])
+        self.assertEqual(re.findall(r"^CPUWeight=(\d+)$", slice_unit, re.M), ["1000"])
         self.assertEqual(re.findall(r"^IOWeight=(\d+)$", slice_unit, re.M), ["10"])
         # TauCetiFleet sets memory.high live under its shared ceiling; a unit value would fight it.
         self.assertNotRegex(slice_unit, r"(?m)^Memory(High|Max)=")
