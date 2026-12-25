@@ -467,6 +467,7 @@ class Lease:
         self.fallen: list[str] = []  # every fallback's reason, for the task's summary
         self.recovered = 0  # how often the task widened again after a fallback and the calm after it
         self.unsettled_at = 0.0  # the last sample after a fallback that was not calm (monotonic)
+        self.fallback_published = True  # the lease shows the fallback (no ``widen``)
         self.grants: list[int] = []
         self.watch = watch and critical
         self.lowest_available: int | None = None
@@ -600,7 +601,9 @@ class Lease:
                     jobs = self._decide()
                     previous, previous_limit = self.jobs, self.limit
                     # Slots for the whole pool (`build_env`), so a boost granted narrower can still widen.
-                    if jobs > base and not self._slots(max(jobs, settings(self.task)[0]), jobs):
+                    # The limit is this grant's, lower than an earlier build's if memory now pays for less:
+                    # lowering it narrows a build still running as well, which is always safe.
+                    if jobs > base and not self._slots(max(jobs, settings(self.task)[0]), jobs, exact=True):
                         jobs = base
                     self.jobs = max(self.jobs, jobs)
                     try:
@@ -656,14 +659,15 @@ class Lease:
                 _say(f"cannot reserve the lookahead helpers' Lean jobs: {error}")
                 return 1, 1
 
-    def _slots(self, jobs: int, limit: int | None = None) -> bool:
-        """Create the slot files up to ``jobs`` and raise the limit to ``limit`` (default ``jobs``);
-        False when they cannot be made."""
+    def _slots(self, jobs: int, limit: int | None = None, *, exact: bool = False) -> bool:
+        """Create the slot files up to ``jobs`` and raise the limit to ``limit`` (default ``jobs``), or
+        with ``exact`` set it to ``limit``; False when they cannot be made."""
         try:
             self.slots.mkdir(parents=True, exist_ok=True)
             for index in range(jobs):
                 (self.slots / f"{SLOT_PREFIX}{index}").touch()
-            limit = max(self.limit or 0, jobs if limit is None else limit)
+            limit = jobs if limit is None else limit
+            limit = limit if exact else max(self.limit or 0, limit)
             _write_json_text(self.slots / LIMIT_FILE, str(limit))
             self.limit = limit
             return True
@@ -691,21 +695,21 @@ class Lease:
         """For the critical prepare's build refused a boost (memory, the others' reservations, a
         fallback record): a Lake pool of ``critical_jobs`` behind a slot limit at the cap, so the watch
         can widen it while it runs once memory and the budget allow (`check`) rather than leave the
-        whole build at the cap. 0, a plain build at the cap, when boosting is off, this task fell
-        back, its reservation could not be published, a boosted build's limit is above the cap (its
-        slots are shared) or the slots cannot be made."""
+        whole build at the cap. A build started while this task is fallen back is widenable too: it
+        stays at the cap until the fallback ends (`_recover`). 0, a plain build at the cap, when
+        boosting is off, its reservation could not be published, a boosted build's limit is above the
+        cap (its slots are shared) or the slots cannot be made."""
         base = self.base or 0
-        critical_jobs, host_jobs = settings(self.task)
-        if (
-            not self.critical
-            or critical_jobs <= base
-            or host_jobs <= 0
-            or self.fallback is not None
-            or self.jobs < base  # its reservation at the cap is not published
-            or (self.limit or 0) > base
-        ):
-            return 0
         with self._lock:
+            critical_jobs, host_jobs = settings(self.task)
+            if (
+                not self.critical
+                or critical_jobs <= base
+                or host_jobs <= 0
+                or self.jobs < base  # its reservation at the cap is not published
+                or (self.limit or 0) > base
+            ):
+                return 0
             return critical_jobs if self._slots(critical_jobs, base) else 0
 
     def _narrow(self, limit: int) -> None:
@@ -752,22 +756,33 @@ class Lease:
             self._narrow(self.base)
             if latch:
                 self._latch(reason, sample)
+            if first:
+                # The lease is to stop saying ``widen`` (the next `check`, never waiting for the host
+                # lock here), so the others' new builds take what is left.
+                self.fallback_published = False
         if first:
             _say(f"task {getattr(self.task, 'task_id', '?')}: back to {self.base} Lean jobs a build: {reason}")
 
-    def _recover(self) -> None:
-        """End this task's fallback after the calm `check` waits for: its builds may widen again
-        (`_resize`, `_widenable`) and boost (`_decide`), watched as before. The lease says ``widen``
-        again, so the others' new builds narrow beside it."""
-        self.fallback = None
-        self.latch = None
-        self.latch_written = False
-        self.recovered += 1
+    def _recover(self) -> bool:
+        """End this task's fallback after the calm `check` waits for (the caller holds ``_lock``): its
+        running build is then an unwidened one again (`check`), and widens (`_resize`) and its later
+        builds boost (`_decide`) as a refused one's would, watched as before. The old boost's
+        compilers have long finished, so its pressure window starts again with the next boost. The
+        lease says ``widen`` again, so the others' new builds narrow beside it. False, and still
+        fallen back, when that cannot be published (the next calm sample tries again)."""
+        saved = self.fallback, self.latch, self.latch_written
+        self.fallback, self.latch, self.latch_written = None, None, False
         try:
             with allocation(self.root):
                 self._publish()
         except OSError as error:
+            self.fallback, self.latch, self.latch_written = saved
             _say(f"cannot publish this task's reservation: {error}")
+            return False
+        self.recovered += 1
+        self.boosted_at = None
+        self.pressured = 0
+        return True
 
     def check(self, sample: dict | None = None) -> None:
         """One watch step: fall back when memory is tight or unreadable or the setting is now off, and
@@ -786,9 +801,10 @@ class Lease:
         if self.limit is None:
             return
         base = self.base or 0
-        if self.jobs <= base and self.limit <= base:
-            # A widenable build not widened yet (`build_env`): no boost to fall back from. It widens
-            # once a boost could start (`boost_allowed`, no fallback record) and the budget has room.
+        if self.boosted_at is None and self.limit <= base:
+            # A widenable build not widened yet (`build_env`), or one whose fallback ended
+            # (`_recover`): no boost to fall back from. It widens once a boost could start
+            # (`boost_allowed`, no fallback record) and the budget has room.
             critical_jobs, host_jobs = settings(self.task)
             if (
                 self.fallback is None
@@ -816,12 +832,20 @@ class Lease:
                     self._latch(sample=sample)
                 elif not self.latch_written:
                     self._latch()
+                if not self.fallback_published:
+                    try:
+                        with allocation(self.root):
+                            self._publish()
+                        self.fallback_published = True
+                    except OSError as error:
+                        _say(f"cannot publish this task's reservation: {error}")
                 calm = reason is None and not self.pressured and not self.unread
                 if not calm:
                     self.unsettled_at = sampled_at
                 critical_jobs, host_jobs = settings(self.task)
                 recover = (
                     calm
+                    and self.limit <= (self.base or 0)  # the narrowing has been written
                     and critical_jobs > (self.base or 0)
                     and host_jobs > 0
                     and sampled_at - self.unsettled_at >= FALLBACK_SECONDS
@@ -829,7 +853,7 @@ class Lease:
                     and fallback_active(self.root) is None
                 )
                 if recover:
-                    self._recover()
+                    recover = self._recover()
             if recover:
                 _say(
                     f"task {getattr(self.task, 'task_id', '?')}: memory calm for {FALLBACK_SECONDS // 60} min "

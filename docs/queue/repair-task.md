@@ -625,8 +625,12 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      recovers as they do, not at once.
    - The preparation that fell back stays at the cap until its watch has seen 30 minutes of calm
      samples (both memory figures read, none tight or at 40%) and no `fallback.json` is in force,
-     and `critical_lean_jobs` is on. Then its lease says `widen` again, its running build widens as
-     a refused one does, its later builds may boost, and it falls back again as before. Until 25 Dec
+     and `critical_lean_jobs` is on. Its lease stops saying `widen` at the next sample after the
+     fallback, and builds it starts meanwhile are widenable ones held at the cap. After the calm its
+     lease says `widen` again, its running build is an unwidened one (tight memory only keeps it at
+     the cap, and pressure before its next boost does not count), it widens as a refused one does,
+     its later builds may boost, and it falls back again as before. A new boosted build's `limit` is
+     its own grant, so a later build gets only what the memory then pays for. Until 25 Dec
      2026 a fallback held the task at the cap to its end: prepares 2849 and 2858 built at 16 for
      their whole stream builds after one tight sample beside the previous head's staging guest
      (ref-563).

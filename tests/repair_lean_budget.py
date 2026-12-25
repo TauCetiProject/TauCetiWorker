@@ -291,7 +291,9 @@ class Leases(unittest.TestCase):
             lease.check(dict(TIGHT))
             self.assertEqual(limit.read_text().strip(), "16", "a widened build falls back as a boosted one")
             self.assertTrue((self.root / budget.FALLBACK_FILE).exists())
-            self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "16"}, "after its fallback: plain")
+            lease.check(dict(TIGHT))
+            self.assertFalse(self.own()["widen"], "published at the next sample")
+            self.assertEqual(self.capped(budget.build_env(16)), 16, "after its fallback: at the cap")
             self.assertFalse(self.own()["widen"])
         self.assertIn("widened while building to 32", self.said.call_args_list[-1].args[0])
 
@@ -444,7 +446,7 @@ class Leases(unittest.TestCase):
             self.assertEqual((slots / budget.LIMIT_FILE).read_text().strip(), "32")
             lease.check(dict(TIGHT))
             self.assertEqual((slots / budget.LIMIT_FILE).read_text().strip(), "16")
-            self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "16"})
+            self.assertEqual(self.capped(budget.build_env(16)), 16)
             record = json.loads((self.root / budget.FALLBACK_FILE).read_text())
             self.assertIn("GiB available", record["reason"])
             self.assertGreater(record["until"], time.time() + budget.FALLBACK_SECONDS - 60)
@@ -522,8 +524,10 @@ class Leases(unittest.TestCase):
             at(0, ROOMY)
             at(0, TIGHT)
             self.assertEqual(limit.read_text().strip(), "16")
-            self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "16"}, "after its fallback: plain")
-            self.assertFalse(self.own()["widen"])
+            at(10, TIGHT)
+            self.assertFalse(self.own()["widen"], "the lease shows the fallback")
+            env = budget.build_env(16)
+            self.assertEqual((env["LEAN_NUM_THREADS"], self.capped(env)), ("32", 16), "widenable, at the cap")
             at(600, ROOMY)
             at(1000, {**ROOMY, "pressure10": 45.0})
             at(1000 + budget.FALLBACK_SECONDS - 60, ROOMY)
@@ -542,6 +546,81 @@ class Leases(unittest.TestCase):
         summary = self.said.call_args_list[-1].args[0]
         self.assertIn("widened again after calm x1", summary)
         self.assertEqual(summary.count("GiB available (below 8)"), 2, summary)
+
+    def recovered(self, lease, limit, clock):
+        """Fall ``lease`` back on tight memory, then recover it after the calm; the clock offset after."""
+
+        def at(offset, sample):
+            with (
+                patch.object(budget.time, "time", return_value=clock["wall"] + offset),
+                patch.object(budget.time, "monotonic", return_value=clock["monotonic"] + offset),
+            ):
+                lease.check(dict(sample))
+
+        at(0, ROOMY)
+        at(0, TIGHT)
+        self.assertEqual(limit.read_text().strip(), "16")
+        at(budget.FALLBACK_SECONDS + 1, {**ROOMY, "available": 20 * GIB})
+        self.assertIsNone(lease.fallback, "calm, though too little memory to boost")
+        return at
+
+    def test_a_recovered_task_below_the_boost_memory_is_an_unwidened_build(self):
+        self.idle_others()
+        clock = {"wall": time.time(), "monotonic": time.monotonic()}
+        path = self.root / budget.FALLBACK_FILE
+        with self.lease(critical=True) as lease:
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+            at = self.recovered(lease, limit, clock)
+            path.unlink()
+            for offset in range(2):
+                at(budget.FALLBACK_SECONDS + 10 + offset, {**ROOMY, "available": 20 * GIB, "pressure10": 45.0})
+            at(budget.FALLBACK_SECONDS + 20, TIGHT)
+            self.assertIsNone(lease.fallback, "no boost ran since the recovery, so none fell back")
+            self.assertFalse(path.exists())
+            self.assertEqual(lease.pressured, 0, "samples before the next boost never count")
+            budget.memory_sample.return_value = dict(ROOMY)
+            at(budget.FALLBACK_SECONDS + 30, ROOMY)
+            self.assertEqual(limit.read_text().strip(), "32")
+            at(budget.FALLBACK_SECONDS + 40, {**ROOMY, "pressure10": 45.0})
+            self.assertEqual(limit.read_text().strip(), "32", "one pressured sample in the new boost")
+        self.assertEqual(len(lease.fallen), 1)
+
+    def test_a_fallback_record_in_force_holds_the_recovery(self):
+        self.idle_others()
+        clock = {"wall": time.time(), "monotonic": time.monotonic()}
+        path = self.root / budget.FALLBACK_FILE
+        with self.lease(critical=True) as lease:
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+
+            def at(offset, sample):
+                with (
+                    patch.object(budget.time, "time", return_value=clock["wall"] + offset),
+                    patch.object(budget.time, "monotonic", return_value=clock["monotonic"] + offset),
+                ):
+                    lease.check(dict(sample))
+
+            at(0, ROOMY)
+            at(0, TIGHT)
+            path.write_text(json.dumps({"until": clock["wall"] + 3 * budget.FALLBACK_SECONDS}))
+            at(budget.FALLBACK_SECONDS + 1, ROOMY)
+            self.assertIsNotNone(lease.fallback, "another prepare's record is still in force")
+            with patch.object(budget, "_write_json", side_effect=OSError("read-only")):
+                at(3 * budget.FALLBACK_SECONDS + 1, ROOMY)
+            self.assertIsNotNone(lease.fallback, "no recovery that cannot be published")
+            at(3 * budget.FALLBACK_SECONDS + 2, ROOMY)
+            self.assertIsNone(lease.fallback)
+            self.assertEqual(lease.recovered, 1)
+            self.assertEqual(limit.read_text().strip(), "16")
+
+    def test_a_later_build_gets_only_what_the_memory_now_pays_for(self):
+        self.idle_others()
+        with self.lease(task(critical_jobs=64, host_jobs=80), critical=True):
+            env = budget.build_env(16)
+            self.assertEqual(self.capped(env), 64)
+            budget.memory_sample.return_value = {**ROOMY, "available": 35 * GIB}
+            later = budget.build_env(16)
+            self.assertEqual(self.capped(later), 39, "not the earlier build's 64")
+            self.assertEqual(self.own()["jobs"], 64, "the reservation never shrinks")
 
     def test_a_fallback_while_boosting_is_off_waits_for_it_to_come_back(self):
         self.idle_others()
