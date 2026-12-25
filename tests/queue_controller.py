@@ -5988,9 +5988,7 @@ class NextHeadPreparationPriority(ControllerCase):
         self.assertIn("pre_rebased", critical.extra)
         reasons = self.controller.tick()
         self.assertEqual(self.own_base_tasks(), [])
-        self.assertTrue(
-            any(f"(task {critical.task_id}) is claimed" in reason for reason in reasons), reasons
-        )
+        self.assertTrue(any(f"(task {critical.task_id}) is claimed" in reason for reason in reasons), reasons)
         self.controller.renew_task(critical.task_id, critical.claim_token)
         self.controller.release_task(critical.task_id, critical.claim_token, "agent_failed", "failed")
         self.controller.tick()
