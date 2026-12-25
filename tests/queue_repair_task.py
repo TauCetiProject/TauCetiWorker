@@ -7707,9 +7707,9 @@ class WorkerAudits(Fixture):
             with self.subTest(critical=critical):
                 lint_envs = []
 
-                def run(argv, worktree, env, extra, *args, **kwargs):
+                def run(argv, worktree, env, extra, *args, seen=lint_envs, **kwargs):
                     if str(argv[-1]).endswith("/lint-env.sh"):
-                        lint_envs.append(dict(extra))
+                        seen.append(dict(extra))
                     return original(argv, worktree, env, extra, *args, **kwargs)
 
                 with patch.object(repair_audit, "_sandboxed", run):
