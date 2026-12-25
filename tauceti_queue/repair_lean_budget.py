@@ -801,7 +801,7 @@ class Lease:
         if self.limit is None:
             return
         base = self.base or 0
-        if self.boosted_at is None and self.limit <= base:
+        if self.boosted_at is None and self.limit <= base and self.fallback is None:
             # A widenable build not widened yet (`build_env`), or one whose fallback ended
             # (`_recover`): no boost to fall back from. It widens once a boost could start
             # (`boost_allowed`, no fallback record) and the budget has room.
@@ -839,7 +839,7 @@ class Lease:
                         self.fallback_published = True
                     except OSError as error:
                         _say(f"cannot publish this task's reservation: {error}")
-                calm = reason is None and not self.pressured and not self.unread
+                calm = reason is None and not self.pressured and not pressured(sample) and not self.unread
                 if not calm:
                     self.unsettled_at = sampled_at
                 critical_jobs, host_jobs = settings(self.task)
