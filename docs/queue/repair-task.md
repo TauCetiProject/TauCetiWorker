@@ -388,6 +388,13 @@ edits, commits, any rebase or merge in progress and the build outputs all stay, 
 renewing the claim throughout, and nothing is released or reported. There is no limit on the
 number of continuations, and the task itself has no time budget.
 
+While the worker's own build holds `.tauceti-repair/build.lock` (the lock's `pid` is the worker's,
+as during the stream build), the agent's scoped builds wait for it and the agent can only read and
+edit. That wait does not end the session: a session whose clock passes while the lock is held runs
+until 15 minutes after the lock's release (`LOCK_RELEASE_GRACE_SECONDS`), and at most one more
+`agent_session_seconds` beyond its clock. A lock held by any other process, the agent's own builds
+included, extends nothing. The attempt record's `worker_lock_extension` gives the seconds added.
+
 Every agent prompt asks the agent to keep a short handoff note in `.tauceti-repair/handoff.md`
 (ignored by Git, like the rest of that directory): what it has found, what it has done and what it
 plans next. The fresh session's prompt says that it continues an earlier session, includes that
@@ -1420,7 +1427,8 @@ run, `retry_deliveries(cfg, client)` for pending deliveries and abandoned claims
   `estimated_cost_usd`, `lease.renewals`, `response`), and the `agent-<provider>-*-telemetry.json` files
   the host agent writes under `tasks/<id>/logs/`;
 - the session's own deadline: the task sets `TAUCETI_ROUND_DEADLINE` from
-  `agent_session_seconds` for each session's shell limits.
+  `agent_session_seconds` for each session's shell limits (twice that when the worker's build holds
+  the build lock as the session starts, the most the session can be extended).
 
 The service's `repair_concurrency` setting bounds live claims across distinct tasks. Each task has
 one live owner: one worker repairs the head while another prepares the next eligible batch. A spare
