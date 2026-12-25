@@ -2763,8 +2763,11 @@ class Controller:
         (`open` for `prepare`, `head` otherwise), with their batch, by kind priority then age. A
         `pre_rebase` task instead needs its batch open with the task's chain as a prefix and the head's
         tip unchanged (`_pre_rebase_task_current`): insertion may append to the batch meanwhile; a
-        `prepare` task of the pre-rebased chain likewise (`_pre_rebased_prepare_current`)."""
+        `prepare` task of the pre-rebased chain likewise (`_pre_rebased_prepare_current`). No own-base
+        preparation and no open batch's rebase onto `main` is offered while the critical prepare is
+        claimed or about to be (`_prepare_open_batches`)."""
         found = []
+        critical = None
         for task in self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN}):
             try:
                 self._task_binding(task)
@@ -2789,6 +2792,11 @@ class Controller:
                 continue
             if self._stale_prepare(task):
                 continue  # superseded on the next pass; never started on a base `main` has moved past
+            if task["kind"] == TASK_PREPARE or self._open_rebase_current(task, batch):
+                if critical is None:
+                    critical = self._critical_prepare() or {}
+                if critical:
+                    continue  # waits until the next head's preparation is no longer open
             if task["kind"] != TASK_PREPARE and self._evicted_task_current(task, batch):
                 found.append((task, batch))
                 continue
@@ -7986,6 +7994,13 @@ class Controller:
         of the batch's two background kinds (`BACKGROUND_TASKS`): it waits while a worker holds the
         batch's `pre_rebase` task, since adopting it rewrites the chain that task works on, and it
         supersedes an unclaimed one, which `_pre_rebase` recreates from the prepared chain.
+
+        While the next head's pre-rebased preparation (the critical prepare, `_critical_prepare`) is
+        claimed or about to be, no own-base preparation is created and no batch is replayed onto `main`
+        for one, and `_claimable_tasks` offers neither those preparations nor open batches' rebases
+        onto `main`: on tauchonki2 they took a worker and Lean jobs beside the head's prepare for 1.5
+        to 3 h and were superseded unused (ref-563). One already claimed runs on. The setting itself
+        stays on, since `_pre_rebased_prepare_blocked` requires it.
         """
         for task in self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN, "kind": TASK_PREPARE}):
             batch = self.store.row("batches", {"id": task["batch_id"]})
@@ -8054,6 +8069,14 @@ class Controller:
                 # Behind an evicted batch: its pre-rebase onto that batch's tip is carried when the
                 # evicted batch returns; an own-base preparation would rewrite the chain under it.
                 continue
+            # Read again for every batch: `_onto_canonical` releases the lock while it replays.
+            critical = self._critical_prepare()
+            if critical is not None:
+                self._note_reason(
+                    f"open batch {batch['id']}: no own-base preparation or rebase onto main while the next "
+                    f"head's preparation (task {critical['id']}) is open"
+                )
+                continue
             if not self._prepare_due(batch, now):
                 if batch["prepared_version"] == batch["version"]:
                     # Prepared on a base `main` has moved past: kept when its replay onto `main` is clean,
@@ -8075,6 +8098,8 @@ class Controller:
                 continue
             if not self._onto_canonical(batch, now):
                 continue
+            if self._critical_prepare() is not None:
+                continue  # claimed or created while the replay ran unlocked: next pass
             batch = self.store.row("batches", {"id": batch["id"]})
             if pre_rebase is not None:
                 with self.store.transaction():
@@ -8084,6 +8109,25 @@ class Controller:
                     )
             self._create_task(batch, TASK_PREPARE, batch["base"], [], now)
             self._note_reason(f"open batch {batch['id']} waits for a worker to prepare it")
+
+    def _critical_prepare(self) -> dict[str, Any] | None:
+        """The open preparation of a pre-rebased chain (the next head's, the queue's critical path, which
+        the workers boost: `repair_lean_budget`) that a worker holds the claim of, or that is current
+        and so about to be claimed (also while its ref is still being published, `_ref_publishing`);
+        None when there is none. Own-base preparations wait for it (`_prepare_open_batches`)."""
+        for claim in self._active_task_claims():
+            if claim["operation"] != f"task:{TASK_PREPARE}":
+                continue
+            task = self.store.row("tasks", {"id": claim["task_id"]})
+            if task is not None and task["state"] == TASK_OPEN and self._pre_rebased_prepare(task):
+                return task
+        for task in self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN, "kind": TASK_PREPARE}):
+            if not self._pre_rebased_prepare(task):
+                continue
+            batch = self.store.row("batches", {"id": task["batch_id"]})
+            if batch is not None and self._pre_rebased_prepare_current(task, batch):
+                return task
+        return None
 
     def _successor_rebase_held(self, head: dict[str, Any] | None) -> bool:
         """R1 (decision 153): whether the next batch, when behind `main`, gets no rebase onto `main` (and so
