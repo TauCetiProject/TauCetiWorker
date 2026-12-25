@@ -5973,6 +5973,29 @@ class NextHeadPreparationPriority(ControllerCase):
         second = self.controller.claim_task("w2", "admin-worker")
         self.assertEqual((second.batch_id, "pre_rebased" in second.extra), (self.later["id"], False))
 
+    def test_nothing_waits_in_its_place_while_its_ref_is_published(self):
+        self.own_base(self.later)
+        batch = self.controller.store.row("batches", {"id": self.successor["id"]})
+        tip = batch["pre_rebase_tip"]
+        self.controller._retain(self.controller.pre_rebased_ref(batch["id"], tip), tip)  # not pushed yet
+        self.controller._create_task(
+            batch, "prepare", batch["pre_rebase_onto"], [], self.clock(), pre_rebased=(tip, batch["tip"])
+        )
+        self.assertIsNone(self.controller.claim_task("w1", "admin-worker"), "no own-base preparation in its place")
+        self.controller._drain_outbox(self.clock())
+        first = self.controller.claim_task("w1", "admin-worker")
+        self.assertEqual((first.batch_id, "pre_rebased" in first.extra), (self.successor["id"], True))
+
+    def test_no_open_batchs_rebase_onto_main_is_offered_beside_it(self):
+        rebase = self.controller._create_task(self.later, "rebase_conflict", self.later["base"], [], self.clock())
+        self.next_heads()
+        first = self.controller.claim_task("w1", "admin-worker")
+        self.assertIn("pre_rebased", first.extra)
+        self.assertIsNone(self.controller.claim_task("w2", "admin-worker"))
+        self.controller.release_task(first.task_id, first.claim_token, "agent_failed", "failed")
+        second = self.controller.claim_task("w2", "admin-worker")
+        self.assertEqual((second.task_id, second.kind), (rebase, "rebase_conflict"))
+
     def own_base_tasks(self):
         return [
             t
@@ -5988,7 +6011,7 @@ class NextHeadPreparationPriority(ControllerCase):
         self.assertIn("pre_rebased", critical.extra)
         reasons = self.controller.tick()
         self.assertEqual(self.own_base_tasks(), [])
-        self.assertTrue(any(f"(task {critical.task_id}) is claimed" in reason for reason in reasons), reasons)
+        self.assertTrue(any(f"(task {critical.task_id}) is open" in reason for reason in reasons), reasons)
         self.controller.renew_task(critical.task_id, critical.claim_token)
         self.controller.release_task(critical.task_id, critical.claim_token, "agent_failed", "failed")
         self.controller.tick()
