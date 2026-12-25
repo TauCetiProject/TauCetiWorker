@@ -67,7 +67,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from tauceti_queue import chain as chain_tool
@@ -2905,6 +2905,7 @@ def resolve_conflicts(
                     )
                 return None
 
+            rest = None
             if stored is not None:
                 # An earlier run of a task of this batch (on any worker sharing the clone) accepted a
                 # resolution of this commit on this prefix; it goes through the same checks as a fresh one.
@@ -2912,18 +2913,22 @@ def resolve_conflicts(
             elif commit in reusable and (earlier := applicable_resolution(cfg.clone, task.batch_id, commit, prefix)):
                 # The pre-rebase's resolution of the same conflict: no need to wait for a helper.
                 rest = reuse_resolution("reused", earlier, git(cfg.clone, "rev-parse", f"{earlier}^").strip())
-            elif (earlier := applicable_resolution(cfg.clone, task.batch_id, commit, prefix)) is not None:
-                # Resolved by an earlier task of the batch on another prefix with the same inputs, such as a
-                # pre-rebase onto an earlier tip of the head. The lookahead skips such a member on `onto`
-                # (`repair_lookahead`), so there is no helper's resolution to wait for.
-                rest = reuse_resolution("reused", earlier, git(cfg.clone, "rev-parse", f"{earlier}^").strip())
             else:
-                rest = None
-                carried = transferable_resolution(cfg.clone, task.batch_id, commit, prefix)
-                if carried is not None:
-                    # The same conflict resolved by an earlier task of the batch on a prefix that has
-                    # changed since (the head's repair, ref-563): its change merges cleanly onto this one.
-                    rest = reuse_resolution("transferred", *carried)
+                # An earlier task's resolution of the same conflict carried over from a prefix that has
+                # changed since (the head's repair, ref-563), before waiting for a helper; never the
+                # lookahead's own (made on `onto`), which it reports below. One with the same inputs
+                # (`applicable_resolution`) first, as such.
+                onto_tree = chain_tool.tree_of(cfg.clone, task.onto)
+                earlier = applicable_resolution(cfg.clone, task.batch_id, commit, prefix, exclude_tree=onto_tree)
+                if earlier is not None:
+                    rest = reuse_resolution("reused", earlier, git(cfg.clone, "rev-parse", f"{earlier}^").strip())
+                for carried in (
+                    ()
+                    if rest is not None
+                    else transferable_resolutions(cfg.clone, task.batch_id, commit, prefix, exclude_tree=onto_tree)
+                ):
+                    if (rest := reuse_resolution("transferred", *carried)) is not None:
+                        break
                 if rest is None:
                     if lookahead is not None:
                         lookahead.wait(commit)
@@ -2931,6 +2936,14 @@ def resolve_conflicts(
                     if ahead is not None:
                         # Resolved on `onto` alone by the lookahead: its change merged onto this prefix.
                         rest = reuse_resolution("lookahead", ahead, task.onto)
+                    else:
+                        # Resolved by an earlier task of the batch on another prefix with the same inputs,
+                        # such as a pre-rebase onto an earlier tip of the head.
+                        earlier = applicable_resolution(cfg.clone, task.batch_id, commit, prefix)
+                        if earlier is not None:
+                            rest = reuse_resolution(
+                                "reused", earlier, git(cfg.clone, "rev-parse", f"{earlier}^").strip()
+                            )
             if rest is not None:
                 result = rest
                 continue
@@ -3287,16 +3300,24 @@ def changed_paths(clone: Path, old: str, new: str) -> dict[str, str]:
     return dict(zip(listing[1::2], listing[0::2], strict=False))
 
 
-def applicable_resolution(clone: Path, batch_id: str, commit: str, prefix: str) -> str | None:
+def applicable_resolution(
+    clone: Path, batch_id: str, commit: str, prefix: str, *, exclude_tree: str | None = None
+) -> str | None:
     """A stored resolution of ``commit`` by any task of batch ``batch_id``, on any prefix, of the conflict
     ``commit`` has on ``prefix``, or None. The key's commit fixes the conflicting change and its parent.
     The prefix it was made on is the same as ``prefix`` in the conflicting paths and in every path the
     resolution changes, and cherry-picking ``commit`` onto either conflicts in the same paths and
     otherwise differs only as the two prefixes do (no change of ``commit`` lands elsewhere, as after a
-    directory rename), so the conflict it resolved is this one."""
-    stored = git(
-        clone, "for-each-ref", "--format=%(objectname)", f"{RESOLUTION_PREFIX}/{batch_id}/{commit}-*", check=False
-    ).split()
+    directory rename), so the conflict it resolved is this one. None made on a prefix with
+    ``exclude_tree`` is considered."""
+    listing = git(
+        clone,
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        f"{RESOLUTION_PREFIX}/{batch_id}/{commit}-*",
+        check=False,
+    ).splitlines()
+    stored = [line.split(" ", 1)[0] for line in listing if not (exclude_tree and line.endswith(f"-{exclude_tree}"))]
     if not stored:
         return None
     here = chain_tool.merge_trees(clone, prefix, commit, merge_base=f"{commit}^")
@@ -3317,39 +3338,70 @@ def applicable_resolution(clone: Path, batch_id: str, commit: str, prefix: str) 
     return None
 
 
-def transferable_resolution(clone: Path, batch_id: str, commit: str, prefix: str) -> tuple[str, str] | None:
-    """A stored resolution of ``commit`` by any task of batch ``batch_id`` that carries over to the clean
-    ``prefix`` although that prefix differs from the one it was made on where `applicable_resolution`
-    looks, as ``(resolution, made_on)``; None otherwise. Cherry-picking ``commit`` onto either prefix
-    conflicts in the same paths, the resolution's change (from its own prefix) merges onto ``prefix``
-    without a conflict, and outside the conflicting paths the merged tree differs from the cherry-pick
-    onto ``prefix`` only where the resolution itself changed the cherry-pick onto its own prefix (so
-    no change of ``commit`` lands elsewhere, as after a directory rename). The caller commits it again
-    and checks it as a fresh resolution (``repair.recommit_resolution`` with ``made_on``)."""
-    stored = git(
-        clone, "for-each-ref", "--format=%(objectname)", f"{RESOLUTION_PREFIX}/{batch_id}/{commit}-*", check=False
-    ).split()
+def transferable_resolutions(
+    clone: Path, batch_id: str, commit: str, prefix: str, *, exclude_tree: str | None = None
+) -> Iterator[tuple[str, str]]:
+    """The stored resolutions of ``commit`` by any task of batch ``batch_id`` that carry over to the
+    clean ``prefix`` although it differs from the prefix each was made on where `applicable_resolution`
+    looks, as ``(resolution, made_on)``; none made on a prefix with ``exclude_tree`` (the lookahead's
+    own, on ``onto``). For each:
+
+    - cherry-picking ``commit`` onto either prefix conflicts in the same paths, each present on both
+      prefixes or on neither (so not a modify/delete conflict on one side only);
+    - the prefix's changes since ``made_on`` merge cleanly with that cherry-pick onto ``made_on``,
+      conflict markers included: they touch no hunk ``commit`` changes, resolved or not, so a
+      resolution that kept ``made_on``'s side somewhere still sees the same side there;
+    - the resolution's change (from ``made_on``) merges onto ``prefix`` without a conflict;
+    - outside the conflicting paths the merged tree differs from the cherry-pick onto ``prefix`` only
+      where the resolution changed its own cherry-pick (no change of ``commit`` lands elsewhere, as
+      after a directory rename).
+
+    The caller commits it again and checks it as a fresh resolution (``repair.recommit_resolution``
+    with ``made_on``). Any git error passes the entry over."""
+    listing = git(
+        clone,
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        f"{RESOLUTION_PREFIX}/{batch_id}/{commit}-*",
+        check=False,
+    ).splitlines()
+    stored = [line.split(" ", 1)[0] for line in listing if not (exclude_tree and line.endswith(f"-{exclude_tree}"))]
     if not stored:
-        return None
-    here = chain_tool.merge_trees(clone, prefix, commit, merge_base=f"{commit}^")
+        return
+    try:
+        here = chain_tool.merge_trees(clone, prefix, commit, merge_base=f"{commit}^")
+    except chain_tool.ChainError:
+        return
     conflicting = set(here.conflict_paths)
     if not conflicting:
-        return None
+        return
+
+    def present(rev: str) -> set[str]:
+        return set(git(clone, "ls-tree", "-z", "--name-only", rev, "--", *sorted(conflicting)).split("\0")) - {""}
+
+    def changed(old: str, new: str) -> set[str]:
+        return set(git(clone, "diff", "--name-only", "--no-renames", "-z", old, new).split("\0")) - {""}
+
     for sha in stored:
-        made_on = git(clone, "rev-parse", "--verify", "--quiet", f"{sha}^", check=False).strip()
-        if not made_on:
+        try:
+            made_on = git(clone, "rev-parse", "--verify", "--quiet", f"{sha}^").strip()
+            there = chain_tool.merge_trees(clone, made_on, commit, merge_base=f"{commit}^")
+            if set(there.conflict_paths) != conflicting or present(made_on) != present(prefix):
+                continue
+            picked = chain_tool.commit_tree(
+                clone, there.tree, made_on, "the cherry-pick, with its conflicts", ("tauceti-queue", "queue@invalid")
+            )
+            if not chain_tool.merge_trees(clone, prefix, picked, merge_base=made_on).clean:
+                continue
+            carried = chain_tool.merge_trees(clone, prefix, sha, merge_base=made_on)
+            if not carried.clean:
+                continue
+            own = changed(there.tree, sha) - conflicting
+            if changed(here.tree, carried.tree) - conflicting - own:
+                continue
+        except Exception:  # noqa: BLE001 - an entry that cannot be judged is not carried over
             continue
-        there = chain_tool.merge_trees(clone, made_on, commit, merge_base=f"{commit}^")
-        if set(there.conflict_paths) != conflicting:
-            continue
-        carried = chain_tool.merge_trees(clone, prefix, sha, merge_base=made_on)
-        if not carried.clean:
-            continue
-        own = changed_paths(clone, there.tree, sha).keys() - conflicting
-        if changed_paths(clone, here.tree, carried.tree).keys() - conflicting - own:
-            continue
-        return sha, made_on
-    return None
+        yield sha, made_on
 
 
 def store_resolution(clone: Path, batch_id: str, commit: str, prefix: str, resolved: str) -> None:

@@ -892,7 +892,7 @@ class ApplicableResolution(unittest.TestCase):
 
 
 class TransferableResolution(unittest.TestCase):
-    """``transferable_resolution`` carries a stored resolution of the same conflict onto a prefix that
+    """``transferable_resolutions`` carries a stored resolution of the same conflict onto a prefix that
     has changed since, when its change merges there cleanly and lands nowhere else (ref-563: pre-rebase
     2876 resolved 92 conflicts again that 2872 had resolved hours earlier; 91 of those resolutions
     merged cleanly onto 2876's prefixes)."""
@@ -942,7 +942,7 @@ class TransferableResolution(unittest.TestCase):
         return commit(self.repo, message, files)
 
     def carried(self, prefix: str):
-        return repair_task.transferable_resolution(self.repo, "7", self.member, prefix)
+        return next(repair_task.transferable_resolutions(self.repo, "7", self.member, prefix), None)
 
     def test_a_change_elsewhere_in_the_conflicting_file_carries_over(self):
         later = self.prefix(
@@ -981,11 +981,64 @@ class TransferableResolution(unittest.TestCase):
         )
         self.assertIsNone(self.carried(renamed))
 
+    def worker_resolution(self, made_on: str, files: dict[str, str], remove: tuple[str, ...] = ()) -> str:
+        """A resolution of the member on ``made_on``, made as the worker makes one, stored for batch 7."""
+        sh(self.repo, "checkout", "--quiet", "--detach", made_on)
+        for path in remove:
+            sh(self.repo, "rm", "--quiet", path)
+        draft = commit(self.repo, "draft", files)
+        original = chain_tool.read_commit(self.repo, self.member)
+        sha = chain_tool.commit_tree(
+            self.repo,
+            chain_tool.tree_of(self.repo, draft),
+            made_on,
+            original.message.rstrip() + "\n\nResolved.\n",
+            (original.author_name, original.author_email),
+            author_date=original.author_date,
+            committer_date=original.author_date,
+        )
+        sh(
+            self.repo,
+            "update-ref",
+            repair_task.resolution_ref("7", self.member, chain_tool.tree_of(self.repo, made_on)),
+            sha,
+        )
+        return sha
+
+    def test_a_resolution_that_kept_the_old_side_does_not_follow_a_change_there(self):
+        """The stored resolution kept ``made_on``'s line 2 (main already had the member's change); the
+        new prefix changed line 2 again, so carrying the entry over would silently keep the new line and
+        drop the member's change."""
+        sh(
+            self.repo,
+            "update-ref",
+            "-d",
+            repair_task.resolution_ref("7", self.member, chain_tool.tree_of(self.repo, self.made_on)),
+        )
+        made_on = self.prefix("main has line 2 its own way", {"X.lean": self.text({2: "line 2, main\n"})})
+        self.worker_resolution(made_on, {"X.lean": self.text({2: "line 2, main\n"})})
+        later = self.prefix("main changes line 2 again", {"X.lean": self.text({2: "line 2, main twice\n"})})
+        self.assertIsNone(self.carried(later))
+
+    def test_a_deletion_on_one_prefix_only_does_not(self):
+        """The member edits X.lean; the stored resolution's prefix deleted it (a modify/delete conflict,
+        resolved by keeping it deleted); the new prefix kept and edited it instead."""
+        sh(
+            self.repo,
+            "update-ref",
+            "-d",
+            repair_task.resolution_ref("7", self.member, chain_tool.tree_of(self.repo, self.made_on)),
+        )
+        made_on = self.prefix("main deletes X.lean", {}, remove=("X.lean",))
+        self.worker_resolution(made_on, {"old/new": "n\n"})
+        later = self.prefix("main edits X.lean", {"X.lean": self.text({2: "line 2, main\n"})})
+        self.assertIsNone(self.carried(later))
+
     def test_another_batchs_entry_does_not(self):
         later = self.prefix(
             "main changes lines 2 and 9", {"X.lean": self.text({2: "line 2, main\n", 9: "line 9, main\n"})}
         )
-        self.assertIsNone(repair_task.transferable_resolution(self.repo, "8", self.member, later))
+        self.assertIsNone(next(repair_task.transferable_resolutions(self.repo, "8", self.member, later), None))
 
 
 class AbsorbedMembers(unittest.TestCase):
@@ -2413,7 +2466,7 @@ class RebaseArtifacts(Fixture):
 
     def test_a_later_task_carries_over_a_resolution_the_strict_rule_refuses(self):
         """Ref-563: a stored resolution of the same conflict whose change merges cleanly onto the new
-        prefix is carried over (`transferable_resolution`) and checked, without waiting for a helper or
+        prefix is carried over (`transferable_resolutions`) and checked, without waiting for a helper or
         running the agent; one that does not carry over goes to the agent and is kept."""
         cfg = self.config()
         clone = self.content.clone
