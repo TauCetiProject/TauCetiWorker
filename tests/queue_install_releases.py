@@ -695,9 +695,9 @@ class Releases(unittest.TestCase):
         log = self.run_script("install.sh", "--safepoint-timeout", "soon", expect=1)
         self.assertIn("--safepoint-timeout takes a number of seconds", log)
 
-    def test_repair_workers_run_in_the_low_priority_slice(self):
-        """Every repair unit the installer writes runs niced, at the lowest best-effort IO priority and in tauceti-repair.slice, below
-        the fleet's VMs; the slice is installed as it is, naming no release."""
+    def test_repair_workers_run_in_the_repair_slice(self):
+        """Every repair unit the installer writes runs niced, at the lowest best-effort IO priority and in tauceti-repair.slice, whose
+        CPU weight is above the fleet slice's (ref-563); the slice is installed as it is, naming no release."""
         self.run_script("install-repair.sh", "--wait", "10")
         self.run_script("install-repair.sh", "--instance", "2", "--wait", "10")
         for unit in ("tauceti-queue-repair.service", "tauceti-queue-repair@2.service"):

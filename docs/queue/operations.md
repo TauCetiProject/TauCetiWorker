@@ -569,7 +569,9 @@ included, and the background publisher's transient unit is started in the same s
 settings. The slice weight is what counts against the VMs: the cgroup CPU controller shares a busy
 host between sibling slices by weight, so a reniced process in `app.slice` competes as `app.slice`
 does, and the VMs' own weights (staging 10000, infra 1000) rank them only inside the fleet slice.
-At 1000 against 100 the repairs get about ten elevenths of a contended host and the VMs the rest;
+At 1000 against 100 the repairs get about ten elevenths of `tauceti.slice`'s CPU when both want
+more than it has, and the VMs the rest (the small queue-control and pr-status VMs share that
+eleventh by their weights, far below staging's);
 the weights are work-conserving, so neither side ever stops. The head batch's prepare is the
 queue's critical path and staging has hours of slack behind it, so the prepare comes first
 (decisions/ref-563). Until 25 Dec 2026 the slice ran at `CPUWeight=10`, about a tenth of the VMs.
