@@ -2859,10 +2859,20 @@ def resolve_conflicts(
             paths = list(conflict.conflict_paths)
             stored = stored_resolution(cfg.clone, task.batch_id, commit, prefix)
 
-            def reuse_resolution(how: str, sha: str, made_on: str | None) -> chain_tool.ChainResult | None:
+            def reuse_resolution(
+                how: str,
+                sha: str,
+                made_on: str | None,
+                *,
+                prefix: str = prefix,
+                commit: str = commit,
+                source_pr: str = source_pr,
+                paths: list[str] = paths,
+                accept=accept,
+            ) -> chain_tool.ChainResult | None:
                 """The rest of the chain after the earlier resolution ``sha`` (made on ``made_on``, or on
-                this prefix's tree when None), committed again on this prefix and accepted as a fresh one
-                would be; None, with the entry dealt with, when it is not."""
+                this prefix's tree when None), committed again on this conflict's prefix and accepted as a
+                fresh one would be; None, with the entry dealt with, when it is not."""
                 recommitted = repair.recommit_resolution(
                     cfg.clone, sha, prefix, commit, paths, task.large_refactor_heads, made_on=made_on
                 )

@@ -909,7 +909,9 @@ class TransferableResolution(unittest.TestCase):
         self.member = commit(self.repo, "member", {"X.lean": self.text({2: "line 2, member\n"}), "old/new": "n\n"})
         self.made_on = self.prefix("main changes line 2", {"X.lean": self.text({2: "line 2, main\n"})})
         # Made as the worker commits a resolution (`repair.recommit_resolution` reuses only those).
-        draft = commit(self.repo, "resolution", {"X.lean": self.text({2: "line 2, main and member\n"}), "old/new": "n\n"})
+        draft = commit(
+            self.repo, "resolution", {"X.lean": self.text({2: "line 2, main and member\n"}), "old/new": "n\n"}
+        )
         original = chain_tool.read_commit(self.repo, self.member)
         self.resolved = chain_tool.commit_tree(
             self.repo,
@@ -943,10 +945,14 @@ class TransferableResolution(unittest.TestCase):
         return repair_task.transferable_resolution(self.repo, "7", self.member, prefix)
 
     def test_a_change_elsewhere_in_the_conflicting_file_carries_over(self):
-        later = self.prefix("main changes lines 2 and 9", {"X.lean": self.text({2: "line 2, main\n", 9: "line 9, main\n"})})
+        later = self.prefix(
+            "main changes lines 2 and 9", {"X.lean": self.text({2: "line 2, main\n", 9: "line 9, main\n"})}
+        )
         self.assertIsNone(repair_task.applicable_resolution(self.repo, "7", self.member, later), "not the same inputs")
         self.assertEqual(self.carried(later), (self.resolved, self.made_on))
-        recommitted = repair.recommit_resolution(self.repo, self.resolved, later, self.member, ["X.lean"], made_on=self.made_on)
+        recommitted = repair.recommit_resolution(
+            self.repo, self.resolved, later, self.member, ["X.lean"], made_on=self.made_on
+        )
         self.assertIsNotNone(recommitted)
         tip, report = recommitted
         self.assertEqual(
@@ -976,7 +982,9 @@ class TransferableResolution(unittest.TestCase):
         self.assertIsNone(self.carried(renamed))
 
     def test_another_batchs_entry_does_not(self):
-        later = self.prefix("main changes lines 2 and 9", {"X.lean": self.text({2: "line 2, main\n", 9: "line 9, main\n"})})
+        later = self.prefix(
+            "main changes lines 2 and 9", {"X.lean": self.text({2: "line 2, main\n", 9: "line 9, main\n"})}
+        )
         self.assertIsNone(repair_task.transferable_resolution(self.repo, "8", self.member, later))
 
 
