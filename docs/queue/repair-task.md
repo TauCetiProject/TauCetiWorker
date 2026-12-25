@@ -1459,7 +1459,13 @@ linters and report times; `TAUCETI_LINT_PROFILE=1` additionally profiles each li
 The whole-library lint runs as two driver shards (`LINT_SHARDS=2`, `repair_audit.LINT_SHARDS`), each
 linting every second declaration with the same verdicts; on chungus2 that took the linters phase
 from 514 s to 234 s for about 2 GB more PSS. With `TAUCETI_QUEUE_SANDBOX=0` it stays one process,
-since nothing outside bwrap's PID namespace would collect the shards after a timeout. These timing observations never authorize a pass.
+since nothing outside bwrap's PID namespace would collect the shards after a timeout. Each shard
+runs `lint-env.sh`'s default 16 threads, except in the critical prepare (the next head's pre-rebased
+chain, `repair_task.pre_rebased`), whose whole-library lint and its docscan get
+`LEAN_NUM_THREADS=32` (`repair_audit.CRITICAL_LINT_THREADS`; the record's `lint_threads`), also
+through the agent's build helper. The heavy-check lock below runs one such lint on the host at a
+time, so its two shards take 64 of tauchonki2's 96 cores; a third shard would add about 35 GB
+(ref-563, section 5). The changed-only lint keeps the default. These timing observations never authorize a pass.
 
 The checks' memory-heavy part (the audit and the lints together, then the whole-library lint) runs
 under a host-wide flock, so only one repair worker on a host runs it at a time (decision 219, option

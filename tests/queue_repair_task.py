@@ -7444,6 +7444,15 @@ class WorkerAudits(Fixture):
                 ):
                     self.assertEqual(repair_audit.helper_checks(worktree), 0)
                 self.assertIs(check.call_args.kwargs["priority"], priority)
+                self.assertIs(check.call_args.kwargs["critical"], False)
+        repair_audit.write_settings(worktree, base=self.content.base, tools_root=self.root / "tools", critical=True)
+        passed = {"status": "passed", "diagnostics": []}
+        with (
+            patch.object(repair_audit, "check", return_value=passed) as check,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            repair_audit.helper_checks(worktree)
+        self.assertIs(check.call_args.kwargs["critical"], True, "the critical prepare's wider lint")
 
     def test_a_claim_lost_during_the_checks_stops_them(self):
         """A task whose claim is lost (superseded) while its checks run stops them and gives the lock
@@ -7689,6 +7698,36 @@ class WorkerAudits(Fixture):
             )
         self.assertTrue(lint_envs)
         self.assertEqual({e["LINT_SHARDS"] for e in lint_envs}, {"1"})
+
+    def test_the_critical_prepares_whole_library_lint_runs_wider_shards(self):
+        # Ref-563: two shards of CRITICAL_LINT_THREADS for the next head's prepare, lint-env.sh's 16 otherwise.
+        cfg = self.config()
+        original = repair_audit._sandboxed
+        for critical in (True, False):
+            with self.subTest(critical=critical):
+                lint_envs = []
+
+                def run(argv, worktree, env, extra, *args, **kwargs):
+                    if str(argv[-1]).endswith("/lint-env.sh"):
+                        lint_envs.append(dict(extra))
+                    return original(argv, worktree, env, extra, *args, **kwargs)
+
+                with patch.object(repair_audit, "_sandboxed", run):
+                    record = repair_audit.check(
+                        self.content.clone,
+                        repair.lake_env(cfg.root),
+                        base=self.content.base,
+                        tools_root=cfg.root / "tools",
+                        logdir=cfg.root / f"logs-{critical}",
+                        critical=critical,
+                    )
+                full = [e for e in lint_envs if not e.get("LINT_ONLY_MODULES")]
+                changed = [e for e in lint_envs if e.get("LINT_ONLY_MODULES")]
+                self.assertTrue(full, lint_envs)
+                expected = {str(repair_audit.CRITICAL_LINT_THREADS)} if critical else {None}
+                self.assertEqual({e.get("LEAN_NUM_THREADS") for e in full}, expected)
+                self.assertEqual({e.get("LEAN_NUM_THREADS") for e in changed} - {None}, set(), "changed-only: default")
+                self.assertEqual(record.get("lint_threads"), repair_audit.CRITICAL_LINT_THREADS if critical else None)
 
     def test_concurrent_checks_join_and_collect_both_failures(self):
         cfg = self.config()
@@ -9324,14 +9363,14 @@ class StreamAudits(WorkerAudits):
             ["1 TauCeti.One TauCeti.Three TauCeti.Two", "0 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two"],
         )
 
-    def streamed_check_priority(self, kind: str) -> list:
+    def streamed_check_priority(self, kind: str, *, key: str = "priority") -> list:
         self.service.tasks[1]["kind"] = kind
         self.service.tasks[1]["extra"]["policy_commit"] = self.content.base
         check = repair_audit.check
         seen = []
 
         def record(*args, **kwargs):
-            seen.append(kwargs.get("priority"))
+            seen.append(kwargs.get(key))
             return check(*args, **kwargs)
 
         cfg = self.config()
@@ -9347,6 +9386,22 @@ class StreamAudits(WorkerAudits):
 
     def test_an_own_base_preparations_streamed_checks_wait_without_priority(self):
         self.assertEqual(self.streamed_check_priority("prepare"), [False])
+
+    def test_a_head_repair_lints_at_the_default_width(self):
+        self.assertEqual(set(self.streamed_check_priority("repair", key="critical")), {False})
+
+    def test_an_own_base_preparation_lints_at_the_default_width(self):
+        self.assertEqual(self.streamed_check_priority("prepare", key="critical"), [False])
+
+    def test_the_critical_prepare_lints_wider(self):
+        """Ref-563: the next head's pre-rebased preparation runs its whole-library lint wider."""
+        self.service.tasks[1]["extra"]["pre_rebased"] = {
+            "source": self.content.tip,
+            "batch_base": self.content.base,
+            "head_batch_id": 6,
+            "head_base": self.content.base,
+        }
+        self.assertEqual(self.streamed_check_priority("prepare", key="critical"), [True])
 
     # The scenarios of the parent class assume a failing streaming build.
     test_prepare_runs_final_audits_and_reports_observed_duplicates = None

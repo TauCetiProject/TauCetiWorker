@@ -124,6 +124,11 @@ NOLINT_RATCHET_PAIR = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_]*) (\S.*)$")
 # own process group, and without bwrap's --unshare-pid --die-with-parent nothing would collect the
 # shards when ``_sandboxed`` kills its own group on a timeout.
 LINT_SHARDS = "2"
+# Threads per shard of the whole-library lint of the critical prepare (the next head's pre-rebased
+# chain, ``repair_task.pre_rebased``), the queue's critical path: lint-env.sh's default is 16. The
+# heavy-check lock runs one such lint on the host at a time, so two shards of 32 take 64 of tauchonki2's
+# 96 cores; a third shard would add about 35 GB more (ref-563, section 5). Other tasks keep the default.
+CRITICAL_LINT_THREADS = 32
 # ``lint-env.sh --prepare DIR`` (TauCetiTools #377) writes the module lists, docstring-scan source,
 # nonce and marker that fix its drivers' scope to DIR and makes them read-only; a run given DIR in
 # LINT_ENV_INPUTS reads them from there instead of generating them under the candidate-writable
@@ -201,6 +206,7 @@ def write_settings(
     policy_commit: str | None = None,
     priority: bool = False,
     full: bool = True,
+    critical: bool = False,
 ) -> Path:
     """``.tauceti-repair/audit.json``: the base the lint scope is taken against, where the TauCetiTools
     checkouts live and the Lake command, for ``.tauceti-repair/build``; and the ``policy_commit``
@@ -209,7 +215,9 @@ def write_settings(
     and ``priority``, the task's for the heavy-check lock (`heavy_lock`). The agent can edit the file, so
     at worst it moves its own checks ahead in the lock's queue: the lock still runs one at a time.
     ``full`` false (a ``prepare`` task) makes the helper's checks leave the audit's whole-library steps to
-    CI, as the worker's own do (`check`)."""
+    CI, as the worker's own do (`check`). ``critical`` (the critical prepare) gives the helper's
+    whole-library lint ``CRITICAL_LINT_THREADS``, as the worker's own (`check`); an agent that sets it
+    only gets that fixed width, under the same lock."""
     path = worktree / repair_tools.TOOLS_DIR / SETTINGS_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     settings = {"base": base, "tools_root": str(tools_root), "lake": list(lake)}
@@ -221,6 +229,8 @@ def write_settings(
         settings["priority"] = True
     if not full:
         settings["full"] = False
+    if critical:
+        settings["critical"] = True
     path.write_text(json.dumps(settings))
     return path
 
@@ -1277,6 +1287,7 @@ def check(
     cancel=None,
     priority: bool = False,
     full: bool = True,
+    critical: bool = False,
 ) -> dict:
     """Staging's checks over the environment already built in ``worktree``, all at once; the caller
     holds the build lock. These are the audit driver (import, duplicates, axioms), the module-system
@@ -1297,7 +1308,9 @@ def check(
     (``reason``). ``cancel``, an event, ends a wait for the host-wide heavy-check lock (`heavy_lock`),
     or stops the running checks, with ``unavailable`` and ``cancelled`` set: the task is stopped or its
     claim lost, so nobody reads their result. ``priority`` is `heavy_lock`'s: without it the check
-    releases the lock to a waiting priority task before the whole-library lint, then waits for it again."""
+    releases the lock to a waiting priority task before the whole-library lint, then waits for it again.
+    ``critical`` (the critical prepare, ``repair_task.pre_rebased``) runs the whole-library lint's shards
+    at ``CRITICAL_LINT_THREADS`` threads each."""
     verifier_root = tools_root / VERIFIER_DIR
     verifier_root.mkdir(parents=True, exist_ok=True)
     verifier = Path(tempfile.mkdtemp(prefix="check-", dir=verifier_root))
@@ -1314,6 +1327,7 @@ def check(
             cancel=cancel,
             priority=priority,
             full=full,
+            critical=critical,
         )
     finally:
         remove_tree(verifier)
@@ -1332,6 +1346,7 @@ def _check(
     cancel=None,
     priority: bool = False,
     full: bool = True,
+    critical: bool = False,
 ) -> dict:
     """`check`, with ``verifier`` the host-only directory for this check's scripts and scope files."""
     started = time.monotonic()
@@ -1440,11 +1455,16 @@ def _check(
         "LINT_SHARDS": "1" if repair_sandbox.disabled() else LINT_SHARDS,
         "TAUCETI_LINT_PROFILE": env.get("TAUCETI_LINT_PROFILE", "0"),
         **({"LINT_ENV_INPUTS": full_inputs} if full_inputs is not None else {}),
+        # lint-env.sh's threads per shard (its default 16); also the docscan's, which runs the same script.
+        **({"LEAN_NUM_THREADS": str(CRITICAL_LINT_THREADS)} if critical else {}),
     }
+    if critical:
+        record["lint_threads"] = CRITICAL_LINT_THREADS
     lint_env = full_lint_env
     if scope_file is not None:
         lint_env = {**full_lint_env, "LINT_ONLY_MODULES": scope_file, "LINT_CHANGED_ONLY": "1"}
         lint_env.pop("LINT_ENV_INPUTS", None)
+        lint_env.pop("LEAN_NUM_THREADS", None)  # the changed-only lint keeps lint-env.sh's default
         if changed_inputs is not None:
             lint_env["LINT_ENV_INPUTS"] = changed_inputs
     # (record key, finding kind, argv, sandbox environment, log, build outputs read-only).
@@ -2019,6 +2039,7 @@ def verify(
     cancel=None,
     priority: bool = False,
     full: bool = True,
+    critical: bool = False,
 ) -> dict:
     """The worker's verification: hold the build lock, run the whole-library ``lake build --iofail`` in
     the sandbox and, when it is green and ``audits``, ``check``. ``ok`` is false when the build failed or a
@@ -2030,8 +2051,8 @@ def verify(
     ``ok`` false, those findings as ``diagnostics`` and ``stopped`` set to ``early_lint``, so the caller
     can hand them to the agent at once; when ``cancel`` was set meanwhile it stops with ``stopped`` set to
     ``cancelled``. Otherwise ``check`` runs exactly as without it. ``priority`` (a task on the queue's
-    critical path, ``repair_task.heavy_check_priority``) goes to both: see `heavy_lock`. ``full`` is
-    `check`'s."""
+    critical path, ``repair_task.heavy_check_priority``) goes to both: see `heavy_lock`. ``full`` and
+    ``critical`` are `check`'s."""
     started = time.monotonic()
     record: dict = {"ok": True, "diagnostics": []}
     lock = lock or worktree / repair_tools.TOOLS_DIR / repair_tools.LOCK_DIR
@@ -2093,6 +2114,7 @@ def verify(
                     cancel=cancel,
                     priority=priority,
                     full=full,
+                    critical=critical,
                 )
                 record["checks"] = {k: v for k, v in checks.items() if k != "diagnostics"}
                 record["diagnostics"] = checks["diagnostics"]
@@ -2136,6 +2158,7 @@ def helper_checks(root: Path) -> int:
         lake=tuple(settings.get("lake") or ("lake",)),
         priority=settings.get("priority") is True,
         full=settings.get("full") is not False,
+        critical=settings.get("critical") is True,
     )
     if result["status"] == "unavailable":
         print(f"audits: could not run ({result['reason']})", flush=True)

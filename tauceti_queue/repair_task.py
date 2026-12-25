@@ -3796,6 +3796,7 @@ def _run_task(
                 policy_commit=task.extra.get("policy_commit"),
                 priority=heavy_check_priority(task),
                 full=whole_library_checks(task),
+                critical=pre_rebased(task) is not None,
             )
         # Decision 395 B: green whole-library builds feed the module-time history, and a prepare judges its
         # members' new and changed modules after a green build, measuring the suspects alone. Only where the
@@ -3854,6 +3855,7 @@ def _run_task(
                     timeout=cfg.build_timeout,
                     priority=heavy_check_priority(task),
                     full=whole_library_checks(task),
+                    critical=pre_rebased(task) is not None,
                 )
                 if cfg.worker_audits
                 else None,
@@ -4356,6 +4358,7 @@ def _run_task(
                     cancel=cancel,
                     priority=heavy_check_priority(task),
                     full=whole_library_checks(task),
+                    critical=pre_rebased(task) is not None,
                 )
                 if cancel.is_set():
                     # Stopped or the claim lost, perhaps while waiting for the host's heavy-check lock.
