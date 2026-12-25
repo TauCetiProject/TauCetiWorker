@@ -29,18 +29,24 @@ run narrower, so the host's total stays within the same budget:
   lease says ``widen``, so the others' new builds narrow as beside a boost. The watch (below) raises
   the limit when a boost could start now and the others' reservations leave room; a boost granted
   narrower gets the same pool and widens too. Before that
-  nothing is boosted, so tight memory only keeps it at the cap. A task that fell back never widens
-  again (the prepares of 21 Dec 2026, ref-498: the boost started on few builds and a refused one
-  stayed at 16 for its whole 46 to 94 min stream build).
-- Memory is watched. A boost starts only with ``BOOST_MIN_AVAILABLE`` of host memory available, as
-  much left below the cgroups' ``memory.high`` and ``memory.max``, and the cgroups' memory pressure
-  low. While the critical prepare holds a lease, a thread samples memory every ``WATCH_SECONDS``:
+  nothing is boosted, so tight memory only keeps it at the cap (the prepares of 21 Dec 2026,
+  ref-498: the boost started on few builds and a refused one stayed at 16 for its whole 46 to 94 min
+  stream build).
+- Memory is watched. A boost to ``jobs`` starts only with ``boost_memory(jobs)`` of host memory
+  available (``BOOST_MEMORY_PER_JOB`` for each job above the cap, at least ``BOOST_MIN_AVAILABLE``),
+  as much left below the cgroups' ``memory.high`` and ``memory.max``, and the cgroups' memory
+  pressure low; with less, it is as wide as the memory there is pays for (`boost_jobs`). While the critical prepare holds a lease, a thread samples memory every ``WATCH_SECONDS``:
   when memory is tight (below ``FALLBACK_MIN_AVAILABLE`` available or left below a cgroup limit,
   pressure at ``FALLBACK_SPIKE_PRESSURE``, or at ``FALLBACK_PRESSURE`` in ``FALLBACK_SAMPLES`` samples
   in a row; oomd kills at 80% pressure for 30 s) or the setting is turned off, the running boosted
   build falls back to the per-build cap at once, through its slot limit (below), and tight memory
   writes ``fallback.json``, which keeps the critical prepare's later builds at the per-build cap
   until ``FALLBACK_SECONDS`` after the last sample its watch saw at ``FALLBACK_PRESSURE`` or tight.
+  The task that fell back may widen again once its watch has seen ``FALLBACK_SECONDS`` of calm
+  samples (readable, none tight or at ``FALLBACK_PRESSURE``) and no fallback record is in force; it
+  then boosts and falls back as before. Until 25 Dec 2026 a fallback held the task at the cap to its
+  end: prepares 2849 and 2858 (ref-563) built at 16 for their whole stream builds after one tight
+  sample while the previous head's staging guest ran.
 - A boosted build's own Lean processes stay as today's: each gets the per-build cap as its thread
   count, and the compiler wrapper (``scripts/tauceti-lean``) holds one of the lease's slot files'
   flocks while Lean runs, taking only slots below the number in the slot directory's ``limit``. Lake
@@ -80,10 +86,15 @@ GIB = 1 << 30
 # runs three (repair, repair@2, repair@3).
 OTHER_WORKERS = 2
 MIN_SHARE = 4
-# A boost starts only with this much host memory available (about 1 GB a Lean job: the 16 extra jobs
-# of a 32-job build, and as much again of headroom), and the highest "full" memory pressure of this
-# worker's cgroups (its unit, the repair slice and their ancestors) below this over the last minute.
+# A boost to ``jobs`` starts only with ``boost_memory(jobs)`` of host memory available, and as much left
+# below the cgroups' limits: ``BOOST_MEMORY_PER_JOB`` for each job above the per-build cap (about 1 GB
+# a Lean job and half as much again of headroom; 72 GiB for a 64-job boost over 16), never less than
+# ``BOOST_MIN_AVAILABLE`` (today's 32 GiB for a 32-job boost). Without the scaling a 64-job boost
+# could start on 32 GiB and rely on the 8 GiB fallback (ref-563). The highest "full" memory pressure
+# of this worker's cgroups (its unit, the repair slice and their ancestors) must be below
+# ``BOOST_MAX_PRESSURE`` over the last minute.
 BOOST_MIN_AVAILABLE = 32 * GIB
+BOOST_MEMORY_PER_JOB = 3 * GIB // 2
 BOOST_MAX_PRESSURE = 10.0
 # Memory is tight below this much available, at ``FALLBACK_SPIKE_PRESSURE`` "full" pressure over 10 s in
 # any of the cgroups, or at ``FALLBACK_PRESSURE`` in ``FALLBACK_SAMPLES`` samples in a row (20 s after
@@ -200,9 +211,15 @@ def memory_sample(proc: Path = Path("/proc"), cgroup_root: Path = Path("/sys/fs/
     return sample
 
 
+def boost_memory(jobs: int, base: int) -> int:
+    """The memory a boost to ``jobs`` over the per-build cap ``base`` needs available to start."""
+    return max(BOOST_MIN_AVAILABLE, BOOST_MEMORY_PER_JOB * max(0, jobs - base))
+
+
 def boost_allowed(sample: dict) -> bool:
-    """Enough memory to start a boosted build; False when a figure is missing. No cgroup limit
-    (``headroom`` None) is no constraint."""
+    """Enough memory to start the narrowest boosted build (``BOOST_MIN_AVAILABLE``); False when a
+    figure is missing. No cgroup limit (``headroom`` None) is no constraint. How wide it may be is
+    `boost_jobs`."""
     return (
         sample.get("available") is not None
         and sample["available"] >= BOOST_MIN_AVAILABLE
@@ -212,6 +229,15 @@ def boost_allowed(sample: dict) -> bool:
         and sample.get("pressure10") is not None
         and sample["pressure10"] < FALLBACK_PRESSURE
     )
+
+
+def boost_jobs(sample: dict, base: int, wanted: int) -> int:
+    """The widest build up to ``wanted`` Lean jobs whose `boost_memory` this sample has, both
+    available and below the cgroups' limits; ``base`` when no boost may start (`boost_allowed`)."""
+    if wanted <= base or not boost_allowed(sample):
+        return base
+    room = sample["available"] if sample.get("headroom") is None else min(sample["available"], sample["headroom"])
+    return max(base, min(wanted, base + room // BOOST_MEMORY_PER_JOB))
 
 
 def tight(sample: dict) -> str | None:
@@ -438,6 +464,10 @@ class Lease:
         self.pool = 0  # the widest Lake pool of those builds: the most a widening can reach
         self.widened: list[int] = []  # the limits the watch widened the running builds to
         self.fallback: dict | None = None
+        self.fallen: list[str] = []  # every fallback's reason, for the task's summary
+        self.recovered = 0  # how often the task widened again after a fallback and the calm after it
+        self.unsettled_at = 0.0  # the last sample after a fallback that was not calm (monotonic)
+        self.fallback_published = True  # the lease shows the fallback (no ``widen``)
         self.grants: list[int] = []
         self.watch = watch and critical
         self.lowest_available: int | None = None
@@ -497,7 +527,8 @@ class Lease:
                 )
                 + (f", highest pressure {self.highest_pressure:.1f}%" if self.highest_pressure is not None else "")
                 + (f"; widened while building to {', '.join(map(str, self.widened))}" if self.widened else "")
-                + (f"; fell back: {self.fallback['reason']}" if self.fallback else "")
+                + (f"; fell back: {'; then '.join(self.fallen)}" if self.fallen else "")
+                + (f"; widened again after calm x{self.recovered}" if self.recovered else "")
             )
         if self.active:
             # The task's builds have ended with it (the stream build is stopped, every command waited for).
@@ -548,6 +579,9 @@ class Lease:
             others(self.root, self.pid),
             boost_allowed(sample) if self.critical else True,
         )
+        if self.critical and jobs > base:
+            # As wide as the memory there is pays for; the watch widens it later (`_resize`).
+            jobs = boost_jobs(sample, base, jobs)
         if self.critical and jobs <= base:
             _say(
                 f"critical prepare builds at {jobs} Lean jobs: {_describe(sample)}, {len(others(self.root, self.pid))} other worker lease(s)"
@@ -567,7 +601,9 @@ class Lease:
                     jobs = self._decide()
                     previous, previous_limit = self.jobs, self.limit
                     # Slots for the whole pool (`build_env`), so a boost granted narrower can still widen.
-                    if jobs > base and not self._slots(max(jobs, settings(self.task)[0]), jobs):
+                    # The limit is this grant's, lower than an earlier build's if memory now pays for less:
+                    # lowering it narrows a build still running as well, which is always safe.
+                    if jobs > base and not self._slots(max(jobs, settings(self.task)[0]), jobs, exact=True):
                         jobs = base
                     self.jobs = max(self.jobs, jobs)
                     try:
@@ -623,14 +659,15 @@ class Lease:
                 _say(f"cannot reserve the lookahead helpers' Lean jobs: {error}")
                 return 1, 1
 
-    def _slots(self, jobs: int, limit: int | None = None) -> bool:
-        """Create the slot files up to ``jobs`` and raise the limit to ``limit`` (default ``jobs``);
-        False when they cannot be made."""
+    def _slots(self, jobs: int, limit: int | None = None, *, exact: bool = False) -> bool:
+        """Create the slot files up to ``jobs`` and raise the limit to ``limit`` (default ``jobs``), or
+        with ``exact`` set it to ``limit``; False when they cannot be made."""
         try:
             self.slots.mkdir(parents=True, exist_ok=True)
             for index in range(jobs):
                 (self.slots / f"{SLOT_PREFIX}{index}").touch()
-            limit = max(self.limit or 0, jobs if limit is None else limit)
+            limit = jobs if limit is None else limit
+            limit = limit if exact else max(self.limit or 0, limit)
             _write_json_text(self.slots / LIMIT_FILE, str(limit))
             self.limit = limit
             return True
@@ -658,21 +695,21 @@ class Lease:
         """For the critical prepare's build refused a boost (memory, the others' reservations, a
         fallback record): a Lake pool of ``critical_jobs`` behind a slot limit at the cap, so the watch
         can widen it while it runs once memory and the budget allow (`check`) rather than leave the
-        whole build at the cap. 0, a plain build at the cap, when boosting is off, this task fell
-        back, its reservation could not be published, a boosted build's limit is above the cap (its
-        slots are shared) or the slots cannot be made."""
+        whole build at the cap. A build started while this task is fallen back is widenable too: it
+        stays at the cap until the fallback ends (`_recover`). 0, a plain build at the cap, when
+        boosting is off, its reservation could not be published, a boosted build's limit is above the
+        cap (its slots are shared) or the slots cannot be made."""
         base = self.base or 0
-        critical_jobs, host_jobs = settings(self.task)
-        if (
-            not self.critical
-            or critical_jobs <= base
-            or host_jobs <= 0
-            or self.fallback is not None
-            or self.jobs < base  # its reservation at the cap is not published
-            or (self.limit or 0) > base
-        ):
-            return 0
         with self._lock:
+            critical_jobs, host_jobs = settings(self.task)
+            if (
+                not self.critical
+                or critical_jobs <= base
+                or host_jobs <= 0
+                or self.jobs < base  # its reservation at the cap is not published
+                or (self.limit or 0) > base
+            ):
+                return 0
             return critical_jobs if self._slots(critical_jobs, base) else 0
 
     def _narrow(self, limit: int) -> None:
@@ -713,11 +750,39 @@ class Lease:
         with self._lock:
             first = self.fallback is None
             self.fallback = {"reason": reason, "at": time.time(), "latch": False, **{k: sample.get(k) for k in sample}}
+            self.unsettled_at = time.monotonic()
+            if first:
+                self.fallen.append(reason)
             self._narrow(self.base)
             if latch:
                 self._latch(reason, sample)
+            if first:
+                # The lease is to stop saying ``widen`` (the next `check`, never waiting for the host
+                # lock here), so the others' new builds take what is left.
+                self.fallback_published = False
         if first:
             _say(f"task {getattr(self.task, 'task_id', '?')}: back to {self.base} Lean jobs a build: {reason}")
+
+    def _recover(self) -> bool:
+        """End this task's fallback after the calm `check` waits for (the caller holds ``_lock``): its
+        running build is then an unwidened one again (`check`), and widens (`_resize`) and its later
+        builds boost (`_decide`) as a refused one's would, watched as before. The old boost's
+        compilers have long finished, so its pressure window starts again with the next boost. The
+        lease says ``widen`` again, so the others' new builds narrow beside it. False, and still
+        fallen back, when that cannot be published (the next calm sample tries again)."""
+        saved = self.fallback, self.latch, self.latch_written
+        self.fallback, self.latch, self.latch_written = None, None, False
+        try:
+            with allocation(self.root):
+                self._publish()
+        except OSError as error:
+            self.fallback, self.latch, self.latch_written = saved
+            _say(f"cannot publish this task's reservation: {error}")
+            return False
+        self.recovered += 1
+        self.boosted_at = None
+        self.pressured = 0
+        return True
 
     def check(self, sample: dict | None = None) -> None:
         """One watch step: fall back when memory is tight or unreadable or the setting is now off, and
@@ -736,9 +801,10 @@ class Lease:
         if self.limit is None:
             return
         base = self.base or 0
-        if self.jobs <= base and self.limit <= base:
-            # A widenable build not widened yet (`build_env`): no boost to fall back from. It widens
-            # once a boost could start (`boost_allowed`, no fallback record) and the budget has room.
+        if self.boosted_at is None and self.limit <= base and self.fallback is None:
+            # A widenable build not widened yet (`build_env`), or one whose fallback ended
+            # (`_recover`): no boost to fall back from. It widens once a boost could start
+            # (`boost_allowed`, no fallback record) and the budget has room.
             critical_jobs, host_jobs = settings(self.task)
             if (
                 self.fallback is None
@@ -766,6 +832,33 @@ class Lease:
                     self._latch(sample=sample)
                 elif not self.latch_written:
                     self._latch()
+                if not self.fallback_published:
+                    try:
+                        with allocation(self.root):
+                            self._publish()
+                        self.fallback_published = True
+                    except OSError as error:
+                        _say(f"cannot publish this task's reservation: {error}")
+                calm = reason is None and not self.pressured and not pressured(sample) and not self.unread
+                if not calm:
+                    self.unsettled_at = sampled_at
+                critical_jobs, host_jobs = settings(self.task)
+                recover = (
+                    calm
+                    and self.limit <= (self.base or 0)  # the narrowing has been written
+                    and critical_jobs > (self.base or 0)
+                    and host_jobs > 0
+                    and sampled_at - self.unsettled_at >= FALLBACK_SECONDS
+                    and (self.latch is None or self.latch["until"] <= time.time())
+                    and fallback_active(self.root) is None
+                )
+                if recover:
+                    recover = self._recover()
+            if recover:
+                _say(
+                    f"task {getattr(self.task, 'task_id', '?')}: memory calm for {FALLBACK_SECONDS // 60} min "
+                    f"after its fallback, may widen again: {_describe(sample)}"
+                )
             return
         if reason is not None:
             self.fall_back(reason, sample)
@@ -812,9 +905,13 @@ class Lease:
                         or any(lease.get("critical") and lease["jobs"] > base for lease in leases)
                     ):
                         return
-                    # Memory as it is now, not as it was before the lock was awaited.
+                    # Memory as it is now, not as it was before the lock was awaited, and no wider than
+                    # it pays for (`boost_jobs`).
                     sample = memory_sample()
-                    if tight(sample) is not None or not boost_allowed(sample):
+                    if tight(sample) is not None:
+                        return
+                    target = boost_jobs(sample, base, target)
+                    if target <= self.limit:
                         return
                     previous = self.jobs
                     self.jobs = max(self.jobs, target)
