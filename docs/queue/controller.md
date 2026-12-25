@@ -580,7 +580,13 @@ new tip is known-good. One prepared clean, with no edits, keeps its chain and lo
 `pre_rebase` task's conflict resolutions is carried as before. In `claim_task` the next
 batch's preparation of its pre-rebased chain ranks with its `pre_rebase`, ahead of every later batch's
 own-base preparation, and when the background slots are full it takes the newest such preparation's
-slot (`pre-rebase-first`), as the `pre_rebase` does.
+slot (`pre-rebase-first`), as the `pre_rebase` does. While a worker holds its claim
+(`_critical_prepare_claim`), no own-base preparation is created, nor is a batch replayed onto `main`
+for one (the reason says `no own-base preparation while the next head's preparation (task N) is
+claimed`), and none is offered to a worker; one already claimed runs on. The workers boost that
+preparation's build and lint across the host (`repair_lean_budget`), and on tauchonki2 the own-base
+preparations beside it took a worker and Lean jobs for 1.5 to 3 h and were superseded unused
+(ref-563). `prepare_open_batches` stays on, since the preparation of the pre-rebased chain requires it.
 
 Sealing only what was verified (decision 174, step 3; it replaces decision 172's B): the preparation
 of the next batch's pre-rebased chain is a frozen snapshot of that batch. Creating the task also seals

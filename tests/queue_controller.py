@@ -5966,8 +5966,35 @@ class NextHeadPreparationPriority(ControllerCase):
         self.assertEqual(
             (first.kind, first.batch_id, "pre_rebased" in first.extra), ("prepare", self.successor["id"], True)
         )
+        self.assertIsNone(
+            self.controller.claim_task("w2", "admin-worker"), "no own-base preparation beside it (ref-563)"
+        )
+        self.controller.release_task(first.task_id, first.claim_token, "agent_failed", "failed")
         second = self.controller.claim_task("w2", "admin-worker")
         self.assertEqual((second.batch_id, "pre_rebased" in second.extra), (self.later["id"], False))
+
+    def own_base_tasks(self):
+        return [
+            t
+            for t in self.controller.store.rows("tasks", {"state": "open", "kind": "prepare"})
+            if not t["pre_rebase_source"]
+        ]
+
+    def test_no_own_base_preparation_is_created_while_the_next_heads_is_claimed(self):
+        for name, value in (("prepare_open_batches", True), ("prepare_min_members", 1), ("prepare_quiet_seconds", 0)):
+            self.controller.set_setting(name, value, "kim")
+        self.next_heads()
+        critical = self.controller.claim_task("w1", "admin-worker")
+        self.assertIn("pre_rebased", critical.extra)
+        reasons = self.controller.tick()
+        self.assertEqual(self.own_base_tasks(), [])
+        self.assertTrue(
+            any(f"(task {critical.task_id}) is claimed" in reason for reason in reasons), reasons
+        )
+        self.controller.renew_task(critical.task_id, critical.claim_token)
+        self.controller.release_task(critical.task_id, critical.claim_token, "agent_failed", "failed")
+        self.controller.tick()
+        self.assertTrue(self.own_base_tasks(), "created again once the claim ends")
 
     def test_it_takes_the_newest_later_preparations_slot(self):
         self.own_base(self.later)
