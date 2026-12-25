@@ -1092,6 +1092,81 @@ class Storage(unittest.TestCase):
         self.assertEqual(result["idle_build_trees"]["workers"], [str(cfg.state)])
         self.assertTrue(all(entry.exists() for entry in refill), "the cliff: the working set stays")
 
+    def test_releasing_the_pool_deletes_idle_trees_and_every_entry_only_the_pool_links(self):
+        refill = [self.entry(f"{index:016x}", age=600) for index in range(3)]
+        shared = self.entry("d" * 16, age=600)
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        for name in ("data", "copy"):  # not a worker's tree: deleting the entry would free nothing
+            os.link(shared / "data", elsewhere / name)
+        cfg = self.worker("one", refill[0])
+        result = storage.collect([cfg], opened=set(), releasing=True)  # plenty of free space
+        self.assertFalse((cfg.checkout.with_name("checkout.lake-between-rounds") / "build").exists())
+        self.assertFalse((cfg.state / "home/.cache/lake").exists())
+        self.assertFalse(any(entry.exists() for entry in refill), "the working set goes too")
+        self.assertTrue(shared.exists())
+        self.assertEqual(result["linked_outside_pool"], 1)
+        self.assertEqual(result["inventory"]["reason"], "release")
+
+    def test_a_dry_release_changes_nothing(self):
+        entry = self.entry(age=600)
+        cfg = self.worker("one", entry)
+        storage.collect([cfg], opened=set(), releasing=True, dry=True)
+        self.assertTrue((cfg.checkout.with_name("checkout.lake-between-rounds") / "build/lib/data").exists())
+        self.assertTrue(entry.exists())
+
+    def test_the_pool_is_not_released_while_a_worker_holds_a_round_or_its_locks(self):
+        running, locked, relinking, idle = (
+            self.worker(wid, self.entry(wid * 4)) for wid in ("aaaa", "bbbb", "cccc", "dddd")
+        )
+        held = running.state / "round.lock"
+        opened = {(held.stat().st_dev, held.stat().st_ino)}
+        from tauceti_worker import background_relink
+
+        real_paused = background_relink.paused
+
+        def paused(state):
+            if Path(state) == relinking.state:
+                import contextlib
+
+                return contextlib.nullcontext(False)
+            return real_paused(state)
+
+        with retention.locked(locked.state / "round.lock"), patch.object(background_relink, "paused", paused):
+            blockers = retention.release_blockers([running, locked, relinking, idle], opened)
+        self.assertEqual(
+            blockers,
+            [
+                "aaaa: a round is running",
+                "bbbb: round.lock is held",
+                "cccc: a between-rounds relink holds the build-tree lock",
+            ],
+        )
+        self.assertEqual(retention.release_blockers([idle], set()), [])
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_release_pool_refuses_and_deletes_nothing_while_a_round_runs(self):
+        entry = self.entry(age=600)
+        cfg = self.worker("one", entry)
+        held = cfg.state / "round.lock"
+        opened = {(held.stat().st_dev, held.stat().st_ino)}
+        with (
+            patch.object(retention, "worker_configs", return_value=[cfg]),
+            patch.object(retention, "open_files", return_value=opened),
+            self.assertRaisesRegex(config.Die, "not releasing the build pool: one: a round is running"),
+        ):
+            retention.release_pool()
+        self.assertTrue(entry.exists())
+        self.assertTrue((cfg.checkout.with_name("checkout.lake-between-rounds") / "build/lib/data").exists())
+        with (
+            patch.object(retention, "worker_configs", return_value=[cfg]),
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            report = retention.release_pool()
+        self.assertFalse(entry.exists())
+        self.assertTrue(report["release_pool"])
+        self.assertIn("freed_bytes", report)
+
     def test_critically_short_space_deletes_the_working_set_until_the_low_water_mark(self):
         # Admission's latch holds rounds back from 20 GiB free until 40 GiB: collection that kept the
         # working set again at 20 GiB would leave the host waiting for an operator.

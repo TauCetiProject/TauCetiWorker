@@ -573,6 +573,18 @@ their name, once untouched for three days and unused by any process, oldest firs
 22 Dec 2026 left these behind whenever a check was terminated; its current sweep removes only the
 owner-named directories it now makes.
 
+`tauceti cleanup --release-pool` frees the shared build pool on purpose, for an operator who
+needs the space back now rather than when the automatic collector would let the pool's working set
+go (critically short space, or 72 hours). It runs only on Linux and is refused, with nothing
+deleted, while any worker has a round running or another process holds a worker's `round.lock` or
+build-tree lock. Otherwise it deletes every idle worker's checkout build trees and Lake store, as
+the collector does below the low-water mark. It then deletes every pool entry whose data nothing
+else links, working set included, and the canonical objects only the pool links. It uses the
+collector's own locks and open-file checks, and reports `freed_bytes`. Entries something outside
+the pool still links stay, counted as `linked_outside_pool`. The next round on the host downloads
+its build again. With `--dry-run` it reports the build trees it would delete; the entries they
+link appear as `linked_outside_pool`, because nothing is unlinked in a dry run.
+
 On Linux, `tauceti cleanup --install-timer` installs a persistent hourly systemd
 user timer at low CPU/I/O priority, including a catch-up run after downtime. It is
 scoped to the selected project's storage roots; it does not discover other projects

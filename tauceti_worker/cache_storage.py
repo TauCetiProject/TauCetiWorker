@@ -590,9 +590,13 @@ def identifying(entry, payload):
     return found
 
 
-def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None):
+def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None, releasing=False):
     """``deadline`` bounds this collection; ``run_deadline`` (both time.monotonic()), the whole
-    collector run, which a full inventory may use up once a shorter one has missed its deadline."""
+    collector run, which a full inventory may use up once a shorter one has missed its deadline.
+
+    ``releasing`` (`retention.release_pool`) frees the pool on purpose, whatever the free space:
+    idle workers' build trees go, then every entry deleting which frees its data, working set
+    included, and the canonical objects only the pool links."""
     from .retention import (
         LIFETIME,
         fresh_report,
@@ -633,6 +637,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         opened=opened,
         dry=dry,
         deadline=None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2,
+        force=releasing,
     )
     reclaimed_trees = bool(report.get("idle_build_trees", {}).get("workers"))
     protected = {
@@ -669,6 +674,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         # run on a large host, and what deletion needs here (each candidate's own links, free
         # space) it does not provide.
         mode, plan, reason = "skipped", None, "low free space"
+    elif releasing:
+        # No walk: deletion judges each candidate by its own links, and every worker is idle.
+        mode, plan, reason = "skipped", None, "release"
     elif mode == "estimated" and reclaimed_trees:
         # The last inventory counted the trees just deleted, and an estimate only ever grows it.
         mode, plan, reason = "skipped", None, "build trees reclaimed"
@@ -779,7 +787,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         if row["managed_bytes"] > row["limit_bytes"] or row["free_before"] < headroom(row["total"], LOW)
     ]
     pool_device = pool.stat().st_dev if owned else None
-    urgent = str(pool_device) in pressured
+    urgent = str(pool_device) in pressured or (owned and releasing)
     if owned:
         # Under the floor, pool collection is urgent whatever the inventory says.
         usage = shutil.disk_usage(pool)
@@ -862,7 +870,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             urgent = True  # free space fell below the floor during this run (rounds keep storing)
         if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
             continue
-        if urgent and not dry and usage.free >= restored(usage, pool_floor) and remaining <= cap:
+        if not releasing and urgent and not dry and usage.free >= restored(usage, pool_floor) and remaining <= cap:
             urgent = False
             if now - stamp((clock, entry, key)) < LIFETIME:
                 continue
@@ -871,6 +879,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         critical = critical or usage.free < headroom(usage.total, CRITICAL)
         if (
             urgent
+            and not releasing
             and entry.parent.name == "entries"
             and not entry.name.endswith(".retention-deleting")
             and stamp((clock, entry, key)) >= working_since
@@ -928,7 +937,11 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                     for i, count in zip(infos, aliases, strict=True)
                     if i.st_nlink <= (1 if entry.is_dir() else 0) + max(1, count)
                 )
-                if not disposable_stage and urgent and now - stamp((clock, entry, key)) < LIFETIME and not reclaimable:
+                if (
+                    not disposable_stage
+                    and not reclaimable
+                    and (releasing or (urgent and now - stamp((clock, entry, key)) < LIFETIME))
+                ):
                     # Deleting it would free nothing: a build tree outside the pool links all of it.
                     report["linked_outside_pool"] = report.get("linked_outside_pool", 0) + 1
                     continue
@@ -990,7 +1003,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         # the canonical sweep then evicts only what has expired. Free space may also have fallen
         # below the floor since this run began.
         usage, cap = limits(pool)
-        if urgent and usage.free >= restored(usage, pool_floor) and remaining <= cap:
+        if not releasing and urgent and usage.free >= restored(usage, pool_floor) and remaining <= cap:
             urgent = False
         elif usage.free < pool_floor:
             urgent = True

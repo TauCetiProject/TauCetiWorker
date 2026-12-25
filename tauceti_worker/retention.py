@@ -871,7 +871,7 @@ def below_low_water(path):
     return usage.free < headroom(usage.total, LOW, scaled=False)
 
 
-def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=None):
+def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=None, force=False):
     """Below the low-water mark, delete the build trees and Lake stores of every worker with no
     round running (`worker_build_trees`); returns the bytes freed. The pool's names alone free
     nothing while an idle checkout links the same files (chungus2, 22 December 2026: 135 GiB of a
@@ -884,9 +884,9 @@ def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=Non
     and then the worker's Lake store too. Both locks are held only to rename each tree aside: a
     loop's next round waits for `round.lock` (`ROUND_LOCK_WAIT`) and then prepares a cold tree,
     while the staged trees are deleted after the locks are released, within ``deadline``; a later
-    run finishes what is left. Only the free space of a tree's own filesystem decides. The cost is
-    a rehydrated or rebuilt tree at each such worker's next round. Linux only: the build-tree lock
-    and the worker's home layout are only certain there."""
+    run finishes what is left. Only the free space of a tree's own filesystem decides, unless
+    ``force`` (`release_pool`). The cost is a rehydrated or rebuilt tree at each such worker's next
+    round. Linux only: the build-tree lock and the worker's home layout are only certain there."""
     if opened is None or sys.platform != "linux":
         return 0  # without open-file observations, no tree can be judged unused
     from .background_relink import paused
@@ -939,7 +939,7 @@ def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=Non
                         for tree, trash in trees
                         if not (trash.exists() or trash.is_symlink())
                         and claims.get(os.path.realpath(tree), 0) == 1
-                        and below_low_water(tree)
+                        and (force or below_low_water(tree))
                     ],
                 )
                 for checkouts, trees in groups
@@ -1612,6 +1612,63 @@ def run(*, dry=False, diagnostics_only=False, deadline=None):
         if not dry and not diagnostics_only:
             report["free_bytes"] = free_bytes(worker_state_root())
             atomic_json(root() / "cleanup.json", report)
+        return report
+
+
+def release_blockers(configs, opened):
+    """Why the pool cannot be released now: workers with a round running, or whose `round.lock` or
+    build-tree lock another process holds. Each lock is only tried, and let go at once."""
+    from .background_relink import paused
+
+    blockers = []
+    for cfg in configs:
+        if not cfg.state.is_dir() or cfg.state.is_symlink():
+            continue
+        round_lock = cfg.state / "round.lock"
+        with contextlib.suppress(FileNotFoundError):
+            info = round_lock.stat()
+            if (info.st_dev, info.st_ino) in opened:
+                blockers.append(f"{cfg.wid}: a round is running")
+                continue
+        try:
+            with locked(round_lock), paused(cfg.state) as idle:
+                if not idle:
+                    blockers.append(f"{cfg.wid}: a between-rounds relink holds the build-tree lock")
+        except BlockingIOError:
+            blockers.append(f"{cfg.wid}: round.lock is held")
+        except OSError as error:
+            blockers.append(f"{cfg.wid}: {error}")
+    return blockers
+
+
+def release_pool(*, dry=False):
+    """`tauceti cleanup --release-pool`: free the shared build pool on purpose. Refused while any
+    worker has a round running or another process holds its `round.lock` or build-tree lock.
+    Otherwise the idle workers' checkout build trees and Lake stores go
+    (`reclaim_idle_build_trees`), then every pool entry and canonical object no live process or
+    remaining tree links (`cache_storage.collect` with ``release``: its locks, `held` and
+    `canonical_store.Guard`). The next round on this host downloads its build again."""
+    from .activity import pin_root, root
+    from .cache_storage import collect
+
+    if sys.platform != "linux":
+        raise Die("releasing the build pool requires Linux")
+    pin_root()
+    with locked(root() / "cleanup.lock", dry=dry), root_lock(worker_state_root(), dry=dry):
+        configs = list(worker_configs())
+        opened = open_files()
+        if opened is None:
+            raise Die("cannot release the build pool: open files cannot be observed on this host")
+        blockers = release_blockers(configs, opened)
+        if blockers:
+            raise Die("not releasing the build pool: " + "; ".join(blockers))
+        before = free_bytes(worker_state_root())
+        report = collect(configs, dry=dry, opened=opened, releasing=True)
+        report["release_pool"] = True
+        report["free_before_bytes"] = before
+        if not dry:
+            report["free_bytes"] = free_bytes(worker_state_root())
+            report["freed_bytes"] = max(0, report["free_bytes"] - before)
         return report
 
 
@@ -2322,9 +2379,18 @@ def run_all(*, dry=False, deadline=None):
 
 
 def cmd_cleanup(args):
+    if getattr(args, "release_pool", False) and (args.install_timer or args.all_data_roots):
+        raise Die("--release-pool takes only --dry-run")
     if args.install_timer:
         install_timer()
         return 0
+    if getattr(args, "release_pool", False):
+        try:
+            report = release_pool(dry=args.dry_run)
+        except BlockingIOError:
+            raise Die("cleanup is already running") from None
+        print(json.dumps(report, indent=2))
+        return int(bool(report["errors"]))
     seconds = getattr(args, "max_seconds", None)
     marker = getattr(args, "fallback_marker", None)
     lease = contextlib.ExitStack()
