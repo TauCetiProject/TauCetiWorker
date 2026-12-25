@@ -61,6 +61,7 @@ class Storage(unittest.TestCase):
     def working_set(self):
         """A just-reused entry: the pool's working set, which urgent collection above critical
         headroom keeps, is the entries reused within ``WORKING_SET`` of it."""
+        self.entry("9" * 16, age=storage.WORKING_SET_SETTLED + 60)  # no hydration under way
         return self.entry("f" * 16)
 
     @property
@@ -358,7 +359,7 @@ class Storage(unittest.TestCase):
 
     def test_large_disk_collects_below_its_scaled_reserve(self):
         gib = 1024**3
-        young = self.entry(age=storage.WORKING_SET + 3600)  # outside the working set
+        young = self.entry(age=storage.WORKING_SET + 4 * 3600)  # outside the working set
         self.working_set()
         usage = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
         with patch.object(storage.shutil, "disk_usage", return_value=usage):
@@ -377,7 +378,7 @@ class Storage(unittest.TestCase):
         usage = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
         with patch.object(storage.shutil, "disk_usage", return_value=usage):
             storage.collect([])  # a fresh full inventory
-            young = self.entry(age=storage.WORKING_SET + 3600)
+            young = self.entry(age=storage.WORKING_SET + 4 * 3600)
             self.working_set()
             with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
                 result = storage.collect([])
@@ -389,7 +390,7 @@ class Storage(unittest.TestCase):
         from tauceti_worker import canonical_store
 
         gib = 1024**3
-        self.entry(age=storage.WORKING_SET + 3600)
+        self.entry(age=storage.WORKING_SET + 4 * 3600)
         self.working_set()
         low = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
         high = shutil._ntuple_diskusage(3500 * gib, 3390 * gib, 110 * gib)
@@ -943,7 +944,7 @@ class Storage(unittest.TestCase):
 
     def test_below_the_low_water_mark_idle_build_trees_go_and_free_their_pool_entries(self):
         idle_entry, in_checkout_entry, busy_entry = (
-            self.entry(key, age=storage.WORKING_SET + 3600) for key in ("a" * 16, "b" * 16, "c" * 16)
+            self.entry(key, age=storage.WORKING_SET + 4 * 3600) for key in ("a" * 16, "b" * 16, "c" * 16)
         )
         self.working_set()
         idle = self.worker("idle", idle_entry)
@@ -1007,7 +1008,7 @@ class Storage(unittest.TestCase):
         self.assertNotIn("idle_build_trees", result)
 
     def test_a_parked_source_build_tree_goes_without_its_worktree(self):
-        entry = self.entry(age=storage.WORKING_SET + 3600)
+        entry = self.entry(age=storage.WORKING_SET + 4 * 3600)
         self.working_set()
         cfg = self.worker("one", self.entry("b" * 16))
         parked = cfg.state / "sources/forgejo/checkout.lake-between-rounds/build"
@@ -1067,8 +1068,8 @@ class Storage(unittest.TestCase):
         # chungus2, 26 December 2026 (ref 571): about 58 GiB refilled into the pool on a host with
         # 72 GB free and a 100 GiB floor. One run below the 40 GiB low-water mark used to drop the
         # idle worker's tree and then the whole pool, since no run could get back over the floor.
-        refill = [self.entry(f"{index:016x}", age=600 + index) for index in range(3)]
-        older = self.entry("e" * 16, age=storage.WORKING_SET + 7200)  # an earlier build's
+        refill = [self.entry(f"{index:016x}", age=7200 + index) for index in range(3)]  # 2 hours ago
+        older = self.entry("e" * 16, age=storage.WORKING_SET + 5 * 3600)  # an earlier build's
         cfg = self.worker("one", refill[0])
         build = cfg.checkout.with_name("checkout.lake-between-rounds") / "build/lib/data"
         lock = cfg.state / "instance.lock"
@@ -1079,7 +1080,7 @@ class Storage(unittest.TestCase):
             self.assertTrue(all(entry.exists() for entry in refill))
             self.assertTrue(build.exists())
             self.assertFalse(older.exists(), "outside the working set, under the floor: it goes")
-            self.assertIn(f"{refill[1]}: in the pool's working set", result["protected"])
+            self.assertEqual(result["working_set_kept"], 3)
             for entry in refill:  # an hour later
                 os.utime(entry / "entry.json", (time.time() - 4200,) * 2)
             storage.collect([cfg], opened=set())  # its loop has stopped
@@ -1090,12 +1091,35 @@ class Storage(unittest.TestCase):
         self.assertFalse(build.exists())
         self.assertEqual(result["idle_build_trees"]["workers"], [str(cfg.state)])
         self.assertTrue(all(entry.exists() for entry in refill), "the cliff: the working set stays")
-        with patch.object(storage.shutil, "disk_usage", return_value=self.disk(19)):  # critical
-            storage.collect([cfg], opened=set())
-        self.assertFalse(any(entry.exists() for entry in refill))
+
+    def test_critically_short_space_deletes_the_working_set_until_the_low_water_mark(self):
+        # Admission's latch holds rounds back from 20 GiB free until 40 GiB: collection that kept the
+        # working set again at 20 GiB would leave the host waiting for an operator.
+        entries = [self.entry(f"{index:016x}", age=600 - index) for index in range(4)]
+        state = dict(free=19)
+        real_remove = retention.remove
+
+        def remove(*args, **kwargs):
+            state["free"] += 11
+            return real_remove(*args, **kwargs)
+
+        with (
+            patch.object(storage.shutil, "disk_usage", side_effect=lambda path: self.disk(state["free"])),
+            patch.object(retention, "remove", side_effect=remove),
+        ):
+            storage.collect([])
+        self.assertEqual([entry.exists() for entry in entries], [False, False, True, True])  # 41 GiB
+        self.assertEqual(state["free"], 41)
+
+    def test_a_hydration_after_a_lull_keeps_the_build_it_is_reusing(self):
+        built = [self.entry(f"{index:016x}", age=storage.WORKING_SET + 4 * 3600) for index in range(3)]
+        self.entry("f" * 16, age=60)  # the first entries a new round's hydration reused
+        with patch.object(storage.shutil, "disk_usage", return_value=self.disk(67)):
+            storage.collect([])
+        self.assertTrue(all(entry.exists() for entry in built))
 
     def test_an_urgent_skip_of_an_entry_linked_outside_the_pool_is_reported(self):
-        entry = self.entry(age=storage.WORKING_SET + 3600)
+        entry = self.entry(age=storage.WORKING_SET + 4 * 3600)
         self.working_set()
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
@@ -1104,7 +1128,7 @@ class Storage(unittest.TestCase):
         with patch.object(storage.shutil, "disk_usage", return_value=self.disk(30)):  # no walk this low
             result = storage.collect([])
         self.assertTrue(entry.exists())
-        self.assertIn(f"{entry}: linked outside the pool; deleting it frees nothing", result["protected"])
+        self.assertEqual(result["linked_outside_pool"], 1)
 
     def test_a_dry_run_below_the_low_water_mark_changes_nothing(self):
         entry = self.entry()
@@ -1174,7 +1198,7 @@ class Storage(unittest.TestCase):
         self.assertIn("TAUCETI_CACHE_FREE_FLOOR_GIB", retention.COLLECTOR_ENV)  # the timer's unit sees it
 
     def test_below_the_floor_collection_is_urgent_above_the_low_water_mark(self):
-        young = self.entry(age=storage.WORKING_SET + 3600)
+        young = self.entry(age=storage.WORKING_SET + 4 * 3600)
         self.working_set()
         with patch.object(storage.shutil, "disk_usage", return_value=self.disk(95)):
             result = storage.collect([])
@@ -1192,7 +1216,7 @@ class Storage(unittest.TestCase):
         from tauceti_worker import canonical_store
 
         old = self.entry(age=retention.LIFETIME + 3600)
-        young = self.entry("b" * 16, age=storage.WORKING_SET + 3600)
+        young = self.entry("b" * 16, age=storage.WORKING_SET + 4 * 3600)
         self.working_set()
         state = dict(usage=self.disk(110))
         real_remove = retention.remove
@@ -1214,9 +1238,9 @@ class Storage(unittest.TestCase):
     def test_urgent_collection_stops_at_the_floor_not_the_scaled_target(self):
         # On a 3.5 TiB disk the scaled target (105 GiB) is above the 100 GiB floor: a run that
         # could not get back over the target used to delete every entry (ref 571).
-        first = self.entry(age=storage.WORKING_SET + 7200)
-        second = self.entry("b" * 16, age=storage.WORKING_SET + 3600)
-        self.entry("c" * 16)  # the working set
+        first = self.entry(age=storage.WORKING_SET + 5 * 3600)
+        second = self.entry("b" * 16, age=storage.WORKING_SET + 4 * 3600)
+        self.working_set()
         state = dict(usage=self.disk(95))
         real_remove = retention.remove
 

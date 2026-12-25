@@ -32,8 +32,11 @@ CAP_INVENTORY_INTERVAL = 6 * 3600
 INVENTORY_PRESSURE_CHECK = 30  # seconds between free-space checks during a walk that may use the whole run
 INVENTORY_RETRY = 3600  # after a full inventory that did not finish within its run's deadline
 # Urgent collection keeps the entries reused within this long of the pool's most recent reuse (one
-# build's working set) until free space falls to critical headroom.
+# build's working set) unless free space is critically short (`collect`).
 WORKING_SET = 6 * 3600
+# Reuses this recent may be a hydration still under way: the working set also keeps the build last
+# reused before them, which that hydration may be about to reuse too.
+WORKING_SET_SETTLED = 3600
 
 
 def _hours(name, default):
@@ -118,11 +121,13 @@ def free_floor(total):
 
 
 def restored(usage, floor):
-    """Free space at which pressure collection of the pool stops: the floor, or the fixed target
-    where that is higher (a small disk). Not the scaled target of a very large disk: on chungus2
-    that is 115 GB, above its 107 GB floor, and a run that could not get back over it deleted
-    every entry (ref 571)."""
-    return max(headroom(usage.total, TARGET, scaled=False), floor)
+    """Free space at which pressure collection of the pool stops: with a floor, the floor (or the
+    fixed target, or where pressure starts, if higher); without one, the usual target. Not the
+    scaled target of a very large disk above its floor: on chungus2 that is 115 GB against a
+    107 GB floor, and a run that could not get back over it deleted every entry (ref 571)."""
+    if not floor:
+        return headroom(usage.total, TARGET)
+    return max(headroom(usage.total, TARGET, scaled=False), headroom(usage.total, LOW), floor)
 
 
 def _gib(value):
@@ -834,9 +839,21 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         return False
 
     # The pool's working set: the entries reused within WORKING_SET of its most recent reuse, which
-    # is the build its rounds hydrate (or last hydrated, if they have stopped since).
-    stamps = [stamp(candidate) for candidate in candidates if candidate[1].parent.name == "entries"]
-    working_since = max(stamps) - WORKING_SET if stamps else math.inf
+    # is the build its rounds hydrate (or last hydrated, if they have stopped since). A future stamp
+    # (a clock stepped back) counts as now, and a deletion left half done is no reuse.
+    stamps = [
+        min(stamp(candidate), now)
+        for candidate in candidates
+        if candidate[1].parent.name == "entries" and not candidate[1].name.endswith(".retention-deleting")
+    ]
+    settled = [value for value in stamps if value < now - WORKING_SET_SETTLED]
+    working_since = min(max(stamps, default=math.inf), max(settled, default=math.inf)) - WORKING_SET
+    # Below critical headroom the working set goes too, oldest first, and keeps going (as admission's
+    # latch holds rounds back) until free space is back over the low-water mark, so a latched host
+    # recovers without an operator.
+    critical_marker = activity_root() / f"critical-{pool.stat().st_dev}.json" if owned else None
+    critical = bool(critical_marker and read_json(critical_marker).get("active", False))
+    kept_working_set = 0
     for clock, entry, key in sorted(candidates, key=stamp):
         if out_of_time():
             break
@@ -851,16 +868,19 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 continue
         if entry.parent.name in ("downloads", "staging", "helpers") and now - stamp((clock, entry, key)) < 4 * 3600:
             continue
+        critical = critical or usage.free < headroom(usage.total, CRITICAL)
         if (
             urgent
             and entry.parent.name == "entries"
+            and not entry.name.endswith(".retention-deleting")
             and stamp((clock, entry, key)) >= working_since
-            and usage.free >= headroom(usage.total, CRITICAL, scaled=False)
+            and now - stamp((clock, entry, key)) < LIFETIME
+            and not (critical and usage.free < headroom(usage.total, LOW, scaled=False))
             and remaining <= cap
         ):
             # Deleting the working set frees space only until the next round downloads it again (58
-            # GiB on chungus2, ref 571): only critical headroom or the size cap deletes it.
-            note(report, "protected", f"{entry}: in the pool's working set")
+            # GiB on chungus2, ref 571): only critically short space or the size cap deletes it.
+            kept_working_set += 1
             continue
         try:
             with expanded_cache.locked(pool, key, readonly=dry):
@@ -910,7 +930,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 )
                 if not disposable_stage and urgent and now - stamp((clock, entry, key)) < LIFETIME and not reclaimable:
                     # Deleting it would free nothing: a build tree outside the pool links all of it.
-                    note(report, "protected", f"{entry}: linked outside the pool; deleting it frees nothing")
+                    report["linked_outside_pool"] = report.get("linked_outside_pool", 0) + 1
                     continue
                 unique = sum(p.stat().st_blocks * 512 for p in names if p.is_file() and p.stat().st_nlink == 1)
                 remove(entry, pool, report, dry=dry, check_users=False, mounts=[])
@@ -932,6 +952,8 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             continue
         except OSError as error:
             note(report, "errors", str(error))
+    if kept_working_set:
+        report["working_set_kept"] = kept_working_set
     for parent in (pool / "status", pool / "helpers"):
         for path in parent.glob("*") if owned else ():
             try:
