@@ -590,13 +590,14 @@ def identifying(entry, payload):
     return found
 
 
-def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None, releasing=False):
+def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None, releasing=False, keep=()):
     """``deadline`` bounds this collection; ``run_deadline`` (both time.monotonic()), the whole
     collector run, which a full inventory may use up once a shorter one has missed its deadline.
 
     ``releasing`` (`retention.release_pool`) frees the pool on purpose, whatever the free space:
     idle workers' build trees go, then every entry deleting which frees its data, working set
-    included, and the canonical objects only the pool links."""
+    included, with its canonical object, except ``keep``. Nothing else in the pool is touched:
+    no staging, Mathlib archives, status files, or canonical sweep."""
     from .retention import (
         LIFETIME,
         fresh_report,
@@ -605,9 +606,11 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         past,
         pressure_roots,
         reclaim_idle_build_trees,
+        release_kind,
         remove,
         workspace_idle,
     )
+    from .retention import kept as kept_path
 
     now = time.time() if now is None else now
     pool = expanded_cache.root()
@@ -638,6 +641,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         dry=dry,
         deadline=None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2,
         force=releasing,
+        keep=keep,
     )
     reclaimed_trees = bool(report.get("idle_build_trees", {}).get("workers"))
     protected = {
@@ -862,6 +866,13 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     critical_marker = activity_root() / f"critical-{pool.stat().st_dev}.json" if owned else None
     critical = bool(critical_marker and read_json(critical_marker).get("active", False))
     kept_working_set = 0
+    if releasing:
+        # The release allowlist (`retention.release_kind`): pool entries only, less those kept.
+        candidates = [
+            candidate
+            for candidate in candidates
+            if release_kind(candidate[1], (), pool) == "pool entry" and not kept_path(candidate[1], keep)
+        ]
     for clock, entry, key in sorted(candidates, key=stamp):
         if out_of_time():
             break
@@ -968,7 +979,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     if kept_working_set:
         report["working_set_kept"] = kept_working_set
     for parent in (pool / "status", pool / "helpers"):
-        for path in parent.glob("*") if owned else ():
+        for path in parent.glob("*") if owned and not releasing else ():
             try:
                 if path.is_file() and not path.is_symlink() and now - path.stat().st_mtime > LIFETIME:
                     remove(path, pool, report, dry=dry, check_users=False, mounts=[])
@@ -977,7 +988,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     # Publication links its private staging file before making a canonical name,
     # so a canonical file with one remaining link is safely unreferenced.
     for directory in ("artifacts", "archives"):
-        for path in (pool / directory).glob("*") if owned else ():
+        for path in (pool / directory).glob("*") if owned and not releasing else ():
             if out_of_time():
                 break
             try:
@@ -1007,7 +1018,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             urgent = False
         elif usage.free < pool_floor:
             urgent = True
-    if owned:
+    if owned and not releasing:
         from .canonical_store import sweep
 
         # Canonical objects (and their adopted pool alias) go once no checkout or store links them.

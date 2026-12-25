@@ -871,7 +871,7 @@ def below_low_water(path):
     return usage.free < headroom(usage.total, LOW, scaled=False)
 
 
-def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=None, force=False):
+def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=None, force=False, keep=()):
     """Below the low-water mark, delete the build trees and Lake stores of every worker with no
     round running (`worker_build_trees`); returns the bytes freed. The pool's names alone free
     nothing while an idle checkout links the same files (chungus2, 22 December 2026: 135 GiB of a
@@ -885,7 +885,8 @@ def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=Non
     loop's next round waits for `round.lock` (`ROUND_LOCK_WAIT`) and then prepares a cold tree,
     while the staged trees are deleted after the locks are released, within ``deadline``; a later
     run finishes what is left. Only the free space of a tree's own filesystem decides, unless
-    ``force`` (`release_pool`). The cost is a rehydrated or rebuilt tree at each such worker's next
+    ``force`` (`release_pool`, which also passes the paths to ``keep`` and allows only the
+    `release_kind` paths). The cost is a rehydrated or rebuilt tree at each such worker's next
     round. Linux only: the build-tree lock and the worker's home layout are only certain there."""
     if opened is None or sys.platform != "linux":
         return 0  # without open-file observations, no tree can be judged unused
@@ -940,6 +941,7 @@ def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=Non
                         if not (trash.exists() or trash.is_symlink())
                         and claims.get(os.path.realpath(tree), 0) == 1
                         and (force or below_low_water(tree))
+                        and not (force and (kept(tree, keep) or release_kind(tree, [cfg]) is None))
                     ],
                 )
                 for checkouts, trees in groups
@@ -1615,6 +1617,76 @@ def run(*, dry=False, diagnostics_only=False, deadline=None):
         return report
 
 
+RELEASE_KINDS = ("build tree", "Lake store", "pool entry")
+
+
+def release_kind(path, configs, pool=None):
+    """The kind of a path `release_pool` may delete (`RELEASE_KINDS`), or None. Only a checkout's
+    `.lake/build` (in place or parked between rounds), a worker's default Lake store and a pool
+    entry qualify: never a checkout, its sources or packages, nor a review clone."""
+    path = Path(os.path.abspath(path))
+    for cfg in configs:
+        for checkouts, trees in worker_build_trees(cfg):
+            for tree, _ in trees:
+                if Path(os.path.abspath(tree)) == path:
+                    return "build tree" if checkouts is not None else "Lake store"
+    if pool is not None:
+        entries = Path(os.path.abspath(pool)) / "entries"
+        from . import expanded_cache
+
+        if path.parent == entries and expanded_cache.HASH.fullmatch(path.name):
+            return "pool entry"
+    return None
+
+
+def kept(path, keep):
+    """Whether ``path`` is one of the ``keep`` paths, inside one, or holds one."""
+    path = Path(os.path.realpath(path))
+    for other in keep:
+        other = Path(os.path.realpath(other))
+        if path == other or path.is_relative_to(other) or other.is_relative_to(path):
+            return True
+    return False
+
+
+def _allocated(path):
+    """Allocated bytes under ``path``, each inode once, never following symlinks."""
+    seen, total = set(), 0
+    for root, dirs, files in os.walk(path, onerror=lambda error: None):
+        for name in files + dirs:
+            with contextlib.suppress(OSError):
+                info = os.lstat(os.path.join(root, name))
+                if (info.st_dev, info.st_ino) not in seen:
+                    seen.add((info.st_dev, info.st_ino))
+                    total += info.st_blocks * 512
+    return total
+
+
+def release_plan(configs, pool, keep=()):
+    """Every path `release_pool` would consider, with its kind, allocated bytes and whether it is
+    kept. Bytes count hard links within the path once; links shared with other listed paths make
+    the total an upper bound on what is freed."""
+    rows = []
+    for cfg in configs:
+        if not cfg.state.is_dir() or cfg.state.is_symlink():
+            continue
+        for _, trees in worker_build_trees(cfg):
+            for tree, _ in trees:
+                if tree.is_dir() and not tree.is_symlink():
+                    rows.append((tree, release_kind(tree, [cfg])))
+    entries = pool / "entries"
+    with contextlib.suppress(FileNotFoundError):
+        for entry in sorted(entries.iterdir()):
+            if entry.is_dir() and not entry.is_symlink():
+                rows.append((entry, release_kind(entry, (), pool)))
+    plan = []
+    for path, kind in rows:
+        if kind is None:
+            continue  # the allowlist: nothing else is ever listed or deleted
+        plan.append(dict(path=str(path), kind=kind, bytes=_allocated(path), kept=kept(path, keep)))
+    return plan
+
+
 def release_blockers(configs, opened):
     """Why the pool cannot be released now: workers with a round running, or whose `round.lock` or
     build-tree lock another process holds. Each lock is only tried, and let go at once."""
@@ -1641,13 +1713,15 @@ def release_blockers(configs, opened):
     return blockers
 
 
-def release_pool(*, dry=False):
+def release_pool(*, dry=False, keep=()):
     """`tauceti cleanup --release-pool`: free the shared build pool on purpose. Refused while any
     worker has a round running or another process holds its `round.lock` or build-tree lock.
     Otherwise the idle workers' checkout build trees and Lake stores go
     (`reclaim_idle_build_trees`), then every pool entry and canonical object no live process or
-    remaining tree links (`cache_storage.collect` with ``release``: its locks, `held` and
-    `canonical_store.Guard`). The next round on this host downloads its build again."""
+    remaining tree links (`cache_storage.collect` with ``releasing``: its locks, `held` and
+    `canonical_store.Guard`), with their own canonical objects. Only `release_kind` paths are
+    deleted, and none of the ``keep`` paths. A dry run lists every path it would delete with its
+    size, and the kept ones. The next round on this host downloads its build again."""
     from .activity import pin_root, root
     from .cache_storage import collect
 
@@ -1660,11 +1734,26 @@ def release_pool(*, dry=False):
         if opened is None:
             raise Die("cannot release the build pool: open files cannot be observed on this host")
         blockers = release_blockers(configs, opened)
-        if blockers:
+        if blockers and not dry:
             raise Die("not releasing the build pool: " + "; ".join(blockers))
+        from . import expanded_cache
+
+        plan = release_plan(configs, expanded_cache.root(), keep)
+        if dry:
+            delete = [row for row in plan if not row["kept"]]
+            return dict(
+                release_pool=True,
+                dry_run=True,
+                blockers=blockers,
+                delete=delete,
+                keep=[row for row in plan if row["kept"]],
+                total_bytes=sum(row["bytes"] for row in delete),
+                errors=[],
+            )
         before = free_bytes(worker_state_root())
-        report = collect(configs, dry=dry, opened=opened, releasing=True)
+        report = collect(configs, opened=opened, releasing=True, keep=keep)
         report["release_pool"] = True
+        report["keep"] = [row for row in plan if row["kept"]]
         report["free_before_bytes"] = before
         if not dry:
             report["free_bytes"] = free_bytes(worker_state_root())
@@ -2380,13 +2469,15 @@ def run_all(*, dry=False, deadline=None):
 
 def cmd_cleanup(args):
     if getattr(args, "release_pool", False) and (args.install_timer or args.all_data_roots):
-        raise Die("--release-pool takes only --dry-run")
+        raise Die("--release-pool takes only --dry-run and --keep")
+    if getattr(args, "keep", None) and not getattr(args, "release_pool", False):
+        raise Die("--keep applies only to --release-pool")
     if args.install_timer:
         install_timer()
         return 0
     if getattr(args, "release_pool", False):
         try:
-            report = release_pool(dry=args.dry_run)
+            report = release_pool(dry=args.dry_run, keep=getattr(args, "keep", None) or ())
         except BlockingIOError:
             raise Die("cleanup is already running") from None
         print(json.dumps(report, indent=2))

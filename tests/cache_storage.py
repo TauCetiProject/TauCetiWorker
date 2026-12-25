@@ -1167,6 +1167,82 @@ class Storage(unittest.TestCase):
         self.assertTrue(report["release_pool"])
         self.assertIn("freed_bytes", report)
 
+    def release_fixture(self):
+        """A stopped worker whose parked build tree and Lake store link a pool entry, beside its
+        checkout's sources, a source checkout and a review clone that must never be selected."""
+        entry = self.entry(age=600)
+        cfg = self.worker("one", entry)
+        (cfg.checkout / "Foo.lean").parent.mkdir(parents=True, exist_ok=True)
+        (cfg.checkout / "Foo.lean").write_text("theorem foo : True := trivial")
+        source = cfg.state / "sources/forgejo/checkout"
+        source.mkdir(parents=True)
+        (source / "Bar.lean").write_text("source")
+        review = cfg.state / "tauceti-review/clone"
+        review.mkdir(parents=True)
+        (review / "README.md").write_text("review clone")
+        return entry, cfg, [cfg.checkout / "Foo.lean", source / "Bar.lean", review / "README.md"]
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_a_dry_release_lists_every_path_with_its_size_and_the_kept_ones(self):
+        entry, cfg, _ = self.release_fixture()
+        store = cfg.state / "home/.cache/lake"
+        build = cfg.checkout.with_name("checkout.lake-between-rounds") / "build"
+        with (
+            patch.object(retention, "worker_configs", return_value=[cfg]),
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            report = retention.release_pool(dry=True, keep=[store])
+        listed = {row["path"]: row for row in report["delete"]}
+        self.assertEqual(set(listed), {str(build), str(entry)})
+        self.assertEqual(listed[str(build)]["kind"], "build tree")
+        self.assertEqual(listed[str(entry)]["kind"], "pool entry")
+        self.assertTrue(all(row["bytes"] > 0 for row in report["delete"]))
+        self.assertEqual(report["total_bytes"], sum(row["bytes"] for row in report["delete"]))
+        self.assertEqual([(row["path"], row["kind"]) for row in report["keep"]], [(str(store), "Lake store")])
+        self.assertTrue(build.exists() and store.exists() and entry.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_a_kept_lake_store_survives_a_release(self):
+        entry, cfg, _ = self.release_fixture()
+        store = cfg.state / "home/.cache/lake"
+        with (
+            patch.object(retention, "worker_configs", return_value=[cfg]),
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            report = retention.release_pool(keep=[store])
+        self.assertTrue((store / "data").exists())
+        self.assertFalse((cfg.checkout.with_name("checkout.lake-between-rounds") / "build").exists())
+        self.assertEqual((store / "data").read_bytes(), b"x" * 8192)  # its data, whatever the pool does
+        self.assertEqual(report["keep"][0]["path"], str(store))
+
+    def test_sources_checkouts_packages_and_review_clones_are_never_release_kinds(self):
+        entry, cfg, files = self.release_fixture()
+        lake = cfg.checkout.with_name("checkout.lake-between-rounds")
+        never = [
+            *files,
+            cfg.checkout,
+            cfg.state / "sources/forgejo/checkout",
+            cfg.state / "tauceti-review/clone",
+            cfg.state / "tauceti-review",
+            lake,
+            lake / "packages",
+            lake / "packages/mathlib/.lake/build",
+            cfg.state,
+            self.pool,
+            self.pool / "entries",
+            entry / "data",
+        ]
+        for path in never:
+            self.assertIsNone(retention.release_kind(path, [cfg], self.pool), path)
+        self.assertEqual(retention.release_kind(lake / "build", [cfg], self.pool), "build tree")
+        self.assertEqual(retention.release_kind(entry, [cfg], self.pool), "pool entry")
+        plan = retention.release_plan([cfg], self.pool)
+        self.assertFalse({row["path"] for row in plan} & {str(path) for path in never})
+        storage.collect([cfg], opened=set(), releasing=True)
+        for path in files:
+            self.assertTrue(path.exists(), path)
+        self.assertTrue((lake / "packages/mathlib/.lake/build/Mathlib.olean").exists())
+
     def test_critically_short_space_deletes_the_working_set_until_the_low_water_mark(self):
         # Admission's latch holds rounds back from 20 GiB free until 40 GiB: collection that kept the
         # working set again at 20 GiB would leave the host waiting for an operator.

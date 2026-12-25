@@ -778,6 +778,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="delete idle workers' build trees and every shared build pool entry nothing else links; "
         "refused while a worker has a round running",
     )
+    cleanup.add_argument(
+        "--keep",
+        action="append",
+        type=Path,
+        metavar="PATH",
+        help="with --release-pool: keep this build tree, Lake store or pool entry (repeatable)",
+    )
     cleanup.add_argument("--max-seconds", type=float, help="stop draining deletion work after this long")
     cleanup.add_argument("--fallback-marker", type=Path, help=argparse.SUPPRESS)
 
