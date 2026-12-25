@@ -3688,6 +3688,85 @@ class AgentSessionContinuation(Fixture):
         self.assertTrue(lost.is_set())
         self.assertFalse(lost.expired, "a lost claim is not the end of a session")
 
+    def worker_lock(self, pid: int) -> Path:
+        lock = self.root / "tree" / ".tauceti-repair" / "build.lock"
+        lock.mkdir(parents=True)
+        (lock / "pid").write_text(str(pid))
+        return lock
+
+    def polls(self, session, times: list[float], release_at: float | None = None, lock: Path | None = None) -> list:
+        """``session.is_set()`` at each of the monotonic ``times``, the lock removed from ``release_at`` on."""
+        seen = []
+        for now in times:
+            if release_at is not None and now >= release_at and lock is not None and lock.exists():
+                shutil.rmtree(lock)
+            with patch.object(repair_task.time, "monotonic", return_value=now):
+                seen.append(session.is_set())
+        return seen
+
+    def test_the_worker_build_lock_holds_the_session_until_its_release_and_grace(self):
+        lock = self.worker_lock(os.getpid())  # the worker's stream build takes it in the worker's process
+        session = repair_task._SessionCancel(threading.Event(), 100, worker_lock=lock, grace=15)
+        # Held past the clock (100 s), last seen held at 120 s, gone by 130 s: the session runs to 120 + 15.
+        seen = self.polls(session, [0, 50, 100, 120, 130, 134, 136], release_at=125, lock=lock)
+        self.assertEqual(seen, [False, False, False, False, False, False, True])
+        self.assertTrue(session.expired)
+        self.assertEqual(session.length(), 135)
+
+    def test_a_lock_released_early_leaves_the_clock_as_it_was(self):
+        lock = self.worker_lock(os.getpid())
+        session = repair_task._SessionCancel(threading.Event(), 100, worker_lock=lock, grace=15)
+        seen = self.polls(session, [0, 30, 50, 99, 100], release_at=40, lock=lock)
+        self.assertEqual(seen, [False, False, False, False, True], "released at 40 s, the clock still ends at 100 s")
+        self.assertEqual(session.length(), 100)
+
+    def test_the_worker_build_lock_extends_a_session_by_one_session_at_most(self):
+        lock = self.worker_lock(os.getpid())
+        session = repair_task._SessionCancel(threading.Event(), 100, worker_lock=lock, grace=15)
+        seen = self.polls(session, [0, 100, 150, 199, 200])
+        self.assertEqual(seen, [False, False, False, False, True], "still held, but two sessions' worth is the limit")
+        self.assertEqual(session.length(), 200)
+
+    def test_a_lock_held_by_another_process_extends_nothing(self):
+        # The agent's own scoped build (``.tauceti-repair/build``) holds the lock with its own pid.
+        builder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(builder.wait)
+        self.addCleanup(builder.kill)
+        lock = self.worker_lock(builder.pid)
+        self.assertFalse(repair_task._held_by_worker(lock))
+        session = repair_task._SessionCancel(threading.Event(), 100, worker_lock=lock, grace=15)
+        self.assertEqual(self.polls(session, [0, 99, 100]), [False, False, True])
+        self.assertFalse(repair_task._held_by_worker(self.root / "absent"), "no lock")
+
+    def test_the_round_deadline_allows_the_extension_only_while_the_worker_holds_the_lock(self):
+        task = repair_task.Task.from_json(
+            {**self.content.task(), "claim_token": "t", "expires_at": time.time() + 60, "renew_after": 1}
+        )
+        state = repair_task.TaskState(self.root / "t", task)
+        worktree = self.root / "tree"
+        (worktree / ".tauceti-repair").mkdir(parents=True)
+        cfg = self.config(agent_session_seconds=600)
+        seen = []
+
+        def host(*args, cancel_event, **kwargs):
+            seen.append((float(os.environ["TAUCETI_ROUND_DEADLINE"]) - time.time(), cancel_event.worker_lock))
+            return 0
+
+        from tauceti_worker import agents
+
+        for held in (False, True):
+            if held:
+                self.worker_lock(os.getpid())
+            with patch.object(agents, "run_agent_host", host), contextlib.redirect_stdout(io.StringIO()):
+                result = repair_task.run_repair_agent(
+                    cfg, task, worktree, "p", self.root / "logs", threading.Event(), state, {}, preselected=["claude"]
+                )
+            self.assertEqual(result["status"], "ok", result)
+        (free, lock), (busy, _) = seen
+        self.assertEqual(lock, worktree / ".tauceti-repair" / "build.lock")
+        self.assertAlmostEqual(free, 600, delta=30)
+        self.assertAlmostEqual(busy, 1200, delta=30)
+
     def test_a_fresh_round_does_not_inherit_an_earlier_note(self):
         task = repair_task.Task.from_json(
             {**self.content.task(), "claim_token": "t", "expires_at": time.time() + 60, "renew_after": 1}

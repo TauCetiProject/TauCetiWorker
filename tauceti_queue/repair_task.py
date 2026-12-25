@@ -87,6 +87,7 @@ from tauceti_queue import (
     repair_publish,
     repair_sandbox,
     repair_stream,
+    repair_tools,
     runtime,
     task_transport,
 )
@@ -2180,6 +2181,10 @@ def run_repair_agent(
     stopped and a fresh one is started with the same provider, in the same worktree, under the same claim
     (the caller's lease keeps renewing it), from ``continuation_prompt``. Its attempt record says
     ``continued``. A continuation is not a failure, restarts the inference retries, and has no limit.
+    While the worker's own build (the stream build) holds the worktree's build lock the agent's scoped
+    builds wait for it, so that wait does not end the session: it runs until the lock's release plus
+    ``LOCK_RELEASE_GRACE_SECONDS`` if that is later, and at most one more ``agent_session_seconds``
+    (``_SessionCancel``; the record's ``worker_lock_extension`` says by how much).
 
     Returns ``{"status": "ok"}`` on a clean exit, ``"cancelled"`` when the claim was lost, ``"failed"``
     for the agent's own failure, ``"inference_unavailable"`` after the bounded retries,
@@ -2245,7 +2250,12 @@ def run_repair_agent(
             profile = provider_profile(cfg, provider)
             telemetry_provider = getattr(profile, "provider", "claude")
             changes = repair.isolation_env(cfg.root, env_lake, provider, api_key=cfg.api_key)
-            changes["TAUCETI_ROUND_DEADLINE"] = str(time.time() + cfg.agent_session_seconds)
+            # The worker's own build lock, while its stream build runs: waiting on it is not the agent's time.
+            worker_lock = worktree / repair_tools.TOOLS_DIR / repair_tools.LOCK_DIR
+            # A session can outlast its clock by one session at most, and only while the worker's build holds
+            # the lock at launch, so the shell and capacity limits derived from the deadline allow that.
+            session_ceiling = cfg.agent_session_seconds * (2 if _held_by_worker(worker_lock) else 1)
+            changes["TAUCETI_ROUND_DEADLINE"] = str(time.time() + session_ceiling)
             changes["TAUCETI_SHELL_LIMIT_SECONDS"] = str(int(cfg.shell_limit))
             changes[repair_agent_tools.LEAN_LIMIT_VARIABLE] = (
                 f"{lean_limit:g}" if lean_limit and lean_limit > 0 else None
@@ -2264,7 +2274,7 @@ def run_repair_agent(
                 resume=session_resume,
             )
             # Only the agent session is timed; when it ends, a fresh session continues on this claim and tree.
-            session_cancel = _SessionCancel(cancel, cfg.agent_session_seconds)
+            session_cancel = _SessionCancel(cancel, cfg.agent_session_seconds, worker_lock=worker_lock)
             run = None
             prework = None
             try:
@@ -2345,10 +2355,11 @@ def run_repair_agent(
                 # Not a failure: the work stays in the tree and a fresh session takes it up from the handoff note.
                 record["continued"] = True
                 continuations += 1
-                log(
-                    f"agent session {continuations} reached {cfg.agent_session_seconds:.0f}s; continuing in a fresh one"
-                )
-                prompt = continuation_prompt(worktree, task_prompt, cfg.agent_session_seconds)
+                length = session_cancel.length()
+                if length > cfg.agent_session_seconds:
+                    record["worker_lock_extension"] = round(length - cfg.agent_session_seconds, 1)
+                log(f"agent session {continuations} reached {length:.0f}s; continuing in a fresh one")
+                prompt = continuation_prompt(worktree, task_prompt, length)
                 prompt_path = (
                     logdir / f"prompt-{label}-continuation-{continuations}-{time.strftime('%Y%m%d-%H%M%S')}.md"
                 )
@@ -2380,15 +2391,45 @@ def run_repair_agent(
     return result("inference_unavailable", reason=reason)
 
 
+# How long a session keeps running after the worker's build releases the lock it waited on: time for
+# the scoped builds it queued behind that build, beyond the session clock when that has already passed.
+LOCK_RELEASE_GRACE_SECONDS = 15 * 60
+
+
+def _held_by_worker(lock: Path) -> bool:
+    """Whether the worktree's build lock (``repair_tools``) is held by this worker process, as during
+    its stream build: the lock directory's ``pid`` is ours. The agent's own builds hold it with theirs."""
+    try:
+        return int((lock / "pid").read_text()) == os.getpid()
+    except (OSError, ValueError):
+        return False
+
+
 class _SessionCancel:
     """The agent's ``cancel_event``: set once the claim is lost (``cancel``) or the session has run for
     ``seconds`` (then ``expired``). The clock starts at the first poll, which ``run_agent_proc`` makes just
-    before it launches the agent, so the worker's preparation in ``run_agent_host`` is not timed."""
+    before it launches the agent, so the worker's preparation in ``run_agent_host`` is not timed.
 
-    def __init__(self, cancel: threading.Event, seconds: float):
+    While the worker's own build holds ``worker_lock`` (``_held_by_worker``), the agent can only read and
+    edit: its scoped builds wait for that lock. The session then does not expire before the lock's
+    release plus ``grace``, so it is not replaced by a continuation that re-reads the whole prompt only
+    because it waited. That extension is at most ``seconds`` beyond the clock (one more session); a lock
+    held by anything else, the agent's own builds included, extends nothing."""
+
+    def __init__(
+        self,
+        cancel: threading.Event,
+        seconds: float,
+        *,
+        worker_lock: Path | None = None,
+        grace: float = LOCK_RELEASE_GRACE_SECONDS,
+    ):
         self.cancel = cancel
         self.seconds = seconds
+        self.worker_lock = worker_lock
+        self.grace = grace
         self.started: float | None = None
+        self.extended_to: float | None = None  # the monotonic time the worker's lock moved the deadline to
         self.expired = False
 
     def is_set(self) -> bool:
@@ -2397,9 +2438,27 @@ class _SessionCancel:
         now = time.monotonic()
         if self.started is None:
             self.started = now
-        elif now - self.started >= self.seconds:
+            self._extend(now)
+            return False
+        self._extend(now)
+        deadline = self.started + self.seconds
+        if self.extended_to is not None:
+            deadline = max(deadline, self.extended_to)
+        if now >= deadline:
             self.expired = True
         return self.expired
+
+    def length(self) -> float:
+        """The session's length by its clock: ``seconds``, or more when the worker's lock extended it."""
+        if self.started is None or self.extended_to is None:
+            return self.seconds
+        return max(self.seconds, self.extended_to - self.started)
+
+    def _extend(self, now: float) -> None:
+        if self.worker_lock is None or not _held_by_worker(self.worker_lock):
+            return
+        assert self.started is not None
+        self.extended_to = min(now + self.grace, self.started + 2 * self.seconds)
 
 
 def continuation_prompt(worktree: Path, prompt: str, seconds: float) -> str:
