@@ -29,6 +29,54 @@ def defaults(env):
     return env
 
 
+def _git(root, *args):
+    found = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return found.stdout.strip() if found.returncode == 0 else None
+
+
+def rebased_base(root, pinned):
+    """HEAD's merge base with the live base branch, when the checkout has been rebased (or main
+    merged in) past ``pinned``, else None.
+
+    The worker pins `TAUCETI_VERIFY_BASE` to main as the round started. An agent that rebases onto
+    a main that has since landed more commits would otherwise be scoped against that old commit:
+    the diff then holds everything main landed in between (thousands of files), the PR size guard
+    fails, and the scope turns full. A checkout still on the pinned base or an older one, or whose
+    `origin/<base>` was fetched without a rebase, keeps the pin."""
+    if not pinned:
+        return None
+    pin = _git(root, "rev-parse", "--verify", "--quiet", f"{pinned}^{{commit}}")
+    branch = os.environ.get("TAUCETI_BASE_BRANCH", "main")
+    live = _git(root, "merge-base", "HEAD", f"origin/{branch}")
+    if not pin or not live or live == pin:
+        return None
+    if _git(root, "merge-base", "--is-ancestor", pin, live) is None:
+        return None
+    return live
+
+
+def _project_root():
+    found = _git(os.environ.get("TAUCETI_PROJECT_ROOT") or ".", "rev-parse", "--show-toplevel")
+    return Path(found).resolve() if found else None
+
+
+def advance_pinned_base(args):
+    """Scope a `tauceti-local-checks` run without `--base` against the rebased checkout's merge base
+    instead of the round's pinned one (`rebased_base`). Returns the line to print, or None."""
+    if any(arg == "--base" or arg.startswith("--base=") for arg in args):
+        return None
+    pinned = os.environ.get("TAUCETI_VERIFY_BASE")
+    root = _project_root() if pinned else None
+    newer = rebased_base(root, pinned) if root else None
+    if newer is None:
+        return None
+    os.environ["TAUCETI_VERIFY_BASE"] = newer
+    return (
+        f"local-checks: base {newer[:12]}, the checkout's merge base with origin/"
+        f"{os.environ.get('TAUCETI_BASE_BRANCH', 'main')} after a rebase (the round started on {pinned[:12]})"
+    )
+
+
 def queue_owned(labels):
     return "bors-staging" in {str(x.get("name", "") if isinstance(x, dict) else x).lower() for x in labels or []}
 
@@ -239,8 +287,11 @@ def verify_shared(args):
         *args,
     ]
     plan = stop_plan()  # before the refresh: the shell's budget counts from the command's start
+    advanced = advance_pinned_base(args)  # before the refresh, which reads the same base
+    if advanced:
+        print(advanced, flush=True)
     refreshed = refresh_round_cache(args, plan)
-    summary = [refreshed] if refreshed else []
+    summary = [line for line in (advanced, refreshed) if line]
     if plan and time.monotonic() >= plan[0]:  # the preparation took the whole budget
         print(STOPPED, "--- local-checks summary ---", *summary, sep="\n", flush=True)
         print(f"local-checks: exit {INCOMPLETE} (incomplete; rerun to continue)", flush=True)
