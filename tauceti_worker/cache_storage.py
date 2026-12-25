@@ -946,7 +946,8 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 reclaimable = sum(
                     i.st_blocks * 512
                     for i, count in zip(infos, aliases, strict=True)
-                    if i.st_nlink <= (1 if entry.is_dir() else 0) + max(1, count)
+                    # A release counts the pool's own names exactly: a kept store's one link holds.
+                    if i.st_nlink <= (1 if entry.is_dir() else 0) + (count if releasing else max(1, count))
                 )
                 if (
                     not disposable_stage
@@ -955,6 +956,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 ):
                     # Deleting it would free nothing: a build tree outside the pool links all of it.
                     report["linked_outside_pool"] = report.get("linked_outside_pool", 0) + 1
+                    continue
+                if releasing and not guard.idle(*zip(payload, infos, strict=True), recent_ok=True):
+                    note(report, "protected", f"{entry}: open")
                     continue
                 unique = sum(p.stat().st_blocks * 512 for p in names if p.is_file() and p.stat().st_nlink == 1)
                 remove(entry, pool, report, dry=dry, check_users=False, mounts=[])
@@ -1081,7 +1085,14 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     # Only a full inventory knows each worker's private bytes. Under pressure, a collection without one
     # keeps the last full one's request open, as its selected worker may be in a long
     # round, rather than cancel it or let it lapse before the next full inventory.
-    if not dry and mode in ("estimated", "skipped", "unknown") and pressured:
+    if releasing:
+        if not dry:
+            # The last inventory counted what this release deleted: the next collection walks.
+            stored = read_json(record_path)
+            if isinstance(stored, dict) and stored.get("at"):
+                with contextlib.suppress(OSError):
+                    atomic_json(record_path, dict(stored, at=0))
+    elif not dry and mode in ("estimated", "skipped", "unknown") and pressured:
         asked = read_json(request)
         until = asked.get("until") if isinstance(asked, dict) else None
         if asked.get("workers") and isinstance(until, (int, float)) and not isinstance(until, bool) and until > now:

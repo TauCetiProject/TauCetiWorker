@@ -1116,33 +1116,15 @@ class Storage(unittest.TestCase):
         self.assertTrue(entry.exists())
 
     def test_the_pool_is_not_released_while_a_worker_holds_a_round_or_its_locks(self):
-        running, locked, relinking, idle = (
-            self.worker(wid, self.entry(wid * 4)) for wid in ("aaaa", "bbbb", "cccc", "dddd")
-        )
+        running, relinking, idle = (self.worker(wid, self.entry(wid * 4)) for wid in ("aaaa", "cccc", "dddd"))
         held = running.state / "round.lock"
-        opened = {(held.stat().st_dev, held.stat().st_ino)}
-        from tauceti_worker import background_relink
-
-        real_paused = background_relink.paused
-
-        def paused(state):
-            if Path(state) == relinking.state:
-                import contextlib
-
-                return contextlib.nullcontext(False)
-            return real_paused(state)
-
-        with retention.locked(locked.state / "round.lock"), patch.object(background_relink, "paused", paused):
-            blockers = retention.release_blockers([running, locked, relinking, idle], opened)
-        self.assertEqual(
-            blockers,
-            [
-                "aaaa: a round is running",
-                "bbbb: round.lock is held",
-                "cccc: a between-rounds relink holds the build-tree lock",
-            ],
-        )
+        tree_lock = relinking.state / "build-tree.lock"
+        tree_lock.touch()
+        opened = {(path.stat().st_dev, path.stat().st_ino) for path in (held, tree_lock)}
+        blockers = retention.release_blockers([running, relinking, idle], opened)
+        self.assertEqual(blockers, ["aaaa: a round is running", "cccc: the build-tree lock is held"])
         self.assertEqual(retention.release_blockers([idle], set()), [])
+        self.assertFalse((idle.state / "build-tree.lock").exists(), "observed only: no lock made or taken")
 
     @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
     def test_release_pool_refuses_and_deletes_nothing_while_a_round_runs(self):
@@ -1212,8 +1194,36 @@ class Storage(unittest.TestCase):
             report = retention.release_pool(keep=[store])
         self.assertTrue((store / "data").exists())
         self.assertFalse((cfg.checkout.with_name("checkout.lake-between-rounds") / "build").exists())
-        self.assertEqual((store / "data").read_bytes(), b"x" * 8192)  # its data, whatever the pool does
-        self.assertEqual(report["keep"][0]["path"], str(store))
+        self.assertTrue(entry.exists(), "the kept store still links it: deleting it frees nothing")
+        self.assertEqual(report["keep"], [str(store)])
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_keeping_a_checkout_keeps_its_parked_build_tree_and_an_unmatched_keep_is_refused(self):
+        entry, cfg, _ = self.release_fixture()
+        build = cfg.checkout.with_name("checkout.lake-between-rounds") / "build"
+        with (
+            patch.object(retention, "worker_configs", return_value=[cfg]),
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            report = retention.release_pool(dry=True, keep=[cfg.checkout])
+            self.assertIn(str(build), [row["path"] for row in report["keep"]])
+            with self.assertRaisesRegex(config.Die, "matches no build tree"):
+                retention.release_pool(keep=[cfg.state / "tauceti-review"])
+            with self.assertRaisesRegex(config.Die, "no such path"):
+                retention.release_pool(keep=[cfg.state / "typo"])
+        self.assertTrue(build.exists() and entry.exists())
+
+    def test_a_symlink_on_the_way_is_never_a_release_kind(self):
+        entry, cfg, _ = self.release_fixture()
+        outside = self.root / "outside/.cache"
+        (outside / "lake").mkdir(parents=True)
+        (outside / "lake/precious").write_text("not the worker's")
+        home = cfg.state / "home/.cache"
+        shutil.rmtree(home)
+        home.symlink_to(outside)
+        self.assertIsNone(retention.release_kind(home / "lake", [cfg], self.pool))
+        storage.collect([cfg], opened=set(), releasing=True)
+        self.assertTrue((outside / "lake/precious").exists())
 
     def test_sources_checkouts_packages_and_review_clones_are_never_release_kinds(self):
         entry, cfg, files = self.release_fixture()
