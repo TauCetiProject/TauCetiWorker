@@ -484,6 +484,83 @@ class Leases(unittest.TestCase):
             self.assertEqual(limit.read_text().strip(), "16")
             self.assertTrue((self.root / budget.FALLBACK_FILE).exists())
 
+    def test_a_wider_boost_needs_more_memory(self):
+        self.assertEqual(budget.boost_memory(64, 16), 72 * GIB, "ref-563: 1.5 GiB a job above the cap")
+        self.assertEqual(budget.boost_memory(32, 16), 32 * GIB, "never below today's 32 GiB")
+        self.assertEqual(budget.boost_jobs(dict(ROOMY), 16, 64), 64)
+        self.assertEqual(budget.boost_jobs({**ROOMY, "available": 50 * GIB}, 16, 64), 49)
+        self.assertEqual(budget.boost_jobs({**ROOMY, "headroom": 40 * GIB}, 16, 64), 42, "the cgroup limit too")
+        self.assertEqual(budget.boost_jobs({**ROOMY, "available": 20 * GIB}, 16, 64), 16)
+        self.assertEqual(budget.boost_jobs({**ROOMY, "pressure60": 15.0}, 16, 64), 16)
+        self.idle_others()
+        self.memory.stop()
+        self.memory = patch.object(budget, "memory_sample", return_value={**ROOMY, "available": 50 * GIB})
+        self.memory.start()
+        with self.lease(task(critical_jobs=64, host_jobs=80), critical=True) as lease:
+            env = budget.build_env(16)
+            self.assertEqual((env["LEAN_NUM_THREADS"], self.capped(env)), ("64", 49), "what 50 GiB pays for")
+            self.assertEqual(self.own()["jobs"], 49)
+            lease.check(dict(ROOMY))
+            self.assertEqual(self.capped(env), 49, "memory sampled again under the lock")
+            budget.memory_sample.return_value = dict(ROOMY)
+            lease.check(dict(ROOMY))
+            self.assertEqual(self.capped(env), 64, "widens once 72 GiB is there")
+
+    def test_a_fallen_back_task_widens_again_after_calm(self):
+        self.idle_others()
+        clock = {"wall": time.time(), "monotonic": time.monotonic()}
+
+        def at(offset, sample):
+            with (
+                patch.object(budget.time, "time", return_value=clock["wall"] + offset),
+                patch.object(budget.time, "monotonic", return_value=clock["monotonic"] + offset),
+            ):
+                lease.check(dict(sample))
+
+        with self.lease(critical=True) as lease:
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+            at(0, ROOMY)
+            at(0, TIGHT)
+            self.assertEqual(limit.read_text().strip(), "16")
+            self.assertEqual(budget.build_env(16), {"LEAN_NUM_THREADS": "16"}, "after its fallback: plain")
+            self.assertFalse(self.own()["widen"])
+            at(600, ROOMY)
+            at(1000, {**ROOMY, "pressure10": 45.0})
+            at(1000 + budget.FALLBACK_SECONDS - 60, ROOMY)
+            self.assertEqual(limit.read_text().strip(), "16", "a pressured sample restarts the calm")
+            self.assertIsNotNone(lease.fallback)
+            at(1000 + budget.FALLBACK_SECONDS + 1, ROOMY)
+            self.assertIsNone(lease.fallback, "calm for FALLBACK_SECONDS and the record lapsed")
+            self.assertTrue(self.own()["widen"], "the others narrow beside it again")
+            at(1000 + budget.FALLBACK_SECONDS + 11, ROOMY)
+            self.assertEqual(limit.read_text().strip(), "32", "the running build widens again")
+            with patch.object(budget.time, "time", return_value=clock["wall"] + 1000 + budget.FALLBACK_SECONDS + 15):
+                self.assertEqual(budget.build_env(16)["LEAN_NUM_THREADS"], "32", "and later builds boost")
+            at(1000 + budget.FALLBACK_SECONDS + 21, TIGHT)
+            self.assertEqual(limit.read_text().strip(), "16", "and fall back as before")
+            self.assertTrue((self.root / budget.FALLBACK_FILE).exists())
+        summary = self.said.call_args_list[-1].args[0]
+        self.assertIn("widened again after calm x1", summary)
+        self.assertEqual(summary.count("GiB available (below 8)"), 2, summary)
+
+    def test_a_fallback_while_boosting_is_off_waits_for_it_to_come_back(self):
+        self.idle_others()
+        current = task()
+        clock = time.monotonic()
+        with self.lease(current, critical=True) as lease:
+            limit = Path(budget.build_env(16)[budget.SLOTS_VARIABLE]) / budget.LIMIT_FILE
+            budget.update_settings(current, {"critical_jobs": 0, "host_jobs": 48})
+            lease.check(dict(ROOMY))
+            self.assertEqual(limit.read_text().strip(), "16")
+            with patch.object(budget.time, "monotonic", return_value=clock + 2 * budget.FALLBACK_SECONDS):
+                lease.check(dict(ROOMY))
+                self.assertIsNotNone(lease.fallback, "still off")
+                budget.update_settings(current, {"critical_jobs": 32, "host_jobs": 48})
+                lease.check(dict(ROOMY))
+                self.assertIsNone(lease.fallback)
+                lease.check(dict(ROOMY))
+            self.assertEqual(limit.read_text().strip(), "32")
+
     def test_the_fallback_lasts_until_pressure_has_stayed_low(self):
         self.idle_others()
         path = self.root / budget.FALLBACK_FILE

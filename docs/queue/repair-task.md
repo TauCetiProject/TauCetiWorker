@@ -570,9 +570,12 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    - Each worker `lake build` at the per-build cap is granted its jobs as it starts. The critical
      preparation gets `critical_lean_jobs` when both other workers hold leases (a worker on older
      code, or one that could not register, never builds unseen beside a boost), none holds a boost,
-     and memory allows (at least 32 GiB available and every enclosing cgroup's `full` memory
-     pressure under 10% over a minute), less what the others' reservations take beyond the budget,
-     never below the cap. Any other task, while a critical lease holds more than the cap (or has
+     and memory allows (every enclosing cgroup's `full` memory pressure under 10% over a minute,
+     and 1.5 GiB for each job above the cap, at least 32 GiB, both available and left below the
+     cgroups' limits: 72 GiB for a 64-job boost), less what the others' reservations take beyond
+     the budget, never below the cap. With less memory the boost is as wide as the memory pays for
+     (49 jobs on 50 GiB) and widens later as below. Until 25 Dec 2026 any boost started on 32 GiB,
+     so a 64-job one would have relied on the 8 GiB fallback (ref-563). Any other task, while a critical lease holds more than the cap (or has
      not built yet, or may still widen, below), gets half of what that leaves of the budget, no more than the budget has left,
      at least 4 and at most the cap: 32 + 8 + 8 with the defaults, and its lookahead budget shrinks
      in proportion and to what the others' reservations leave (with the defaults 4 helpers at 1 job
@@ -593,8 +596,8 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      watched and falls back as a boosted one. Before it widens tight memory only keeps it at the cap.
      A boost granted narrower than `critical_lean_jobs` (the others' reservations) gets the same
      pool and widens the same way; the watch samples memory again and rereads the settings under
-     the allocation lock before it widens. A preparation that fell back builds at the cap for the
-     rest of its task. Before this the boost
+     the allocation lock before it widens, and widens no further than that memory pays for. Before
+     this the boost
      was decided only as each build started, and the others narrowed only beside a boost already
      held, so a stream build refused at its start stayed at 16 throughout (prepares 2656 to 2666, 21
      Dec 2026, decision 501 and ref-498).
@@ -611,7 +614,7 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      drops to the cap at once and `lean-jobs/fallback.json` keeps later critical preparations at the
      cap until 30 minutes after the last sample at 40% or tight that the fallen-back preparation's
      watch took (a later preparation starts a boost only at under 10% pressure over a minute and
-     32 GiB available). A single sample at 40% is not
+     the memory above). A single sample at 40% is not
      enough: on tauchonki2 such one-off readings ended 12 of 39 boosts (6 to 10 Dec), while each
      oomd kill followed minutes of climbing pressure. Three samples in a row missing either
      memory figure, `critical_lean_jobs` turned off, the others' reservations unreadable, or another
@@ -620,6 +623,13 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      `repair_lean_job_budget` narrows it to what they now allow. A `limit` write that fails is
      retried at every sample. The compilers already running finish their current modules, so memory
      recovers as they do, not at once.
+   - The preparation that fell back stays at the cap until its watch has seen 30 minutes of calm
+     samples (both memory figures read, none tight or at 40%) and no `fallback.json` is in force,
+     and `critical_lean_jobs` is on. Then its lease says `widen` again, its running build widens as
+     a refused one does, its later builds may boost, and it falls back again as before. Until 25 Dec
+     2026 a fallback held the task at the cap to its end: prepares 2849 and 2858 built at 16 for
+     their whole stream builds after one tight sample beside the previous head's staging guest
+     (ref-563).
 
 4. **Agent.** The prompt (`repair.compose_prompt`) opens with the task's instruction verbatim, then
    says what happened in plain words (for a rebase conflict: the queue is replaying this batch onto the
