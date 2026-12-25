@@ -7724,10 +7724,14 @@ class WorkerAudits(Fixture):
                 full = [e for e in lint_envs if not e.get("LINT_ONLY_MODULES")]
                 changed = [e for e in lint_envs if e.get("LINT_ONLY_MODULES")]
                 self.assertTrue(full, lint_envs)
+                self.assertTrue(changed, "the first stage's changed-only lint ran too")
                 expected = {str(repair_audit.CRITICAL_LINT_THREADS)} if critical else {None}
                 self.assertEqual({e.get("LEAN_NUM_THREADS") for e in full}, expected)
                 self.assertEqual({e.get("LEAN_NUM_THREADS") for e in changed} - {None}, set(), "changed-only: default")
-                self.assertEqual(record.get("lint_threads"), repair_audit.CRITICAL_LINT_THREADS if critical else None)
+                self.assertEqual(record["lint"]["scope"], "full")
+                self.assertEqual(
+                    record["lint"].get("threads"), repair_audit.CRITICAL_LINT_THREADS if critical else None
+                )
 
     def test_concurrent_checks_join_and_collect_both_failures(self):
         cfg = self.config()

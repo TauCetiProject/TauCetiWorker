@@ -1455,11 +1455,9 @@ def _check(
         "LINT_SHARDS": "1" if repair_sandbox.disabled() else LINT_SHARDS,
         "TAUCETI_LINT_PROFILE": env.get("TAUCETI_LINT_PROFILE", "0"),
         **({"LINT_ENV_INPUTS": full_inputs} if full_inputs is not None else {}),
-        # lint-env.sh's threads per shard (its default 16); also the docscan's, which runs the same script.
+        # lint-env.sh's threads per shard (its default 16).
         **({"LEAN_NUM_THREADS": str(CRITICAL_LINT_THREADS)} if critical else {}),
     }
-    if critical:
-        record["lint_threads"] = CRITICAL_LINT_THREADS
     lint_env = full_lint_env
     if scope_file is not None:
         lint_env = {**full_lint_env, "LINT_ONLY_MODULES": scope_file, "LINT_CHANGED_ONLY": "1"}
@@ -1538,7 +1536,11 @@ def _check(
                         ["bash", scripts / "lint-env.sh", DOCSCAN_OPTION],
                         worktree,
                         env,
-                        {**full_lint_env, "LINT_DOCSCAN_SAVE": docscan_dir / DOCSCAN_FILE},
+                        # At the default width: it runs beside the first stage's other checks.
+                        {
+                            **{k: v for k, v in full_lint_env.items() if k != "LEAN_NUM_THREADS"},
+                            "LINT_DOCSCAN_SAVE": docscan_dir / DOCSCAN_FILE,
+                        },
                         logdir / "lint-env-docscan.log",
                         timeout,
                         read_only_build=True,
@@ -1653,6 +1655,8 @@ def _check(
     if not environment_lint:
         record["lint"] = {"findings": 0, "skipped": lint_skipped}
     record["lint"]["scope"] = scope
+    if critical and scope == "full":
+        record["lint"]["threads"] = CRITICAL_LINT_THREADS  # each shard's, through LEAN_NUM_THREADS
     if lint_driver_failed:
         record["lint"]["skipped"] = "driver_failure"
     if "docscan" in runs:
