@@ -198,6 +198,8 @@ class Lookahead:
                 continue
             if repair_task.applicable_resolution(clone, task.batch_id, commit.sha, task.onto):
                 continue  # resolved already from the same inputs, by an earlier run or task of the batch
+            if repair_task.transferable_resolution(clone, task.batch_id, commit.sha, task.onto):
+                continue  # resolved by an earlier task of the batch in a way that carries over (ref-563)
             yield commit
 
     def _cache_packages(self) -> None:
