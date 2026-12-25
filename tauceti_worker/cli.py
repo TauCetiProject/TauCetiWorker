@@ -29,6 +29,7 @@ import time
 import traceback
 from pathlib import Path
 
+from .activity_attribution import archive_root
 from .agents import (
     BUBBLE_MIN_VERSION,
     BUBBLE_REPO,
@@ -838,8 +839,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument(
         "--review-data-dir",
         type=Path,
-        default=Path.home() / ".cache/tauceti-review/data/TauCetiData",
-        help="TauCetiData checkout containing canonical review-run records",
+        default=None,
+        help="TauCetiData checkout containing canonical review-run records "
+        "(default: the shared review-data clone the workers update)",
     )
     c.add_argument(
         "--limit",
@@ -1315,7 +1317,7 @@ def cmd_cost_model(args) -> int:
     pr_shares = tuple(value / sum(pr_weights) for value in pr_weights)
     main_shares = tuple(value / sum(main_weights) for value in main_weights)
     report = analyze_costs(args.logs_dir, args.state_dir, args.limit)
-    report["ai_reviews"] = analyze_review_archive(args.review_data_dir, args.state_dir)
+    report["ai_reviews"] = analyze_review_archive(args.review_data_dir or archive_root(), args.state_dir)
     report["ai_cost_model"] = measured_ai_model(report, report["ai_reviews"], args.changed_loc_per_pr)
     report["infrastructure"] = infrastructure_model(
         pr_builds=args.ci_builds_per_pr,
