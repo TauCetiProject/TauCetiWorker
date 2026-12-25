@@ -795,7 +795,13 @@ reserve over 2000 GiB.
 The pool also keeps a free-space floor, 100 GiB by default (`TAUCETI_CACHE_FREE_FLOOR_GIB` sets it
 for a host, `0` turns it off; the default never exceeds 15% of a small disk). Below it, pool
 collection is urgent, a running collection turns urgent as soon as free space falls below it, and
-urgent collection stops only once free space is back above both the floor and the stop reserve. The
+urgent collection stops once free space is back above the floor (or the fixed 60 GiB stop reserve,
+where a small disk's floor is lower). Urgent collection keeps the pool's working set, the entries
+reused within 6 hours of its most recent reuse (`WORKING_SET`), until free space falls to critical
+headroom (20 GiB) or the size cap is exceeded: deleting that set frees space only until the next
+round downloads it again (chungus2, ref 571: about 58 GiB). Each entry kept for it, and each young
+entry kept because a link outside the pool holds all of its data (so deleting it would free
+nothing), is listed under the report's `protected`. The
 collector runs hourly, while rounds keep storing builds in between (on a shared 3.5 TiB host the
 pool grew by 20 to 30 GiB per hour), so the places where builds enter the pool check the floor too:
 preparation that expanded CI archives and a round-end relink that published objects only ask the
