@@ -948,12 +948,16 @@ def _collect(
     # or last hydrated if they have stopped since. A hydration under way extends it back to when it
     # began: the build before it may be the one it is reusing. A future time (a clock stepped back)
     # counts as now, and a deletion left half done is no reuse.
-    last, active = expanded_cache.hydrations(pool, prune=not dry and not releasing) if owned else (None, [])
+    last, active, unpinned = (
+        expanded_cache.hydrations(pool, prune=not dry and not releasing) if owned else (None, [], False)
+    )
     active = [min(value, now) for value in active]
-    if last is None:
-        # No hydration recorded one (an older runtime): the most recent reuse before any hydration
-        # under way, or the one before it while that is under an hour old, as a hydration that did
-        # not record itself may still be under way.
+    anchors = [] if last is None else [last]
+    if last is None or unpinned:
+        # No completion recorded (an older runtime), or a hydration under way began before the
+        # first one was: the most recent reuse before any hydration under way, or the one before
+        # it while that is under an hour old, as a hydration that did not record itself may still
+        # be under way.
         stamps = [
             min(stamp(candidate), now)
             for candidate in candidates
@@ -962,8 +966,8 @@ def _collect(
             and stamp(candidate) < min(active, default=math.inf)
         ]
         settled = [value for value in stamps if value < now - WORKING_SET_SETTLED]
-        last = min(max(stamps, default=math.inf), max(settled, default=math.inf))
-    working_since = min([min(last, now), *active]) - WORKING_SET
+        anchors.append(min(max(stamps, default=math.inf), max(settled, default=math.inf)))
+    working_since = min([now, *anchors, *active]) - WORKING_SET
     # Below critical headroom the working set goes too, oldest first, and keeps going (as admission's
     # latch holds rounds back) until free space is back over the low-water mark, where the latch
     # releases, so a latched host recovers without an operator.
@@ -980,7 +984,10 @@ def _collect(
 
     def working(candidate, usage, cap):
         """Kept as the working set. Deleting it frees space only until the next round downloads it
-        again (58 GiB on chungus2, ref 571): only critically short space or the size cap deletes it."""
+        again (58 GiB on chungus2, ref 571): only critically short space or the size cap deletes it,
+        the cap only as this run's full inventory measured it. An estimate only ever grows, so it
+        can still count private data deleted since (a round's own cache cleanup); it may still
+        start a walk or delete colder entries."""
         clock = stamp(candidate)
         return (
             urgent
@@ -989,7 +996,7 @@ def _collect(
             and clock >= working_since
             and now - clock < LIFETIME
             and not (critical and usage.free < headroom(usage.total, LOW, scaled=False))
-            and remaining <= cap
+            and (remaining <= cap or mode != "full")
         )
 
     for clock, entry, key in sorted(candidates, key=stamp):
