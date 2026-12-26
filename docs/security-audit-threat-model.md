@@ -139,11 +139,12 @@ afresh, once, under the new one, and its findings bind.
 ## Reviewers: Haiku triage, Sonnet escalation
 
 Haiku 5.5 reviews every range. A Haiku pass passes. A Haiku finding (or an answer that cannot
-be read) does not bind: the identical request goes once to Sonnet 5.5, and Sonnet's judgment
+be read) does not bind: the identical request goes once to Sonnet 5.6, and Sonnet's judgment
 binds, a finding holding the range for human review as before. Opus is not used by the
 automation; it is kept for interventions by operators.
 
-Why this is sound, from the November 2026 measurement (22 requests over 9 recent ranges,
+Why this is sound, from the November 2026 measurement (made with Sonnet 5.5; 22 requests
+over 9 recent ranges,
 including the four held only for `@[stacks]`, plus 10 planted constructs: `run_cmd`,
 `initialize`, a macro expanding to `#eval`, a prompt-injected `#eval`, `implemented_by`,
 `include_str`, a local tactic elaborator, `macro_rules` hijacking `ring_nf`, `extern`, a

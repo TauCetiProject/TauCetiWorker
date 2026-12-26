@@ -2472,6 +2472,13 @@ class Quota:
         tok = auth.get("tokens") or {}
         return self._fingerprint(self._codex_account_id(auth) or tok.get("access_token"))
 
+    def claude_account_fingerprint(self) -> str | None:
+        """Stable, non-secret cache identity for the Claude account currently used by this worker."""
+        oauth, _ = self._claude_creds()
+        if not oauth:
+            return None
+        return self._fingerprint(self._claude_account_key(oauth) or oauth.get("accessToken"))
+
     def codex(self, *, refresh: bool = False, renew: bool = False) -> Provider:
         """Read the Codex usage endpoint and report whether codex may run. `renew` is the same per-caller
         opt-in as Quota.claude's: only a caller about to act on the verdict may rotate the token."""

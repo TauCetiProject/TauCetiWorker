@@ -104,7 +104,7 @@ def make_profile(explicit=False):
         effort="high",
         model_source="--author-model" if explicit else "repository default",
         effort_source="repository default",
-        fallback_model=None if explicit else LUNA,
+        fallback_models=() if explicit else (LUNA,),
     )
 
 
@@ -245,7 +245,7 @@ def round_outcome(transcript, *, rc=1, account=True, selected_model=SOL):
         tc.agents.warn_red = lambda msg: calls.append(("warn", msg))
         try:
             tc.agents.note_codex_round_rejection(
-                cfg, profile, tc.agents.replace(profile, model=selected_model, fallback_model=None)
+                cfg, profile, tc.agents.replace(profile, model=selected_model, fallback_models=())
             )
             following = tc.resolve_codex_model_access(cfg, profile)
         finally:

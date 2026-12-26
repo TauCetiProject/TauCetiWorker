@@ -34,7 +34,9 @@ from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
     AGY_CMD,
     AUTHORING_DEFAULTS,
+    CLAUDE_AUTHORING_FALLBACK_MODELS,
     CLAUDE_CMD,
+    CLAUDE_MODEL_ACCESS_TTL,
     CODEX_AUTHORING_FALLBACK_MODEL,
     CODEX_MODEL_ACCESS_TTL,
     EX_CLAIM_COLLISION,
@@ -80,7 +82,11 @@ class AuthoringProfile:
     effort: str | None
     model_source: str
     effort_source: str
-    fallback_model: str | None = None
+    fallback_models: tuple[str, ...] = ()
+
+    @property
+    def fallback_model(self) -> str | None:
+        return self.fallback_models[0] if self.fallback_models else None
 
 
 def _validate_kiro_model_pin(model: str, source: str) -> str:
@@ -123,7 +129,11 @@ def resolve_authoring_profile(
 
     cli_model = cli_model.strip() if cli_model else None
     cli_effort = cli_effort.strip() if cli_effort else None
-    resolved_fallback_model = resolved_fallback_model.strip() if resolved_fallback_model else None
+    resolved_fallbacks = (
+        tuple(part.strip() for part in resolved_fallback_model.split(",") if part.strip())
+        if resolved_fallback_model
+        else ()
+    )
     key = provider.upper()
     model_env = f"TAUCETI_AUTHORING_{key}_MODEL"
     effort_env = f"TAUCETI_AUTHORING_{key}_EFFORT"
@@ -166,16 +176,18 @@ def resolve_authoring_profile(
         _reject_retired_opus(model, model_source)
     if effort and not re.fullmatch(r"[A-Za-z0-9._-]+", effort):
         raise Die(f"authoring effort for {provider} contains unsupported characters: {effort!r}")
-    fallback_model = None
-    if provider == "codex":
-        if resolved_fallback_model:
+    fallback_models: tuple[str, ...] = ()
+    if provider in ("codex", "claude"):
+        if resolved_fallbacks:
             # Internal loop-child handoff: the parent already resolved whether its model was a default
             # (eligible for fallback) or an operator pin. Without this provenance, pinning the resolved
-            # Sol model into the child would accidentally turn the default into an explicit override.
-            fallback_model = resolved_fallback_model
-        elif model_source == "repository default" and model == AUTHORING_DEFAULTS["codex"][0]:
-            fallback_model = CODEX_AUTHORING_FALLBACK_MODEL
-    return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_model)
+            # model into the child would accidentally turn the default into an explicit override.
+            fallback_models = resolved_fallbacks
+        elif model_source == "repository default" and model == AUTHORING_DEFAULTS[provider][0]:
+            fallback_models = (
+                (CODEX_AUTHORING_FALLBACK_MODEL,) if provider == "codex" else CLAUDE_AUTHORING_FALLBACK_MODELS
+            )
+    return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_models)
 
 
 def _authoring_profile(value: AuthoringProfile | str) -> AuthoringProfile:
@@ -186,7 +198,7 @@ _CODEX_MODEL_ERROR_STATUSES = {400, 403, 404}
 _CODEX_MODEL_ERROR_MESSAGE = re.compile(
     r"not supported when using codex"
     r"|does not exist or you do not have access"
-    r"|(?:no|do not have) access to (?:this )?model"
+    r"|(?:no|(?:do|does) not have) access to (?:this )?model"
     r"|model[_ ]not[_ ]found|model metadata for .*? not found"
     r"|unsupported model|invalid model|unknown model"
     r"|model .*?not entitled|not entitled to (?:this |use )?model",
@@ -370,9 +382,9 @@ def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> Author
             _record_codex_model_access(cfg, fp, profile, available)
 
     if available:
-        return replace(profile, fallback_model=None)
+        return replace(profile, fallback_models=())
     log(f"codex: {profile.model} is unavailable to this subscription; using {fallback}")
-    return replace(profile, model=fallback, model_source="subscription fallback", fallback_model=None)
+    return replace(profile, model=fallback, model_source="subscription fallback", fallback_models=())
 
 
 def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, available: bool) -> None:
@@ -415,6 +427,117 @@ def note_codex_round_rejection(cfg: Config, profile: AuthoringProfile, selected:
             f"Later rounds use {profile.fallback_model} until the cached result expires."
             if fp is not None
             else "No Codex account fingerprint, so the miss is not cached."
+        )
+    )
+
+
+# Claude Code prints its own wording, not the API's, for a model the account cannot use (404), a plan
+# without the model, and a client older than the model's minimum version (400).
+_CLAUDE_MODEL_ERROR_MESSAGE = re.compile(
+    r"issue with the selected model"
+    r"|not available with the Claude \w+ plan"
+    r"|does not support this model"
+    r"|not_found_error"
+    r"|model:\s*\S+\s*(?:not found|does not exist)"
+    r"|does not exist or you do not have access"
+    r"|(?:no|(?:do|does) not have) access to (?:this )?model"
+    r"|model[_ ]not[_ ]found"
+    r"|unsupported model|invalid model|unknown model"
+    r"|model .*?not (?:available|entitled|supported)|not entitled to (?:this |use )?model",
+    re.I,
+)
+
+
+def _claude_model_rejected(terminal_failure: str | None) -> str | None:
+    """Return a short rejection detail when Claude refused the requested model before doing work."""
+    if not isinstance(terminal_failure, str) or not terminal_failure.strip():
+        return None
+    text = terminal_failure.strip()
+    if _CLAUDE_MODEL_ERROR_MESSAGE.search(text):
+        return text.splitlines()[0][:240]
+    return None
+
+
+def resolve_claude_model_access(cfg: Config, profile: AuthoringProfile) -> AuthoringProfile:
+    """Apply a cached Claude model-access fallback without running a preflight probe.
+
+    Claude Code has no free ephemeral probe, so the default model runs directly until a 0-turn round
+    confirms a model-access rejection and caches the next model in ``profile.fallback_models``.
+    """
+    fallbacks = profile.fallback_models
+    if profile.provider != "claude" or not fallbacks:
+        return profile
+
+    chain = (profile.model, *fallbacks)
+    fp = Quota(cfg).claude_account_fingerprint()
+    cache_path = cfg.quota_cache / "claude-model-access.json"
+    cached = _read_json_file(cache_path) or {}
+    fetched_at = cached.get("fetched_at")
+    age_ok = (
+        isinstance(fetched_at, (int, float))
+        and not isinstance(fetched_at, bool)
+        and time.time() - fetched_at <= CLAUDE_MODEL_ACCESS_TTL
+    )
+    cached_selected = cached.get("selected_model")
+    if (
+        fp is not None
+        and cached.get("fp") == fp
+        and cached.get("primary_model") == profile.model
+        and cached.get("fallback_models") == list(fallbacks)
+        and age_ok
+        and isinstance(cached_selected, str)
+        and cached_selected in chain
+    ):
+        selected_model = cached_selected
+    else:
+        selected_model = profile.model
+
+    if selected_model == profile.model:
+        return replace(profile, fallback_models=())
+    log(f"claude: {profile.model} is unavailable to this subscription; using {selected_model}")
+    return replace(profile, model=selected_model, model_source="subscription fallback", fallback_models=())
+
+
+def _record_claude_model_access(cfg: Config, fp: str, profile: AuthoringProfile, selected_model: str) -> None:
+    cfg.quota_cache.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(
+        cfg.quota_cache / "claude-model-access.json",
+        {
+            "fetched_at": int(time.time()),
+            "fp": fp,
+            "primary_model": profile.model,
+            "fallback_models": list(profile.fallback_models),
+            "selected_model": selected_model,
+        },
+    )
+
+
+def note_claude_round_rejection(cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile) -> None:
+    """Cache a 0-turn Claude model rejection so the next round steps down ``profile.fallback_models``."""
+    run = take_last_agent_run()
+    if not run or run.get("provider") != "claude" or not run.get("rc") or run.get("saw_work"):
+        return
+    detail = _claude_model_rejected(run.get("terminal_failure"))
+    if not detail:
+        return
+    chain = (profile.model, *profile.fallback_models)
+    try:
+        idx = chain.index(selected.model)
+    except ValueError:
+        idx = len(chain) - 1
+    if idx >= len(chain) - 1:
+        warn_red(f"claude: the authoring round rejected the fallback model {selected.model} ({detail})")
+        return
+    next_model = chain[idx + 1]
+    fp = Quota(cfg).claude_account_fingerprint()
+    if fp is not None:
+        _record_claude_model_access(cfg, fp, profile, next_model)
+    warn_red(
+        f"claude: the authoring round rejected {selected.model} ({detail}). "
+        + (
+            f"Later rounds use {next_model} until the cached result expires."
+            if fp is not None
+            else "No Claude account fingerprint, so the miss is not cached."
         )
     )
 

@@ -50,7 +50,7 @@ MAX_COMMITS = 20
 # does not bind a protocol-8 range: it is inspected afresh, once (docs/security-audit-threat-model.md).
 PROTOCOL = 8
 TRIAGE_MODEL = "claude-haiku-5-5"
-ESCALATION_MODEL = "claude-sonnet-5-5"
+ESCALATION_MODEL = "claude-sonnet-5-6"
 REVIEWER_EFFORT = "high"
 REVIEWER_TIMEOUT = 1800
 MAX_BYTES = 1024 * 1024  # Batch target: about 600k tokens of Lean source, inside the reviewer's 1M context.

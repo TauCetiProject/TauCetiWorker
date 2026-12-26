@@ -290,8 +290,8 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                 tail += ["--author-model", profile.model]
                 if profile.effort:
                     tail += ["--author-effort", profile.effort]
-                if profile.fallback_model:
-                    tail += ["--resolved-author-fallback-model", profile.fallback_model]
+                if profile.fallback_models:
+                    tail += ["--resolved-author-fallback-model", ",".join(profile.fallback_models)]
             # --account must travel to the child: the child is what actually spends, and this argv is
             # built explicitly rather than inherited, so a flag omitted here is a check that silently
             # does not happen for the entire loop.
