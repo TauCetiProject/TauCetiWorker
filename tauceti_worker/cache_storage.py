@@ -577,6 +577,9 @@ def _plan(record, pool, observed, now):
     at = _recorded_at(record)
     if not at or record.get("pool") != str(pool) or not isinstance(record.get("devices"), dict):
         return ("unknown", None) if waiting else ("full", "no inventory")
+    if record.get("stale"):
+        # It counted build trees deleted since (`collect`): only a walk tells what is left.
+        return ("unknown", None) if waiting else ("full", str(record["stale"]))
     estimate = {}
     for device, (_, usage, cap) in observed.items():
         row = record["devices"].get(str(device))
@@ -747,6 +750,14 @@ def _collect(
     elif mode == "estimated" and reclaimed_trees:
         # The last inventory counted the trees just deleted, and an estimate only ever grows it.
         mode, plan, reason = "skipped", None, "build trees reclaimed"
+    if reclaimed_trees and mode != "full" and not dry and isinstance(record.get("devices"), dict):
+        # Nor may a later run's estimate count them: as an overage of the cap it would delete the
+        # working set. The next run walks (`_plan`).
+        record = dict(record, stale="build trees reclaimed")
+        try:
+            atomic_json(record_path, record)
+        except OSError as error:
+            note(report, "errors", f"{record_path}: {error}")
     if mode == "estimated":
         before = plan
         # Entries a checkout links are kept until a full inventory tells busy from idle checkouts,
@@ -913,19 +924,30 @@ def _collect(
             return True
         return False
 
-    # The pool's working set: the entries reused within WORKING_SET of its most recent reuse, which
-    # is the build its rounds hydrate (or last hydrated, if they have stopped since). A future stamp
-    # (a clock stepped back) counts as now, and a deletion left half done is no reuse.
-    stamps = [
-        min(stamp(candidate), now)
-        for candidate in candidates
-        if candidate[1].parent.name == "entries" and not candidate[1].name.endswith(".retention-deleting")
-    ]
-    settled = [value for value in stamps if value < now - WORKING_SET_SETTLED]
-    working_since = min(max(stamps, default=math.inf), max(settled, default=math.inf)) - WORKING_SET
+    # The pool's working set: the entries reused within WORKING_SET before the last hydration that
+    # completed began (`expanded_cache.hydrating`), and since. That is the build its rounds hydrate,
+    # or last hydrated if they have stopped since. A hydration under way extends it back to when it
+    # began: the build before it may be the one it is reusing. A future time (a clock stepped back)
+    # counts as now, and a deletion left half done is no reuse.
+    last, active = expanded_cache.hydrations(pool, prune=not dry) if owned else (None, [])
+    active = [min(value, now) for value in active]
+    if last is None:
+        # No hydration recorded one (an older runtime): the most recent reuse before any hydration
+        # under way, or the one before it while that is under an hour old, as a hydration that did
+        # not record itself may still be under way.
+        stamps = [
+            min(stamp(candidate), now)
+            for candidate in candidates
+            if candidate[1].parent.name == "entries"
+            and not candidate[1].name.endswith(".retention-deleting")
+            and stamp(candidate) < min(active, default=math.inf)
+        ]
+        settled = [value for value in stamps if value < now - WORKING_SET_SETTLED]
+        last = min(max(stamps, default=math.inf), max(settled, default=math.inf))
+    working_since = min([min(last, now), *active]) - WORKING_SET
     # Below critical headroom the working set goes too, oldest first, and keeps going (as admission's
-    # latch holds rounds back) until free space is back over the low-water mark, so a latched host
-    # recovers without an operator.
+    # latch holds rounds back) until free space is back over the low-water mark, where the latch
+    # releases, so a latched host recovers without an operator.
     critical_marker = activity_root() / f"critical-{pool.stat().st_dev}.json" if owned else None
     critical = bool(critical_marker and read_json(critical_marker).get("active", False))
     kept_working_set = 0
@@ -936,6 +958,21 @@ def _collect(
             for candidate in candidates
             if release_kind(candidate[1], (), pool) == "pool entry" and not kept_path(candidate[1], keep)
         ]
+
+    def working(candidate, usage, cap):
+        """Kept as the working set. Deleting it frees space only until the next round downloads it
+        again (58 GiB on chungus2, ref 571): only critically short space or the size cap deletes it."""
+        clock = stamp(candidate)
+        return (
+            urgent
+            and candidate[1].parent.name == "entries"
+            and not candidate[1].name.endswith(".retention-deleting")
+            and clock >= working_since
+            and now - clock < LIFETIME
+            and not (critical and usage.free < headroom(usage.total, LOW, scaled=False))
+            and remaining <= cap
+        )
+
     for clock, entry, key in sorted(candidates, key=stamp):
         if out_of_time():
             break
@@ -950,19 +987,10 @@ def _collect(
                 continue
         if entry.parent.name in ("downloads", "staging", "helpers") and now - stamp((clock, entry, key)) < 4 * 3600:
             continue
+        if usage.free >= headroom(usage.total, LOW, scaled=False):
+            critical = False  # admission's latch releases here; a later fall starts afresh
         critical = critical or usage.free < headroom(usage.total, CRITICAL)
-        if (
-            urgent
-            and not releasing
-            and entry.parent.name == "entries"
-            and not entry.name.endswith(".retention-deleting")
-            and stamp((clock, entry, key)) >= working_since
-            and now - stamp((clock, entry, key)) < LIFETIME
-            and not (critical and usage.free < headroom(usage.total, LOW, scaled=False))
-            and remaining <= cap
-        ):
-            # Deleting the working set frees space only until the next round downloads it again (58
-            # GiB on chungus2, ref 571): only critically short space or the size cap deletes it.
+        if not releasing and working((clock, entry, key), usage, cap):
             kept_working_set += 1
             continue
         try:
@@ -971,6 +999,9 @@ def _collect(
                 # Hydration refreshes the reuse stamp under this key's shared lock, so it can land
                 # between the look above and this lock: decide expiry again on the stamp now held.
                 if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
+                    continue
+                if not releasing and working((clock, entry, key), usage, cap):
+                    kept_working_set += 1
                     continue
                 if disposable_stage and now - stamp((clock, entry, key)) < 4 * 3600:
                     continue
@@ -1012,23 +1043,23 @@ def _collect(
                     # A release counts the pool's own names exactly: a kept store's one link holds.
                     if i.st_nlink <= (1 if entry.is_dir() else 0) + (count if releasing else max(1, count))
                 )
-                if (
-                    not disposable_stage
-                    and not reclaimable
-                    and (releasing or (urgent and now - stamp((clock, entry, key)) < LIFETIME))
-                ) or (
+                if releasing and (
+                    not reclaimable
                     # A release keeps an entry any path outside the pool still links (a kept or
                     # busy build tree, judged by the entry's own outputs), even if another of its
                     # files is pool-only: the next hydration of that tree would miss it.
-                    releasing
-                    and any(
+                    or any(
                         i.st_nlink > (1 if entry.is_dir() else 0) + count
                         for p, i, count in zip(payload, infos, aliases, strict=True)
                         if p.name in output_names
                     )
                 ):
-                    # Deleting it would free nothing: a build tree outside the pool links all of it.
                     report["linked_outside_pool"] = report.get("linked_outside_pool", 0) + 1
+                    continue
+                if not disposable_stage and urgent and now - stamp((clock, entry, key)) < LIFETIME and not reclaimable:
+                    # Deleting it alone would free nothing: other names link all of its payload (a
+                    # build tree outside the pool, or another entry with the same outputs).
+                    report["no_reclaimable_payload"] = report.get("no_reclaimable_payload", 0) + 1
                     continue
                 if releasing and not guard.idle(*zip(payload, infos, strict=True), recent_ok=True):
                     note(report, "protected", f"{entry}: open")
@@ -1100,12 +1131,25 @@ def _collect(
     if owned and not releasing:
         from .canonical_store import sweep
 
+        sweeping = dict(urgent=urgent)
+
+        def pressure(freed):
+            # Urgency during the sweep, as in the bundle loop: it ends once free space is back over
+            # where urgent collection stops and the pool is under its cap, and returns under the floor.
+            usage, cap = limits(pool)
+            if sweeping["urgent"] and usage.free >= restored(usage, pool_floor) and remaining - freed <= cap:
+                sweeping["urgent"] = False
+            elif not sweeping["urgent"] and usage.free < pool_floor:
+                sweeping["urgent"] = True
+            return sweeping["urgent"]
+
         # Canonical objects (and their adopted pool alias) go once no checkout or store links them.
         freed = sweep(
             pool,
             report,
             dry=dry,
             urgent=urgent,
+            pressure=None if dry else pressure,
             now=now,
             lifetime=LIFETIME,
             remove=remove,
