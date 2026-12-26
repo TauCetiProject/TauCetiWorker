@@ -181,11 +181,13 @@ def _keep_floor(pool, *, prune, stop, seconds):
         return None
     with contextlib.ExitStack() as held:
         try:
-            held.callback(os.close, expanded_cache.lease(pool))
+            held.callback(expanded_cache.lease(pool).close)
         except BlockingIOError:
             return None  # the pool is being released (`retention.release_pool`)
-        except OSError:
-            pass  # then a release cannot take it either
+        except OSError as error:
+            if not expanded_cache.lease_unavailable(error):
+                return None
+            # Otherwise a release cannot take it either.
         try:
             held.enter_context(locked(directory / "floor-prune.lock"))
         except BlockingIOError:
@@ -298,6 +300,11 @@ def ownership_problem(pool):
         return f"the build pool {pool} has no ownership record"
     if read_json(marker) != dict(version=1, uid=os.getuid()):
         return f"the build pool {pool} has an unrecognized ownership record"
+    from .canonical_store import NAMESPACE
+
+    for name in ("entries", "artifacts", "archives", "locks", NAMESPACE, f"{NAMESPACE}/objects", f"{NAMESPACE}/meta"):
+        if (pool / name).is_symlink():
+            return f"the build pool's {name} is a symlink"
     return None
 
 
@@ -638,13 +645,14 @@ def collect(configs, *, releasing=False, **options):
     pool = expanded_cache.root()
     with contextlib.ExitStack() as held:
         busy = False
-        if not releasing and not options.get("dry") and (pool / "owner.json").is_file():
+        if not releasing and not options.get("dry"):
+            # Whether or not the pool is owned yet: a round may make it meanwhile.
             try:
-                held.callback(os.close, expanded_cache.lease(pool))
+                held.callback(expanded_cache.lease(pool).close)
             except BlockingIOError:
                 busy = True
-            except OSError:
-                pass  # then a release cannot take it either
+            except OSError as error:
+                busy = not expanded_cache.lease_unavailable(error)  # else a release cannot take it either
         return _collect(configs, releasing=releasing, pool_released=busy, **options)
 
 
@@ -659,11 +667,14 @@ def _collect(
     releasing=False,
     keep=(),
     locks_held=False,
+    claimants=None,
+    identity=None,
     pool_released=False,
 ):
     from .retention import (
         LIFETIME,
         fresh_report,
+        mount_points,
         note,
         open_files,
         past,
@@ -687,6 +698,13 @@ def _collect(
             owned = True
         except (OSError, ValueError) as error:
             note(report, "errors", str(error))
+    if releasing and (
+        not owned or (identity is not None and (pool.stat().st_dev, pool.stat().st_ino) != tuple(identity))
+    ):
+        # The pool the release validated, or nothing at all: not even the private trees.
+        note(report, "errors", f"{pool}: not the build pool being released")
+        return report
+    mounts = mount_points() if releasing else []
     # Private cache reclamation must still work if sharing is disabled/unavailable.
     paths = list(dict.fromkeys(list(roots(configs, pool))[0 if owned else 1 :]))
     from .activity import root as activity_root
@@ -708,6 +726,7 @@ def _collect(
         force=releasing,
         keep=keep,
         locks_held=locks_held,
+        claimants=claimants,
     )
     reclaimed_trees = bool(report.get("idle_build_trees", {}).get("workers"))
     protected = {
@@ -929,7 +948,7 @@ def _collect(
     # or last hydrated if they have stopped since. A hydration under way extends it back to when it
     # began: the build before it may be the one it is reusing. A future time (a clock stepped back)
     # counts as now, and a deletion left half done is no reuse.
-    last, active = expanded_cache.hydrations(pool, prune=not dry) if owned else (None, [])
+    last, active = expanded_cache.hydrations(pool, prune=not dry and not releasing) if owned else (None, [])
     active = [min(value, now) for value in active]
     if last is None:
         # No hydration recorded one (an older runtime): the most recent reuse before any hydration
@@ -1064,8 +1083,13 @@ def _collect(
                 if releasing and not guard.idle(*zip(payload, infos, strict=True), recent_ok=True):
                     note(report, "protected", f"{entry}: open")
                     continue
+                if releasing and (entry.with_name(entry.name + ".retention-deleting").exists() or mounts is None):
+                    # An earlier deletion staged beside it is the automatic collector's to finish,
+                    # and without the mount table a mount inside the entry cannot be ruled out.
+                    note(report, "protected", f"{entry}: left to the automatic collector")
+                    continue
                 unique = sum(p.stat().st_blocks * 512 for p in names if p.is_file() and p.stat().st_nlink == 1)
-                remove(entry, pool, report, dry=dry, check_users=False, mounts=[])
+                remove(entry, pool, report, dry=dry, check_users=False, mounts=mounts if releasing else [])
                 if not dry and not entry.exists():
                     remaining -= unique
                     removed_bytes[pool_device] = removed_bytes.get(pool_device, 0) + unique

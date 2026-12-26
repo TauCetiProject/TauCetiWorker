@@ -872,7 +872,7 @@ def below_low_water(path):
 
 
 def reclaim_idle_build_trees(
-    configs, report, *, opened, dry=False, deadline=None, force=False, keep=(), locks_held=False
+    configs, report, *, opened, dry=False, deadline=None, force=False, keep=(), locks_held=False, claimants=None
 ):
     """Below the low-water mark, delete the build trees and Lake stores of every worker with no
     round running (`worker_build_trees`); returns the bytes freed. The pool's names alone free
@@ -890,7 +890,8 @@ def reclaim_idle_build_trees(
     ``force`` (`release_pool`, which also passes the paths to ``keep`` and allows only the
     `release_kind` paths, and leaves the deletions earlier runs staged to the automatic
     collector). With ``locks_held`` the caller holds every worker's `round.lock` and build-tree
-    lock already. The cost is a rehydrated or rebuilt tree at each such worker's next round.
+    lock already. ``claimants`` (default ``configs``) are every configuration whose claim on a
+    tree counts, deleted or not. The cost is a rehydrated or rebuilt tree at each such worker's next round.
     Linux only: the build-tree lock and the worker's home layout are only certain there."""
     if opened is None or sys.platform != "linux":
         return 0  # without open-file observations, no tree can be judged unused
@@ -902,7 +903,7 @@ def reclaim_idle_build_trees(
     # A path two configurations claim (roots sharing a data directory) has no single owner whose
     # locks would make it safe: leave it.
     claims = {}
-    for cfg in configs:
+    for cfg in configs if claimants is None else claimants:
         for _, trees in worker_build_trees(cfg):
             for tree, _ in trees:
                 key = os.path.realpath(tree)
@@ -1655,7 +1656,7 @@ def kept(path, keep):
     for other in keep:
         other = Path(os.path.realpath(other))
         # A checkout's parked `.lake` sits beside it (`round_worktrees._park`).
-        for name in (other, other.with_name(other.name + ".lake-between-rounds")):
+        for name in (other, *([other.with_name(other.name + ".lake-between-rounds")] if other.name else [])):
             if path == name or path.is_relative_to(name) or name.is_relative_to(path):
                 return True
     return False
@@ -1810,10 +1811,13 @@ def release_pool(*, dry=False, keep=()):
     if missing:
         raise Die("--keep: no such path: " + ", ".join(missing))
     pool = expanded_cache.root()
+    if str(pool) != os.path.realpath(pool):
+        # Every later step names the pool by this one string: no `..` or link to resolve.
+        raise Die(f"not releasing the build pool: {pool} is not its own canonical path")
     problem = ownership_problem(pool)
     if problem:
         raise Die(f"not releasing the build pool: {problem}")
-    pool = Path(os.path.abspath(pool))
+    identity = (pool.stat().st_dev, pool.stat().st_ino)
     with locked(root() / "cleanup.lock", dry=dry), contextlib.ExitStack() as held:
         roots = _release_roots()
         for path, _ in roots:
@@ -1834,7 +1838,7 @@ def release_pool(*, dry=False, keep=()):
         members, skipped = release_members(configs, pool)
         if not dry:
             try:
-                held.callback(os.close, expanded_cache.lease(pool, exclusive=True))
+                held.callback(expanded_cache.lease(pool, exclusive=True).close)
             except BlockingIOError:
                 raise Die(
                     "not releasing the build pool: a round, between-rounds relink or collector is using it"
@@ -1848,6 +1852,12 @@ def release_pool(*, dry=False, keep=()):
                     why = f"{cfg.wid}: {error}"
                 if why:
                     raise Die("not releasing the build pool: " + why)
+            # Under the lease and the workers' locks, nothing changes these any more: check again.
+            problem = ownership_problem(pool)
+            if problem or (pool.stat().st_dev, pool.stat().st_ino) != identity:
+                raise Die(f"not releasing the build pool: {problem or f'{pool} was replaced'}")
+            if [cfg.state for cfg in release_members(configs, pool)[0]] != [cfg.state for cfg in members]:
+                raise Die("not releasing the build pool: a worker's build pool changed meanwhile")
         unmatched = [
             str(path) for path in keep if not any(kept(row, [path]) for row in release_candidates(members, pool))
         ]
@@ -1879,7 +1889,9 @@ def release_pool(*, dry=False, keep=()):
         opened = open_files()
         if opened is None or release_blockers([cfg for cfg in configs if cfg.state not in member_states], opened):
             raise Die("not releasing the build pool: a worker started a round meanwhile")
-        report = collect(members, opened=opened, releasing=True, keep=keep, locks_held=True)
+        report = collect(
+            members, opened=opened, releasing=True, keep=keep, locks_held=True, claimants=configs, identity=identity
+        )
         report["release_pool"] = True
         report["skipped_workers"] = skipped
         report["keep"] = [str(path) for path in release_candidates(members, pool) if kept(path, keep)]

@@ -1323,7 +1323,11 @@ def release(pool, name, guard, *, dry=False, identity=None):
     candidates = [legacy(pool, name), directory / "objects" / name]
 
     def linked():
-        return any(path.is_symlink() for path in (Path(pool), directory, *(path.parent for path in candidates)))
+        meta = sidecar(directory, name)
+        return any(
+            path.is_symlink()
+            for path in (Path(pool), directory, *(path.parent for path in candidates), meta.parent.parent, meta.parent)
+        )
 
     if linked():
         return 0  # before the object lock too, which makes its directory

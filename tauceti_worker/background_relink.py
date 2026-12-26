@@ -417,13 +417,13 @@ def main(state_dir: str) -> int:
     ):
         try:
             leases.append(expanded_cache.lease(pool))
-        except BlockingIOError:
-            for held in leases:
-                os.close(held)
-            os.ftruncate(fd, 0)
-            os.close(fd)
-            return 0
         except OSError as error:
+            if isinstance(error, BlockingIOError) or not expanded_cache.lease_unavailable(error):
+                for held in leases:
+                    held.close()
+                os.ftruncate(fd, 0)
+                os.close(fd)
+                return 0
             log(f"canonical store: build pool lease not taken: {error}")
     from .lake_prune import relink_first
 
@@ -480,5 +480,5 @@ def main(state_dir: str) -> int:
         if not stopping:
             keep_floor(pool, stop=lambda: bool(stopping))
     for held in leases:
-        os.close(held)
+        held.close()
     return 0

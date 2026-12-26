@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import errno
 import fcntl
 import hashlib
 import itertools
@@ -68,27 +69,60 @@ def lease_path(pool):
     return pool.with_name(pool.name + LEASE)
 
 
+class Lease:
+    """Held flocks on the admission lease's files (`lease`), released by ``close``."""
+
+    def __init__(self):
+        self.fds = []
+
+    def close(self):
+        while self.fds:
+            with contextlib.suppress(OSError):
+                os.close(self.fds.pop())
+
+
 def lease(pool, *, exclusive=False, wait=0.0):
-    """An open descriptor holding the pool's admission lease, which the caller closes. Its users
-    (rounds, between-rounds relinks, automatic collectors) hold it shared; `retention.release_pool`
-    holds it exclusively while it deletes, so none of them starts meanwhile. Raises
-    BlockingIOError if it is not granted within ``wait`` seconds."""
-    path = lease_path(pool)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    """The pool's admission lease, which the caller closes. Its users (rounds, between-rounds
+    relinks, automatic collectors) hold it shared; `retention.release_pool` holds it exclusively
+    while it deletes, so none of them starts meanwhile. Two files: one beside the pool, there
+    before the pool is, and, once the pool is owned, `locks/release.lock` inside it, the same
+    file however the pool is reached (a bind mount of the pool alone, say). Raises
+    BlockingIOError if not granted within ``wait`` seconds, OSError if a file cannot be made."""
+    pool = Path(os.path.abspath(pool))
+    paths = [lease_path(pool)]
+    if (pool / "owner.json").is_file() and not pool.is_symlink():
+        paths.append(pool / "locks" / "release.lock")
+    held = Lease()
     deadline = time.monotonic() + wait
     try:
-        while True:
-            try:
-                fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-                return fd
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+            held.fds.append(fd)
+            while True:
+                try:
+                    fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        return held
     except BaseException:
-        os.close(fd)
+        held.close()
         raise
+
+
+def lease_unavailable(error):
+    """Whether a lease ``error`` is the path's, which a release meets too (and then refuses),
+    rather than this process's (descriptors exhausted, say), which only this user would miss."""
+    return isinstance(error, OSError) and error.errno in (
+        errno.EACCES,
+        errno.EPERM,
+        errno.EROFS,
+        errno.ENOENT,
+        errno.ENOTDIR,
+    )
 
 
 def record_user(state, pool):
@@ -96,22 +130,25 @@ def record_user(state, pool):
     deletes only the private build trees of workers of the pool it releases."""
     from .runtime_status import atomic_json
 
-    value = dict(pool=os.path.abspath(pool))
+    info = os.stat(pool)
+    value = dict(pool=os.path.abspath(pool), device=info.st_dev, inode=info.st_ino)
     if read_json(Path(state) / USER_RECORD) != value:
         atomic_json(Path(state) / USER_RECORD, value)
 
 
 def uses(state, pool):
-    """Whether a worker's recorded pool (`record_user`) is the directory ``pool``."""
-    recorded = read_json(Path(state) / USER_RECORD)
-    recorded = recorded.get("pool") if isinstance(recorded, dict) else None
+    """Whether a worker's recorded pool (`record_user`) is the directory ``pool``: by the inode
+    its round used, which its recorded path must still name."""
+    record = read_json(Path(state) / USER_RECORD)
+    recorded = record.get("pool")
     if not isinstance(recorded, str) or not recorded:
         return False
     try:
         mine, theirs = os.stat(pool), os.stat(recorded)
     except OSError:
         return False
-    return (mine.st_dev, mine.st_ino) == (theirs.st_dev, theirs.st_ino)
+    # The inode the round used, and the one its path names now: a retargeted alias is no member.
+    return (mine.st_dev, mine.st_ino) == (theirs.st_dev, theirs.st_ino) == (record.get("device"), record.get("inode"))
 
 
 def lock_path(pool, key):

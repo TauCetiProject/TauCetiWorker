@@ -4,7 +4,6 @@ branch-claim heartbeat, and the loop→child round spawn with process-group tear
 from __future__ import annotations
 
 import atexit
-import contextlib
 import fcntl
 import os
 import signal
@@ -41,7 +40,7 @@ class RoundContext:
         self.deadline = float(os.environ.get("TAUCETI_ROUND_DEADLINE") or (time.time() + ROUND_TIMEOUT))
         os.environ["TAUCETI_ROUND_DEADLINE"] = str(self.deadline)
         self._fd: int | None = None
-        self._lease: int | None = None
+        self._lease = None
         self._cleanups: list = []
         self._done = False
         self.interrupted = False
@@ -124,12 +123,12 @@ class RoundContext:
             log(f"resources: could not start sampling ({type(error).__name__}: {error})")
         return self
 
-    def _pool_lease(self, wait: float) -> int | None:
+    def _pool_lease(self, wait: float):
         """The build pool's admission lease, shared, for the life of the round, so
         `tauceti cleanup --release-pool` never deletes under it; called holding round.lock.
 
         While a release holds it, a loop's round waits as for round.lock and then yields to the
-        next selection; a one-off round refuses. A lease that cannot be made never fails a round:
+        next selection; a one-off round refuses. A lease file the path forbids never fails a round:
         the release then cannot make it either, and refuses."""
         from . import expanded_cache
 
@@ -144,12 +143,17 @@ class RoundContext:
                 raise ClaimCollision(f"{message} (still held after {wait:.0f}s)") from None
             raise Die(message) from None
         except OSError as error:
+            if not expanded_cache.lease_unavailable(error):
+                os.close(self._fd)
+                self._fd = None
+                raise Die(f"build pool lease not taken: {error}") from None
             log(f"build pool lease not taken: {error}")
             return None
-        try:
-            expanded_cache.record_user(self.cfg.state, pool)
-        except OSError as error:
-            log(f"build pool use not recorded: {error}")
+        if pool.is_dir():
+            try:
+                expanded_cache.record_user(self.cfg.state, pool)
+            except OSError as error:
+                log(f"build pool use not recorded: {error}")
         return fd
 
     def add_cleanup(self, fn) -> None:
@@ -183,8 +187,7 @@ class RoundContext:
                 pass
             self._fd = None
         if self._lease is not None:
-            with contextlib.suppress(OSError):
-                os.close(self._lease)
+            self._lease.close()
             self._lease = None
 
     def __exit__(self, *exc) -> bool:
