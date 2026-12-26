@@ -1411,6 +1411,56 @@ class ActivityTests(unittest.TestCase):
         s = a.cached()["summary"]
         self.assertEqual(sum(r["finished"] for r in s["rounds"]["total"].values()), 1)
 
+    def test_history_cutoff_keeps_the_receipt_that_set_it(self):
+        # Some SQLite versions keep 15 significant digits when converting REAL to TEXT;
+        # these two timestamps then round up and down respectively.
+        dead = dict(pid=999999999, hostname=__import__("socket").gethostname())
+        for started in (1797286284.101649, 1797286284.101651):
+            for scenario in ("together", "split", "interrupted"):
+                with (
+                    self.subTest(started=started, scenario=scenario),
+                    tempfile.TemporaryDirectory() as root,
+                    patch.dict(os.environ, {"TAUCETI_ACTIVITY_DIR": root}),
+                ):
+                    a.emit("round_started", key="first:start", at=started, round_id="first", **dead)
+                    if scenario == "split":
+                        a.prepare(now=started + 60)
+                    if scenario != "interrupted":
+                        a.emit(
+                            "round_finished",
+                            key="first",
+                            at=started + 30,
+                            round_id="first",
+                            round_type="review",
+                            outcome="completed",
+                        )
+                    # Cleanup runs on every refresh; the first record must survive each one.
+                    for now in (started + 60, started + 120):
+                        a.prepare(now=now)
+                        s = a.cached()["summary"]
+                        self.assertEqual(s["history_since"], started)
+                        if scenario == "interrupted":
+                            self.assertEqual((s["interrupted_unfinished"], s["running"]), (1, 0))
+                        else:
+                            self.assertEqual(s["rounds"]["total"]["review"]["finished"], 1)
+                    with contextlib.closing(a._connect()) as db:
+                        cutoff = db.execute("SELECT value FROM meta WHERE key='history_cutoff'").fetchone()[0]
+                    # Stored exactly, independent of how this SQLite build formats a REAL.
+                    self.assertEqual(cutoff, repr(started))
+
+    def test_existing_history_cutoff_is_kept_as_stored(self):
+        started = 1797286284.101649
+        with contextlib.closing(a._connect()) as db, db:
+            db.execute("INSERT INTO meta VALUES ('history_cutoff','1797286284.10165')")
+        a.emit("round_started", key="first:start", at=started, round_id="first")
+        self.finish(30, rid="later")
+        a.prepare(now=self.now)
+        with contextlib.closing(a._connect()) as db:
+            self.assertEqual(
+                db.execute("SELECT value FROM meta WHERE key='history_cutoff'").fetchone()[0], "1797286284.10165"
+            )
+            self.assertEqual([r[0] for r in db.execute("SELECT id FROM rounds")], ["later"])
+
     def test_history_cutoff_keeps_native_rounds_and_preserves_older_pr_identities(self):
         with contextlib.closing(a._connect()) as db, db:
             db.execute(
