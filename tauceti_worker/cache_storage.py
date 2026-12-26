@@ -854,23 +854,23 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     # or last hydrated if they have stopped since. A hydration under way extends it back to when it
     # began: the build before it may be the one it is reusing. A future time (a clock stepped back)
     # counts as now, and a deletion left half done is no reuse.
-    last, active, unpinned = expanded_cache.hydrations(pool, prune=not dry) if owned else (None, [], False)
+    last, active, _ = expanded_cache.hydrations(pool, prune=not dry) if owned else (None, [], False)
     active = [min(value, now) for value in active]
     anchors = [] if last is None else [last]
-    if last is None or unpinned:
-        # No completion recorded (an older runtime), or a hydration under way began before the
-        # first one was: the most recent reuse before any hydration under way, or the one before
-        # it while that is under an hour old, as a hydration that did not record itself may still
-        # be under way.
-        stamps = [
-            min(stamp(candidate), now)
-            for candidate in candidates
-            if candidate[1].parent.name == "entries"
-            and not candidate[1].name.endswith(".retention-deleting")
-            and stamp(candidate) < min(active, default=math.inf)
-        ]
-        settled = [value for value in stamps if value < now - WORKING_SET_SETTLED]
-        anchors.append(min(max(stamps, default=math.inf), max(settled, default=math.inf)))
+    # Always also the reuse stamps, whichever anchor is older: a hydration may not have recorded
+    # itself (an older runtime during an upgrade, or a record it could not write), or may have begun
+    # before the first completion was recorded. The most recent reuse before any hydration under
+    # way, or the one before it while that is under an hour old, as such a hydration may still be
+    # under way. Where records are complete this is the newest build, so it seldom moves the anchor.
+    stamps = [
+        min(stamp(candidate), now)
+        for candidate in candidates
+        if candidate[1].parent.name == "entries"
+        and not candidate[1].name.endswith(".retention-deleting")
+        and stamp(candidate) < min(active, default=math.inf)
+    ]
+    settled = [value for value in stamps if value < now - WORKING_SET_SETTLED]
+    anchors.append(min(max(stamps, default=math.inf), max(settled, default=math.inf)))
     working_since = min([now, *anchors, *active]) - WORKING_SET
     # Below critical headroom the working set goes too, oldest first, and keeps going (as admission's
     # latch holds rounds back) until free space is back over the low-water mark, where the latch
@@ -995,8 +995,15 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     for parent in (pool / "status", pool / "helpers"):
         for path in parent.glob("*") if owned else ():
             try:
-                if path.is_file() and not path.is_symlink() and now - path.stat().st_mtime > LIFETIME:
+                info = path.lstat()
+                if path.is_file() and not path.is_symlink() and now - info.st_mtime > LIFETIME:
                     remove(path, pool, report, dry=dry, check_users=False, mounts=[])
+                    if not dry and not path.exists() and info.st_nlink == 1:
+                        # The cap check before and during the sweep counts it as gone.
+                        remaining -= info.st_blocks * 512
+                        removed_bytes[info.st_dev] = removed_bytes.get(info.st_dev, 0) + info.st_blocks * 512
+            except FileNotFoundError:
+                continue
             except OSError as error:
                 note(report, "errors", str(error))
     # Publication links its private staging file before making a canonical name,
@@ -1030,7 +1037,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         # the canonical sweep then evicts only what has expired. Free space may also have fallen
         # below the floor since this run began.
         usage, cap = limits(pool)
-        if urgent and usage.free >= restored(usage, pool_floor) and remaining <= cap:
+        # As for the working set, only this run's full inventory can hold the sweep urgent for the
+        # cap: an estimate can count data deleted since, and leased objects would go for it.
+        if urgent and usage.free >= restored(usage, pool_floor) and (remaining <= cap or mode != "full"):
             urgent = False
         elif usage.free < pool_floor:
             urgent = True
@@ -1043,7 +1052,8 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             # Urgency during the sweep, as in the bundle loop: it ends once free space is back over
             # where urgent collection stops and the pool is under its cap, and returns under the floor.
             usage, cap = limits(pool)
-            if sweeping["urgent"] and usage.free >= restored(usage, pool_floor) and remaining - freed <= cap:
+            over = mode == "full" and remaining - freed > cap
+            if sweeping["urgent"] and usage.free >= restored(usage, pool_floor) and not over:
                 sweeping["urgent"] = False
             elif not sweeping["urgent"] and usage.free < pool_floor:
                 sweeping["urgent"] = True

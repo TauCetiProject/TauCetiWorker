@@ -800,9 +800,10 @@ reserve or the start reserve, where either is higher); with the floor turned off
 stop reserve as before. Urgent collection keeps the pool's working set: the entries reused since 6
 hours (`WORKING_SET`) before the last hydration that completed began, or before a hydration still
 under way began, or before the completion that preceded it began, if earlier. Each hydration records itself under the pool's `hydrations/` while it
-runs and in `hydrated.json` once complete; without that record (an older runtime) the window counts
-from the most recent reuse, or from the one before it while that is under an hour old; so it does
-also while a hydration that began before the first recorded completion is under way. A short lock
+runs and in `hydrated.json` once complete. The window also counts from the most recent reuse before
+any hydration under way, or from the one before it while that is under an hour old, whichever is
+older, for hydrations that recorded nothing (an older runtime, or a record that could not be
+written). A short lock
 (`hydrations/.lock`) covers each record's publication and removal and the collector's reading of
 them, never the hydration itself. Deleting the
 working set frees space only until the next round downloads it again (chungus2, ref 571: about 58
@@ -810,7 +811,8 @@ GiB). It goes, oldest first, only for the size cap as a full inventory in the sa
 for entries past the 72-hour expiry, or when free space is critically short: below 20 GiB, or while
 admission's critical latch is set, until free space is back over the 40 GiB low-water mark at which
 the latch releases. The canonical sweep that follows rechecks free space and the cap after each
-eviction and every 5 s, counting expired leases it removed, and stops evicting objects a checkout recently recorded once urgent collection would
+eviction and every 5 s, counting expired leases and helper files removed (the cap only as a full
+inventory in the same run measured it), and stops evicting objects a checkout recently recorded once urgent collection would
 stop. The cleanup report counts the entries kept for the working set (`working_set_kept`) and the
 young entries skipped because other names link all of their data, so deleting them alone would
 free nothing (`no_reclaimable_payload`). The
