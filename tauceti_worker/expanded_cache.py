@@ -56,6 +56,64 @@ def root(env=None):
     )
 
 
+LEASE = ".release.lock"
+USER_RECORD = "build-pool.json"
+
+
+def lease_path(pool):
+    """The pool's admission lease: beside the pool, not in it (`cache_storage.initialize` would
+    take any extra name in an unowned pool for foreign data, and a round may run before the pool
+    exists). A symlinked ancestor resolves to the same file."""
+    pool = Path(os.path.abspath(pool))
+    return pool.with_name(pool.name + LEASE)
+
+
+def lease(pool, *, exclusive=False, wait=0.0):
+    """An open descriptor holding the pool's admission lease, which the caller closes. Its users
+    (rounds, between-rounds relinks, automatic collectors) hold it shared; `retention.release_pool`
+    holds it exclusively while it deletes, so none of them starts meanwhile. Raises
+    BlockingIOError if it is not granted within ``wait`` seconds."""
+    path = lease_path(pool)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    deadline = time.monotonic() + wait
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def record_user(state, pool):
+    """Record in a worker's state directory which pool its rounds use, so `retention.release_pool`
+    deletes only the private build trees of workers of the pool it releases."""
+    from .runtime_status import atomic_json
+
+    value = dict(pool=os.path.abspath(pool))
+    if read_json(Path(state) / USER_RECORD) != value:
+        atomic_json(Path(state) / USER_RECORD, value)
+
+
+def uses(state, pool):
+    """Whether a worker's recorded pool (`record_user`) is the directory ``pool``."""
+    recorded = read_json(Path(state) / USER_RECORD)
+    recorded = recorded.get("pool") if isinstance(recorded, dict) else None
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    try:
+        mine, theirs = os.stat(pool), os.stat(recorded)
+    except OSError:
+        return False
+    return (mine.st_dev, mine.st_ino) == (theirs.st_dev, theirs.st_ino)
+
+
 def lock_path(pool, key):
     namespace = "entry" if HASH.fullmatch(key) else key.split("-", 1)[0]
     return pool / "locks" / (namespace + "-" + hashlib.sha256(key.encode()).hexdigest()[:3] + ".lock")

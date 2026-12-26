@@ -181,6 +181,12 @@ def _keep_floor(pool, *, prune, stop, seconds):
         return None
     with contextlib.ExitStack() as held:
         try:
+            held.callback(os.close, expanded_cache.lease(pool))
+        except BlockingIOError:
+            return None  # the pool is being released (`retention.release_pool`)
+        except OSError:
+            pass  # then a release cannot take it either
+        try:
             held.enter_context(locked(directory / "floor-prune.lock"))
         except BlockingIOError:
             return None  # another prune on this host is running
@@ -269,6 +275,30 @@ def initialize(pool):
         atomic_json(marker, dict(version=1, uid=os.getuid()))
     if pool.is_symlink() or pool.stat().st_uid != os.getuid():
         raise ValueError(f"build cache must be an owned directory, not a symlink: {pool}")
+
+
+def ownership_problem(pool):
+    """Why ``pool`` is not a build pool this user owns, or None; changes nothing, unlike
+    `initialize`, which adopts an empty directory. `retention.release_pool` asks before anything."""
+    pool = Path(os.path.abspath(pool))
+    if os.path.realpath(pool) != str(pool):
+        return f"the build pool {pool} is reached through a symlink"
+    try:
+        info = pool.lstat()
+    except FileNotFoundError:
+        return f"no build pool at {pool}"
+    except OSError as error:
+        return f"the build pool {pool}: {error}"
+    if not stat.S_ISDIR(info.st_mode):
+        return f"the build pool {pool} is not a directory"
+    if info.st_uid != os.getuid():
+        return f"the build pool {pool} is not owned by this user"
+    marker = pool / "owner.json"
+    if marker.is_symlink() or not marker.is_file():
+        return f"the build pool {pool} has no ownership record"
+    if read_json(marker) != dict(version=1, uid=os.getuid()):
+        return f"the build pool {pool} has an unrecognized ownership record"
+    return None
 
 
 def legacy_lock(pool, name, *, dry=False):
@@ -590,14 +620,44 @@ def identifying(entry, payload):
     return found
 
 
-def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None, releasing=False, keep=()):
+def collect(configs, *, releasing=False, **options):
     """``deadline`` bounds this collection; ``run_deadline`` (both time.monotonic()), the whole
     collector run, which a full inventory may use up once a shorter one has missed its deadline.
 
     ``releasing`` (`retention.release_pool`) frees the pool on purpose, whatever the free space:
     idle workers' build trees go, then every entry deleting which frees its data, working set
     included, with its canonical object, except ``keep``. Nothing else in the pool is touched:
-    no staging, Mathlib archives, status files, or canonical sweep."""
+    no staging, Mathlib archives, status files, or canonical sweep. ``locks_held``: the caller
+    holds the pool's lease and every worker's `round.lock` and build-tree lock.
+
+    Otherwise the collector holds the pool's admission lease shared, and leaves the pool alone
+    while a release holds it."""
+    pool = expanded_cache.root()
+    with contextlib.ExitStack() as held:
+        busy = False
+        if not releasing and not options.get("dry") and (pool / "owner.json").is_file():
+            try:
+                held.callback(os.close, expanded_cache.lease(pool))
+            except BlockingIOError:
+                busy = True
+            except OSError:
+                pass  # then a release cannot take it either
+        return _collect(configs, releasing=releasing, pool_released=busy, **options)
+
+
+def _collect(
+    configs,
+    *,
+    dry=False,
+    now=None,
+    opened=...,
+    deadline=None,
+    run_deadline=None,
+    releasing=False,
+    keep=(),
+    locks_held=False,
+    pool_released=False,
+):
     from .retention import (
         LIFETIME,
         fresh_report,
@@ -616,7 +676,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     pool = expanded_cache.root()
     report = fresh_report(now)
     owned = False
-    if (pool / "owner.json").is_file():
+    if pool_released:
+        note(report, "protected", f"{pool}: being released")
+    elif (pool / "owner.json").is_file():
         try:
             initialize(pool)
             owned = True
@@ -642,6 +704,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         deadline=None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2,
         force=releasing,
         keep=keep,
+        locks_held=locks_held,
     )
     reclaimed_trees = bool(report.get("idle_build_trees", {}).get("workers"))
     protected = {
@@ -953,6 +1016,16 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                     not disposable_stage
                     and not reclaimable
                     and (releasing or (urgent and now - stamp((clock, entry, key)) < LIFETIME))
+                ) or (
+                    # A release keeps an entry any path outside the pool still links (a kept or
+                    # busy build tree, judged by the entry's own outputs), even if another of its
+                    # files is pool-only: the next hydration of that tree would miss it.
+                    releasing
+                    and any(
+                        i.st_nlink > (1 if entry.is_dir() else 0) + count
+                        for p, i, count in zip(payload, infos, aliases, strict=True)
+                        if p.name in output_names
+                    )
                 ):
                     # Deleting it would free nothing: a build tree outside the pool links all of it.
                     report["linked_outside_pool"] = report.get("linked_outside_pool", 0) + 1
@@ -965,13 +1038,15 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 if not dry and not entry.exists():
                     remaining -= unique
                     removed_bytes[pool_device] = removed_bytes.get(pool_device, 0) + unique
+                    identities = {p.name: (i.st_dev, i.st_ino) for p, i in zip(payload, infos, strict=True)}
                     for old in names:
-                        if old.name == "entry.json" or not expanded_cache.ARTIFACT.fullmatch(old.name):
+                        if old.name not in identities or not expanded_cache.ARTIFACT.fullmatch(old.name):
                             continue
                         # The legacy copy and canonical object go together once only they link it;
-                        # a relink holding the object lock while it adopts the copy wins.
+                        # a relink holding the object lock while it adopts the copy wins. Only the
+                        # inode the entry held: a same-named object on another inode is the sweep's.
                         with contextlib.suppress(BlockingIOError):
-                            size = release(pool, old.name, guard)
+                            size = release(pool, old.name, guard, identity=identities.get(old.name))
                             remaining -= size
                             removed_bytes[pool_device] = removed_bytes.get(pool_device, 0) + size
         except BlockingIOError:

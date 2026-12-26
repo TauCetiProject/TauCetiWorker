@@ -3,6 +3,7 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import fcntl
 import json
 import os
 import shutil
@@ -940,6 +941,7 @@ class Storage(unittest.TestCase):
         os.link(entry / "data", store / "data")
         (lake / "packages/mathlib/.lake/build/Mathlib.olean").write_bytes(b"m" * 4096)
         (state / "round.lock").touch()
+        cache.record_user(state, self.pool)  # as its rounds do
         return SimpleNamespace(wid=wid, state=state, checkout=checkout)
 
     def test_below_the_low_water_mark_idle_build_trees_go_and_free_their_pool_entries(self):
@@ -1224,6 +1226,181 @@ class Storage(unittest.TestCase):
         self.assertIsNone(retention.release_kind(home / "lake", [cfg], self.pool))
         storage.collect([cfg], opened=set(), releasing=True)
         self.assertTrue((outside / "lake/precious").exists())
+
+    def released(self, cfgs, **kwargs):
+        """`retention.release_pool` over ``cfgs`` with no process seen holding anything open."""
+        with (
+            patch.object(retention, "worker_configs", return_value=cfgs),
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            return retention.release_pool(**kwargs)
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_a_release_holds_the_pool_lease_and_each_workers_locks_until_its_last_deletion(self):
+        entry, cfg, _ = self.release_fixture()
+        real, seen = storage.collect, []
+
+        def collect(*args, **kwargs):
+            # Mid-release, as a round of any installation, a relink or a collector would try.
+            with self.assertRaises(BlockingIOError):
+                os.close(cache.lease(self.pool))
+            for name in ("round.lock", "build-tree.lock"):
+                with open(cfg.state / name, "a+") as stream, self.assertRaises(BlockingIOError):
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seen.append(True)
+            return real(*args, **kwargs)
+
+        with patch.object(storage, "collect", collect):
+            self.released([cfg])
+        self.assertEqual(seen, [True])
+        self.assertFalse(entry.exists())
+        os.close(cache.lease(self.pool, exclusive=True))  # all let go afterwards
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_a_release_refuses_while_anything_holds_the_pool_lease_or_a_workers_lock(self):
+        entry, cfg, _ = self.release_fixture()
+        build = cfg.checkout.with_name("checkout.lake-between-rounds") / "build"
+        user = cache.lease(self.pool)  # a round of another installation sharing the pool
+        try:
+            with self.assertRaisesRegex(config.Die, "a round, between-rounds relink or collector is using it"):
+                self.released([cfg])
+        finally:
+            os.close(user)
+        for name, why in (("round.lock", "a round is running"), ("build-tree.lock", "the build-tree lock is held")):
+            # Flocked but not seen open: a round or relink that started after the open-file scan.
+            with open(cfg.state / name, "a+") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(config.Die, f"one: {why}"):
+                    self.released([cfg])
+        self.assertTrue(entry.exists() and build.exists())
+        os.close(cache.lease(self.pool, exclusive=True))  # the refusals kept nothing held
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_a_round_and_a_relink_start_nothing_while_the_pool_is_released(self):
+        from tauceti_worker import background_relink
+        from tauceti_worker import round as round_
+
+        cfg = SimpleNamespace(wid="one", state=self.root / "workers/one")
+        cfg.state.mkdir(parents=True)
+        (cfg.state / "round.lock").touch()
+        requests = cfg.state / background_relink.REQUESTS
+        requests.write_text(json.dumps({"/nowhere": {}}))
+        release = cache.lease(self.pool, exclusive=True)
+        try:
+            with self.assertRaisesRegex(config.Die, "being released"):
+                round_.RoundContext(cfg, record_activity=False).__enter__()
+            with patch("tauceti_worker.canonical_store.between_rounds", side_effect=AssertionError("relinked")):
+                self.assertEqual(background_relink.main(str(cfg.state)), 0)
+        finally:
+            os.close(release)
+        self.assertTrue(requests.exists(), "the request waits for the next pass")
+        with open(cfg.state / "round.lock", "a+") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the refused round let go of it
+        with round_.RoundContext(cfg, record_activity=False):
+            with self.assertRaises(BlockingIOError):
+                os.close(cache.lease(self.pool, exclusive=True))
+        self.assertTrue(cache.uses(cfg.state, self.pool), "a round records the pool it uses")
+        os.close(cache.lease(self.pool, exclusive=True))
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_a_release_leaves_workers_of_another_or_an_unrecorded_pool_alone(self):
+        entry, mine, _ = self.release_fixture()
+        other_pool = self.root / "other-pool"
+        other_pool.mkdir()
+        theirs, unknown = (self.worker(wid, self.entry(wid * 4)) for wid in ("bbbb", "dddd"))
+        cache.record_user(theirs.state, other_pool)  # its service sets TAUCETI_BUILD_CACHE_ROOT
+        (unknown.state / cache.USER_RECORD).unlink()
+        dry = self.released([mine, theirs, unknown], dry=True)
+        self.assertEqual([row["worker"] for row in dry["skipped_workers"]], ["bbbb", "dddd"], "neither is this pool's")
+        self.assertFalse({row["path"] for row in dry["delete"]} & {str(theirs.state), str(unknown.state)})
+        self.assertFalse(any(row["path"].startswith(str(self.root / "workers/bbbb")) for row in dry["delete"]))
+        report = self.released([mine, theirs, unknown])
+        self.assertFalse((mine.state / "home/.cache/lake").exists())
+        for cfg in (theirs, unknown):
+            self.assertTrue((cfg.state / "home/.cache/lake/data").exists(), cfg.wid)
+            self.assertTrue((cfg.checkout.with_name("checkout.lake-between-rounds") / "build/lib/data").exists())
+        self.assertTrue((self.pool / "entries" / ("bbbb" * 4)).exists(), "its trees still link it")
+        self.assertEqual(len(report["skipped_workers"]), 2)
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_a_release_refuses_a_pool_without_a_valid_ownership_record_even_dry(self):
+        entry, cfg, _ = self.release_fixture()
+        build = cfg.checkout.with_name("checkout.lake-between-rounds") / "build"
+        record = self.pool / "owner.json"
+        for content in (None, {"version": 1, "uid": os.getuid() + 1}):
+            if content is None:
+                record.unlink()
+            else:
+                atomic_json(record, content)
+            for dry in (True, False):
+                with self.assertRaisesRegex(config.Die, "not releasing the build pool: the build pool"):
+                    self.released([cfg], dry=dry)
+        self.assertTrue(build.exists() and (cfg.state / "home/.cache/lake/data").exists() and entry.exists())
+        self.assertFalse(record.with_name("owner.json").read_text() == "", "not adopted")
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_a_release_leaves_deletions_an_earlier_run_staged(self):
+        entry, cfg, _ = self.release_fixture()
+        staged = cfg.checkout.with_name("checkout.build" + retention.IDLE_TRASH)
+        (staged / "lib").mkdir(parents=True)
+        (staged / "lib/data").write_bytes(b"s" * 4096)
+        self.released([cfg], keep=[cfg.state])  # the worker kept whole
+        self.assertTrue((staged / "lib/data").exists(), "kept: under a --keep path")
+        self.released([cfg])
+        self.assertTrue((staged / "lib/data").exists(), "left to the automatic collector")
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_a_release_keeps_an_entry_a_kept_tree_links_though_its_archive_is_pool_only(self):
+        key = "e" * 16
+        entry = self.pool / "entries" / key
+        entry.mkdir(parents=True)
+        (entry / f"{key}.olean").write_bytes(b"o" * 8192)
+        (entry / f"{key}.ltar").write_bytes(b"l" * 8192)  # only the pool has the archive
+        atomic_json(entry / "entry.json", {"data": {"o": [f"{key}.olean"], "l": f"{key}.ltar"}})
+        os.utime(entry / "entry.json", (time.time() - 600,) * 2)
+        other = self.entry(age=600)
+        cfg = self.worker("one", other)
+        build = cfg.checkout.with_name("checkout.lake-between-rounds") / "build"
+        os.link(entry / f"{key}.olean", build / "lib" / f"{key}.olean")
+        report = self.released([cfg], keep=[build])
+        self.assertTrue((entry / f"{key}.ltar").exists(), "the kept tree's next hydration finds it")
+        self.assertTrue(build.exists())
+        self.assertGreaterEqual(report["linked_outside_pool"], 1)
+
+    @unittest.skipUnless(sys.platform == "linux", "the pool is released only on Linux")
+    def test_a_release_deletes_only_the_canonical_inode_its_entry_held_and_never_through_a_link(self):
+        from tauceti_worker import canonical_store
+
+        key = "c" * 16
+        name = f"{key}.olean"
+        entry = self.pool / "entries" / key
+        entry.mkdir(parents=True)
+        (entry / name).write_bytes(b"o" * 8192)
+        atomic_json(entry / "entry.json", {"data": {"o": [name]}})
+        os.utime(entry / "entry.json", (time.time() - 600,) * 2)
+        # A same-named object on another inode, the pool's only name for it.
+        objects = canonical_store.store(self.pool) / "objects"
+        objects.mkdir(parents=True)
+        (objects / name).write_bytes(b"x" * 8192)
+        # And a legacy copy of that name in a separate cache the pool's artifacts/ links to.
+        elsewhere = self.root / "separate-cache"
+        elsewhere.mkdir()
+        (elsewhere / name).write_bytes(b"y" * 8192)
+        (self.pool / "artifacts").symlink_to(elsewhere)
+        cfg = self.worker("one", self.entry(age=600))
+        self.released([cfg])
+        self.assertFalse(entry.exists())
+        self.assertTrue((objects / name).exists(), "another inode: the sweep's to judge")
+        self.assertTrue((elsewhere / name).exists(), "never through a symlinked directory")
+        (self.pool / "artifacts").unlink()
+        (self.pool / "artifacts").mkdir()
+        os.link(objects / name, self.pool / "artifacts" / name)
+        guard = canonical_store.Guard(opened=())
+        info = (objects / name).stat()
+        self.assertEqual(canonical_store.release(self.pool, name, guard, identity=(info.st_dev, info.st_ino + 1)), 0)
+        self.assertTrue((objects / name).exists())
+        self.assertGreater(canonical_store.release(self.pool, name, guard, identity=(info.st_dev, info.st_ino)), 0)
+        self.assertFalse((objects / name).exists() or (self.pool / "artifacts" / name).exists())
 
     def test_sources_checkouts_packages_and_review_clones_are_never_release_kinds(self):
         entry, cfg, files = self.release_fixture()

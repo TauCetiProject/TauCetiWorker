@@ -1310,22 +1310,34 @@ def pool_aliases(pool, name, info):
     return found
 
 
-def release(pool, name, guard, *, dry=False):
+def release(pool, name, guard, *, dry=False, identity=None):
     """Remove `name`'s pool-owned names once nothing else links them; returns bytes freed.
 
     Takes the object lock without waiting (a relink holding it wins) and goes through `guard`.
-    Works with relinking disabled, so the switch never strands canonical links.
+    Works with relinking disabled, so the switch never strands canonical links. With
+    ``identity`` (``(st_dev, st_ino)``, the inode a deleted entry held), only that inode's names
+    go. A name reached through a symlinked directory is never touched.
     """
     directory = store(pool)
     freed = 0
     candidates = [legacy(pool, name), directory / "objects" / name]
+
+    def linked():
+        return any(path.is_symlink() for path in (Path(pool), directory, *(path.parent for path in candidates)))
+
+    if linked():
+        return 0  # before the object lock too, which makes its directory
     with object_lock(directory, name, exclusive=True, blocking=False):
+        if linked():
+            return 0
         for path in candidates:
             try:
                 info = path.lstat()
             except FileNotFoundError:
                 continue
             if not stat.S_ISREG(info.st_mode):
+                continue
+            if identity is not None and (info.st_dev, info.st_ino) != tuple(identity):
                 continue
             aliases = pool_aliases(pool, name, info)
             if info.st_nlink != len(aliases) or not guard.idle(*((a, info) for a in aliases), recent_ok=True):

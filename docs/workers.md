@@ -575,26 +575,36 @@ owner-named directories it now makes.
 
 `tauceti cleanup --release-pool` frees the shared build pool on purpose, for an operator who
 needs the space back now rather than when the automatic collector would let the pool's working set
-go (critically short space, or 72 hours). It runs only on Linux and covers every data root that
-shares the pool. It is refused, with nothing deleted, while another collector holds a root or any
-worker's `round.lock` or build-tree lock is open (a round running, or a between-rounds relink).
-Those locks are only observed, never taken, and the check is repeated just before deletion.
-Otherwise it deletes every idle worker's checkout build trees and Lake store, as the collector does
-below the low-water mark. It then deletes every pool entry whose data nothing else links, working
-set included, together with that entry's own canonical object, and uses the collector's entry
-locks and open-file checks. It reports `freed_bytes` across the filesystems involved. Entries a
-remaining path still links stay, counted as `linked_outside_pool`. Other canonical objects,
-staging and Mathlib archives are left to the automatic collector, which also walks the pool afresh
-on its next run. The next round on the host downloads its build again.
+go (critically short space, or 72 hours). It runs only on Linux, on the pool the invoking
+environment selects (`TAUCETI_BUILD_CACHE_ROOT`, else the login user's), and refuses, dry run
+included, unless that pool is a directory this user owns with its ownership record, reached
+without a symlink. Every round, between-rounds relink and automatic collector holds the pool's
+admission lease (`builds.release.lock` beside the pool) shared; a real release takes it
+exclusively, with the collector locks of every data root and the `round.lock` and build-tree
+lock of each of the pool's workers, and holds them all until its last deletion. Meanwhile a loop's
+round waits as for `round.lock` and then yields to its next selection, and a relink waits for
+the next pass. The release is refused, with nothing deleted, if any of those is held, or any
+discovered worker's `round.lock` or build-tree lock is open. No process is signalled. The pool's
+workers are those whose last round recorded this pool (`build-pool.json` in its state directory);
+a worker with no record, or whose rounds use another pool, keeps all of its data and is listed
+under `skipped_workers`. Otherwise it deletes the pool's idle workers' checkout build trees and
+Lake stores, as the collector does below the low-water mark, but not the deletions an earlier
+run staged. It then deletes every pool entry whose data nothing else links, working set
+included, together with its own canonical object: only the inode the entry held, never through a
+symlinked directory. It uses the collector's entry locks and open-file checks. It reports
+`freed_bytes` across the filesystems involved. An entry whose outputs a remaining path still
+links stays, counted as `linked_outside_pool`. Other canonical objects, staging and Mathlib
+archives are left to the automatic collector, which also walks the pool afresh on its next run.
+The next round on the host downloads its build again.
 
 It deletes only three kinds of path (`retention.RELEASE_KINDS`): a checkout's `.lake/build` (in
 place or parked between rounds), a worker's default Lake store, and a pool entry. A path with a
 symlink anywhere on the way never qualifies. It never touches checkouts, their sources or
 `.lake/packages`, or review clones. `--keep PATH` (repeatable) keeps a tree, store or entry that is
 that path, lies inside it, or contains it; keeping a checkout also keeps its parked build tree. A
-`--keep` path that does not exist or matches nothing is refused. `--dry-run` deletes nothing. It
-lists every path it would consider, with its kind and allocated bytes, then a total, and lists the
-kept paths and any workers that would block a real run. Files hard-linked between listed paths are
+`--keep` path that does not exist or matches nothing is refused. `--dry-run` takes no lock and
+deletes nothing. It lists every path it would consider, with its kind and allocated bytes, then a
+total, and lists the kept paths, the skipped workers and any workers that would block a real run. Files hard-linked between listed paths are
 counted in each, and an entry a kept path links will stay, so the total is an upper bound.
 
 On Linux, `tauceti cleanup --install-timer` installs a persistent hourly systemd
