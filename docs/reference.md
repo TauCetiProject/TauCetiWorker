@@ -31,6 +31,7 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--source PATH_OR_URL` | Supplementary local Git repository directory or Git repository URL (checked-out/default `HEAD`) for authoring a PR. A shallow snapshot is stored in worker state, refreshed on later rounds, and mounted read-only in Bubble mode. Requires the roadmap phase to be enabled and one specific `--roadmap-only AREA` (an umbrella is refused); other enabled phases ignore it, and the roadmap and review quality remain authoritative. |
 | `--roadmap-extra-identities LOGIN[,LOGIN...]` | Extra GitHub logins, beyond your `gh auth` identity, whose claimed intentions the worker treats as its own (won't avoid). |
 | `--ignore-claims` | Don't avoid targets others have claimed on the intentions board (claim-respect is on by default). |
+| `--own-branches REGEX` | Maintain only pull requests whose head branch name the regular expression matches anywhere: `rebase`, `fix`, `fix-ci`, `bump`, and `lint-repair` take no other, and only your matching ones count toward `--max-open-prs`. Reviews are unaffected, but the worker closes a PR automatically (at the fix-round, repair-attempt, or review-error cap) only on a matching branch. See [roadmap backpressure](#roadmap-backpressure). |
 | `--no-reactions` | Keep the claim on an author contest off GitHub. A reviewer marks the contesting reply with a 👀 while it re-reviews, so that no second worker starts the same re-review, and also records the claim in a file under `TAUCETI_GITHUB_SHARED_DIR`, which every worker sharing that directory honours whatever its own setting. With this flag the file is the whole claim: workers elsewhere do not see it and may review the contest a second time. Reactions left by other workers are still read and honoured. A 👀 this worker queued for retry before the flag was set is dropped rather than sent. On a Forgejo source the flag changes nothing: no reaction is posted and no local claim is written there, because the source's Git leases keep a second worker off the same review. |
 | `--auto-refresh` | Renew this worker's Claude access token when it expires, instead of reporting Claude unavailable until a human runs `claude` again. Off by default, and only safe when nothing else uses the same credential file — the refresh token is single-use, so the rotation logs out an interactive `claude`, a second refresher, or a copy of the credential elsewhere. Codex has its own opt-in, `TAUCETI_CODEX_AUTO_REFRESH`. See [quota and pacing](quota.md). |
 | `--ignore-quota` | Ignore soft pacing for an explicit `--agent codex\|claude\|agy`; unreadable usage and provider hard limits still stop the round. Kiro and OpenRouter agents do not use the subscription pacer. |
@@ -61,6 +62,17 @@ covers every non-skipped area, so a focused round is at least as strict as its
 own scope. When the other forge's count is unavailable, authoring waits: an
 unknown count never reads as zero. A worker without a Forgejo credential has no
 Forgejo account to count and counts GitHub alone.
+
+`--own-branches` narrows the same count, and the maintenance phases, by head
+branch name. It is for one GitHub account that several operators run workers
+under: roadmap branches end in `-<worker id>`, so `--own-branches='-(alpha|beta)$'`
+keeps the workers `alpha` and `beta` to the pull requests those two opened and
+leaves the account's other pull requests, and bot pull requests such as
+`bump-mathlib/...`, to whoever else tends them. Add an alternative such as
+`^bump-mathlib/` to keep tending those. The other forge's count is narrowed too:
+on GitHub it then comes from the open-PR listing, since the shared author counts
+carry no branch names, and falls back to the account's whole total if that
+listing fails.
 
 ## The claim namespace
 
@@ -460,6 +472,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
+| `TAUCETI_OWN_BRANCHES` | _(unset)_ | Regular expression naming the head branches to maintain and count, for `--own-branches`. |
 | `TAUCETI_REACTIONS` | `1` | `0` is the same as `--no-reactions`. |
 | `TAUCETI_ROADMAP_REPORT_LABEL` | _(unset)_ | Label of the open library issue, on the round's own forge (GitHub or Forgejo), that collects [roadmap reports](roadmap-reports.md) from authoring rounds that open no PR. A short plain name (letters, digits, `.`, `_`, `:`, `-`; at most 50 characters); unset, empty or anything else, the prompt does not mention it and nothing is posted. |
 | `TAUCETI_FORGEJO_CLAIM_REPO` | per content repository | Testing override (`owner/name`) for where native Forgejo leases, review and branch, live; read by TauCetiTools, so the review engine follows it too. By default leases on TauCetiProject/TauCeti pull requests live in TauCetiProject/tauceti-claims on the same Forgejo, and other content repositories lease in themselves; naming the content repository keeps leases there. Leases elsewhere do not exclude each other, so production leaves it unset. A malformed value, or a lease repository that cannot be read, makes leases unavailable rather than moving them. |
