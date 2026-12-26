@@ -537,7 +537,7 @@ def _throttle_review(sv: Survey, opts, *, now: float | None = None) -> None:
         return
     if not min_age:
         return
-    ready_at = {p.number: p.build_status_at for p in sv.open_prs}
+    ready_at = {p.number: p.review_ready_at for p in sv.open_prs}
     stamp = time.time() if now is None else now
     cutoff = stamp - min_age * 60
     kept = []
