@@ -30,7 +30,7 @@ import uuid
 from pathlib import Path
 from typing import NoReturn
 
-from . import worker_scopes
+from . import surviving_commands, worker_scopes
 from .config import positive_integer, security_audit_problem, validate_extra_roadmap_prompt
 from .constants import AGENTS, ALLOWED_TASKS, DRAIN_SIGNAL, EX_HALTED, EXPLICIT_TASKS, MAX_OPEN_PRS
 from .github import unselected_github_env, validate_github_account
@@ -1085,6 +1085,77 @@ def cmd_managed_runner(args) -> int:
                 workers_config=getattr(args, "config", None),
                 **isolation,
             )
+
+            def request(req: dict) -> dict:
+                nonlocal stopping, draining
+                action = req.get("action")
+                if action == "status":
+                    return publisher.snapshot()
+                if action == "stop":
+                    stopping = True
+                    return {"ok": True}
+                if action == "drain":
+                    if child is None or child.returncode is not None:
+                        # No loop is running (macOS, waiting for an earlier loop's commands): end the
+                        # wait and let the manager start the new generation's wrapper.
+                        draining = True
+                        return {"ok": True}
+                    # Graceful restart: the loop finishes a round in flight, then exits; between
+                    # rounds it exits at once. A driver that has not yet installed its handler is
+                    # still starting up and simply exits on the signal's default action.
+                    if not draining:
+                        draining = True
+                        publisher.update(drain_requested_at=time.time())
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(child.pid, DRAIN_SIGNAL)
+                    return {"ok": True}
+                return {"ok": False, "error": f"unknown action: {action}"}
+
+            # macOS only: see surviving_commands. The lock is held throughout, so no other wrapper
+            # starts a loop for this worker while this one waits.
+            survivors = surviving_commands.Survivors.create(runtime_dir / f"w-{spec.id}.commands")
+
+            def wait_for_survivors() -> bool:
+                """Keep the slot while observed commands of an earlier loop run; stop or drain ends it."""
+                waited = False
+                last_update = 0.0
+                while not (stopping or draining) and survivors.sample():
+                    if time.monotonic() - last_update >= 2:
+                        detail = (
+                            f"waiting for {len(survivors.pids())} processes started by an earlier loop to exit:"
+                            f" {survivors.describe()}; they are not signalled"
+                        )
+                        if not waited:
+                            print(f"tauceti workers: {spec.id}: {detail}", file=sys.stderr, flush=True)
+                        publisher.update(
+                            state="waiting-resource",
+                            detail=detail,
+                            alive=True,
+                            child_pid=None,
+                            process_group=None,
+                            phase=None,
+                            target=None,
+                            next_action_at=None,
+                            heartbeat_at=time.time(),
+                        )
+                        last_update = time.monotonic()
+                        waited = True
+                    ready, _, _ = select.select([server], [], [], 0.5)
+                    if ready:
+                        _serve_one(server, request)
+                if waited:
+                    publisher.update(detail=None)
+                return waited
+
+            if survivors is not None:
+                survivors.restore()
+                if wait_for_survivors():
+                    publisher.update(state="starting", heartbeat_at=time.time())
+                if stopping or draining:
+                    if logf is not sys.stderr:
+                        logf.close()
+                    publisher.update(state="stopped", alive=False, exit_code=None, stopped_at=time.time())
+                    return 0
             test_command = os.environ.get("TAUCETI_MANAGER_TEST_COMMAND")
             child_argv = shlex.split(test_command) if test_command else spec.work_argv()
             parent_pipe_read, parent_pipe_write = os.pipe()
@@ -1107,31 +1178,13 @@ def cmd_managed_runner(args) -> int:
             parent_pipe_read = None
             publisher.update(child_pid=child.pid, process_group=child.pid)
 
-            def request(req: dict) -> dict:
-                nonlocal stopping, draining
-                action = req.get("action")
-                if action == "status":
-                    return publisher.snapshot()
-                if action == "stop":
-                    stopping = True
-                    return {"ok": True}
-                if action == "drain":
-                    # Graceful restart: the loop finishes a round in flight, then exits; between
-                    # rounds it exits at once. A driver that has not yet installed its handler is
-                    # still starting up and simply exits on the signal's default action.
-                    if not draining:
-                        draining = True
-                        publisher.update(drain_requested_at=time.time())
-                        with contextlib.suppress(ProcessLookupError):
-                            os.kill(child.pid, DRAIN_SIGNAL)
-                    return {"ok": True}
-                return {"ok": False, "error": f"unknown action: {action}"}
-
             last_heartbeat = 0.0
             while child.poll() is None and not stopping:
                 ready, _, _ = select.select([server], [], [], 0.5)
                 if ready:
                     _serve_one(server, request)
+                if survivors is not None:
+                    survivors.sample()
                 if time.monotonic() - last_heartbeat >= 2:
                     publisher.update(alive=True, heartbeat_at=time.time(), child_pid=child.pid)
                     last_heartbeat = time.monotonic()
@@ -1147,6 +1200,17 @@ def cmd_managed_runner(args) -> int:
                     signal_group(child.pid, signal.SIGKILL)
                     child.wait()
             rc = child.wait()
+            if survivors is not None:
+                if not (stopping or draining) and (
+                    spec.restart == "always" or (spec.restart == "on-failure" and rc != 0)
+                ):
+                    # The manager would start another loop. Close our end of the parent pipe first, so
+                    # a command that watches it sees what it would see if this wrapper had exited.
+                    os.close(parent_pipe_write)
+                    parent_pipe_write = None
+                    wait_for_survivors()
+                else:
+                    survivors.sample()  # Saved, for the next wrapper in this slot to wait for.
             stopping = stopping or draining
             final = "stopped" if stopping else "exited" if rc == 0 else "halted" if rc == EX_HALTED else "failed"
             publisher.update(
