@@ -100,6 +100,15 @@ CALL_SITES = {
     ),
 }
 NO_WRAPPER = {"overlap-scan.md", "pr-outcome.md", "local-verification.md"}
+# Publication steps for a source repair, in either fix prompt variant.
+FIX_QUALITY_PASS_ORDER = (
+    "## Draft the quality pass locally",
+    "## Verify before pushing",
+    '"/bin/git-safe-push"',
+    "gh pr view 123 --repo TauCetiProject/TauCeti --json state,headRefOid,body",
+    "its `headRefOid` equals the verified commit",
+    "gh pr edit 123 --repo TauCetiProject/TauCeti --body-file <file>",
+)
 # What each prompt must say about the quality pass, in either variant (see 7 below).
 QUALITY_PASS = {
     "roadmap.md": (
@@ -109,7 +118,8 @@ QUALITY_PASS = {
     ),
     "fix.md": (
         "run its checks over those",
-        "gh pr edit 123 --repo TauCetiProject/TauCeti --body-file <file>",
+        "For a description-only fix",
+        "There is no source change to verify or push",
         "saying what you ran and updated",
         "starts no re-review",
         "skip this step",
@@ -266,6 +276,12 @@ def main():
                 text = fill_prompt(PROMPTS / name, **CALL_SITES[name])
                 missing = [phrase for phrase in phrases if phrase not in text]
                 check(f"{name}: quality-pass instructions present (TAUCETI_VERIFY_HELPER={helper})", not missing)
+                if name == "fix.md":
+                    positions = [text.find(step) for step in FIX_QUALITY_PASS_ORDER]
+                    check(
+                        f"fix.md: publish the quality pass after verifying and confirming the push ({helper=})",
+                        positions[0] >= 0 and all(a < b for a, b in zip(positions[:-1], positions[1:], strict=True)),
+                    )
     for name in QUALITY_PASS:
         lines = [
             [ln for ln in (directory / name).read_text().splitlines() if "uality pass" in ln or "quality-pass" in ln]
