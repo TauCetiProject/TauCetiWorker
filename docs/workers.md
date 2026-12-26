@@ -819,7 +819,7 @@ Entries use explicit last-reuse timestamps. Unused entries expire after 72 hours
 publication/download staging can be removed after four hours when its publisher lock is free.
 After pool eviction, the collector can request private-store reclamation from one older worker
 with substantial unused artifacts. This runs at an ordinary round boundary, keeps the current
-build tree warm, and has a 12-hour per-worker cooldown. Live build artifacts are protected;
+build tree warm, and has a 12-hour per-worker cooldown (`TAUCETI_CACHE_RECLAIM_COOLDOWN_HOURS`). Live build artifacts are protected;
 a target larger than the reclaimable data does not trigger a fleet-wide cache wipe.
 Below 15% free space (at most 40 GiB, on every disk size, where admission's critical latch holds
 new rounds back), the collector first deletes, for every worker with no round running, the
