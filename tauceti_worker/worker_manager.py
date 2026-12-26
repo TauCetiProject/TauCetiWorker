@@ -1508,16 +1508,23 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                                 except FileNotFoundError:
                                     pass
                         continue
-                    prior = read_json(status_path(wid, state_dir))
+                    recorded = read_json(status_path(wid, state_dir))
+                    prior = recorded
                     if observed and (
                         prior.get("wrapper_pid") != observed.get("wrapper_pid") or prior.get("stopped_at") is None
                     ):
                         prior = observed
                     forced = wid in restart_ids or wid in enable_ids
+                    # Re-enabling queues a new run by clearing stopped_at on the last wrapper's record,
+                    # which keeps that wrapper's pid. Wrappers never publish "queued", and only one that
+                    # published its terminal state cleared alive, so a queued record with alive false is
+                    # a re-enable, not a wrapper that died without reporting.
+                    requeued = recorded.get("state") == "queued" and recorded.get("alive") is False
                     # Adopted wrappers are not Popen children. A missing terminal
                     # receipt must still honor their restart policy and backoff.
                     if (
                         wid not in exit_outcomes
+                        and not requeued
                         and prior.get("wrapper_pid")
                         and prior.get("spec_hash") == spec.fingerprint()
                         and prior.get("stopped_at") is None

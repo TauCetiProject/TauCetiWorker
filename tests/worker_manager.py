@@ -677,6 +677,44 @@ worker3 — backing off
     assert manager.returncode == 0
     manager = None
     wait_for(lambda: not wm.runner_status("never").get("alive"))
+
+    # Re-enabling a stopped worker queues a new run. The queued record keeps the old wrapper's pid
+    # with stopped_at cleared, which must not read as a wrapper that died before publishing its
+    # terminal state: that would hold the requested run back behind crash backoff.
+    wm._mutate_enabled(config, "never", False)
+    wm._mutate_enabled(config, "never", True)
+    assert wm.read_json(wm.status_path("never")).get("wrapper_pid")
+    manager = start_manager(config)
+    # Read as a crash, a restart="never" worker would not start at all without the enable request.
+    wait_for(lambda: wm.runner_status("never").get("alive"))
+    assert wm.manager_request("shutdown", stop_workers=True)
+    output, _ = manager.communicate(timeout=15)
+    assert manager.returncode == 0
+    manager = None
+    assert "exited before publishing terminal state" not in output, output
+
+    # A wrapper that is killed outright, with no manager watching it, still counts as a failure
+    # once a manager finds its stale record: the replacement waits out the failure backoff.
+    wm.save_worker_specs(config, [never, wm.WorkerSpec(id="crashy")])
+    manager = start_manager(config)
+    crashed = wait_for(lambda: (row := wm.runner_status("crashy")).get("alive") and row.get("wrapper_pid") and row)
+    assert wm.manager_request("shutdown", stop_workers=False)
+    manager.wait(15)  # Not communicate(): the surviving wrappers still hold its output pipe.
+    manager.stdout.close()
+    os.kill(crashed["wrapper_pid"], 9)
+    wait_for(lambda: not wm.runner_status("crashy").get("alive"))
+    assert wm.read_json(wm.status_path("crashy")).get("stopped_at") is None
+    manager = start_manager(config)
+    wait_for(lambda: wm.manager_request("ping"))
+    time.sleep(1)
+    assert not wm.runner_status("crashy").get("alive")  # held back by the 5s backoff
+    wait_for(lambda: wm.runner_status("crashy").get("alive"))
+    assert wm.manager_request("shutdown", stop_workers=True)
+    output, _ = manager.communicate(timeout=15)
+    assert manager.returncode == 0
+    manager = None
+    assert "wrapper crashy exited before publishing terminal state; failure backoff 5s" in output, output
+    assert "wrapper never exited" not in output, output
     assert wm.cmd_workers(bare_workers) == 1  # the shorthand runs status against the stopped manager
     # End to end through the real runner: the configured variable must be in the environment of the
     # process the runner spawns, which is the only place it does any good. `restart = "never"` lets the
