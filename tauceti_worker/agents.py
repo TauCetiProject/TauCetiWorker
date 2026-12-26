@@ -32,6 +32,7 @@ from . import build_caches, claim_outage
 from .agy_oauth_proxy import AGY_OAUTH_NO_PROXY, AgyOAuthMailboxProxy, AgyOAuthProxy, start_agy_oauth_proxy
 from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
+    AGY_AUTHORING_FALLBACK_MODELS,
     AGY_CMD,
     AUTHORING_DEFAULTS,
     CLAUDE_CMD,
@@ -80,7 +81,11 @@ class AuthoringProfile:
     effort: str | None
     model_source: str
     effort_source: str
-    fallback_model: str | None = None
+    fallback_models: tuple[str, ...] = ()
+
+    @property
+    def fallback_model(self) -> str | None:
+        return self.fallback_models[0] if self.fallback_models else None
 
 
 def _validate_kiro_model_pin(model: str, source: str) -> str:
@@ -123,7 +128,11 @@ def resolve_authoring_profile(
 
     cli_model = cli_model.strip() if cli_model else None
     cli_effort = cli_effort.strip() if cli_effort else None
-    resolved_fallback_model = resolved_fallback_model.strip() if resolved_fallback_model else None
+    resolved_fallbacks = (
+        tuple(part.strip() for part in resolved_fallback_model.split(",") if part.strip())
+        if resolved_fallback_model
+        else ()
+    )
     key = provider.upper()
     model_env = f"TAUCETI_AUTHORING_{key}_MODEL"
     effort_env = f"TAUCETI_AUTHORING_{key}_EFFORT"
@@ -166,16 +175,18 @@ def resolve_authoring_profile(
         _reject_retired_opus(model, model_source)
     if effort and not re.fullmatch(r"[A-Za-z0-9._-]+", effort):
         raise Die(f"authoring effort for {provider} contains unsupported characters: {effort!r}")
-    fallback_model = None
-    if provider == "codex":
-        if resolved_fallback_model:
+    fallback_models: tuple[str, ...] = ()
+    if provider in ("codex", "agy"):
+        if resolved_fallbacks:
             # Internal loop-child handoff: the parent already resolved whether its model was a default
             # (eligible for fallback) or an operator pin. Without this provenance, pinning the resolved
-            # Sol model into the child would accidentally turn the default into an explicit override.
-            fallback_model = resolved_fallback_model
-        elif model_source == "repository default" and model == AUTHORING_DEFAULTS["codex"][0]:
-            fallback_model = CODEX_AUTHORING_FALLBACK_MODEL
-    return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_model)
+            # model into the child would accidentally turn the default into an explicit override.
+            fallback_models = resolved_fallbacks
+        elif model_source == "repository default" and model == AUTHORING_DEFAULTS[provider][0]:
+            fallback_models = (
+                (CODEX_AUTHORING_FALLBACK_MODEL,) if provider == "codex" else AGY_AUTHORING_FALLBACK_MODELS
+            )
+    return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_models)
 
 
 def _authoring_profile(value: AuthoringProfile | str) -> AuthoringProfile:
@@ -370,9 +381,9 @@ def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> Author
             _record_codex_model_access(cfg, fp, profile, available)
 
     if available:
-        return replace(profile, fallback_model=None)
+        return replace(profile, fallback_models=())
     log(f"codex: {profile.model} is unavailable to this subscription; using {fallback}")
-    return replace(profile, model=fallback, model_source="subscription fallback", fallback_model=None)
+    return replace(profile, model=fallback, model_source="subscription fallback", fallback_models=())
 
 
 def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, available: bool) -> None:
@@ -623,11 +634,15 @@ def validate_agy_model_access(cfg: Config, profile: AuthoringProfile) -> Authori
     if not models:
         raise NoProgress("Antigravity returned no model ids from `agy models`; not risking Auto")
     if profile.model not in models:
+        for fallback in profile.fallback_models:
+            if fallback in models:
+                log(f"agy: {profile.model} is not available to this account; using {fallback}")
+                return replace(profile, model=fallback, model_source="subscription fallback", fallback_models=())
         available = ", ".join(sorted(models))
         raise NoProgress(
             f"Antigravity model {profile.model!r} is not available to this account (available: {available})"
         )
-    return profile
+    return replace(profile, fallback_models=()) if profile.fallback_models else profile
 
 
 # Agents — prompt filling, the host checkout, and the agent launch. The host argv lists are a frozen

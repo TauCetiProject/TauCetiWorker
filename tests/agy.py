@@ -138,12 +138,47 @@ with tempfile.TemporaryDirectory() as d:
     with patch.dict(os.environ, {"TAUCETI_AGY_CMD": str(fake_agy)}):
         ok_prof = agents.validate_agy_model_access(cfg, p)
         check("validate_agy_model_access accepts listed model", ok_prof.model == "gemini-pro-orchestrator-neon")
+        check(
+            "default agy profile carries Neon/Helium fallback chain",
+            p.fallback_models == ("gemini-4-neon-high", "gemini-helium-high"),
+        )
         bad_prof = tc.resolve_authoring_profile("agy", cli_model="gemini-missing-model")
         try:
             agents.validate_agy_model_access(cfg, bad_prof)
             check("validate_agy_model_access rejects missing model", False)
         except tc.NoProgress as e:
             check("validate_agy_model_access rejects missing model", "gemini-missing-model" in str(e))
+
+    neon_only = Path(d) / "agy-neon"
+    neon_only.write_text(
+        "#!/bin/sh\nprintf 'gemini-4-neon-high  Gemini Neon (High)\\ngemini-helium-high  Gemini Helium (High)\\n'\n"
+    )
+    neon_only.chmod(0o755)
+    with patch.dict(os.environ, {"TAUCETI_AGY_CMD": str(neon_only)}):
+        fb_neon = agents.validate_agy_model_access(cfg, p)
+        check(
+            "default agy falls back to gemini-4-neon-high",
+            (fb_neon.model, fb_neon.model_source) == ("gemini-4-neon-high", "subscription fallback"),
+        )
+
+    helium_only = Path(d) / "agy-helium"
+    helium_only.write_text(
+        "#!/bin/sh\n"
+        "printf 'gemini-helium-high  Gemini Helium (High)\\ngemini-4-hydrogen-high  Gemini Hydrogen (High)\\n'\n"
+    )
+    helium_only.chmod(0o755)
+    with patch.dict(os.environ, {"TAUCETI_AGY_CMD": str(helium_only)}):
+        fb_helium = agents.validate_agy_model_access(cfg, p)
+        check(
+            "default agy falls back to gemini-helium-high",
+            (fb_helium.model, fb_helium.model_source) == ("gemini-helium-high", "subscription fallback"),
+        )
+        pinned_neon = tc.resolve_authoring_profile("agy", cli_model="gemini-pro-orchestrator-neon")
+        try:
+            agents.validate_agy_model_access(cfg, pinned_neon)
+            check("explicit agy pin does not fall back to Helium", False)
+        except tc.NoProgress as e:
+            check("explicit agy pin does not fall back to Helium", "gemini-pro-orchestrator-neon" in str(e))
 
 
 # 3. Process env, isolate_home, mirror_creds, & launch argv / resume / stream-json stdin
