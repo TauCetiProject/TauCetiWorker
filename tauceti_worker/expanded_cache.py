@@ -266,13 +266,16 @@ def hydrating(pool):
     hydration's. Recording is best effort: a hydration never fails for want of its record."""
     directory = pool / HYDRATIONS
     started = time.time()
+    # The completion before this one began: what this hydration may be reusing, which a later
+    # completion (another round's build) must not displace while this one runs.
+    before = read_json(pool / HYDRATED).get("started_at")
     stream = temporary = path = None
     try:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, temporary = tempfile.mkstemp(dir=directory, prefix=".pending-", suffix=".json")
         stream = os.fdopen(fd, "w")
         fcntl.flock(stream, fcntl.LOCK_EX)
-        json.dump(dict(started_at=started, pid=os.getpid()), stream)
+        json.dump(dict(started_at=started, after=before if _number(before) else None, pid=os.getpid()), stream)
         stream.flush()
         path = directory / Path(temporary).name.removeprefix(".pending-")
         os.replace(temporary, path)
@@ -292,7 +295,8 @@ def hydrating(pool):
                 if name is not None:
                     Path(name).unlink(missing_ok=True)
         if stream is not None:
-            stream.close()
+            with contextlib.suppress(OSError):  # a buffered write that failed (ENOSPC) fails again
+                stream.close()
 
 
 def _number(value):
@@ -300,7 +304,8 @@ def _number(value):
 
 
 def hydrations(pool, *, prune=True):
-    """(when the last completed hydration began or None, when each hydration under way began).
+    """(when the last completed hydration began or None, when each hydration under way began and
+    when the completion before it began, if any).
 
     A record whose lock is free is a dead hydration's: ``prune`` deletes it, and a temporary
     record never renamed into place once it is a day old."""
@@ -318,9 +323,8 @@ def hydrations(pool, *, prune=True):
                 try:
                     fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    started = json.loads(stream.read() or "{}").get("started_at")
-                    if _number(started):
-                        active.append(started)
+                    record = json.loads(stream.read() or "{}")
+                    active.extend(value for value in (record.get("started_at"), record.get("after")) if _number(value))
                     continue
                 if prune:
                     path.unlink(missing_ok=True)

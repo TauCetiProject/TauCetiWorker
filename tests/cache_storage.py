@@ -1560,6 +1560,44 @@ class Storage(unittest.TestCase):
                 self.assertTrue(all(entry.exists() for entry in complete + batches))
                 self.assertEqual(result["working_set_kept"], 5)
 
+    def test_a_later_completion_does_not_displace_the_build_a_slow_hydration_reuses(self):
+        complete = [self.entry(f"{index:016x}", age=11 * 3600 + index) for index in range(3)]
+        with patch.object(cache.time, "time", return_value=time.time() - 11 * 3600 - 60), cache.hydrating(self.pool):
+            pass
+        with contextlib.ExitStack() as stack:
+            with patch.object(cache.time, "time", return_value=time.time() - 3600):
+                stack.enter_context(cache.hydrating(self.pool))  # slow: reusing the 11-hour build
+            with patch.object(cache.time, "time", return_value=time.time() - 1800), cache.hydrating(self.pool):
+                pass  # another round's build, completed half an hour ago
+            self.entry("e" * 16, age=1800)
+            with patch.object(storage.shutil, "disk_usage", return_value=self.disk(67)):
+                storage.collect([])
+        self.assertTrue(all(entry.exists() for entry in complete))
+
+    def test_a_hydration_whose_record_cannot_be_written_still_succeeds(self):
+        import errno
+
+        real_fdopen = os.fdopen
+
+        class Full:
+            def __init__(self, fd, mode):
+                self.stream = real_fdopen(fd, mode)
+
+            def fileno(self):
+                return self.stream.fileno()
+
+            def write(self, text):
+                return len(text)
+
+            def flush(self):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            close = flush
+
+        with patch.object(cache.os, "fdopen", Full), cache.hydrating(self.pool):
+            pass
+        self.assertTrue((self.pool / cache.HYDRATED).is_file())
+
     def test_a_dead_hydrations_record_is_ignored_and_pruned(self):
         directory = self.pool / cache.HYDRATIONS
         directory.mkdir()
@@ -1647,6 +1685,49 @@ class Storage(unittest.TestCase):
         self.assertEqual(result["inventory"]["mode"], "full")
         self.assertEqual(result["inventory"]["reason"], "build trees reclaimed")
         self.assertTrue(all(entry.exists() for entry in entries), "under the cap once the tree went")
+
+    def test_a_deferred_walk_after_idle_trees_went_keeps_the_inventory_stale(self):
+        entries = [self.entry(f"{index:016x}", age=7200 + index) for index in range(3)]
+        cfg = self.worker("one", entries[0])
+        tree = cfg.checkout.with_name("checkout.lake-between-rounds") / "build"
+        disk = self.disk(67)
+        device = str(self.pool.stat().st_dev)
+        row = dict.fromkeys(storage._INVENTORY_KEYS, 0)
+        row.update(managed_bytes=8 * 1024**2, used_bytes=disk.total - disk.free)
+        now = time.time() - 60
+        atomic_json(self.inventory_record, dict(at=now, attempted_at=now, pool=str(self.pool), devices={device: row}))
+        with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": str(1 / 1024)}):
+            with (
+                patch.object(
+                    storage.shutil, "disk_usage", side_effect=lambda path: self.disk(36 if tree.exists() else 45)
+                ),
+                patch.object(storage, "inventory", side_effect=storage.InventoryDeferred),
+            ):
+                result = storage.collect([cfg], opened=set())  # the trees go, then the walk misses its deadline
+            self.assertEqual(result["inventory"]["mode"], "deferred")
+            self.assertEqual(json.loads(self.inventory_record.read_text())["stale"], "build trees reclaimed")
+            with patch.object(storage.shutil, "disk_usage", return_value=disk):
+                result = storage.collect([cfg], opened=set())
+        self.assertNotEqual(result["inventory"]["mode"], "estimated")
+        self.assertTrue(all(entry.exists() for entry in entries))
+
+    def test_legacy_copies_deleted_for_the_cap_count_before_the_canonical_sweep(self):
+        from tauceti_worker import canonical_store
+
+        directory = canonical_store.store(self.pool)
+        orphan = self.pool / "artifacts" / ("a" * 16 + ".olean")
+        orphan.parent.mkdir(parents=True)
+        orphan.write_bytes(b"o" * 4 * 1024**2)
+        leased = self.canonical_object("b" * 16 + ".olean")
+        (directory / "uses").mkdir(parents=True, exist_ok=True)
+        (directory / "uses" / "checkout.list").write_text(leased.name + "\n")
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": str(1 / 1024)}),  # 1 MiB
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(150)),
+        ):
+            storage.collect([], opened=set())
+        self.assertFalse(orphan.exists())
+        self.assertTrue(leased.exists(), "the pool was back under its cap once the orphan went")
 
     def test_the_canonical_sweep_stops_evicting_leased_objects_once_back_over_the_floor(self):
         from tauceti_worker import canonical_store
