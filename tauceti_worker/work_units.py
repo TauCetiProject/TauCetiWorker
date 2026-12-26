@@ -168,7 +168,6 @@ from .targets import (
     load_goal,
     load_targets,
     open_pr,
-    overlay_credits,
     overlay_live,
     render_assignment,
     target_markers,
@@ -4448,34 +4447,46 @@ def _reported_by_this_account(store, states: dict) -> set:
     }
 
 
-def with_credits(w, listed: Targets, source=None) -> Targets:
-    """`listed` with the credits for its items' sections applied (targets.overlay_credits). A list
-    whose items carry no fingerprint is returned as it is, without reading the credit store. A store
-    that cannot be read ends the round: it is never read as one without credits."""
-    from . import credits
+def goal_view(w, listed: Targets, roadmap: Path, source=None):
+    """The view (goal_state.View) of a list whose items carry fingerprints, from the credit store and
+    the roadmap checkout at `roadmap`. Records that cannot be read end the round: they are never
+    read as no records."""
+    from . import audit_queue, credits, goal_state
 
-    pairs = {pair for item in listed.items() if (pair := credits.Pair.of(item)) is not None}
-    if not pairs:
-        return listed
     try:
         store = credits.store_for(w.cfg.state, source)
-        states = credits.states({pair: chain for pair, chain in store.read().items() if pair in pairs})
+        return goal_state.read(
+            listed,
+            roadmap,
+            store,
+            _reported_by_this_account,
+            history=lambda: goal_state.library_history(w.cfg),
+            memory=Path(w.cfg.state) / goal_state.LANDINGS_FILE,
+        )
     except (credits.StoreUnavailable, Die) as error:
         raise NoProgress(f"roadmap: cannot read the credit store ({error})") from None
-    credited = overlay_credits(listed, states, _reported_by_this_account(store, states))
-    for state, slugs in sorted(targets_credited(credited).items()):
+    except audit_queue.AuditQueueError as error:
+        raise NoProgress(f"roadmap: cannot read the records about the list's sections ({error})") from None
+
+
+def _log_credited(live: Targets) -> None:
+    for state, slugs in sorted(targets_credited(live).items()):
         what = {
             "live": "held by a credit awaiting confirmation",
             "confirmed": "done by a confirmed credit",
             "reported": "skipped: this worker's account already reported them complete",
         }.get(state, "held until its credit chain is repaired")
         log(f"target list: {len(slugs)} item(s) {what}: {', '.join(slugs[:10])}{' …' if len(slugs) > 10 else ''}")
-    for pair, state in sorted(states.items()):
-        if state.state == "malformed":
-            log(
-                f"target list: credit chain of {pair.key} (fp {pair.fp_rule}:{pair.fp}) cannot be read: {state.problem}"
-            )
-    return credited
+
+
+def _taken_elsewhere(item: TargetItem, sources: list, path: Path) -> str | None:
+    """Why an item of a list without fingerprints is not to be taken: a merged pull request of any age
+    completed it, or an open one the listing missed holds it."""
+    merged = next((link for source in sources if (link := _landed_link(item, source)) is not None), None)
+    if merged is not None:
+        return f"landed in {merged}; mark it `[x]` in {path.name}"
+    opened = next((link for source in sources if (link := _open_link(item, source)) is not None), None)
+    return f"is open in {opened}" if opened is not None else None
 
 
 def assign_target(
@@ -4486,29 +4497,46 @@ def assign_target(
     this round may take; TargetsPassedOver when every candidate it tried is claimed or has landed;
     plain NoProgress when pull requests or credits cannot be read; Die when the file cannot be.
     `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates).
-    `listed` is the list already read from `path`.
+    `listed` is the list already read from `path`. A list whose items carry fingerprints takes their
+    state from the records about them (goal_view), read from the state directory's roadmap checkout,
+    fetched here unless the caller, giving `listed`, has fetched it; any other list from its own marks
+    and its pull requests' markers.
 
     A round tries at most MAX_TARGET_TRIES candidates, so one that runs out of tries with candidates
     left leaves the next untried one (TARGET_SCAN) for the next round to start at, and a round that
     started there leaves the one after its item: the scan goes on round the candidates until it is
     back at the head, and the ones past the first eight get their turn. A round that starts at the
     head and takes an item, or tries every candidate, leaves none."""
+    from .audit_queue import AuditQueueError
     from .config import SourceUnavailable
+    from .goal_state import fingerprinted
     from .worker_sources import current
 
-    listed = load_targets(path) if listed is None else listed
-    listed = with_credits(w, listed, current())
+    given = listed is not None
+    listed = listed if given else load_targets(path)
+    view = None
+    if fingerprinted(listed):
+        roadmap = w.cfg.state / "refs" / "roadmap"
+        if not given and not fetch_ref(ROADMAP, roadmap):
+            raise Die(f"fetch {ROADMAP} failed")
+        view = goal_view(w, listed, roadmap, current())
     claims = getattr(w, "claims", None)
     seen = (w.gh, *getattr(w, "target_sources", ()))
     sources = [_target_reads(source) for source in seen]
     if all(getattr(source, "direct_source", False) for source in seen) and github_history_enabled():
         sources.append(GitHubMarkerReads())
     try:
-        state = getattr(getattr(w, "cfg", None), "state", None)
-        memory = Path(state) / PREREQUISITES_FILE if state is not None else None
-        live = live_targets(listed, sources[0], sources[1:], memory)
+        if view is not None:
+            view.observe(sources)
+            live = view.targets()
+            _log_credited(live)
+        else:
+            state = getattr(getattr(w, "cfg", None), "state", None)
+            memory = Path(state) / PREREQUISITES_FILE if state is not None else None
+            live = live_targets(listed, sources[0], sources[1:], memory)
         # A multi-source round's inventory also names the other forge's open pull requests.
-        live = overlay_live(live, inventory_keys(getattr(w, "cross_source_targets", None) or ()), set())
+        elsewhere = inventory_keys(getattr(w, "cross_source_targets", None) or ())
+        live = overlay_live(live, elsewhere, set())
         offered = candidates(live, only, skip, within)
         resume = _scan_start(w.cfg.state, path)
         start = next((i for i, it in enumerate(offered) if (it.area, it.slug) == resume), 0)
@@ -4517,13 +4545,9 @@ def assign_target(
             log(f"target list: starting at {order[0].area}/{order[0].slug}, where the last round's tries left off")
         for tried, item in enumerate(order[:MAX_TARGET_TRIES], 1):
             name = f"{item.area}/{item.slug}"
-            merged = next((link for source in sources if (link := _landed_link(item, source)) is not None), None)
-            if merged is not None:
-                log(f"target {name} landed in {merged}; mark it `[x]` in {path.name} — trying the next")
-                continue
-            opened = next((link for source in sources if (link := _open_link(item, source)) is not None), None)
-            if opened is not None:
-                log(f"target {name} is open in {opened} — trying the next")
+            why = view.settle(item) if view is not None else _taken_elsewhere(item, sources, path)
+            if why is not None:
+                log(f"target {name} {why} — trying the next")
                 continue
             rc = claims.begin_target_work(item.area, item.slug) if claims is not None else 2
             if rc == 1:
@@ -4541,9 +4565,14 @@ def assign_target(
                     raise GitHubUnavailable(f"roadmap: claim namespace {repo} unavailable", retry_at=retry_at)
             log(f"→ ROADMAP target: {name} ({len(offered)} eligible in {path.name})")
             _leave_scan(w.cfg.state, path, order[tried] if start and tried < len(order) else None)
+            if view is not None:  # what the item's own search found belongs in its assignment
+                live = overlay_live(view.targets(), elsewhere, set())
+                item = live.find(item.slug)
             return live, item
     except (GitHubError, SourceUnavailable) as e:
         raise NoProgress(f"roadmap: cannot read pull requests for the target list ({e})") from None
+    except AuditQueueError as e:
+        raise NoProgress(f"roadmap: cannot compute the state of the list's sections ({e})") from None
     following = order[MAX_TARGET_TRIES] if len(order) > MAX_TARGET_TRIES else None
     _leave_scan(w.cfg.state, path, following)
     raise TargetsPassedOver(
@@ -4695,6 +4724,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     refs = w.cfg.state / "refs"
     goal_name = goal()
     listed = item = None
+    fetched = goal_name is not None  # once a round, so its item and its agent see one checkout
     if goal_name is not None:
         if targets_path is not None:
             raise Die("--goal and --roadmap-targets are exclusive: a goal is a target list")
@@ -4726,6 +4756,9 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
             within = umbrella.current or frozenset(m.area for m in umbrella_members_now(w, umbrella))
         try:
             live, item = assign_target(w, targets_path, only, skip, within, listed)
+            from .goal_state import fingerprinted
+
+            fetched = fetched or fingerprinted(live)
         except (NoEligibleTarget, TargetsPassedOver) as nothing:
             if goal_name is None and roadmap_targets_fallback():
                 why = str(nothing).removeprefix("roadmap: ")
@@ -4733,7 +4766,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
                 report_runtime(target=f"new PR (open work: {why})", roadmap_target=None)
                 os.environ.pop("TAUCETI_TARGET_MARKER", None)
                 open_work = True
-            elif listed is None or goal_only() or isinstance(nothing, TargetsPassedOver):
+            elif goal_name is None or goal_only() or isinstance(nothing, TargetsPassedOver):
                 raise
             else:
                 log(str(nothing))
@@ -4755,7 +4788,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
     # Administrative holds are binding, including for the holder's own workers, and fail closed.
     # Ordinary cross-contributor claims remain cooperative, fail-open, and optional.
     claimed_str = avoid_list(w.gh, None if only in ("any", "") else only, respect_claims())
-    if goal_name is None and not fetch_ref(ROADMAP, refs / "roadmap"):
+    if not fetched and not fetch_ref(ROADMAP, refs / "roadmap"):
         raise Die(f"fetch {ROADMAP} failed")
     if not fetch_ref(REVIEW, refs / "review"):
         raise Die(f"fetch {REVIEW} failed")

@@ -5,7 +5,8 @@ the worker uses:
 
     load_targets(path)                 read and parse the file; Die when it is not a target list
     live_targets(targets, gh, others)  statuses overlaid from the open and merged pull request markers
-                                       of `gh` and of the other sources a round sees
+                                       of `gh` and of the other sources a round sees; a list with
+                                       fingerprints gets its statuses from goal_state.View instead
     inventory_keys(rows)               the items a multi-source round's open-PR inventory names
     candidates(targets, only, skip)    the eligible items, in the order a worker tries to claim them
     landed_pr(item, gh)                the merged pull request that completed an item, at any age
@@ -37,7 +38,8 @@ from urllib.parse import urlsplit
 from .config import Die, NoEligibleTarget, NoProgress, SourceUnavailable, log
 from .survey import TARGET_MARKER_RE
 
-MARKER_RE = re.compile(r"<!--\s*tauceti-targets:v1\s*-->")
+MARKER_RE = re.compile(r"<!--\s*tauceti-targets:v([^\s>]+)\s*-->")
+VERSIONS = ("1", "2")
 MARKER_TAG = "tauceti-target:v1"
 MERGED_SEARCH = f'"{MARKER_TAG}" in:body'
 MERGED_LIMIT = 200
@@ -82,12 +84,15 @@ class TargetItem:
     held: bool = False  # a `held:` clause: the list's author keeps the item from being assigned
     credit: str | None = None  # the state of a credit for its section and fingerprint (credits.py)
     credit_problem: str = ""  # why a `malformed` chain cannot be read
+    archived: bool = False  # `[x]` with an `archived` clause: its roadmap is under `Completed/`
+    note: str = ""  # what its landed work amounts to, a key of STATE_NOTES (goal_state.py)
 
 
 @dataclass(frozen=True)
 class Targets:
     preamble: str
     areas: dict[str, list[TargetItem]]  # areas and their items in file order
+    version: int = 1  # the format its marker names; 2 saves no completion
 
     def items(self) -> Iterable[TargetItem]:
         return (it for items in self.areas.values() for it in items)
@@ -131,7 +136,9 @@ def _parse_item(line: str, area: str) -> TargetItem | None:
                         return None
     fp = next((v for k, v in _clauses(meta) if k == "fp" and _FP_RE.fullmatch(v)), None)
     held = any(k == "held" for k, _ in _clauses(meta))
-    return TargetItem(area, slug.group(1).strip(), _STATUS[m.group(1)], text, needs, tuple(meta), fp, held=held)
+    status = _STATUS[m.group(1)]
+    archived = status == "done" and any(k == "archived" for k, _ in _clauses(meta))
+    return TargetItem(area, slug.group(1).strip(), status, text, needs, tuple(meta), fp, held=held, archived=archived)
 
 
 def _clauses(meta: Iterable[str]) -> Iterable[tuple[str, str]]:
@@ -144,10 +151,20 @@ def parse_targets(text: str) -> Targets:
     """Parse and validate a target list before any task can be selected.
 
     IDs are unique across areas; unknown prerequisites and dependency cycles are errors rather
-    than permission to author work whose prerequisites cannot be established.
+    than permission to author work whose prerequisites cannot be established. A format this worker
+    does not know is an error too, since what its marks mean is unknown.
     """
-    if not MARKER_RE.search(text):
-        raise Die("the file lacks the `<!-- tauceti-targets:v1 -->` marker, so it is not a target list")
+    versions = set(MARKER_RE.findall(text))
+    if not versions:
+        raise Die("the file lacks the `<!-- tauceti-targets:v1 -->` marker (or `v2`), so it is not a target list")
+    if len(versions) > 1:
+        raise Die(f"target list: markers of several formats: {', '.join('v' + v for v in sorted(versions))}")
+    (version,) = versions
+    if version not in VERSIONS:
+        raise Die(
+            f"target list: format v{version} is not one this worker reads ({', '.join('v' + v for v in VERSIONS)}); "
+            "update the worker"
+        )
     preamble: list[str] = []
     areas: dict[str, list[TargetItem]] = {}
     area = None
@@ -172,9 +189,11 @@ def parse_targets(text: str) -> Targets:
     rule = _FP_RULE_RE.search(text)
     if rule:
         areas = {a: [replace(it, fp_rule=int(rule.group(1))) for it in items] for a, items in areas.items()}
-    targets = Targets("\n".join(preamble).strip(), areas)
+    targets = Targets("\n".join(preamble).strip(), areas, int(version))
     if bad:
         raise Die(f"target list: {len(bad)} malformed item line(s), first at line {bad[0]}")
+    if targets.version == 2:
+        _check_unsaved(targets)
     by_slug = {}
     for item in targets.items():
         if not _VALID_SLUG_RE.fullmatch(item.slug) or ".." in item.slug or item.slug.endswith((".", ".lock")):
@@ -201,6 +220,26 @@ def parse_targets(text: str) -> Targets:
     if cyclic:
         raise Die(f"target list: dependency cycle blocks: {', '.join(cyclic)}")
     return targets
+
+
+def _check_unsaved(targets: Targets) -> None:
+    """Refuse a v2 list that saves completion or leaves a section without the fingerprint its evidence
+    is matched by."""
+    for item in targets.items():
+        clauses = {key for key, _ in _clauses(item.meta)}
+        if item.fp is None or item.fp_rule is None:
+            why = "has no `fp:` clause, or the file no `fingerprint-rule` line"
+        elif item.status == "done" and not item.archived:
+            why = "is `[x]` without an `archived:` clause"
+        elif item.status == "inflight" and not item.held:
+            why = "is `[~]` without a `held:` clause"
+        elif item.status == "open" and clauses & {"held", "archived"}:
+            why = "is `[ ]` with a `held:` or `archived:` clause"
+        elif "partial" in clauses:
+            why = "has a `partial:` clause"
+        else:
+            continue
+        raise Die(f"target list: {item.slug} {why}, which format v2 does not allow")
 
 
 def load_targets(path: Path) -> Targets:
@@ -326,8 +365,8 @@ def overlay_live(targets: Targets, inflight: set[Key], done: set[Key]) -> Target
             return "done"
         return "inflight" if (it.area, it.slug) in inflight else it.status
 
-    return Targets(
-        targets.preamble, {a: [replace(it, status=effective(it)) for it in items] for a, items in targets.areas.items()}
+    return replace(
+        targets, areas={a: [replace(it, status=effective(it)) for it in items] for a, items in targets.areas.items()}
     )
 
 
@@ -337,37 +376,12 @@ CREDIT_NOTES = {
     "malformed": "credit: record unreadable, held until repaired",
     "reported": "credit: this worker's account already reported it complete, awaiting confirmation",
 }
-
-
-def overlay_credits(targets: Targets, states: dict, reported: Iterable = ()) -> Targets:
-    """The list with each item's credit applied (`states` maps a credits.Pair to its PairState). A
-    confirmed credit makes the item done; a live one, or a chain that cannot be read, keeps an open
-    item from being handed out without making it done, so its dependents wait (`candidates` turns a
-    list that offers nothing because of an unreadable chain into a failure). An item is looked up
-    by its own fingerprint and rule, so a credit for other text holds nothing, and an item without a
-    fingerprint is unchanged. An open item whose pair is in `reported`, one this worker's account
-    already credited and whose credits hold nothing now, is not handed to this worker again."""
-    from .credits import Pair
-
-    reported = set(reported)
-
-    def apply(it: TargetItem) -> TargetItem:
-        pair = Pair.of(it)
-        if pair in reported and it.status == "open":
-            return replace(it, status="inflight", credit="reported")
-        state = states.get(pair) if pair is not None else None
-        if state is None or state.state not in CREDIT_NOTES:
-            return it
-        if state.done:
-            return replace(it, status="done", credit=state.state)
-        return replace(
-            it,
-            status="inflight" if it.status == "open" else it.status,
-            credit=state.state,
-            credit_problem=state.problem,
-        )
-
-    return Targets(targets.preamble, {a: [apply(it) for it in items] for a, items in targets.areas.items()})
+STATE_NOTES = {
+    "landed": "landed: awaiting review or assessment",
+    "reopened": "assessed: what landed does not complete it",
+    "earlier-text": "landed for an earlier text of the section",
+    "unseen": "landed, as far as is known: the repository it landed in was not read",
+}
 
 
 def credited(targets: Targets) -> dict[str, list[str]]:
@@ -648,12 +662,13 @@ class GitHubMarkerReads:
     list carried over from GitHub). One listing (`GitHub.target_marker_prs`) serves the open and
     merged sides. While that listing is full, and so may not reach back far enough, each candidate
     it does not settle gets one search of its own, in any state. A failed read is logged and counts
-    as no pull requests, which leaves the list's own marks."""
+    as no pull requests, which leaves the list's own marks; `unreadable` then says so."""
 
     def __init__(self, gh=None):
         from .github import GitHub
 
         self.gh = gh if gh is not None else GitHub()
+        self.unreadable = False
         self._rows: list[dict] | None = None
         self._items: dict[str, list[dict]] = {}
 
@@ -671,6 +686,7 @@ class GitHubMarkerReads:
             with shared_github_environment():
                 return fetch()
         except (GitHubError, GitHubUnavailable, SourceUnavailable, OSError, ValueError) as e:
+            self.unreadable = True
             log(f"target list: GitHub pull requests unreadable ({e}); using the list's own marks for them")
             return []
 
@@ -773,6 +789,7 @@ def describe_targets(targets: Targets) -> dict:
     eligible = {it.slug for area in targets.areas for it in eligible_items(targets, area)}
     return {
         "schema": "tauceti-target-list/v1",
+        "format": targets.version,
         "preamble": targets.preamble,
         "areas": list(targets.areas),
         "items": [
@@ -841,6 +858,9 @@ def candidates(
         why = "no open items"
     if held:
         why += f"; {held} item(s) held by a credit awaiting confirmation"
+    landed = sum(it.status == "inflight" and it.note == "landed" for it in targets.items() if scoped(it.area))
+    if landed:
+        why += f"; {landed} item(s) held by landed work awaiting review or assessment"
     reported = sum(it.credit == "reported" for it in targets.items() if scoped(it.area))
     if reported:
         why += f"; {reported} item(s) this worker's account already reported complete"
@@ -865,6 +885,8 @@ def render_item(targets: Targets, item: TargetItem) -> str:
     clauses = [*item.meta, "needs: " + (", ".join(needs) or "none")]
     if item.credit in CREDIT_NOTES:
         clauses.append(CREDIT_NOTES[item.credit])
+    if item.note in STATE_NOTES:
+        clauses.append(STATE_NOTES[item.note])
     return f"- {_BOX[item.status]} `{item.slug}` — {item.text} ({'; '.join(clauses)})"
 
 
@@ -906,6 +928,20 @@ def _assignment_listing(targets: Targets, item: TargetItem) -> tuple[list[str], 
     return [own], f"The entry for `{item.slug}` follows, out of {len(area)} for `{item.area}`"
 
 
+REOPENED = {
+    "reopened": (
+        "  - A pull request already landed for `{slug}`, and an assessment in the roadmap checkout "
+        "(`{area}/ASSESSMENTS.md`, under the section's id) found that what landed does not complete it. "
+        "That landing is no reason to stop: author what the assessment says is missing.\n"
+    ),
+    "earlier-text": (
+        "  - A pull request already landed for `{slug}` as an earlier text of the roadmap stated it, and no "
+        "record carries that landing to the current text. That landing is no reason to stop: author what the "
+        "current text asks for and the library lacks.\n"
+    ),
+}
+
+
 def render_assignment(targets: Targets, item: TargetItem, roadmap_sha: str = "", finding: str = "") -> str:
     """The bullet that opens the roadmap prompt's "Choose a target" section under a target list.
     `finding` is the agent's path for a finding that the item is already in the library
@@ -918,6 +954,7 @@ def render_assignment(targets: Targets, item: TargetItem, roadmap_sha: str = "",
         finding = prompt_text(finding, slug)
     else:
         finding = ""
+    reopened = REOPENED.get(item.note, "").format(area=area, slug=slug)
     block, shown = _assignment_listing(targets, item)
     if targets.preamble:
         block = [*targets.preamble.splitlines(), "", *block]
@@ -925,7 +962,7 @@ def render_assignment(targets: Targets, item: TargetItem, roadmap_sha: str = "",
     return f"""\
 - **Your target is assigned: `{slug}` in `{area}`.** This worker authors from an operator's target list: milestones on the path to one goal, with the order they depend on each other. It chose `{slug}` for this round and made the claim `author/{area}/{slug}` before starting you. This replaces your own choice of target in the bullets below; the rest of this prompt applies unchanged.
   - Author `{slug}`, or a prerequisite inside `{area}` that it cannot land without. Do not take another item of the list, and do not switch to another roadmap. If an open or merged PR already covers the target, if it appears among the claimed targets below, or if it waits on work that has not landed, stop without a PR and say which.
-{finding}  - Skip the `claim.sh acquire` step below, and use `{slug}` as the `<slug>`. The PR body carries exactly `{marker}` when the PR completes the target, and `{partial}` when it lands only a part or a prerequisite of it: a merged marker without `"partial":true` tells every worker on the list that the target is done.
+{reopened}{finding}  - Skip the `claim.sh acquire` step below, and use `{slug}` as the `<slug>`. The PR body carries exactly `{marker}` when the PR completes the target, and `{partial}` when it lands only a part or a prerequisite of it: a merged marker without `"partial":true` tells every worker on the list that the target is done.
   - {shown}, with the operator's note on the list above them when there is one. `[ ]` is open, `[~]` in flight and `[x]` landed, as of this round; `needs:` names the items an entry waits on, and one marked `[?]` is not in the list.
   ```
 {listing}

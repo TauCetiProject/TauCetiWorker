@@ -1371,6 +1371,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     "roadmap_targets_fallback": 1,
                     "goal": 1,
                     "targets_inspect": 1,
+                    "targets_format": 2,
                 }
             if action == "restart":
                 wid = req.get("id")
