@@ -245,7 +245,10 @@ def round_outcome(transcript, *, rc=1, account=True, selected_model=SOL):
         tc.agents.warn_red = lambda msg: calls.append(("warn", msg))
         try:
             tc.agents.note_codex_round_rejection(
-                cfg, profile, tc.agents.replace(profile, model=selected_model, fallback_model=None)
+                cfg,
+                profile,
+                tc.agents.replace(profile, model=selected_model, fallback_model=None),
+                tc.agents.take_last_agent_run(),
             )
             following = tc.resolve_codex_model_access(cfg, profile)
         finally:
