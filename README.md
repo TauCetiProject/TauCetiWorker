@@ -596,6 +596,7 @@ rather than wandering onto other work.
 | `claude` | `claude-opus-5-6`, high effort | subscription, paced |
 | `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; model IDs carry effort tiers; explicit-only) | subscription, paced (`agy -p /usage`) |
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
+| `grok` | `grok-4.7`, high effort (Grok Build CLI; host-mode authoring only, explicit-only) | subscription (`grok login`) or `XAI_API_KEY`, unpaced |
 | `deepseek` | `deepseek/deepseek-v4-pro` via OpenRouter + [`pi`](https://github.com/badlogic/pi-mono) | pay-per-token (`OPENROUTER_API_KEY`) |
 | `minimax` | `minimax/minimax-m3` via OpenRouter + `pi` | pay-per-token (`OPENROUTER_API_KEY`) |
 

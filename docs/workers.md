@@ -364,7 +364,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | --- | --- | --- | --- |
 | `id` | string | required | `[a-z0-9-]+`, at most 40 characters; namespaces the worker's state, checkout, review store, and logs |
 | `enabled` | bool | `true` | Desired running state. `false` stops the worker without forgetting it |
-| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax` |
+| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `grok`, `deepseek`, or `minimax`. `grok` cannot review yet: exclude `review` with `only` or `skip` |
 | `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token. A wrong login or a suspended account is an [identity halt](#identity-halt); a rejected credential is a wait that ends once it is fixed |
 | `max_open_prs` | positive integer | `32` | Open-PR cutoff for roadmap authoring. CLI `--max-open-prs` and `TAUCETI_MAX_OPEN_PRS` also configure it. Science-account workers use `128`. |
 | `github_state_url` | string | public Tau Ceti mirror | Shared GitHub state service. Clients use its newest available data, with direct fallback on unavailable coverage or transport. See [service operations](../services/github-state/README.md). |

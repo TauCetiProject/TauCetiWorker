@@ -2028,6 +2028,7 @@ def cmd_host_doctor(args) -> int:
     rows.append(("pi", _have("pi"), "for --agent deepseek/minimax"))
     rows.append(("agy", _have("agy"), "for --agent agy"))
     rows.append(("kiro-cli", _have("kiro-cli"), "for --agent kiro"))
+    rows.append(("grok", _have("grok"), "for --agent grok"))
     rows.append(("tmux", _have("tmux"), "optional `tauceti workers tmux` log workspace"))
     codex_creds = codex_dir(cfg.home) / "auth.json"
     rows.append(("codex creds", _safe_exists(codex_creds), str(codex_creds)))
@@ -2087,6 +2088,13 @@ def cmd_host_doctor(args) -> int:
             "$KIRO_API_KEY" if (os.environ.get("KIRO_API_KEY") or "").strip() else str(kiro_db),
         )
     )
+    grok_home_env = (os.environ.get("TAUCETI_GROK_HOME") or os.environ.get("GROK_HOME") or "").strip()
+    grok_auth = (Path(grok_home_env) if grok_home_env else cfg.home / ".grok") / "auth.json"
+    grok_key = bool((os.environ.get("XAI_API_KEY") or "").strip())
+    # The credential a round would use (see grok_process_env): the login, unless API billing is asked for.
+    grok_login = _safe_exists(grok_auth) and os.environ.get("TAUCETI_GROK_BILLING") != "api"
+    uses_key = grok_key and not grok_login
+    rows.append(("grok auth", uses_key or grok_login, "$XAI_API_KEY" if uses_key else str(grok_auth)))
     if legacy_project():
         problem = _virtualenv_data_problem()
         rows.append(("data root", not problem, problem or str(legacy_data_root())))
@@ -2191,6 +2199,14 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # Rounds that may push to the contributor's fork (everything except review, which only reads/comments).
     # The fork-PR preflight below is scoped to these so a `--only review` worker is never blocked by it.
     uses_fork = any(_bubble(s, opts) for s in WORK_TASKS if s not in ("review", "overlap-scan") and want(opts.only, s))
+    if opts.work_model == "grok" and not opts.dry_run:
+        if uses_bubble:
+            raise Die("preflight: --agent grok currently supports host mode only; drop --bubble to run on the host.")
+        if reviews():
+            raise Die(
+                "preflight: --agent grok currently supports authoring tasks only (use --skip review or "
+                "--only fix,fix-ci,rebase,roadmap,...); native Grok review support awaits TauCetiReview#213."
+            )
     if uses_bubble and opts.work_model == "agy" and not opts.dry_run:
         if not bubble_supports_allow_domain():
             raise Die(

@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Host-mode Grok Build CLI (--agent grok): profile, env/auth isolation, launch, transcript, preflight."""
+
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
+import json
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+import tauceti_worker as tc
+from tauceti_worker import agents, cli, loop, work_units
+from tauceti_worker.transcript import AgentTranscriptRenderer
+
+fails = 0
+
+
+def check(name, got, want=True):
+    global fails
+    ok = got == want
+    print(f"[{'OK ' if ok else 'XX '}] {name}: got={got!r} want={want!r}")
+    fails += not ok
+
+
+# 1. Profile resolution and validation
+with patch.dict(os.environ, {}, clear=False):
+    for k in ("TAUCETI_AUTHORING_GROK_MODEL", "TAUCETI_AUTHORING_GROK_EFFORT", "TAUCETI_GROK_CMD"):
+        os.environ.pop(k, None)
+    prof = tc.resolve_authoring_profile("grok")
+    check("default grok profile", (prof.provider, prof.model, prof.effort), ("grok", "grok-4.7", "high"))
+
+    override = tc.resolve_authoring_profile("grok", cli_model="grok-4.8", cli_effort="medium")
+    check("grok CLI override", (override.model, override.effort), ("grok-4.8", "medium"))
+
+    try:
+        tc.resolve_authoring_profile("grok", cli_model="x-ai/grok-4.7")
+        check("grok rejects OpenRouter slash id", False)
+    except tc.Die as exc:
+        check("grok rejects OpenRouter slash id", "OpenRouter" in str(exc))
+
+# 2. Launch argv, env sanitization, and TAUCETI_GROK_CMD
+with patch.dict(
+    os.environ,
+    {
+        "ANTHROPIC_API_KEY": "sk-ant-leak",
+        "OPENAI_API_KEY": "sk-openai-leak",
+        "XAI_API_KEY": "xai-key-ok",
+        "TAUCETI_GROK_HOME": "/tmp/iso-grok",
+    },
+    clear=False,
+):
+    os.environ.pop("TAUCETI_GROK_CMD", None)
+    argv, env = tc.host_agent_argv("DO WORK", "grok")
+    check(
+        "grok host argv",
+        argv,
+        [
+            "grok",
+            "-p",
+            "DO WORK",
+            "-m",
+            "grok-4.7",
+            "--output-format",
+            "streaming-json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--sandbox",
+            "off",
+            "--no-memory",
+            "--reasoning-effort",
+            "high",
+        ],
+    )
+    check("grok env strips ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY" not in env)
+    check("grok env strips OPENAI_API_KEY", "OPENAI_API_KEY" not in env)
+    check("grok env preserves XAI_API_KEY when no auth.json", env.get("XAI_API_KEY"), "xai-key-ok")
+    check("grok env sets GROK_HOME from TAUCETI_GROK_HOME", env.get("GROK_HOME"), "/tmp/iso-grok")
+    check("grok env names the built-in no-sandbox profile", env.get("GROK_SANDBOX"), "off")
+    check("grok env disables telemetry", env.get("GROK_TELEMETRY_ENABLED"), "0")
+    check("grok env disables Claude compat loaders", env.get("GROK_CLAUDE_HOOKS_ENABLED"), "false")
+
+    with tempfile.TemporaryDirectory() as td_auth:
+        (Path(td_auth) / "auth.json").write_text('{"token":"sub"}')
+        with patch.dict(os.environ, {"TAUCETI_GROK_HOME": td_auth, "XAI_API_KEY": "xai-stray"}, clear=False):
+            os.environ.pop("TAUCETI_GROK_BILLING", None)
+            _, sub_env = tc.host_agent_argv("DO WORK", "grok")
+            check("grok env strips stray XAI_API_KEY when auth.json exists", "XAI_API_KEY" not in sub_env)
+        with patch.dict(
+            os.environ,
+            {"TAUCETI_GROK_HOME": td_auth, "XAI_API_KEY": "xai-explicit", "TAUCETI_GROK_BILLING": "api"},
+            clear=False,
+        ):
+            _, api_env = tc.host_agent_argv("DO WORK", "grok")
+            check("TAUCETI_GROK_BILLING=api preserves XAI_API_KEY", api_env.get("XAI_API_KEY"), "xai-explicit")
+            api_home = Path(api_env["GROK_HOME"])
+            check("TAUCETI_GROK_BILLING=api hides the login", (api_home / "auth.json").exists(), False)
+            check("the API home is private", stat.S_IMODE(api_home.stat().st_mode), 0o700)
+
+    with patch.dict(os.environ, {"TAUCETI_GROK_CMD": "/custom/bin/grok --debug"}):
+        custom_argv, _ = tc.host_agent_argv("DO WORK", "grok")
+        check("TAUCETI_GROK_CMD overrides executable", custom_argv[:3], ["/custom/bin/grok", "--debug", "-p"])
+
+# 3. Host binary preflight helper and unpaced loop selection
+check("_host_agent_binary for grok fix", work_units._host_agent_binary("fix", "grok"), "grok")
+check("_host_agent_binary for grok review", work_units._host_agent_binary("review", "grok"), "grok")
+check(
+    "grok is unpaced in resolve_work_model",
+    loop.resolve_work_model(SimpleNamespace(), "grok", dry=False, ignore_quota=False),
+    "grok",
+)
+
+# 4. Isolated HOME seeds only auth.json (0600), not personal config.toml
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    real_home = root / "real"
+    (real_home / ".grok").mkdir(parents=True)
+    (real_home / ".grok" / "auth.json").write_text('{"token":"grok-secret"}')
+    (real_home / ".grok" / "config.toml").write_text("personal = true\n")
+    iso_root = root / "iso"
+    with (
+        patch.object(agents, "_worker_iso_home", return_value=iso_root),
+        patch.dict(os.environ, {"HOME": str(real_home)}, clear=False),
+    ):
+        for k in ("TAUCETI_DATA_HOME", "TAUCETI_GROK_HOME", "GROK_HOME"):
+            os.environ.pop(k, None)
+        agents.isolate_home("w-grok-test")
+        iso_auth = iso_root / ".grok" / "auth.json"
+        check("isolate_home copies grok auth.json", iso_auth.is_file())
+        check("iso grok auth.json mode is 0600", stat.S_IMODE(iso_auth.stat().st_mode), 0o600)
+        check("isolate_home does not copy personal grok config.toml", not (iso_root / ".grok" / "config.toml").exists())
+        check("isolate_home exports GROK_HOME", os.environ.get("GROK_HOME"), str(iso_root / ".grok"))
+
+# 5. Oversized prompt uses --prompt-file and cleans up
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    logdir = root / "logs"
+    captured: dict = {}
+
+    def fake_run_agent_proc(argv, **kwargs):
+        captured["argv"] = list(argv)
+        idx = argv.index("--prompt-file")
+        pfile = Path(argv[idx + 1])
+        captured["exists_during_run"] = pfile.is_file()
+        captured["content_len"] = len(pfile.read_text(encoding="utf-8"))
+        captured["pfile"] = pfile
+        return 0
+
+    long_prompt = "x" * (tc.PROMPT_ARGV_LIMIT + 100)
+    with patch.object(agents, "run_agent_proc", side_effect=fake_run_agent_proc):
+        rc = agents.run_agent_host(root, long_prompt, "grok", logdir, cache_note=False, host_caches=False)
+    check("oversized grok prompt exits 0", rc, 0)
+    check(
+        "oversized grok prompt uses --prompt-file",
+        "--prompt-file" in captured["argv"] and "-p" not in captured["argv"],
+    )
+    check("prompt file existed during run", captured["exists_during_run"], True)
+    check("prompt file carried full prompt", captured["content_len"], len(long_prompt))
+    check("prompt file is cleaned up after run", not captured["pfile"].exists())
+
+    class CacheFails:
+        def __enter__(self):
+            raise tc.NoProgress("cache wait")
+
+        def __exit__(self, *exc):
+            return False
+
+    with patch.object(agents, "host_build_cache_context", return_value=CacheFails()):
+        try:
+            agents.run_agent_host(root, long_prompt, "grok", logdir, cache_note=False)
+            check("cache wait propagates", False)
+        except tc.NoProgress:
+            check("a cache wait leaves no prompt file", list(logdir.glob("grok-prompt-*")), [])
+
+# 6. Streaming-JSON transcript rendering
+r = AgentTranscriptRenderer("grok")
+stream = [
+    json.dumps({"type": "available_commands", "tools": ["read_file", "run_terminal_cmd"]}),
+    json.dumps({"type": "thought", "data": "checking "}),
+    json.dumps({"type": "thought", "data": "the build"}),
+    json.dumps({"type": "tool_call", "toolName": "read_file", "toolCallId": "c1", "rawInput": {"path": "README.md"}}),
+    json.dumps({"type": "tool_call_update", "toolCallId": "c1", "status": "in_progress"}),
+    json.dumps({"type": "tool_call_update", "toolCallId": "c1", "status": "completed"}),
+    json.dumps({"type": "text", "data": "Fixed "}),
+    json.dumps({"type": "text", "data": "the proof."}),
+    json.dumps({"type": "usage", "usage": {"input_tokens": 100, "output_tokens": 25, "cache_read_input_tokens": 50}}),
+    json.dumps(
+        {
+            "type": "end",
+            "stopReason": "end_turn",
+            "sessionId": "sess-grok-1",
+            "usage": {
+                "input_tokens": 120,
+                "output_tokens": 30,
+                "cache_read_input_tokens": 60,
+                "reasoning_tokens": 14,
+            },
+        }
+    ),
+]
+rendered = "".join(r.render_line(line + "\n") for line in stream)
+check("grok renderer activates", r.active, True)
+check("grok renderer marks saw_work", r.saw_work, True)
+check("grok renderer captures final_text", r.final_text, "Fixed the proof.")
+check("grok renderer coalesces streamed thought chunks", rendered.count("[thinking]"), 1)
+check("grok renderer coalesces streamed assistant chunks", rendered.count("[assistant]"), 1)
+check("grok renderer preserves joined thought text", "checking the build" in rendered, True)
+check(
+    "grok renderer records usage",
+    r.usage,
+    {"input_tokens": 120, "output_tokens": 30, "cache_read_input_tokens": 60, "reasoning_output_tokens": 14},
+)
+check(
+    "grok renderer formats tool call and terminal result without in_progress noise",
+    "tool read_file" in rendered and "tool result read_file (completed)" in rendered and "in_progress" not in rendered,
+)
+check("grok renderer has no terminal error on end_turn", r.terminal_failure_text, None)
+
+r_err = AgentTranscriptRenderer("grok")
+r_err.render_line(json.dumps({"type": "error", "message": "model not found"}) + "\n")
+check("grok renderer captures error event", r_err.terminal_failure_text, "model not found")
+
+r_ws = AgentTranscriptRenderer("grok")
+r_ws.render_line(json.dumps({"type": "text", "data": "\n"}) + "\n")
+check("a whitespace-only chunk is not work", (r_ws.saw_work, r_ws.final_text), (False, None))
+
+# Messages of grok 1.0.116 against a local server that answered with the status, or did not listen.
+for label, message, want in (
+    (
+        "503",
+        'Internal error: {\n  "message": "API error (status 503 Service Unavailable): x",\n  "http_status": 503\n}',
+        "provider returned 503",
+    ),
+    (
+        "404",
+        'Internal error: {\n  "message": "API error (status 404 Not Found): x",\n  "http_status": 404\n}',
+        None,
+    ),
+    (
+        "refused connection",
+        'Internal error: "reqwest error stream: error sending request for url (http://127.0.0.1:1/v1/chat/completions)"',
+        "could not reach the provider",
+    ),
+    ("missing login", "Not signed in. To authenticate without a browser, run:\n  grok login --device-code", None),
+):
+    r_msg = AgentTranscriptRenderer("grok")
+    r_msg.render_line(json.dumps({"type": "error", "message": message}) + "\n")
+    check(f"grok {label} is classified", agents.classify_agent_failure(r_msg.terminal_failure_text), want)
+
+r_hook = AgentTranscriptRenderer("grok")
+r_hook.render_line(json.dumps({"type": "end", "stopReason": "hook_stopped", "error": "blocked by policy"}) + "\n")
+check(
+    "grok renderer reports a non-end_turn stop with its error",
+    r_hook.terminal_failure_text,
+    "grok stopped with stopReason 'hook_stopped': blocked by policy",
+)
+
+# 7. Preflight rejects --bubble and review mode for --agent grok
+cfg_stub = SimpleNamespace(
+    wid="w-test",
+    home=Path(tempfile.gettempdir()),
+    state=Path(tempfile.gettempdir()),
+    checkout=Path(tempfile.gettempdir()),
+    logdir=Path(tempfile.gettempdir()),
+    quota_cache=Path(tempfile.gettempdir()),
+)
+for label, opts, needle in (
+    (
+        "preflight rejects --agent grok --bubble",
+        tc.RoundOpts(only=["fix"], agent="grok", work_model="grok", sandbox_host=False, dry_run=False),
+        "host mode only",
+    ),
+    (
+        "preflight rejects --agent grok review",
+        tc.RoundOpts(only=["review"], agent="grok", work_model="grok", sandbox_host=True, dry_run=False),
+        "authoring tasks only",
+    ),
+):
+    with (
+        patch.object(cli, "_have", return_value=True),
+        patch.object(cli, "workflow_scope_missing", return_value=False),
+        patch.object(cli, "tauceti_cache_unreachable_reason", return_value=None),
+    ):
+        try:
+            cli.preflight(cfg_stub, opts)
+            check(label, False)
+        except tc.Die as exc:
+            check(label, needle in str(exc))
+
+print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} mismatch(es)")
+sys.exit(1 if fails else 0)

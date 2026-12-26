@@ -308,6 +308,7 @@ AGENT_NAMES = {
     "claude": "Claude Code",
     "agy": "Antigravity",
     "kiro": "Kiro",
+    "grok": "Grok",
     "deepseek": "DeepSeek",
     "minimax": "MiniMax",
 }
@@ -334,6 +335,8 @@ AUTHORING_DEFAULTS = {
     # id (for example claude-opus-5) with the existing --author-model flag.
     # Kiro does not serve gpt-6-sol yet (https://kiro.dev/changelog/models/).
     "kiro": ("gpt-5.6-sol", "high"),
+    # Grok Build CLI (explicit-only, host-mode authoring).
+    "grok": ("grok-4.7", "high"),
 }
 
 PI_RUN = os.environ.get("PI_RUN", os.path.expanduser("~/.claude/skills/pi/scripts/run.sh"))
@@ -346,6 +349,9 @@ CLAUDE_CMD = os.environ.get("TAUCETI_CLAUDE_CMD", "claude")
 
 # $TAUCETI_AGY_CMD overrides the `agy` executable for host rounds and usage queries.
 AGY_CMD = os.environ.get("TAUCETI_AGY_CMD", "agy")
+
+# $TAUCETI_GROK_CMD overrides the `grok` executable for host rounds.
+GROK_CMD = os.environ.get("TAUCETI_GROK_CMD", "grok")
 
 
 # Task taxonomy. Every task drives a model; merge/abandon/dedup housekeeping lives in the repo's CI now.
@@ -396,4 +402,4 @@ SANDBOX_DEFAULT["progress"] = False
 SANDBOX_DEFAULT["overlap-scan"] = False  # host investigation; publication stays outside the model
 
 
-AGENTS = ["auto", "codex", "claude", "agy", "kiro", "deepseek", "minimax"]
+AGENTS = ["auto", "codex", "claude", "agy", "kiro", "grok", "deepseek", "minimax"]
