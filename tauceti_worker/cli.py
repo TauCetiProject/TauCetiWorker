@@ -189,7 +189,8 @@ examples:
   tauceti work --pr 412                 whatever the cascade wants to do to PR #412
   tauceti work --pr 412,415 --only review,fix   only those two PRs, only those two units
   tauceti work --only roadmap --roadmap-only ReductiveGroups
-  tauceti work --loop --full-quality --roadmap-only GRH   an umbrella: every area one goal needs
+  tauceti work --loop --roadmap-only GRH   an umbrella: every area one goal needs
+  tauceti work --loop --not-full-quality   quality-pass checks Q1, Q2 and Q5 only, not all five
   tauceti work --loop --roadmap-skip OneParameterSemigroups   leave that area to other workers
   tauceti work --only roadmap --extra-roadmap-prompt "Work on the material relevant to Higher Topos Theory"
   tauceti work --only review --agent claude --bubble
@@ -223,7 +224,7 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_CODEX_AUTO_REFRESH=1  renew an expired Codex token (only if nothing else uses auth.json; docs/quota.md)
   TAUCETI_CODEX_REFRESH_PLANS  comma-separated Codex plans that may be renewed beyond the built-in list (see docs/quota.md)
   TAUCETI_CLAUDE_USAGE_CREDENTIALS  a second Claude login read for usage only (agents on a setup-token)
-  TAUCETI_FULL_QUALITY=1 same as --full-quality
+  TAUCETI_FULL_QUALITY=0 same as --not-full-quality (unset or 1: every quality-pass check, the default)
   TAUCETI_ACCOUNT        default for --account (require a specific Codex account)
   TAUCETI_GITHUB_ACCOUNT default for --github-account (select the GitHub login)
   TAUCETI_OVERLAP_BATCH_COMMITS  commits per scan session (default 160)
@@ -447,11 +448,24 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="instruct source-changing agents to apply the self-tested label to eligible PRs after successful local verification",
     )
+    # The quality pass is full by default. The two flags share a destination, so the last one given
+    # wins, as with the --x/--no-x pairs; --no-full-quality is the older spelling of --not-full-quality.
+    p.add_argument(
+        "--not-full-quality",
+        "--no-full-quality",
+        dest="full_quality",
+        action="store_false",
+        default=None,
+        help="have agents run only quality-pass checks Q1, Q2 and Q5 (the duplicate and proof-length checks) "
+        "and write `declined — not run` on the others; by default they run all five. Sets $TAUCETI_FULL_QUALITY=0",
+    )
     p.add_argument(
         "--full-quality",
-        action=argparse.BooleanOptionalAction,
+        dest="full_quality",
+        action="store_true",
         default=None,
-        help="have agents run all five quality-pass checks; by default they run Q1, Q2 and Q5 and decline the others",
+        help="have agents run all five quality-pass checks. This is the default; the flag is kept so existing "
+        "commands keep working, and overrides $TAUCETI_FULL_QUALITY=0 or an earlier --not-full-quality",
     )
     p.add_argument(
         "--extra-roadmap-prompt",
@@ -1527,6 +1541,13 @@ def apply_all_roadmaps(args) -> None:
         os.environ["TAUCETI_ALL_ROADMAPS"] = "1" if args.all_roadmaps else "0"
 
 
+def apply_full_quality(args) -> None:
+    """--full-quality / --not-full-quality override $TAUCETI_FULL_QUALITY for this run and its loop
+    children (read live via full_quality()); neither leaves the inherited value, unset meaning full."""
+    if getattr(args, "full_quality", None) is not None:
+        os.environ["TAUCETI_FULL_QUALITY"] = "1" if args.full_quality else "0"
+
+
 def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[int, ...] = ()) -> int:
     if "security-audit" in only:
         from .security_audit import require_admin
@@ -1626,8 +1647,7 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     # Persist the operator's choice into loop children and recovery rounds.
     if getattr(args, "self_tested", None) is not None:
         os.environ["TAUCETI_SELF_TESTED"] = "1" if args.self_tested else "0"
-    if getattr(args, "full_quality", None) is not None:
-        os.environ["TAUCETI_FULL_QUALITY"] = "1" if args.full_quality else "0"
+    apply_full_quality(args)
     # --extra-roadmap-prompt likewise: validated here, at the boundary, then read live by do_roadmap via
     # extra_roadmap_prompt() so loop children see it without a flag of their own.
     if getattr(args, "extra_roadmap_prompt", None) is not None:

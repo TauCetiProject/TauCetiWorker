@@ -239,14 +239,18 @@ try:
     legacy.write_text(
         "./tauceti work --loop --worker-id worker2 --agent codex --only rebase,review --ignore-quota --auto-refresh\n"
         "./tauceti work --loop --worker-id worker3 --full-quality --all-roadmaps\n"
+        "./tauceti work --loop --worker-id worker4 --not-full-quality\n"
+        "./tauceti work --loop --worker-id worker5 --no-full-quality\n"
     )
     imported = wm.parse_legacy_config(legacy)
     assert imported[0].id == "worker2"
     assert imported[0].only == ("rebase", "review")
     assert imported[0].ignore_quota is True
     assert imported[0].auto_refresh is True
-    assert imported[0].full_quality is False
-    assert imported[1].full_quality is True
+    # The full quality pass is the default; the old --full-quality imports as that default.
+    assert imported[0].full_quality is True and imported[1].full_quality is True
+    assert imported[1] == wm.WorkerSpec(id="worker3", all_roadmaps=True)
+    assert imported[2].full_quality is False and imported[3].full_quality is False
     assert imported[0].all_roadmaps is None and imported[1].all_roadmaps is True
 
     # The full semantic model must remain parseable by the real work CLI.
@@ -265,7 +269,7 @@ try:
         reactions=False,
         extra_roadmap_prompt="Work on the material relevant to Higher Topos Theory",
         self_tested=True,
-        full_quality=True,
+        full_quality=False,
         source="https://example.invalid/source",
         author_model="gpt-5",
         author_effort="high",
@@ -304,16 +308,61 @@ try:
     )
     assert "--self-tested" not in wm.WorkerSpec(id="plain").work_argv()
     assert build_parser().parse_args(["work", "--no-self-tested"]).self_tested is False
-    # --full-quality: all five quality-pass checks instead of Q1, Q2 and Q5. Like --self-tested it
-    # only changes prompts, so turning it on waits for a round boundary.
-    assert parsed.full_quality is True
-    assert wm.WorkerSpec.from_dict({"id": "full", "full_quality": True}, 0).as_dict()["full_quality"] is True
-    assert "full_quality" not in wm.WorkerSpec(id="plain").as_dict()
-    assert wm._defer_read_policy_reload(
-        wm.WorkerSpec(id="attest", full_quality=True), {"applied_spec": before, "state": "running"}
+    # The quality pass is full by default; full_quality = false (--not-full-quality) runs only Q1, Q2 and
+    # Q5. Like --self-tested it only changes prompts, so a change waits for a round boundary.
+    assert parsed.full_quality is False
+    assert wm.WorkerSpec(id="plain").full_quality is True
+    for raw, full in (({}, True), ({"full_quality": True}, True), ({"full_quality": False}, False)):
+        spec = wm.WorkerSpec.from_dict({"id": "q", **raw}, 0)
+        assert spec.full_quality is full, raw
+        # Serialisation omits the default, as before, and round-trips.
+        assert spec.as_dict() == (
+            {"id": "q", "enabled": True} if full else {"id": "q", "enabled": True, "full_quality": False}
+        )
+        assert wm.WorkerSpec.from_dict(spec.as_dict(), 0) == spec
+        # Only the opt-out reaches the command line; the default adds no flag.
+        argv = spec.work_argv()
+        assert ("--not-full-quality" in argv) is not full and "--full-quality" not in argv, argv
+        assert build_parser().parse_args(argv[3:]).full_quality is (None if full else False)
+    # An existing full_quality = true entry means what an absent one does: same fingerprint, same worker.
+    assert wm.WorkerSpec.from_dict({"id": "q", "full_quality": True}, 0).fingerprint() == (
+        wm.WorkerSpec.from_dict({"id": "q"}, 0).fingerprint()
     )
-    assert "--full-quality" not in wm.WorkerSpec(id="plain").work_argv()
+    try:
+        wm.WorkerSpec.from_dict({"id": "typo", "full_quality": "false"}, 0)
+    except wm.WorkersError as error:
+        assert "workers[0].full_quality must be true or false" in str(error)
+    else:
+        raise AssertionError("full_quality accepted a string")
+    assert wm._defer_read_policy_reload(
+        wm.WorkerSpec(id="attest", full_quality=False), {"applied_spec": before, "state": "running"}
+    )
+    # A runner whose definition an older manager applied with full_quality = true still defers.
+    assert wm._defer_read_policy_reload(
+        wm.WorkerSpec(id="attest"), {"applied_spec": {**before, "full_quality": True}, "state": "running"}
+    )
     assert build_parser().parse_args(["work"]).full_quality is None
+    assert build_parser().parse_args(["work", "--full-quality"]).full_quality is True
+    assert build_parser().parse_args(["work", "--not-full-quality"]).full_quality is False
+    assert build_parser().parse_args(["work", "--not-full-quality", "--full-quality"]).full_quality is True
+    assert build_parser().parse_args(["work", "--full-quality", "--not-full-quality"]).full_quality is False
+    # `workers add`: full by default, --not-full-quality writes full_quality = false, --full-quality is accepted.
+    assert build_parser().parse_args(["workers", "add"]).full_quality is True
+    assert build_parser().parse_args(["workers", "add", "--full-quality"]).full_quality is True
+    assert build_parser().parse_args(["workers", "add", "--not-full-quality"]).full_quality is False
+    # Existing files keep loading: no field and full_quality = true both mean the full pass. Rewriting
+    # the file keeps only the opt-out.
+    quality_config = root / "quality-workers.toml"
+    quality_config.write_text(
+        'version = 1\n\n[[workers]]\nid = "absent"\n\n[[workers]]\nid = "on"\nfull_quality = true\n\n'
+        '[[workers]]\nid = "off"\nfull_quality = false\n'
+    )
+    loaded = wm.load_worker_specs(quality_config)
+    assert [spec.full_quality for spec in loaded] == [True, True, False]
+    wm._write_worker_specs(quality_config, loaded)
+    assert "full_quality = false" in quality_config.read_text()
+    assert "full_quality = true" not in quality_config.read_text()
+    assert wm.load_worker_specs(quality_config) == loaded
     # --all-roadmaps: rounds that choose their own area choose among every roadmap, not only the core ones.
     assert parsed.all_roadmaps is True
     assert wm.WorkerSpec.from_dict({"id": "all", "all_roadmaps": True}, 0).as_dict()["all_roadmaps"] is True
